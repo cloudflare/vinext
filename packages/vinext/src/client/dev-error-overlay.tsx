@@ -337,6 +337,7 @@ function reportViteHmrError(payload: ViteHmrErrorPayload): void {
   // Vite build errors describe the current failed HMR update, so they replace
   // the whole overlay snapshot instead of stacking with older runtime or Vite
   // errors from previous edits.
+  console.log("[K2DBG] vite:error", performance.now().toFixed(0), JSON.stringify(payload).slice(0,300)); // K2DBG
   dismissOverlay();
   reportDevError(normalized.message, { source: "vite" });
 }
@@ -359,9 +360,13 @@ function reportDevError(
   error: unknown,
   options: { source: Source; componentStack?: string; expand?: boolean },
 ): void {
+  console.log("[K2DBG] report", performance.now().toFixed(0), options.source, String((error as {message?:unknown})?.message ?? error).slice(0,200)); // K2DBG
+
   if (typeof window === "undefined") return;
 
-  rememberReported(error);
+  // A logged error that is thrown afterwards still reaches the window
+  // listeners, which list it in its console report's place.
+  if (options.source !== "console") rememberReported(error);
 
   const message =
     error instanceof Error
@@ -382,6 +387,7 @@ function reportDevError(
       projectRoot: undefined,
       codeFrame: undefined,
       componentStack: options.componentStack,
+      dedupeKey: `${error instanceof Error ? error.name : ""}: ${message}\n${stack ?? ""}`,
     },
     { expand: options.expand },
   );

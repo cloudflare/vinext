@@ -3,6 +3,7 @@ import { type ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import {
   _captureRequestScopedCacheLifeAccessors,
   _getResumeDataCacheSeed,
@@ -131,6 +132,7 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
+  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
@@ -1400,6 +1402,57 @@ export async function renderAppPageFallbackShell<TRoute extends AppPageDispatchR
 }
 
 /**
+ * The params a static-shell prefetch of a path the build didn't generate
+ * leaves to holes, as Next.js answers it with the route's fallback shell
+ * prerender: every param from the first one generateStaticParams doesn't fix
+ * to the path's value on, root params excepted. So a layout that reads only a
+ * generated param shares one shell, and its vary params, with every value of
+ * the params below it. Ref: build/static-paths/app.ts (`fallbackRouteParams`)
+ * and test/e2e/app-dir/segment-cache/vary-params ("renders cached loading
+ * state instantly during navigation").
+ */
+async function resolveStaticShellFallbackParamNames<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+  rootParamNames: ReadonlySet<string>,
+  isGeneratedPath: boolean,
+): Promise<string[]> {
+  const route = options.route as TRoute & ParamMatchingRoute;
+  if (isGeneratedPath || route.params.length === 0) return [];
+  const { hasGeneratedStaticParamsFor, resolveAppPageGeneratedStaticParams } =
+    await loadAppPageRequest();
+  const params = options.staticParamsValidationParams ?? options.params;
+  const generated = await runAppPageStaticGenerationWork(options, () =>
+    resolveAppPageGeneratedStaticParams({
+      generateStaticParams: options.generateStaticParams,
+      params,
+      rootParamNames: route.rootParamNames ?? [],
+      routePattern: route.pattern,
+      routeParamNames: {
+        optionalCatchAllParamNames: route.pattern
+          .split("/")
+          .filter((part) => part.startsWith(":") && part.endsWith("*"))
+          .map((part) => part.slice(1, -1)),
+        paramNames: route.params,
+      },
+    }),
+  );
+  // A generated path has its own prerender, rendered with its params.
+  if (generated?.isGenerated) return [];
+  const staticParams = generated?.staticParams ?? [];
+  const knownParamNames: string[] = [];
+  // Root params stay concrete, so only the others are matched against the
+  // generated sets, top-down.
+  for (const name of route.params) {
+    if (rootParamNames.has(name)) continue;
+    if (!hasGeneratedStaticParamsFor(params, staticParams, [...knownParamNames, name])) break;
+    knownParamNames.push(name);
+  }
+  return route.params.filter(
+    (name) => !rootParamNames.has(name) && !knownParamNames.includes(name),
+  );
+}
+
+/**
  * Render a Cache Components page's static shell as Next.js prefetches it: the
  * page's navigation payload prerendered, with its dynamic parts left at their
  * Suspense fallbacks. `isPartial` tells whether it left any. The response is
@@ -1436,10 +1489,15 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
   const rootParamNames = new Set(Object.keys(options.rootParams ?? {}));
   const isGeneratedPath = options.renderedConcreteUrlPaths?.has(pathname) === true;
   const pprFallbackShell = {
-    fallbackParamNames:
-      prefetchStage === "shell" && !isRuntimePrefetch && !isGeneratedPath
-        ? route.params.filter((name) => !rootParamNames.has(name))
-        : [],
+    fallbackParamNames: isRuntimePrefetch
+      ? []
+      : prefetchStage === "shell"
+        ? isGeneratedPath
+          ? []
+          : route.params.filter((name) => !rootParamNames.has(name))
+        : prefetchStage === undefined
+          ? await resolveStaticShellFallbackParamNames(options, rootParamNames, isGeneratedPath)
+          : [],
     ...(isRuntimePrefetch ? { isRuntimePrefetch: true } : {}),
     ...(prefetchStage ? { prefetchStage } : {}),
     routePattern: route.pattern,
@@ -1920,16 +1978,36 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // only surfaces a head error, so such a route reads them in either case.
     // Its render then leaves out the layouts the client holds, so that
     // payload is never stored either.
-    const mountedLayouts =
-      (isUncacheableRender ||
-        (route.childrenSlot?.omitted === true && !usesFullTreeForNavigation)) &&
+    const rendersForNavigationClient =
       options.isRscRequest &&
       (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION &&
       options.interceptionContext === null &&
-      options.isProgressiveActionRender !== true
-        ? parseMountedLayoutsHeader(options.request.headers.get(VINEXT_MOUNTED_LAYOUTS_HEADER))
+      options.isProgressiveActionRender !== true;
+    // A dynamic-on-hover prefetch names the layouts its static shell holds.
+    // Like Next.js's dynamic request, which renders only the segments the
+    // segment cache misses (test/e2e/app-dir/segment-cache/dynamic-on-hover),
+    // its render leaves them out, and is then never stored
+    // (app-page-render.ts, isPartialPayload). A stored entry still answers
+    // it whole, which the client takes as it is.
+    const prefetchShellLayouts =
+      rendersForNavigationClient && !usesFullTreeForNavigation
+        ? parseMountedLayoutsHeader(
+            options.request.headers.get(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER),
+          )
         : null;
-    return { isCacheCandidate, isUncacheableRender, mountedLayouts };
+    const mountedLayouts =
+      ((isUncacheableRender ||
+        (route.childrenSlot?.omitted === true && !usesFullTreeForNavigation)) &&
+      rendersForNavigationClient
+        ? parseMountedLayoutsHeader(options.request.headers.get(VINEXT_MOUNTED_LAYOUTS_HEADER))
+        : null) ?? prefetchShellLayouts;
+    return {
+      isCacheCandidate,
+      // The wiring leaves the named layouts out only of a render that's never
+      // stored, which a render that leaves one out never is.
+      isUncacheableRender: isUncacheableRender || prefetchShellLayouts !== null,
+      mountedLayouts,
+    };
   };
   let { isCacheCandidate, isUncacheableRender, mountedLayouts } =
     resolveRenderCacheability(isStaticEligible);
@@ -2777,6 +2855,82 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             pprOwnShellRead,
           )
       : undefined;
+  // Next.js stores a static page only from a render it completes before it
+  // answers (a build or on-demand prerender, which an HTML-limited bot and a
+  // browser trigger alike), so a stored page has its generated metadata in
+  // <head> for everyone. vinext streams the miss a visitor waits on, which puts
+  // dynamic metadata in <body>; storing that document would serve it to bots
+  // until it regenerates, which with `revalidate = false` is never
+  // (cloudflare/vinext#3764). So its document isn't stored: a background render
+  // of the whole document stores the page instead, as a regeneration does.
+  // Only where this process regenerates; an edge-managed adapter revalidates
+  // through the origin itself, so it keeps the streamed document.
+  const withRequest = options.withRequest;
+  const defersStreamedDocumentWrite =
+    options.isProduction &&
+    options.pprRuntime === undefined &&
+    withRequest !== undefined &&
+    isCacheCandidate &&
+    !options.isRscRequest &&
+    options.renderWholeDocument !== true &&
+    !isPrerender &&
+    !isOnDemandRevalidate &&
+    placeGeneratedMetadataInBody &&
+    options.interceptionContext === null &&
+    !options.scriptNonce &&
+    getCdnCacheAdapter().ownsBackgroundRevalidation;
+  const storeWholeDocument = () => {
+    const htmlKey = options.isrHtmlKey(options.cleanPathname);
+    // A static generation reads no request data, so it gets no visitor's
+    // headers, cookies or query.
+    const staticUrl = new URL(options.request.url);
+    staticUrl.search = "";
+    const wholeDocumentOptions = withRequest!({
+      formState: null,
+      isProgressiveActionRender: false,
+      isRscRequest: false,
+      renderWholeDocument: true,
+      request: new Request(staticUrl),
+      scriptNonce: undefined,
+      searchParams: new URLSearchParams(),
+    });
+    options.scheduleBackgroundRegeneration(htmlKey, () =>
+      runAppPageRevalidationContext(
+        {
+          cleanPathname: options.cleanPathname,
+          currentFetchCacheMode: options.fetchCache ?? null,
+          displayPathname: options.displayPathname,
+          draftModeSecret: options.draftModeSecret,
+          dynamicConfig,
+          params: options.params,
+          rootParams: options.rootParams,
+          routePattern: route.pattern,
+          routeSegments: route.routeSegments,
+          setNavigationContext: options.setNavigationContext,
+        },
+        async () => {
+          const response = await dispatchAppPageInner(
+            await withResolvedIntercept(wholeDocumentOptions),
+          );
+          // Its cache writes read their own branches of the render; reading
+          // the response settles the render they come from.
+          await response.arrayBuffer();
+        },
+      ),
+    );
+  };
+  const lifecycleIsrSet: DispatchAppPageOptions<TRoute>["isrSet"] = defersStreamedDocumentWrite
+    ? (key, ...args) => {
+        if (
+          renderedRouteHead.value?.metadataPlacement === "body" &&
+          key === options.isrHtmlKey(options.cleanPathname)
+        ) {
+          storeWholeDocument();
+          return Promise.resolve();
+        }
+        return options.isrSet(key, ...args);
+      }
+    : options.isrSet;
   const lifecycleOptions: Parameters<typeof renderAppPageLifecycle>[0] = {
     basePath: options.basePath,
     bypassInterceptionContextCache: options.bypassInterceptionContextCache,
@@ -2850,7 +3004,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     isrDebug: options.isrDebug,
     isrHtmlKey: options.isrHtmlKey,
     isrRscKey: options.isrRscKey,
-    isrSet: options.isrSet,
+    isrSet: lifecycleIsrSet,
     interceptionContext: options.interceptionContext,
     interceptionId,
     expireSeconds: options.expireSeconds,

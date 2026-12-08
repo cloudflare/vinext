@@ -277,6 +277,13 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // The emitted entry may live below its server root (for example
   // entries/app.js). Keep adjacent build metadata rooted at the configured
   // RSC output while resolving an explicit external entry from its own folder.
+  // The client build the local prerender server reads client manifests and
+  // stylesheets from. A host can move it out of <outDir>/client: Nitro writes
+  // it to its public directory (.output/public).
+  const clientDir = path.resolve(
+    root,
+    options.routeRootConfig?.clientOutDir ?? path.join(buildOutDir, "client"),
+  );
   const relativeEntryPath = path.relative(configuredRscServerDir, rscBundlePath);
   const serverDir =
     !relativeEntryPath.startsWith("../") && !path.isAbsolute(relativeEntryPath)
@@ -359,6 +366,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
       sharedProdServer = await startPrerenderProdServer(buildOutDir, {
         rscEntryPath: rscBundlePath,
         serverDir,
+        clientDir,
       });
 
       // Read the prerender secret from vinext-server.json so it can be passed
@@ -383,6 +391,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         rscBundlePath,
         serverDir,
         buildOutDir,
+        clientDir,
         // For hybrid builds pass the shared prod server via internal field.
         // prerenderApp will use it instead of starting its own.
         ...(sharedProdServer ? { _prodServer: sharedProdServer } : {}),
@@ -414,6 +423,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         skipManifest: true,
         config,
         concurrency: options.concurrency,
+        clientDir,
         // For hybrid builds pass the shared prod server; for single-router builds
         // fall back to the pages bundle path so prerenderPages starts its own.
         ...(sharedProdServer

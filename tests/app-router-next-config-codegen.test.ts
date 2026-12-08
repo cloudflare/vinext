@@ -232,6 +232,10 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     });
 
     expect(code).toContain('export const __crossOrigin = "use-credentials";');
+    // The server font stylesheets link with it too, in route and boundary renders.
+    expect(code).toContain('const __fontCrossOrigin = {"crossOrigin":"use-credentials"};');
+    expect(code).toContain("{ styles, preloads, links, stylesheets, ...__fontCrossOrigin }");
+    expect(code).toContain("fontCrossOrigin: __fontCrossOrigin.crossOrigin,");
   });
 
   it("includes config pattern matching function for regex patterns", () => {

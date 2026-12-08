@@ -49,6 +49,7 @@ import {
   Children,
   HttpAccessFallbackSlot,
   ParallelSlot,
+  SegmentKeyBoundary,
   Slot,
 } from "vinext/shims/slot";
 import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
@@ -541,6 +542,11 @@ type BuildAppPageElementsOptions<
    * the layouts render, as Next.js renders them with isRoutePPREnabled.
    */
   routeTreeOnlyPrefetchShell?: boolean;
+  /**
+   * The route params whose values decide whether the route exists (see
+   * `AppElementsWire.keys.closedParamNames`), advertised in the payload.
+   */
+  closedParamNames?: readonly string[];
   renderMode?: AppRscRenderMode;
   /**
    * The interception source the render shows the whole intercepting route
@@ -1664,6 +1670,7 @@ export function buildAppPageElements<
     resolveAppPageTemplateStateKey(routeSegments, treePosition, options.matchedParams);
   const metadataEntries = AppElementsWire.createMetadataEntries({
     bfcacheSegmentIdentities: segmentPlan.bfcacheSegmentIdentities,
+    closedParamNames: options.closedParamNames,
     interception,
     interceptionContext,
     layoutIds: layoutEntries.map((entry) => entry.id),
@@ -1837,9 +1844,11 @@ export function buildAppPageElements<
     ? renderElementWithMetadataOutlet(streamingMetadataOutlet)
     : options.element;
   const pageElement = PageLoadingComponent ? (
-    <Suspense key={routeResetKey} fallback={<PageLoadingComponent />}>
-      {isPrefetchLoadingShell ? null : pageContent}
-    </Suspense>
+    <SegmentKeyBoundary segmentKey={routeResetKey}>
+      <Suspense fallback={<PageLoadingComponent />}>
+        {isPrefetchLoadingShell ? null : pageContent}
+      </Suspense>
+    </SegmentKeyBoundary>
   ) : (
     pageContent
   );
@@ -1966,12 +1975,9 @@ export function buildAppPageElements<
     ) {
       const AncestorLoadingComponent = ancestorLoadingComponent;
       layoutElement = (
-        <Suspense
-          key={resolveLoadingResetKey(ancestorLoadingEntry.treePosition)}
-          fallback={<AncestorLoadingComponent />}
-        >
-          {layoutElement}
-        </Suspense>
+        <SegmentKeyBoundary segmentKey={resolveLoadingResetKey(ancestorLoadingEntry.treePosition)}>
+          <Suspense fallback={<AncestorLoadingComponent />}>{layoutElement}</Suspense>
+        </SegmentKeyBoundary>
       );
     }
     elements[layoutEntry.id] = renderAfterAppDependencies(layoutElement, [
@@ -2206,11 +2212,11 @@ export function buildAppPageElements<
         // siblings reset page-local client state while the surrounding slot
         // layouts keep their state, matching Next.js segment ownership.
         slotElement = (
-          <Fragment key={slotResetKey}>
+          <SegmentKeyBoundary segmentKey={slotResetKey}>
             {slotElement}
             {slotOverride?.metadataOutlet}
             {slotMetadataOutlet}
-          </Fragment>
+          </SegmentKeyBoundary>
         );
       } else if (slotOverride?.metadataOutlet) {
         // Next.js renders a MetadataOutlet beside a `__DEFAULT__` segment's
@@ -2335,9 +2341,9 @@ export function buildAppPageElements<
           slotParams,
         );
         slotElement = (
-          <Suspense key={loadingResetKey || slotResetKey} fallback={<LoadingComponent />}>
-            {slotElement}
-          </Suspense>
+          <SegmentKeyBoundary segmentKey={loadingResetKey || slotResetKey}>
+            <Suspense fallback={<LoadingComponent />}>{slotElement}</Suspense>
+          </SegmentKeyBoundary>
         );
       }
 
@@ -2517,9 +2523,9 @@ export function buildAppPageElements<
           ? resolveLoadingResetKey(ownerLoadingEntry.treePosition)
           : resolveRouteSegmentResetKey(ownerLoadingEntry.treePosition);
       slotElement = (
-        <Suspense key={ownerResetKey || slotResetKey} fallback={<OwnerLoadingComponent />}>
-          {slotElement}
-        </Suspense>
+        <SegmentKeyBoundary segmentKey={ownerResetKey || slotResetKey}>
+          <Suspense fallback={<OwnerLoadingComponent />}>{slotElement}</Suspense>
+        </SegmentKeyBoundary>
       );
     }
 
@@ -2609,12 +2615,11 @@ export function buildAppPageElements<
       // Dynamic param changes reset the pending boundary, while search-only changes
       // preserve it.
       routeChildren = (
-        <Suspense
-          key={routeResetKey}
-          fallback={keepsRouteFallbacks ? null : <RouteLoadingComponent />}
-        >
-          {routeChildren}
-        </Suspense>
+        <SegmentKeyBoundary segmentKey={routeResetKey}>
+          <Suspense fallback={keepsRouteFallbacks ? null : <RouteLoadingComponent />}>
+            {routeChildren}
+          </Suspense>
+        </SegmentKeyBoundary>
       );
     }
 
@@ -2876,14 +2881,15 @@ export function buildAppPageElements<
       if (segmentLoadingComponent) {
         const SegmentLoadingComponent = segmentLoadingComponent;
         segmentChildren = (
-          <Suspense
-            key={resolveLoadingResetKey(treePosition)}
-            fallback={
-              isRetainedSourceTreePosition(treePosition) ? null : <SegmentLoadingComponent />
-            }
-          >
-            {segmentChildren}
-          </Suspense>
+          <SegmentKeyBoundary segmentKey={resolveLoadingResetKey(treePosition)}>
+            <Suspense
+              fallback={
+                isRetainedSourceTreePosition(treePosition) ? null : <SegmentLoadingComponent />
+              }
+            >
+              {segmentChildren}
+            </Suspense>
+          </SegmentKeyBoundary>
         );
       }
     }
@@ -2950,16 +2956,13 @@ export function buildAppPageElements<
         templateEntry.treePosition,
         options.matchedParams,
       );
-      segmentChildren = (
-        <Slot
-          id={templateEntry.id}
-          key={
-            String(process.env.__NEXT_CACHE_COMPONENTS) === "true" ? undefined : templateStateKey
-          }
-        >
-          {segmentChildren}
-        </Slot>
-      );
+      const templateSlot = <Slot id={templateEntry.id}>{segmentChildren}</Slot>;
+      segmentChildren =
+        String(process.env.__NEXT_CACHE_COMPONENTS) === "true" ? (
+          templateSlot
+        ) : (
+          <SegmentKeyBoundary segmentKey={templateStateKey}>{templateSlot}</SegmentKeyBoundary>
+        );
     }
 
     const layoutHasElement =

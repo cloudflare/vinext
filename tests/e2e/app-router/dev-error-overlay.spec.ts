@@ -646,9 +646,11 @@ test.describe("Dev error overlay", () => {
     // FIXME(#1811): flaky — after writing the clean file back, the build-error
     // overlay intermittently stays visible past the 10s timeout in CI.
     // https://github.com/cloudflare/vinext/issues/1811
-    test.fixme("server component HMR surfaces Vite build errors after a clean load", async ({
+    test("server component HMR surfaces Vite build errors after a clean load", async ({
       page,
     }) => {
+      page.on("console", (m) => console.log("[K2DBG page]", m.type(), m.text().slice(0, 300))); // K2DBG
+      page.on("request", (r) => { if (r.url().includes("dev-overlay-hmr-toggle")) console.log("[K2DBG req]", Date.now(), r.url()); }); // K2DBG
       // Next.js dev redbox labels build-time failures as "Build Error":
       // https://github.com/vercel/next.js/blob/canary/test/e2e/swc-plugins/index.test.ts
       await page.goto(`${BASE}/dev-overlay-hmr-toggle`);

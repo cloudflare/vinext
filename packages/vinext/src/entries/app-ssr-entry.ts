@@ -14,12 +14,27 @@ import { SSR_REACT_DOM_SERVER_EXPORT } from "../plugins/rsc-react-dom-server.js"
  *
  * `nitroPublicFilesEntry` wraps the default export for Nitro, so a public file
  * the router resolves is served by Nitro's static handler.
+ *
+ * `nitroPrerenderSeedEntry` wraps it so the memory cache holds the build's
+ * prerendered routes before Nitro's first request, as `vinext start` seeds it
+ * at startup (server/nitro-prerender-seed.ts).
  */
 export function generateSsrEntry(
   hasPagesDir = false,
   nitroPublicFilesEntry: string | null = null,
+  nitroPrerenderSeedEntry: string | null = null,
 ): string {
   const entryPath = resolveRuntimeEntryModule("app-ssr-entry");
+  // The default export Nitro dispatches requests to, wrapped from the inside out.
+  let defaultExport = "ssrEntry";
+  if (nitroPublicFilesEntry) {
+    // The image endpoint reads the RSC entry's image and asset config.
+    defaultExport = `withNitroPublicFiles(${defaultExport}, () => import.meta.viteRsc.loadModule("rsc", "index"))`;
+  }
+  if (nitroPrerenderSeedEntry) {
+    // The RSC entry seeds with its own cache keys, as prod-server.ts calls it.
+    defaultExport = `withNitroPrerenderSeed(${defaultExport}, async (serverDir) => (await import.meta.viteRsc.loadModule("rsc", "index")).seedMemoryCacheFromPrerender(serverDir))`;
+  }
 
   return `
 export * from ${JSON.stringify(entryPath)};
@@ -29,12 +44,12 @@ export * from ${JSON.stringify(entryPath)};
 // an app that never renders with it doesn't load it.
 export const ${SSR_REACT_DOM_SERVER_EXPORT} = () => import("react-dom/server.edge");
 ${
-  nitroPublicFilesEntry
+  defaultExport !== "ssrEntry"
     ? `
 import ssrEntry from ${JSON.stringify(entryPath)};
-import { withNitroPublicFiles } from ${JSON.stringify(nitroPublicFilesEntry)};
-// The image endpoint reads the RSC entry's image and asset config.
-export default withNitroPublicFiles(ssrEntry, () => import.meta.viteRsc.loadModule("rsc", "index"));
+${nitroPublicFilesEntry ? `import { withNitroPublicFiles } from ${JSON.stringify(nitroPublicFilesEntry)};` : ""}
+${nitroPrerenderSeedEntry ? `import { withNitroPrerenderSeed } from ${JSON.stringify(nitroPrerenderSeedEntry)};` : ""}
+export default ${defaultExport};
 `
     : `export { default } from ${JSON.stringify(entryPath)};`
 }

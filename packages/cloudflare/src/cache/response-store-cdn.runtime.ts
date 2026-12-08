@@ -8,6 +8,7 @@ import type {
 import createCloudflareCdnCacheAdapter from "./cdn-adapter.runtime.js";
 import {
   captureResponseStoreAppPageDocument,
+  captureResponseStoreFailedRender,
   captureResponseStoreRscData,
   deferResponseStoreAdmission,
   deferResponseStoreNotModified,
@@ -55,6 +56,9 @@ class ResponseStoreCdnCacheAdapter implements CdnCacheAdapter {
   }
   deferNotModifiedResponse(): boolean {
     return deferResponseStoreNotModified();
+  }
+  captureFailedRender(): void {
+    captureResponseStoreFailedRender();
   }
   async revalidateTag(): Promise<void> {
     // The unified data adapter invalidates both response and data entries in

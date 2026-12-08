@@ -1223,6 +1223,41 @@ export function isAppPageStaticParamsOnly(
 }
 
 /**
+ * The route params a payload advertises as closed: their values decide
+ * whether the route exists, even when no segment reads them. Next.js marks
+ * every param of a route its build gives `fallback: false` with
+ * `PrefetchHint.IsClosedParam` (vercel/next.js#98889), and every param a
+ * `not-found` param matching closes. The client then never predicts the route
+ * for another value of one of them, and asks the server, which 404s it.
+ *
+ * A `dynamicParams = false` route closes its params where the dynamic params
+ * check enforces them: not on the edge runtime, and not for a production
+ * `force-dynamic` or `revalidate = 0` route, which Next.js never prerenders
+ * (see `checkAppPageRouteDynamicParams`).
+ */
+export function resolveAppPageClosedParamNames(options: {
+  dynamicConfig?: string;
+  dynamicParamsConfig?: boolean;
+  isProduction: boolean;
+  isStaticGenerationEdgeRuntime?: boolean;
+  /** The params a resolved `not-found` param matching closes. */
+  paramMatchingClosedNames?: readonly string[];
+  revalidateSeconds?: number | null;
+  routeParamNames: readonly string[];
+}): readonly string[] {
+  const closesEveryParam =
+    options.dynamicParamsConfig === false &&
+    options.isStaticGenerationEdgeRuntime !== true &&
+    !(
+      options.isProduction &&
+      (options.dynamicConfig === "force-dynamic" || options.revalidateSeconds === 0)
+    );
+  if (closesEveryParam) return options.routeParamNames;
+  const matchingClosed = new Set(options.paramMatchingClosedNames ?? []);
+  return options.routeParamNames.filter((name) => matchingClosed.has(name));
+}
+
+/**
  * Next.js rejects a `dynamicParams = false` miss while routing, before any of
  * the route's segments render: it serves `/_not-found` instead. It does so
  * only where it prerenders the route's paths (see

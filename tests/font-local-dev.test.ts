@@ -121,14 +121,20 @@ describe("next/font/local extracted @font-face CSS in dev", () => {
     };
   }
 
-  async function expectExtractedFontFace(baseUrl: string) {
+  async function expectExtractedFontFace(baseUrl: string, router: "app" | "pages") {
     const html = await (await fetch(`${baseUrl}/`)).text();
     const inline = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]);
     expect(inline.join("\n")).not.toContain("@font-face");
-    expect(inline.join("\n")).toContain("'roboto', 'roboto Fallback', sans-serif");
-    const href = /<link[^>]*rel="stylesheet"[^>]*href="([^"]*__vinext_local_font_[^"]+)"/.exec(
-      html,
-    )?.[1];
+    // A server module's font CSS is a CSS module (plugins/font-css.ts): its
+    // class rule ships in the stylesheet too, not in the document (#4975).
+    const classRule = "'roboto', 'roboto Fallback', sans-serif";
+    if (router === "app") expect(inline.join("\n")).not.toContain(classRule);
+    else expect(inline.join("\n")).toContain(classRule);
+    const stylesheetRe =
+      router === "app"
+        ? /<link[^>]*rel="stylesheet"[^>]*href="([^"]*\.__vinext_font\.css[^"]*)"/
+        : /<link[^>]*rel="stylesheet"[^>]*href="([^"]*__vinext_local_font_[^"]+)"/;
+    const href = stylesheetRe.exec(html)?.[1];
     expect(href).toBeDefined();
     const cssUrl = href!.replaceAll("&amp;", "&");
     const css = await (
@@ -136,6 +142,7 @@ describe("next/font/local extracted @font-face CSS in dev", () => {
     ).text();
     expect(css).toContain("font-family: 'roboto'");
     expect(css).toContain("font-family: 'roboto Fallback'");
+    if (router === "app") expect(css).toContain(classRule);
     const fontUrl = /url\(['"]?([^'")]+\.woff2)['"]?\)/.exec(css)?.[1];
     expect(fontUrl).toBeDefined();
     expect((await fetch(`${baseUrl}${fontUrl}`)).status).toBe(200);
@@ -153,7 +160,7 @@ describe("next/font/local extracted @font-face CSS in dev", () => {
       "app",
     );
     try {
-      await expectExtractedFontFace(server.baseUrl);
+      await expectExtractedFontFace(server.baseUrl, "app");
     } finally {
       await server.close();
     }
@@ -168,7 +175,7 @@ describe("next/font/local extracted @font-face CSS in dev", () => {
       "pages",
     );
     try {
-      await expectExtractedFontFace(server.baseUrl);
+      await expectExtractedFontFace(server.baseUrl, "pages");
     } finally {
       await server.close();
     }

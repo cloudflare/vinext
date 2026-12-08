@@ -468,6 +468,26 @@ describe("app elements payload helpers", () => {
     expect(metadata.rootLayoutTreePath).toBe("/(dashboard)");
   });
 
+  it("round-trips closed params and omits an empty list", () => {
+    const closed = AppElementsWire.createMetadataEntries({
+      closedParamNames: ["lang", "slug"],
+      interceptionContext: null,
+      rootLayoutTreePath: "/",
+      routeId: "route:/catalog",
+    });
+    expect(readAppElementsMetadata(closed).closedParamNames).toEqual(["lang", "slug"]);
+
+    // An open route sends no key, so it can't carry a closed sibling's list.
+    const open = AppElementsWire.createMetadataEntries({
+      closedParamNames: [],
+      interceptionContext: null,
+      rootLayoutTreePath: "/",
+      routeId: "route:/catalog",
+    });
+    expect(Object.hasOwn(open, AppElementsWire.keys.closedParamNames)).toBe(false);
+    expect(readAppElementsMetadata(open).closedParamNames).toEqual([]);
+  });
+
   it("defaults missing interception context metadata to null", () => {
     const metadata = readAppElementsMetadata(
       normalizeAppElements({

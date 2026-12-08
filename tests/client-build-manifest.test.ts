@@ -572,6 +572,40 @@ describe("computeClientRuntimeMetadata", () => {
     });
   });
 
+  // The build wrote `?dpl=` into every import between its chunks, so each chunk
+  // URL the server names carries it too, or the browser loads that chunk under
+  // two URLs (#3437). Manifest key-spaces (lazyChunks) stay unversioned.
+  it("versions the chunk URLs it names with the deployment id the client build used", async () => {
+    await fsp.writeFile(
+      path.join(clientDir, ".vite", "manifest.json"),
+      JSON.stringify({
+        ...baseManifest,
+        "routes.js": { file: "_next/static/routes-mno345.js" },
+      }),
+    );
+    await fsp.writeFile(
+      path.join(clientDir, VINEXT_CLIENT_ENTRY_MANIFEST),
+      JSON.stringify({
+        appBrowserEntry: "_next/static/entry-abc123.js",
+        appRouteManifest: "_next/static/routes-mno345.js",
+        deploymentId: "dpl_123",
+      }),
+    );
+    const result = computeClientRuntimeMetadata({ clientDir, assetBase: "/", assetPrefix: "" });
+
+    expect(result.appRouteManifestModule).toBe("/_next/static/routes-mno345.js?dpl=dpl_123");
+    for (const url of [
+      ...(result.appBootstrapPreinitModules ?? []),
+      ...(result.appBootstrapPreloadModules ?? []),
+    ]) {
+      expect(url).toMatch(/\.js\?dpl=dpl_123$/);
+    }
+    expect(result.dynamicPreloads).toEqual({
+      LazyComponent: ["_next/static/lazy-ghi789.js?dpl=dpl_123", "_next/static/lazy-jkl012.css"],
+    });
+    expect(result.lazyChunks).toEqual(["_next/static/lazy-ghi789.js"]);
+  });
+
   it("collects shared Pages chunks by chunk name for hash-only file names", async () => {
     await fsp.writeFile(
       path.join(clientDir, ".vite", "manifest.json"),

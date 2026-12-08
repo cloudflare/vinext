@@ -54,6 +54,12 @@ type ReadAppRouteHandlerCacheOptions = {
   revalidateSearchParams: URLSearchParams;
   expireSeconds?: number;
   revalidateSeconds: number;
+  /**
+   * The entry's own revalidate replaces `revalidateSeconds` when it is
+   * regenerated: a Cache Components handler has no config, and its build
+   * stored the lifetime of the caches it read.
+   */
+  revalidateFromEntry?: boolean;
   routePattern: string;
   runInRevalidationContext: RouteHandlerRevalidationContextRunner;
   scheduleBackgroundRegeneration: RouteHandlerBackgroundRegenerator;
@@ -109,6 +115,7 @@ export async function readAppRouteHandlerCacheResponse(
 
     if (cached?.isStale && cachedValue) {
       const staleValue = cachedValue;
+      const entryRevalidate = cached.value.cacheControl?.revalidate;
       const revalidateSearchParams = new URLSearchParams(options.revalidateSearchParams);
 
       options.scheduleBackgroundRegeneration(routeKey, () =>
@@ -177,14 +184,15 @@ export async function readAppRouteHandlerCacheResponse(
             stripAppRouteHandlerRouteMissMarker(completed.response),
             response.headers.get("Cache-Control") ?? undefined,
           );
+          const revalidateSeconds =
+            options.revalidateFromEntry && typeof entryRevalidate === "number"
+              ? entryRevalidate
+              : options.revalidateSeconds;
           await options.isrSet(routeKey, routeCacheValue, {
             cacheControl: isrCacheControl(
-              options.revalidateSeconds === Infinity ? false : options.revalidateSeconds,
+              revalidateSeconds === Infinity ? false : revalidateSeconds,
               {
-                expireSeconds: resolveRouteExpireSeconds(
-                  options.revalidateSeconds,
-                  options.expireSeconds,
-                ),
+                expireSeconds: resolveRouteExpireSeconds(revalidateSeconds, options.expireSeconds),
               },
             ),
             tags: routeTags,

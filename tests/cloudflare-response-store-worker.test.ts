@@ -5,6 +5,7 @@ import {
 } from "../packages/cloudflare/src/cache/response-store-adapter.worker.js";
 import createResponseStoreDataCacheAdapter, {
   captureResponseStoreAppPageDocument,
+  captureResponseStoreFailedRender,
   captureResponseStoreRscData,
   deferResponseStoreAdmission,
 } from "../packages/cloudflare/src/cache/response-store-data.runtime.js";
@@ -2104,10 +2105,7 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
 
   // Next.js's response cache buffers an App page it stores into the string it
   // sends, so a MISS carries the page's ETag and answers a matching request
-  // with a 304 (server/response-cache/utils.ts, server/send-payload.ts). A
-  // filled MISS is sent once stored, with its ETag. An admitted MISS streams
-  // under the pending no-store policy, which no browser keeps to revalidate,
-  // so only a conditional one waits for admission and gets its ETag.
+  // with a 304 (server/response-cache/utils.ts, server/send-payload.ts).
   it.each([
     ["admitted", true],
     ["filled", false],
@@ -2128,7 +2126,7 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     const missContext = context();
     const miss = await handler.fetch(new Request("https://example.com/a"), {} as never, missContext);
     expect(miss.headers.get("X-Vinext-Cache")).toBe("MISS");
-    expect(miss.headers.get("ETag")).toBe(admitted ? null : etag);
+    expect(miss.headers.get("ETag")).toBe(etag);
     expect(await miss.text()).toBe("page");
     await Promise.all(missContext.waitUntil.mock.calls.map(([promise]) => promise));
 
@@ -2147,6 +2145,33 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     expect(conditionalMiss.headers.get("X-Vinext-Cache")).toBe("MISS");
     expect(conditionalMiss.status).toBe(304);
     expect(conditionalMiss.headers.get("ETag")).toBe(etag);
+  });
+
+  // Next.js sends the string it stored, so a MISS and the HIT after it carry
+  // the same ETag: admission strips this request's client trace metadata, and
+  // the MISS sends the admitted body.
+  it("sends an admitted App page MISS as the body it stores", async () => {
+    dispatchWithIdentity(false);
+    stages.response.mockImplementation(async () => {
+      const response = new Response("page<meta trace>", {
+        headers: { "Cache-Control": "public, max-age=60" },
+      });
+      return (
+        deferResponseStoreAdmission(response, async (completed) => {
+          await completed.arrayBuffer();
+          return new Response("page", { headers: { "Cache-Control": "public, max-age=60" } });
+        }) ?? response
+      );
+    });
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const ctx = context();
+
+    const miss = await handler.fetch(new Request("https://example.com/page"), {} as never, ctx);
+    expect(await miss.text()).toBe("page");
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+    expect(miss.headers.get("ETag")).toBe(generateETag("page"));
+    expect([...entries.values()][0]?.headers.get("ETag")).toBe(generateETag("page"));
   });
 
   it("answers a conditional App page MISS with a 304 after admission", async () => {
@@ -2208,6 +2233,76 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     expect(response.headers.has("ETag")).toBe(false);
     expect(await response.text()).toBe("page");
     expect(store.put).not.toHaveBeenCalled();
+  });
+
+  // Next.js answers a prerender whose render reported an error with a 500 it
+  // never stores (build/templates/app-page-runtime.ts, `'error' in
+  // cacheEntry`). Admission answers it so and tells the adapter, which sends
+  // that 500 rather than the streamed page.
+  it.each([
+    ["document", {}, "<html>error.tsx</html>"],
+    ["RSC payload", { isRscRequest: true }, ""],
+  ])(
+    "sends the 500 admission answers an App page %s whose render reported an error with",
+    async (_name, overrides, body) => {
+      dispatchWithIdentity(false, overrides);
+      stages.response.mockImplementation(async () => {
+        const response = new Response("<html>error.tsx</html>", {
+          headers: { "Cache-Control": "public, max-age=60" },
+        });
+        return (
+          deferResponseStoreAdmission(response, async (completed) => {
+            await completed.arrayBuffer();
+            captureResponseStoreFailedRender();
+            return new Response(body || null, {
+              headers: { "Cache-Control": "private, no-cache, no-store, max-age=0, must-revalidate" },
+              status: 500,
+            });
+          }) ?? response
+        );
+      });
+      const { store } = createMemoryStore();
+      const ctx = context();
+
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/page"),
+        {} as never,
+        ctx,
+      );
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+
+      expect(response.status).toBe(500);
+      expect(response.headers.has("X-Vinext-Cache")).toBe(false);
+      expect(response.headers.has("ETag")).toBe(false);
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(await response.text()).toBe(body);
+      expect(store.put).not.toHaveBeenCalled();
+    },
+  );
+
+  // Next.js stores an RSC MISS before it sends it, as the stored payload with
+  // the entry's policy and no ETag.
+  it("sends an admitted App page RSC MISS with its admitted policy", async () => {
+    dispatchWithIdentity(false, { isRscRequest: true });
+    stages.response.mockImplementation(async () => {
+      const response = new Response("rsc", { headers: { "Cache-Control": "public, max-age=60" } });
+      return deferResponseStoreAdmission(response, async (completed) => completed) ?? response;
+    });
+    const { store } = createMemoryStore();
+    const ctx = context();
+
+    const response = await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/page"),
+      {} as never,
+      ctx,
+    );
+    expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=60");
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe("rsc");
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
   });
 
   it("sends an App page's RSC payload MISS without an ETag", async () => {

@@ -37,6 +37,11 @@ import { getRequestContext } from "../packages/vinext/src/shims/unified-request-
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
 import { captureFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
 import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-response.js";
+import {
+  addPregeneratedConcretePath,
+  addPregeneratedRoute,
+  clearPregeneratedConcretePaths,
+} from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
@@ -6958,8 +6963,14 @@ describe("createAppRscHandler", () => {
       fallback: [{ source: "/elsewhere/:slug", destination: "/products/:slug" }],
     };
 
-    it("answers a route-tree prefetch from the route alone without fallback rewrites", async () => {
-      const isDynamicParamsMiss = vi.fn(async () => true);
+    // Next.js 404s a rejected value's route tree, so client route discovery
+    // never learns /products/[slug] for it. Ported from
+    // test/e2e/app-dir/segment-cache-dynamic-params ("rejects unlisted params
+    // at the routing level"), v16.4.6.
+    it("answers a rejected value's route-tree prefetch with a 404 without fallback rewrites", async () => {
+      const isDynamicParamsMiss = vi.fn(
+        async (_route: TestRoute, params: Record<string, unknown>) => params.slug !== "allowed",
+      );
       const dispatchMatchedPage = vi.fn(async () => new Response("page"));
       const handler = createHandler({
         configHeaders: [],
@@ -6967,21 +6978,55 @@ describe("createAppRscHandler", () => {
         isDynamicParamsMiss,
         matchRoute,
       });
-      const headers = createRscRequestHeaders();
-      headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
-      headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
-      const url = await createRscRequestUrl("/docs/products/rejected", headers);
+      async function treeRequest(pathname: string): Promise<Request> {
+        const headers = createRscRequestHeaders();
+        headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+        headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
+        const url = await createRscRequestUrl(pathname, headers);
+        return new Request(`https://example.test${url}`, { headers });
+      }
 
-      const tree = await handler(new Request(`https://example.test${url}`, { headers }), null);
+      const rejected = await handler(await treeRequest("/products/rejected"), null);
+      expect(rejected.status).toBe(404);
 
-      // The tree names the route's segments, not the param or anything the
-      // route renders for it. The prefetch of the content gets the 404.
-      expect(tree.status).toBe(200);
-      const body = await tree.text();
+      const allowed = await handler(await treeRequest("/products/allowed"), null);
+      expect(allowed.status).toBe(200);
+      const body = await allowed.text();
       expect(body).toContain('"tree"');
-      expect(body).not.toContain("rejected");
-      expect(isDynamicParamsMiss).not.toHaveBeenCalled();
+      // The tree names the route's segments, not the param.
+      expect(body).not.toContain("allowed");
+      expect(isDynamicParamsMiss).toHaveBeenCalledTimes(2);
       expect(dispatchMatchedPage).not.toHaveBeenCalled();
+    });
+
+    it("answers a prerendered path's route-tree prefetch without running the generators", async () => {
+      // A path the build prerendered was generated, so the tree of every
+      // prefetched link to it doesn't run the route's generateStaticParams.
+      addPregeneratedRoute(route.pattern);
+      addPregeneratedConcretePath(route.pattern, "/products/allowed");
+      try {
+        const isDynamicParamsMiss = vi.fn(async () => true);
+        const dispatchMatchedPage = vi.fn(async () => new Response("page"));
+        const handler = createHandler({
+          configHeaders: [],
+          dispatchMatchedPage,
+          isDynamicParamsMiss,
+          matchRoute,
+        });
+        const headers = createRscRequestHeaders();
+        headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+        headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
+        const url = await createRscRequestUrl("/products/allowed", headers);
+
+        const tree = await handler(new Request(`https://example.test${url}`, { headers }), null);
+
+        expect(tree.status).toBe(200);
+        expect(await tree.text()).toContain('"tree"');
+        expect(isDynamicParamsMiss).not.toHaveBeenCalled();
+        expect(dispatchMatchedPage).not.toHaveBeenCalled();
+      } finally {
+        clearPregeneratedConcretePaths();
+      }
     });
 
     it("answers a route-tree prefetch that no fallback rewrite claims with the unmatched route's 404", async () => {

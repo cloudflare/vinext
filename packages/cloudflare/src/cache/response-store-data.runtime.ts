@@ -55,6 +55,8 @@ export type ResponseStoreInvocationCapture = {
   document?: CdnAppPageDocument;
   /** The render matched the request's If-None-Match; the adapter sends the 304. */
   notModified?: boolean;
+  /** Admission answered the render, which reported an error, with a 500. */
+  failedRender?: boolean;
   /**
    * The keys of the page's document and RSC parts, under which a path's own
    * shell is stored when the data cache's read or write names its part.
@@ -138,6 +140,12 @@ export function captureResponseStoreAppPageDocument():
   return (document) => {
     capture.document = document ?? undefined;
   };
+}
+
+/** Admission answered the render with a 500, which the adapter sends. */
+export function captureResponseStoreFailedRender(): void {
+  const capture = invocationStorage.getStore()?.capture;
+  if (capture) capture.failedRender = true;
 }
 
 /** A shared invocation stores the page, so its adapter sends the page's 304. */

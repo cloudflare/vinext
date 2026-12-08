@@ -359,7 +359,10 @@ describe("App Router route tree prefetch", () => {
     );
   });
 
-  it("treats active parallel slot defaults as slot page leaves", async () => {
+  // Next.js's loader tree has no `(__SLOT__)` wrapper for a slot that renders
+  // its default.js: prefetch-inlining.test.ts ("runtime parallel") expects
+  // `@sidebar/"__DEFAULT__"` as the slot's own leaf.
+  it("treats active parallel slot defaults as __DEFAULT__ leaves", async () => {
     const data = await readTree(
       await routeTreeResponse({
         layoutTreePositions: [0, 1],
@@ -377,7 +380,9 @@ describe("App Router route tree prefetch", () => {
       }),
     );
 
-    expect(data.tree.slots?.children?.slots?.sidebar?.slots?.children?.name).toBe("__PAGE__");
+    const sidebar = data.tree.slots?.children?.slots?.sidebar;
+    expect(sidebar?.name).toBe("__DEFAULT__");
+    expect(sidebar?.slots).toBeNull();
   });
 
   it("leaves dynamic segment siblings unknown until segment-local metadata exists", async () => {

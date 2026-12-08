@@ -108,14 +108,15 @@ export function createVaryingStaticShellResolver(
     if (sourceParams === null || !isSameParams(sourceParams, resolvedSource.params)) return null;
     // A complete shell is the page a navigation commits, and its tree keeps
     // the segment values of the path it rendered (`LayoutSegmentProvider`), so
-    // only a URL with the same path, and another query string, reuses it.
-    if (
-      source.staticShell === "complete" &&
+    // only a URL with the same path, and another query string, commits it.
+    // Another path still reuses its content, as Next.js shares a segment
+    // across the params it didn't read (vary-params "caches head segment when
+    // generateMetadata does not access params"): it's that path's prefetch
+    // without a request, shown at once like a partial shell while the
+    // navigation renders the path's own tree.
+    const isOtherPath =
       new URL(source.renderedPathAndSearch, "https://vinext.local").pathname !==
-        stripBasePath(targetPathname, __basePath)
-    ) {
-      return null;
-    }
+      stripBasePath(targetPathname, __basePath);
 
     for (const name of source.varyParams) {
       if (name === "?") {
@@ -140,6 +141,9 @@ export function createVaryingStaticShellResolver(
           ? encodeURIComponent(JSON.stringify(target.params))
           : null,
       renderedPathAndSearch: `${stripBasePath(targetPathname, __basePath)}${target.search}`,
+      ...(source.staticShell === "complete" && isOtherPath
+        ? { staticShell: "partial" as const }
+        : {}),
     };
   };
 }

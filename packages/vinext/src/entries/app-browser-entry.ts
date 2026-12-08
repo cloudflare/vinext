@@ -181,6 +181,38 @@ function hasLoadingBoundary(route: AppRoute, hasSiblingInterceptLoading: boolean
   );
 }
 
+/**
+ * The client router filter's dynamic prefixes for interception routes, which
+ * vinext keeps as metadata rather than as App routes. Next.js converts a
+ * dynamic interception path (`/feed/(.)photo/[id]`) to the route it
+ * intercepts and stores that route's static prefix (`/feed/photo`). An
+ * interception path is dynamic when its intercepting route or its target is.
+ * A static one stays in Next's static filter with its `(.)` marker, which no
+ * URL matches, so it is left out.
+ *
+ * Ported from Next.js: `packages/next/src/lib/create-client-router-filter.ts`.
+ */
+export function toClientRouterFilterInterceptPrefixes(routes: readonly AppRoute[]): string[] {
+  const prefixes = new Set<string>();
+  const isDynamic = (parts: readonly string[]) => parts.some((part) => part.startsWith(":"));
+  for (const route of routes) {
+    const intercepts = [
+      ...route.siblingIntercepts,
+      ...route.parallelSlots.flatMap((slot) => slot.interceptingRoutes),
+    ];
+    for (const intercept of intercepts) {
+      const targetParts = splitPatternParts(intercept.targetPattern);
+      if (!isDynamic(targetParts) && !isDynamic(splitPatternParts(intercept.sourceMatchPattern))) {
+        continue;
+      }
+      const dynamicIndex = targetParts.findIndex((part) => part.startsWith(":"));
+      const prefix = targetParts.slice(0, dynamicIndex === -1 ? undefined : dynamicIndex);
+      if (prefix.length > 0) prefixes.add("/" + prefix.join("/"));
+    }
+  }
+  return [...prefixes];
+}
+
 /** Project an `AppRoute` down to the public `VinextLinkPrefetchRoute` shape. */
 export function toLinkPrefetchRoute(
   route: AppRoute,

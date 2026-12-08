@@ -18,7 +18,8 @@ import vinext from "../packages/vinext/src/index.js";
 //  2. The generated `@font-face` rules must be served as an external,
 //     cacheable stylesheet (like Next.js's extracted CSS chunks), not
 //     inlined into every HTML response as a `<style data-vinext-fonts>`
-//     block.
+//     block. A server component's font CSS is a CSS module of the route
+//     (cloudflare/vinext#4975), so the faces ship in its stylesheet.
 describe("App Router production server next/font/google subsets + external CSS", () => {
   const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/font-google-subsets");
   const outDir = path.resolve(FIXTURE_DIR, "dist");
@@ -70,8 +71,10 @@ describe("App Router production server next/font/google subsets + external CSS",
         return new Response(css, { status: 200, headers: { "content-type": "text/css" } });
       }
       if (url.includes("fonts.gstatic.com")) {
+        // Distinct bytes per file: the font CSS module emits each file as a
+        // Vite asset, and Rollup merges assets of identical content.
         return new Response(
-          new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+          new Uint8Array([0x77, 0x4f, 0x46, 0x32, ...new TextEncoder().encode(url)]),
           { status: 200, headers: { "content-type": "font/woff2" } },
         );
       }
@@ -126,10 +129,12 @@ describe("App Router production server next/font/google subsets + external CSS",
     return map;
   }
 
+  // The root layout is a server component, so its font CSS is a CSS module
+  // the document links (cloudflare/vinext#4975): every `_next/static`
+  // stylesheet of the document, href -> css content.
   async function getFontStylesheets(html: string): Promise<Map<string, string>> {
-    // family stylesheet href -> css content
     const hrefs = [
-      ...html.matchAll(/<link rel="stylesheet"[^>]*href="(\/[^"]*_vinext_fonts\/[^"]+\.css)"/g),
+      ...html.matchAll(/<link rel="stylesheet"[^>]*href="(\/_next\/static\/[^"]+\.css[^"]*)"/g),
     ].map((m) => m[1]);
     const result = new Map<string, string>();
     for (const href of hrefs) {
@@ -154,20 +159,32 @@ describe("App Router production server next/font/google subsets + external CSS",
     // families were preloaded (6 links).
     expect(preloads).toHaveLength(1);
 
-    // The single preloaded file must be Geist's latin file. Map served
-    // file URLs back to subsets via the external stylesheet's comments.
-    const stylesheets = await getFontStylesheets(html);
-    const allCss = [...stylesheets.values()].join("\n");
-    const geistCss = [...stylesheets.values()].find((css) => css.includes("'Geist'"));
-    expect(geistCss).toBeTruthy();
-    const subsetFiles = parseSubsetFiles(geistCss!);
-    expect(subsetFiles.get("latin")).toBe(preloads[0]);
+    // The single preloaded file must be Geist's latin file. Map the cached
+    // file names back to subsets via the cached stylesheet's comments: the
+    // served CSS module can be minified, which drops them.
+    const fontsCacheDir = path.join(cacheDir, "fonts");
+    const geistDir = fs
+      .readdirSync(fontsCacheDir)
+      .find((entry) => entry.startsWith("geist-") && !entry.startsWith("geist-mono-"));
+    expect(geistDir).toBeTruthy();
+    const cachedCssFile = fs
+      .readdirSync(path.join(fontsCacheDir, geistDir!))
+      .find((entry) => entry.startsWith("style-") && entry.endsWith(".css"));
+    expect(cachedCssFile).toBeTruthy();
+    const cachedSubsetFiles = parseSubsetFiles(
+      fs.readFileSync(path.join(fontsCacheDir, geistDir!, cachedCssFile!), "utf8"),
+    );
+    const latinStem = path.basename(cachedSubsetFiles.get("latin")!, ".woff2");
+    expect(preloads[0]).toMatch(new RegExp(`^/_next/static/media/${latinStem}\\.[^/]+\\.woff2$`));
 
     // All subsets must still be present in the stylesheet (unicode-range
     // lets the browser pick) — filtering applies to preloads only.
-    expect(allCss).toContain("/* cyrillic */");
-    expect(allCss).toContain("/* latin-ext */");
-    expect(allCss).toContain("/* latin */");
+    const stylesheets = await getFontStylesheets(html);
+    const allCss = [...stylesheets.values()].join("\n");
+    for (const subset of ["cyrillic", "latin-ext", "latin"]) {
+      const stem = path.basename(cachedSubsetFiles.get(subset)!, ".woff2");
+      expect(allCss, subset).toContain(`/_next/static/media/${stem}.`);
+    }
   });
 
   it("only includes requested-subset files in the HTTP Link header", async () => {
@@ -177,7 +194,7 @@ describe("App Router production server next/font/google subsets + external CSS",
       .split(",")
       .filter((part) => part.includes("rel=preload") && part.includes("as=font"));
     expect(fontLinks).toHaveLength(1);
-    expect(fontLinks[0]).toContain("/_vinext_fonts/");
+    expect(fontLinks[0]).toContain("/_next/static/media/geist-");
   });
 
   it("serves @font-face rules from an external cacheable stylesheet, not inline HTML", async () => {
@@ -189,7 +206,7 @@ describe("App Router production server next/font/google subsets + external CSS",
     expect(stylesheets.size).toBeGreaterThanOrEqual(1);
     const allCss = [...stylesheets.values()].join("\n");
     expect(allCss).toContain("@font-face");
-    expect(allCss).toMatch(/url\(\/_next\/static\/_vinext_fonts\/[^)]+\.woff2\)/);
+    expect(allCss).toMatch(/url\(\/_next\/static\/media\/geist-[^)]+\.woff2\)/);
     expect(allCss).not.toContain(FIXTURE_DIR);
 
     // …and the stylesheet must be cacheable.
@@ -198,14 +215,9 @@ describe("App Router production server next/font/google subsets + external CSS",
     expect(cssRes.headers.get("content-type")).toContain("text/css");
     expect(cssRes.headers.get("cache-control")).toContain("immutable");
 
-    // No self-hosted @font-face src urls may remain inline in the HTML.
-    // (The small class/variable/fallback rules may stay inline; the
-    // fallback @font-face uses `src: local(...)`, never `url(...)`.)
-    const inlineStyles = [
-      ...html.matchAll(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/g),
-    ].map((m) => m[1]);
-    for (const style of inlineStyles) {
-      expect(style).not.toContain("url(");
-    }
+    // No font rule may remain inline in the HTML: the faces, the fallback
+    // faces and the class and variable rules all ship in the CSS module.
+    expect(html).not.toContain("@font-face");
+    expect(html).not.toContain("<style data-vinext-fonts");
   });
 });

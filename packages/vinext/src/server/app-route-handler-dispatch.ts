@@ -44,6 +44,7 @@ import { readAppRouteHandlerCacheResponse } from "./app-route-handler-cache.js";
 import {
   applyDraftModeCachePolicy,
   executeAppRouteHandler,
+  runAppRouteHandler,
   type AppRouteDebugLogger,
   type AppRouteHandlerFunction,
   type AppRouteParams,
@@ -73,6 +74,12 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { traceResponseStart } from "./response-start-tracing.js";
+import { prerenderAppRouteHandler } from "./app-route-handler-prerender.js";
+import {
+  getRenderedConcreteUrlPathsForRoute,
+  normalizePregeneratedPathname,
+} from "./pregenerated-concrete-paths.js";
+import { logRequestError } from "./request-error-log.js";
 
 type AppRouteHandlerDispatchRoute = {
   pattern: string;
@@ -400,6 +407,65 @@ async function dispatchAppRouteHandlerImpl(
   }
 
   const resolvedHandlerFn = isAppRouteHandlerFunction(handlerFn) ? handlerFn : undefined;
+  const isCacheComponents = String(process.env.__NEXT_CACHE_COMPONENTS) === "true";
+
+  // `next build` runs every GET Route Handler through its static generation
+  // (export/routes/app-route.ts). The build's prerender server answers the
+  // harness's request for one with the body to store, or a dynamic marker.
+  if (process.env.VINEXT_PRERENDER === "1" && method === "GET") {
+    const unlistedResponse = await rejectUnlistedParams();
+    if (unlistedResponse) return unlistedResponse;
+    const previousHeadersPhase = setHeadersAccessPhase("route-handler");
+    try {
+      return await prerenderAppRouteHandler({
+        cacheComponents: isCacheComponents,
+        handler,
+        hasHandlerFn: resolvedHandlerFn !== undefined,
+        routePattern: route.pattern,
+        run: () =>
+          runAppRouteHandler({
+            basePath: options.basePath,
+            consumeDynamicUsage,
+            draftModeSecret: options.draftModeSecret,
+            dynamicConfig: handler.dynamic,
+            handlerFn: resolvedHandlerFn!,
+            i18n: options.i18n,
+            trailingSlash: options.trailingSlash,
+            skipTrailingSlashRedirect: options.skipTrailingSlashRedirect,
+            markDynamicUsage,
+            middlewareRequestHeaders: options.middlewareRequestHeaders,
+            params: options.params === null ? null : makeThenableParams(options.params),
+            request: options.request,
+            routePattern: route.pattern,
+            setHeadersAccessPhase,
+          }),
+        consumeDynamicUsage,
+        getCollectedFetchTags,
+        reportError(error) {
+          logRequestError(`[vinext] Error prerendering route handler ${route.pattern}:`, error);
+        },
+      });
+    } finally {
+      getAndClearPendingCookies();
+      setHeadersAccessPhase(previousHeadersPhase);
+      options.clearRequestContext();
+    }
+  }
+
+  // Under Cache Components a Route Handler prerenders without any config, so
+  // one the build stored is served from its entry, as Next.js serves a route
+  // its prerender manifest lists. The entry carries its own lifetime.
+  const isPrerenderedCacheComponentsRoute =
+    isCacheComponents &&
+    revalidateSeconds === null &&
+    !hasNonStaticAppRouteHandlerMethods(handler) &&
+    handler.dynamic !== "force-dynamic" &&
+    getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(
+      normalizePregeneratedPathname(options.cleanPathname),
+    ) === true;
+  const storedRevalidateSeconds = isPrerenderedCacheComponentsRoute
+    ? Infinity
+    : revalidateSeconds;
   const isOnDemandRevalidate = isOnDemandRevalidateRequest(
     options.request.headers.get(PRERENDER_REVALIDATE_HEADER),
   );
@@ -408,7 +474,7 @@ async function dispatchAppRouteHandlerImpl(
   // that.
   const isStoredRoute =
     options.bypassSharedCache !== true &&
-    revalidateSeconds !== null &&
+    storedRevalidateSeconds !== null &&
     !getRouteCacheabilityDynamicReason() &&
     shouldReadAppRouteHandlerCache({
       dynamicConfig: handler.dynamic,
@@ -418,12 +484,12 @@ async function dispatchAppRouteHandlerImpl(
       isDraftMode: isDraftMode || hasDraftModeTransition,
       isProduction,
       method,
-      revalidateSeconds,
+      revalidateSeconds: storedRevalidateSeconds,
     });
   const shouldReadRouteCache = isStoredRoute && !isOnDemandRevalidate;
   const revalidateReason = isOnDemandRevalidate
     ? "on-demand"
-    : shouldReadRouteCache && revalidateSeconds !== Infinity
+    : shouldReadRouteCache && storedRevalidateSeconds !== Infinity
       ? "stale"
       : undefined;
 
@@ -461,7 +527,8 @@ async function dispatchAppRouteHandlerImpl(
       requestUrl: options.request.url,
       revalidateSearchParams: options.searchParams,
       expireSeconds: options.expireSeconds,
-      revalidateSeconds,
+      revalidateSeconds: storedRevalidateSeconds,
+      revalidateFromEntry: isPrerenderedCacheComponentsRoute,
       routePattern: route.pattern,
       runInRevalidationContext(renderFn) {
         return runInRouteHandlerRevalidationContext(

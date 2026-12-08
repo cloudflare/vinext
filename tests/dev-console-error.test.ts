@@ -63,4 +63,23 @@ describe("console.error in the dev overlay (#2705)", () => {
     reportToOverlay(overlayError("third warning", "console"), { expand: false });
     expect(getOverlaySnapshot().minimized).toBe(true);
   });
+
+  it("lists an error reported both to the console and as thrown once", () => {
+    // Like Next.js's mergeErrorEvent: a replayed server log of the error the
+    // payload throws, or a logged error that is then thrown.
+    const logged = { ...overlayError("boom", "console"), dedupeKey: "Error: boom\nat a" };
+    const consoleId = reportToOverlay(logged, { expand: false });
+    const thrownId = reportToOverlay({
+      ...overlayError("boom", "caught"),
+      dedupeKey: "Error: boom\nat a",
+    });
+    expect(thrownId).toBe(consoleId);
+    expect(getOverlaySnapshot().errors).toHaveLength(1);
+    expect(getOverlaySnapshot()).toMatchObject({ index: 0, minimized: false });
+    expect(getOverlaySnapshot().errors[0]?.source).toBe("caught");
+
+    // A later console report of a listed error adds nothing.
+    expect(reportToOverlay(logged, { expand: false })).toBe(consoleId);
+    expect(getOverlaySnapshot().errors).toHaveLength(1);
+  });
 });

@@ -55,6 +55,7 @@ import {
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_PAGES_NOT_FOUND_HEADER,
@@ -156,7 +157,10 @@ import { openForwardedMiddlewareContext } from "./forwarded-middleware-context.j
 import type { PagesRouteDataKind } from "./pages-route-data-kind.js";
 import { hasPagesPreviewCookie } from "./pages-response-stage.js";
 import { isInterceptionMatchedUrlPath, normalizePath } from "./normalize-path.js";
-import { getRenderedConcreteUrlPathsForRoute } from "./pregenerated-concrete-paths.js";
+import {
+  getRenderedConcreteUrlPathsForRoute,
+  normalizePregeneratedPathname,
+} from "./pregenerated-concrete-paths.js";
 import { getScriptNonceFromHeaderSources } from "./csp.js";
 import { buildPageCacheTags } from "./implicit-tags.js";
 import { parseNextHttpErrorDigest } from "./next-error-digest.js";
@@ -1869,10 +1873,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             cache === "shared" &&
             props.kind === "app-page" &&
             responseStagePolicy !== null &&
-            dispatchRequest.headers.has(VINEXT_MOUNTED_LAYOUTS_HEADER)
+            (dispatchRequest.headers.has(VINEXT_MOUNTED_LAYOUTS_HEADER) ||
+              dispatchRequest.headers.has(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER))
           ) {
             const headers = new Headers(dispatchRequest.headers);
             headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+            headers.delete(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER);
             dispatchRequest = cloneRequestWithHeaders(dispatchRequest, headers);
           }
           let dispatchProps = props;
@@ -3919,14 +3925,19 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       ? prepareRouteModule(route, getResolvedSearchParams)
       : getResolvedSearchParams();
     // Next.js rejects a dynamicParams = false miss while routing, outside draft
-    // mode, so a fallback rewrite can claim the URL's route tree. Without one
-    // that could, vinext doesn't run the route's generators for each prefetched
-    // link: the tree holds only the route's segments, and the prefetch of its
-    // content gets the 404, where Next.js 404s the tree too.
+    // mode, so the URL's route tree 404s too, and the client never learns a
+    // route for a rejected value (or a fallback rewrite claims the tree). A
+    // path the build prerendered was generated, so its tree is answered
+    // without running the route's generators for each prefetched link; any
+    // other path is checked, as Next.js checks it against its prerender
+    // manifest. Ref: test/e2e/app-dir/segment-cache-dynamic-params.
     if (
       isRouteTreePrefetch &&
       !isFinalRouteMatch &&
-      canResumeRoutingAfterMiss() &&
+      (canResumeRoutingAfterMiss() ||
+        getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(
+          normalizePregeneratedPathname(cleanPathname),
+        ) !== true) &&
       !isActiveDraftMode() &&
       options.isDynamicParamsMiss &&
       (await runStaticParamsCheckDetached(() =>

@@ -88,6 +88,19 @@ function resolveClientRewrite(
 }
 
 export function resolveHybridClientRewriteHref(href: string, basePath: string): string | null {
+  return resolveHybridClientRewrite(href, basePath)?.href ?? null;
+}
+
+/**
+ * Apply the config rewrites to `href` as the client does. `kind: "document"`
+ * means a matched rewrite is left to the server: its destination is external,
+ * or it has conditions only the server can evaluate. `href` is then the URL
+ * the earlier rewrites produced, or `null` when none applied.
+ */
+export function resolveHybridClientRewrite(
+  href: string,
+  basePath: string,
+): { href: string | null; kind: "document" } | { href: string; kind: "rewrite" } | null {
   href = canonicalizeHrefPathname(href);
   if (typeof window === "undefined") return null;
 
@@ -104,7 +117,7 @@ export function resolveHybridClientRewriteHref(href: string, basePath: string): 
     true,
     true,
   );
-  if (beforeFilesRewrite?.kind === "document") return null;
+  if (beforeFilesRewrite?.kind === "document") return { href: null, kind: "document" };
   if (beforeFilesRewrite?.kind === "rewrite") {
     currentHref = beforeFilesRewrite.href;
     didRewrite = true;
@@ -127,7 +140,9 @@ export function resolveHybridClientRewriteHref(href: string, basePath: string): 
         false,
         !didRewrite,
       );
-      if (afterFilesRewrite?.kind === "document") return didRewrite ? currentHref : null;
+      if (afterFilesRewrite?.kind === "document") {
+        return { href: didRewrite ? currentHref : null, kind: "document" };
+      }
       if (afterFilesRewrite?.kind !== "rewrite") continue;
       currentHref = afterFilesRewrite.href;
       didRewrite = true;
@@ -145,7 +160,9 @@ export function resolveHybridClientRewriteHref(href: string, basePath: string): 
         false,
         !didRewrite,
       );
-      if (fallbackRewrite?.kind === "document") return didRewrite ? currentHref : null;
+      if (fallbackRewrite?.kind === "document") {
+        return { href: didRewrite ? currentHref : null, kind: "document" };
+      }
       if (fallbackRewrite?.kind !== "rewrite") continue;
       currentHref = fallbackRewrite.href;
       didRewrite = true;
@@ -154,7 +171,7 @@ export function resolveHybridClientRewriteHref(href: string, basePath: string): 
     }
   }
 
-  return didRewrite ? currentHref : null;
+  return didRewrite ? { href: currentHref, kind: "rewrite" } : null;
 }
 
 /**

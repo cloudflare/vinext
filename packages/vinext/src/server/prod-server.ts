@@ -389,6 +389,12 @@ export type ProdServerOptions = {
   rscEntryPath?: string;
   /** Directory containing server manifests, sidecars, and prerender artifacts. */
   serverDir?: string;
+  /**
+   * Client build output, served as static files and read for client
+   * manifests. Defaults to `<outDir>/client`. A host can move it: Nitro
+   * writes the client build to its public directory (`.output/public`).
+   */
+  clientDir?: string;
   /** Explicit Pages Router server entry path. Defaults to `<outDir>/server/entry.js`. */
   serverEntryPath?: string;
   /** Disable compression (default: false) */
@@ -1922,6 +1928,7 @@ export async function startProdServer(options: ProdServerOptions = {}) {
     outDir = path.resolve("dist"),
     rscEntryPath: explicitRscEntryPath,
     serverDir: explicitServerDir,
+    clientDir: explicitClientDir,
     serverEntryPath: explicitServerEntryPath,
     noCompression = false,
     purpose,
@@ -1937,7 +1944,9 @@ export async function startProdServer(options: ProdServerOptions = {}) {
   const compress = !noCompression;
   // Always resolve outDir to absolute to ensure dynamic import() works
   const resolvedOutDir = path.resolve(outDir);
-  const clientDir = path.join(resolvedOutDir, "client");
+  const clientDir = explicitClientDir
+    ? path.resolve(explicitClientDir)
+    : path.join(resolvedOutDir, "client");
   const serverDir = explicitServerDir
     ? path.resolve(explicitServerDir)
     : path.join(resolvedOutDir, "server");

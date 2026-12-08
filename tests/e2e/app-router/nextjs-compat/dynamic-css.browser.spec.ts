@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "../../fixtures";
+import { waitForAppRouterHydration } from "../../helpers";
 import {
   startChildProductionServer,
   stopChildProductionServer,
@@ -255,6 +256,73 @@ export default function SharedPage() {
 `,
   );
 
+  // Adapted from cloudflare/vinext#3419 (@james-elicx): a soft navigation
+  // into /page, where the server stylesheets and the next/dynamic chunk's
+  // stylesheets arrive together, before React has committed the layout's.
+  const navDir = path.join(appDir, "nav");
+  await fs.mkdir(navDir, { recursive: true });
+  await fs.writeFile(
+    path.join(navDir, "page.tsx"),
+    `import Link from "next/link";
+
+export default function DynamicCssNavPage() {
+  return (
+    <Link id="dynamic-css-to-page" href="/page">
+      Go to page
+    </Link>
+  );
+}
+`,
+  );
+
+  // Adapted from cloudflare/vinext#3419 (@james-elicx): an import() started
+  // in an event handler commits through its own update, so the chunk must not
+  // evaluate before its stylesheet has loaded or it paints unstyled.
+  const onDemandDir = path.join(appDir, "on-demand");
+  await fs.mkdir(onDemandDir, { recursive: true });
+  await fs.writeFile(
+    path.join(onDemandDir, "page.tsx"),
+    `"use client";
+
+import { useState, type ComponentType } from "react";
+
+export default function OnDemandStylesheetPage() {
+  const [Panel, setPanel] = useState<ComponentType | null>(null);
+  return (
+    <>
+      <button
+        id="dynamic-css-open-panel"
+        type="button"
+        onClick={() => {
+          void import("./panel").then((mod) => setPanel(() => mod.default));
+        }}
+      >
+        Open panel
+      </button>
+      {Panel ? <Panel /> : null}
+    </>
+  );
+}
+`,
+  );
+  await fs.writeFile(
+    path.join(onDemandDir, "panel.tsx"),
+    `import "./panel.css";
+
+export default function Panel() {
+  return (
+    <p id="dynamic-css-panel" className="dynamic-css-on-demand-panel">
+      Panel
+    </p>
+  );
+}
+`,
+  );
+  await fs.writeFile(
+    path.join(onDemandDir, "panel.css"),
+    `.dynamic-css-on-demand-panel { background: rgb(0, 128, 0); }\n`,
+  );
+
   const vinextSource = path.resolve(process.cwd(), "packages/vinext/dist/index.js");
   await fs.writeFile(
     path.join(fixtureRoot, "vite.config.ts"),
@@ -342,6 +410,15 @@ test("preserves CSS order across layouts, client components, and next/dynamic", 
     await expect(page.locator("#dynamic-css-layout-import")).toHaveCSS("color", "rgb(255, 165, 0)");
     await expect(page.locator("#dynamic-css-hybrid-shared")).toHaveCSS("color", "rgb(0, 128, 128)");
 
+    // The layout-owned global.css is emptied in the client build, so the
+    // next/dynamic chunk never links a second copy (cloudflare/vinext#3419).
+    const stylesheetPaths = await page
+      .locator('link[rel="stylesheet"]')
+      .evaluateAll((links) =>
+        links.map((link) => new URL((link as HTMLLinkElement).href).pathname),
+      );
+    expect(stylesheetPaths).toEqual([...new Set(stylesheetPaths)]);
+
     await page.goto(`${app.baseUrl}/marketing`, { waitUntil: "load" });
     await expect(page.locator("#dynamic-css-cross-route")).toHaveText("Cross route");
     await expect(page.locator("#dynamic-css-cross-route")).toHaveCSS("color", "rgb(128, 0, 128)");
@@ -353,6 +430,65 @@ test("preserves CSS order across layouts, client components, and next/dynamic", 
     await page.goto(`${app.baseUrl}/shared`, { waitUntil: "load" });
     await expect(page.locator("#dynamic-css-hybrid-shared")).toHaveText("Hybrid shared");
     await expect(page.locator("#dynamic-css-hybrid-shared")).toHaveCSS("color", "rgb(0, 128, 128)");
+
+    // Soft navigation into /page keeps the cascade (cloudflare/vinext#3419).
+    type SoftNavWindow = Window & { __dynamicCssSoftNavMarker?: boolean };
+    await page.goto(`${app.baseUrl}/nav`, { waitUntil: "load" });
+    await waitForAppRouterHydration(page);
+    await page.evaluate(() => {
+      (window as SoftNavWindow).__dynamicCssSoftNavMarker = true;
+    });
+    await page.click("#dynamic-css-to-page");
+    const softComponent = page.locator("#dynamic-css-component");
+    await expect(softComponent).toHaveText("Hello Component");
+    expect(
+      await page.evaluate(() => (window as SoftNavWindow).__dynamicCssSoftNavMarker),
+    ).toBe(true);
+    await expect(page.locator("#dynamic-css-server")).toHaveCSS(
+      "background-color",
+      "rgb(0, 128, 0)",
+    );
+    await expect(page.locator("#dynamic-css-server")).toHaveCSS("color", "rgb(0, 0, 0)");
+    await expect(page.locator("#dynamic-css-inner2")).toHaveCSS(
+      "background-color",
+      "rgb(0, 128, 0)",
+    );
+    await expect(page.locator("#dynamic-css-inner2")).toHaveCSS("color", "rgb(0, 0, 0)");
+    await expect(softComponent).toHaveCSS("background-color", "rgb(0, 128, 0)");
+    await expect(softComponent).toHaveCSS("color", "rgb(0, 0, 0)");
+    await expect(page.locator("#dynamic-css-global")).toHaveCSS(
+      "background-color",
+      "rgba(0, 0, 0, 0)",
+    );
+    await expect(page.locator("body")).toHaveCSS("background-color", "rgb(255, 255, 255)");
+
+    // An event-triggered import() must not render before its stylesheet has
+    // loaded (cloudflare/vinext#3419). Client CSS is emitted as
+    // `css/[hash].css`, so delay every stylesheet requested after hydration.
+    type PanelWindow = Window & { __dynamicCssPanelFirstBackground?: string };
+    await page.goto(`${app.baseUrl}/on-demand`, { waitUntil: "load" });
+    await waitForAppRouterHydration(page);
+    await page.route("**/*.css", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await route.continue();
+    });
+    await page.evaluate(() => {
+      new MutationObserver((_records, observer) => {
+        const panel = document.getElementById("dynamic-css-panel");
+        if (!panel) return;
+        (window as PanelWindow).__dynamicCssPanelFirstBackground =
+          getComputedStyle(panel).backgroundColor;
+        observer.disconnect();
+      }).observe(document.body, { childList: true, subtree: true });
+    });
+    await page.click("#dynamic-css-open-panel");
+    await expect(page.locator("#dynamic-css-panel")).toHaveCSS(
+      "background-color",
+      "rgb(0, 128, 0)",
+    );
+    expect(
+      await page.evaluate(() => (window as PanelWindow).__dynamicCssPanelFirstBackground),
+    ).toBe("rgb(0, 128, 0)");
   } finally {
     await stopChildProductionServer(app.server);
     await fs.rm(app.fixtureRoot, { recursive: true, force: true });

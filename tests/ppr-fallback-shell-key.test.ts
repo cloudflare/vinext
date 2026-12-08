@@ -84,6 +84,10 @@ describe("PPR fallback shell cache key", () => {
 
       expect(response.status, body).toBe(200);
       expect(body).toContain("resumed route:en:other");
+      // The shell's segments are keyed structurally, so the request's params
+      // replay into its holes instead of switching them to client rendering
+      // (#3341, vercel/next.js#98944).
+      expect(body).not.toContain("$RX");
       // The layout's cache entry comes from the shell's resume data cache, so
       // it keeps the build-time value instead of running again at request time.
       expect(body).toContain("stamp:phase-production-build");

@@ -42,6 +42,10 @@ import {
 import { INITIAL_BFCACHE_ID } from "../server/app-bfcache-id.js";
 import { AppElementsWire, type AppElements } from "../server/app-elements.js";
 import {
+  createPrefetchShellLayoutsHeader,
+  mergeDynamicPrefetchWithShell,
+} from "../server/app-prefetch-shell-merge.js";
+import {
   ROUTE_MISS_DOCUMENT_NAVIGATION,
   canInterceptNavigationTarget,
   resolveManifestNavigationInterceptionContext,
@@ -137,6 +141,7 @@ import {
   scheduleAppPrefetchFetch,
   waitForAppPrefetchUnlessHeldByRevalidationCooldown,
 } from "./internal/app-prefetch-fetch-queue.js";
+import { rememberPrefetchedRouteTree } from "./internal/app-prefetched-route-tree.js";
 
 const HAS_PAGES_ROUTER = process.env.__VINEXT_HAS_PAGES_ROUTER !== "false";
 const HAS_CLIENT_REWRITES = process.env.__VINEXT_HAS_CLIENT_REWRITES !== "false";
@@ -239,6 +244,12 @@ export type CachedRscResponse = {
   contentType: string;
   dynamicStaleTimeSeconds?: number;
   expiresAt?: number;
+  /**
+   * The payload left out layouts its prefetch's static shell holds, so only
+   * its prepared elements, filled in from that shell, are whole. Its buffer
+   * never replays on its own.
+   */
+  layoutsFromShell?: true;
   mountedSlotsHeader?: string | null;
   paramsHeader: string | null;
   preparedElements?: AppElements;
@@ -1203,6 +1214,77 @@ function evictStaticShellEntriesCoveredBy(
  * page renders. It stays cached for later navigations, as it holds no dynamic
  * data.
  */
+async function readStaticShellPrefetchElements(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  additionalRscUrls: readonly string[] = [],
+): Promise<AppElements | null> {
+  // A shell still arriving is waited for: it is the request this one follows.
+  const pending: Promise<unknown>[] = [];
+  forEachStaticShellEntryForUrl(
+    [rscUrl, ...additionalRscUrls],
+    interceptionContext,
+    mountedSlotsHeader,
+    (_cacheKey, entry) => {
+      if (entry.pending !== undefined) pending.push(entry.pending.catch(() => {}));
+    },
+  );
+  await Promise.all(pending);
+  const snapshot = peekStaticShellPrefetchForNavigation(
+    rscUrl,
+    interceptionContext,
+    mountedSlotsHeader,
+    additionalRscUrls,
+  );
+  if (snapshot === null) return null;
+  if (snapshot.preparedElements !== undefined) return snapshot.preparedElements;
+  try {
+    return await prepareNavigationPrefetchSnapshot(snapshot);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The static shell a dynamic-on-hover prefetch of the URL follows, and the
+ * header naming the layouts it holds, which the prefetch leaves out and fills
+ * in from it (`prepareShellFilledPrefetchSnapshot`). Null without a shell
+ * holding a layout.
+ */
+export async function readStaticShellPrefetchLayouts(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  additionalRscUrls: readonly string[] = [],
+): Promise<{ header: string; shell: AppElements } | null> {
+  const shell = await readStaticShellPrefetchElements(
+    rscUrl,
+    interceptionContext,
+    mountedSlotsHeader,
+    additionalRscUrls,
+  );
+  if (shell === null) return null;
+  const header = createPrefetchShellLayoutsHeader(shell);
+  return header === null ? null : { header, shell };
+}
+
+/**
+ * `prepareSnapshot` for a prefetch that left out the layouts `shell` holds:
+ * its elements with those layouts filled in. Throws when one can't be.
+ */
+export async function prepareShellFilledPrefetchSnapshot(
+  shell: AppElements,
+  snapshot: CachedRscResponse,
+): Promise<AppElements> {
+  const merged = mergeDynamicPrefetchWithShell(
+    shell,
+    await prepareNavigationPrefetchSnapshot(snapshot),
+  );
+  if (merged === null) throw new Error("The prefetch left out a layout its shell doesn't hold");
+  return merged;
+}
+
 export function peekStaticShellPrefetchForNavigation(
   rscUrl: string,
   interceptionContext: string | null = null,
@@ -2242,6 +2324,11 @@ export async function fetchRouteTreeGatedPrefetch(options: {
   }
   await routeTreeEntry?.pending?.catch(() => {});
   routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
+  // A navigation to the href copies this tree's prefetch hints into its
+  // history entry, as Next.js's router does from the route cache.
+  if (routeTreeEntry?.snapshot) {
+    rememberPrefetchedRouteTree(fullHref, routeTreeEntry.snapshot.buffer);
+  }
   const renderedPathAndSearch = routeTreeEntry?.snapshot?.renderedPathAndSearch;
   if (renderedPathAndSearch) {
     const renderedRscUrl = await createRscRequestUrl(renderedPathAndSearch, headers);
@@ -2299,6 +2386,13 @@ export function prefetchRscResponse(
     optimisticRouteShell?: boolean;
     prefetchKind?: PrefetchCacheKind;
     prepareSnapshot?: (snapshot: CachedRscResponse) => Promise<AppElements>;
+    /**
+     * The request left out layouts a static shell holds, so only its prepared
+     * elements, filled in from that shell, can be committed. Its entry is
+     * dropped when they can't be prepared. Read once the response settles, as
+     * the request decides it.
+     */
+    layoutsFromShell?: () => boolean;
     searchAgnosticShell?: boolean;
     stage?: StaticShellPrefetchStage;
   } = {},
@@ -2405,9 +2499,19 @@ export function prefetchRscResponse(
             const preparedElements = await behavior.prepareSnapshot(snapshot);
             if (cache.get(cacheKey) !== entry) return;
             entry.preparedElements = preparedElements;
+            if (behavior.layoutsFromShell?.() === true) {
+              entry.snapshot = { ...snapshot, layoutsFromShell: true };
+            }
           } catch {
             // Preparation is an acceleration only. Keep the buffered response
-            // so navigation can decode it through the normal path.
+            // so navigation can decode it through the normal path, unless it
+            // left out layouts only preparation fills in.
+            if (behavior.layoutsFromShell?.() === true) {
+              if (cache.get(cacheKey) === entry) {
+                deletePrefetchCacheEntry(cache, prefetched, cacheKey, entry, false);
+              }
+              return;
+            }
           }
         }
         addRenderedPathAndSearchPrefetchAlias(cache, prefetched, cacheKey, entry);

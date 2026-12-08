@@ -97,6 +97,8 @@ type PrerenderServerOptions = {
   rscEntryPath?: string;
   serverDir?: string;
   serverEntryPath?: string;
+  /** Client build output, when not `<outDir>/client` (Nitro's public dir). */
+  clientDir?: string;
 };
 
 /**
@@ -185,7 +187,14 @@ export async function startPrerenderServerPool(
   size: number,
   options: PrerenderServerOptions & { entry?: string; silent?: boolean } = {},
 ): Promise<PrerenderServerPool> {
-  const { entry = WORKER_ENTRY, rscEntryPath, serverDir, serverEntryPath, silent = true } = options;
+  const {
+    entry = WORKER_ENTRY,
+    rscEntryPath,
+    serverDir,
+    serverEntryPath,
+    clientDir,
+    silent = true,
+  } = options;
   const children: ChildProcess[] = [];
   let shuttingDown = false;
   let crash: { port?: number; code: number | null; signal: NodeJS.Signals | null } | null = null;
@@ -208,6 +217,7 @@ export async function startPrerenderServerPool(
           ...(rscEntryPath ? { VINEXT_PRERENDER_RSC_ENTRY_PATH: rscEntryPath } : {}),
           ...(serverDir ? { VINEXT_PRERENDER_SERVER_DIR: serverDir } : {}),
           ...(serverEntryPath ? { VINEXT_PRERENDER_SERVER_ENTRY_PATH: serverEntryPath } : {}),
+          ...(clientDir ? { VINEXT_PRERENDER_CLIENT_DIR: clientDir } : {}),
           ...(silent ? {} : { VINEXT_PRERENDER_SERVER_LOG: "1" }),
           // enablePrerenderSourceMaps turns source maps on in the build
           // process at runtime; carry that over to the child.

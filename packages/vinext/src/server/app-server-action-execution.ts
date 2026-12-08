@@ -35,6 +35,7 @@ import {
   NEXT_ROUTER_STATE_TREE_HEADER,
   RSC_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_MW_CTX_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
 } from "./headers.js";
@@ -404,6 +405,13 @@ export type HandleServerActionRscRequestOptions<
    * shows.
    */
   ensureRouteLoaded?: (route: TRoute, interceptOpts?: unknown) => unknown;
+  /**
+   * Seed the re-render's Resume Data Cache from the path's own stored shell,
+   * as Next.js resumes a Server Action's re-render from the page's postponed
+   * state (build/templates/app-page-runtime.ts, `isPossibleServerAction`).
+   * Set under Cache Components.
+   */
+  seedActionRerenderResumeDataCache?: (route: TRoute, params: AppPageParams) => Promise<void>;
   findIntercept: (pathname: string) => AppServerActionIntercept<TPage> | null;
   getAndClearPendingCookies: () => string[];
   getDraftModeCookieHeader: () => string | null | undefined;
@@ -703,6 +711,7 @@ async function createActionRedirectTargetRequest(options: {
   headers.set(RSC_HEADER, "1");
   headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
   headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+  headers.delete(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER);
   stripRscCacheBustingSearchParam(options.url);
   const requestPath = await createRscRequestUrl(
     `${options.url.pathname}${options.url.search}`,
@@ -1951,6 +1960,18 @@ export async function handleServerActionRscRequest<
       setCurrentFetchSoftTags(
         buildServerActionPageTags(actionRerenderTarget.route, options.cleanPathname),
       );
+      // The path's own shell is the page it re-renders, not an interception
+      // or another route a forwarded action re-renders.
+      if (
+        options.seedActionRerenderResumeDataCache &&
+        !actionRerenderTarget.interceptOpts &&
+        actionRerenderTarget.route === actionRoute
+      ) {
+        await options.seedActionRerenderResumeDataCache(
+          actionRerenderTarget.route,
+          actionRerenderTarget.params,
+        );
+      }
       const buildActionRerenderElement = () =>
         options.buildPageElement({
           cleanPathname: options.cleanPathname,

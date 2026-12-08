@@ -737,6 +737,13 @@ async function forStorage(response: Response, responseStageProps: unknown): Prom
  * stores it, so the adapter buffers it to send its ETag, which replaces one the
  * page set, as `sendEtagResponse` does.
  */
+/** Whether the stage renders an App page, whose MISS Next.js stores before it sends it. */
+function isAppPageStage(responseStageProps: unknown): boolean {
+  if (responseStageProps === null || typeof responseStageProps !== "object") return false;
+  const kind = Reflect.get(responseStageProps, "kind");
+  return kind === "app-page" || kind === "app-not-found";
+}
+
 function sendsAppPageContentEtag(responseStageProps: unknown, rendered: Response): boolean {
   if (responseStageProps === null || typeof responseStageProps !== "object") return false;
   const kind = Reflect.get(responseStageProps, "kind");
@@ -1042,8 +1049,15 @@ const handler = {
       const foreground = (response: Response) =>
         capture.notModified ? notModifiedResponse(response) : response;
       if (capture.admittedResponse) {
+        // Next.js sends an App page it stores as what it stored, so the page
+        // waits for admission and sends a copy of the admitted body: for a
+        // document, the one without this request's client trace metadata.
+        const sendsStoredPage = !capture.notModified && isAppPageStage(props);
+        const admission = sendsStoredPage
+          ? capture.admittedResponse.then((admitted) => [admitted, admitted.clone()] as const)
+          : undefined;
         ctx.waitUntil(
-          capture.admittedResponse
+          (admission ? admission.then(([admitted]) => admitted) : capture.admittedResponse)
             .then(async (admitted) => {
               if (!isCacheable(admitted, stageRequest)) {
                 await admitted.body?.cancel().catch(() => {});
@@ -1075,28 +1089,32 @@ const handler = {
         if (!capture.notModified) {
           // The foreground can precede admission. Retain browser revalidation
           // until the completed response has a proven policy.
-          if (
-            !stageRequest.headers.has("If-None-Match") ||
-            !sendsAppPageContentEtag(props, rendered)
-          ) {
-            return publicResponse(rendered, "MISS", props, true);
-          }
-          // Next.js stores a page before it sends it, with the ETag of its
-          // payload, and answers a request it matches with a 304, so a
-          // conditional request for an App page waits for admission. Any
-          // other streams under the pending policy, which no browser keeps to
-          // revalidate. A page that isn't stored is sent as it rendered.
+          if (!admission) return publicResponse(rendered, "MISS", props, true);
+          // Next.js stores a page before it sends it (server/response-cache),
+          // with the entry's policy, a document with the stored string's ETag,
+          // and answers a request it matches with a 304
+          // (server/send-payload.ts). A page that isn't stored is sent as it
+          // rendered, and one whose render reported an error as the 500
+          // admission answered it with (build/templates/app-page-runtime.ts,
+          // `'error' in cacheEntry`).
           const body = await rendered.arrayBuffer();
-          const admitted = await capture.admittedResponse.catch(() => null);
-          if (!admitted || !isCacheable(admitted, stageRequest)) {
+          const copy = await admission.then(([, copy]) => copy).catch(() => null);
+          if (copy && capture.failedRender) return publicResponse(copy, "", props);
+          if (!copy || !isCacheable(copy, stageRequest)) {
+            await copy?.body?.cancel().catch(() => {});
             return publicResponse(new Response(body, rendered), "MISS", props, true);
           }
-          const headers = new Headers(admitted.headers);
-          headers.set("ETag", generateETag(new TextDecoder().decode(body)));
-          const page = new Response(body, {
+          if (!sendsAppPageContentEtag(props, rendered)) {
+            // An RSC payload is a Buffer, sent without an ETag.
+            return publicResponse(copy, "MISS", props);
+          }
+          const html = await copy.text();
+          const headers = new Headers(copy.headers);
+          headers.set("ETag", generateETag(html));
+          const page = new Response(html, {
             headers,
-            status: admitted.status,
-            statusText: admitted.statusText,
+            status: copy.status,
+            statusText: copy.statusText,
           });
           return publicResponse(
             isRequestFresh(stageRequest, headers.get("ETag")!) ? notModifiedResponse(page) : page,

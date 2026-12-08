@@ -16,6 +16,8 @@ import {
   sendStoredAppPageDocument,
   type AppPageConditionalRequest,
 } from "../packages/vinext/src/server/app-page-etag.js";
+import type { AppPageStoreDecision } from "../packages/vinext/src/server/app-page-cache-finalizer.js";
+import { markClientTraceMetadataBlock } from "../packages/vinext/src/server/client-trace-metadata.js";
 import type { ISRCacheEntry } from "../packages/vinext/src/server/isr-cache.js";
 import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache.js";
 import { DefaultCdnCacheAdapter, setCdnCacheAdapter } from "../packages/vinext/src/shims/cdn-cache.js";
@@ -139,9 +141,12 @@ describe("App page ETags on a stored document", () => {
 });
 
 describe("App page ETags on a MISS", () => {
-  function finalizeMiss(html: string, options: { dynamic?: boolean } = {}) {
-    let decision: ((stored: boolean) => void) | undefined;
-    const stored = new Promise<boolean>((resolve) => {
+  function finalizeMiss(
+    html: string,
+    options: { dynamic?: boolean; marker?: string; renderReportedError?: boolean } = {},
+  ) {
+    let decision: ((stored: AppPageStoreDecision) => void) | undefined;
+    const stored = new Promise<AppPageStoreDecision>((resolve) => {
       decision = resolve;
     });
     const isrSet = vi.fn(async () => {});
@@ -157,6 +162,7 @@ describe("App page ETags on a MISS", () => {
         ...queryInvariantObservationBuilders,
         capturedRscDataPromise: Promise.resolve(new TextEncoder().encode("flight").buffer),
         cleanPathname: "/page",
+        clientTraceMetadataMarker: options.marker,
         consumeDynamicUsage: () => options.dynamic === true,
         getPageTags: () => ["/page"],
         isStaticEligible: true,
@@ -164,7 +170,8 @@ describe("App page ETags on a MISS", () => {
         isrRscKey: (pathname) => `rsc:${pathname}`,
         isrSet,
         linkHeader: null,
-        onStoreDecision: (isStored) => decision?.(isStored),
+        onStoreDecision: (stored) => decision?.(stored),
+        renderReportedError: () => options.renderReportedError === true,
         revalidateSeconds: 60,
         waitUntil: (promise) => writes.push(promise),
       },
@@ -174,13 +181,66 @@ describe("App page ETags on a MISS", () => {
 
   it("sends a document it stores with the ETag of the page it sends", async () => {
     const { isrSet, streamed, stored, writes } = finalizeMiss(HTML);
+    // Until the render completes, the response carries the pending policy.
+    expect(streamed.headers.get("Cache-Control")).toBe("no-store, must-revalidate");
     const response = await sendStoredAppPageDocument(streamed, stored, undefined);
     await Promise.all(writes);
 
     expect(isrSet).toHaveBeenCalledTimes(2);
     expect(response.status).toBe(200);
     expect(response.headers.get("ETag")).toBe(nextGenerateETag(HTML));
+    // Next.js sends a MISS with its entry's policy, as a HIT of it.
+    expect(response.headers.get("Cache-Control")).toBe("s-maxage=60, stale-while-revalidate");
+    expect(cachedDocument().headers.get("Cache-Control")).toBe(
+      "s-maxage=60, stale-while-revalidate",
+    );
+    expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
     expect(await response.text()).toBe(HTML);
+  });
+
+  // Next.js sends the string it stored, so a MISS and the HIT after it carry
+  // the same ETag. The stored document has no request's trace metadata.
+  it("sends the stored document, without this request's trace metadata", async () => {
+    const marker = "trace-marker";
+    const traced = HTML.replace(
+      "<body>",
+      `<body>${markClientTraceMetadataBlock('<meta name="traceparent" content="00-1">', marker)}`,
+    );
+    const { isrSet, streamed, stored, writes } = finalizeMiss(traced, { marker });
+    const response = await sendStoredAppPageDocument(streamed, stored, undefined);
+    await Promise.all(writes);
+
+    const storedHtml = (isrSet.mock.calls[0] as unknown as [string, CachedAppPageValue])[1].html;
+    expect(storedHtml).toBe(HTML);
+    expect(await response.text()).toBe(HTML);
+    expect(response.headers.get("ETag")).toBe(nextGenerateETag(HTML));
+    expect(response.headers.get("ETag")).toBe(cachedDocument().headers.get("ETag"));
+  });
+
+  // Next.js answers a prerender whose render reported an error with a 500 and
+  // the error boundary's output, which it never stores
+  // (build/templates/app-page-runtime.ts, `'error' in cacheEntry`).
+  it("answers a MISS whose render reported an error with an uncached 500", async () => {
+    const errorHtml = "<!DOCTYPE html><html><body>error.tsx</body></html>";
+    const { isrSet, streamed, stored, writes } = finalizeMiss(errorHtml, {
+      renderReportedError: true,
+    });
+    const response = await sendStoredAppPageDocument(
+      streamed,
+      stored,
+      conditional({ "If-None-Match": nextGenerateETag(errorHtml) }),
+    );
+    await Promise.all(writes);
+
+    expect(isrSet).not.toHaveBeenCalled();
+    expect(response.status).toBe(500);
+    expect(response.headers.get("Cache-Control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has("X-Vinext-Cache")).toBe(false);
+    expect(response.headers.has("x-nextjs-cache")).toBe(false);
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe(errorHtml);
   });
 
   it("answers a MISS's matching If-None-Match with a 304 once the page is stored", async () => {
@@ -230,6 +290,6 @@ describe("App page ETags on a MISS", () => {
       revalidateSeconds: 60,
     });
     expect(onStoreDecision).toHaveBeenCalledTimes(1);
-    expect(onStoreDecision).toHaveBeenCalledWith(false);
+    expect(onStoreDecision).toHaveBeenCalledWith(null);
   });
 });

@@ -18,6 +18,7 @@ import {
   type VinextRouteRootConfig,
 } from "../config/prerender.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
+import type { PrerenderResult } from "./prerender.js";
 import { flattenPluginOptions } from "../utils/plugin-options.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
 import { cleanBuildOutput, type ProtectedSourceDirs } from "./clean-output.js";
@@ -291,7 +292,89 @@ function removeBuildMetadata(dir: string, keepDir: string | null): void {
   } catch {}
 }
 
-async function finalizeBuild(builder: ViteBuilder, context: BuildLifecycleContext): Promise<void> {
+type BuildPrerenderResult = PrerenderResult | null;
+
+/** The prerender phase a host ran before it packaged the server build. */
+type HostPrerender = { result: BuildPrerenderResult | undefined };
+
+type EnvironmentBuildConfig = { build: { outDir: string } } | undefined;
+
+/**
+ * Where each environment wrote its build. A host can move them: Nitro builds
+ * the RSC and SSR environments into `<buildDir>/vite/services/<name>` and the
+ * client into its public directory.
+ */
+function resolveServerBuildOutput(
+  context: BuildLifecycleContext,
+  getEnvironmentConfig: (name: string) => EnvironmentBuildConfig,
+): VinextRouteRootConfig {
+  return {
+    ...context.routeRootConfig,
+    rscOutDir: getEnvironmentConfig("rsc")?.build.outDir ?? context.routeRootConfig?.rscOutDir,
+    ssrOutDir: getEnvironmentConfig("ssr")?.build.outDir ?? context.routeRootConfig?.ssrOutDir,
+    clientOutDir:
+      getEnvironmentConfig("client")?.build.outDir ?? context.routeRootConfig?.clientOutDir,
+  };
+}
+
+/**
+ * The prerender phase of `next build`: static generation, then the outputs
+ * derived from it (cache adapter output, the prerender path manifest).
+ * Returns undefined when no prerender is configured.
+ */
+async function runBuildPrerender(
+  context: BuildLifecycleContext,
+  buildOutput: VinextRouteRootConfig,
+  publicDir: string | null,
+): Promise<BuildPrerenderResult | undefined> {
+  const prerenderDecision = resolveVinextPrerenderDecision({
+    prerenderAllFlag: context.prerenderAll,
+    vinextPrerenderConfig: context.prerenderConfig,
+    nextOutput: context.nextConfig.output,
+  });
+  if (!prerenderDecision) return undefined;
+  if (context.nextConfig.enablePrerenderSourceMaps) {
+    process.setSourceMapsEnabled(true);
+    Error.stackTraceLimit = Math.max(Error.stackTraceLimit, 50);
+  }
+  console.log(`  ${formatVinextPrerenderLabel(prerenderDecision)}`);
+  const [{ emitPrerenderPathManifest }, { runPrerender }] = await Promise.all([
+    import("./prerender-paths.js"),
+    import("./run-prerender.js"),
+  ]);
+  const prerenderResult = await runPrerender({
+    root: context.root,
+    concurrency: context.prerenderConcurrency,
+    nextConfig: context.nextConfig,
+    routeRootConfig: buildOutput,
+    publicDir,
+  });
+  if (context.nextConfig.output !== "export") {
+    await finalizeCacheAdapterPrerenderOutput(context.cacheConfig, context.root, {
+      clientOutDir: buildOutput.clientOutDir,
+      outDir: buildOutput.outDir,
+    });
+  }
+  await emitPrerenderPathManifest({
+    root: context.root,
+    nextConfig: context.nextConfig,
+    buildIdentity: hasBuildIdentityResponseHeader(context.cacheConfig)
+      ? "response-header"
+      : undefined,
+    responseVary: hasVerbatimResponseVary(context.cacheConfig) ? "verbatim" : undefined,
+    requestRouting: hasUncachedRequestRouting(context.cacheConfig) ? "uncached-stage" : undefined,
+    isResponsePolicyHeader: (name) =>
+      isConfiguredCdnResponsePolicyHeader(context.cacheConfig, name),
+    routeRootConfig: buildOutput,
+  });
+  return prerenderResult;
+}
+
+async function finalizeBuild(
+  builder: ViteBuilder,
+  context: BuildLifecycleContext,
+  hostPrerender: HostPrerender | null = null,
+): Promise<void> {
   if (context.hasAppDir && context.hasPagesDir && !context.skipHybridPagesBundle) {
     await withEnvironment(
       {
@@ -313,55 +396,19 @@ async function finalizeBuild(builder: ViteBuilder, context: BuildLifecycleContex
     return;
   }
 
-  const prerenderDecision = resolveVinextPrerenderDecision({
-    prerenderAllFlag: context.prerenderAll,
-    vinextPrerenderConfig: context.prerenderConfig,
-    nextOutput: context.nextConfig.output,
-  });
-  const buildOutput = {
-    ...context.routeRootConfig,
-    rscOutDir: builder.environments.rsc?.config.build.outDir ?? context.routeRootConfig?.rscOutDir,
-    ssrOutDir: builder.environments.ssr?.config.build.outDir ?? context.routeRootConfig?.ssrOutDir,
-    clientOutDir:
-      builder.environments.client?.config.build.outDir ?? context.routeRootConfig?.clientOutDir,
-  };
-  let prerenderResult;
-  if (prerenderDecision) {
-    if (context.nextConfig.enablePrerenderSourceMaps) {
-      process.setSourceMapsEnabled(true);
-      Error.stackTraceLimit = Math.max(Error.stackTraceLimit, 50);
-    }
-    console.log(`  ${formatVinextPrerenderLabel(prerenderDecision)}`);
-    const [{ emitPrerenderPathManifest }, { runPrerender }] = await Promise.all([
-      import("./prerender-paths.js"),
-      import("./run-prerender.js"),
-    ]);
-    prerenderResult = await runPrerender({
-      root: context.root,
-      concurrency: context.prerenderConcurrency,
-      nextConfig: context.nextConfig,
-      routeRootConfig: buildOutput,
-      publicDir: builder.environments.client?.config.publicDir || null,
-    });
-    if (context.nextConfig.output !== "export") {
-      await finalizeCacheAdapterPrerenderOutput(context.cacheConfig, context.root, {
-        clientOutDir: buildOutput.clientOutDir,
-        outDir: buildOutput.outDir,
-      });
-    }
-    await emitPrerenderPathManifest({
-      root: context.root,
-      nextConfig: context.nextConfig,
-      buildIdentity: hasBuildIdentityResponseHeader(context.cacheConfig)
-        ? "response-header"
-        : undefined,
-      responseVary: hasVerbatimResponseVary(context.cacheConfig) ? "verbatim" : undefined,
-      requestRouting: hasUncachedRequestRouting(context.cacheConfig) ? "uncached-stage" : undefined,
-      isResponsePolicyHeader: (name) =>
-        isConfiguredCdnResponsePolicyHeader(context.cacheConfig, name),
-      routeRootConfig: buildOutput,
-    });
-  }
+  const buildOutput = resolveServerBuildOutput(
+    context,
+    (name) => builder.environments[name]?.config,
+  );
+  // A host that packages the server build itself (Nitro) had the prerender
+  // phase run before it bundled, so its output could ship; reuse that result.
+  const prerenderResult = hostPrerender
+    ? hostPrerender.result
+    : await runBuildPrerender(
+        context,
+        buildOutput,
+        builder.environments.client?.config.publicDir || null,
+      );
 
   // A static export deploys the client output as is, with no server to keep
   // the build metadata in `.vite/` private, and Next.js's `out/` has no such
@@ -431,18 +478,68 @@ async function finalizeBuild(builder: ViteBuilder, context: BuildLifecycleContex
 
 export function createBuildLifecyclePlugins(options: {
   createContext: () => BuildLifecycleContext;
-  isEnabled: (builder: ViteBuilder) => boolean;
+  isEnabled: (builder: Pick<ViteBuilder, "config">) => boolean;
   onComplete?: () => void;
   onPrepare?: () => void;
   shouldDeferPostBuild?: () => boolean;
   shouldPrepare: (config: UserConfig | ResolvedConfig) => boolean;
   shouldBuildPlainPages: () => boolean;
+  /**
+   * The environment whose build packages the server output (`nitro` under
+   * Nitro). The prerender phase then runs as that build starts, after the
+   * client, RSC and SSR environments are built, so its output can ship.
+   */
+  prerenderBeforeEnvironment?: () => string | undefined;
+  /**
+   * Called once the prerender phase ran before the host packaged the server,
+   * with the directory holding `vinext-prerender.json` and
+   * `prerendered-routes/`.
+   */
+  onHostPrerendered?: (manifestDir: string) => void;
 }): Plugin[] {
   let outputPrepared = false;
+  // Set when the prerender phase ran before a host packaged the server.
+  let hostPrerender: HostPrerender | null = null;
   const createContext = (): BuildLifecycleContext => ({
     ...options.createContext(),
     deferPostBuild: options.shouldDeferPostBuild?.(),
   });
+  // Nitro bundles the RSC and SSR builds into its own server output after
+  // vinext's environments are built, and only then would the finalize hook
+  // run. `next build` statically generates before it writes the deployable
+  // output, so prerender as the host's own environment starts building: the
+  // built RSC and SSR environments are complete, the client build still has
+  // its manifest, and what the prerender writes (concrete paths injected into
+  // the RSC build, the prerendered routes) reaches the host's bundle.
+  const hostPrerenderPlugin: Plugin = {
+    name: "vinext:build-lifecycle-host-prerender",
+    apply: "build",
+    buildStart: {
+      // Before the host's own setup removes build metadata from the client
+      // output, and with the other buildStart hooks waiting for it.
+      order: "pre",
+      sequential: true,
+      async handler() {
+        const environment = this.environment;
+        const hostEnvironment = options.prerenderBeforeEnvironment?.();
+        if (!hostEnvironment || !environment || environment.mode !== "build") return;
+        if (environment.name !== hostEnvironment) return;
+        const config = environment.getTopLevelConfig();
+        if (!options.isEnabled({ config })) return;
+        const context = createContext();
+        if (context.deferPostBuild) return;
+        const result = await runBuildPrerender(
+          context,
+          resolveServerBuildOutput(context, (name) => config.environments[name]),
+          config.publicDir || null,
+        );
+        hostPrerender = { result };
+        if (result && context.nextConfig.output !== "export") {
+          options.onHostPrerendered?.(path.join(resolveBuildOutDir(context), "server"));
+        }
+      },
+    },
+  };
   const finalizePlugin: Plugin = {
     name: "vinext:build-lifecycle-finalize",
     apply: "build",
@@ -461,7 +558,9 @@ export function createBuildLifecyclePlugins(options: {
       order: "post",
       async handler(builder) {
         if (!options.isEnabled(builder)) return;
-        await finalizeBuild(builder, createContext());
+        const prerendered = hostPrerender;
+        hostPrerender = null;
+        await finalizeBuild(builder, createContext(), prerendered);
         options.onComplete?.();
       },
     },
@@ -500,5 +599,6 @@ export function createBuildLifecyclePlugins(options: {
       },
     },
     finalizePlugin,
+    hostPrerenderPlugin,
   ];
 }

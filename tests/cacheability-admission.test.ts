@@ -371,6 +371,95 @@ describe("single-request cacheability admission", () => {
     await expect(response.text()).resolves.toBe(`<head>${authored}${authoredMarkedBlock}</head>`);
   });
 
+  // Next.js sends an App page it stores as the string it stored, with that
+  // string's ETag, and answers a request it matches with a 304
+  // (server/response-cache/utils.ts, server/send-payload.ts).
+  it("sends admitted App Page HTML with the stored string's ETag and a 304 when it matches", async () => {
+    const { generateETag } = await import("../packages/vinext/src/server/http-conditional.js");
+    const marker = "2d533650-6016-42c8-baf4-3f7e4e65e65c";
+    const injected = markClientTraceMetadataBlock(
+      renderClientTraceMetadataTags([{ key: "baggage", value: "tenant=alice" }]),
+      marker,
+    );
+    const admit = async (headers: Record<string, string>) => {
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        new Request("https://example.com/page", { headers: { Accept: "text/html", ...headers } }),
+        null,
+        "build-a",
+        true,
+      );
+      const state = cacheabilityState(context);
+      state.route = { kind: "app-page", pattern: "/page" };
+      state.outcome = { cacheable: true, searchParamsUnread: true, cacheControl: "s-maxage=60" };
+      state.clientTraceMetadataMarker = marker;
+      return finalizeWorkerCacheabilityResponse(
+        new Response(`<head>${injected}</head>`, {
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+        context,
+      );
+    };
+    const etag = generateETag("<head></head>");
+
+    const sent = await admit({});
+    expect(sent.status).toBe(200);
+    expect(sent.headers.get("ETag")).toBe(etag);
+    await expect(sent.text()).resolves.toBe("<head></head>");
+
+    const notModified = await admit({ "If-None-Match": etag });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("ETag")).toBe(etag);
+    expect(notModified.headers.get("Cache-Control")).toBe("s-maxage=60");
+    expect(notModified.headers.has("Content-Type")).toBe(false);
+    await expect(notModified.text()).resolves.toBe("");
+  });
+
+  // Next.js answers a prerender whose render reported an error with a 500 it
+  // never stores: a document keeps the error boundary output it rendered, a
+  // Flight response is empty (build/templates/app-page-runtime.ts, `'error' in
+  // cacheEntry`). The adapter is told, so it sends that 500 too.
+  it.each([
+    ["document", { Accept: "text/html" }, "<html>error.tsx</html>"],
+    ["RSC payload", { Accept: "text/x-component", RSC: "1" }, ""],
+  ])(
+    "answers an App page %s whose render reported an error with an uncached 500",
+    async (_name, headers, body) => {
+      const told: string[] = [];
+      setCdnCacheAdapter(
+        Object.assign(new DefaultCdnCacheAdapter(), {
+          captureFailedRender: () => told.push("failed"),
+        }),
+      );
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        new Request("https://example.com/page", { headers }),
+        null,
+        "build-a",
+        true,
+      );
+      const state = cacheabilityState(context);
+      state.route = { kind: "app-page", pattern: "/page" };
+      state.outcome = { cacheable: false, reason: "render reported an error", renderError: true };
+
+      const response = await finalizeWorkerCacheabilityResponse(
+        new Response("<html>error.tsx</html>", {
+          headers: { "Cache-Control": "s-maxage=60", "X-Vinext-Cache": "MISS" },
+        }),
+        context,
+      );
+
+      expect(told).toEqual(["failed"]);
+      expect(response.status).toBe(500);
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response.headers.has("X-Vinext-Cache")).toBe(false);
+      expect(response.headers.has("ETag")).toBe(false);
+      await expect(response.text()).resolves.toBe(body);
+    },
+  );
+
   it("does not scan admitted HTML without an exact framework trace marker", async () => {
     const context = createWorkerCacheabilityAdmissionContext(
       { waitUntil() {} },

@@ -8,6 +8,11 @@ export type RouteCacheabilityOutcome = {
   classificationFailure?: boolean;
   dynamicUsage?: boolean;
   reason?: string;
+  /**
+   * App pages: the render reported an error, which Next.js answers as a failed
+   * prerender, with a 500 it never stores.
+   */
+  renderError?: true;
   /** App pages: the render proved it left searchParams unread, so its response holds for every query. */
   searchParamsUnread?: true;
   /** A transient classification failure that may succeed on another bounded attempt. */
@@ -39,6 +44,8 @@ export type RouteCacheabilityState = {
   /** Whether this request renders with Next.js Cache Components semantics. */
   cacheComponents?: boolean;
   complete?: (outcome: RouteCacheabilityOutcome) => void;
+  /** The request headers Next.js's `fresh` reads to answer a page with a 304. */
+  conditionalRequest?: { cacheControl?: string; ifModifiedSince?: string; ifNoneMatch?: string };
   completion?: Promise<RouteCacheabilityOutcome>;
   /** Canonical framework tags most recently handed to the active CDN adapter. */
   cdnCacheTags?: readonly string[];

@@ -26,6 +26,13 @@ const LEGACY_APP_SOURCE_PAGE_KEY = "__sourcePage";
 
 export const APP_ARTIFACT_COMPATIBILITY_KEY = "__artifactCompatibility";
 export const APP_CACHE_ENTRY_REUSE_PROOF_KEY = "__cacheEntryReuseProof";
+/**
+ * The route params whose values decide whether the route exists at all
+ * (`dynamicParams = false`, or a `not-found` param matching), even when no
+ * segment reads them. Like Next.js's `PrefetchHint.IsClosedParam`, it keeps
+ * the client from predicting the route for another value of one of them.
+ */
+const APP_CLOSED_PARAM_NAMES_KEY = "__closedParams";
 export const APP_DYNAMIC_STALE_TIME_KEY = "__dynamicStaleTime";
 export const APP_INTERCEPTION_KEY = "__interception";
 export const APP_INTERCEPTION_CONTEXT_KEY = "__interceptionContext";
@@ -307,6 +314,7 @@ export type AppElementsBfcacheSegmentIdentities = Readonly<Record<string, Bfcach
 type AppElementsMetadata = {
   artifactCompatibility: ArtifactCompatibilityEnvelope;
   cacheEntryReuseProof?: CacheEntryReuseProof;
+  closedParamNames: readonly string[];
   dynamicStaleTimeSeconds?: number;
   interception: AppElementsInterception | null;
   interceptionContext: string | null;
@@ -323,6 +331,7 @@ type AppElementsMetadata = {
 };
 
 type AppElementsWireMetadataInput = {
+  closedParamNames?: readonly string[];
   dynamicStaleTimeSeconds?: number;
   interception?: AppElementsInterception | null;
   interceptionContext: string | null;
@@ -337,6 +346,7 @@ type AppElementsWireMetadataInput = {
 };
 
 type AppElementsWireMetadataEntries = Readonly<{
+  [APP_CLOSED_PARAM_NAMES_KEY]?: readonly string[];
   [APP_DYNAMIC_STALE_TIME_KEY]?: number;
   [APP_ROUTE_KEY]: string;
   [APP_ROUTE_GRAPH_ID_KEY]?: string;
@@ -373,6 +383,7 @@ export type AppOutgoingElements = Readonly<
 type AppElementsWireKeys = {
   readonly artifactCompatibility: typeof APP_ARTIFACT_COMPATIBILITY_KEY;
   readonly cacheEntryReuseProof: typeof APP_CACHE_ENTRY_REUSE_PROOF_KEY;
+  readonly closedParamNames: typeof APP_CLOSED_PARAM_NAMES_KEY;
   readonly dynamicStaleTime: typeof APP_DYNAMIC_STALE_TIME_KEY;
   readonly interception: typeof APP_INTERCEPTION_KEY;
   readonly interceptionContext: typeof APP_INTERCEPTION_CONTEXT_KEY;
@@ -516,6 +527,12 @@ function createAppElementsWireMetadataEntries(
     ...(input.dynamicStaleTimeSeconds === undefined
       ? {}
       : { [APP_DYNAMIC_STALE_TIME_KEY]: input.dynamicStaleTimeSeconds }),
+    // Omitted when empty: an absent list reads as [], an open route. The
+    // client keeps no metadata key across payloads, so a navigation to an
+    // open sibling drops a closed sibling's list.
+    ...(input.closedParamNames && input.closedParamNames.length > 0
+      ? { [APP_CLOSED_PARAM_NAMES_KEY]: [...input.closedParamNames] }
+      : {}),
     // Omitted when empty: an absent map round-trips as {} and means "no carried
     // identity proof", so consumers fall back to a fresh-mint identity rather
     // than inferring a binding from transport shape.
@@ -997,6 +1014,10 @@ export function readAppElementsMetadata(
   const cacheEntryReuseProof = parseCacheEntryReuseProofMetadata(
     elements[APP_CACHE_ENTRY_REUSE_PROOF_KEY],
   );
+  const closedParamNamesValue = elements[APP_CLOSED_PARAM_NAMES_KEY];
+  const closedParamNames = Array.isArray(closedParamNamesValue)
+    ? closedParamNamesValue.filter((name): name is string => typeof name === "string")
+    : [];
   const dynamicStaleTime = elements[APP_DYNAMIC_STALE_TIME_KEY];
   const dynamicStaleTimeSeconds =
     typeof dynamicStaleTime === "number" &&
@@ -1018,6 +1039,7 @@ export function readAppElementsMetadata(
   return {
     artifactCompatibility,
     ...(cacheEntryReuseProof ? { cacheEntryReuseProof } : {}),
+    closedParamNames,
     ...(dynamicStaleTimeSeconds === undefined ? {} : { dynamicStaleTimeSeconds }),
     interception,
     interceptionContext: interceptionContext ?? null,
@@ -1047,6 +1069,7 @@ export const AppElementsWire: AppElementsWireCodec = {
   keys: {
     artifactCompatibility: APP_ARTIFACT_COMPATIBILITY_KEY,
     cacheEntryReuseProof: APP_CACHE_ENTRY_REUSE_PROOF_KEY,
+    closedParamNames: APP_CLOSED_PARAM_NAMES_KEY,
     dynamicStaleTime: APP_DYNAMIC_STALE_TIME_KEY,
     interception: APP_INTERCEPTION_KEY,
     interceptionContext: APP_INTERCEPTION_CONTEXT_KEY,

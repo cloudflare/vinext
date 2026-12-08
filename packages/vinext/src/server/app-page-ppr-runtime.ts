@@ -23,7 +23,6 @@ import {
   type DispatchAppPageOptions,
 } from "./app-page-dispatch.js";
 import { normalizePregeneratedPathname } from "./pregenerated-concrete-paths.js";
-import { encodePrerenderRouteParams } from "./prerender-route-params.js";
 import {
   createAppPprRequestConcreteShell,
   isAppPprDynamicFallbackShellHtml,
@@ -370,7 +369,6 @@ async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
   const { serveAppPageFallbackShellCacheEntry } = await import("./app-page-cache.js");
   const {
     parseAppPprShellState,
-    replaceAppPprShellFallbackParamKeys,
     rewriteAppPprFallbackShellHtmlNavigation,
     stripAppPprDynamicFallbackShellMarker,
   } = await import("./app-ppr-fallback-shell.js");
@@ -388,13 +386,6 @@ async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
       isConcrete,
       memo,
     );
-  // The encoded params the shell rendered with, as its segment keys hold them.
-  const shellParams =
-    encodePrerenderRouteParams(
-      options.route.pattern,
-      fallbackShell.params,
-      fallbackShell.fallbackParamNames,
-    )?.params ?? {};
   const rewriteHtml = (html: string) =>
     rewriteAppPprFallbackShellHtmlNavigation({
       html,
@@ -463,14 +454,11 @@ async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
         resume: state?.prelude
           ? {
               prelude: rewriteHtml(stripAppPprDynamicFallbackShellMarker(value.html)),
-              postponed: replaceAppPprShellFallbackParamKeys(
-                state.postponed,
-                fallbackShell.fallbackParamNames.map((name) => ({
-                  name,
-                  shellValue: shellParams[name],
-                  requestValue: options.params[name],
-                })),
-              ),
+              // The server keys segments structurally, by their params' names
+              // (shims/internal/segment-react-key.ts), so the shell's postponed
+              // state names the same keys the request renders, as in Next.js
+              // (vercel/next.js#98944).
+              postponed: state.postponed,
               linkHeader: typeof linkHeader === "string" ? linkHeader : undefined,
               browserSearch: isQueryFreeManifestDispatch(options.route.pattern)
                 ? null
@@ -639,6 +627,64 @@ function storeUngeneratedFallbackShells<TRoute extends AppPageDispatchRoute>(
       { routerKind: "App Router", routePath: options.route.pattern, routeType: "render" },
     );
   }
+}
+
+type AppPageActionRerenderShellOptions = Pick<
+  DispatchAppPageOptions<AppPageDispatchRoute>,
+  | "cleanPathname"
+  | "isrDebug"
+  | "isrGet"
+  | "isrGetFallbackShell"
+  | "isrGetReadsFallbackShells"
+  | "isrHtmlKey"
+  | "isrPageReadsFindOwnShells"
+  | "isrRscKey"
+  | "params"
+  | "route"
+>;
+
+/**
+ * Like Next.js, a Server Action's re-render of a path with its own shell reads
+ * the values the shell was built with, as a dynamic RSC request does
+ * (`seedRscRequestFromOwnShell`): build/templates/app-page-runtime.ts loads the
+ * path's APP_PAGE entry for `isDynamicRSCRequest || isPossibleServerAction`
+ * and resumes from its postponed state, so a "use cache" value the action
+ * didn't invalidate stays the one the page showed. One the action did
+ * invalidate (updateTag, revalidateTag) is skipped by the seed read, which
+ * checks the request's revalidated tags. The shell's regeneration is left to
+ * the page's own requests.
+ */
+export async function seedActionRerenderFromOwnShell(
+  options: AppPageActionRerenderShellOptions,
+): Promise<void> {
+  if (_isOnDemandRevalidate()) return;
+  const concreteShell = createAppPprRequestConcreteShell(options.route, options.params);
+  if (!concreteShell) return;
+  const read = (key: string, part: AppPageShellPart) =>
+    options.isrGetFallbackShell ? options.isrGetFallbackShell(key, part) : options.isrGet(key);
+  let cached: ISRCacheEntry | null = null;
+  try {
+    // A path's own shell stores a part beside the page's RSC payload, where
+    // the data cache keeps the page apart from its document.
+    if (options.isrPageReadsFindOwnShells === true && !options.isrGetReadsFallbackShells) {
+      const part = await read(options.isrRscKey(options.cleanPathname, null), "rsc");
+      if (isAppPprOwnShellEntry(part)) cached = part;
+    }
+    cached ??= await read(options.isrHtmlKey(options.cleanPathname), "document");
+  } catch (isrReadError) {
+    options.isrDebug?.("MISS (fallback shell read error)", options.cleanPathname);
+    console.error("[vinext] ISR fallback shell cache read error:", isrReadError);
+    return;
+  }
+  if (cached === null || cached.isExpired === true) return;
+  const value = cached.value.value;
+  // A page stored under the shell's key has no values to seed.
+  if (value?.kind !== "APP_PAGE" || !isAppPprDynamicFallbackShellHtml(value.html)) return;
+  const { parseAppPprShellState } = await import("./app-ppr-fallback-shell.js");
+  const resumeDataCache = parseResumeDataCache(
+    parseAppPprShellState(value.postponed)?.resumeDataCache ?? undefined,
+  );
+  if (resumeDataCache !== null) _setResumeDataCacheSeed(resumeDataCache);
 }
 
 export const appPagePprRuntime: AppPagePprRuntime<AppPageDispatchRoute> = {

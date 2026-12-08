@@ -23,6 +23,7 @@ import {
 import type { CacheEntryReuseProof } from "../server/cache-proof.js";
 import { RenderedPageEntryContext } from "./caught-not-found-boundaries.js";
 import { SegmentActivityContext } from "./internal/segment-activity-context.js";
+import { getSegmentReactKey } from "./internal/segment-react-key.js";
 import {
   getBfcacheIdMapContext,
   getBfcacheSegmentIdContext,
@@ -516,7 +517,7 @@ function BfcacheActivitySlotBoundary({
         // ids can exist under cacheComponents. Consumers should query by visible
         // scope when that distinction matters.
         <React.Activity
-          key={entry.stateKey}
+          key={getSegmentReactKey(entry.stateKey)}
           mode={entry.stateKey === activeStateKey ? "visible" : "hidden"}
         >
           <SegmentActivityContext.Provider value={isActive && entry.stateKey === activeStateKey}>
@@ -533,6 +534,23 @@ function BfcacheActivitySlotBoundary({
       ))}
     </>
   );
+}
+
+/**
+ * Keys a server-built boundary by its segment state key. The server tree
+ * passes the concrete key as a prop and leaves the React key to this client
+ * component, which keys structurally during SSR and resume and concretely in
+ * the browser (`getSegmentReactKey`). A key set in a server component travels
+ * in the Flight payload as is, so it can't differ between the two.
+ */
+export function SegmentKeyBoundary({
+  children,
+  segmentKey,
+}: {
+  children?: React.ReactNode;
+  segmentKey: string;
+}) {
+  return <React.Fragment key={getSegmentReactKey(segmentKey)}>{children}</React.Fragment>;
 }
 
 /**
@@ -556,11 +574,11 @@ export function BfcacheSegmentBoundary({
   const activeStateKey = resolveBfcacheSegmentStateKey(id, identityMap, bfcacheIdMap);
 
   if (!BfcacheSegmentIdContext || activeStateKey === undefined) {
-    return <React.Fragment key={stateKey}>{children}</React.Fragment>;
+    return <React.Fragment key={getSegmentReactKey(stateKey)}>{children}</React.Fragment>;
   }
   if (!isCacheComponentsEnabled()) {
     return (
-      <BfcacheSegmentIdContext.Provider key={activeStateKey} value={id}>
+      <BfcacheSegmentIdContext.Provider key={getSegmentReactKey(activeStateKey)} value={id}>
         {children}
       </BfcacheSegmentIdContext.Provider>
     );
@@ -691,7 +709,10 @@ function BfcacheSlotBoundary({ content, id }: { content: React.ReactNode; id: st
   // while dynamic layouts and slot branches remount.
   if (!isCacheComponentsEnabled()) {
     return (
-      <SegmentContext.Provider key={getNonCacheComponentsSegmentKey(id, activeStateKey)} value={id}>
+      <SegmentContext.Provider
+        key={getSegmentReactKey(getNonCacheComponentsSegmentKey(id, activeStateKey))}
+        value={id}
+      >
         {content}
       </SegmentContext.Provider>
     );

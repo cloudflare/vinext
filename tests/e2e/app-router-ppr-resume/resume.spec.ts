@@ -1,4 +1,5 @@
 import { expect, test } from "../fixtures";
+import { waitForAppRouterHydration } from "../helpers";
 
 // A Cache Components route served from its fallback shell sends the stored
 // shell at once and streams only its holes, as Next.js's partial prerendering
@@ -437,5 +438,43 @@ test("shows a root-param page's prefetched static shell while the page renders",
   await expect(page.locator("#greeting-loading")).toBeVisible();
   releaseNavigation();
   await expect(page.locator("#greeting")).toHaveText("hello guest");
+  expect(consoleErrors).toEqual([]);
+});
+
+// Ported from Next.js:
+// test/e2e/app-dir/resume-data-cache/resume-data-cache.test.ts
+// ("should use RDC for server action re-renders")
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/resume-data-cache/resume-data-cache.test.ts
+// The build prerenders the page's shell with its cached value. Like Next.js,
+// a Server Action's re-render resumes from that shell's data, so the cached
+// value stays the one the page showed while the uncached one renders again.
+test("keeps the shell's cached values when a server action re-renders the page", async ({
+  page,
+  consoleErrors,
+}) => {
+  await page.goto("/en/server-action");
+  await waitForAppRouterHydration(page);
+  const cached = page.locator("#cached-random");
+  const uncached = page.locator("#uncached-random");
+  await expect(uncached).not.toHaveText("Loading...");
+  const initialCached = await cached.textContent();
+  const initialUncached = await uncached.textContent();
+  expect(initialCached).toMatch(/^cache-random-\d+\.\d+$/);
+
+  const actionResponse = page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      response.request().headers()["next-action"] !== undefined,
+  );
+  await page.locator("#refresh-button").click();
+  await actionResponse;
+
+  await expect
+    .poll(async () => {
+      const text = await uncached.textContent();
+      return text === "Loading..." ? null : text !== initialUncached;
+    })
+    .toBe(true);
+  await expect(cached).toHaveText(initialCached ?? "");
   expect(consoleErrors).toEqual([]);
 });

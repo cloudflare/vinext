@@ -72,48 +72,6 @@ export function stripAppPprDynamicFallbackShellMarker(html: string): string {
     : html;
 }
 
-function formatSegmentKeyParamValue(value: string | string[] | undefined): string {
-  return Array.isArray(value) ? value.join("/") : (value ?? "");
-}
-
-/**
- * A shell's tree keys its segments by its fallback params' placeholders, as
- * `slug|%5Bslug%5D|d`, where a request renders its own values. React resumes
- * only a tree whose keys match, so like Next.js's postponed state, which swaps
- * its fallback param placeholders for the request's values, the keys are
- * rewritten to the request's before it resumes. Both sides are the encoded
- * values the segment keys hold.
- */
-export function replaceAppPprShellFallbackParamKeys(
-  postponed: unknown,
-  replacements: ReadonlyArray<{
-    name: string;
-    shellValue: string | string[] | undefined;
-    requestValue: string | string[] | undefined;
-  }>,
-): unknown {
-  const tokens = replacements
-    .map(({ name, shellValue, requestValue }) => ({
-      from: `"${name}|${formatSegmentKeyParamValue(shellValue)}|`,
-      to: `"${name}|${formatSegmentKeyParamValue(requestValue)}|`,
-    }))
-    .filter(({ from, to }) => from !== to);
-  if (tokens.length === 0) return postponed;
-  const replace = (value: unknown): unknown => {
-    if (typeof value === "string") {
-      let replaced = value;
-      for (const { from, to } of tokens) replaced = replaced.replaceAll(from, to);
-      return replaced;
-    }
-    if (Array.isArray(value)) return value.map(replace);
-    if (value !== null && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replace(item)]));
-    }
-    return value;
-  };
-  return replace(postponed);
-}
-
 /**
  * What a request resumes a dynamic shell from, stored as its entry's
  * `postponed` value.

@@ -121,9 +121,16 @@ describe("renderVinextBuiltUrl", () => {
     );
   });
 
-  it("preserves one native ESM module identity for JavaScript hosts", () => {
+  it("versions chunks JavaScript hosts name, as the imports between chunks are (#3437)", () => {
+    // Next.js test/e2e/app-dir/worker: every `/_next/` request carries `dpl`.
     expect(renderVinextBuiltUrl("_next/static/chunk.js", "", "dpl_123", "js")).toBe(
+      "/_next/static/chunk.js?dpl=dpl_123",
+    );
+    expect(renderVinextBuiltUrl("_next/static/chunk.js", "", undefined, "js")).toBe(
       "/_next/static/chunk.js",
+    );
+    expect(renderVinextBuiltUrl("_next/static/media/font.abcd1234.woff2", "", "dpl_123", "js")).toBe(
+      "/_next/static/media/font.abcd1234.woff2",
     );
   });
 
@@ -136,7 +143,7 @@ describe("renderVinextBuiltUrl", () => {
     );
   });
 
-  it("versions worker entries and worker-owned assets without versioning app chunks", () => {
+  it("versions worker entries and worker-owned assets", () => {
     expect(
       renderVinextBuiltUrl(
         "_next/static/workers/image-worker.js",
@@ -169,6 +176,22 @@ describe("renderVinextBuiltUrl", () => {
     expect(renderVinextBuiltUrl("_next/static/media/bg.abcd1234.png", "", "dpl_123", "css")).toBe(
       "/_next/static/media/bg.abcd1234.png?dpl=dpl_123",
     );
+  });
+
+  it("names font files in stylesheets without a deployment ID, as their preloads do", () => {
+    // A next/font CSS module names its font files with a Vite query.
+    expect(
+      renderVinextBuiltUrl(
+        "_next/static/media/geist.B1a2C3d4.woff2?vinext_css_url_asset=geist.woff2",
+        "",
+        "dpl_123",
+        "css",
+        "layout.tsx.css",
+      ),
+    ).toBe("/_next/static/media/geist.B1a2C3d4.woff2?vinext_css_url_asset=geist.woff2");
+    expect(
+      renderVinextBuiltUrl("_next/static/media/hero.png", "", "dpl_123", "css", "page.css"),
+    ).toBe("/_next/static/media/hero.png?dpl=dpl_123");
   });
 
   it("combines path asset prefixes and deployment IDs", () => {
@@ -661,7 +684,12 @@ describe("assetPrefix end-to-end build", () => {
 
   // Ported from Next.js: test/production/deployment-id-handling/deployment-id-handling.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/production/deployment-id-handling/deployment-id-handling.test.ts
-  it("deployment ID: keeps native ESM URLs on one module identity", async () => {
+  // Next 16 under Turbopack versions every `/_next/static` request, chunks
+  // and dynamic imports included (#3437). Native ESM keys a module by its full
+  // URL, so the same `?dpl=` has to reach every place a chunk is named: the
+  // imports between chunks, `__vite__mapDeps`, and the HTML tags. Otherwise
+  // one chunk runs twice, once per URL.
+  it("deployment ID: versions every chunk URL and loads no chunk under two URLs", async () => {
     const built = await buildFixtureWithConfig(`deploymentId: "dpl_123",`, register);
     const clientDir = path.join(built.outDir, "client");
     const builtFiles: string[] = [];
@@ -674,12 +702,28 @@ describe("assetPrefix end-to-end build", () => {
       }
     };
     collectFiles(clientDir);
-    const clientJavaScript = builtFiles
-      .filter((file) => /\.[cm]?js$/.test(file))
-      .map((file) => fs.readFileSync(file, "utf8"))
-      .join("\n");
-    // Module URLs stay unversioned. Stylesheets have no module identity.
-    expect(clientJavaScript).not.toMatch(/\.[cm]?js\?dpl=/);
+
+    // Every URL each built chunk is reached under, keyed by its path.
+    const urlsByChunk = new Map<string, Set<string>>();
+    const recordChunkUrl = (url: URL) => {
+      const urls = urlsByChunk.get(url.pathname) ?? new Set<string>();
+      urls.add(url.pathname + url.search);
+      urlsByChunk.set(url.pathname, urls);
+    };
+    const origin = "http://vinext.test";
+    const chunkSpecifierRe = /["'`]((?:\.{1,2}\/|\/_next\/static\/)[^"'`\s?]*?\.js)(\?[^"'`\s]*)?["'`]/g;
+    let chunkSpecifiers = 0;
+    for (const file of builtFiles.filter((name) => name.endsWith(".js"))) {
+      const fileUrl = new URL("/" + path.relative(clientDir, file).split(path.sep).join("/"), origin);
+      for (const match of fs.readFileSync(file, "utf8").matchAll(chunkSpecifierRe)) {
+        const target = new URL(match[1] + (match[2] ?? ""), fileUrl);
+        if (!fs.existsSync(path.join(clientDir, target.pathname))) continue;
+        chunkSpecifiers++;
+        expect(match[2], `${match[1]} in ${path.relative(clientDir, file)}`).toBe("?dpl=dpl_123");
+        recordChunkUrl(target);
+      }
+    }
+    expect(chunkSpecifiers).toBeGreaterThan(0);
     // public/ files are not versioned build assets.
     expect(findPublicCssMaskUrl(clientDir)).toBe("/heart-mask.svg");
 
@@ -702,9 +746,20 @@ describe("assetPrefix end-to-end build", () => {
       expect(assetUrls.length).toBeGreaterThan(0);
       const bootstrapModuleUrl = html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/)?.[1];
       expect(bootstrapModuleUrl).toBeDefined();
-      expect(bootstrapModuleUrl).not.toContain("dpl=");
-      for (const assetUrl of assetUrls.filter((url) => /\.js(?:[?#]|$)/.test(url))) {
-        expect(assetUrl).not.toContain("dpl=");
+      expect(bootstrapModuleUrl).toContain("?dpl=dpl_123");
+      for (const assetUrl of assetUrls.filter((url) => /\.(?:js|css)(?:[?#]|$)/.test(url))) {
+        expect(assetUrl).toContain("dpl=dpl_123");
+        if (/\.js(?:[?#]|$)/.test(assetUrl)) recordChunkUrl(new URL(assetUrl, origin));
+      }
+      // The RSC payload names client reference chunks by URL as well.
+      const flightChunkUrls = Array.from(
+        html.matchAll(/(\/_next\/static\/[^"'\\\s]+?\.js(?:\?dpl=[\w-]+)?)/g),
+        (match) => match[1],
+      );
+      for (const chunkUrl of flightChunkUrls) recordChunkUrl(new URL(chunkUrl, origin));
+
+      for (const [chunk, urls] of urlsByChunk) {
+        expect([...urls], chunk).toEqual([`${chunk}?dpl=dpl_123`]);
       }
     } finally {
       server.close();

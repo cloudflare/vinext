@@ -137,6 +137,7 @@ const projectServers = {
       "app-router-prod/image-config-chunk.spec.ts",
       "app-router/nextjs-compat/image-lcp.spec.ts",
       "app-router-prod/pages-navigation-chunk.spec.ts",
+      "app-router-prod/pages-prefetch-as-app-route.spec.ts",
       "app-router-prod/pages-res-revalidate.spec.ts",
       "app-router-prod/client-reference-groups.spec.ts",
       "app-router-prod/route-manifest-chunk.spec.ts",

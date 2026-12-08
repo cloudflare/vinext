@@ -135,7 +135,9 @@ export function finalizeStaticAssetsPrerenderOutput(
           route,
         ),
       );
-    } else if (route.router === "metadata") {
+    } else if (route.router === "metadata" || route.router === "route") {
+      // A Route Handler's stored body is an APP_ROUTE entry, as a metadata
+      // route's is.
       count += Number(
         writeCacheAsset(
           outputDir,

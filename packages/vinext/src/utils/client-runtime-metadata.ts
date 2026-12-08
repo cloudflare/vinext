@@ -25,6 +25,7 @@ import {
   manifestFileWithAssetPrefix,
 } from "./manifest-paths.js";
 import { isAbsoluteAssetPrefix, resolveAssetsDir } from "./asset-prefix.js";
+import { appendDeploymentIdQuery } from "./deployment-id.js";
 import type { ClientReferenceChunks } from "./client-reference-chunks.js";
 import type { SriAlgorithm } from "../config/next-config.js";
 
@@ -234,9 +235,15 @@ export function computeClientRuntimeMetadata(opts: {
     if (entry) metadata.clientEntryFile = entry;
   }
 
+  // A build with a deploymentId gave every import between its chunks the
+  // deployment query, so each chunk URL named here carries it too: a module's
+  // identity is its full URL (cloudflare/vinext#3437).
+  const deploymentId = clientEntryManifest?.deploymentId;
+  const versionChunkUrl = (url: string): string =>
+    deploymentId && /\.m?js$/.test(url) ? appendDeploymentIdQuery(url, deploymentId) : url;
   const appAssetUrl = (file: string): string => {
     const url = manifestFileWithAssetPrefix(file, opts.assetBase, opts.assetPrefix);
-    return isAbsoluteAssetPrefix(opts.assetPrefix) ? url : "/" + url;
+    return versionChunkUrl(isAbsoluteAssetPrefix(opts.assetPrefix) ? url : "/" + url);
   };
   // Hydration needs them, so they don't depend on Vite's build manifest.
   const referenceChunks = clientEntryManifest?.appClientReferenceChunks;
@@ -312,7 +319,7 @@ export function computeClientRuntimeMetadata(opts: {
     addDynamicImportPreloadAliases(dynamicImportPreloads, buildManifest, clientReferenceSources);
   }
   const dynamicPreloads = dynamicImportPreloadsWithBase(dynamicImportPreloads, (file) =>
-    manifestFileWithAssetPrefix(file, opts.assetBase, opts.assetPrefix),
+    versionChunkUrl(manifestFileWithAssetPrefix(file, opts.assetBase, opts.assetPrefix)),
   );
   if (Object.keys(dynamicPreloads).length > 0) {
     metadata.dynamicPreloads = dynamicPreloads;

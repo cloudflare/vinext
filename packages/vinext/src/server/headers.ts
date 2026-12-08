@@ -156,6 +156,13 @@ export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life
  */
 export const VINEXT_PRERENDER_LINK_HEADER = "x-vinext-prerender-link";
 
+/**
+ * Prerender-only side channel carrying a Route Handler's own Cache-Control
+ * (empty when it set none). The response pipeline may set a framework policy
+ * on the public header, so the build stores this one with the body.
+ */
+export const VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER = "x-vinext-prerender-route-cache-control";
+
 /** Prerender-only Pages marker: "0" confirms the page render used the requested URL. */
 export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
 
@@ -195,6 +202,15 @@ export const VINEXT_METADATA_ROUTE_CACHE_HEADER = "x-vinext-metadata-route-cache
  * render that's never stored can leave them out. Not part of the RSC cache key.
  */
 export const VINEXT_MOUNTED_LAYOUTS_HEADER = "X-Vinext-Mounted-Layouts";
+
+/**
+ * Hashed identities of the layouts a hover prefetch's static shell already
+ * holds (`<Link unstable_dynamicOnHover>`), so its dynamic render can leave
+ * them out, as Next.js's dynamic-on-hover request renders only the segments
+ * its segment cache misses. The client fills them in from that shell. Not part
+ * of the RSC cache key: a render that leaves a layout out is never stored.
+ */
+export const VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER = "X-Vinext-Prefetch-Shell-Layouts";
 
 /**
  * Side-channel signal that an RSC response (HTTP 200) encodes a `redirect()`
@@ -323,6 +339,7 @@ export const FLIGHT_HEADERS: readonly string[] = [
   "next-router-segment-prefetch",
   "x-vinext-rsc-state-fingerprint",
   "x-vinext-mounted-layouts",
+  "x-vinext-prefetch-shell-layouts",
 ];
 
 // ---------------------------------------------------------------------------
@@ -370,6 +387,7 @@ export const VINEXT_INTERNAL_HEADERS = [
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
   VINEXT_PRERENDER_LINK_HEADER,
+  VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,

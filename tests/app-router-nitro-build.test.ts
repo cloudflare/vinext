@@ -183,4 +183,50 @@ export const esmValue = "from-esm-package";
         .toString(),
     ).toBe("PNG");
   });
+
+  // cloudflare/vinext#3478. The RSC and SSR services were split: their lazy
+  // chunks imported shared code back from the service's index.js. Nitro
+  // bundles the services again, and when that bundle split, rolldown put the
+  // entry module in a shared chunk and exported its namespace
+  // (`rsc_exports`, `ssr_exports`) without declaring it.
+  it("builds each Nitro service as one chunk, with no namespace exported undeclared", async () => {
+    const listFiles = async (dir: string): Promise<string[]> =>
+      (await fs.readdir(dir, { recursive: true, withFileTypes: true }))
+        .filter((entry) => entry.isFile())
+        .map((entry) => path.join(entry.parentPath, entry.name));
+    const importSpecifier = /(?:\bfrom\s*|\bimport\s*\(?\s*)["']([^"']+)["']/g;
+
+    for (const service of ["rsc", "ssr"]) {
+      const serviceDir = path.join(root, ".nitro/vite/services", service);
+      const serviceEntry = path.join(serviceDir, "index.js");
+      await expect(fs.stat(serviceEntry)).resolves.toBeTruthy();
+      for (const file of await listFiles(serviceDir)) {
+        if (file === serviceEntry || !/\.[cm]?js$/.test(file)) continue;
+        const code = await fs.readFile(file, "utf8");
+        for (const [, specifier] of code.matchAll(importSpecifier)) {
+          if (!specifier.startsWith(".")) continue;
+          expect(path.resolve(path.dirname(file), specifier), file).not.toBe(serviceEntry);
+        }
+      }
+    }
+
+    // The check from the issue: every `*_exports` a chunk exports is declared
+    // in that chunk.
+    for (const file of await listFiles(path.join(root, ".output/server"))) {
+      if (!file.endsWith(".mjs")) continue;
+      const code = await fs.readFile(file, "utf8");
+      for (const clause of code.matchAll(/\bexport\s*\{([^}]*)\}/g)) {
+        for (const binding of clause[1].split(",")) {
+          const local = binding.trim().split(/\s+as\s+/)[0];
+          if (!/^(?:rsc|ssr)_exports$/.test(local)) continue;
+          expect(
+            code,
+            `${path.relative(root, file)} exports ${local} without declaring it`,
+          ).toMatch(
+            new RegExp(`(?:\\b(?:const|let|var|function|class)\\s+|import\\s*\\*\\s*as\\s+)${local}\\b`),
+          );
+        }
+      }
+    }
+  });
 });

@@ -14,6 +14,7 @@ import { describe, it, expect, vi } from "vite-plus/test";
 import {
   generateBrowserEntry,
   generateBrowserRouteManifestModule,
+  toClientRouterFilterInterceptPrefixes,
   toLinkPrefetchRoute,
   toLinkPrefetchRoutes,
 } from "../packages/vinext/src/entries/app-browser-entry.js";
@@ -3715,6 +3716,47 @@ describe("Pages Router entry template", () => {
     }
   });
 
+  // Ported from Next.js: test/e2e/app-dir/pages-prefetch-as-app-route-i18n/pages-prefetch-as-app-route-i18n.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/pages-prefetch-as-app-route-i18n/pages-prefetch-as-app-route-i18n.test.ts
+  it("publishes client router filter redirects only with experimental.clientRouterFilterRedirects", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-filter-redirects-"));
+    const pagesDir = path.join(tmpDir, "pages");
+
+    try {
+      fs.mkdirSync(pagesDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pagesDir, "index.tsx"),
+        "export default function Page() { return null; }",
+      );
+      const redirects = async () => [
+        { source: "/fr/legacy", destination: "/fr", permanent: false, locale: false as const },
+      ];
+      const i18n = { locales: ["en", "fr"], defaultLocale: "en" };
+
+      const enabled = await generateClientEntry(
+        pagesDir,
+        await resolveNextConfig({
+          i18n,
+          experimental: { clientRouterFilterRedirects: true },
+          redirects,
+        }),
+        createValidFileMatcher(),
+      );
+      expect(enabled).toContain(
+        'window.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__ = ["/fr/legacy"];\n',
+      );
+
+      const disabled = await generateClientEntry(
+        pagesDir,
+        await resolveNextConfig({ i18n, redirects }),
+        createValidFileMatcher(),
+      );
+      expect(disabled).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("embeds the build-time public-file inventory", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-public-entry-"));
     const pagesDir = path.join(tmpDir, "pages");
@@ -4108,6 +4150,43 @@ describe("Pages Router entry template", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  // Next.js adds the static prefix of the route a dynamic interception path
+  // intercepts to the client router filter:
+  // packages/next/src/lib/create-client-router-filter.ts
+  it("publishes the client router filter prefixes of dynamic interception routes", async () => {
+    const fixturesDir = path.resolve(import.meta.dirname, "fixtures");
+    const graph = await buildAppRouteGraph(
+      path.join(fixturesDir, "app-basic", "app"),
+      createValidFileMatcher(),
+    );
+    const prefixes = toClientRouterFilterInterceptPrefixes(graph.routes);
+    // top/@modal/(..)film/[imdbId]
+    expect(prefixes).toContain("/film");
+    // admin/@modal/(...)photos/[id]
+    expect(prefixes).toContain("/photos");
+    // interception-dyn-single/@modal/(.)[a]/[b]
+    expect(prefixes).toContain("/interception-dyn-single");
+    // slow-intercept/@modal/(.)photo: a static interception path
+    expect(prefixes).not.toContain("/slow-intercept/photo");
+
+    const pagesDir = path.join(fixturesDir, "pages-basic", "pages");
+    const withIntercepts = await generateClientEntry(
+      pagesDir,
+      await resolveNextConfig({}),
+      createValidFileMatcher(),
+      { clientRouterFilterIntercepts: ["/film"] },
+    );
+    expect(withIntercepts).toContain(
+      'window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__ = ["/film"];',
+    );
+    const withoutIntercepts = await generateClientEntry(
+      pagesDir,
+      await resolveNextConfig({}),
+      createValidFileMatcher(),
+    );
+    expect(withoutIntercepts).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__");
   });
 
   it("leaves Pages API routes out of the client entry", async () => {

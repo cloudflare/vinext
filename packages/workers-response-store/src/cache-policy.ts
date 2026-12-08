@@ -19,6 +19,33 @@ function parseSeconds(value: string | undefined): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
+/**
+ * Splits a Cache-Control value on the commas between its directives. A directive's value may be
+ * a quoted string (RFC 9111 5.2, RFC 9110 5.6.4), whose commas, and backslash-escaped quotes,
+ * belong to that value: `ext="x,max-age=20"` is one extension directive, not a `max-age`.
+ */
+function splitDirectives(cacheControl: string): string[] {
+  const directives: string[] = [];
+  let start = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let index = 0; index < cacheControl.length; index++) {
+    const character = cacheControl[index];
+    if (escaped) {
+      escaped = false;
+    } else if (quoted && character === "\\") {
+      escaped = true;
+    } else if (character === '"') {
+      quoted = !quoted;
+    } else if (character === "," && !quoted) {
+      directives.push(cacheControl.slice(start, index));
+      start = index + 1;
+    }
+  }
+  directives.push(cacheControl.slice(start));
+  return directives;
+}
+
 type CacheLifetime = {
   /** Seconds the response is fresh for, counted from its generation. */
   maxAge: number;
@@ -36,7 +63,7 @@ function parseCacheLifetime(headers: Headers): CacheLifetime {
     headers.get("Cache-Control");
 
   const directives = new Map<string, string | undefined>();
-  for (const part of cacheControl?.split(",") ?? []) {
+  for (const part of cacheControl ? splitDirectives(cacheControl) : []) {
     const [rawName, ...rawValue] = part.trim().split("=");
     if (!rawName) {
       continue;

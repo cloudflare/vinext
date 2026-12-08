@@ -5276,8 +5276,21 @@ describe("static-shell prefetch", () => {
       // The shell it was reused from stays cached for its own URL.
       expect(findEntry("/shop/electronics/phone")?.cacheForNavigation).toBe(true);
 
-      // Its tree keeps the segment values of its own path.
-      await prefetch("/shop/electronics/tablet", fetch, 2);
+      // Ported from Next.js: test/e2e/app-dir/segment-cache/vary-params ("caches
+      // head segment when generateMetadata does not access params"). Another
+      // path with the same values for the params it read reuses its content
+      // without a request, but only as a shell: its tree keeps the segment
+      // values of its own path, so a navigation renders the path's own tree.
+      await prefetch("/shop/electronics/tablet", fetch, 1);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const otherPath = findEntry("/shop/electronics/tablet");
+      expect(otherPath?.cacheForNavigation).toBe(false);
+      expect(otherPath?.snapshot?.staticShell).toBe("partial");
+      expect(otherPath?.snapshot?.renderedPathAndSearch).toBe("/shop/electronics/tablet");
+      // The shell it was reused from is still its own path's page.
+      expect(findEntry("/shop/electronics/phone")?.snapshot?.staticShell).toBe("complete");
+
+      await prefetch("/shop/clothing/shirt", fetch, 2);
       expect(fetch).toHaveBeenCalledTimes(2);
     });
 

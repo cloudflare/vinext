@@ -2598,9 +2598,51 @@ describe("resolveNextConfig use cache timeouts (#1126)", () => {
   });
 });
 
+describe("resolveNextConfig clientRouterFilterRedirects", () => {
+  // Next.js adds the static sources of the original (unprocessed) redirects to
+  // the client router filter: packages/next/src/build/index.ts and
+  // packages/next/src/lib/create-client-router-filter.ts (v16.4.6).
+  const redirects = async () => [
+    { source: "/fr/legacy", destination: "/fr", permanent: false, locale: false as const },
+    { source: "/old/", destination: "/new", permanent: true },
+    { source: "/blog/:slug", destination: "/posts/:slug", permanent: true },
+    { source: "/docs/(.*)", destination: "/", permanent: true },
+  ];
+
+  it("is empty without experimental.clientRouterFilterRedirects", async () => {
+    const resolved = await resolveNextConfig({ redirects });
+    expect(resolved.clientRouterFilterRedirects).toEqual([]);
+  });
+
+  it("keeps the static sources of the original redirects", async () => {
+    const resolved = await resolveNextConfig({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+      experimental: { clientRouterFilterRedirects: true },
+      redirects,
+    });
+    expect(resolved.clientRouterFilterRedirects).toEqual(["/fr/legacy", "/old"]);
+  });
+
+  it("is empty when experimental.clientRouterFilter is disabled", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { clientRouterFilter: false, clientRouterFilterRedirects: true },
+      redirects,
+    });
+    expect(resolved.clientRouterFilterRedirects).toEqual([]);
+  });
+});
+
 describe("resolveNextConfig prefetchInlining", () => {
   it("reads experimental.prefetchInlining from next.config", async () => {
-    const disabled = await resolveNextConfig({});
+    // Next.js 16.4.6 enables it by default (config-shared.ts).
+    const byDefault = await resolveNextConfig({});
+    expect(byDefault.prefetchInlining).toEqual({ maxBundleSize: 10240, maxSize: 2048 });
+    expect((await resolveNextConfig(null)).prefetchInlining).toEqual({
+      maxBundleSize: 10240,
+      maxSize: 2048,
+    });
+
+    const disabled = await resolveNextConfig({ experimental: { prefetchInlining: false } });
     expect(disabled.prefetchInlining).toBe(false);
 
     const enabledByBoolean = await resolveNextConfig({
@@ -3193,6 +3235,7 @@ describe("detectNextIntlConfig", () => {
       staticPageGenerationTimeout: 60,
       useCacheTimeout: 54,
       redirects: [],
+      clientRouterFilterRedirects: [],
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
       headers: [],
       images: undefined,

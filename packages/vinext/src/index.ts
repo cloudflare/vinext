@@ -136,6 +136,7 @@ import {
 import {
   generateBrowserEntry,
   generateBrowserRouteManifestModule,
+  toClientRouterFilterInterceptPrefixes,
   toHashedRouteHandlerRoutes,
   toLinkPrefetchRoutes,
 } from "./entries/app-browser-entry.js";
@@ -239,6 +240,12 @@ import {
   type NitroPublicFilesOptions,
 } from "./build/nitro-public-files.js";
 import type { TracedFiles, TracedPackages } from "./build/nitro-trace-includes.js";
+import {
+  mergeNitroTraceDeps,
+  nitroTracedExternals,
+  type NitroTraceDep,
+} from "./build/nitro-trace-deps.js";
+import { emitNitroPrerenderOutput } from "./build/nitro-prerender-output.js";
 import {
   emitNextClientRuntimeManifests,
   getPagesManifestPage,
@@ -364,6 +371,7 @@ import { createAppSegmentConfigValidationPlugin } from "./plugins/app-segment-co
 import { createMetadataImageDefaultExportPlugin } from "./plugins/metadata-image-default-export.js";
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
+import { createDeploymentIdChunkImportsPlugin } from "./plugins/deployment-id-chunk-imports.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
 import {
   collectAppDefaultSegmentPaths,
@@ -400,6 +408,7 @@ import {
   VINEXT_OPTIMIZE_DEPS_EXCLUDE,
 } from "./plugins/rsc-client-shim-excludes.js";
 import { createServerExternalsManifestPlugin } from "./plugins/server-externals-manifest.js";
+import { createNitroRequiredExternalsPlugin } from "./plugins/nitro-required-externals.js";
 import { createTransitiveExternalsPlugin } from "./plugins/transitive-externals.js";
 // Keep this source-relative: resolving through vinext's package export can read
 // a stale built copy while developing or testing the source tree.
@@ -414,6 +423,7 @@ import {
   createGoogleFontsPlugin,
   createLocalFontsPlugin,
 } from "./plugins/fonts.js";
+import { createFontCssPlugin, createFontCssStore } from "./plugins/font-css.js";
 import { computeClientRuntimeMetadata } from "./utils/client-runtime-metadata.js";
 import {
   VINEXT_CLIENT_ENTRY_MANIFEST,
@@ -1981,6 +1991,8 @@ const PAGES_REQUEST_STAGE_ENTRY = resolveRuntimeEntryModule("pages-request-stage
 const PAGES_RESPONSE_STAGE_ENTRY = resolveRuntimeEntryModule("pages-response-stage-entry");
 const NITRO_PUBLIC_FILES_ENTRY = resolveRuntimeEntryModule("nitro-public-files");
 const NITRO_PUBLIC_FILES_PLUGIN = resolveRuntimeEntryModule("nitro-public-files-plugin");
+const NITRO_PRERENDER_SEED_ENTRY = resolveRuntimeEntryModule("nitro-prerender-seed");
+const SEED_CACHE_ENTRY = resolveRuntimeEntryModule("seed-cache");
 const SRVX_MIDDLEWARE_ORIGIN_ENTRY = resolveRuntimeEntryModule("srvx-middleware-origin");
 const WORKER_ROUTER_ENTRIES = new Set([
   resolveRuntimeEntryModule("app-router-entry"),
@@ -2025,6 +2037,7 @@ function createStaticImageAsset(imagePath: string): { fileName: string; source: 
 const _shimsDir = path.resolve(__dirname, "shims") + "/";
 const _serverDir = path.resolve(__dirname, "server");
 const _fontGoogleShimPath = resolveShimModulePath(_shimsDir, "font-google");
+const _fontUtilsShimPath = resolveShimModulePath(_shimsDir, "font-utils");
 const _appBrowserServerActionClientPath = resolveShimModulePath(
   _serverDir,
   "app-browser-server-action-client",
@@ -2396,7 +2409,8 @@ type NitroSetupContext = {
     output?: { serverDir?: string };
     publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
     routeRules?: Record<string, { headers?: Record<string, string> }>;
-    traceDeps?: (string | RegExp)[];
+    noExternals?: boolean | (string | RegExp)[];
+    traceDeps?: NitroTraceDep[];
     traceOpts?: {
       hooks?: {
         tracedFiles?: (tracedFiles: TracedFiles) => void | Promise<void>;
@@ -2407,60 +2421,34 @@ type NitroSetupContext = {
   logger?: {
     warn?: (message: string) => void;
   };
-  hooks: { callHook(name: string, ...args: unknown[]): Promise<unknown> };
+  hooks: {
+    callHook(name: string, ...args: unknown[]): Promise<unknown>;
+    afterEach(callback: (event: { name: string }) => void): () => void;
+  };
 };
 
 /**
- * The packages Nitro's externals plugin keeps out of its server bundle and
- * copies into `.output/server/node_modules`.
+ * The packages vinext names in Nitro's `traceDeps`, which Nitro copies into
+ * `.output/server/node_modules` whether the server loads them or not
+ * (nitrojs/nitro#4391). Server externals are not named: `mergeNitroTraceDeps`
+ * adds them as patterns, so only the ones the server loads are copied (#3950).
  *
- * Next.js' default server externals are passed as one pattern rather than by
- * name. Nitro externalizes and traces an import that matches either form, but
- * it force-copies every package named as a string, imported or not
- * (nitrojs/nitro#4391), so naming the whole default list copied packages
- * such as playwright, typescript and webpack that the server never imports
- * (#3950). `next build` copies only what its output tracing finds imported
- * (packages/next/src/build/collect-build-traces.ts). The app's own
- * `serverExternalPackages` stay named, as the app chose them.
- *
- * React is named too: the SSR environment leaves `react` and `react-dom`
+ * React is named: the SSR environment leaves `react` and `react-dom`
  * external, and a CommonJS dependency vinext bundles into it (styled-jsx)
  * reaches them through `createRequire(import.meta.url)("react")`, which
  * Nitro cannot see. If Nitro bundled the ESM imports of React, that require
  * loaded a second copy from the nearest node_modules (Invalid hook call), or
  * none once `.output` moved (#3746). Kept external and traced, both resolve
- * to the copy in `.output/server/node_modules`, which Node loads once.
+ * to the copy in `.output/server/node_modules`, which Node loads once. The
+ * server always loads React, so naming it copies nothing extra.
  * `transpilePackages` opts React back into the bundle, as for `vinext start`.
  */
-function resolveNitroTraceDeps(
-  traceDeps: readonly (string | RegExp)[],
-  serverExternalPackages: readonly string[],
-  userServerExternalPackages: readonly string[],
+function nitroNamedTraceDeps(
+  traceDeps: readonly NitroTraceDep[],
   transpilePackages: readonly string[],
-): (string | RegExp)[] {
-  const userPackages = new Set(userServerExternalPackages);
-  const defaultPackages = serverExternalPackages.filter((name) => !userPackages.has(name));
+): NitroTraceDep[] {
   const reactPackages = ["react", "react-dom"].filter((name) => !transpilePackages.includes(name));
-  const named = [
-    ...serverExternalPackages.filter((name) => userPackages.has(name)),
-    ...reactPackages,
-  ];
-  // Nitro joins every entry into one alternation between package-path
-  // boundaries, so the pattern has no anchors of its own.
-  const defaultsPattern =
-    defaultPackages.length > 0
-      ? new RegExp(`(?:${defaultPackages.map((name) => escapeRegExp(name)).join("|")})`)
-      : null;
-  return [
-    ...new Set([
-      ...traceDeps.filter(
-        (entry) =>
-          !(entry instanceof RegExp && defaultsPattern && entry.source === defaultsPattern.source),
-      ),
-      ...named,
-      ...(defaultsPattern ? [defaultsPattern] : []),
-    ]),
-  ];
+  return [...new Set([...traceDeps, ...reactPackages])];
 }
 
 function createServerEnvironmentFileNameResolver(
@@ -2578,6 +2566,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let nextConfig: ResolvedNextConfig;
   let nitroBuildDir: string | undefined;
   let nitroOptions: NitroSetupContext["options"] | undefined;
+  // The options of the Nitro build that bundles the server, not the
+  // prerenderer's instance (vinext:nitro-required-externals).
+  let nitroTraceOptions: NitroSetupContext["options"] | undefined;
   // The dev server's server.fs.deny list, which vinext:dev-deny-build-output
   // sets in its config hook and extends in its configEnvironment hook.
   let devFsDeny: string[] | undefined;
@@ -2650,6 +2641,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // through vinext and serves the files through Nitro's static handler.
   let nitroPublicFiles = false;
   let nitroPublicDir = "public";
+  // Where the prerender phase that ran before Nitro bundled its server wrote
+  // vinext-prerender.json and prerendered-routes/ (#3431).
+  let nitroPrerenderManifestDir: string | undefined;
   let resolvedServerExternalPackages: string[] = [];
   let registerNodeOpenTelemetryLoader = false;
   let pagesTsconfigAliases: Record<string, string> = {};
@@ -2769,6 +2763,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let fontOwnerRoutes: Awaited<ReturnType<typeof appRouter>> | null = null;
   let fontOwnerGlobalNotFoundFiles: string[] = [];
   const fontOwnerKeys = new Set<string>();
+  // The CSS modules of the App Router's server font calls — see src/plugins/font-css.ts
+  const fontCss = { store: createFontCssStore(), fontUtilsPath: _fontUtilsShimPath };
   const serverEntryKindsByEnvironment = new Map<string, Set<string>>();
   // The dev environments whose runner loads Pages Router pages directly,
   // by identity: `server.restart()` creates fresh environments, and the old
@@ -3016,6 +3012,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     return _generateClientEntry(pagesDir, nextConfig, fileMatcher, {
       appPrefetchRoutes: toLinkPrefetchRoutes(appRoutes),
       appRouteHandlers: toHashedRouteHandlerRoutes(appRoutes),
+      clientRouterFilterIntercepts: toClientRouterFilterInterceptPrefixes(appRoutes),
       instrumentationClientPath,
       middlewareMatcher: middlewarePath
         ? extractMiddlewareMatcherConfig(middlewarePath)
@@ -3534,6 +3531,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       );
     },
     shouldBuildPlainPages: () => !hasAppDir && !hasCloudflarePlugin && !hasNitroPlugin,
+    // Nitro bundles the built RSC and SSR environments into its own server
+    // output, so prerender before that bundle is built and ship the output.
+    prerenderBeforeEnvironment: () => (hasNitroPlugin ? "nitro" : undefined),
+    onHostPrerendered: (manifestDir) => {
+      nitroPrerenderManifestDir = manifestDir;
+    },
     createContext: () => ({
       cacheConfig: options.cache ?? null,
       configNodeEnv: viteCliBuildConfigNodeEnv,
@@ -7001,13 +7004,23 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                       "const worker = withNitroPagesPublicFiles(pagesWorker);",
                     ]
                   : ["const worker = pagesWorker;"]),
-                "export default { fetch(request, env, ctx) {",
+                // Seed the build's prerendered routes before the first
+                // request, as `vinext start` does at startup (#3431).
+                `import { withNitroPrerenderSeed } from ${JSON.stringify(NITRO_PRERENDER_SEED_ENTRY)};`,
+                `import { seedMemoryCacheFromPrerender } from ${JSON.stringify(SEED_CACHE_ENTRY)};`,
+                "export default withNitroPrerenderSeed({ fetch(request, env, ctx) {",
                 "  return worker.fetch(request, env, {",
                 "    ...ctx,",
                 `    hostRuntime: ${JSON.stringify(nitroHostRuntime)},`,
                 "    middlewareOrigin: resolveSrvxMiddlewareOrigin(request),",
                 "  });",
-                "} };",
+                "} }, seedMemoryCacheFromPrerender);",
+                // The build's prerender server (prod-server.ts) renders Pages
+                // through the Node server entry's exports, not a fetch
+                // handler. The response entry this worker already bundles
+                // has them, and runs no middleware, as `next build`'s static
+                // generation doesn't.
+                'export * from "virtual:vinext-pages-response-entry";',
               ].join("\n");
             }
             return `export { default } from ${JSON.stringify(entry)};`;
@@ -7292,6 +7305,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             return generateSsrEntry(
               hasPagesDir,
               nitroPublicFiles ? NITRO_PUBLIC_FILES_ENTRY : null,
+              hasNitroPlugin ? NITRO_PRERENDER_SEED_ENTRY : null,
             );
           }
           if (id === RESOLVED_APP_BROWSER_ENTRY && hasAppDir) {
@@ -8070,6 +8084,9 @@ export const loadServerActionClient = ${
           if (this.environment?.name !== "client") return;
 
           const manifest: ClientEntryManifest = {};
+          // The server versions the chunk URLs it names with the same id
+          // vinext:deployment-id-chunk-imports gave the imports (#3437).
+          if (nextConfig?.deploymentId) manifest.deploymentId = nextConfig.deploymentId;
           const appBrowserRuntimeModule = toSlash(resolveRuntimeEntryModule("app-browser-entry"));
           for (const chunk of Object.values(bundle)) {
             if (chunk.type !== "chunk") continue;
@@ -11021,9 +11038,10 @@ export const loadServerActionClient = ${
       ownerKeys: fontOwnerKeys,
     }),
     // Google Fonts import rewrite + self-hosting — see src/plugins/fonts.ts
-    createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir),
+    createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir, fontCss),
     // Local font path resolution — see src/plugins/fonts.ts
-    createLocalFontsPlugin(_shimsDir),
+    createLocalFontsPlugin(_shimsDir, fontCss),
+    createFontCssPlugin(fontCss.store),
     // Barrel import optimization:
     // Rewrites `import { Slot } from "radix-ui"` → `import * as Slot from "@radix-ui/react-slot"`
     // for packages listed in optimizePackageImports or DEFAULT_OPTIMIZE_PACKAGES.
@@ -11074,6 +11092,20 @@ export const loadServerActionClient = ${
     // standalone/node_modules/ — uses the bundler's own import graph instead of
     // fragile regex scanning of emitted files.
     createServerExternalsManifestPlugin(),
+    // Server externals reached only through `require()`, `createRequire` or
+    // `require.resolve()` in bundled code, which Nitro can't see, get a
+    // trace-only `require()` so Nitro copies them (#3950).
+    createNitroRequiredExternalsPlugin({
+      // Nitro's own condition for tracing externals instead of bundling them,
+      // read in `applyToEnvironment`, after every Nitro module's setup.
+      isEnabled: () => !!nitroTraceOptions?.node && nitroTraceOptions.noExternals !== true,
+      getTracedExternals: () =>
+        nitroTracedExternals(resolvedServerExternalPackages, nitroTraceOptions),
+      // vinext's server environment output, which `renderChunk` already marked.
+      isNitroServiceOutput: (id) =>
+        !!nitroBuildDir &&
+        isPathInside(path.join(canonicalize(nitroBuildDir), "vite/services"), canonicalize(id)),
+    }),
     // Preserve importer-relative package identity for nested copies of
     // serverExternalPackages. Next.js refuses to externalize these requests
     // when their importer and project-root resolutions differ.
@@ -11247,6 +11279,55 @@ export const loadServerActionClient = ${
           force: true,
         });
       },
+      // Build the RSC and SSR services as one chunk each under Nitro (#3478).
+      // Split, a service's lazy chunks import the code they share with its
+      // entry back from the entry chunk (`import { … } from "../../index.js"`),
+      // so the entry module is both the target of Nitro's `import()` of the
+      // service and a static dependency of the service's own dynamic chunks.
+      // When Nitro bundles that graph again and splits it, rolldown moves the
+      // entry module into a second shared chunk (`_ssr/rsc2.mjs`) and exports
+      // the entry's namespace object (`rsc_exports`) from it without declaring
+      // it, so every route answered 500. Unsplit, nothing imports the entry
+      // statically and Nitro still loads each service lazily. Rolldown keeps
+      // the inlined dynamic imports lazy (each module runs on its first
+      // `import()`), as the split chunks did. An app that chose its own server
+      // chunking keeps it.
+      outputOptions(output) {
+        const environment = this.environment;
+        if (!hasNitroPlugin || environment?.mode !== "build") return;
+        if (environment.name !== "rsc" && environment.name !== "ssr") return;
+        const { advancedChunks, codeSplitting, inlineDynamicImports, manualChunks } = output as {
+          advancedChunks?: unknown;
+          codeSplitting?: unknown;
+          inlineDynamicImports?: unknown;
+          manualChunks?: unknown;
+        };
+        if (
+          advancedChunks !== undefined ||
+          codeSplitting !== undefined ||
+          inlineDynamicImports !== undefined ||
+          manualChunks !== undefined
+        ) {
+          return;
+        }
+        return { ...output, codeSplitting: false };
+      },
+      // Ship the routes the prerender phase rendered before this bundle was
+      // built (vinext:build-lifecycle-host-prerender) inside Nitro's server
+      // output, where the service entries seed them from (#3431). Presets
+      // without a filesystem (`node: false`, Workers) can't read them; their
+      // routes render on demand as before.
+      generateBundle(_options, bundle) {
+        if (this.environment?.name !== "nitro" || !nitroPrerenderManifestDir) return;
+        if (!nitroOptions || nitroOptions.dev || nitroOptions.node === false) return;
+        emitNitroPrerenderOutput({
+          manifestDir: nitroPrerenderManifestDir,
+          bundle,
+          emitAsset: (fileName, source) => {
+            this.emitFile({ type: "asset", fileName, source });
+          },
+        });
+      },
       // Runs after Nitro's dependency trace (its externals plugin's `buildEnd`)
       // and before Nitro's `compiled` hook, where presets package serverDir.
       writeBundle() {
@@ -11255,6 +11336,10 @@ export const loadServerActionClient = ${
       nitro: {
         setup: async (nitro: NitroSetupContext) => {
           nitroOptions = nitro.options;
+          // Nitro's prerenderer re-runs module setup with a Node preset, between
+          // the server environment builds and the main Nitro build, so the
+          // `require()` marking reads the main build's options.
+          if (nitro.options.preset !== "nitro-prerender") nitroTraceOptions = nitro.options;
           // Nitro publishes Vite's build.outDir as static files, and its dev
           // server serves them without its ignore patterns, so it would serve
           // the last production build's <build.outDir>/server, including the
@@ -11329,12 +11414,22 @@ export const loadServerActionClient = ${
             () => scanPublicFiles(root, nitroPublicDir),
           );
 
-          nitro.options.traceDeps = resolveNitroTraceDeps(
+          nitro.options.traceDeps = nitroNamedTraceDeps(
             nitro.options.traceDeps ?? [],
-            resolvedServerExternalPackages,
-            nextConfig.serverExternalPackages ?? [],
             nextConfig.transpilePackages ?? [],
           );
+          if (resolvedServerExternalPackages.length > 0) {
+            // Nitro reads `traceDeps` right after `build:before`. Merging once
+            // every handler of that hook has run (hookable's `afterEach`) sees
+            // an `!name` opt-out from any Nitro module, whatever its order.
+            nitro.hooks.afterEach((event) => {
+              if (event.name !== "build:before") return;
+              nitro.options.traceDeps = mergeNitroTraceDeps(
+                nitro.options.traceDeps,
+                resolvedServerExternalPackages,
+              );
+            });
+          }
 
           if (nitro.options.dev) return;
 
@@ -12159,7 +12254,9 @@ export const loadServerActionClient = ${
     },
   });
   plugins.push(createCloudflareDevModuleUrlsPlugin({ isEnabled: () => hasCloudflarePlugin }));
+  plugins.push(createDeploymentIdChunkImportsPlugin(() => nextConfig?.deploymentId));
   plugins.push(buildLifecyclePlugins[1]);
+  plugins.push(buildLifecyclePlugins[2]);
 
   return plugins;
 }

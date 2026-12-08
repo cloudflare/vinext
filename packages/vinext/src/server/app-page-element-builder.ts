@@ -315,6 +315,8 @@ export type AppPagePageRequest<TModule extends AppPageModule = AppPageModule> = 
   isUncacheableRender?: boolean;
   /** A loading shell without a loading boundary is the route tree (see buildAppPageElements). */
   routeTreeOnlyPrefetchShell?: boolean;
+  /** Route params whose values decide whether the route exists (see buildAppPageElements). */
+  closedParamNames?: readonly string[];
   /** Layouts the navigating client holds (see buildAppPageElements). */
   mountedLayouts?: ReadonlySet<string> | null;
   /** Next.js renders the navigation's whole tree (see buildAppPageElements). */
@@ -433,6 +435,7 @@ export async function buildPageElements<
     isForceStatic = false,
     isUncacheableRender = false,
     routeTreeOnlyPrefetchShell = false,
+    closedParamNames,
     mountedLayouts = null,
     usesFullTreeForNavigation = false,
     serveStreamingMetadata,
@@ -1289,6 +1292,7 @@ export async function buildPageElements<
       isRscRequest,
       isUncacheableRender,
       routeTreeOnlyPrefetchShell,
+      closedParamNames,
       interceptionId: opts?.interceptionId ?? null,
       interceptionSourceRetention: retainsInterceptionSource
         ? {

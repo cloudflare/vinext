@@ -7,7 +7,7 @@ import {
   UnauthorizedBoundary,
 } from "vinext/shims/error-boundary";
 import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
-import { Slot } from "vinext/shims/slot";
+import { SegmentKeyBoundary } from "vinext/shims/slot";
 import { isUnknownRecord } from "../utils/record.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { decodeMatchedParams, splitPathnameForRouteMatch } from "../routing/utils.js";
@@ -56,6 +56,11 @@ type OptimisticRouteTrieNode = TrieNode<BrowserRouteManifestRoute>;
 type OptimisticRouteMatch = OptimisticRouteTrieMatch<BrowserRouteManifestRoute>;
 
 export type OptimisticRouteTemplate = {
+  /**
+   * The params the learned payload advertised as closed (see
+   * `AppElementsWire.keys.closedParamNames`). Absent means none.
+   */
+  closedParamNames?: readonly string[];
   elements: AppElements;
   /**
    * Tree position of the children loading boundary a loading shell stops at,
@@ -216,6 +221,8 @@ function resolveOptimisticNavigationParams(options: {
 }): {
   navigationParams: Record<string, string | string[]>;
   routeParams: Record<string, string | string[]>;
+  /** Whether an active slot's own pattern matches the URL (see below). */
+  slotsMatch: boolean;
 } {
   const routeParams = extractRawRoutePatternParams(
     options.match.route.patternParts,
@@ -224,6 +231,7 @@ function resolveOptimisticNavigationParams(options: {
   canonicalizeAppPageParams(routeParams);
   const navigationParams: Record<string, string | string[]> = { ...routeParams };
   const routeParamNames = new Set(options.match.route.paramNames);
+  let slotsMatch = true;
 
   for (const binding of options.routeManifest.segmentGraph.slotBindings.values()) {
     if (binding.routeId !== options.match.route.id || binding.state !== "active") {
@@ -241,10 +249,12 @@ function resolveOptimisticNavigationParams(options: {
     const matched = matchRoutePattern(options.urlParts, patternParts);
     if (matched) {
       mergeParams(navigationParams, matched);
+    } else {
+      slotsMatch = false;
     }
   }
 
-  return { navigationParams, routeParams };
+  return { navigationParams, routeParams, slotsMatch };
 }
 
 export function resolveOptimisticNavigationParamsForHref(options: {
@@ -494,6 +504,9 @@ export function createOptimisticRouteTemplate(options: {
   const routeStateKey = options.elements[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY];
   const shellSlotIds = options.elements[APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY];
   return {
+    ...(metadata.closedParamNames.length > 0
+      ? { closedParamNames: metadata.closedParamNames }
+      : {}),
     elements: options.elements,
     loadingTreePosition:
       isLoadingShell && typeof loadingTreePosition === "number" ? loadingTreePosition : null,
@@ -707,8 +720,9 @@ function suspendInsideFirstBoundary(value: unknown, depth = 0): unknown {
   if (type === Suspense) {
     return cloneElement(resolved, undefined, createElement(OptimisticRouteSegment));
   }
-  // The owner's error boundary wraps a slot's loading boundary.
-  if (type !== ErrorBoundary) return null;
+  // The owner's error boundary wraps a slot's loading boundary, and a
+  // SegmentKeyBoundary carries a loading boundary's key.
+  if (type !== ErrorBoundary && type !== SegmentKeyBoundary) return null;
   const props = Reflect.get(resolved, "props");
   if (!isUnknownRecord(props)) return null;
   const inner = suspendInsideFirstBoundary(Reflect.get(props, "children"), depth + 1);
@@ -802,8 +816,10 @@ type ShellRebinding = {
   values: ReadonlyMap<string, string>;
 };
 
-// Rebinds the keys of vinext's boundaries along the children chain: loading
-// boundaries, the slots of templates, and the reset keys of error,
+// Rebinds the keys of vinext's boundaries along the children chain: the
+// segment keys SegmentKeyBoundary gives loading boundaries and template slots
+// (the server sets no React keys of its own on them, see
+// shims/internal/segment-react-key.ts), and the reset keys of error,
 // access-fallback and redirect boundaries, which keep a caught fallback until
 // their reset key changes. Layout segment providers get the target's segments.
 // With `descend` false, only the top element is rebound, so the app's output
@@ -846,40 +862,44 @@ function rebindElementKeys(
     : children;
   const resetKey = Reflect.get(elementProps, "resetKey");
   const segmentMap = Reflect.get(elementProps, "segmentMap");
+  // The server keys segment boundaries through SegmentKeyBoundary's prop, so
+  // SSR and resume can key them structurally (#3341); the browser keys by it.
+  const segmentKey = Reflect.get(elementProps, "segmentKey");
   const type = readLazy(element.type);
   if (type === PENDING_LAZY) {
-    // A key, reset key or segment map that names a changed segment may belong
-    // to one of vinext's boundaries, which can't be told until its module loads.
+    // A segment key, reset key or segment map that names a changed segment may
+    // belong to one of vinext's boundaries, which can't be told until its
+    // module loads.
     if (
-      (element.key !== null && rebinding.keys(element.key) !== element.key) ||
       (typeof resetKey === "string" && rebinding.keys(resetKey) !== resetKey) ||
+      (typeof segmentKey === "string" && rebinding.keys(segmentKey) !== segmentKey) ||
       rebindSegmentMap(segmentMap, rebinding.values) !== segmentMap
     ) {
       incomplete.found = true;
     }
   }
-  const key =
-    element.key !== null && (type === Suspense || type === Slot)
-      ? rebinding.keys(element.key)
-      : element.key;
   const reboundResetKey =
     typeof resetKey === "string" && RESET_KEY_BOUNDARY_TYPES.has(type)
       ? rebinding.keys(resetKey)
       : resetKey;
   const reboundSegmentMap =
     type === LayoutSegmentProvider ? rebindSegmentMap(segmentMap, rebinding.values) : segmentMap;
+  const reboundSegmentKey =
+    typeof segmentKey === "string" && type === SegmentKeyBoundary
+      ? rebinding.keys(segmentKey)
+      : segmentKey;
   if (
     reboundChildren === children &&
-    key === element.key &&
     reboundResetKey === resetKey &&
-    reboundSegmentMap === segmentMap
+    reboundSegmentMap === segmentMap &&
+    reboundSegmentKey === segmentKey
   ) {
     return value;
   }
   const props: Record<string, unknown> = {};
-  if (key !== element.key) props.key = key;
   if (reboundResetKey !== resetKey) props.resetKey = reboundResetKey;
   if (reboundSegmentMap !== segmentMap) props.segmentMap = reboundSegmentMap;
+  if (reboundSegmentKey !== segmentKey) props.segmentKey = reboundSegmentKey;
   return reboundChildren === children
     ? cloneElement(element, props)
     : cloneElement(element, props, reboundChildren as ReactNode);
@@ -1388,12 +1408,24 @@ export function resolveOptimisticNavigationPayload(options: {
   if (template === undefined) return null;
   if (template.mountedSlotsHeader !== options.mountedSlotsHeader) return null;
 
-  const { navigationParams, routeParams } = resolveOptimisticNavigationParams({
+  const { navigationParams, routeParams, slotsMatch } = resolveOptimisticNavigationParams({
     match,
     rawUrlParts: urlParts.raw,
     routeManifest: options.routeManifest,
     urlParts: urlParts.normalized,
   });
+  // Each active slot's params come from the target URL, never from the URL
+  // the template was learned from. An active slot whose own pattern can't
+  // match the target has no params to render with, so the navigation asks
+  // the server, as Next.js does when it can't reify a parallel branch from
+  // the URL (vercel/next.js#101477, cloudflare/vinext#4656).
+  if (!slotsMatch) return null;
+  // Learning a route from one value of a closed param says nothing about
+  // another value: the server may reject it with the route-level 404 even
+  // though no segment reads the param. Like Next.js, which bails out of route
+  // prediction for a tree with PrefetchHint.IsClosedParam, the navigation
+  // asks the server instead (vercel/next.js#98889).
+  if (!sharesClosedParamValues(template, navigationParams)) return null;
   const elements = createOptimisticRouteElements(template, navigationParams, targetRouteStateKey);
   if (elements === null) return null;
   return {
@@ -1403,6 +1435,24 @@ export function resolveOptimisticNavigationPayload(options: {
     template,
     urlParts: urlParts.normalized,
   };
+}
+
+function sharesClosedParamValues(
+  template: OptimisticRouteTemplate,
+  params: Readonly<Record<string, string | string[]>>,
+): boolean {
+  for (const name of template.closedParamNames ?? []) {
+    const learned = template.params[name];
+    const target = params[name];
+    if (Array.isArray(learned) && Array.isArray(target)) {
+      if (learned.length !== target.length || learned.some((part, i) => part !== target[i])) {
+        return false;
+      }
+    } else if (learned !== target) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export type LearnedOptimisticRouteTemplate = {

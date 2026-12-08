@@ -70,6 +70,7 @@ import {
   VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
+  VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
@@ -137,9 +138,14 @@ async function startOptionalPrerenderServerPool(
   poolSize: number,
   rscEntryPath?: string,
   serverDir?: string,
+  clientDir?: string,
 ): Promise<PrerenderServerPool | null> {
   try {
-    return await startPrerenderServerPool(outDir, poolSize, { rscEntryPath, serverDir });
+    return await startPrerenderServerPool(outDir, poolSize, {
+      rscEntryPath,
+      serverDir,
+      clientDir,
+    });
   } catch (e) {
     // The pool is a performance optimization layered over the already-running
     // single prerender server. Startup failure is still before any route has
@@ -249,8 +255,11 @@ export type PrerenderRouteResult =
        * Omitted for non-dynamic routes where pattern === path.
        */
       path?: string;
-      /** Which router produced this route. Used by cache seeding. */
-      router: "app" | "pages" | "metadata";
+      /**
+       * Which router produced this route. Used by cache seeding. `route` is
+       * an App Route Handler.
+       */
+      router: "app" | "pages" | "metadata" | "route";
       /** Response headers that must be replayed with the prerendered artifact. */
       headers?: Record<string, string | string[]>;
       /** Original HTTP status for prerendered route responses. */
@@ -335,6 +344,12 @@ type PrerenderOptions = {
    * multiple phases and write a single unified manifest itself.
    */
   skipManifest?: boolean;
+  /**
+   * Client build output the local prerender server reads client manifests
+   * and stylesheets from. Defaults to `<build output>/client`; Nitro writes
+   * the client build to its public directory instead.
+   */
+  clientDir?: string;
 };
 
 type PrerenderPagesOptions = {
@@ -1049,6 +1064,7 @@ export async function prerenderPages({
         {
           serverDir: path.dirname(pagesBundlePath!),
           serverEntryPath: pagesBundlePath,
+          clientDir: options.clientDir,
         },
       );
       prodServer = ownedProdServerHandle;
@@ -1347,6 +1363,7 @@ export async function prerenderPages({
           poolSize,
           undefined,
           path.dirname(pagesBundlePath),
+          options.clientDir,
         );
         if (renderPool) renderPorts = renderPool.ports;
       }
@@ -1693,6 +1710,7 @@ export async function prerenderApp({
       ownedProdServerHandle = await startPrerenderProdServer(buildOutDir, {
         rscEntryPath: rscBundlePath,
         serverDir,
+        clientDir: options.clientDir,
       });
       prodServer = ownedProdServerHandle;
     }
@@ -1829,8 +1847,10 @@ export async function prerenderApp({
 
     // ── Collect URLs to render ────────────────────────────────────────────────
     type UrlToRender = {
-      kind?: "page" | "metadata";
+      kind?: "page" | "metadata" | "route";
       metadataRouteSegments?: string[];
+      /** A Route Handler's raw app-tree segments, for its implicit tags. */
+      routeHandlerSegments?: string[];
       urlPath: string;
       /** The file-system route pattern this URL was expanded from (e.g. `/blog/:slug`). */
       routePattern: string;
@@ -1954,7 +1974,68 @@ export async function prerenderApp({
       const renderEntryPath = getAppRouteRenderEntryPath(route);
 
       if (!renderEntryPath && route.routePath) {
-        results.push({ route: route.pattern, status: "skipped", reason: "api" });
+        // Like `next build`, every Route Handler path goes through static
+        // generation (export/routes/app-route.ts); the prerender server
+        // decides from the handler's module and run which ones are stored.
+        // A static export keeps its own Route Handler handling.
+        if (mode === "export") {
+          results.push({ route: route.pattern, status: "skipped", reason: "api" });
+          continue;
+        }
+        const routeHandlerUrl = (urlPath: string): UrlToRender => ({
+          kind: "route",
+          routeHandlerSegments: route.routeSegments,
+          urlPath,
+          routePattern: route.pattern,
+          prerenderRouteParams: null,
+          revalidate: false,
+          isSpeculative: false,
+        });
+        if (!route.isDynamic) {
+          urlsToRender.push(routeHandlerUrl(route.pattern));
+          continue;
+        }
+        // A dynamic one is generated for its own generateStaticParams only:
+        // Next.js collects an app route's segment config from the route
+        // module alone (build/segment-config/app/app-segments.ts).
+        try {
+          const paramSets = await staticParamsMap[route.pattern]({ params: {} });
+          if (paramSets === null || !Array.isArray(paramSets)) {
+            results.push({ route: route.pattern, status: "skipped", reason: "no-static-params" });
+            continue;
+          }
+          const routeParamSets = routeStaticParamSets(route, paramSets, {
+            ensureStaticNavigation: false,
+            partialPrerender: false,
+            staticExport: false,
+          });
+          if (routeParamSets.length === 0) {
+            results.push({
+              route: route.pattern,
+              status: "skipped",
+              reason: "empty-static-params",
+            });
+            continue;
+          }
+          const queuedRouteUrls = new Set<string>();
+          for (const params of routeParamSets) {
+            const urlPath = buildUrlFromParams(route.pattern, params);
+            if (queuedRouteUrls.has(urlPath)) continue;
+            queuedRouteUrls.add(urlPath);
+            urlsToRender.push(routeHandlerUrl(urlPath));
+          }
+        } catch (e) {
+          recordRenderError(e);
+          const err = e as Error;
+          results.push({
+            route: route.pattern,
+            status: "error",
+            error: `Failed to call generateStaticParams(): ${err.message}`,
+            ...(e instanceof PrerenderUserFunctionError || e instanceof InvalidStaticParamsError
+              ? { fatal: true as const }
+              : {}),
+          });
+        }
         continue;
       }
 
@@ -2320,6 +2401,7 @@ export async function prerenderApp({
     async function renderUrl({
       kind,
       metadataRouteSegments,
+      routeHandlerSegments,
       urlPath,
       routePattern,
       prerenderRouteParams,
@@ -2330,6 +2412,76 @@ export async function prerenderApp({
       ensureStaticNavigation,
     }: UrlToRender): Promise<PrerenderRouteResult> {
       try {
+        if (kind === "route") {
+          // The prerender server runs the handler through its static
+          // generation (server/app-route-handler-prerender.ts), as
+          // export/routes/app-route.ts does, and answers with the body to
+          // store or a zero-revalidate marker for a dynamic handler.
+          const routeRequestPath =
+            config.trailingSlash && !urlPath.endsWith("/") ? `${urlPath}/` : urlPath;
+          const request = new Request(
+            `http://localhost${config.basePath ?? ""}${routeRequestPath}`,
+          );
+          const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
+            rscHandler(request),
+          );
+          if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
+            await response.body?.cancel();
+            return prerenderRenderErrorResult(routePattern);
+          }
+          const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
+          const routeCacheControl = response.headers.get(VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER);
+          // Without the side channel, the handler's prerender didn't answer
+          // (routing or a redirect did), so nothing is stored for the path.
+          if (requestCacheLife?.revalidate === 0 || routeCacheControl === null) {
+            await response.body?.cancel();
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
+
+          const collectedTags = readPrerenderCacheTagsHeader(response.headers);
+          const body = await response.arrayBuffer();
+          const storedHeaders = new Headers(response.headers);
+          storedHeaders.delete(VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER);
+          const hasNullBody = [101, 204, 205, 304].includes(response.status);
+          // Only the handler's own Cache-Control is stored, as the runtime
+          // write stores it (app-route-handler-execution.ts).
+          const cacheValue = await buildAppRouteCacheValue(
+            new Response(hasNullBody ? null : body, {
+              headers: storedHeaders,
+              status: response.status,
+            }),
+            routeCacheControl || undefined,
+          );
+          const outputPath = getAppRouteOutputPath(urlPath);
+          const fullPath = resolvePrerenderOutputFile(outDir, outputPath);
+          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+          fs.writeFileSync(fullPath, new Uint8Array(cacheValue.body));
+
+          const renderedCacheControl = resolveRenderedCacheControl(
+            requestCacheLife ?? {},
+            "",
+            config.expireTime,
+          );
+          const renderedRevalidate = renderedCacheControl.revalidate ?? false;
+          const renderedStale = resolveClientStaleTimeSeconds(requestCacheLife ?? undefined);
+          return {
+            route: routePattern,
+            ...(urlPath === routePattern ? {} : { path: urlPath }),
+            status: "rendered",
+            outputFiles: [outputPath],
+            revalidate: renderedRevalidate,
+            ...(typeof renderedRevalidate === "number"
+              ? { expire: renderedCacheControl.expire }
+              : {}),
+            ...(renderedStale === undefined ? {} : { stale: renderedStale }),
+            router: "route",
+            headers: cacheValue.headers,
+            responseStatus: cacheValue.status,
+            routeSegments: routeHandlerSegments ?? [],
+            tags: collectedTags,
+          };
+        }
+
         if (kind === "metadata") {
           const request = new Request(`http://localhost${config.basePath ?? ""}${urlPath}`);
           const response = await runWithHeadersContext(headersContextFromRequest(request), () =>
@@ -2747,6 +2899,7 @@ export async function prerenderApp({
           poolSize,
           rscBundlePath,
           serverDir,
+          options.clientDir,
         );
         if (renderPool) renderPorts = renderPool.ports;
       }

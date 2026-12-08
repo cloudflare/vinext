@@ -45,6 +45,12 @@ type WriteReservation = {
 type RegenerationReservation = {
   entry: StoredEntry;
   reservation?: WriteReservation;
+  /**
+   * The entry's R2 rewrite is still queued: R2 holds the revision this source revision's body
+   * was rewritten from, under older freshness. The entry is servable from that body with the
+   * metadata's freshness, so nothing is reserved.
+   */
+  pendingRewriteSource?: number;
 };
 
 export type PurgeReservation = {
@@ -106,6 +112,7 @@ export type CacheMetadataStub = DurableObjectStub & {
     createdAt: number,
     expectedActiveRevision?: number,
     expectedLatestRevision?: number,
+    observedRevision?: number,
   ): Promise<RegenerationReservation | null>;
   claimRevalidation(
     keyHash: string,
@@ -1127,6 +1134,7 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
     createdAt: number,
     expectedActiveRevision?: number,
     expectedLatestRevision?: number,
+    observedRevision?: number,
   ): Promise<RegenerationReservation | null> {
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.ctx.storage.sql
@@ -1143,6 +1151,27 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
         (expectedLatestRevision !== undefined && entry.latestRevision !== expectedLatestRevision)
       ) {
         return null;
+      }
+      // The caller found `observedRevision` in R2 past its stale window, but the metadata moved
+      // the entry on to a rewrite of that same body, such as a failed regeneration's re-store,
+      // whose R2 write is still queued for the alarm's retry. The metadata's freshness is the
+      // entry's: while it is servable, nothing is regenerated.
+      if (
+        observedRevision !== undefined &&
+        entry.activeRevision > observedRevision &&
+        createdAt < entry.swrUntil
+      ) {
+        const rewrite = this.ctx.storage.sql
+          .exec<{ source_revision: number }>(
+            `SELECT source_revision FROM pending_r2_tombstones
+            WHERE key_hash = ? AND r2_complete = 0 AND revision = ?
+              AND source_revision IS NOT NULL AND source_revision <= ?`,
+            keyHash,
+            entry.activeRevision,
+            observedRevision,
+          )
+          .toArray()[0];
+        if (rewrite) return { entry, pendingRewriteSource: rewrite.source_revision };
       }
       if (!entry.revalidator) return { entry };
 

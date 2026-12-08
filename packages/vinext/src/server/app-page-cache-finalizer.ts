@@ -121,26 +121,35 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
   /** Called when the render turns out dynamic, so its document isn't stored. */
   onDynamicRender?: () => void;
   /**
-   * Called once with the document it stores, or `null`: before its writes
-   * start, once the render is complete, or at once when the response is never
-   * stored here.
+   * Called once with the document it stores, `"render-error"` for a render that
+   * reported an error, or `null`: before its writes start, once the render is
+   * complete, or at once when the response is never stored here.
    */
-  onStoreDecision?: (stored: AppPageStoredDocument | null) => void;
+  onStoreDecision?: (decision: AppPageStoreDecision) => void;
   waitUntil?: (promise: Promise<void>) => void;
 };
 
 /**
- * A MISS's document as it is stored, and the headers a HIT of it sends. Next.js
- * sends a MISS it stores as the string it stores, with the entry's policy
+ * A MISS as it is stored, and the policy a HIT of it sends. Next.js sends a
+ * MISS it stores as what it stored, with the entry's policy
  * (build/templates/app-page-runtime.ts gives the response the cache entry's
- * `cacheControl`; server/response-cache/utils.ts sends the stored string).
+ * `cacheControl`; server/response-cache/utils.ts sends the stored string, or
+ * the stored RSC payload).
  */
 export type AppPageStoredDocument = {
   /** The entry's policy, or `null` to keep the response's headers. */
   cacheControl: string | null;
-  html: string;
+  /** The stored document. An RSC MISS sends the payload it rendered. */
+  html?: string;
   tags: readonly string[];
 };
+
+/**
+ * What became of a MISS the render would store. Next.js's prerender of a page
+ * whose render reported an error returns the error instead of an entry
+ * (build/templates/app-page-runtime.ts, `'error' in result`).
+ */
+export type AppPageStoreDecision = AppPageStoredDocument | "render-error" | null;
 
 type ScheduleAppPageRscCacheWriteOptions = {
   bypassInterceptionContextCache?: boolean;
@@ -176,6 +185,8 @@ type ScheduleAppPageRscCacheWriteOptions = {
   expireSeconds?: number;
   isStaticEligible: boolean;
   revalidateSeconds: number | null;
+  /** See FinalizeAppPageHtmlCacheResponseOptions. */
+  onStoreDecision?: (decision: AppPageStoreDecision) => void;
   waitUntil?: (promise: Promise<void>) => void;
 };
 
@@ -359,7 +370,7 @@ function finalizeEvaluatedAppPageResponse(
       };
     } else if (options.renderReportedError?.() === true && !isRouteCacheabilityProbe()) {
       // Only this render is unstorable. The deploy probe classifies the route.
-      ineligible = { cacheable: false, reason: "render reported an error" };
+      ineligible = { cacheable: false, reason: "render reported an error", renderError: true };
     } else if (options.isStaticEligible === false) {
       ineligible = { cacheable: false, reason: "route is not statically generated" };
     } else if (
@@ -387,7 +398,7 @@ function finalizeEvaluatedAppPageResponse(
         if (options.renderReportedError?.() === true && !isRouteCacheabilityProbe()) {
           options.consumeRenderObservationState?.();
           settleAdmittedDocument(options.captureAdmittedDocument, null);
-          complete({ cacheable: false, reason: "render reported an error" });
+          complete({ cacheable: false, reason: "render reported an error", renderError: true });
           return;
         }
         admit(renderStatus);
@@ -473,7 +484,7 @@ export function finalizeAppPageHtmlCacheResponse(
   }
 
   let decided = false;
-  const decideStore = (stored: AppPageStoredDocument | null): void => {
+  const decideStore = (stored: AppPageStoreDecision): void => {
     if (decided) return;
     decided = true;
     options.onStoreDecision?.(stored);
@@ -497,6 +508,7 @@ export function finalizeAppPageHtmlCacheResponse(
       }
       if (options.renderReportedError?.()) {
         options.isrDebug?.("HTML cache write skipped (render reported an error)", htmlKey);
+        decideStore("render-error");
         return;
       }
 
@@ -603,6 +615,8 @@ export function finalizeAppPageRscCacheResponse(
 ): Response {
   const probeResponse = finalizeEvaluatedAppPageResponse(response, options);
   if (probeResponse) {
+    // The CDN adapter stores the completed response, not this render.
+    options.onStoreDecision?.(null);
     void options.capturedRscDataPromise?.catch(() => {});
     return probeResponse;
   }
@@ -649,8 +663,15 @@ export function scheduleAppPageRscCacheWrite(
     options.mountedSlotsHeader ||
     options.bypassInterceptionContextCache === true
   ) {
+    options.onStoreDecision?.(null);
     return false;
   }
+  let decided = false;
+  const decideStore = (decision: AppPageStoreDecision): void => {
+    if (decided) return;
+    decided = true;
+    options.onStoreDecision?.(decision);
+  };
 
   const rscKey = options.isrRscKey(
     options.cleanPathname,
@@ -677,6 +698,7 @@ export function scheduleAppPageRscCacheWrite(
       // Read after the document rendered beside the payload, which can report one too.
       if (options.renderReportedError?.()) {
         options.isrDebug?.("RSC cache write skipped (render reported an error)", rscKey);
+        decideStore("render-error");
         return;
       }
       const cacheControl = resolveAppPageCacheControl({
@@ -706,6 +728,14 @@ export function scheduleAppPageRscCacheWrite(
         options.isrDebug?.("RSC cache write skipped (unstorable special error)", rscKey);
         return;
       }
+      // Next.js sends the payload it stores with the entry's policy.
+      decideStore({
+        cacheControl:
+          options.preserveClientResponseHeaders === true
+            ? null
+            : appPageCacheControlHeader(cacheControl),
+        tags: pageTags,
+      });
       await options.isrSet(
         rscKey,
         renderStatus.kind === "special-error"
@@ -749,6 +779,8 @@ export function scheduleAppPageRscCacheWrite(
       options.isrDebug?.("HTML cache written", htmlKey);
     } catch (cacheError) {
       console.error("[vinext] ISR RSC cache write error:", cacheError);
+    } finally {
+      decideStore(null);
     }
   })();
 

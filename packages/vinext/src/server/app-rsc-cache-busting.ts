@@ -19,6 +19,7 @@ import {
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_MOUNTED_SLOTS_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_RSC_RENDER_MODE_HEADER,
@@ -484,6 +485,7 @@ export function canonicalizeDynamicShellRscRequestHeaders(headers: Headers): boo
   headers.delete(VINEXT_RSC_RENDER_MODE_HEADER);
   // A prefetch seeds the client's prefetch cache, so it stays whole.
   headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+  headers.delete(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER);
   return canonicalizePrewarmableRscRequestHeaders(headers);
 }
 
@@ -518,6 +520,7 @@ export function canonicalizeLoadingShellRscRequestHeaders(headers: Headers): boo
   headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
   headers.delete(NEXT_URL_HEADER);
   headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+  headers.delete(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER);
   headers.delete(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
   return true;
 }

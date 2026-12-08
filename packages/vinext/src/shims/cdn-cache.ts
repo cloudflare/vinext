@@ -223,6 +223,13 @@ export type CdnCacheAdapter = {
   deferNotModifiedResponse?(): boolean;
 
   /**
+   * Told when completed-response admission answers an App page whose render
+   * reported an error with a 500, as Next.js answers a failed prerender. An
+   * adapter that sends its MISS after admission sends that 500.
+   */
+  captureFailedRender?(): void;
+
+  /**
    * Validate provider-specific request routing before the application handles
    * the request. Returning a response short-circuits the request pipeline;
    * returning `null` continues normally.

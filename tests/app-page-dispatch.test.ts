@@ -117,6 +117,7 @@ import {
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
+  VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
@@ -148,6 +149,7 @@ import {
   setCdnCacheAdapter,
 } from "../packages/vinext/src/shims/cdn-cache.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
+import { streamStoredAppPageMissesForTesting } from "../packages/vinext/src/server/app-page-etag.js";
 
 // handleSsr's build-time modules. The stand-in Flight client hands SSR the
 // payload the stand-in Flight render last serialized, once it has read the
@@ -234,6 +236,18 @@ type TestRoute = {
   unauthorizeds?: readonly ({ default?: unknown } | null | undefined)[];
 };
 type DispatchOptions = Parameters<typeof dispatchAppPage<TestRoute>>[0];
+
+// These tests cover the streamed render pipeline: a MISS that streams under
+// the pending policy while its cache write decides. vinext buffers a stored
+// MISS, as Next.js does, so these tests use the test-only seam that streams
+// it; tests/app-page-etag.test.ts and the "buffered stored MISS" tests don't.
+beforeEach(() => {
+  streamStoredAppPageMissesForTesting(true);
+});
+afterEach(() => {
+  streamStoredAppPageMissesForTesting(false);
+  vi.unstubAllEnvs();
+});
 
 function createStream(chunks: string[]): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -1743,6 +1757,64 @@ describe("app page dispatch", () => {
     );
   });
 
+  // A <Link unstable_dynamicOnHover> prefetch names the layouts its static
+  // shell holds. Like Next.js's dynamic request after the shell, which renders
+  // only the segments its segment cache misses, the render leaves them out
+  // even for a Cache Components production route, whose navigations render
+  // whole, and is never stored.
+  // test/e2e/app-dir/segment-cache/dynamic-on-hover/dynamic-on-hover.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/segment-cache/dynamic-on-hover/dynamic-on-hover.test.ts
+  it.each<{
+    name: string;
+    overrides: CreateDispatchOptionsOverrides;
+    expected: boolean;
+  }>([
+    {
+      name: "a Cache Components production navigation",
+      overrides: { isProduction: true, pprRuntime: appPagePprRuntime },
+      expected: true,
+    },
+    { name: "a production static route", overrides: { isProduction: true }, expected: true },
+    { name: "a document request", overrides: { isRscRequest: false }, expected: false },
+    {
+      name: "a prefetch shell",
+      overrides: { renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL },
+      expected: false,
+    },
+    {
+      name: "an intercepted navigation",
+      overrides: { interceptionContext: "/feed" },
+      expected: false,
+    },
+  ])(
+    "leaves a hover prefetch's shell layouts out of $name: $expected",
+    async ({ expected, overrides }) => {
+      const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+        React.createElement("main", null, "page"),
+      );
+      const { options } = createDispatchOptions({
+        isRscRequest: true,
+        ...overrides,
+        buildPageElement,
+        request: new Request("https://example.com/posts/hello", {
+          headers: { [VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER]: MOUNTED_LAYOUTS },
+        }),
+        revalidateSeconds: 60,
+      });
+
+      const response = await dispatchAppPage(options);
+      await response.text();
+
+      const buildOptions = buildPageElement.mock.calls[0]?.[4];
+      const mountedLayouts = buildOptions?.mountedLayouts;
+      expect(mountedLayouts ? [...mountedLayouts] : null).toEqual(
+        expected ? MOUNTED_LAYOUTS.split(",") : null,
+      );
+      // The wiring leaves layouts out only of a render that's never stored.
+      if (expected) expect(buildOptions?.isUncacheableRender).toBe(true);
+    },
+  );
+
   // Below a held layout without `children`, a slot gets the metadata outlet,
   // so a render that may be stored reads the client's layouts too. Next.js
   // renders a Cache Components dev navigation's whole tree, so that slot gets
@@ -1982,6 +2054,52 @@ describe("app page dispatch", () => {
         dispatchAppPage(options),
       );
       expect(cached.headers.get("x-vinext-vary-params")).toBe('["id","lang"]');
+    });
+
+    // Ported from Next.js: test/e2e/app-dir/segment-cache/vary-params
+    // ("renders cached loading state instantly during navigation", "reuses
+    // prefetched page segment with in-page loading boundary across different
+    // params"). A path the build didn't generate gets the route's fallback
+    // shell: the params generateStaticParams doesn't fix are holes, so a
+    // layout reading only a generated param shares the shell with every value
+    // of the params below it.
+    it.each([
+      {
+        name: "leaves the params below the generated ones to holes",
+        generated: [{ category: "electronics" }],
+        expected: ["itemId"],
+      },
+      {
+        name: "leaves every param to a hole without generated params",
+        generated: [],
+        expected: ["category", "itemId"],
+      },
+      {
+        name: "renders a generated path with its params",
+        generated: [{ category: "electronics", itemId: "phone" }],
+        expected: [],
+      },
+    ])("$name in a static shell", async ({ generated, expected }) => {
+      const fallbackParamNames: string[][] = [];
+      const { options } = createStaticShellOptions({
+        async buildPageElement() {
+          fallbackParamNames.push([...(getPprFallbackShellState()?.fallbackParamNames ?? [])]);
+          return React.createElement("main", null, "page");
+        },
+        cleanPathname: "/instant-loading/electronics/phone",
+        generateStaticParams: async () => generated,
+        params: { category: "electronics", itemId: "phone" },
+        request: new Request("https://example.test/instant-loading/electronics/phone"),
+        route: createRoute({
+          isDynamic: true,
+          params: ["category", "itemId"],
+          pattern: "/instant-loading/:category/:itemId",
+          routeSegments: ["instant-loading", "[category]", "[itemId]"],
+        }),
+      });
+
+      await runWithRequestContext(createRequestContext(), () => dispatchAppPage(options));
+      expect(fallbackParamNames).toEqual([expected]);
     });
 
     it("leaves what follows io() a hole", async () => {
@@ -3727,6 +3845,127 @@ describe("app page dispatch", () => {
 
       const withQuery = await request(new URLSearchParams({ q: "hello" }));
       expect(withQuery.headers.get("x-vinext-cache")).not.toBe("HIT");
+    },
+  );
+
+  // Next.js stores a static page only from a render it completes first, so its
+  // generated metadata is in <head> for every visitor, bots included. A miss a
+  // browser waits on streams its metadata into <body>, so that document isn't
+  // stored: a background render of the whole document stores the page, with
+  // `revalidate = false` too, whose entry never regenerates (#3764).
+  it.each([
+    { name: "revalidate = 60", revalidateSeconds: 60 },
+    { name: "revalidate = false", revalidateSeconds: null },
+  ])(
+    "stores a streamed miss's document from a whole-document render ($name)",
+    async ({ revalidateSeconds }) => {
+      const pageModule = {
+        default: () => React.createElement("h1", null, "static body"),
+        async generateMetadata() {
+          return { title: "Generated title" };
+        },
+      };
+      const route = createRoute({ pattern: "/meta-proof", routeSegments: ["meta-proof"] });
+      const cache = new Map<string, ISRCacheEntry>();
+      const isrGet = vi.fn(async (key: string) => cache.get(key) ?? null);
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async (key, data) => {
+        cache.set(key, { isStale: false, value: { lastModified: Date.now(), value: data } });
+      });
+      const waitUntilPromises: Promise<unknown>[] = [];
+      const executionContext = {
+        waitUntil(promise) {
+          waitUntilPromises.push(promise);
+        },
+      } satisfies ExecutionContextLike;
+      const placements: string[] = [];
+      const buildPageElement: DispatchOptions["buildPageElement"] = (
+        _route,
+        params,
+        _opts,
+        searchParams,
+        buildOptions,
+      ) =>
+        buildPageElements({
+          metadataRoutes: [],
+          params,
+          pageRequest: {
+            isRscRequest: false,
+            mountedSlotsHeader: null,
+            observeMetadataSearchParamsAccess:
+              buildOptions?.observeMetadataSearchParamsAccess === true,
+            observePageSearchParamsAccess: buildOptions?.observePageSearchParamsAccess === true,
+            opts: undefined,
+            request: new Request("https://example.test/meta-proof"),
+            searchParams,
+            serveStreamingMetadata: buildOptions?.serveStreamingMetadata,
+            placeStreamedMetadataInHead: buildOptions?.placeStreamedMetadataInHead,
+            onHeadPrepared(head) {
+              placements.push(head.metadataPlacement);
+              buildOptions?.onHeadPrepared?.(head);
+            },
+          },
+          route: {
+            layouts: [],
+            page: pageModule,
+            pattern: "/meta-proof",
+            routeSegments: ["meta-proof"],
+          },
+          routePath: "/meta-proof",
+        }).then(toDispatchElementRecord);
+      const loadSsrHandler: DispatchOptions["loadSsrHandler"] = async () => ({
+        async handleSsr(rscStream, _navigationContext, _fontData, captureOptions) {
+          void captureOptions?.sideStream?.cancel().catch(() => {});
+          const renderedText = await new Response(rscStream).text();
+          return createStream([`<html>${renderedText}</html>`]);
+        },
+      });
+      const scheduled: Array<{ key: string; render: () => Promise<void> }> = [];
+
+      async function request(userAgent: string): Promise<Response> {
+        const { options } = createDispatchOptions({
+          buildPageElement,
+          cleanPathname: "/meta-proof",
+          isProduction: true,
+          isrGet,
+          isrSet,
+          loadSsrHandler,
+          renderToReadableStream: renderPagePayloadToStream,
+          request: new Request("https://example.test/meta-proof", {
+            headers: { "user-agent": userAgent },
+          }),
+          revalidateSeconds,
+          route,
+          scheduleBackgroundRegeneration: (key, render) => {
+            scheduled.push({ key, render });
+          },
+        });
+        const response = await runWithExecutionContext(executionContext, () =>
+          dispatchAppPage(options),
+        );
+        await response.text();
+        await Promise.all(waitUntilPromises.splice(0));
+        return response;
+      }
+
+      // A browser's miss streams its metadata, so its document isn't stored.
+      await request("Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0 Safari/537.36");
+      expect(placements).toEqual(["body"]);
+      expect(cache.has("html:/meta-proof")).toBe(false);
+      expect(scheduled.map(({ key }) => key)).toEqual(["html:/meta-proof"]);
+
+      // The background render resolves the metadata into <head> and stores it.
+      await runWithExecutionContext(executionContext, () => scheduled[0]!.render());
+      await Promise.all(waitUntilPromises.splice(0));
+      expect(placements).toEqual(["body", "head"]);
+      expect(cache.has("html:/meta-proof")).toBe(true);
+      expect(scheduled).toHaveLength(1);
+
+      // An HTML-limited bot's miss is blocking, so it's stored as rendered.
+      cache.clear();
+      await request("facebookexternalhit/1.1");
+      expect(placements).toEqual(["body", "head", "head"]);
+      expect(cache.has("html:/meta-proof")).toBe(true);
+      expect(scheduled).toHaveLength(1);
     },
   );
 

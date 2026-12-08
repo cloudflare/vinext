@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import React from "react";
 import { renderToReadableStream } from "react-dom/server.edge";
 import {
@@ -16,6 +16,7 @@ import {
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
 import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
+import { streamStoredAppPageMissesForTesting } from "../packages/vinext/src/server/app-page-etag.js";
 import { generateETag } from "../packages/vinext/src/server/http-conditional.js";
 import { PRERENDER_BINDINGS_UNAVAILABLE_KEY } from "../packages/vinext/src/server/prerender-bindings-unavailable.js";
 import {
@@ -92,6 +93,18 @@ import {
   withFetchCache,
 } from "../packages/vinext/src/shims/fetch-cache.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
+
+// These tests cover the streamed render pipeline: a MISS that streams under
+// the pending policy while its cache write decides. vinext buffers a stored
+// MISS, as Next.js does, so these tests use the test-only seam that streams
+// it; tests/app-page-etag.test.ts and the "buffered stored MISS" tests don't.
+beforeEach(() => {
+  streamStoredAppPageMissesForTesting(true);
+});
+afterEach(() => {
+  streamStoredAppPageMissesForTesting(false);
+  vi.unstubAllEnvs();
+});
 
 function captureRecord(value: ReactNode | AppOutgoingElements): Record<string, unknown> {
   if (!isAppElementsRecord(value)) {
@@ -938,47 +951,6 @@ describe("app page render lifecycle", () => {
     await expect(response.text()).resolves.toBe("<html>dynamic</html>");
     await Promise.all(common.waitUntilPromises.splice(0));
     expect(common.isrSet).not.toHaveBeenCalled();
-  });
-
-  // Next.js stores an ISR MISS before it sends it, as the string whose ETag
-  // send-payload.ts computes, and answers a matching If-None-Match with a 304.
-  // A MISS without one streams under the pending no-store policy.
-  it("answers a conditional ISR MISS with the stored page's ETag and a 304", async () => {
-    const render = (conditionalRequest?: { ifNoneMatch: string }) => {
-      const common = createCommonOptions();
-      return {
-        common,
-        response: renderAppPageLifecycle({
-          ...common.options,
-          conditionalRequest,
-          isProduction: true,
-          revalidateSeconds: 60,
-        }),
-      };
-    };
-
-    const plain = render();
-    const streamed = await plain.response;
-    expect(streamed.headers.has("ETag")).toBe(false);
-    const html = await streamed.text();
-    await Promise.all(plain.common.waitUntilPromises.splice(0));
-    expect(plain.common.isrSet).toHaveBeenCalled();
-
-    const etag = generateETag(html);
-    const conditional = render({ ifNoneMatch: etag });
-    const notModified = await conditional.response;
-    await Promise.all(conditional.common.waitUntilPromises.splice(0));
-    expect(conditional.common.isrSet).toHaveBeenCalled();
-    expect(notModified.status).toBe(304);
-    expect(notModified.headers.get("ETag")).toBe(etag);
-    expect(await notModified.text()).toBe("");
-
-    const other = render({ ifNoneMatch: '"other"' });
-    const sent = await other.response;
-    await Promise.all(other.common.waitUntilPromises.splice(0));
-    expect(sent.status).toBe(200);
-    expect(sent.headers.get("ETag")).toBe(etag);
-    expect(await sent.text()).toBe(html);
   });
 
   // A Suspense boundary, such as a loading.tsx, caught the page's notFound()
@@ -5279,5 +5251,138 @@ describe("dev error reporting for invalid dynamic usage — issue #1195", () => 
     expect(consoleErrorSpy).not.toHaveBeenCalled();
 
     consoleErrorSpy.mockRestore();
+  });
+});
+
+describe("buffered stored MISS", () => {
+  beforeEach(() => {
+    streamStoredAppPageMissesForTesting(false);
+  });
+
+  function render(
+    overrides: Partial<Parameters<typeof renderAppPageLifecycle>[0]> = {},
+    ssrHtml = "<html>page</html>",
+  ) {
+    const common = createCommonOptions();
+    return {
+      common,
+      response: renderAppPageLifecycle({
+        ...common.options,
+        isProduction: true,
+        loadSsrHandler: async () => ({
+          async handleSsr() {
+            return createStream([ssrHtml]);
+          },
+        }),
+        revalidateSeconds: 60,
+        ...overrides,
+      }),
+    };
+  }
+
+  // Next.js stores an ISR MISS before it sends it, and sends the string it
+  // stored with its ETag and the entry's policy, answering a matching
+  // If-None-Match with a 304 (server/response-cache/utils.ts,
+  // server/send-payload.ts).
+  it("sends a stored MISS with its ETag and policy, and a 304 when it matches", async () => {
+    const plain = render();
+    const sent = await plain.response;
+    await Promise.all(plain.common.waitUntilPromises.splice(0));
+    expect(plain.common.isrSet).toHaveBeenCalled();
+    const html = await sent.text();
+    const etag = generateETag(html);
+    expect(sent.status).toBe(200);
+    expect(sent.headers.get("ETag")).toBe(etag);
+    expect(sent.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
+    expect(sent.headers.get("x-vinext-cache")).toBe("MISS");
+
+    const conditional = render({ conditionalRequest: { ifNoneMatch: etag } });
+    const notModified = await conditional.response;
+    await Promise.all(conditional.common.waitUntilPromises.splice(0));
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("ETag")).toBe(etag);
+    expect(await notModified.text()).toBe("");
+  });
+
+  // Next.js answers a prerender whose render reported an error after its shell
+  // with a 500 carrying the error boundary output it rendered, never stored and
+  // without an ETag (build/templates/app-page-runtime.ts, `'error' in
+  // cacheEntry`).
+  it("answers a stored MISS whose render reported an error with a 500", async () => {
+    const failing = render(
+      {
+        renderToReadableStream(_element, options) {
+          // An error past the shell, which error.tsx renders around.
+          options?.onError?.(new Error("late failure"), undefined, undefined);
+          return createStream(["flight-data"]);
+        },
+      },
+      "<html>error.tsx</html>",
+    );
+    const response = await failing.response;
+    await Promise.all(failing.common.waitUntilPromises.splice(0));
+
+    expect(failing.common.isrSet).not.toHaveBeenCalled();
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has("x-vinext-cache")).toBe(false);
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe("<html>error.tsx</html>");
+  });
+
+  // Next.js buffers a stored MISS whatever generateEtags says; the flag only
+  // drops the ETag (server/send-payload.ts).
+  it("buffers a stored MISS with generateEtags: false, without an ETag", async () => {
+    vi.stubEnv("__VINEXT_GENERATE_ETAGS", "false");
+    const plain = render();
+    const sent = await plain.response;
+    await Promise.all(plain.common.waitUntilPromises.splice(0));
+    expect(plain.common.isrSet).toHaveBeenCalled();
+    expect(sent.headers.has("ETag")).toBe(false);
+    expect(sent.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
+    await expect(sent.text()).resolves.toBe("<html>page</html>");
+  });
+
+  // Next.js stores an RSC MISS before it sends it, and sends the stored payload,
+  // a Buffer, with the entry's policy and no ETag (build/templates/
+  // app-page-runtime.ts sends `RenderResult.fromStatic(cachedData.rscData)`).
+  it("sends a stored RSC MISS with the entry's policy and no ETag", async () => {
+    const rsc = render({ isRscRequest: true });
+    const sent = await rsc.response;
+    await Promise.all(rsc.common.waitUntilPromises.splice(0));
+    expect(rsc.common.isrSet).toHaveBeenCalledWith(
+      "rsc:/posts/post",
+      expect.objectContaining({ kind: "APP_PAGE" }),
+      expect.anything(),
+    );
+    expect(sent.status).toBe(200);
+    expect(sent.headers.has("ETag")).toBe(false);
+    expect(sent.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
+    expect(sent.headers.get("x-vinext-cache")).toBe("MISS");
+    await expect(sent.text()).resolves.toContain("flight-data");
+  });
+
+  // Next.js answers a failed prerender's Flight request with an empty 500, so
+  // the router discards it and loads the document instead.
+  it("answers a stored RSC MISS whose render reported an error with an empty 500", async () => {
+    const failing = render({
+      isRscRequest: true,
+      renderToReadableStream(_element, options) {
+        options?.onError?.(new Error("late failure"), undefined, undefined);
+        return createStream(["flight-data"]);
+      },
+    });
+    const response = await failing.response;
+    await Promise.all(failing.common.waitUntilPromises.splice(0));
+
+    expect(failing.common.isrSet).not.toHaveBeenCalled();
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has("x-vinext-cache")).toBe(false);
+    await expect(response.text()).resolves.toBe("");
   });
 });

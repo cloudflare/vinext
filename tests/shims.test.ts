@@ -19012,6 +19012,94 @@ describe("next/font/local shim", () => {
     );
   });
 
+  // With an absolute assetPrefix, Vite names a font asset by its CDN URL, which
+  // Next.js preloads too. A CSS module call keeps the size-adjusted marker.
+  it("collects preload data for fonts on an absolute assetPrefix", async () => {
+    const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
+    const href = "https://cdn.example.com/_next/static/media/cdn-local.abc.woff2";
+    fontLocal.default({ src: href });
+    expect(fontLocal.getSSRFontPreloads()).toContainEqual({
+      href,
+      type: "font/woff2",
+      sizeAdjusted: false,
+    });
+
+    const { createFontLoader, getSSRFontPreloads } =
+      await import("../packages/vinext/src/shims/font-google.js");
+    const googleHref = "https://cdn.example.com/_next/static/media/cdn-google.abc.woff2";
+    createFontLoader("Cdn Font")({
+      subsets: ["latin"],
+      _vinext: {
+        font: {
+          selfHostedCSS: `@font-face{font-family:'Cdn Font';src:url(${googleHref})}`,
+          preloadUrls: [googleHref],
+          adjustedFallbackCSS: "@font-face { font-family: 'Cdn Font Fallback'; size-adjust: 95%; }",
+          cssModule: true,
+        },
+      },
+    });
+    expect(getSSRFontPreloads()).toContainEqual({
+      href: googleHref,
+      type: "font/woff2",
+      sizeAdjusted: true,
+    });
+  });
+
+  // cloudflare/vinext#4975: a CSS module call registers no text rules on the
+  // server, so none of its CSS rides in the document's inline style or the RSC
+  // payload, and it returns the class names its CSS module defines.
+  it("leaves the rules of CSS module calls to their CSS module", async () => {
+    const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
+    const options = {
+      src: "./css-module-local.woff2",
+      variable: "--font-css-module-local",
+      _vinext: { font: { family: "cssModuleLocal", id: "cssmodule1" } },
+    } as const;
+    const local = fontLocal.default({
+      ...options,
+      _vinext: { font: { ...options._vinext.font, cssModule: true } },
+    } as any);
+    expect(local.className).toBe("__font_local_cssmodule1");
+    expect(local.variable).toBe("__variable_local_cssmodule1");
+    const localCss = fontLocal.getLocalFontCss(options as any);
+    expect(localCss).toContain("@font-face");
+    expect(localCss).toContain(".__font_local_cssmodule1");
+    expect(localCss).toContain(".__variable_local_cssmodule1 { --font-css-module-local:");
+    expect(fontLocal.getSSRFontStyles().join("\n")).not.toContain("cssmodule1");
+
+    const google = await import("../packages/vinext/src/shims/font-google-base.js");
+    const internal = {
+      selfHostedCSSUrl: "/assets/_vinext_fonts/css-module/font.abc.css",
+      adjustedFallbackCSS: "@font-face { font-family: 'Css Module Font Fallback'; }",
+    };
+    const result = google.createFontLoader("Css Module Font")({
+      variable: "--font-css-module",
+      _vinext: { font: { ...internal, preloadUrls: [], cssModule: true } },
+    });
+    const googleCss = google.getGoogleFontCss(
+      "Css Module Font",
+      { variable: "--font-css-module", _vinext: { font: internal } },
+      "@font-face { font-family: 'Css Module Font'; }",
+    );
+    expect(googleCss).toContain(`.${result.className}`);
+    expect(googleCss).toContain(`.${result.variable} { --font-css-module:`);
+    expect(googleCss).toContain("'Css Module Font Fallback'");
+    const googleStyles = google.getSSRFontStyles().join("\n");
+    expect(googleStyles).not.toContain(result.className);
+    expect(googleStyles).not.toContain("Css Module Font Fallback");
+    expect(google.getSSRFontLinks()).not.toContain(internal.selfHostedCSSUrl);
+
+    // The browser's copy of the module gets the same payload without the CSS
+    // module flag and with plain preload URLs: the same call keeps the same
+    // classes, as Next.js names them after the call's CSS module.
+    const fromClient = google.createFontLoader("Css Module Font")({
+      variable: "--font-css-module",
+      _vinext: { font: { ...internal, preloadUrls: ["/assets/_vinext_fonts/css-module/a.woff2"] } },
+    });
+    expect(fromClient.className).toBe(result.className);
+    expect(fromClient.variable).toBe(result.variable);
+  });
+
   it("does not collect preload data for relative URLs", async () => {
     const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
     const localFont = fontLocal.default;
@@ -27655,6 +27743,107 @@ describe("Pages Router _next/data client navigation", () => {
       expect(Object.keys(dataCache.getPagesStaticDataCache())[0]).toContain(
         `/_next/data/${buildId}/en/ssg.json`,
       );
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      (globalThis as any).document = originalDocument;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  // `locale: false` takes the locale from the `as` path, as Next.js's
+  // `prefetch()` does.
+  it.each([
+    ["/ssg", { locale: "fr" as const }],
+    ["/fr/ssg", { locale: false as const }],
+    // Next.js's `parseRelativeUrl` reads a same-origin absolute URL as relative
+    ["http://localhost/fr/ssg", { locale: false as const }],
+  ])(
+    "prefetches SSG data for the locale passed to Router.prefetch (as %s)",
+    async (as, options) => {
+      const previousWindow = (globalThis as any).window;
+      const originalDocument = (globalThis as any).document;
+      const originalFetch = globalThis.fetch;
+
+      const { win, buildId } = createDataNavWindow({
+        loaders: {
+          "/": vi.fn(async () => makePageModule("home")),
+          "/ssg": vi.fn(async () => makePageModule("ssg")),
+        },
+        locale: "en",
+        ssgPatterns: ["/ssg"],
+        sspPatterns: [],
+      });
+      (win as any).__VINEXT_LOCALE__ = "en";
+      (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+      (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+      (globalThis as any).window = win;
+      (globalThis as any).document = {
+        createElement: () => ({ rel: "", as: "", href: "" }),
+        head: { appendChild: vi.fn() },
+      };
+      vi.resetModules();
+
+      const fetchMock = vi.fn(
+        async (_url: any, _init: any) =>
+          new Response(JSON.stringify({ pageProps: {} }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      );
+      globalThis.fetch = fetchMock as any;
+
+      try {
+        const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+        await Router.prefetch("/ssg", as, options);
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+        expect(String(fetchMock.mock.calls[0][0])).toBe(`/_next/data/${buildId}/fr/ssg.json`);
+      } finally {
+        if (previousWindow === undefined) delete (globalThis as any).window;
+        else (globalThis as any).window = previousWindow;
+        (globalThis as any).document = originalDocument;
+        globalThis.fetch = originalFetch;
+        vi.resetModules();
+      }
+    },
+  );
+
+  it("keeps an external URL external with locale: false", async () => {
+    const previousWindow = (globalThis as any).window;
+    const originalDocument = (globalThis as any).document;
+    const originalFetch = globalThis.fetch;
+
+    const { win } = createDataNavWindow({
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/ssg": vi.fn(async () => makePageModule("ssg")),
+      },
+      locale: "en",
+      ssgPatterns: ["/ssg"],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALE__ = "en";
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (globalThis as any).window = win;
+    (globalThis as any).document = {
+      createElement: () => ({ rel: "", as: "", href: "" }),
+      head: { appendChild: vi.fn() },
+    };
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+      // Stripping the locale must not turn it into the same-origin `/ssg`.
+      await Router.prefetch("https://other.example/fr/ssg", undefined, { locale: false });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       if (previousWindow === undefined) delete (globalThis as any).window;
       else (globalThis as any).window = previousWindow;

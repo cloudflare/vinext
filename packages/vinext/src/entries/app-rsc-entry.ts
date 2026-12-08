@@ -77,6 +77,7 @@ const appActionForwardingPath = resolveEntryPath(
   import.meta.url,
 );
 const appMiddlewarePath = resolveEntryPath("../server/app-middleware.js", import.meta.url);
+const appFontCssPath = resolveEntryPath("../server/app-font-css.js", import.meta.url);
 const metadataRouteResponsePath = resolveEntryPath(
   "../server/metadata-route-response.js",
   import.meta.url,
@@ -1199,11 +1200,13 @@ ${
     ? `import {
   appPagePprRuntime as __appPagePprRuntime,
   createAppPprRequestFallbackShells as __createAppPprRequestFallbackShells,
+  seedActionRerenderFromOwnShell as __seedActionRerenderFromOwnShell,
 } from ${JSON.stringify(appPagePprRuntimePath)};`
     : ""
 }
 import {
   isAppPageStaticParamsOnly as __isAppPageStaticParamsOnly,
+  resolveAppPageClosedParamNames as __resolveAppPageClosedParamNames,
   resolveAppPageGenerateStaticParamsSources as __resolveAppPageGenerateStaticParamsSources,
   validateAppPageRouteDynamicParams as __validateAppPageRouteDynamicParams,
 } from ${JSON.stringify(appPageRequestPath)};
@@ -1245,6 +1248,7 @@ import "vinext/navigation-state";
 import { reportRequestError as _reportRequestError } from "vinext/instrumentation";
 import { getSSRFontLinks as _getSSRFontLinks, getSSRFontStyles as _getSSRFontStylesGoogle, getSSRFontPreloads as _getSSRFontPreloadsGoogle } from "next/font/google";
 import { getSSRFontStyles as _getSSRFontStylesLocal, getSSRFontPreloads as _getSSRFontPreloadsLocal } from "next/font/local";
+import { getFontStylesheets as _getFontStylesheets } from ${JSON.stringify(appFontCssPath)};
 ${devFontOwners ? "" : `import __vinextFontOwners from ${JSON.stringify(FONT_OWNER_MANIFEST_ID)};`}
 function _getSSRFontStyles(owners) { return [..._getSSRFontStylesGoogle(owners), ..._getSSRFontStylesLocal(owners)]; }
 function _getSSRFontPreloads(owners) { return [..._getSSRFontPreloadsGoogle(owners), ..._getSSRFontPreloadsLocal(owners)]; }
@@ -1284,11 +1288,17 @@ function __getNavigationFontOwners(route, interceptionId) {
   return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
 }`
 }
-function __getRouteFonts(owners) {
+// next.config's crossOrigin for the font stylesheets.
+const __fontCrossOrigin = ${JSON.stringify(crossOrigin ? { crossOrigin } : {})};
+async function __getRouteFonts(owners) {
   const styles = _getSSRFontStyles(owners);
   const preloads = _getSSRFontPreloads(owners);
   const links = _getSSRFontLinks(owners);
-  return styles.length > 0 || preloads.length > 0 || links.length > 0 ? { styles, preloads, links } : null;
+  // The stylesheets of the owners' font CSS modules (see plugins/font-css.ts).
+  const stylesheets = await _getFontStylesheets(owners);
+  return styles.length > 0 || preloads.length > 0 || links.length > 0 || stylesheets.length > 0
+    ? { styles, preloads, links, stylesheets, ...__fontCrossOrigin }
+    : null;
 }
 ${
   hasPagesDir
@@ -1306,7 +1316,10 @@ import { clearAppRequestContext as __clearRequestContext, setAppNavigationContex
 __configureMemoryCacheHandler({ cacheMaxMemorySize: ${JSON.stringify(cacheMaxMemorySize)} });
 import { createAppPrerenderStaticParamsResolver as __createAppPrerenderStaticParamsResolver } from ${JSON.stringify(appPrerenderStaticParamsPath)};
 import { ensureAppRouteModulesLoaded as __ensureRouteLoaded } from ${JSON.stringify(appRouteModuleLoaderPath)};
-import { resolveAppParamMatchingPolicies as __resolveAppParamMatchingPolicies } from ${JSON.stringify(appParamMatchingPath)};
+import {
+  getResolvedClosedParamNames as __getResolvedClosedParamNames,
+  resolveAppParamMatchingPolicies as __resolveAppParamMatchingPolicies,
+} from ${JSON.stringify(appParamMatchingPath)};
 import {
   getRenderedConcreteUrlPathsForRoute as __getRenderedConcreteUrlPathsForRoute,
   initPregeneratedPathsFromGlobals as __initPregeneratedPathsFromGlobals,
@@ -1427,6 +1440,25 @@ function __resolveRouteGenerateStaticParams(route) {
 
 // The parts of a route's static generation classification that come from its
 // module tree rather than its effective segment config.
+// The params a render of the route advertises as closed (see
+// resolveAppPageClosedParamNames). A not-found param matching's closed names
+// are read once the request's admission resolved the route's policy.
+function __resolveRouteClosedParamNames(route) {
+  if (!route.isDynamic || !route.params?.length) return [];
+  const segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);
+  const segmentConfig = __resolveRouteSegmentConfig(route, segmentConfigBranches);
+  return __resolveAppPageClosedParamNames({
+    dynamicConfig: segmentConfig.dynamicConfig,
+    dynamicParamsConfig: segmentConfig.dynamicParamsConfig,
+    isProduction: process.env.NODE_ENV === "production",
+    isStaticGenerationEdgeRuntime: __resolveRouteStaticGeneration(route, segmentConfigBranches)
+      .isStaticGenerationEdgeRuntime,
+    paramMatchingClosedNames: __getResolvedClosedParamNames(route),
+    revalidateSeconds: segmentConfig.revalidateSeconds,
+    routeParamNames: route.params,
+  });
+}
+
 function __resolveRouteStaticGeneration(route, segmentConfigBranches) {
   const walkSegments = __collectAppPageStaticParamsWalkSegments({
     childrenSlot: route.childrenSlot,
@@ -1565,6 +1597,8 @@ function __createFallbackRenderer() {
     getFontLinks: _getSSRFontLinks,
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
+    getFontStylesheets: _getFontStylesheets,
+    fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,
   sanitizer: __sanitizeErrorForClient,
@@ -1615,7 +1649,7 @@ function hasInterceptionId(interceptionId) {
 async function buildPageElements(route, params, routePath, pageRequest, displayPathname = routePath, scriptNonce) {
   // Hydrate lazy page/route-handler modules before any synchronous read.
   await __ensureRouteLoaded(route, pageRequest.opts);
-  const routeFonts = __getRouteFonts(
+  const routeFonts = await __getRouteFonts(
     await __getNavigationFontOwners(
       route,
       pageRequest?.opts?.interceptPage != null ? (pageRequest.opts.interceptionId ?? null) : null,
@@ -1627,7 +1661,8 @@ async function buildPageElements(route, params, routePath, pageRequest, displayP
     params,
     routePath,
     displayPathname,
-    pageRequest,
+    // Read once the route's modules loaded: the segment config decides it.
+    pageRequest: { ...pageRequest, closedParamNames: __resolveRouteClosedParamNames(route) },
     globalErrorModule: ${globalErrorVar ? globalErrorVar : "null"},
     rootNotFoundModule: ${rootNotFoundVar ? rootNotFoundVar : "null"},
     rootForbiddenModule: ${rootForbiddenVar ? rootForbiddenVar : "null"},
@@ -2220,6 +2255,26 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     return __handleServerActionRscRequest({
       actionId,
       ensureRouteLoaded: __ensureRouteLoaded,
+      ${
+        cacheComponents
+          ? `seedActionRerenderResumeDataCache:
+        process.env.NODE_ENV === "production"
+          ? (actionRoute, actionParams) =>
+              __seedActionRerenderFromOwnShell({
+                cleanPathname,
+                isrDebug: __isrDebug,
+                isrGet: __isrGet,
+                isrGetFallbackShell: __isrGetFallbackShell,
+                isrGetReadsFallbackShells: __isrGetReadsFallbackShells(),
+                isrHtmlKey: __isrHtmlKey,
+                isrPageReadsFindOwnShells: __isrPageReadsFindOwnShells(),
+                isrRscKey: __isrRscKey,
+                params: actionParams,
+                route: actionRoute,
+              })
+          : undefined,`
+          : ""
+      }
       allowedOrigins: __allowedOrigins,
       basePath: __basePath,
       isEdgeRuntime: __actionIsEdgeRuntime,

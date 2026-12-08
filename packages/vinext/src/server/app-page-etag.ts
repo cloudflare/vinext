@@ -1,7 +1,8 @@
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
-import type { AppPageStoredDocument } from "./app-page-cache-finalizer.js";
+import type { AppPageStoreDecision } from "./app-page-cache-finalizer.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
-import { applyCdnResponseHeaders } from "./cache-control.js";
+import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
+import { NEXTJS_CACHE_HEADER, VINEXT_CACHE_HEADER } from "./headers.js";
 import { generateETag, generatesETags, isPageNotModified } from "./http-conditional.js";
 
 /** The request headers Next.js's `fresh` reads to answer a page with a 304. */
@@ -61,34 +62,82 @@ export function sendAppPageDocument(
   return notModified;
 }
 
+let storedMissStreamsForTesting = false;
+
+/**
+ * Test-only seam: stream a stored MISS as it renders, without waiting for its
+ * store decision, so tests of the streamed render pipeline can observe it.
+ * Never set outside tests; no configuration reaches it.
+ */
+export function streamStoredAppPageMissesForTesting(streams: boolean): void {
+  storedMissStreamsForTesting = streams;
+}
+
+/** Whether a MISS the render may store waits for its store decision. */
+export function buffersStoredAppPageMiss(): boolean {
+  return !storedMissStreamsForTesting;
+}
+
 /**
  * Send a MISS once its store decision is made, as Next.js's response cache
  * stores a page before it sends it (server/response-cache/index.ts) and sends
- * the string it stored (server/response-cache/utils.ts), with the entry's
- * policy and that string's ETag. So a MISS and the HIT after it carry the same
- * ETag. A document that isn't stored is sent as it rendered, without one.
+ * what it stored (server/response-cache/utils.ts), with the entry's policy. A
+ * document is the stored string, with that string's ETag, so a MISS and the
+ * HIT after it carry the same one. An RSC payload is a Buffer, sent without
+ * one. A response that isn't stored is sent as it rendered, without an ETag.
  */
 export async function sendStoredAppPageDocument(
   rendered: Response,
-  stored: Promise<AppPageStoredDocument | null>,
+  stored: Promise<AppPageStoreDecision>,
   request: AppPageConditionalRequest | undefined,
+  options: { isRscRequest?: boolean } = {},
 ): Promise<Response> {
   // The rendered body drains the render, which then ends its request context.
-  const [renderedHtml, document] = await Promise.all([rendered.text(), stored]);
+  const [renderedBody, decision] = await Promise.all([rendered.arrayBuffer(), stored]);
+  if (decision === "render-error") {
+    return failedPrerenderResponse(rendered, options.isRscRequest ? null : renderedBody);
+  }
   const headers = new Headers(rendered.headers);
   // The pending policy waits for the render to prove it was not dynamic
   // (shims/cdn-cache.ts); a stored render did.
-  if (document?.cacheControl) {
-    applyCdnResponseHeaders(headers, { cacheControl: document.cacheControl, tags: document.tags });
+  if (decision?.cacheControl) {
+    applyCdnResponseHeaders(headers, { cacheControl: decision.cacheControl, tags: decision.tags });
   }
+  const html = decision?.html;
   // The stored string can be shorter than the rendered one.
-  if (document) headers.delete("Content-Length");
-  const html = document ? document.html : renderedHtml;
-  const response = new Response(html, {
+  if (html !== undefined) headers.delete("Content-Length");
+  const response = new Response(html ?? renderedBody, {
     headers,
     status: rendered.status,
     statusText: rendered.statusText,
   });
   copyLinkHeaderProvenance(rendered.headers, response.headers);
-  return document ? sendAppPageDocument(response, html, request) : response;
+  return html === undefined ? response : sendAppPageDocument(response, html, request);
+}
+
+/**
+ * Answer a MISS whose render reported an error as Next.js answers a failed
+ * prerender: a 500 with the error.tsx or global-error.tsx output the document
+ * rendered, or an empty Flight response, which nothing stores, without a cache
+ * state or an ETag. As in the on-demand revalidation that fails
+ * (app-page-dispatch.ts).
+ * Ported from Next.js 16.4.6: packages/next/src/build/templates/app-page-runtime.ts
+ * (handleResponse's `'error' in cacheEntry` branch: status 500, x-nextjs-cache
+ * removed, the never-cache Cache-Control, `generateEtags: false`)
+ */
+export function failedPrerenderResponse(
+  rendered: Response,
+  body: ArrayBuffer | ReadableStream<Uint8Array> | string | null,
+): Response {
+  const headers = new Headers(rendered.headers);
+  headers.delete(VINEXT_CACHE_HEADER);
+  headers.delete(NEXTJS_CACHE_HEADER);
+  headers.delete("Content-Length");
+  headers.delete("ETag");
+  headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+  applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+  // A Flight response is empty, so the router loads the document instead.
+  const failed = new Response(body, { headers, status: 500 });
+  copyLinkHeaderProvenance(rendered.headers, failed.headers);
+  return failed;
 }

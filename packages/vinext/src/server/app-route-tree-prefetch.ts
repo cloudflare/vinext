@@ -23,6 +23,7 @@ const HEAD_OUTLINED = 0b100000000;
 
 const PAGE_SEGMENT = "__PAGE__";
 const SLOT_SEGMENT = "(__SLOT__)";
+const DEFAULT_SEGMENT = "__DEFAULT__";
 const SEGMENT_INLINE_SIZE = 1;
 const DEFAULT_SEGMENT_INLINE_THRESHOLD = 2048;
 const HEAD_INLINE_SIZE = 1;
@@ -262,6 +263,28 @@ async function buildTree(
       ? `/${ownerTreePathSegments.join("/")}`
       : "/";
     const slotId = AppElementsWire.encodeSlotId(slot.name, ownerTreePath);
+    const slotRouteSegments = slot.routeSegments ?? [];
+    // A slot that renders its default.js where the URL matches none of its
+    // pages is the `__DEFAULT__` segment itself in Next.js's loader tree; the
+    // synthetic `(__SLOT__)` segment only wraps a slot's matched page
+    // (next-app-loader).
+    if (
+      slot.page == null &&
+      slot.default != null &&
+      slot.layout == null &&
+      slotRouteSegments.length === 0
+    ) {
+      addChild(
+        owner,
+        slot.name,
+        createNode(
+          DEFAULT_SEGMENT,
+          slot.default,
+          measured ? (measuredSizes.slots[slotId] ?? null) : undefined,
+        ),
+      );
+      continue;
+    }
     // Vinext's Flight wire format flattens a parallel branch into one entry.
     // Treat intermediate slot segments as unknown instead of attributing the
     // aggregate bytes to the synthetic slot root. The aggregate is assigned
@@ -277,7 +300,6 @@ async function buildTree(
       slot.configLayouts,
       slot.configLayoutTreePositions,
     );
-    const slotRouteSegments = slot.routeSegments ?? [];
     for (const [index, segment] of slotRouteSegments.entries()) {
       const position = index + 1;
       const child = createNode(

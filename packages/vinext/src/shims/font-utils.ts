@@ -29,6 +29,15 @@ export type FontFaceStyleInput = {
 };
 
 /**
+ * Whether a font URL can be preloaded from any page: root-relative, or an
+ * absolute HTTP(S) URL, as Vite names assets on an absolute `assetPrefix`.
+ * A relative path would resolve against each page's URL.
+ */
+export function isPreloadableFontUrl(href: string): boolean {
+  return href.startsWith("/") || /^https?:\/\//i.test(href);
+}
+
+/**
  * Escape a string for safe interpolation inside a CSS single-quoted string.
  *
  * Prevents CSS injection by escaping characters that could break out of
@@ -388,4 +397,40 @@ export function listOwnedFontEntries<T>(
 function hasAny(owners: ReadonlySet<string>, wanted: ReadonlySet<string>): boolean {
   for (const owner of owners) if (wanted.has(owner)) return true;
   return false;
+}
+
+/** A loader of a font owner's stylesheet module, whose default export renders its links. */
+export type FontCssLoader = () => Promise<{ default: unknown }>;
+
+const FONT_CSS_KEY = Symbol.for("vinext.font.css");
+
+/**
+ * The stylesheet loaders of the server modules whose font CSS is a CSS
+ * module of its own, by owner key. The App Router RSC transform of
+ * `vinext:google-fonts` and `vinext:local-fonts` registers one for each such
+ * module, so a render links the stylesheet instead of carrying its rules.
+ */
+function fontCssLoaders(): Map<string, FontCssLoader> {
+  const g = globalThis as typeof globalThis & { [FONT_CSS_KEY]?: Map<string, FontCssLoader> };
+  return (g[FONT_CSS_KEY] ??= new Map());
+}
+
+/** Register the stylesheet module of the font owner `owner`. */
+export function registerFontCss(owner: string, load: FontCssLoader): void {
+  fontCssLoaders().set(owner, load);
+}
+
+/**
+ * The stylesheet links (React nodes) of the modules in `owners`, or of every
+ * registered module without `owners`, in registration order, as the rules of
+ * `getSSRFontStyles` are.
+ */
+export async function getFontCss(owners?: FontOwners): Promise<unknown[]> {
+  const wanted = owners ? new Set(owners) : null;
+  const selected: FontCssLoader[] = [];
+  for (const [owner, load] of fontCssLoaders()) {
+    if (!wanted || wanted.has(owner)) selected.push(load);
+  }
+  const modules = await Promise.all(selected.map((load) => load()));
+  return modules.map((mod) => mod.default);
 }

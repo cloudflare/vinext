@@ -9,7 +9,6 @@ import {
   isAppPprDynamicFallbackShellHtml,
   markAppPprDynamicFallbackShellHtml,
   parseAppPprShellState,
-  replaceAppPprShellFallbackParamKeys,
   rewriteAppPprFallbackShellHtmlNavigation,
   splitAppPprFallbackShellState,
   type AppPprShellState,
@@ -359,38 +358,6 @@ describe("fallback shell state transport", () => {
       true,
     );
     expect(hasAppPprFallbackShellPrelude("")).toBe(false);
-  });
-});
-
-describe("replaceAppPprShellFallbackParamKeys", () => {
-  it("rewrites the shell's placeholder segment keys to the request's values", () => {
-    const key = JSON.stringify([
-      "page",
-      "page:/:locale/blog/:slug",
-      JSON.stringify(["locale|en|d", "blog", "slug|%5Bslug%5D|d"]),
-    ]);
-    const postponed = { replayNodes: [["Activity", key, [], null]], idPrefix: "" };
-
-    const replaced = replaceAppPprShellFallbackParamKeys(postponed, [
-      { name: "slug", shellValue: "%5Bslug%5D", requestValue: "caf%C3%A9" },
-    ]) as typeof postponed;
-
-    expect(JSON.parse(JSON.parse(replaced.replayNodes[0][1] as string)[2])).toEqual([
-      "locale|en|d",
-      "blog",
-      "slug|caf%C3%A9|d",
-    ]);
-    expect(postponed.replayNodes[0][1]).toBe(key);
-  });
-
-  it("joins catch-all values and leaves other params' keys alone", () => {
-    const key = JSON.stringify(["xslug|%5B...rest%5D|d", "rest|%5B...rest%5D|c"]);
-
-    expect(
-      replaceAppPprShellFallbackParamKeys({ key }, [
-        { name: "rest", shellValue: ["%5B...rest%5D"], requestValue: ["a", "b%2Fc"] },
-      ]),
-    ).toEqual({ key: JSON.stringify(["xslug|%5B...rest%5D|d", "rest|a/b%2Fc|c"]) });
   });
 });
 

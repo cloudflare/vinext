@@ -2,7 +2,10 @@ import { describe, it, expect, vi } from "vite-plus/test";
 import path from "node:path";
 import vinext from "../packages/vinext/src/index.js";
 import { toSlash } from "pathslash";
-import localFont, { getSSRFontStyles } from "../packages/vinext/src/shims/font-local.js";
+import localFont, {
+  getLocalFontCss,
+  getSSRFontStyles,
+} from "../packages/vinext/src/shims/font-local.js";
 import { getSSRFontLinks } from "../packages/vinext/src/shims/font-google.js";
 import type { Plugin } from "vite-plus";
 
@@ -86,7 +89,7 @@ describe("vinext:local-fonts plugin", () => {
     expect(result).not.toBeNull();
     expectImported(result.code, "./fonts/geist-mono/GeistMono-Variable.woff2");
     expect(result.code).toContain(
-      `_vinext: { font: { family: "GeistMono", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "GeistMono", stylesheet: __vinext_local_font_css_0, id: "`,
     );
   });
 
@@ -204,7 +207,7 @@ describe("vinext:local-fonts plugin", () => {
     expect(result).not.toBeNull();
     expectImported(result.code, "../fonts/font1_roboto.woff2");
     expect(result.code).toContain(
-      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0, id: "`,
     );
   });
 
@@ -221,7 +224,7 @@ describe("vinext:local-fonts plugin", () => {
     expect(result).not.toBeNull();
     expectImported(result.code, "./font.woff2");
     expect(result.code).toContain(
-      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0, id: "`,
     );
   });
 
@@ -237,7 +240,7 @@ describe("vinext:local-fonts plugin", () => {
 
     expect(result).not.toBeNull();
     expect(result.code).toContain(
-      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0, id: "`,
     );
   });
 
@@ -277,7 +280,7 @@ describe("vinext:local-fonts plugin", () => {
 
     expect(result).not.toBeNull();
     expect(result.code).toContain(
-      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0, id: "`,
     );
     expect(result.code).not.toMatch(/\*\/\s*,/);
   });
@@ -297,7 +300,7 @@ describe("vinext:local-fonts plugin", () => {
 
     expect(result).not.toBeNull();
     expect(result.code).toContain(
-      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0, id: "`,
     );
     expect(result.code).not.toMatch(/\/\/ c\n\s*,/);
   });
@@ -320,7 +323,7 @@ describe("vinext:local-fonts plugin", () => {
 
     expect(result).not.toBeNull();
     expect(result.code).toContain(
-      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "myFont", stylesheet: __vinext_local_font_css_0, id: "`,
     );
     // The real trailing comma must be detected → no double comma injected.
     expect(result.code).not.toMatch(/,\s*,/);
@@ -921,7 +924,7 @@ describe("next/font/local adjustFontFallback", () => {
     const result = run();
 
     expect(result.code).toContain(
-      `_vinext: { font: { family: "roboto", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "roboto", stylesheet: __vinext_local_font_css_0, id: "`,
     );
     expect(context.addWatchFile).not.toHaveBeenCalled();
   });
@@ -977,7 +980,7 @@ describe("next/font/local adjustFontFallback", () => {
     );
 
     expect(run().code).toContain(
-      `_vinext: { font: { family: "broken", stylesheet: __vinext_local_font_css_0 } }`,
+      `_vinext: { font: { family: "broken", stylesheet: __vinext_local_font_css_0, id: "`,
     );
     expect(context.warn).toHaveBeenCalledTimes(1);
     expect(context.warn.mock.calls[0][0]).toContain(`Failed to load font file: ${fontFile}`);
@@ -1149,6 +1152,60 @@ describe("next/font/local build-time @font-face extraction", () => {
     expect(addedStyles).not.toContain("@font-face");
     expect(addedStyles).toContain(`.${result.className} { font-family: 'extracted', sans-serif; }`);
     expect(addedStyles).toContain(`--font-extracted: 'extracted', sans-serif;`);
+  });
+
+  // Next.js names a call's classes after its CSS module
+  // (`__className_<hash>`, packages/next/src/build/webpack/config/blocks/css/
+  // loaders/next-font.ts), which next-font-loader builds from the calling
+  // file and the call's arguments, so a server component and a client
+  // component using the same font export get the same class. The RSC
+  // environment's CSS module and the browser's runtime call must agree too.
+  it("gives a font export the same class in the RSC CSS module and the client", () => {
+    const plugin = getLocalFontsPlugin();
+    const handler = unwrapHook(plugin.transform);
+    const transformIn = (environmentName: string, code: string) =>
+      handler.call(
+        {
+          environment: { name: environmentName, config: { root: "/proj" } },
+          warn() {},
+          addWatchFile() {},
+        },
+        code,
+        "/proj/app/fonts.ts",
+      );
+    const options = `src: "./shared.woff2", variable: "--font-shared", adjustFontFallback: false`;
+    // The RSC copy carries the owner key `vinext:font-owner` adds.
+    const rsc = transformIn(
+      "rsc",
+      `import localFont from "next/font/local";\nexport const shared = localFont({ _vinextOwner: "app/fonts.ts", ${options} });\n`,
+    );
+    const client = transformIn(
+      "client",
+      `import localFont from "next/font/local";\nexport const shared = localFont({ ${options} });\n`,
+    );
+    expect(rsc.code).toContain("cssModule: true");
+    expect(client.code).not.toContain("cssModule");
+    const idOf = (code: string) => /\bid: "([a-z0-9]+)"/.exec(code)?.[1];
+    const id = idOf(rsc.code);
+    expect(id).toBeDefined();
+    expect(idOf(client.code)).toBe(id);
+
+    // The browser's call, with the asset URL Vite gave `src`, returns the
+    // classes the CSS module defines.
+    const fromClient = localFont({
+      src: "/assets/shared.abc123.woff2",
+      variable: "--font-shared",
+      adjustFontFallback: false,
+      _vinext: { font: { family: "shared", id } },
+    });
+    const moduleCss = getLocalFontCss({
+      src: "./shared.woff2",
+      variable: "--font-shared",
+      adjustFontFallback: false,
+      _vinext: { font: { family: "shared", id } },
+    });
+    expect(moduleCss).toContain(`.${fromClient.className} {`);
+    expect(moduleCss).toContain(`.${fromClient.variable} { --font-shared:`);
   });
 });
 

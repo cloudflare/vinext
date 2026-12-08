@@ -13,7 +13,11 @@ import type {
   ResponseStoreRefreshOptions,
   SerializableValue,
 } from "../src/index.js";
-import { edgeCacheControl, failedRegenerationWindow } from "../src/cache-policy.js";
+import {
+  deriveCachePolicy,
+  edgeCacheControl,
+  failedRegenerationWindow,
+} from "../src/cache-policy.js";
 import { IsolateNegativeCache } from "../src/isolate-negative-cache.js";
 import { mapSettledWithR2Concurrency } from "../src/r2-concurrency.js";
 
@@ -429,6 +433,30 @@ async function r2Objects() {
   return bucket.list();
 }
 
+async function regenerationCount(): Promise<number> {
+  const response = await worker.fetch("https://user.test/admin/stats");
+  return ((await response.json()) as { regenerationCount: number }).regenerationCount;
+}
+
+// Waits until a failed regeneration has re-stored the entry it was replacing: fresh again, its
+// reservation and claim released, and its R2 rewrite drained.
+async function waitForRetainedEntry(cacheKey: string) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const entry = (await metadata()).find((candidate) => candidate.cacheKey === cacheKey);
+    if (
+      entry &&
+      entry.freshUntil > Date.now() &&
+      (await metadataRowCount("pending_objects")) === 0 &&
+      (await metadataRowCount("revalidation_claims")) === 0 &&
+      (await metadataRowCount("pending_r2_tombstones")) === 0
+    ) {
+      return entry;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail(`${cacheKey} was not re-stored`);
+}
+
 function metadataShardName(shards: number, index: number): string {
   return `${metadataName}:metadata-shard:${index}-of-${shards}`;
 }
@@ -486,6 +514,36 @@ test("an edge copy never goes stale later than its entry", () => {
   assert.equal(
     edgeCacheControl(11_900, 71_900, 10_000, false),
     "max-age=1, stale-while-revalidate=0, stale-if-error=0",
+  );
+});
+
+test("a quoted Cache-Control extension value doesn't set the cache policy", () => {
+  const policy = (cacheControl: string) =>
+    deriveCachePolicy(new Headers({ "Cache-Control": cacheControl }), 0);
+
+  // A directive spelled inside a quoted value is part of that value.
+  assert.deepEqual(policy('public, max-age=1, stale-while-revalidate=1, ext="x,max-age=20,y"'), {
+    createdAt: 0,
+    initialAge: 0,
+    freshUntil: 1_000,
+    swrUntil: 2_000,
+  });
+  assert.equal(policy('public, max-age=60, ext="a,no-store,b"').freshUntil, 60_000);
+  assert.equal(policy('public, max-age=60, ext="a,s-maxage=5"').swrUntil, 60_000);
+  assert.equal(
+    policy('public, max-age=60, stale-while-revalidate=30, ext="a,private"').swrUntil,
+    90_000,
+  );
+  // An escaped quote doesn't end the value.
+  assert.equal(policy('public, max-age=60, ext="a\\",max-age=5"').freshUntil, 60_000);
+  // The retry window reads the policy the same way.
+  assert.deepEqual(
+    failedRegenerationWindow(
+      new Headers({
+        "Cache-Control": 'public, max-age=1, stale-while-revalidate=1, ext="x,max-age=20,y"',
+      }),
+    ),
+    { freshSeconds: 3, expireSeconds: 6 },
   );
 });
 
@@ -2792,7 +2850,14 @@ test("failed conditional revalidation does not return stale as a successful repl
   });
   await assert.rejects(conditionalRead("/conditional-failure"), /regeneration failure/);
   assert.equal(await metadataRowCount("pending_objects"), 0);
-  assert.equal(await (await conditionalRead("/conditional-failure")).text(), "recovered");
+  assert.equal(await metadataRowCount("revalidation_claims"), 0);
+  // The failure re-stored the entry for its 3 s retry window, so Workers Cache gets it back as
+  // fresh instead of revalidating again on every request.
+  const retained = await conditionalRead("/conditional-failure");
+  assert.equal(retained.headers.get("X-Workers-Response-Store"), "BLOB-FRESH");
+  assert.equal(retained.headers.get("X-Workers-Response-Store-Revision"), "3");
+  assert.equal(await retained.text(), "stale-body");
+  assert.equal(await regenerationCount(), 1);
 });
 
 test("stale R2 content returns immediately and deduplicates background regeneration", async () => {
@@ -3008,7 +3073,7 @@ test("a conditional revalidation that loses its claim never serves the entry pas
   await assert.rejects(pending, /revalidation is already in progress or was superseded/);
 });
 
-test("a failed background regeneration releases its claim for a later retry", async () => {
+test("a failed background regeneration re-stores the entry and retries after its window", async () => {
   await put("/stale-retry", "stale-body", {
     cacheControl: "public, max-age=0, stale-while-revalidate=30",
     revalidator: {
@@ -3017,18 +3082,279 @@ test("a failed background regeneration releases its claim for a later retry", as
       failOnce: true,
     },
   });
+  const [stored] = await metadata();
 
   assert.equal(await (await read("/stale-retry")).text(), "stale-body");
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.equal(await (await read("/stale-retry")).text(), "stale-body");
+  const entry = await waitForRetainedEntry("/stale-retry");
+  // A new revision, so writes reserved before the re-store can't publish over it.
+  assert.equal(entry.activeRevision, 3);
+  // revalidate 0 retries after 3 s, and the entry stays servable for its 30 s lifetime.
+  const remaining = entry.freshUntil - Date.now();
+  assert.ok(remaining > 1000 && remaining <= 3000, `${remaining}`);
+  assert.equal(entry.swrUntil - entry.freshUntil, 27_000);
+  // The metadata keeps the response and its policy for the next failure.
+  assert.deepEqual(entry.responseHeaders, stored.responseHeaders);
+  assert.deepEqual(entry.revalidator, stored.revalidator);
+  // R2 holds the same body with the re-store's freshness.
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  const object = await bucket.head(`${r2Root}/${entry.keyHash}/active`);
+  assert.equal(object?.customMetadata?.latestRevision, "3");
+  assert.equal(object?.customMetadata?.freshUntil, String(entry.freshUntil));
+  assert.equal(object?.customMetadata?.swrUntil, String(entry.swrUntil));
+  assert.equal((await r2Objects()).objects.length, 1);
 
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  // Within the window, reads serve it fresh and start no regeneration.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const backingOff = await read("/stale-retry");
+    assert.equal(backingOff.headers.get("X-Workers-Response-Store"), "BLOB-FRESH");
+    assert.equal(backingOff.headers.get("X-Workers-Response-Store-Revision"), "3");
+    assert.match(
+      backingOff.headers.get("Cloudflare-CDN-Cache-Control") ?? "",
+      /^max-age=[0-3], stale-while-revalidate=(27|28)$/,
+    );
+    assert.equal(await backingOff.text(), "stale-body");
+  }
+  assert.equal(await regenerationCount(), 1);
+
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, entry.freshUntil - Date.now())));
+  const retrying = await read("/stale-retry");
+  assert.equal(retrying.headers.get("X-Workers-Response-Store"), "BLOB-STALE");
+  assert.equal(await retrying.text(), "stale-body");
+  // The retry claims revision 4 and publishes it to the metadata, then to R2.
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const current = await bucket.head(`${r2Root}/${entry.keyHash}/active`);
+    if (current?.customMetadata?.latestRevision === "4") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
   const fresh = await read("/stale-retry");
   assert.equal(await fresh.text(), "retry-succeeded");
-  const stats = (await (await worker.fetch("https://user.test/admin/stats")).json()) as {
-    regenerationCount: number;
-  };
-  assert.equal(stats.regenerationCount, 2);
+  assert.equal(fresh.headers.get("X-Workers-Response-Store-Revision"), "4");
+  assert.equal(await regenerationCount(), 2);
+});
+
+test("a failed foreground regeneration returns its error and keeps serving the entry", async () => {
+  // Past its stale window at the put, so the first read waits for the regeneration.
+  await put("/expired-failure", "still-active", {
+    cacheControl: "public, max-age=1",
+    age: 1,
+    revalidator: { fail: true },
+  });
+
+  const failed = await read("/expired-failure");
+  assert.equal(failed.status, 500);
+  assert.match(await failed.text(), /Fixture regeneration failure/);
+  const entry = await waitForRetainedEntry("/expired-failure");
+  assert.equal(entry.activeRevision, 3);
+  assert.equal(entry.swrUntil - entry.freshUntil, 3000);
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const served = await read("/expired-failure");
+    assert.equal(served.status, 200);
+    assert.equal(served.headers.get("X-Workers-Response-Store"), "BLOB-FRESH");
+    assert.match(
+      served.headers.get("Cloudflare-CDN-Cache-Control") ?? "",
+      /^max-age=[0-3], stale-while-revalidate=[34]$/,
+    );
+    assert.equal(await served.text(), "still-active");
+  }
+  assert.equal(await regenerationCount(), 1);
+});
+
+test("a re-store whose R2 rewrite failed is served with the metadata's freshness until the retry lands", async () => {
+  await put("/retained-ahead", "still-active", {
+    cacheControl: "public, max-age=1",
+    age: 1,
+    revalidator: { fail: true },
+  });
+  await worker.fetch("https://user.test/admin/edge-purge?fail-metadata-r2");
+  const failed = await read("/retained-ahead");
+  assert.equal(failed.status, 500);
+  assert.match(await failed.text(), /Fixture regeneration failure/);
+
+  const [entry] = await metadata();
+  assert.equal(entry.activeRevision, 3);
+  assert.ok(entry.freshUntil > Date.now());
+  assert.equal(await metadataRowCount("pending_objects"), 0);
+  // R2 still holds the entry past its stale window; its rewrite waits for the alarm.
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 1);
+  const bucket = await mf.getR2Bucket("CACHE_BODIES", "user-worker");
+  const objectKey = `${r2Root}/${entry.keyHash}/active`;
+  assert.equal((await bucket.head(objectKey))?.customMetadata?.latestRevision, "1");
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const served = await read("/retained-ahead");
+    assert.equal(served.status, 200);
+    assert.equal(served.headers.get("X-Workers-Response-Store"), "BLOB-FRESH");
+    assert.equal(served.headers.get("X-Workers-Response-Store-Revision"), "3");
+    assert.match(
+      served.headers.get("Cloudflare-CDN-Cache-Control") ?? "",
+      /^max-age=[0-3], stale-while-revalidate=[34]$/,
+    );
+    assert.equal(await served.text(), "still-active");
+  }
+  assert.equal(await regenerationCount(), 1);
+  assert.equal(await metadataRowCount("pending_objects"), 0);
+
+  // The alarm's retry lands the rewrite, and reads serve it from R2 alone.
+  await worker.fetch("https://user.test/admin/edge-purge");
+  await (await metadataStub()).runAlarmForTest();
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 0);
+  const rewritten = await bucket.head(objectKey);
+  assert.equal(rewritten?.customMetadata?.latestRevision, "3");
+  assert.equal(rewritten?.customMetadata?.freshUntil, String(entry.freshUntil));
+  const fresh = await read("/retained-ahead");
+  assert.equal(fresh.headers.get("X-Workers-Response-Store"), "BLOB-FRESH");
+  assert.equal(await fresh.text(), "still-active");
+  assert.equal(await regenerationCount(), 1);
+});
+
+test("a static entry whose regeneration fails retries after 3 s", async () => {
+  await put("/static-failure", "static-body", {
+    cacheControl: "s-maxage=31536000, stale-while-revalidate",
+    cloudflareCacheControl: "public, max-age=31536000, stale-while-revalidate=60",
+    age: 31_536_000,
+    revalidator: { fail: true },
+  });
+
+  assert.equal(await (await read("/static-failure")).text(), "static-body");
+  const entry = await waitForRetainedEntry("/static-failure");
+  const remaining = entry.freshUntil - Date.now();
+  assert.ok(remaining > 1000 && remaining <= 3000, `${remaining}`);
+  assert.equal(entry.swrUntil - entry.freshUntil, 31_536_057_000);
+  assert.equal(await regenerationCount(), 1);
+});
+
+test("a regeneration whose body fails midway re-stores the entry, in the background and the foreground", async () => {
+  await put("/mid-body/background", "stale-body", {
+    cacheControl: "public, max-age=10, stale-while-revalidate=60",
+    age: 10,
+    revalidator: { failMidBody: true },
+  });
+  assert.equal(await (await read("/mid-body/background")).text(), "stale-body");
+  const background = await waitForRetainedEntry("/mid-body/background");
+  assert.equal(background.swrUntil - background.freshUntil, 60_000);
+  const fresh = await read("/mid-body/background");
+  assert.equal(fresh.headers.get("X-Workers-Response-Store"), "BLOB-FRESH");
+  assert.equal(await fresh.text(), "stale-body");
+
+  await put("/mid-body/foreground", "still-active", {
+    cacheControl: "public, max-age=1",
+    age: 1,
+    revalidator: { failMidBody: true },
+  });
+  const failed = await read("/mid-body/foreground");
+  assert.equal(failed.status, 500);
+  await failed.arrayBuffer();
+  await waitForRetainedEntry("/mid-body/foreground");
+  const served = await read("/mid-body/foreground");
+  assert.equal(served.headers.get("X-Workers-Response-Store"), "BLOB-FRESH");
+  assert.equal(await served.text(), "still-active");
+  assert.equal(await regenerationCount(), 2);
+  // Nothing from the failed bodies was published.
+  assert.equal((await r2Objects()).objects.length, 2);
+});
+
+test("a failed regeneration does not make a non-reusable entry fresh", async () => {
+  for (const cacheControl of [
+    "private, max-age=60, stale-while-revalidate=60",
+    "public, no-cache, stale-while-revalidate=30",
+  ]) {
+    await put("/no-reuse", "must-stay-expired", { cacheControl, revalidator: { fail: true } });
+    const before = await regenerationCount();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await read("/no-reuse");
+      assert.equal(response.status, 500, cacheControl);
+      await response.arrayBuffer();
+    }
+    assert.equal(await regenerationCount(), before + 2, cacheControl);
+    assert.equal(await metadataRowCount("pending_objects"), 0);
+    assert.equal(await metadataRowCount("pending_r2_tombstones"), 0);
+  }
+});
+
+test("a failed regeneration leaves a write reserved since, a purge, or an invalidation alone", async () => {
+  const stub = await metadataStub();
+  const window = { freshSeconds: 3, expireSeconds: 30 };
+  const prefix = (keyHash: string) => `${r2Root}/${keyHash}`;
+  const stale = { cacheControl: "public, max-age=0, stale-while-revalidate=30" };
+
+  // A write reserved after the regeneration: it decides the entry, so nothing is re-stored.
+  await put("/retain/newer-write", "original", stale);
+  let [entry] = await metadata();
+  const regeneration = await stub.reserveRegeneration(
+    entry.keyHash,
+    entry.cacheKey,
+    prefix(entry.keyHash),
+    Date.now(),
+  );
+  const newer = await stub.reserveWrite(
+    entry.keyHash,
+    entry.cacheKey,
+    prefix(entry.keyHash),
+    Date.now(),
+  );
+  assert.equal(
+    await stub.retainFailedRegeneration(
+      entry.keyHash,
+      entry.activeRevision,
+      regeneration.reservation.revision,
+      regeneration.reservation.objectKey,
+      window,
+    ),
+    false,
+  );
+  [entry] = await metadata();
+  assert.equal(entry.activeRevision, 1);
+  assert.ok(entry.freshUntil <= Date.now());
+  await stub.releaseWrite(entry.keyHash, newer.objectKey);
+
+  // An invalidation since the regeneration was reserved.
+  await put("/retain/invalidated", "original", stale);
+  entry = (await metadata()).find((candidate) => candidate.cacheKey === "/retain/invalidated");
+  const invalidated = await stub.reserveRegeneration(
+    entry.keyHash,
+    entry.cacheKey,
+    prefix(entry.keyHash),
+    Date.now(),
+  );
+  await invalidate({ pathPrefixes: ["/retain/invalidated"] });
+  assert.equal(
+    await stub.retainFailedRegeneration(
+      entry.keyHash,
+      entry.activeRevision,
+      invalidated.reservation.revision,
+      invalidated.reservation.objectKey,
+      window,
+    ),
+    false,
+  );
+  const afterInvalidation = (await metadata()).find(
+    (candidate) => candidate.cacheKey === "/retain/invalidated",
+  );
+  assert.ok(afterInvalidation.freshUntil <= Date.now());
+
+  // A purge since the regeneration was reserved.
+  await put("/retain/purged", "original", stale);
+  entry = (await metadata()).find((candidate) => candidate.cacheKey === "/retain/purged");
+  const purged = await stub.reserveRegeneration(
+    entry.keyHash,
+    entry.cacheKey,
+    prefix(entry.keyHash),
+    Date.now(),
+  );
+  await purge({ pathPrefixes: ["/retain/purged"] });
+  assert.equal(
+    await stub.retainFailedRegeneration(
+      entry.keyHash,
+      entry.activeRevision,
+      purged.reservation.revision,
+      purged.reservation.objectKey,
+      window,
+    ),
+    false,
+  );
+  assert.equal((await read("/retain/purged")).status, 404);
+  assert.equal(await metadataRowCount("pending_objects"), 0);
 });
 
 test("hard-expired content is never returned and regeneration is committed before serving", async () => {

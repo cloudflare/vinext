@@ -103,7 +103,8 @@ export function DynamicPreloadChunks(props: {
       continue;
     }
 
-    if (assetHref.endsWith(".js")) {
+    // A build with a deploymentId versions its chunk URLs (#3437).
+    if (/\.js(?:\?|$)/.test(assetHref)) {
       if (props.assets !== "scripts") continue;
       // Next.js hints these chunks with ReactDOM.preload(href, { as: "script",
       // fetchPriority: "low", nonce }), i.e. `<link rel="preload" as="script">`

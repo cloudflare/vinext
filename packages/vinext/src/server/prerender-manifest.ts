@@ -60,6 +60,13 @@ export function getRenderedMetadataRoutes(
   return routes.filter((route) => route.status === "rendered" && route.router === "metadata");
 }
 
+/** The App Route Handler paths the build stored. */
+export function getRenderedRouteHandlerRoutes(
+  routes: PrerenderManifestRoute[],
+): PrerenderManifestRoute[] {
+  return routes.filter((route) => route.status === "rendered" && route.router === "route");
+}
+
 function groupRoutesByPattern(routes: PrerenderManifestRoute[]): Map<string, string[]> {
   const byPattern = new Map<string, string[]>();
   for (const r of routes) {
@@ -131,6 +138,9 @@ export function buildPregeneratedConcretePathTable(
     const pathname = r.path ?? r.route;
     return !isFallbackShellArtifactPath(pathname, r);
   });
+  // A stored Route Handler path tells a Cache Components handler, which has
+  // no config of its own, to serve its entry (app-route-handler-dispatch.ts).
+  concreteRoutes.push(...getRenderedRouteHandlerRoutes(routes));
 
   const byPattern = groupRoutesByPattern(concreteRoutes);
   for (const route of routes) {

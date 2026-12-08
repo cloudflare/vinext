@@ -20,7 +20,7 @@ import {
   finalizeAppPageCacheabilityEvaluationResponse,
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
-  type AppPageStoredDocument,
+  type AppPageStoreDecision,
 } from "./app-page-cache-finalizer.js";
 import {
   buildAppPageFontLinkHeader,
@@ -106,8 +106,11 @@ import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js"
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { traceResponseStartWithCompletion } from "./response-start-tracing.js";
-import { generatesETags } from "./http-conditional.js";
-import { sendStoredAppPageDocument, type AppPageConditionalRequest } from "./app-page-etag.js";
+import {
+  buffersStoredAppPageMiss,
+  sendStoredAppPageDocument,
+  type AppPageConditionalRequest,
+} from "./app-page-etag.js";
 import {
   copyLinkHeaderProvenance,
   getFrameworkLinkHeader,
@@ -1209,7 +1212,23 @@ async function renderAppPageLifecycleImpl(
         ? finalizePrerenderRenderError(await bufferPrerenderResponse(devRscResponse))
         : devRscResponse;
 
-    return finalizeAppPageRscCacheResponse(rscResponseToFinalize, {
+    // Next.js stores an RSC MISS before it sends it, as the payload it stored,
+    // a Buffer without an ETag, or an empty 500 when the render reported an
+    // error. So a payload whose store decision is pending waits for it.
+    let resolveRscStored: ((decision: AppPageStoreDecision) => void) | undefined;
+    const rscDecided: { stored?: AppPageStoreDecision } = {};
+    const rscStored = buffersStoredAppPageMiss()
+      ? new Promise<AppPageStoreDecision>((resolve) => {
+          resolveRscStored = resolve;
+        })
+      : null;
+    const streamedRsc = finalizeAppPageRscCacheResponse(rscResponseToFinalize, {
+      onStoreDecision: rscStored
+        ? (decision) => {
+            rscDecided.stored = decision;
+            resolveRscStored?.(decision);
+          }
+        : undefined,
       capturedRscDataPromise:
         options.isProduction && shouldCaptureRscForCacheMetadata ? capturedRscDataRef.value : null,
       bypassInterceptionContextCache: options.bypassInterceptionContextCache,
@@ -1272,6 +1291,9 @@ async function renderAppPageLifecycleImpl(
         options.waitUntil?.(promise);
       },
     });
+    // A response the adapter stores, or one never stored, keeps streaming.
+    if (!rscStored || rscDecided.stored === null) return streamedRsc;
+    return sendStoredAppPageDocument(streamedRsc, rscStored, undefined, { isRscRequest: true });
   }
 
   const fontData = createAppPageFontData({
@@ -1348,13 +1370,13 @@ async function renderAppPageLifecycleImpl(
     },
   ): Response | Promise<Response> => {
     // Next.js stores a page before it sends it, and sends the string it stored
-    // with its ETag, answering a request it matches with a 304. So a document
-    // whose store decision is pending waits for it. With `generateEtags: false`
-    // vinext streams it under the pending policy instead.
-    let resolveStored: ((stored: AppPageStoredDocument | null) => void) | undefined;
-    const decided: { stored?: AppPageStoredDocument | null } = {};
-    const stored = generatesETags()
-      ? new Promise<AppPageStoredDocument | null>((resolve) => {
+    // with its ETag, answering a request it matches with a 304, or a 500 when
+    // the render reported an error. So a document whose store decision is
+    // pending waits for it.
+    let resolveStored: ((decision: AppPageStoreDecision) => void) | undefined;
+    const decided: { stored?: AppPageStoreDecision } = {};
+    const stored = buffersStoredAppPageMiss()
+      ? new Promise<AppPageStoreDecision>((resolve) => {
           resolveStored = resolve;
         })
       : null;
@@ -1420,9 +1442,9 @@ async function renderAppPageLifecycleImpl(
       resolveStoredStatus: write.resolveStoredStatus,
       status: write.status,
       onStoreDecision: stored
-        ? (isStored) => {
-            decided.stored = isStored;
-            resolveStored?.(isStored);
+        ? (decision) => {
+            decided.stored = decision;
+            resolveStored?.(decision);
           }
         : undefined,
       waitUntil(cachePromise) {

@@ -63,6 +63,7 @@ import {
   readPrerenderManifest,
   getRenderedAppRoutes,
   getRenderedMetadataRoutes,
+  getRenderedRouteHandlerRoutes,
   isFallbackShellArtifactPath,
 } from "./prerender-manifest.js";
 import { collectPrerenderedPagesEntries } from "./prerendered-pages-entries.js";
@@ -231,7 +232,17 @@ export async function seedMemoryCacheFromPrerender(
     }
   }
 
-  for (const route of getRenderedMetadataRoutes(routes)) {
+  // Route Handlers and metadata routes are both stored as APP_ROUTE entries;
+  // a metadata entry carries its marker header in the manifest. A Route
+  // Handler path is also recorded, so a Cache Components handler, which has
+  // no config to say it is static, reads its entry.
+  for (const route of getRenderedRouteHandlerRoutes(routes)) {
+    addPregeneratedConcretePath(route.route, route.path ?? route.route);
+  }
+  for (const route of [
+    ...getRenderedMetadataRoutes(routes),
+    ...getRenderedRouteHandlerRoutes(routes),
+  ]) {
     const artifactPathname = route.path ?? route.route;
     const cachePathname = normalizePregeneratedPathname(artifactPathname);
     const artifactPath = path.join(prerenderDir, getAppRouteOutputPath(artifactPathname));

@@ -222,6 +222,7 @@ import { AppRouterContext } from "vinext/shims/internal/app-router-context";
 import { isSegmentFallbackShown } from "vinext/shims/internal/shown-segment-fallbacks";
 import { createVaryingStaticShellResolver } from "vinext/shims/internal/app-static-shell-vary-params";
 import { addNavigationTransitionTypes } from "vinext/shims/internal/navigation-transition-types";
+import { writePrefetchedRouteTreeToHistory } from "vinext/shims/internal/app-prefetched-route-tree";
 import {
   BfcacheIdentityMapContext,
   bindAppElementsRenderedSearch,
@@ -617,7 +618,8 @@ let latestRscHmrUpdateId = 0;
 let rscHmrUpdateReceivedBeforeBootstrap = false;
 let rscHmrBootstrapHandler: (() => void) | null = null;
 if (import.meta.env.DEV && import.meta.hot) {
-  import.meta.hot.on("rsc:update", () => {
+  import.meta.hot.on("rsc:update", (k2dbg: unknown) => {
+    console.log("[K2DBG] rsc:update", performance.now().toFixed(0), JSON.stringify(k2dbg)); // K2DBG
     if (rscHmrBootstrapHandler) rscHmrBootstrapHandler();
     else rscHmrUpdateReceivedBeforeBootstrap = true;
   });
@@ -1059,6 +1061,15 @@ function createNavigationCommitEffect(options: {
         stageClientParams: () => stageClientParams(params),
         targetHistoryIndex,
       });
+      // Like Next.js's HistoryUpdater, the new entry records the route tree,
+      // with the prefetch hints of the route tree this navigation prefetched.
+      if (!keepCurrentUrl && historyUpdateMode !== undefined) {
+        writePrefetchedRouteTreeToHistory(
+          href,
+          stripBasePath(new URL(href, window.location.href).pathname, __basePath),
+          (state) => replaceHistoryStateWithoutNotify(state, ""),
+        );
+      }
       wroteHistory = true;
     },
     publish({ releaseSnapshot }) {
@@ -3760,8 +3771,12 @@ function bootstrapHydration(
             );
           const completedResponseResolvedDynamic =
             responseSnapshot.completedDynamicStaleTimeSeconds !== undefined;
+          // A dynamic-on-hover prefetch's buffer left out the layouts its shell
+          // holds, so only the committed tree replays it.
           const cacheRestorable =
-            !completedResponseResolvedDynamic && isCacheRestorableAppPayloadMetadata(metadata);
+            !completedResponseResolvedDynamic &&
+            responseSnapshot.layoutsFromShell !== true &&
+            isCacheRestorableAppPayloadMetadata(metadata);
           const {
             completedDynamicStaleTimeSeconds: _staticCompletedDynamicStaleTime,
             dynamicStaleTimeSeconds: _staticDynamicStaleTime,
@@ -3830,7 +3845,7 @@ function bootstrapHydration(
               // intercepted route for the client to keep still replays as a
               // prefetch: the navigation that consumes it fetches the source
               // page when its state doesn't hold them, as for a fresh response.
-              metadata.skippedLayoutIds.length === 0,
+              metadata.skippedLayoutIds.length === 0 && responseSnapshot.layoutsFromShell !== true,
               prefetchSnapshot,
               interceptionContext !== null || hasNavigationResponseHistoryLifetime(snapshot),
               false,
@@ -4117,6 +4132,7 @@ function bootstrapHydration(
       // empty; if it throws again, devOnCaughtError/devOnUncaughtError
       // re-populates it. Without this, an old "DropZone is not defined"
       // error would linger after the developer fixed the bug.
+      console.log("[K2DBG] dismiss", performance.now().toFixed(0), updateId); // K2DBG
       devErrorOverlay?.dismissOverlay();
       // Interception context on HMR re-renders is intentionally deferred:
       // preserving intercepted modal state across HMR reloads is out of scope
@@ -4137,6 +4153,7 @@ function bootstrapHydration(
         await createRscRequestUrl(window.location.pathname + window.location.search, hmrHeaders),
         { headers: hmrHeaders },
       );
+      void hmrResponse.then((r) => console.log("[K2DBG] fetched", performance.now().toFixed(0), r.status)); // K2DBG
       // Enter the controller before the response arrives, so this update
       // supersedes an older one that is still decoding.
       await browserNavigationController.hmrReplaceTree(

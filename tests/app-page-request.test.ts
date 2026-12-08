@@ -15,6 +15,7 @@ import {
   validateAppPageDynamicParams,
   type GeneratedStaticParamsMemo,
   checkAppPageRouteDynamicParams,
+  resolveAppPageClosedParamNames,
   validateAppPageRouteDynamicParams,
 } from "../packages/vinext/src/server/app-page-request.js";
 import {
@@ -1967,5 +1968,46 @@ describe("resolveAppPageActionRerenderTarget", () => {
       params: { locale: "en", tab: "recent" },
       route: descendantSourceRoute,
     });
+  });
+});
+
+// Next.js stamps PrefetchHint.IsClosedParam on every param of a route its
+// build gives `fallback: false`, and on each `not-found` param matching
+// closes (vercel/next.js#98889). Cases from
+// test/e2e/app-dir/segment-cache-dynamic-params and
+// segment-cache-closed-params, v16.4.6.
+describe("resolveAppPageClosedParamNames", () => {
+  const base = { isProduction: true, routeParamNames: ["lang", "slug"] };
+
+  it("closes every param of a dynamicParams = false route", () => {
+    expect(resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: false })).toEqual([
+      "lang",
+      "slug",
+    ]);
+    // Dev advertises them too.
+    expect(
+      resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: false, isProduction: false }),
+    ).toEqual(["lang", "slug"]);
+  });
+
+  it("leaves an open route's params open", () => {
+    expect(resolveAppPageClosedParamNames(base)).toEqual([]);
+    expect(resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: true })).toEqual([]);
+  });
+
+  it("closes only the params a not-found param matching closes", () => {
+    expect(
+      resolveAppPageClosedParamNames({ ...base, paramMatchingClosedNames: ["slug"] }),
+    ).toEqual(["slug"]);
+  });
+
+  it.each([
+    { label: "production force-dynamic", dynamicConfig: "force-dynamic" },
+    { label: "production revalidate = 0", revalidateSeconds: 0 },
+    { label: "edge runtime", isStaticGenerationEdgeRuntime: true },
+  ])("leaves a $label route open, as its params are never enforced", (config) => {
+    expect(
+      resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: false, ...config }),
+    ).toEqual([]);
   });
 });

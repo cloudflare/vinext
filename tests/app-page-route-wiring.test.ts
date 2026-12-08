@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   Fragment,
+  cloneElement,
   createElement,
   isValidElement,
   Suspense,
@@ -37,7 +38,7 @@ import {
   type AppPageModule,
   type AppPageRouteHead,
   type AppPageSlotOverride,
-  buildAppPageElements,
+  buildAppPageElements as buildRawAppPageElements,
   createAppPageLayoutEntries,
   createInterceptLayoutSlotProps,
   probeAppPageLayout,
@@ -172,6 +173,48 @@ type InspectableElementProps = Record<string, unknown> & {
   children?: unknown;
   fallback?: unknown;
   id?: unknown;
+};
+
+// The server keys a segment's boundaries through SegmentKeyBoundary, a client
+// component that keys its children structurally while the server renders and
+// by its concrete `segmentKey` in the browser, so a fallback shell resumes
+// with the request's params (#3341, vercel/next.js#98944). These tests read
+// the keys the browser renders: each boundary is folded into the element it
+// keys, the tree React reconciles there.
+function foldSegmentKeyBoundaries(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    let changed = false;
+    const folded = node.map((child) => {
+      const next = foldSegmentKeyBoundaries(child);
+      if (next !== child) changed = true;
+      return next;
+    });
+    return changed ? folded : node;
+  }
+  if (!isValidElement<InspectableElementProps>(node)) return node;
+
+  let changed = false;
+  const props: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(node.props)) {
+    const next = foldSegmentKeyBoundaries(value);
+    if (next !== value) changed = true;
+    props[name] = next;
+  }
+  if (getElementTypeName(node.type) === "SegmentKeyBoundary") {
+    const key = String(node.props.segmentKey);
+    const children = props.children;
+    return isValidElement(children) && children.key === null
+      ? cloneElement(children, { key })
+      : createElement(Fragment, { key }, children as ReactNode);
+  }
+  return changed ? cloneElement(node, props) : node;
+}
+
+const buildAppPageElements: typeof buildRawAppPageElements = (options) => {
+  const elements = buildRawAppPageElements(options);
+  return Object.fromEntries(
+    Object.entries(elements).map(([id, value]) => [id, foldSegmentKeyBoundaries(value)]),
+  ) as AppElements;
 };
 
 function findElement(
@@ -7468,6 +7511,70 @@ describe("app page route wiring helpers", () => {
       } else {
         process.env.__NEXT_CACHE_COMPONENTS = previousCacheComponents;
       }
+    }
+  });
+
+  // #3341, ported from vercel/next.js#98944: a key a server component sets
+  // travels in Flight as it is, so a fallback shell prerendered with
+  // placeholder params would resume under keys the request doesn't render.
+  // The server hands the concrete key to SegmentKeyBoundary, which keys
+  // structurally while the server renders and concretely in the browser.
+  it("keys segment boundaries through SegmentKeyBoundary instead of server element keys", () => {
+    function LeafTemplate(props: { children?: ReactNode }) {
+      return createElement("section", null, readChildren(props.children));
+    }
+    const elements = buildRawAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: { slug: "launch" },
+      route: {
+        error: null,
+        errors: [null, null],
+        ids: {
+          layouts: ["graph-layout:/", "graph-layout:/docs"],
+          page: "graph-page:/docs/[slug]",
+          rootBoundary: "graph-root:/",
+          route: "graph-route:/docs/[slug]",
+          routeHandler: null,
+          slots: {},
+          templates: ["graph-template:/docs"],
+        },
+        layoutTreePositions: [0, 1],
+        layouts: [{ default: RootLayout }, { default: GroupLayout }],
+        loading: { default: RouteLoadingProbe },
+        notFound: null,
+        notFounds: [null, null],
+        routeSegments: ["docs", "[slug]"],
+        slots: {},
+        templateTreePositions: [1],
+        templates: [{ default: LeafTemplate }],
+      },
+      routePath: "/docs/launch",
+      rootNotFoundModule: null,
+    });
+    const routeStateKey = resolveAppPagePatternStateKey(["docs", ":slug"], { slug: "launch" });
+    const segmentKeys: string[] = [];
+    for (const value of Object.values(elements)) {
+      findElement(value, (element) => {
+        if (getElementTypeName(element.type) === "SegmentKeyBoundary") {
+          segmentKeys.push(String(element.props.segmentKey));
+        }
+        return false;
+      });
+    }
+
+    // The loading boundary and the template slot are keyed by the boundary.
+    expect(segmentKeys).toContain(routeStateKey);
+    expect(segmentKeys).toContain(JSON.stringify(["docs", "slug|launch|d"]));
+    const loading = findSuspenseWithFallback(Object.values(elements), "RouteLoadingProbe");
+    expect(loading).not.toBeNull();
+    expect(loading?.key).toBeNull();
+    expect(findSlotById(elements["route:/docs/launch"], "template:/docs")?.key).toBeNull();
+    // No server element carries the param's value in its own key.
+    for (const value of Object.values(elements)) {
+      expect(collectElementKeys(value).filter((key) => key.includes("slug|launch|"))).toEqual([]);
     }
   });
 

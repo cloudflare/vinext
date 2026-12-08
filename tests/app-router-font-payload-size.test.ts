@@ -68,4 +68,16 @@ describe("App Router next/font CSS stays out of RSC payloads (production)", () =
     const payload = await (await fetchRsc(baseUrl, "/b")).text();
     expect(count(payload, "@font-face")).toBe(0);
   });
+
+  // cloudflare/vinext#5001: the class and variable rules of a server
+  // module's fonts ship in its font CSS module as well, as next-font-loader's
+  // CSS module holds them, so neither the document nor a payload carries any
+  // font rule text, and the payload names the stylesheet instead.
+  it("sends no font class rules in the document or a navigation payload", async () => {
+    const html = await (await fetch(`${baseUrl}/`)).text();
+    expect(html).not.toContain("<style data-vinext-fonts");
+    const payload = await (await fetchRsc(baseUrl, "/b")).text();
+    expect(count(payload, "font-family")).toBe(0);
+    expect(payload).toMatch(/"stylesheets":\["[^"]+\.css/);
+  });
 });
