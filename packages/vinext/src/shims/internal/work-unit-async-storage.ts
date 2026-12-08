@@ -9,8 +9,8 @@
  * Used by: @sentry/nextjs (runtime resolve for request context injection),
  * io() for hanging-promise behavior during prerendering.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
-import { registerAlsForScopeExit } from "./als-registry.js";
+import type { AsyncLocalStorage } from "node:async_hooks";
+import { getOrCreateAls } from "./als-registry.js";
 
 // ── WorkUnitStore discriminated union ───────────────────────────────────
 
@@ -53,11 +53,15 @@ export type WorkUnitStore =
 
 export type WorkUnitAsyncStorage = AsyncLocalStorage<WorkUnitStore>;
 
-export const workUnitAsyncStorage: WorkUnitAsyncStorage = new AsyncLocalStorage();
-
-// Stays module-local (Sentry resolves this module by specifier), so enrol it
-// for scope exit explicitly instead of creating it via `getOrCreateAls`.
-registerAlsForScopeExit(workUnitAsyncStorage as unknown as AsyncLocalStorage<never>);
+// Anchored to a global symbol, as Next.js anchors its storage instances
+// (getOrCreateGlobalAsyncLocalStorage in app-render/async-local-storage.ts,
+// vercel/next.js#97255). A module evaluated twice in one realm (the RSC and
+// SSR environments, or a specifier @sentry/nextjs resolves to another copy)
+// otherwise holds a storage of its own, and a store entered through one copy
+// reads as none through the other.
+export const workUnitAsyncStorage: WorkUnitAsyncStorage = getOrCreateAls<WorkUnitStore>(
+  "vinext.workUnitAsyncStorage.als",
+);
 
 // Legacy name (Next 13.x–14.x)
 export const requestAsyncStorage = workUnitAsyncStorage;

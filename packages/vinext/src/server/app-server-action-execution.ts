@@ -399,7 +399,7 @@ export type HandleServerActionRscRequestOptions<
   /**
    * Hydrate a route's lazy page/route-handler modules before reading
    * `route.page` / `route.routeHandler` on action redirect targets and
-   * re-render targets obtained via `matchRoute`/`getSourceRoute`. Idempotent.
+   * re-render targets obtained via `getSourceRoute`. Idempotent.
    * With the opts of a render of the whole intercepting route, only what it
    * shows.
    */
@@ -418,14 +418,6 @@ export type HandleServerActionRscRequestOptions<
    * action owned by another route must not decode into a callable function.
    */
   validateActionReferences: (actionIds: readonly string[]) => boolean;
-  /**
-   * Match an action redirect target. Must use *request* route identity — the
-   * raw, undecoded pathname — because the target is rendered as if the client
-   * had navigated to it. A matcher that decodes would resolve an encoded alias
-   * like `/%61dmin` to `/admin` and render a page the navigation itself, and
-   * the middleware that just ran for `/%61dmin`, would never have reached.
-   */
-  matchRoute: (pathname: string) => AppServerActionMatch<TRoute> | null;
   maxActionBodySize: number;
   /** Verbatim `serverActions.bodySizeLimit` config string (e.g. "2mb") for the body-exceeded error. */
   maxActionBodySizeLabel: string;

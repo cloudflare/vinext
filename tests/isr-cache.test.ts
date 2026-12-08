@@ -210,21 +210,21 @@ describe("App Router ISR cache key primitives", () => {
   it("builds separate html, rsc, and route keys from the normalized pathname", () => {
     delete process.env.__VINEXT_BUILD_ID;
 
-    expect(appIsrHtmlKey("/about/")).toBe("app:v2:/about:html");
-    expect(appIsrRscKey("/about/")).toBe("app:v2:/about:rsc");
-    expect(appIsrRouteKey("/api/feed")).toBe("app:v2:/api/feed:route");
-    expect(appIsrRouteKey("/api/feed/")).toBe("app:v2:/api/feed:route:trailing-slash");
+    expect(appIsrHtmlKey("/about/")).toBe("app:v3:/about:html");
+    expect(appIsrRscKey("/about/")).toBe("app:v3:/about:rsc");
+    expect(appIsrRouteKey("/api/feed")).toBe("app:v3:/api/feed:route");
+    expect(appIsrRouteKey("/api/feed/")).toBe("app:v3:/api/feed:route:trailing-slash");
   });
 
   it("includes the build id when present", () => {
     process.env.__VINEXT_BUILD_ID = "build-42";
 
-    expect(appIsrHtmlKey("/dashboard")).toBe("app:v2:build-42:/dashboard:html");
+    expect(appIsrHtmlKey("/dashboard")).toBe("app:v3:build-42:/dashboard:html");
   });
 
   it("supports explicit build ids when deriving suffixed app keys", () => {
     expect(appIsrCacheKey("/dashboard", "html", "build-42")).toBe(
-      "app:v2:build-42:/dashboard:html",
+      "app:v3:build-42:/dashboard:html",
     );
   });
 
@@ -273,12 +273,33 @@ describe("App Router ISR cache key primitives", () => {
     await expect(isrGet(appIsrRouteKey("/api/feed/"))).resolves.toBeNull();
   });
 
+  // v3 stores a page's own PPR shell under the page keys. A v2 reader would
+  // serve that shell as the finished page, so a rollback with a stable build
+  // id must not reach v3 entries, nor v3 code reach v2 ones.
+  it("keeps v2 App entries unreachable when the build id stays stable", async () => {
+    process.env.__VINEXT_BUILD_ID = "stable-build";
+    setCacheHandler(new MemoryCacheHandler());
+    const v2Value = buildAppPageCacheValue("<html>v2</html>");
+    for (const v2Key of [
+      "app:v2:stable-build:/dashboard:html",
+      "app:v2:stable-build:/dashboard:rsc",
+      "app:v2:stable-build:/api/feed:route",
+    ]) {
+      await isrSet(v2Key, v2Value, { cacheControl: { revalidate: 3600 } });
+    }
+
+    expect(appIsrHtmlKey("/dashboard")).toBe("app:v3:stable-build:/dashboard:html");
+    await expect(isrGet(appIsrHtmlKey("/dashboard"))).resolves.toBeNull();
+    await expect(isrGet(appIsrRscKey("/dashboard"))).resolves.toBeNull();
+    await expect(isrGet(appIsrRouteKey("/api/feed"))).resolves.toBeNull();
+  });
+
   it("hashes long pathname keys while preserving the cache entry suffix", () => {
     delete process.env.__VINEXT_BUILD_ID;
 
     const key = appIsrRscKey("/" + "a".repeat(250));
 
-    expect(key).toMatch(/^app:v2:__hash:[0-9a-f]{64}:rsc$/);
+    expect(key).toMatch(/^app:v3:__hash:[0-9a-f]{64}:rsc$/);
   });
 
   it("keys mounted-slot RSC variants by normalized mounted-slot header", () => {
@@ -288,7 +309,7 @@ describe("App Router ISR cache key primitives", () => {
     const second = appIsrRscKey("/feed", "slot:sidebar:/ slot:modal:/");
 
     expect(first).toBe(second);
-    expect(first).toMatch(/^app:v2:\/feed:rsc:slots:[0-9a-f]{64}$/);
+    expect(first).toMatch(/^app:v3:\/feed:rsc:slots:[0-9a-f]{64}$/);
   });
 
   it("bounds RSC cache-key cardinality against attacker-supplied mounted-slot values", () => {
@@ -305,7 +326,7 @@ describe("App Router ISR cache key primitives", () => {
     }
     // All 1000 distinct attacker values collapse to the same "no slots" key.
     expect(keys.size).toBe(1);
-    expect(keys.values().next().value).toBe("app:v2:/feed:rsc");
+    expect(keys.values().next().value).toBe("app:v3:/feed:rsc");
   });
 
   it("caps cache-key cardinality when an attacker pads the mounted-slots header", () => {
@@ -321,7 +342,7 @@ describe("App Router ISR cache key primitives", () => {
       keys.add(appIsrRscKey("/feed", tokens));
     }
     expect(keys.size).toBe(1);
-    expect(keys.values().next().value).toBe("app:v2:/feed:rsc");
+    expect(keys.values().next().value).toBe("app:v3:/feed:rsc");
   });
 
   it("keys intercepted RSC variants by source context", () => {
@@ -333,7 +354,7 @@ describe("App Router ISR cache key primitives", () => {
 
     expect(fromFeed).not.toBe(fromGallery);
     expect(fromFeed).not.toBe(direct);
-    expect(fromFeed).toMatch(/^app:v2:\/photos\/42:rsc:source:[0-9a-f]{64}:slots:[0-9a-f]{64}$/);
+    expect(fromFeed).toMatch(/^app:v3:\/photos\/42:rsc:source:[0-9a-f]{64}:slots:[0-9a-f]{64}$/);
   });
 
   it("keys supplemental RSC variants by their verified interception id", () => {
@@ -355,7 +376,7 @@ describe("App Router ISR cache key primitives", () => {
     );
 
     expect(modal).not.toBe(drawer);
-    expect(modal).toMatch(/^app:v2:\/photos\/42:rsc:source:[0-9a-f]{64}:selector:[0-9a-f]{64}$/);
+    expect(modal).toMatch(/^app:v3:\/photos\/42:rsc:source:[0-9a-f]{64}:selector:[0-9a-f]{64}$/);
   });
 
   // The source is matched on its raw segments, so `/%66eed` does not reach a
@@ -383,11 +404,11 @@ describe("App Router ISR cache key primitives", () => {
     delete process.env.__VINEXT_BUILD_ID;
 
     expect(appIsrRscKey("/feed", null, APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL)).toBe(
-      "app:v2:/feed:rsc:prefetch-loading-shell",
+      "app:v3:/feed:rsc:prefetch-loading-shell",
     );
     expect(
       appIsrRscKey("/feed", "slot:modal:/", APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL),
-    ).toMatch(/^app:v2:\/feed:rsc:slots:[0-9a-f]{64}:prefetch-loading-shell$/);
+    ).toMatch(/^app:v3:\/feed:rsc:slots:[0-9a-f]{64}:prefetch-loading-shell$/);
   });
 });
 

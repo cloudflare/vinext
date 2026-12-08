@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "pathslash";
 import {
   readClientBuildManifest,
@@ -24,12 +26,15 @@ import {
 } from "./manifest-paths.js";
 import { isAbsoluteAssetPrefix, resolveAssetsDir } from "./asset-prefix.js";
 import type { ClientReferenceChunks } from "./client-reference-chunks.js";
+import type { SriAlgorithm } from "../config/next-config.js";
 
 type ClientRuntimeMetadata = {
   clientEntryFile?: string;
   appBootstrapPreinitModules?: string[];
   appBootstrapPreloadModules?: string[];
   appRouteManifestModule?: string;
+  /** Subresource Integrity hash of each App Router bootstrap chunk, by URL. */
+  integrity?: Record<string, string>;
   appClientReferenceChunks?: ClientReferenceChunks;
   cssGraph?: Record<string, { imports?: string[]; css?: string[] }>;
   lazyChunks?: string[];
@@ -93,13 +98,13 @@ function collectCssGraph(
  * it loads, which on a reload can be before `<body>` has streamed. Evaluating
  * the browser runtime starts hydration, so a chunk that holds or imports it is
  * only preloaded, and runs when React's bootstrap script does. A user chunk
- * group can put the runtime in one of these chunks.
+ * group can put the runtime in one of these chunks. Returns manifest file
+ * names, not URLs.
  */
 function collectAppBootstrapModules(
   buildManifest: NonNullable<ReturnType<typeof readClientBuildManifest>>,
   appBrowserEntry: string | undefined,
   appBrowserRuntime: string | undefined,
-  applyBase: (file: string) => string,
 ): { preinit?: string[]; preload?: string[] } {
   if (!appBrowserEntry) return {};
 
@@ -133,7 +138,7 @@ function collectAppBootstrapModules(
       const importedChunk = buildManifest[importedKey];
       if (importedChunk?.file.endsWith(".js") && !seenFiles.has(importedChunk.file)) {
         seenFiles.add(importedChunk.file);
-        (evaluatesRuntime(importedKey) ? preload : preinit).push(applyBase(importedChunk.file));
+        (evaluatesRuntime(importedKey) ? preload : preinit).push(importedChunk.file);
       }
       visit(importedKey);
     }
@@ -144,6 +149,34 @@ function collectAppBootstrapModules(
     ...(preinit.length > 0 ? { preinit } : {}),
     ...(preload.length > 0 ? { preload } : {}),
   };
+}
+
+/**
+ * Subresource Integrity hashes (`experimental.sri`) of the chunks the App
+ * Router SSR entry names in `<script>` and `modulepreload` tags: the browser
+ * entry, its static imports, and the RouteManifest chunk. Keyed by the served
+ * URL so the renderer looks them up by the URL it emits. As in Next.js
+ * (app-render/required-scripts.tsx only hashes the root main files), chunks
+ * the client runtime loads later, routes and client references, are not
+ * hashed. Next.js's SubresourceIntegrityPlugin hashes the emitted asset
+ * bytes; the files are read back from `clientDir`, so this runs after the
+ * client bundle is written.
+ */
+function collectAppBootstrapIntegrity(
+  clientDir: string,
+  algorithm: SriAlgorithm,
+  files: (string | undefined)[],
+  applyUrl: (file: string) => string,
+): Record<string, string> | undefined {
+  const integrity: Record<string, string> = {};
+  for (const file of files) {
+    if (!file) continue;
+    const url = applyUrl(file);
+    if (integrity[url] !== undefined) continue;
+    const contents = fs.readFileSync(path.join(clientDir, file));
+    integrity[url] = `${algorithm}-${createHash(algorithm).update(contents).digest("base64")}`;
+  }
+  return Object.keys(integrity).length > 0 ? integrity : undefined;
 }
 
 /**
@@ -166,6 +199,8 @@ function collectAppBootstrapModules(
  *   Router module-graph order in the initial HTML.
  * - `clientEntryFile` — the client entry chunk filename (optional, only
  *   needed for Pages Router).
+ * - `integrity` — Subresource Integrity hash per App Router bootstrap chunk
+ *   URL, only when `sriAlgorithm` (`experimental.sri.algorithm`) is set.
  *
  * All file paths are normalised with the configured `assetBase` (basePath)
  * and `assetPrefix`.
@@ -175,6 +210,7 @@ export function computeClientRuntimeMetadata(opts: {
   assetBase: string;
   assetPrefix: string;
   includeClientEntry?: boolean | "pages-client-entry";
+  sriAlgorithm?: SriAlgorithm;
 }): ClientRuntimeMetadata {
   const buildManifestPath = path.join(opts.clientDir, ".vite", "manifest.json");
   const buildManifest = readClientBuildManifest(buildManifestPath);
@@ -230,16 +266,29 @@ export function computeClientRuntimeMetadata(opts: {
     );
   }
 
-  const appBootstrapModules = collectAppBootstrapModules(
+  // Manifest file names first: the integrity hashes read the files back.
+  const appBootstrapFiles = collectAppBootstrapModules(
     buildManifest,
     clientEntryManifest?.appBrowserEntry,
     clientEntryManifest?.appBrowserRuntime,
-    appAssetUrl,
   );
-  metadata.appBootstrapPreinitModules = appBootstrapModules.preinit;
-  metadata.appBootstrapPreloadModules = appBootstrapModules.preload;
+  metadata.appBootstrapPreinitModules = appBootstrapFiles.preinit?.map(appAssetUrl);
+  metadata.appBootstrapPreloadModules = appBootstrapFiles.preload?.map(appAssetUrl);
   if (clientEntryManifest?.appRouteManifest) {
     metadata.appRouteManifestModule = appAssetUrl(clientEntryManifest.appRouteManifest);
+  }
+  if (opts.sriAlgorithm && clientEntryManifest?.appBrowserEntry) {
+    metadata.integrity = collectAppBootstrapIntegrity(
+      opts.clientDir,
+      opts.sriAlgorithm,
+      [
+        clientEntryManifest.appBrowserEntry,
+        ...(appBootstrapFiles.preinit ?? []),
+        ...(appBootstrapFiles.preload ?? []),
+        clientEntryManifest.appRouteManifest,
+      ],
+      appAssetUrl,
+    );
   }
   // `lazyChunks` and `dynamicPreloads` live in DIFFERENT key-spaces and must be
   // normalised differently:

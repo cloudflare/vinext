@@ -12,7 +12,9 @@ import type {
   CdnResponseHeaders,
 } from "vinext/shims/cdn-cache";
 import { DefaultCdnCacheAdapter } from "vinext/shims/cdn-cache";
+import { getHeadersContext } from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
+import { getRequestContext, isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 import type { StaticAssetsAdapterOptions } from "./static-assets-adapter.js";
 import {
   STATIC_ASSET_CACHE_PATH,
@@ -23,6 +25,32 @@ import {
 type AssetFetcher = {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 };
+
+// The Assets binding serves by pathname and ignores the host, but Workers
+// metrics group asset requests by it. A fixed placeholder host made these
+// internal reads hide the site's real asset traffic in the dashboard (#5161),
+// so a read names the host of the request it serves. Outside a request scope
+// (or for a Host that is not a bare authority) the reads keep a reserved
+// `.invalid` host that can never be mistaken for a real one.
+const OUT_OF_REQUEST_ASSET_ORIGIN = "https://vinext.invalid";
+
+function assetReadOrigin(): string {
+  // App Router renders carry a headers context; a Pages render, which has
+  // none, records its request's host on the request context instead.
+  const host =
+    getHeadersContext()?.headers.get("host") ??
+    (isInsideUnifiedScope() ? getRequestContext().requestHost : null);
+  if (!host) return OUT_OF_REQUEST_ASSET_ORIGIN;
+  try {
+    const url = new URL(`https://${host}`);
+    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+      return OUT_OF_REQUEST_ASSET_ORIGIN;
+    }
+    return url.origin;
+  } catch {
+    return OUT_OF_REQUEST_ASSET_ORIGIN;
+  }
+}
 
 async function cacheAssetId(key: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
@@ -80,7 +108,7 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
 
   private async fetchIndex(): Promise<StaticAssetCacheIndex | null> {
     const response = await this.assets.fetch(
-      `https://vinext.invalid${STATIC_ASSET_CACHE_PATH}/index.json`,
+      `${assetReadOrigin()}${STATIC_ASSET_CACHE_PATH}/index.json`,
     );
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
@@ -100,10 +128,11 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
     if (!isMetadata(metadata)) return null;
 
     const extension = metadata.kind;
+    const origin = assetReadOrigin();
     const [bodyResponse, postponedResponse] = await Promise.all([
-      this.assets.fetch(`https://vinext.invalid${STATIC_ASSET_CACHE_PATH}/${id}.${extension}`),
+      this.assets.fetch(`${origin}${STATIC_ASSET_CACHE_PATH}/${id}.${extension}`),
       metadata.kind === "html" && metadata.postponed === true
-        ? this.assets.fetch(`https://vinext.invalid${STATIC_ASSET_CACHE_PATH}/${id}.postponed`)
+        ? this.assets.fetch(`${origin}${STATIC_ASSET_CACHE_PATH}/${id}.postponed`)
         : undefined,
     ]);
     if (!bodyResponse.ok) {

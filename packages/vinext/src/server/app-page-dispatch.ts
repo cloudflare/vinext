@@ -93,6 +93,7 @@ import {
   type ValidateAppPageDynamicParamsOptions,
 } from "./app-page-request.js";
 import { applyIneligibleRouteCachePolicy, renderAppPageLifecycle } from "./app-page-render.js";
+import { readAppPageConditionalRequest } from "./app-page-etag.js";
 import {
   consumeAppPageRenderObservationState,
   discardAppPageRenderState,
@@ -126,13 +127,14 @@ import {
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
   NEXT_ROUTER_STATE_TREE_HEADER,
+  VINEXT_CACHE_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
-import { NEVER_CACHE_CONTROL } from "./cache-control.js";
+import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import {
   isPrerenderBuildFailingError,
   markPrerenderRenderError,
@@ -512,6 +514,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
       routeTreeOnlyPrefetchShell?: boolean;
       /** Layouts the navigating client holds, which the render may leave out. */
       mountedLayouts?: ReadonlySet<string> | null;
+      /** Next.js renders the navigation's whole tree, as Cache Components dev does. */
+      usesFullTreeForNavigation?: boolean;
       observeMetadataSearchParamsAccess?: boolean;
       observePageSearchParamsAccess?: boolean;
       serveStreamingMetadata?: boolean;
@@ -608,6 +612,12 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
     interceptionContext?: string | null,
     interceptionId?: string | null,
   ) => string;
+  /**
+   * After a rewrite, the key of a page artifact under the resolved pathname,
+   * whose build-time prerender answers until the request stores its own
+   * entry; null when the request was not rewritten.
+   */
+  isrRewriteTargetKey?: (artifact: "html" | "rsc") => string | null;
   isrSet: AppPageCacheSetter;
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
   middlewareContext: AppPageMiddlewareContext;
@@ -1807,7 +1817,20 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // Like Next.js's ResponseCache, an authorized on-demand revalidation never
   // serves the stored entry: it renders in the foreground and stores that.
   const isOnDemandRevalidate = _isOnDemandRevalidate();
-  const shouldReadCache = isStoredRender && !isOnDemandRevalidate;
+  // Next.js admits a `dynamicParams = false` path from the current build's
+  // generated paths before it reads the response cache: a path the build
+  // didn't generate 404s even when a cache shared across deployments still
+  // holds an entry for it, and a generated one renders again once its entry
+  // is gone (vercel/next.js#98964, build/templates/app-page-runtime.ts). Where
+  // this build recorded the route's prerendered paths, an unlisted path skips
+  // the read, so the generated-param check below decides it first.
+  const isUnlistedClosedPath =
+    options.isProduction &&
+    route.isDynamic &&
+    options.dynamicParamsConfig === false &&
+    options.renderedConcreteUrlPaths !== undefined &&
+    !options.renderedConcreteUrlPaths.has(options.cleanPathname);
+  const shouldReadCache = isStoredRender && !isOnDemandRevalidate && !isUnlistedClosedPath;
   // A request a generated-param check rejects: `dynamicParams = false`, or a
   // parameter matching `not-found` boundary.
   const renderGeneratedParamMiss = async (
@@ -1862,6 +1885,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const routeTreeOnlyPrefetchShell =
     options.pprFallbackShell === undefined &&
     (options.pprRuntime === undefined || !options.isProduction);
+  // Next.js renders a navigation's whole tree under Cache Components in
+  // development, for its instant validation, unless the request bypasses its
+  // caches (isBypassingCachesInDev: draft mode, or `Cache-Control: no-cache`).
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
+  const usesFullTreeForNavigation =
+    options.pprRuntime !== undefined &&
+    !options.isProduction &&
+    !isDraftMode &&
+    options.request.headers.get("cache-control") !== "no-cache";
   const resolveRenderCacheability = (isRenderStaticEligible: boolean) => {
     // A render that may be stored, and so must not let the request's query
     // reach its output unless it turns out dynamic. The Workers Cache deploy
@@ -1883,9 +1915,14 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // A navigation names the layouts it holds, so a render that's never
     // stored can leave them out, as Next.js renders only below where a
     // navigation diverges. A stored payload stays whole for every client that
-    // reads it.
+    // reads it. Below a held layout without `children`, a slot also gets the
+    // metadata outlet Next.js hands to the render's first segments, which
+    // only surfaces a head error, so such a route reads them in either case.
+    // Its render then leaves out the layouts the client holds, so that
+    // payload is never stored either.
     const mountedLayouts =
-      isUncacheableRender &&
+      (isUncacheableRender ||
+        (route.childrenSlot?.omitted === true && !usesFullTreeForNavigation)) &&
       options.isRscRequest &&
       (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION &&
       options.interceptionContext === null &&
@@ -1952,6 +1989,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     const cachedPageResponse = await readAppPageCacheResponse({
       cleanPathname: options.cleanPathname,
       clearRequestContext: options.clearRequestContext,
+      conditionalRequest: readAppPageConditionalRequest(options.request),
       hasRequestSearchParams,
       isEdgeRuntime: options.isEdgeRuntime,
       isRoutePPREnabled: options.pprRuntime !== undefined,
@@ -1980,6 +2018,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       },
       renderedPathAndSearch: options.renderedPathAndSearch,
       renderMode: options.renderMode,
+      rewriteTargetKey: options.isrRewriteTargetKey,
       expireSeconds: options.expireSeconds,
       revalidateSeconds: resolveAppPageCacheReadRevalidateSeconds({
         isDynamicError,
@@ -2636,6 +2675,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             routeTreeOnlyPrefetchShell,
             // An intercepted render keeps every layout its interception wraps.
             mountedLayouts: interceptResult.interceptOpts ? null : mountedLayouts,
+            usesFullTreeForNavigation,
             serveStreamingMetadata: placeGeneratedMetadataInBody,
             placeStreamedMetadataInHead: options.renderWholeDocument === true,
             onHeadPrepared,
@@ -2749,6 +2789,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     peekDynamicUsage,
     consumeInvalidDynamicUsageError,
     consumeRenderObservationState: consumeAppPageRenderObservationState,
+    conditionalRequest: readAppPageConditionalRequest(options.request),
     createRscOnErrorHandler(pathname, routePath, overrides) {
       return options.createRscOnErrorHandler(pathname, routePath, overrides);
     },
@@ -2969,10 +3010,21 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // packages/next/src/server/response-cache/index.ts (handleRevalidate)
     if (isStoredOnDemandRevalidate && (pageBuildFailed || renderFailedRef.value?.())) {
       await keepPreviousEntries();
-      return new Response(null, {
-        status: 500,
-        headers: { "Cache-Control": NEVER_CACHE_CONTROL },
-      });
+      // Next.js 16.4.6 answers a failed prerender with what the render
+      // recovered: a document keeps the error.tsx or global-error.tsx output
+      // it rendered, while a Flight response is empty, so the router discards
+      // it and loads the document instead. Either way a 500 nothing stores.
+      // Ported from Next.js: packages/next/src/build/templates/app-page-runtime.ts
+      // (handleResponse's `'error' in cacheEntry` branch, vercel/next.js#99037)
+      const headers = new Headers(response.headers);
+      headers.delete(VINEXT_CACHE_HEADER);
+      headers.delete("Content-Length");
+      headers.delete("ETag");
+      headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+      applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+      const failed = new Response(options.isRscRequest ? null : body, { headers, status: 500 });
+      copyLinkHeaderProvenance(response.headers, failed.headers);
+      return failed;
     }
     if (body === null) return response;
     const buffered = new Response(body, {

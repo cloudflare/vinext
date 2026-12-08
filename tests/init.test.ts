@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 import {
   init,
@@ -1861,17 +1862,113 @@ export default { plugins: [vinext({ cache: { data: customData() }, prerender: tr
     expect(config).toContain("prerender: true");
   });
 
-  it("rejects Wrangler TOML", async () => {
-    setupProject(tmpDir, { router: "app" });
-    writeFile(
-      tmpDir,
-      "wrangler.toml",
-      'name = "existing"\nimages = { binding = "CUSTOM_IMAGES" }\n',
+  // #2541: the legacy setup reads wrangler.toml through the project's Wrangler
+  // (as the static-export deploy does) and adds what it needs to the TOML file.
+  describe("Wrangler TOML", () => {
+    const wranglerPackageDir = path.dirname(
+      createRequire(
+        path.resolve(import.meta.dirname, "../packages/workers-response-store/package.json"),
+      ).resolve("wrangler/package.json"),
     );
-    const before = snapshotProject(tmpDir);
+    const { experimental_readRawConfig: readRawConfig } = createRequire(
+      path.join(wranglerPackageDir, "package.json"),
+    )(wranglerPackageDir) as {
+      experimental_readRawConfig: (args: { config: string }) => { rawConfig: unknown };
+    };
 
-    await expect(runInit(tmpDir)).rejects.toThrow("wrangler.toml is not supported");
-    expect(snapshotProject(tmpDir)).toBe(before);
+    function installWrangler(dir: string): void {
+      fs.mkdirSync(path.join(dir, "node_modules"), { recursive: true });
+      fs.symlinkSync(wranglerPackageDir, path.join(dir, "node_modules", "wrangler"), "dir");
+    }
+
+    const existingToml = `# Deployed by the docs team
+name = "existing"
+compatibility_date = "2026-09-15"
+images = { binding = "CUSTOM_IMAGES" }
+
+[[kv_namespaces]]
+binding = "OTHER"
+id = "other"
+
+[env.staging]
+name = "existing-staging"
+`;
+
+    it("adds the missing settings to wrangler.toml and keeps the file's own text", async () => {
+      setupProject(tmpDir, { router: "app" });
+      installWrangler(tmpDir);
+      writeFile(tmpDir, "wrangler.toml", existingToml);
+
+      const { result } = await runInit(tmpDir);
+
+      expect(fs.existsSync(path.join(tmpDir, "wrangler.jsonc"))).toBe(false);
+      expect(result.generatedPlatformFiles).toContain("wrangler.toml");
+      const toml = readFile(tmpDir, "wrangler.toml");
+      // Append-only: the original lines stay verbatim, comment included.
+      expect(toml).toMatch(/^# Deployed by the docs team\nmain = "vinext\/server\/fetch-handler"\n/);
+      expect(toml).toContain(existingToml.slice(existingToml.indexOf("name =")));
+      const { rawConfig } = readRawConfig({ config: path.join(tmpDir, "wrangler.toml") });
+      expect(JSON.parse(JSON.stringify(rawConfig))).toEqual({
+        main: "vinext/server/fetch-handler",
+        name: "existing",
+        compatibility_date: "2026-09-15",
+        images: { binding: "CUSTOM_IMAGES" },
+        kv_namespaces: [{ binding: "OTHER", id: "other" }, { binding: "VINEXT_KV_CACHE" }],
+        env: { staging: { name: "existing-staging" } },
+        assets: {
+          directory: "dist/client",
+          html_handling: "none",
+          not_found_handling: "none",
+          binding: "ASSETS",
+          run_worker_first: ["/*", "!/_next/static/*", "!/*/_next/static/*"],
+        },
+        version_metadata: { binding: "CF_VERSION_METADATA" },
+      });
+      // The Vite config uses the TOML config's own image binding.
+      expect(readFile(tmpDir, "vite.config.ts")).toContain('binding: "CUSTOM_IMAGES"');
+
+      // A rerun finds everything in place and leaves the file alone.
+      await runInit(tmpDir);
+      expect(readFile(tmpDir, "wrangler.toml")).toBe(toml);
+    });
+
+    it("prints the values instead of rewriting a setting wrangler.toml already has", async () => {
+      setupProject(tmpDir, { router: "app" });
+      installWrangler(tmpDir);
+      // A Worker-wide cache must be turned off, which changes an existing value.
+      writeFile(tmpDir, "wrangler.toml", 'name = "existing"\n\n[cache]\nenabled = true\n');
+      const before = snapshotProject(tmpDir);
+      const exec = vi.fn();
+
+      const error = await runInit(tmpDir, { _exec: exec }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain("these existing settings need new values");
+      expect((error as Error).message).toContain("    [cache]\n    enabled = false");
+      expect(exec).not.toHaveBeenCalled();
+      expect(snapshotProject(tmpDir)).toBe(before);
+    });
+
+    it("asks for Wrangler when the project cannot load it", async () => {
+      setupProject(tmpDir, { router: "app" });
+      writeFile(tmpDir, "wrangler.toml", existingToml);
+      const before = snapshotProject(tmpDir);
+
+      await expect(runInit(tmpDir)).rejects.toThrow("Install wrangler as a dev dependency");
+      expect(snapshotProject(tmpDir)).toBe(before);
+    });
+
+    it("rejects malformed TOML before mutating the project", async () => {
+      setupProject(tmpDir, { router: "app" });
+      installWrangler(tmpDir);
+      writeFile(tmpDir, "wrangler.toml", 'name = "broken\n');
+      const before = snapshotProject(tmpDir);
+
+      await expect(runInit(tmpDir)).rejects.toThrow(
+        "Could not parse the existing Wrangler TOML config (wrangler.toml)",
+      );
+      expect(snapshotProject(tmpDir)).toBe(before);
+    });
   });
 
   it("rejects malformed Wrangler JSONC before mutating the project", async () => {

@@ -152,8 +152,11 @@ function stampResponseStageBuildIdentity(response: Response): Response {
   }
 }
 
-/** Reject a response routed to an entrypoint from another propagating build. */
-function validateResponseStageBuildIdentity(response: Response): Response {
+/**
+ * Reject a response routed to an entrypoint from another propagating build:
+ * `null` tells the gateway this build's named stage did not answer.
+ */
+function validateResponseStageBuildIdentity(response: Response): Response | null {
   const expectedBuildIdentity = getVinextCdnBuildIdentity();
   if (
     !expectedBuildIdentity ||
@@ -162,9 +165,9 @@ function validateResponseStageBuildIdentity(response: Response): Response {
     return response;
   }
   // The stale response must not continue producing bytes after the gateway has
-  // replaced it. Cancellation is best-effort and must not delay the 503.
+  // replaced it. Cancellation is best-effort and must not delay the gateway.
   void response.body?.cancel().catch(() => {});
-  return responseStageUnavailable();
+  return null;
 }
 
 function stripUntrustedTransportHeaders(request: Request): Request {
@@ -519,13 +522,41 @@ function markSharedResponseStage(
   );
 }
 
+/**
+ * Request fields the cache-facing request already partitions by, so a `Vary`
+ * naming them creates no second variant under one Workers Cache URL. The
+ * cache-facing URL keeps the request's own authority, so `Vary: Host` (the
+ * host partitioning a multi-tenant Worker declares) costs nothing (#3318).
+ */
+const CACHE_FACING_KEYED_VARY_FIELDS = new Set(["host"]);
+const warnedCustomVaryFields = new Set<string>();
+
 function hasTaggedCustomVary(response: Response): boolean {
   if (!response.headers.get("Cache-Tag")) return false;
-  const varyFields = (response.headers.get("Vary") ?? "")
+  const customFields = (response.headers.get("Vary") ?? "")
     .split(",")
     .map((name) => name.trim().toLowerCase())
-    .filter(Boolean);
-  return varyFields.some((name) => !FRAMEWORK_RESPONSE_VARY_FIELDS.has(name));
+    .filter(
+      (name) =>
+        name &&
+        !FRAMEWORK_RESPONSE_VARY_FIELDS.has(name) &&
+        !CACHE_FACING_KEYED_VARY_FIELDS.has(name),
+    );
+  if (customFields.length === 0) return false;
+  // Failing closed is silent otherwise: the page simply stops being cached.
+  // Say so once per isolate and field set, so the trade-off is visible.
+  const key = customFields.join(",");
+  if (!warnedCustomVaryFields.has(key)) {
+    warnedCustomVaryFields.add(key);
+    console.warn(
+      `[vinext] A response tagged for Workers Cache varies by ${customFields
+        .map((name) => `"${name}"`)
+        .join(", ")}, so it is not cached: Workers Cache stores the Vary variants of ` +
+        "one URL under one purge identity, and their cache tags could differ. Move that " +
+        "variance into the URL (for example with a middleware rewrite) to cache the page.",
+    );
+  }
+  return true;
 }
 
 /**
@@ -894,12 +925,17 @@ export default {
         requestUrl: stageRequest.url,
       };
     };
-    /** Fetch a response stage through its named entrypoint, the cached one for a shared dispatch. */
+    /**
+     * Fetch a response stage through its named entrypoint, the cached one for
+     * a shared dispatch. `null` when no entrypoint of this build answered:
+     * either none is exported, or the loopback reached another version of the
+     * Worker during a rollout (#3623).
+     */
     const fetchResponseStageEntrypoint = async (
       stageRequest: Request,
       props: unknown,
       options: VinextResponseStageDispatchOptions,
-    ): Promise<Response> => {
+    ): Promise<Response | null> => {
       const invocation = createInvocation(stageRequest, props, options);
       const usesSharedCache = options.cache === "shared";
       // Workers Cache keys ctx.props, so a shared dispatch with a host-free
@@ -935,9 +971,7 @@ export default {
         usesSharedCache ? CACHED_RESPONSE_STAGE_EXPORT : UNCACHED_RESPONSE_STAGE_EXPORT,
         serializedInvocation,
       );
-      if (!binding) {
-        return responseStageUnavailable();
-      }
+      if (!binding) return null;
       const entrypointRequest = usesSharedCache
         ? await createCacheFacingRequest(
             stageRequest,
@@ -986,7 +1020,7 @@ export default {
             otherIdentity ? { ...otherOptions, cacheIdentity: otherIdentity } : otherOptions,
           );
           // Workers Cache stores a response once its body has been read.
-          await response.body?.pipeTo(new WritableStream());
+          await response?.body?.pipeTo(new WritableStream());
         })().catch((error: unknown) => {
           console.error("[vinext] Workers Cache could not store a page's other part:", error);
         }),
@@ -1011,7 +1045,37 @@ export default {
           );
         }
         const response = await fetchResponseStageEntrypoint(stageRequest, props, options);
-        if (!usesSharedCache) return response;
+        // Readiness must fail closed: it verifies the named entrypoint itself.
+        if (!usesSharedCache) return response ?? responseStageUnavailable();
+        if (!response) {
+          // The gateway is complete and consistent on its own: the loopback
+          // only reached a Worker version other than this one, which happens
+          // while a deployment rolls out (a single-version deploy routes the
+          // loopback of an in-flight request to the new version). Answering
+          // with an empty 503 showed visitors a blank page (#3623), so render
+          // here, as a bypassed dispatch does, without the shared cache: no
+          // entry is stored by or for the other version. The 503 stays for a
+          // Worker that exports no response entrypoint (misdeployed, not
+          // rolling out), for a deployment warm-up (it must retry until its
+          // own version stores the entry), and for a request whose body the
+          // loopback already consumed.
+          if (
+            stageContext.exports?.[CACHED_RESPONSE_STAGE_EXPORT] === undefined ||
+            stageRequest.headers.get("user-agent") === WARMUP_USER_AGENT ||
+            stageRequest.bodyUsed
+          ) {
+            return responseStageUnavailable();
+          }
+          const { cacheIdentity: _cacheIdentity, ...bypassOptions } = options;
+          return stampResponseStageBuildIdentity(
+            await invokeResponseStage(
+              stageRequest,
+              env,
+              stageContext,
+              createInvocation(stageRequest, props, { ...bypassOptions, cache: "bypass" }),
+            ),
+          );
+        }
         storeOtherPagePart(stageRequest, props, options, response.headers.get("CF-Cache-Status"));
         const shared = markSharedResponseStage(
           response,

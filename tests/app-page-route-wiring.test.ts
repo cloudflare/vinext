@@ -4,6 +4,7 @@ import {
   Fragment,
   createElement,
   isValidElement,
+  Suspense,
   type ComponentType,
   type ReactElement,
   type ReactNode,
@@ -19,6 +20,8 @@ import {
   APP_LAYOUT_IDS_KEY,
   APP_SKIPPED_LAYOUT_IDS_KEY,
   APP_PREFETCH_LOADING_SHELL_MARKER_KEY,
+  APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY,
+  APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY,
   APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY,
   APP_ROOT_LAYOUT_KEY,
   APP_ROUTE_HEAD_ID_PREFIX,
@@ -63,11 +66,16 @@ import {
   buildPageElements as buildResolvedPageElements,
 } from "../packages/vinext/src/server/app-page-element-builder.js";
 import { createNextBfcacheIdMap } from "../packages/vinext/src/server/app-bfcache-identity.js";
-import type { AppPageSemanticSegment } from "../packages/vinext/src/server/app-page-segment-state.js";
+import {
+  resolveAppPagePatternStateKey,
+  type AppPageSemanticSegment,
+} from "../packages/vinext/src/server/app-page-segment-state.js";
 import { createAppPageRenderDependency } from "../packages/vinext/src/server/app-render-dependency.js";
 import {
   canCommitOptimisticRouteTemplate,
+  createOptimisticRouteElements,
   createOptimisticRouteTemplate,
+  type OptimisticRouteTemplate,
 } from "../packages/vinext/src/server/app-optimistic-routing.js";
 import { createNestedBfcacheSlotSegmentId } from "../packages/vinext/src/server/bfcache-identity.js";
 import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
@@ -211,6 +219,43 @@ function findSlotById(node: unknown, id: string): ReactElement<Record<string, un
   return match as ReactElement<Record<string, unknown>> | null;
 }
 
+// Element types and keys from the root down to the slot with this id. React
+// keeps a mounted subtree only while this chain is the same between renders.
+function findSlotPath(node: unknown, id: string): string[] | null {
+  if (Array.isArray(node)) {
+    for (const [index, child] of node.entries()) {
+      const path = findSlotPath(child, id);
+      if (path) return [`[${index}]`, ...path];
+    }
+    return null;
+  }
+  if (!isValidElement<InspectableElementProps>(node)) return null;
+
+  const signature = `${getElementTypeName(node.type)}#${node.key ?? ""}`;
+  if (getElementTypeName(node.type) === "Slot" && node.props.id === id) return [signature];
+  for (const [prop, value] of Object.entries(node.props)) {
+    const path = findSlotPath(value, id);
+    if (path) return [signature, prop, ...path];
+  }
+  return null;
+}
+
+// Keyed elements in a tree, in order, as `type#key`.
+function collectElementKeys(node: unknown): string[] {
+  if (Array.isArray(node)) return node.flatMap((child) => collectElementKeys(child));
+  if (!isValidElement<InspectableElementProps>(node)) return [];
+  const own = node.key === null ? [] : [`${getElementTypeName(node.type)}#${node.key}`];
+  return [...own, ...Object.values(node.props).flatMap((value) => collectElementKeys(value))];
+}
+
+function collectResetKeys(node: unknown): string[] {
+  if (Array.isArray(node)) return node.flatMap((child) => collectResetKeys(child));
+  if (!isValidElement<InspectableElementProps>(node)) return [];
+  const { resetKey } = node.props;
+  const own = typeof resetKey === "string" ? [`${getElementTypeName(node.type)}#${resetKey}`] : [];
+  return [...own, ...Object.values(node.props).flatMap((value) => collectResetKeys(value))];
+}
+
 function collectBfcacheSpine(node: unknown): string[] {
   const spine: string[] = [];
   findElement(node, (element) => {
@@ -322,6 +367,59 @@ async function renderRouteEntry(elements: AppElements, routeId: string): Promise
       createElement(Slot, { id: routeId }),
     ),
   );
+}
+
+// A loading-shell template learned from these elements for the URL they were
+// rendered for, as the browser's prefetch learner builds it.
+function createShellTemplate(
+  elements: AppElements,
+  options: {
+    pageElementIds: string[];
+    params?: Record<string, string | string[]>;
+    routeId: string;
+  },
+): OptimisticRouteTemplate {
+  const routeStateKey = elements[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY];
+  const shellSlotIds = elements[APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY];
+  return {
+    elements,
+    loadingTreePosition: null,
+    mountedSlotsHeader: null,
+    omittedBfcacheSegmentIds: [],
+    omittedLayoutIds: [],
+    pageElementIds: options.pageElementIds,
+    params: options.params ?? {},
+    routeId: options.routeId,
+    routeStateKey: typeof routeStateKey === "string" ? routeStateKey : null,
+    shellSlotIds: Array.isArray(shellSlotIds) ? (shellSlotIds as string[]) : [],
+    urlRouteStateKey: typeof routeStateKey === "string" ? routeStateKey : "[]",
+  };
+}
+
+// Renders a loading shell the way the browser commits it optimistically: the
+// page entries stay suspended, so only the HTML up to their boundaries streams.
+async function renderOptimisticRouteEntry(
+  elements: AppElements,
+  routeId: string,
+  pageId: string,
+): Promise<string> {
+  const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+  const { renderToReadableStream } = await import("react-dom/server.edge");
+  const optimisticElements = createOptimisticRouteElements(
+    createShellTemplate(elements, { pageElementIds: [pageId], routeId }),
+  );
+  if (optimisticElements === null) throw new Error("Expected the shell to commit");
+  const controller = new AbortController();
+  const stream = await renderToReadableStream(
+    createElement(
+      ElementsContext.Provider,
+      { value: optimisticElements },
+      createElement(Slot, { id: routeId }),
+    ),
+    { onError() {}, signal: controller.signal },
+  );
+  controller.abort();
+  return readStream(stream);
 }
 
 /**
@@ -1943,6 +2041,93 @@ describe("app page route wiring helpers", () => {
     expect(withoutChildren).toContain('data-children-segments=""');
   });
 
+  it("gives the metadata outlet to a slot below a held layout without a children slot", () => {
+    // Next.js hands MetadataOutlet to `children` alone, but a navigation
+    // renders from below the layouts it shares, giving each changed slot the
+    // outlet (walk-tree-with-flight-router-state.tsx). So a layout without
+    // `children` loses metadata errors on a full render only.
+    const buildNamedOnly = (
+      omitted: boolean,
+      mountedLayouts: ReadonlySet<string> | null = null,
+      { isUncacheableRender = true, usesFullTreeForNavigation = false } = {},
+    ) =>
+      buildAppPageElements({
+        element: null,
+        isRscRequest: true,
+        isUncacheableRender,
+        usesFullTreeForNavigation,
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: { case: "metadata-error" },
+        mountedLayouts,
+        resolveHead: createResolvedHead,
+        route: {
+          childrenSlot: {
+            id: "graph-slot:children",
+            ownerTreePath: "/",
+            state: "unmatched",
+            synthetic: true,
+            ...(omitted ? { omitted: true } : {}),
+          },
+          error: null,
+          errors: [null],
+          layoutTreePositions: [0],
+          layouts: [{ default: RootLayout }],
+          loading: null,
+          notFound: null,
+          notFounds: [null],
+          routeSegments: ["[case]"],
+          slots: {
+            slot: {
+              default: null,
+              error: null,
+              layout: null,
+              layoutIndex: 0,
+              loading: null,
+              name: "slot",
+              ownerTreePosition: 0,
+              page: { default: SlotPage },
+              routeSegments: ["[case]"],
+            },
+          },
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/metadata-error",
+        rootNotFoundModule: null,
+      });
+    const outletId = "__vinext_streaming_metadata_outlet:route:/metadata-error";
+    const slotId = AppElementsWire.encodeSlotId("slot", "/");
+    const rootIdentity = AppElementsWire.readMetadata(buildNamedOnly(true))
+      .bfcacheSegmentIdentities["layout:/"];
+    const heldRoot = new Set([hashMountedLayoutIdentity(rootIdentity ?? "")]);
+
+    expect(findSlotById(buildNamedOnly(true, heldRoot)[slotId], outletId)).not.toBeNull();
+    // A full render, or a layout with `children`, keeps the outlet off the slot.
+    expect(findSlotById(buildNamedOnly(true)[slotId], outletId)).toBeNull();
+    expect(findSlotById(buildNamedOnly(false, heldRoot)[slotId], outletId)).toBeNull();
+    // Cache Components dev renders a navigation's whole tree in Next.js
+    // (explicit-parallel-route-children-known-limitations' usesFullTreeForNavigation).
+    expect(
+      findSlotById(
+        buildNamedOnly(true, heldRoot, { usesFullTreeForNavigation: true })[slotId],
+        outletId,
+      ),
+    ).toBeNull();
+
+    // A render that may be stored renders from below the held layouts too, so
+    // the payload with the slot's outlet is partial: never stored, and never
+    // replayed to a client that doesn't hold them.
+    const storable = buildNamedOnly(true, heldRoot, { isUncacheableRender: false });
+    expect(findSlotById(storable[slotId], outletId)).not.toBeNull();
+    expect(AppElementsWire.readMetadata(storable).skippedLayoutIds).toEqual(["layout:/"]);
+    expect(storable["layout:/"]).toBeUndefined();
+    // A layout with `children` keeps a storable render whole.
+    const whole = buildNamedOnly(false, heldRoot, { isUncacheableRender: false });
+    expect(Object.hasOwn(whole, AppElementsWire.keys.skippedLayoutIds)).toBe(false);
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
@@ -2125,7 +2310,9 @@ describe("app page route wiring helpers", () => {
     expect(elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY]).toBe("LoadingBoundary");
     // A leaf loading's position equals the route's segment count.
     expect(elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]).toBe(1);
-    const html = await renderRouteEntry(elements, "route:/dashboard");
+    // The shell stops at the route's own loading.tsx, so it renders the route's
+    // boundaries and the commit suspends inside them.
+    const html = await renderOptimisticRouteEntry(elements, "route:/dashboard", "page:/dashboard");
 
     expect(html).toContain("Route loading");
     expect(html).not.toContain("Page");
@@ -2159,6 +2346,8 @@ describe("app page route wiring helpers", () => {
 
     expect(elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY]).toBe("LoadingBoundary");
     expect(elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]).toBe(0);
+    // It stops above the route's own boundaries, so carries no route state.
+    expect(elements[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY]).toBeUndefined();
     const html = await renderRouteEntry(elements, "route:/dashboard/slow");
     expect(html).toContain("Route loading");
     expect(html).not.toContain("Page");
@@ -2193,7 +2382,11 @@ describe("app page route wiring helpers", () => {
     });
 
     expect(elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]).toBe(2);
-    const html = await renderRouteEntry(elements, "route:/dashboard/slow");
+    const html = await renderOptimisticRouteEntry(
+      elements,
+      "route:/dashboard/slow",
+      "page:/dashboard/slow",
+    );
     expect(html).toContain("Route loading");
     expect(html).not.toContain("Page");
   });
@@ -2276,9 +2469,344 @@ describe("app page route wiring helpers", () => {
       renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
     });
 
-    const html = await renderRouteEntry(elements, "route:/prefetch-auto/slug");
+    const html = await renderOptimisticRouteEntry(
+      elements,
+      "route:/prefetch-auto/slug",
+      "page:/prefetch-auto/slug",
+    );
     expect(html).toContain("Nested loading");
     expect(html).not.toContain("Root loading");
+  });
+
+  // Ported from cloudflare/vinext#4138, #4204 and #4205 (@james-elicx). In
+  // Next.js 16.4.6 the shell's fallback and the page share one LoadingBoundary
+  // (packages/next/src/client/components/layout-router.tsx), so the full
+  // payload reconciles with the fallback the optimistic shell committed.
+  it("renders a route loading shell's boundaries where the full render renders them", () => {
+    // Regression test for cloudflare/vinext#4075: the full payload must
+    // reconcile with the boundaries the optimistic shell committed, or React
+    // replaces the shell's fallback with a newly mounted one.
+    function RootLoading(): ReactNode {
+      return createElement("p", null, "Root loading");
+    }
+    const build = (
+      renderMode: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL | undefined,
+      pageRenderDependency: ReturnType<typeof createAppPageRenderDependency> | null,
+    ) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: { slug: "hello" },
+        pageRenderDependency,
+        renderMode,
+        route: {
+          error: null,
+          errors: [null],
+          layoutTreePositions: [0],
+          layouts: [{ default: RootLayout }],
+          loading: { default: RouteLoadingProbe },
+          loadings: [{ default: RootLoading }, { default: RouteLoadingProbe }],
+          loadingTreePositions: [0, 2],
+          notFound: null,
+          notFounds: [null],
+          routeSegments: ["blog", "[slug]"],
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/blog/hello",
+        rootNotFoundModule: null,
+      });
+
+    const shell = build(
+      APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      createAppPageRenderDependency(),
+    );
+    const full = build(undefined, createAppPageRenderDependency());
+    // Without a page dependency the full route entry is not behind a barrier,
+    // so its element tree is inspectable. The dependency does not change it.
+    const fullRoute = build(undefined, null)["route:/blog/hello"];
+
+    const shellPath = findSlotPath(shell["route:/blog/hello"], "page:/blog/hello");
+    expect(shellPath).not.toBeNull();
+    expect(shellPath).toEqual(findSlotPath(fullRoute, "page:/blog/hello"));
+    expect(shellPath?.join(" ")).toContain("AppRouterScrollTarget");
+
+    const shellPage = shell["page:/blog/hello"];
+    const fullPage = full["page:/blog/hello"];
+    if (!isValidElement<InspectableElementProps>(shellPage)) {
+      throw new Error("Expected the shell to carry the page loading boundary");
+    }
+    if (!isValidElement<InspectableElementProps>(fullPage)) {
+      throw new Error("Expected the full render to wrap the page in its loading boundary");
+    }
+    expect(shellPage.type).toBe(fullPage.type);
+    expect(shellPage.key).toBe(fullPage.key);
+    expect(findSuspenseWithFallback(shellPage, "RouteLoadingProbe")).toBe(shellPage);
+    expect(shellPage.props.children).toBeNull();
+    expect(containsElementType(shellPage, PageProbe)).toBe(false);
+
+    // The browser computes a target's route state key from its URL, which
+    // matches the server's. A template committed for another route state is
+    // keyed for the target in the route's own boundaries and keeps the shared
+    // ancestor's.
+    const routeStateKey = resolveAppPagePatternStateKey(["blog", ":slug"], { slug: "hello" });
+    expect(shellPage.key).toBe(routeStateKey);
+    expect(shell[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY]).toBe(routeStateKey);
+    const template = createShellTemplate(shell, {
+      pageElementIds: ["page:/blog/hello"],
+      params: { slug: "hello" },
+      routeId: "route:/blog/:slug",
+    });
+    const kept = createOptimisticRouteElements(template)!;
+    expect(findSlotPath(kept["route:/blog/hello"], "page:/blog/hello")).toEqual(shellPath);
+    const otherRouteStateKey = resolveAppPagePatternStateKey(["blog", ":slug"], { slug: "other" });
+    const rekeyed = createOptimisticRouteElements(
+      template,
+      { slug: "other" },
+      otherRouteStateKey,
+    )!;
+    const routeBoundary = `Symbol(react.suspense)#${routeStateKey}`;
+    expect(shellPath).toContain(routeBoundary);
+    expect(shellPath).toContain("Symbol(react.suspense)#blog");
+    expect(findSlotPath(rekeyed["route:/blog/hello"], "page:/blog/hello")).toEqual(
+      shellPath?.map((entry) =>
+        entry === routeBoundary ? `Symbol(react.suspense)#${otherRouteStateKey}` : entry,
+      ),
+    );
+    const rekeyedPage = rekeyed["page:/blog/hello"];
+    expect(isValidElement(rekeyedPage) && rekeyedPage.key).toBe(otherRouteStateKey);
+
+    // Without a render dependency (client and class pages) neither render
+    // gives the page entry a boundary of its own, and the shell mirrors the
+    // route entry's.
+    const clientShell = build(APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL, null);
+    expect(clientShell["page:/blog/hello"]).toBeNull();
+    const clientShellPath = findSlotPath(clientShell["route:/blog/hello"], "page:/blog/hello");
+    expect(clientShellPath).toEqual(findSlotPath(fullRoute, "page:/blog/hello"));
+    expect(clientShell[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY]).toBe(routeStateKey);
+    const clientRekeyed = createOptimisticRouteElements(
+      { ...template, elements: clientShell },
+      { slug: "other" },
+      otherRouteStateKey,
+    )!;
+    expect(findSlotPath(clientRekeyed["route:/blog/hello"], "page:/blog/hello")).toEqual(
+      clientShellPath?.map((entry) =>
+        entry === routeBoundary ? `Symbol(react.suspense)#${otherRouteStateKey}` : entry,
+      ),
+    );
+  });
+
+  it("renders the route's loading boundary around a slot where the full render does", async () => {
+    // app/blog/[slug]/{layout,loading,page}.tsx and @sidebar/page.tsx: the
+    // route's own loading.tsx wraps the slot of the layout at its segment too.
+    // Both renders wait for the layouts above, behind a barrier the browser
+    // receives resolved, so a separate wiring instance passes it through.
+    vi.doMock("../packages/vinext/src/server/app-render-dependency.js", async (importOriginal) => ({
+      ...(await importOriginal<Record<string, unknown>>()),
+      renderAfterAppDependencies: (children: ReactNode) => children,
+    }));
+    try {
+      const wiringSpecifier = "../packages/vinext/src/server/app-page-route-wiring.js?slot";
+      const {
+        buildAppPageElements: buildElements,
+      }: typeof import("../packages/vinext/src/server/app-page-route-wiring.js") = await import(
+        /* @vite-ignore */ wiringSpecifier
+      );
+      const build = (renderMode: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL | undefined) =>
+        buildElements({
+          element: createElement(PageProbe),
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: { slug: "hello" },
+          renderMode,
+          route: {
+            error: null,
+            errors: [null, null],
+            layoutTreePositions: [0, 2],
+            layouts: [{ default: RootLayout }, { default: RootLayout }],
+            loading: { default: RouteLoadingProbe },
+            loadings: [{ default: RouteLoadingProbe }],
+            loadingTreePositions: [2],
+            notFound: null,
+            notFounds: [null, null],
+            routeSegments: ["blog", "[slug]"],
+            slots: {
+              sidebar: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 1,
+                loading: null,
+                name: "sidebar",
+                ownerTreePosition: 2,
+                page: { default: SlotPage },
+                routeSegments: [],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/blog/hello",
+          rootNotFoundModule: null,
+        });
+
+      const shell = build(APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL);
+      const full = build(undefined);
+      const slotId = AppElementsWire.encodeSlotId("sidebar", "/blog/[slug]");
+      const shellSlot = shell[slotId];
+      const fullSlot = full[slotId];
+      if (!isValidElement<InspectableElementProps>(shellSlot)) {
+        throw new Error("Expected the shell to carry the slot's loading boundary");
+      }
+      if (!isValidElement<InspectableElementProps>(fullSlot)) {
+        throw new Error("Expected the full render to wrap the slot in its loading boundary");
+      }
+      expect(shellSlot.type).toBe(Suspense);
+      expect(shellSlot.type).toBe(fullSlot.type);
+      expect(shellSlot.key).toBe(fullSlot.key);
+      expect(findSuspenseWithFallback(shellSlot, "RouteLoadingProbe")).toBe(shellSlot);
+      expect(findSuspenseWithFallback(fullSlot, "RouteLoadingProbe")).toBe(fullSlot);
+      expect(shellSlot.props.children).toBeNull();
+      expect(containsElementType(fullSlot, SlotPage)).toBe(true);
+      // The shell names the slot entries it renders the boundary in.
+      expect(shell[APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY]).toEqual([slotId]);
+      expect(full[APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY]).toBeUndefined();
+
+      // The optimistic commit suspends inside it, so the full render's slot
+      // reuses the fallback it mounted.
+      const committed = createOptimisticRouteElements(
+        createShellTemplate(
+          // As Flight decodes it: the barrier, a keyless server component, puts
+          // its keyed result in an array.
+          { ...shell, [slotId]: [shellSlot] },
+          {
+            pageElementIds: ["page:/blog/hello"],
+            params: { slug: "hello" },
+            routeId: "route:/blog/:slug",
+          },
+        ),
+      )!;
+      const committedEntry = committed[slotId];
+      if (!Array.isArray(committedEntry) || committedEntry.length !== 1) {
+        throw new Error("Expected the committed slot entry in an array");
+      }
+      const committedSlot: unknown = committedEntry[0];
+      if (!isValidElement<InspectableElementProps>(committedSlot)) {
+        throw new Error("Expected the committed slot boundary");
+      }
+      expect(committedSlot.key).toBe(fullSlot.key);
+      expect(findSuspenseWithFallback(committedSlot, "RouteLoadingProbe")).toBe(committedSlot);
+      const suspender = committedSlot.props.children;
+      expect(isValidElement(suspender) && getElementTypeName(suspender.type)).toBe(
+        "OptimisticRouteSegment",
+      );
+    } finally {
+      vi.doUnmock("../packages/vinext/src/server/app-render-dependency.js");
+    }
+  });
+
+  it("keys a shell committed for another URL as the target's full render", async () => {
+    // app/loading.tsx, app/error.tsx, app/not-found.tsx and
+    // app/[id]/loading.tsx: the root loading, error and not-found boundaries
+    // are keyed by the [id] segment alone, the route's by its state. The
+    // browser receives entries as Flight renders them, so a separate wiring
+    // instance passes the dependency barriers through.
+    vi.doMock("../packages/vinext/src/server/app-render-dependency.js", async (importOriginal) => ({
+      ...(await importOriginal<Record<string, unknown>>()),
+      renderAfterAppDependencies: (children: ReactNode) => children,
+      renderAppComponentWithDependencyBarrier: (
+        component: ComponentType<Record<string, unknown>>,
+        props: Record<string, unknown>,
+      ) => createElement(component, props),
+    }));
+    try {
+      const wiringSpecifier = "../packages/vinext/src/server/app-page-route-wiring.js?rebind";
+      const {
+        buildAppPageElements: buildElements,
+      }: typeof import("../packages/vinext/src/server/app-page-route-wiring.js") = await import(
+        /* @vite-ignore */ wiringSpecifier
+      );
+      const RootLoading = () => createElement("p", null, "Root loading");
+      const IdLayout = (props: Record<string, unknown>): ReactNode =>
+        createElement("section", null, readChildren(props.children));
+      const rootError = { default: () => createElement("p", null, "Error") };
+      const rootNotFound = { default: () => createElement("p", null, "Not found") };
+      const build = (
+        id: string,
+        options: {
+          idLayout?: boolean;
+          renderMode?: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
+        },
+      ) =>
+        buildElements({
+          element: createElement(PageProbe),
+          makeThenableParams(params) {
+            // As Flight decodes a fulfilled promise.
+            return Object.assign(Promise.resolve(params), { status: "fulfilled", value: params });
+          },
+          matchedParams: { id },
+          pageRenderDependency: createAppPageRenderDependency(),
+          route: {
+            error: rootError,
+            errors: options.idLayout ? [rootError, null] : [rootError],
+            layoutTreePositions: options.idLayout ? [0, 1] : [0],
+            layouts: options.idLayout
+              ? [{ default: RootLayout }, { default: IdLayout }]
+              : [{ default: RootLayout }],
+            loading: { default: RouteLoadingProbe },
+            loadings: [{ default: RootLoading }, { default: RouteLoadingProbe }],
+            loadingTreePositions: [0, 1],
+            notFound: rootNotFound,
+            notFounds: options.idLayout ? [rootNotFound, null] : [rootNotFound],
+            routeSegments: ["[id]"],
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: `/${id}`,
+          rootNotFoundModule: null,
+          ...(options.renderMode ? { renderMode: options.renderMode } : {}),
+        });
+
+      const routeStateKey = (id: string) => resolveAppPagePatternStateKey([":id"], { id });
+      const learn = (idLayout: boolean): OptimisticRouteTemplate =>
+        createShellTemplate(
+          build("2", { idLayout, renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL }),
+          { pageElementIds: ["page:/2"], params: { id: "2" }, routeId: "route:/:id" },
+        );
+      const optimistic = createOptimisticRouteElements(
+        learn(false),
+        { id: "3" },
+        routeStateKey("3"),
+      )!;
+      const full = build("3", {});
+
+      const routeKeys = collectElementKeys(full["route:/3"]);
+      expect(routeKeys).toContain(`Symbol(react.suspense)#${JSON.parse(routeStateKey("3"))[0]}`);
+      expect(collectElementKeys(optimistic["route:/2"])).toEqual(routeKeys);
+      expect(findSlotPath(optimistic["route:/2"], "page:/2")).toEqual(
+        findSlotPath(full["route:/3"], "page:/3"),
+      );
+      // A boundary showing /2's fallback must reset when the shell commits.
+      const resetKeys = collectResetKeys(full["route:/3"]);
+      expect(resetKeys).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/^ErrorBoundary#.*id\|3\|d/),
+          expect.stringMatching(/^NotFoundBoundary#.*id\|3\|d/),
+        ]),
+      );
+      expect(collectResetKeys(optimistic["route:/2"])).toEqual(resetKeys);
+
+      // app/[id]/layout.tsx is rendered with /2's params, so a shell learned
+      // from /2 is not committed for /3.
+      expect(
+        createOptimisticRouteElements(learn(true), { id: "3" }, routeStateKey("3")),
+      ).toBeNull();
+    } finally {
+      vi.doUnmock("../packages/vinext/src/server/app-render-dependency.js");
+    }
   });
 
   it("reaches every loading-shell component in the full render", async () => {
@@ -3089,6 +3617,7 @@ describe("app page route wiring helpers", () => {
     const buildElements = (
       renderMode: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL | undefined,
       hasLoadingBoundary: boolean,
+      pageRenderDependency: ReturnType<typeof createAppPageRenderDependency> | null = null,
     ) =>
       buildAppPageElements({
         element: createElement(PageProbe),
@@ -3097,6 +3626,7 @@ describe("app page route wiring helpers", () => {
         },
         matchedParams: {},
         metadataPlacement: "body",
+        pageRenderDependency,
         resolveHead: createResolvedHead,
         route: {
           error: null,
@@ -3132,6 +3662,20 @@ describe("app page route wiring helpers", () => {
     const full = buildElements(undefined, false);
     expect(Object.hasOwn(full, bodyId)).toBe(true);
     expect(findSlotById(full["route:/dashboard"], bodyId)).not.toBeNull();
+
+    // The metadata outlet belongs to the page segment, which a loading shell
+    // stops above, even one that mirrors the page entry's boundary.
+    const outletId = "__vinext_streaming_metadata_outlet:route:/dashboard";
+    const mirroringShell = buildElements(
+      APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      true,
+      createAppPageRenderDependency(),
+    );
+    expect(
+      findSuspenseWithFallback(mirroringShell["page:/dashboard"], "RouteLoadingProbe"),
+    ).not.toBeNull();
+    expect(findSlotById(mirroringShell["route:/dashboard"], outletId)).toBeNull();
+    expect(findSlotById(full["route:/dashboard"], outletId)).not.toBeNull();
   });
 
   it("treats a nested slot loading boundary as the loading shell when the slot override only carries params", async () => {
@@ -3587,6 +4131,61 @@ describe("app page route wiring helpers", () => {
     expect(
       findElementByTypeName(interceptErrorForbidden?.props.children, "MetadataOutletProbe"),
     ).not.toBeNull();
+  });
+
+  it("renders a slot's metadata outlet beside its default.tsx when no slot page matches", () => {
+    // Next.js renders a MetadataOutlet in a `__DEFAULT__` segment as in a page
+    // segment, so the default branch's metadata errors reach the slot. That
+    // segment holds only default.tsx, so the slot's error.tsx doesn't wrap it
+    // (next-app-loader's setSyntheticDefault, Turbopack's default_route_tree).
+    function SlotError() {
+      return createElement("p", null, "slot error");
+    }
+    function SlotDefault() {
+      return createElement("p", null, "slot default");
+    }
+    function MetadataOutletProbe() {
+      return null;
+    }
+    const modalSlotId = AppElementsWire.encodeSlotId("modal", "/");
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(value) {
+        return Promise.resolve(value);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: { default: SlotDefault },
+            error: { default: SlotError },
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: null,
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/",
+      rootNotFoundModule: null,
+      slotOverrides: { modal: { metadataOutlet: createElement(MetadataOutletProbe) } },
+    });
+    const slot = elements[modalSlotId];
+    expect(findElementByTypeName(slot, "SlotDefault")).not.toBeNull();
+    expect(findElementByTypeName(slot, "MetadataOutletProbe")).not.toBeNull();
+    expect(findElementByTypeName(slot, "ErrorBoundary")).toBeNull();
   });
 
   it("tags a slot's notFound() with the id of its own not-found boundary that catches it", async () => {

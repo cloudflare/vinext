@@ -119,12 +119,20 @@ const appPageElementBuilderPath = resolveEntryPath(
   "../server/app-page-element-builder.js",
   import.meta.url,
 );
+const appRouteTreePrefetchPath = resolveEntryPath(
+  "../server/app-route-tree-prefetch.js",
+  import.meta.url,
+);
 const instrumentationRuntimePath = resolveEntryPath(
   "../server/instrumentation-runtime.js",
   import.meta.url,
 );
 const isolateSharedPromisePath = resolveEntryPath(
   "../server/isolate-shared-promise.js",
+  import.meta.url,
+);
+const nodeBuildWorkerdGuardPath = resolveEntryPath(
+  "../server/node-build-workerd-guard.js",
   import.meta.url,
 );
 const appRscErrorHandlerPath = resolveEntryPath(
@@ -174,6 +182,11 @@ const memoizeModuleLoaderPath = resolveEntryPath(
 type AppRouterConfig = {
   /** Register the application's direct OpenTelemetry ESM loader in Node builds. */
   nodeOpenTelemetryLoader?: boolean;
+  /**
+   * A build without the Cloudflare or Nitro plugin: its entry is the Node
+   * handler, so it refuses to load in workerd with the fix (#3185).
+   */
+  nodeServerBuild?: boolean;
   actionOwners?: Record<string, string[]> | null;
   /**
    * Read each render's font owners from the dev module graph rather than the
@@ -1011,7 +1024,13 @@ export function __ensureInstrumentation(ctx) {
 }`
     : "export function __ensureInstrumentation() {}";
 
-  return `
+  return `${
+    config?.nodeServerBuild && !responseStageOnly
+      ? `// Evaluated before any other module, so workerd reports the missing
+// cloudflare() plugin instead of a failure deeper in the Node build (#3185).
+import ${JSON.stringify(nodeBuildWorkerdGuardPath)};`
+      : ""
+  }
 ${
   hasAppRouteHandlers
     ? `// Capture the canonical Request surface before any user module can extend it.
@@ -1035,7 +1054,15 @@ ${
 }import { createClientManifest as _createClientManifest } from "@vitejs/plugin-rsc/core/rsc";
 import { renderToReadableStream as _renderToReadableStream } from "@vitejs/plugin-rsc/vendor/react-server-dom/server.edge";
 import { prerender as _prerender } from "@vitejs/plugin-rsc/vendor/react-server-dom/static.edge";
-import { createClientReferenceChunksManifest } from ${JSON.stringify(appClientReferenceManifestPath)};
+${
+  prefetchInlining
+    ? `import { createFromReadableStream as _createFromReadableStream } from "@vitejs/plugin-rsc/rsc";
+import {
+  createRouteTreePrefetch as __createRouteTreePrefetch,
+  measureAppRouteTreePrefetchSizes as __measureAppRouteTreePrefetchSizes,
+} from ${JSON.stringify(appRouteTreePrefetchPath)};\n`
+    : ""
+}import { createClientReferenceChunksManifest } from ${JSON.stringify(appClientReferenceManifestPath)};
 import { createRscRenderer } from ${JSON.stringify(rscRenderStreamPath)};
 
 // Each render takes a fresh client manifest: in development, its references
@@ -1692,7 +1719,30 @@ ${generateStaticParamsEntries.join("\n")}
 const rootParamNamesMap = {
 ${rootParamNameEntries.join("\n")}
 };
-
+${
+  prefetchInlining
+    ? `
+// Like Next.js's collectPrefetchHints (server/app-render/collect-segment-data.tsx),
+// measure each segment's gzip size from the page's own prerendered Flight
+// payload: it is decoded and its entries re-encoded, so no route module runs.
+async function __collectPrefetchHints({ pathname, pattern, rscData }) {
+  const match = matchRoute(pathname);
+  if (!match || match.route.pattern !== pattern || match.route.routeHandler) return null;
+  await __ensureRouteLoaded(match.route);
+  const decoded = await _createFromReadableStream(new Blob([rscData]).stream());
+  const measuredSizes = await __measureAppRouteTreePrefetchSizes(
+    decoded,
+    async (model) => (await prerenderToReadableStream(model)).prelude,
+    { buildId: process.env.__VINEXT_BUILD_ID ?? null },
+  );
+  return __createRouteTreePrefetch(match.route, {
+    measuredSizes,
+    prefetchInlining: ${JSON.stringify(prefetchInlining)},
+  });
+}
+`
+    : ""
+}
 __setPagesClientAssets(__pagesClientAssets);
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
 function __VINEXT_ACTION_OWNERS() { return ${actionOwners === undefined ? "__vinextActionOwners" : safeJsonStringify(actionOwners)}; }
@@ -1700,6 +1750,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   assetPrefix: __assetPrefix,
   basePath: __basePath,
   buildId: process.env.__VINEXT_BUILD_ID ?? null,
+  ${prefetchInlining ? "collectPrefetchHints: __collectPrefetchHints," : ""}
   ensureRouteLoaded: __ensureRouteLoaded,
   async isDynamicParamsMiss(route, params, pathname) {
     if (!route.isDynamic) return false;
@@ -1806,6 +1857,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           isUncacheableRender: buildOptions?.isUncacheableRender === true,
           routeTreeOnlyPrefetchShell: buildOptions?.routeTreeOnlyPrefetchShell === true,
           mountedLayouts: buildOptions?.mountedLayouts ?? null,
+          usesFullTreeForNavigation: buildOptions?.usesFullTreeForNavigation === true,
           serveStreamingMetadata: buildOptions?.serveStreamingMetadata,
           placeStreamedMetadataInHead: buildOptions?.placeStreamedMetadataInHead === true,
           isProduction: process.env.NODE_ENV === "production",
@@ -1875,6 +1927,12 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           requestedInterceptionContext,
           requestedInterceptionId,
         );
+      },
+      // A rewritten request's own key differs from its resolved pathname's,
+      // where the build stores the prerender it may read (cloudflare/vinext#3672).
+      isrRewriteTargetKey(artifact) {
+        if (cachePathname === cleanPathname) return null;
+        return artifact === "rsc" ? __isrRscKey(cleanPathname) : __isrHtmlKey(cleanPathname);
       },
       isrSet: __isrSet,
       loadSsrHandler() {
@@ -2251,11 +2309,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           __argumentActionIds,
           __actionMatch?.route.pattern ?? null,
         );
-      },
-      // Redirect targets are rendered as if the client had navigated to them,
-      // so they must route on the raw pathname a real request would use.
-      matchRoute(pathnameToMatch) {
-        return matchRequestRoute(pathnameToMatch);
       },
       maxActionBodySize: __MAX_ACTION_BODY_SIZE,
       maxActionBodySizeLabel: __MAX_ACTION_BODY_SIZE_LABEL,

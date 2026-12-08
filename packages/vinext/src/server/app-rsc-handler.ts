@@ -47,6 +47,7 @@ import {
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
@@ -202,6 +203,7 @@ import {
   isRouteTreePrefetchRequest,
   type AppRouteTreePrefetchRoute,
   type PrefetchInliningConfig,
+  type TreePrefetch,
 } from "./app-route-tree-prefetch.js";
 import {
   markRouteCacheabilityDynamic,
@@ -254,7 +256,7 @@ import {
   traceFrameworkRequest,
 } from "./request-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
-import { isNonHtmlSecFetchDest } from "./non-html-sec-fetch-dest.js";
+import { isNonHtmlSubresourceRequest } from "./non-html-sec-fetch-dest.js";
 import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
 
 // Memoized lazy loaders (cloudflare/vinext#2663, @jlucaso1). The dynamic
@@ -901,6 +903,15 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
   getPrerenderMetadataRoutePaths?: (
     request: AppPrerenderMetadataRoutePathsRequest,
   ) => Promise<unknown>;
+  /**
+   * Measures a page's segment prefetch hints from its prerendered Flight
+   * payload. Present only when `experimental.prefetchInlining` is on.
+   */
+  collectPrefetchHints?: (options: {
+    pathname: string;
+    pattern: string;
+    rscData: Uint8Array;
+  }) => Promise<TreePrefetch | null>;
   createPprFallbackShells?: (
     route: Pick<AppRscHandlerRoute, "params" | "pattern" | "rootParamNames">,
     params: AppPageParams,
@@ -1458,6 +1469,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     pathname === VINEXT_PRERENDER_STATIC_PARAMS_PATH ||
     pathname === VINEXT_PRERENDER_PARAM_MATCHING_PATH ||
     pathname === VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH ||
+    pathname === VINEXT_PRERENDER_PREFETCH_HINTS_PATH ||
     pathname === VINEXT_PRERENDER_METADATA_ROUTES_PATH
   ) {
     const { handleAppPrerenderEndpoint } = await import("./app-prerender-endpoints.js");
@@ -1468,6 +1480,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           getRequestExecutionContext()?.isPrerenderPathDiscovery === true
         );
       },
+      collectPrefetchHints: options.collectPrefetchHints,
       getMetadataRoutePaths: options.getPrerenderMetadataRoutePaths,
       loadPagesRoutes: options.loadPrerenderPagesRoutes,
       pathname,
@@ -3708,9 +3721,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     }
 
     if (!filesystemRouteEligible) {
+      // Outside the basePath, a subresource gets the same plain-text 404 as an
+      // unmatched path inside it (router-server.ts `isNonHtmlSecFetchDest`).
+      // Like Next.js, read the request headers as middleware left them, which
+      // live in the headers context until clearRequestContext() drops it.
+      const isSubresource = isNonHtmlSubresourceRequest(
+        request.method,
+        (getHeadersContext()?.headers ?? request.headers).get("sec-fetch-dest"),
+      );
       options.clearRequestContext();
       const headers = new Headers();
       mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+      if (isSubresource) {
+        return withUnmatchedRouteCacheControl(notFoundStaticAssetResponse(headers));
+      }
       return withUnmatchedRouteCacheControl(notFoundResponse({ headers }));
     }
 
@@ -3805,9 +3829,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       // (fetch/XHR, RSC) destinations still render it. Matches Next.js:
       // packages/next/src/server/lib/router-server.ts and
       // build/templates/app-page-runtime.ts (`isNonHtmlSecFetchDest`).
+      // Like Next.js, the request headers as middleware left them decide: a
+      // middleware NextResponse.next({ request: { headers } }) override lives
+      // in the headers context, not on `request`.
       if (
-        (request.method === "GET" || request.method === "HEAD") &&
-        isNonHtmlSecFetchDest(request.headers.get("sec-fetch-dest"))
+        isNonHtmlSubresourceRequest(
+          request.method,
+          (getHeadersContext()?.headers ?? request.headers).get("sec-fetch-dest"),
+        )
       ) {
         options.clearRequestContext();
         const headers = new Headers({ "Content-Type": "text/plain; charset=utf-8" });

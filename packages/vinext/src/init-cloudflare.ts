@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "pathslash";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -7,6 +8,7 @@ import type { ESTree } from "vite";
 import { validateWorkerName, type CloudflareInitOptions } from "./init-platform.js";
 import { detectProject } from "./utils/project.js";
 import { isUnknownRecord } from "./utils/record.js";
+import { escapeRegExp } from "./utils/regex.js";
 
 const require = createRequire(import.meta.url);
 
@@ -139,17 +141,8 @@ export function validateCloudflarePlatformSetup(
     }
     return;
   }
-  const tomlPath = path.join(context.root, "wrangler.toml");
-  if (fs.existsSync(tomlPath)) {
-    throw new Error(
-      "wrangler.toml is not supported by vinext init. Convert it to wrangler.jsonc and rerun.",
-    );
-  }
-
-  const wranglerPath = ["wrangler.jsonc", "wrangler.json"]
-    .map((fileName) => path.join(context.root, fileName))
-    .find((candidate) => fs.existsSync(candidate));
-  const wranglerCode = wranglerPath ? fs.readFileSync(wranglerPath, "utf-8") : undefined;
+  const wranglerConfig = readLegacyWranglerConfig(context.root);
+  const wranglerCode = wranglerConfig?.json;
   if (
     !wranglerCode &&
     cloudflare.cdnCache === "response-store" &&
@@ -164,6 +157,11 @@ export function validateCloudflarePlatformSetup(
         isStaticExport: context.isStaticExport,
       })
     : undefined;
+  // A TOML config fails here, before any file changes, when it needs an edit
+  // init cannot make safely.
+  if (wranglerConfig && updatedWranglerCode) {
+    updatedLegacyWranglerSource(wranglerConfig, updatedWranglerCode);
+  }
   const imagesBinding = updatedWranglerCode
     ? getWranglerImagesBinding(updatedWranglerCode)
     : "IMAGES";
@@ -202,10 +200,10 @@ export function setupCloudflarePlatform(
 ): CloudflarePlatformSetupResult {
   if (!cloudflare.legacyWrangler) return setupCfPlatform(context, cloudflare);
   const projectInfo = detectCloudflareProject(context.root, cloudflare);
-  const wranglerPath = ["wrangler.jsonc", "wrangler.json"]
-    .map((fileName) => path.join(context.root, fileName))
-    .find((candidate) => fs.existsSync(candidate));
-  const wranglerCode = wranglerPath ? fs.readFileSync(wranglerPath, "utf-8") : undefined;
+  const wranglerConfig = readLegacyWranglerConfig(context.root);
+  const wranglerPath = wranglerConfig?.path;
+  // JSON(C) source for the updaters; a TOML config's is Wrangler's parse of it.
+  const wranglerCode = wranglerConfig?.json;
   const updatedWranglerCode = wranglerCode
     ? updateWranglerConfigForCloudflare(wranglerCode, cloudflare, {
         root: context.root,
@@ -293,9 +291,10 @@ export function setupCloudflarePlatform(
       "utf-8",
     );
     generatedPlatformFiles.push("wrangler.jsonc");
-  } else if (wranglerCode && updatedWranglerCode) {
-    if (updatedWranglerCode !== wranglerCode) {
-      fs.writeFileSync(wranglerPath, updatedWranglerCode, "utf-8");
+  } else if (wranglerConfig && updatedWranglerCode) {
+    const updatedSource = updatedLegacyWranglerSource(wranglerConfig, updatedWranglerCode);
+    if (updatedSource !== wranglerConfig.code) {
+      fs.writeFileSync(wranglerPath, updatedSource, "utf-8");
       generatedPlatformFiles.push(path.basename(wranglerPath));
     }
   }
@@ -313,7 +312,8 @@ export function setupCloudflarePlatform(
       fs.writeFileSync(
         responseStorePath,
         generateResponseStoreWranglerConfig(
-          fs.readFileSync(finalWranglerPath, "utf-8"),
+          // The app config as JSON, which a TOML file on disk is not.
+          updatedWranglerCode ?? fs.readFileSync(finalWranglerPath, "utf-8"),
           context.root,
         ),
         "utf-8",
@@ -363,13 +363,281 @@ export function findConfigKeepingWorkerName(
 ): string | undefined {
   if (cloudflare.name === undefined) return undefined;
   return (
-    cloudflare.legacyWrangler ? ["wrangler.jsonc", "wrangler.json"] : ["cloudflare.config.ts"]
+    cloudflare.legacyWrangler ? LEGACY_WRANGLER_CONFIGS : ["cloudflare.config.ts"]
   ).find((name) => fs.existsSync(path.join(root, name)));
 }
 
 function detectCloudflareProject(root: string, cloudflare: CloudflareInitOptions) {
   const projectInfo = detectProject(root);
   return cloudflare.name ? { ...projectInfo, projectName: cloudflare.name } : projectInfo;
+}
+
+// ─── Wrangler TOML configs ───────────────────────────────────────────────────
+//
+// The legacy setup updates the app's root Wrangler config. The updaters below
+// work on JSON(C) source, so a TOML config goes through them as Wrangler's own
+// parse of it (`experimental_readRawConfig`, the reader the static-export
+// deploy uses), and init then writes the result back to the TOML file with
+// append-only edits. No TOML library: Wrangler's parser is the one that will
+// read the file at deploy time, so it is also the one that checks the edit.
+
+/** Root Wrangler configs the legacy setup updates, in the order it picks them. */
+const LEGACY_WRANGLER_CONFIGS = ["wrangler.jsonc", "wrangler.json", "wrangler.toml"];
+
+type ProjectWranglerConfigApi = {
+  experimental_readRawConfig(args: { config: string }): { rawConfig: unknown };
+};
+
+type LegacyWranglerConfig = {
+  path: string;
+  /** The file's source. */
+  code: string;
+  /** JSON(C) source for the updaters: `code` itself, or a TOML config's parse. */
+  json: string;
+  toml?: { api: ProjectWranglerConfigApi; config: Record<string, unknown> };
+};
+
+/**
+ * The project's Wrangler, resolved like `vinext deploy` resolves it: the
+ * app's own dependency, or the one the Cloudflare Vite plugin brings.
+ */
+function loadProjectWranglerConfigApi(root: string): ProjectWranglerConfigApi | undefined {
+  const projectRequire = createRequire(path.join(root, "package.json"));
+  let wranglerPath: string;
+  try {
+    wranglerPath = projectRequire.resolve("wrangler");
+  } catch {
+    try {
+      wranglerPath = createRequire(projectRequire.resolve("@cloudflare/vite-plugin")).resolve(
+        "wrangler",
+      );
+    } catch {
+      return undefined;
+    }
+  }
+  const wrangler = projectRequire(wranglerPath) as Partial<ProjectWranglerConfigApi>;
+  return typeof wrangler.experimental_readRawConfig === "function"
+    ? (wrangler as ProjectWranglerConfigApi)
+    : undefined;
+}
+
+function parseTomlWranglerConfig(
+  api: ProjectWranglerConfigApi,
+  configPath: string,
+): Record<string, unknown> {
+  let config: unknown;
+  try {
+    config = api.experimental_readRawConfig({ config: configPath }).rawConfig;
+  } catch (cause) {
+    throw new Error(
+      `Could not parse the existing Wrangler TOML config (${path.basename(configPath)}).`,
+      { cause },
+    );
+  }
+  if (!isUnknownRecord(config)) {
+    throw new Error(
+      `Could not parse the existing Wrangler TOML config (${path.basename(configPath)}).`,
+    );
+  }
+  // TOML dates become strings, as the updaters would read them from JSON.
+  return JSON.parse(JSON.stringify(config)) as Record<string, unknown>;
+}
+
+function readLegacyWranglerConfig(root: string): LegacyWranglerConfig | undefined {
+  const configPath = LEGACY_WRANGLER_CONFIGS.map((fileName) => path.join(root, fileName)).find(
+    (candidate) => fs.existsSync(candidate),
+  );
+  if (!configPath) return undefined;
+  const code = fs.readFileSync(configPath, "utf-8");
+  if (!configPath.endsWith(".toml")) return { path: configPath, code, json: code };
+  const api = loadProjectWranglerConfigApi(root);
+  if (!api) {
+    throw new Error(
+      "vinext init reads wrangler.toml with the project's Wrangler (experimental_readRawConfig), which it could not load. Install wrangler as a dev dependency and rerun, or convert wrangler.toml to wrangler.jsonc.",
+    );
+  }
+  const config = parseTomlWranglerConfig(api, configPath);
+  return {
+    path: configPath,
+    code,
+    json: `${JSON.stringify(config, null, 2)}\n`,
+    toml: { api, config },
+  };
+}
+
+/**
+ * The source to write back for `updatedJson`, the updaters' result. JSON(C)
+ * configs were edited in place already. A TOML config throws, before any
+ * file changes, when the update needs an edit init cannot make safely.
+ */
+function updatedLegacyWranglerSource(config: LegacyWranglerConfig, updatedJson: string): string {
+  if (!config.toml) return updatedJson;
+  return updateTomlWranglerConfig(config.path, config.code, config.toml, updatedJson);
+}
+
+/** Deep equality of JSON values; object key order does not matter. */
+function isSameJsonValue(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, index) => isSameJsonValue(item, b[index]))
+    );
+  }
+  if (isUnknownRecord(a) && isUnknownRecord(b)) {
+    const keys = Object.keys(a);
+    return (
+      keys.length === Object.keys(b).length &&
+      keys.every((key) => Object.hasOwn(b, key) && isSameJsonValue(a[key], b[key]))
+    );
+  }
+  return a === b;
+}
+
+function isArrayOfTables(value: unknown): value is Record<string, unknown>[] {
+  return Array.isArray(value) && value.length > 0 && value.every(isUnknownRecord);
+}
+
+function formatTomlKey(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+/** A JSON value as an inline TOML value. */
+function formatTomlValue(value: unknown): string {
+  if (typeof value === "string") {
+    // JSON's string escapes are all valid in a TOML basic string; DEL is the
+    // one control character JSON leaves raw and TOML rejects.
+    return JSON.stringify(value).replaceAll("\u007f", "\\u007F");
+  }
+  if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+    return String(value);
+  }
+  if (Array.isArray(value)) return `[${value.map(formatTomlValue).join(", ")}]`;
+  if (isUnknownRecord(value)) {
+    const entries = Object.entries(value).map(
+      ([key, entry]) => `${formatTomlKey(key)} = ${formatTomlValue(entry)}`,
+    );
+    return entries.length > 0 ? `{ ${entries.join(", ")} }` : "{}";
+  }
+  throw new Error(`Cannot write ${JSON.stringify(value)} to a Wrangler TOML config.`);
+}
+
+/**
+ * A root setting in the form Wrangler's docs write it: a table, one table per
+ * entry of an array of tables, or `key = value`.
+ */
+function formatTomlSetting(key: string, value: unknown, eol: string): string {
+  const table = (header: string, entries: Record<string, unknown>) =>
+    [
+      header,
+      ...Object.entries(entries).map(
+        ([name, entry]) => `${formatTomlKey(name)} = ${formatTomlValue(entry)}`,
+      ),
+    ].join(eol);
+  if (isUnknownRecord(value)) return table(`[${formatTomlKey(key)}]`, value);
+  if (isArrayOfTables(value)) {
+    return value.map((entry) => table(`[[${formatTomlKey(key)}]]`, entry)).join(eol + eol);
+  }
+  return `${formatTomlKey(key)} = ${formatTomlValue(value)}`;
+}
+
+function tomlEditError(fileName: string, reason: string, settings: string[]): Error {
+  return new Error(
+    `vinext init edits ${fileName} only by adding settings it does not have, and ${reason}. ` +
+      `Set these in ${fileName}, then rerun vinext init (or convert it to wrangler.jsonc, which init updates in place):\n\n` +
+      settings.map((setting) => setting.replace(/^/gm, "    ")).join("\n\n"),
+  );
+}
+
+/**
+ * Apply the updaters' result to a TOML Wrangler config with append-only
+ * edits, the safe subset of TOML editing that needs no TOML writer: a root
+ * key the config lacks goes after the file's leading comments, where no table
+ * has started yet; a root table the config lacks is appended as a new
+ * `[table]` (a header always reopens the root, whatever section the file ends
+ * in); and new entries of an array the file writes as `[[array]]` tables are
+ * appended as more of them. Changing a value the config already has would
+ * mean rewriting the user's TOML, so init stops and prints the values instead.
+ * The edited file must read back through Wrangler as exactly the updated config.
+ */
+function updateTomlWranglerConfig(
+  configPath: string,
+  code: string,
+  toml: NonNullable<LegacyWranglerConfig["toml"]>,
+  updatedJson: string,
+): string {
+  const fileName = path.basename(configPath);
+  const eol = code.includes("\r\n") ? "\r\n" : "\n";
+  const before = toml.config;
+  const after = JSON.parse(stripJsonComments(updatedJson)) as Record<string, unknown>;
+  const rootKeys: string[] = [];
+  const tables: string[] = [];
+  const changed: string[] = [];
+  for (const [key, value] of Object.entries(after)) {
+    const previous = before[key];
+    if (isSameJsonValue(previous, value)) continue;
+    if (previous === undefined) {
+      const setting = formatTomlSetting(key, value, eol);
+      if (isUnknownRecord(value) || isArrayOfTables(value)) tables.push(setting);
+      else rootKeys.push(setting);
+      continue;
+    }
+    if (
+      Array.isArray(previous) &&
+      isArrayOfTables(value) &&
+      value.length > previous.length &&
+      isSameJsonValue(previous, value.slice(0, previous.length)) &&
+      new RegExp(`^[ \\t]*\\[\\[[ \\t]*${escapeRegExp(key)}[ \\t]*\\]\\]`, "m").test(code)
+    ) {
+      tables.push(formatTomlSetting(key, value.slice(previous.length), eol));
+      continue;
+    }
+    changed.push(formatTomlSetting(key, value, "\n"));
+  }
+  if (Object.keys(before).some((key) => !Object.hasOwn(after, key))) {
+    throw new Error(`vinext init cannot remove settings from ${fileName}.`);
+  }
+  if (changed.length > 0) {
+    throw tomlEditError(fileName, "these existing settings need new values", changed);
+  }
+  if (rootKeys.length === 0 && tables.length === 0) return code;
+
+  let output = code;
+  if (rootKeys.length > 0) {
+    // Blank and comment lines only: nothing before this offset opens a table.
+    const insertAt = /^﻿?(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*/.exec(output)![0].length;
+    output = `${output.slice(0, insertAt)}${rootKeys.join(eol)}${eol}${output.slice(insertAt)}`;
+  }
+  if (tables.length > 0) {
+    const separator = output.trim() === "" ? "" : output.endsWith("\n") ? eol : eol + eol;
+    output = `${output}${separator}${tables.join(eol + eol)}${eol}`;
+  }
+
+  // Wrangler is the reader that matters, so it checks the edit: a construct
+  // the offsets above misjudge (a `[[...]]` line inside a multi-line string,
+  // say) makes the file read differently, and init stops instead of writing it.
+  const checkDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-wrangler-toml-"));
+  try {
+    const checkPath = path.join(checkDir, "wrangler.toml");
+    fs.writeFileSync(checkPath, output, "utf-8");
+    let reread: unknown;
+    try {
+      reread = parseTomlWranglerConfig(toml.api, checkPath);
+    } catch {
+      reread = undefined;
+    }
+    if (!isSameJsonValue(reread, after)) {
+      throw tomlEditError(
+        fileName,
+        "these settings could not be added without changing how Wrangler reads it",
+        [...rootKeys, ...tables].map((setting) => setting.replaceAll("\r\n", "\n")),
+      );
+    }
+  } finally {
+    fs.rmSync(checkDir, { recursive: true, force: true });
+  }
+  return output;
 }
 
 function setupCfPlatform(

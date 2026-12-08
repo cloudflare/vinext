@@ -54,8 +54,11 @@ type ActionRedirectTarget = {
 export type ClientServerActionDeps = {
   basePath: string;
   clearClientNavigationCaches(): void;
-  /** Evict only the cached navigation data that may be dynamic. */
-  clearDynamicClientNavigationCaches(): void;
+  /**
+   * Evict only the cached navigation data that may be dynamic.
+   * `committedHrefs` are the pages the action rendered.
+   */
+  clearDynamicClientNavigationCaches(committedHrefs: readonly string[]): void;
   clientRscCompatibilityId: string | null;
   commitSameUrlNavigatePayload(
     elements: Promise<AppElements>,
@@ -215,7 +218,17 @@ export async function invokeClientServerAction(
   if (revalidation !== "none") startAppPrefetchRevalidationCooldown();
   // Like Next.js, `refresh()` alone keeps the static prefetches.
   if (revalidation === "staticAndDynamic") deps.clearClientNavigationCaches();
-  else if (revalidation === "dynamicOnly") deps.clearDynamicClientNavigationCaches();
+  else if (revalidation === "dynamicOnly") {
+    // The pages the action rendered: its own and a redirect target. The target
+    // is read from the raw header here, as the clear runs before the redirect
+    // is resolved (and possibly followed with a hard navigation).
+    const redirectHeader = fetchResponse.headers.get(ACTION_REDIRECT_HEADER);
+    deps.clearDynamicClientNavigationCaches(
+      redirectHeader === null
+        ? [actionInitiation.href]
+        : [actionInitiation.href, new URL(redirectHeader, window.location.href).href],
+    );
+  }
   const hasActionRedirect = fetchResponse.headers.has(ACTION_REDIRECT_HEADER);
   const actionRedirectTarget = resolveActionRedirectTarget(
     fetchResponse,

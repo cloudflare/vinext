@@ -748,6 +748,11 @@ describe("app browser server action client", () => {
     // Like Next.js, `refresh()` alone keeps the static prefetches.
     expect(clearClientNavigationCaches).not.toHaveBeenCalled();
     expect(clearDynamicClientNavigationCaches).toHaveBeenCalledTimes(1);
+    // The page the action rendered, whose cached entries Next.js would shadow
+    // with the action's own render in its BFCache.
+    expect(clearDynamicClientNavigationCaches).toHaveBeenCalledWith([
+      "https://example.com/source",
+    ]);
     expect(commitSameUrlNavigatePayload).toHaveBeenCalledTimes(1);
     const [elementsArg, , returnValueArg, revalidationArg, renderedPathAndSearchArg] =
       commitSameUrlNavigatePayload.mock.calls[0];

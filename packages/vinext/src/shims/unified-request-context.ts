@@ -55,6 +55,12 @@ export type UnifiedRequestContext = {
    * clone follows it. Null for requests vinext creates itself (regeneration).
    */
   requestSignal: AbortSignal | null;
+  /**
+   * The Host of a Pages Router request, which has no headers context. Read by
+   * adapters that address their own platform reads under the request's host,
+   * such as @vinext/cloudflare's Static Assets cache (#5161).
+   */
+  requestHost?: string | null;
 
   // ── cache-for-request.ts ──────────────────────────────────────────
   /** Per-request cache for cacheForRequest(). Keyed by factory function reference. */

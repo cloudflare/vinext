@@ -1685,6 +1685,7 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Decision: `adapted`.
 - Commit: 5b7edd741 (round commit; the PR's author is a co-author).
 - What it does: `/_next/data/<id>/blog/index.json` keeps the trailing index segment: pages-data-route.ts denormalizes like Next's `denormalizePagePath` (only a leading `/index/`).
+- Follow-up: ca54776cc keys the cacheability manifest by the page the data route renders (`blog/index.json` reads `/blog/index`, not `/blog`), `server/cacheability-manifest.ts`, test `tests/cacheability-manifest.test.ts`.
 
 ### #3909: fix(pages): run middleware before the stale data 404 (@james-elicx)
 
@@ -1974,6 +1975,7 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Decision: `adapted`.
 - Commit: 5b7edd741 (round commit; the PR's author is a co-author).
 - What it does: Pages part: bodyless (204/205/304) middleware prefetch responses no longer throw in `fetchUncachedPagesData` (pages-data-fetch-dedup.ts).
+- Remaining parts: ca54776cc (round-4 commit), per the F dev's report.
 
 ### #4819, fixes #4741: Deduplicate server-inserted HTML in prerendered pages (@zitihc)
 
@@ -2329,3 +2331,123 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Decision: `adapted`.
 - Commit: 5b7edd741 (round commit; the PR's author is a co-author).
 - What it does: Value-less `has` conditions and group-less host regexes capture params like Next's prepare-destination.ts matchHas.
+
+### #2935: fix(app-router): preserve route runtime boundaries (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: Edge routes get their own module copies with `NEXT_RUNTIME="edge"` and Edge-specific Server Action references, instead of one bundle hardcoding `nodejs` for every server environment (Next stamps each route's runtime). Tests: `tests/app-route-runtime*.test.ts`.
+
+### #3591: perf(dev): pre-include multi-stage host entry dependencies in the rsc optimizer (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: The rsc dep optimizer pre-includes the multi-stage host entry's dependencies (`plugins/host-entry-optimize-deps.ts`), avoiding a re-optimization on first request. Tests: `tests/host-entry-optimize-deps*.test.ts`.
+
+### #3592: perf(plugins): skip module identity rewrites in RSC scan builds and share dependency rewrites (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: import-meta-url skips module identity rewrites in RSC scan builds and caches dependency rewrites per kind. Test: `tests/import-meta-url.test.ts`.
+
+### #3593: perf(build): offload large pure dependency transforms to worker threads (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: Large pure dependency transforms run on worker threads (`plugins/transform-offload*.ts`). Tests: `tests/transform-offload.test.ts`, `tests/transform-offload-plugins.test.ts`.
+
+### #3595: perf(dev): pre-transform static imports in rsc/ssr environments (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: Static imports are pre-transformed in the rsc/ssr dev environments. Test: `tests/server-env-pretransform-requests.test.ts`.
+
+### #3845: fix: give stored pages Next.js's content ETag and support generateEtags: false (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: The Response Store stores Next's FNV-1a content ETag, honours `generateEtags: false`, and stops answering 304 for RSC and Pages data. Tests: `tests/http-conditional.test.ts`, `packages/cloudflare/tests/response-store-adapter.e2e.test.ts`.
+
+### #4514: fix(init): add vinext output directories to create-next-app's ESLint ignores (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: init adds vinext's output directories to the ESLint `globalIgnores` create-next-app writes. Test: `tests/init-eslint-ignores.test.ts`.
+
+### #4568: chore(deps): bump @vitejs/plugin-rsc to 0.5.39 (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: @vitejs/plugin-rsc 0.5.39 in the catalog, lockfile and peer range. Test: `tests/plugin-rsc-version.test.ts`.
+
+### #4569: refactor(actions): reject foreign server references through plugin-rsc's onServerReference (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: Foreign server references are rejected through plugin-rsc's `onServerReference` instead of a Proxy over the server manifest. Tests: `tests/app-server-action-execution.test.ts`, `tests/app-server-action-runtime.test.ts`.
+
+### #4571: chore(deps): drop workarounds for @vitejs/plugin-rsc releases below 0.5.39 (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: Drops the scan-build glob imports workaround, `needsAppReactServerDom` and the use-cache encode guard that plugin-rsc below 0.5.39 needed. Tests: `tests/rsc-scan-glob-imports.test.ts`, `tests/plugin-rsc-version.test.ts`.
+
+### #4582: fix(init): upgrade a declared @types/node that Vite 8 cannot peer with (@johnhenry)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: init raises a declared `@types/node` below Vite 8's peer floor before installing. Test: `tests/init.test.ts`.
+
+### #4644: fix(pages-router): strip data exports from _app and _error in client builds (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: `vinext:strip-server-exports` no longer skips `_app` and `_error`, as Next's client data-export transform runs on every file under pages/. Test: `tests/pages-app-error-data-exports.test.ts`.
+
+### #4822, fixes #4743: fix(font): emit Google fallback preload metadata in Pages Router (@zitihc)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: Pages font preloads carry Next's `data-next-font` marker (`size-adjust` or empty, pages/_document.tsx). Tests: `tests/pages-router-font-google-prod.test.ts` ("renders Pages font preloads with Next.js's data-next-font marker"), `tests/font-google.test.ts`.
+
+### #4910: feat(instrumentation): pass a router transition start event with instrumentationClientRouterTransitionEvents (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: With `instrumentationClientRouterTransitionEvents`, `onRouterTransitionStart` receives a transition event, as in Next.js 16.4.6. Test: `tests/instrumentation.test.ts`.
+
+### #5121: chore(deps): upgrade Vite+ to 1.9.0 (@fengmk2)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: vite-plus 1.9.0 and vitest 5.1.2 in the catalog and lockfile.
+
+### #3844: fix: redirect the basePath root to its trailing-slash form like Next.js (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: `basePathRootRedirect` (request-pipeline.ts) adds Next's priority internal redirect from `basePath` to `basePath/` with trailingSlash (load-custom-routes.ts). Tests: `tests/request-pipeline.test.ts`, `pages-router-basepath/trailing-slash.spec.ts`.
+
+### #3848: fix(i18n): match later rewrite chain rules against the previous destination as-is (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: Later rules of a rewrite chain match the previous destination as is, instead of re-normalizing it, as resolve-routes.ts does. Tests: `tests/pages-request-pipeline.test.ts`, `tests/pages-i18n-prod.test.ts`.
+
+### #4117: fix(config): drop the unprefixed i18n copy of redirects and rewrites (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: `applyLocaleToRoutes` no longer keeps an unprefixed copy of redirects and rewrites (headers already dropped it), and the client splices the default locale in before matching (`shims/client-locale.ts`). Tests: `tests/hybrid-i18n-api-handoff.test.ts`, e2e `i18n-locale-case-config.spec.ts`.
+
+### #3666: fix(dev): route the bare basePath and requests outside it (@james-elicx)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: The dev server routes the bare basePath and requests outside it like Next (`server/dev-base-path.ts`) instead of leaving them to Vite's base middleware. Test: `tests/dev-basepath-outside.test.ts`.
+
+### #4653, fixes #4537: fix: drop x-middleware-set-cookie from client responses (@vincent-lxc)
+
+- Decision: `adapted`.
+- Commit: ca54776cc (round-4 commit; the PR's author is a co-author).
+- What it does: `x-middleware-set-cookie` is dropped from every client response (`utils/protocol-headers.ts`, prod-server, worker-utils), as Next's send-response never writes it. Tests: `tests/prod-server-logs.test.ts`, `tests/request-pipeline.test.ts`.

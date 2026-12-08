@@ -36,6 +36,8 @@ type RegenerationScope = {
    */
   sideWrites: Promise<void>[];
   targetKey: string;
+  /** The target is a part of a path's own shell. */
+  targetsOwnShell?: boolean;
 };
 
 type ResponseStoreInvocation = {
@@ -53,9 +55,27 @@ export type ResponseStoreInvocationCapture = {
   document?: CdnAppPageDocument;
   /** The render matched the request's If-None-Match; the adapter sends the 304. */
   notModified?: boolean;
+  /**
+   * The keys of the page's document and RSC parts, under which a path's own
+   * shell is stored when the data cache's read or write names its part.
+   */
+  pageParts?: Partial<Record<AppPageShellPart, Request>>;
+  /**
+   * What the gateway's read of the dispatch's own part found: a path's own
+   * shell, or nothing. The render's first read of that part takes it.
+   */
+  pageShell?: { part: AppPageShellPart; response: Response | null };
+  /** The page's parts under which the render found a path's own shell. */
+  pageShellParts?: Set<AppPageShellPart>;
   rscData?: Promise<ArrayBuffer>;
   streamResponse?: boolean;
 };
+
+/**
+ * The page part a path's own shell is stored under. Core's `isr-cache.ts`
+ * passes it as `appPageShellPart`; keep the two in sync.
+ */
+type AppPageShellPart = "document" | "rsc";
 
 const ARRAY_BUFFER_MARKER = "$vinextArrayBuffer";
 const CACHE_MAX_AGE_SECONDS = 10 * 365 * 24 * 60 * 60;
@@ -69,6 +89,12 @@ const STALE_FRESH_HIT_GRACE_MS = 5_000;
 const DATA_REVALIDATOR_ID = "vinext:data";
 /** The data revalidator argument that marks its entry as a shell. */
 const SHELL_REPLAY = JSON.stringify({ shell: true });
+/**
+ * Marks a path's own shell stored under its page's key, which is never served.
+ * Only the data cache writes it: the gateway removes it from every response it
+ * stores.
+ */
+export const PAGE_SHELL_HEADER = "X-Vinext-Response-Store-Page-Shell";
 const CACHE_FUNCTION_REVALIDATOR_ID = "vinext:cache-function";
 const invocationStorage = new AsyncLocalStorage<ResponseStoreInvocation>();
 const regenerationStorage = new AsyncLocalStorage<RegenerationScope>();
@@ -263,8 +289,13 @@ export function trackResponseStoreRegenerationWork(work: Promise<unknown>): void
 export async function captureResponseStoreDataRegeneration(
   key: string,
   callback: () => Promise<"incompatible" | void>,
+  targetsOwnShell = false,
 ): Promise<Response> {
-  const scope: RegenerationScope = { sideWrites: [], targetKey: key };
+  const scope: RegenerationScope = {
+    sideWrites: [],
+    targetKey: key,
+    ...(targetsOwnShell ? { targetsOwnShell } : {}),
+  };
   let result: "incompatible" | void;
   try {
     result = await regenerationStorage.run(scope, callback);
@@ -274,7 +305,12 @@ export async function captureResponseStoreDataRegeneration(
   }
   if (!scope.captured && result === "incompatible") {
     return new Response(serialize({ lastModified: Date.now(), value: null }), {
-      headers: { "Cache-Control": "no-store", "Content-Type": "application/json" },
+      headers: {
+        "Cache-Control": "no-store",
+        "Content-Type": "application/json",
+        // Under a page's key, the gateway never serves it as the page.
+        ...(targetsOwnShell ? { [PAGE_SHELL_HEADER]: "1" } : {}),
+      },
     });
   }
   if (!scope.captured) {
@@ -304,6 +340,72 @@ async function digest(value: string): Promise<string> {
 
 async function cacheRequest(key: string, path = DATA_ENTRY_PATH): Promise<Request> {
   return new Request(`https://vinext-data-cache.invalid/${path}/${await digest(key)}`);
+}
+
+/**
+ * What a data revalidator replays beside the render: whether its entry is a
+ * shell, which regenerates as one, its page's keys, under which the replay
+ * stores a path's own shell, and whether the entry is a part of that shell.
+ * A shell alone serializes as {@link SHELL_REPLAY}, which entries stored
+ * before page keys were replayed carry.
+ */
+function serializeReplay(
+  shell: boolean,
+  parts: ResponseStoreInvocationCapture["pageParts"],
+  ownShell: boolean,
+): string {
+  return JSON.stringify({
+    ...(shell ? { shell } : {}),
+    ...(parts?.document ? { document: parts.document.url } : {}),
+    ...(parts?.rsc ? { rsc: parts.rsc.url } : {}),
+    ...(ownShell ? { ownShell } : {}),
+  });
+}
+
+/** Whether a response stored under a page's key is the path's own shell. */
+export function isResponseStorePageShell(response: Response): boolean {
+  return response.headers.get(PAGE_SHELL_HEADER) === "1";
+}
+
+function readShellPart(context: Record<string, unknown> | undefined): AppPageShellPart | undefined {
+  const part = context?.appPageShellPart;
+  return part === "document" || part === "rsc" ? part : undefined;
+}
+
+/** The key of the page part a read or write of a path's own shell names. */
+function pagePartRequest(context: Record<string, unknown> | undefined): Request | undefined {
+  const part = readShellPart(context);
+  return part && invocationStorage.getStore()?.capture?.pageParts?.[part];
+}
+
+/**
+ * What the gateway's read of a page part found, for the render's first read
+ * of that part. Later reads read the Store again, as a write's check of what
+ * is stored there must.
+ */
+function takeGatewayRead(
+  context: Record<string, unknown> | undefined,
+): Response | null | undefined {
+  const capture = invocationStorage.getStore()?.capture;
+  const shell = capture?.pageShell;
+  if (!shell || shell.part !== readShellPart(context)) return undefined;
+  capture.pageShell = undefined;
+  return shell.response;
+}
+
+/** What a read says of an entry under a page's key that isn't a shell. */
+function storedPage(): CacheHandlerValue {
+  return {
+    lastModified: Date.now(),
+    value: {
+      kind: "APP_PAGE",
+      html: "",
+      rscData: undefined,
+      headers: undefined,
+      postponed: undefined,
+      status: undefined,
+    },
+  };
 }
 
 function readStringArrayField(
@@ -401,12 +503,35 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
   async get(key: string, context?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     // A regeneration recomputes its target once: a read in another scope of
     // its render, e.g. its generateStaticParams', gets what it recomputed.
-    const regenerationScope = regenerationStorage.getStore();
-    if (regenerationScope?.targetKey === key) return regenerationScope.capturedEntry ?? null;
+    const regeneration = regenerationStorage.getStore();
+    if (regeneration?.targetKey === key) return regeneration.capturedEntry ?? null;
 
-    const request = await cacheRequest(key);
+    // A path's own shell is stored under its page's keys, which the gateway
+    // passes when it dispatches the page; anything else under its data key.
+    const pageRequest = pagePartRequest(context);
+    const request = pageRequest ?? (await cacheRequest(key));
     try {
-      const response = await this.store.fetch(request);
+      // The gateway's read of the dispatch's own part, which the render's
+      // first read of that part takes instead of reading the Store again.
+      const gatewayRead = pageRequest ? takeGatewayRead(context) : undefined;
+      if (gatewayRead === null) return null;
+      const response = gatewayRead ?? (await this.store.fetch(request));
+      if (pageRequest && isResponseStorePageShell(response)) {
+        const capture = invocationStorage.getStore()!.capture!;
+        (capture.pageShellParts ??= new Set()).add(readShellPart(context)!);
+      } else if (pageRequest) {
+        const storeStatus = response.headers.get("X-Workers-Response-Store");
+        // A page stored under the key, its notFound() included, which the
+        // render keeps.
+        if (
+          (response.status >= 200 && response.status < 400) ||
+          ((response.status === 401 || response.status === 403 || response.status === 404) &&
+            (storeStatus === "BLOB-FRESH" || storeStatus === "BLOB-STALE"))
+        ) {
+          void response.body?.cancel().catch(() => {});
+          return storedPage();
+        }
+      }
       if (!response.ok) {
         void response.body?.cancel().catch(() => {});
         if (
@@ -458,7 +583,8 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
           : undefined;
       const entry = deserialize(await body);
       if (!entry) {
-        await this.store.purge({ pathPrefixes: [new URL(request.url).pathname] });
+        // A page's key is its path's, which prefixes others.
+        if (!pageRequest) await this.store.purge({ pathPrefixes: [new URL(request.url).pathname] });
         return null;
       }
 
@@ -525,6 +651,11 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
       ) {
         cacheState = "stale";
       }
+      // Regenerating one part of a path's own shell regenerates the shell, as
+      // Next.js regenerates its one entry, so its other part reads as stale.
+      if (regeneration?.targetsOwnShell && readShellPart(context) && cacheState !== "expired") {
+        cacheState = "stale";
+      }
       const value: CacheHandlerValue = {
         lastModified: entry.lastModified,
         value: entry.value,
@@ -546,12 +677,17 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
       }
       return value;
     } catch (error) {
+      // A page may be stored under a page's key, which a shell mustn't replace,
+      // so that read fails rather than missing.
       console.error(
         JSON.stringify({
-          message: "Vinext response-store data lookup failed; treating as a cache miss",
+          message: pageRequest
+            ? "Vinext response-store data lookup failed"
+            : "Vinext response-store data lookup failed; treating as a cache miss",
           error: error instanceof Error ? error.message : String(error),
         }),
       );
+      if (pageRequest) throw error;
       return null;
     }
   }
@@ -604,6 +740,9 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
     }
 
     const invocation = invocationStorage.getStore();
+    const pageRequest = pagePartRequest(context);
+    const shellPart = readShellPart(context);
+    const pageParts = invocation?.capture?.pageParts;
     const cacheFunctionInvocation = context?.cacheFunctionInvocation;
     const revalidator =
       cacheFunctionInvocation &&
@@ -619,10 +758,16 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
               id: DATA_REVALIDATOR_ID,
               // The data cache holds App pages only as shells. A replay of a
               // shell renders as one; a replay of any other entry renders the
-              // page whole (see the data revalidator).
+              // page whole (see the data revalidator). A replay of a render
+              // that stored a path's own shell under its page's keys stores
+              // it there too.
               args:
-                value?.kind === "APP_PAGE"
-                  ? [key, SHELL_REPLAY, invocation.serialized]
+                value?.kind === "APP_PAGE" || pageParts || shellPart
+                  ? [
+                      key,
+                      serializeReplay(value?.kind === "APP_PAGE", pageParts, shellPart !== undefined),
+                      invocation.serialized,
+                    ]
                   : [key, invocation.serialized],
             }
           : undefined;
@@ -644,6 +789,7 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
           "Cache-Control": cachePolicy(revalidate, expire),
           ...(tagHeader ? { "Cache-Tag": tagHeader } : {}),
           "Content-Type": "application/json",
+          ...(pageRequest ? { [PAGE_SHELL_HEADER]: "1" } : {}),
           ...(revalidator ? { [REPLAYABLE_HEADER]: "1" } : {}),
         },
       },
@@ -682,7 +828,7 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
         : missRevision !== undefined
           ? { revision: missRevision }
           : undefined;
-    await this.store.put(await cacheRequest(key), response, {
+    await this.store.put(pageRequest ?? (await cacheRequest(key)), response, {
       ...(revalidator ? { revalidator } : {}),
       // A read that finds a page-replay entry expired must not wait for the replay: a page
       // reading two such entries would replay itself for each in turn (A -> B -> A). The
@@ -692,7 +838,10 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
         ? { expiryBehavior: "miss" as const }
         : {}),
       coalesce: true,
-      purgeExisting: true,
+      // As the gateway stores a page's other part, the RSC part of a path's
+      // own shell doesn't purge its edge copy, which keeps an earlier shell's
+      // values until its own policy ends.
+      purgeExisting: !(pageRequest && shellPart === "rsc"),
       ...(replaces
         ? {
             replacesRevision: replaces.revision,

@@ -1751,6 +1751,10 @@ describe("Cloudflare Workers Response Store adapter", () => {
     assert.equal(purge.status, 200, await purge.text());
     const miss = await request(pathname, { headers: conditional });
     assert.equal(miss.headers.get("x-vinext-cache"), "MISS");
+    // Next.js stores the page before it sends it, so its MISS answers the
+    // request's validator too.
+    assert.equal(miss.status, 304);
+    assert.equal(miss.headers.get("etag"), etag);
     await miss.arrayBuffer();
     await waitForResponseEntries(pathname, 1);
     const restored = await request(pathname, { headers: conditional });

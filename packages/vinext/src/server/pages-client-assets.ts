@@ -7,6 +7,12 @@ export type PagesClientAssets = {
   appBootstrapPreinitModules?: string[];
   appBootstrapPreloadModules?: string[];
   appRouteManifestModule?: string;
+  /**
+   * Subresource Integrity hash (`experimental.sri`) of the App Router bootstrap
+   * module, the chunks it statically imports and the RouteManifest chunk, by
+   * URL. Production only, as in Next.js.
+   */
+  integrity?: Record<string, string>;
   /** What each App Router client reference loads in the browser, by URL. */
   appClientReferenceChunks?: ClientReferenceChunks;
   ssrManifest?: Record<string, string[]>;

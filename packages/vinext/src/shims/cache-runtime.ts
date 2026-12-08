@@ -642,7 +642,14 @@ function findCacheInvocation(
 }
 
 type CacheInvocationLeader = {
-  /** Share what the invocation produced, or null when it produced nothing storable. */
+  /**
+   * Hand the collected entry to the calls that joined, or join later, before
+   * the invocation's handler writes settle. It stays registered as pending
+   * until `resolve`, so a later call still joins instead of reading a handler
+   * the write hasn't reached yet.
+   */
+  share(entry: SharedCacheInvocationEntry): void;
+  /** Settle the invocation with what it produced, or null when nothing is storable. */
   resolve(entry: SharedCacheInvocationEntry | null): void;
   reject(error: unknown): void;
 };
@@ -668,13 +675,29 @@ function registerCacheInvocationLeader(
   const release = () => {
     if (state.pending.get(key) === pending) state.pending.delete(key);
   };
+  // Set once `share` handed joiners an entry: the invocation's outcome is then
+  // that entry, whatever its writes do afterwards.
+  let shared: SharedCacheInvocationEntry | undefined;
   return {
-    resolve(entry) {
-      release();
-      if (entry && retain) state.completed.set(key, entry);
+    share(entry) {
+      if (shared) return;
+      shared = entry;
       resolvePending(entry);
     },
+    resolve(entry) {
+      release();
+      const settled = shared ?? entry;
+      if (settled && retain) state.completed.set(key, settled);
+      resolvePending(settled);
+    },
     reject(error) {
+      // A failure after the entry was shared (nothing past collection throws
+      // today) leaves the shared entry with the joiners that already have it,
+      // but nothing for a later call to reuse.
+      if (shared) {
+        release();
+        return;
+      }
       // Nothing awaits the pending promise unless a concurrent call joined it;
       // the leader rethrows the failure into its own caller.
       pending.catch(() => {});
@@ -1417,6 +1440,34 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           // Serialization ran while the cache ALS was active so lazy Server
           // Component work is reflected in `ctx` before selecting the final key.
           if (collectedResult?.cacheEntry) {
+            const serialized = collectedResult.cacheEntry;
+            if (propagate) {
+              const entryCacheControl = {
+                revalidate: revalidateSeconds,
+                expire: effectiveLife.expire,
+                stale: effectiveLife.stale,
+              };
+              collectUseCacheResumeDataCacheEntry(coarseCacheKey, {
+                body: serialized.body,
+                cacheControl: entryCacheControl,
+                tags: ctx.tags,
+                timestamp,
+              });
+              sharedEntry = {
+                body: serialized.body,
+                tags: [...ctx.tags],
+                cacheControl: entryCacheControl,
+                timestamp,
+                rootParamNames,
+              };
+              // Like Next.js (vercel/next.js d0df62e), the calls that joined
+              // this invocation get its tags, lifetime and root params as soon
+              // as collection completes, not once the handler writes below
+              // settle: a joined inner cache's metadata reaches every outer
+              // scope that shares it even while a slow (remote) write, or the
+              // root-param redirect write, is still pending (issue #3321).
+              leader?.share(sharedEntry);
+            }
             try {
               let cacheFunctionInvocation: VinextCacheFunctionInvocation | undefined;
               if (options.serverReferenceId && options.encodeInvocation) {
@@ -1435,27 +1486,6 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                 } catch {
                   // Some request-local values cannot be replayed after this render.
                 }
-              }
-              const serialized = collectedResult.cacheEntry;
-              if (propagate) {
-                const entryCacheControl = {
-                  revalidate: revalidateSeconds,
-                  expire: effectiveLife.expire,
-                  stale: effectiveLife.stale,
-                };
-                collectUseCacheResumeDataCacheEntry(coarseCacheKey, {
-                  body: serialized.body,
-                  cacheControl: entryCacheControl,
-                  tags: ctx.tags,
-                  timestamp,
-                });
-                sharedEntry = {
-                  body: serialized.body,
-                  tags: [...ctx.tags],
-                  cacheControl: entryCacheControl,
-                  timestamp,
-                  rootParamNames,
-                };
               }
               const cacheValue = {
                 kind: "FETCH",

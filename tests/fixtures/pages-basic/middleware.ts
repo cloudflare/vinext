@@ -456,6 +456,19 @@ export function middleware(request: NextRequest) {
     return NextResponse.next({ request: { headers } });
   }
 
+  // Used by Vitest: a 404's subresource check reads the request headers as
+  // middleware left them.
+  if (url.pathname === "/subresource-404/mw-add-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.set("sec-fetch-dest", "image");
+    return NextResponse.next({ request: { headers } });
+  }
+  if (url.pathname === "/subresource-404/mw-delete-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.delete("sec-fetch-dest");
+    return NextResponse.next({ request: { headers } });
+  }
+
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);
     headers.delete("authorization");

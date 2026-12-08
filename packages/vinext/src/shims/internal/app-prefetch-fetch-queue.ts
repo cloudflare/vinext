@@ -5,7 +5,26 @@ import { checkOfflineError, getOffline, subscribeToOnline } from "./offline.js";
 const APP_PREFETCH_FETCH_SLOT_RELEASE_KEY = Symbol.for("vinext.appPrefetchFetchSlotRelease");
 
 const MAX_DEFAULT_APP_PREFETCH_REQUESTS = 4;
+/**
+ * The most recently hovered link may exceed the default limit, so a hover
+ * always has bandwidth for a new request (hasNetworkBandwidth in Next.js's
+ * client/components/segment-cache/scheduler.ts). In-flight requests aren't
+ * aborted, so links hovered in quick succession can still use it up.
+ */
+const MAX_INTENT_APP_PREFETCH_REQUESTS = 12;
+/** Requests waiting for a slot, of both priorities; see `takeNextQueuedAppPrefetch`. */
 const defaultAppPrefetchQueue: Array<() => void> = [];
+/**
+ * Each queued request's place in the queue, as Next.js's prefetch scheduler
+ * orders its tasks (compareQueuePriority in scheduler.ts): the most recently
+ * hovered link's first, then the highest sort ID, i.e. the most recently
+ * scheduled or rescheduled.
+ */
+type AppPrefetchQueueOrder = { intent: boolean; sortId: number };
+const appPrefetchQueueOrders = new WeakMap<() => void, AppPrefetchQueueOrder>();
+let appPrefetchSortIdCounter = 0;
+/** Only one queued request keeps the hover priority: the latest hovered link's. */
+let mostRecentIntentRunner: (() => void) | null = null;
 type AppPrefetchFetchControl = {
   cancel: () => void;
   cancelQueued?: () => void;
@@ -137,6 +156,77 @@ export function runAfterAppPrefetchRevalidationCooldown<T>(send: () => T | Promi
   }
 }
 
+/**
+ * A new sort ID, higher than every one before it. A caller that schedules
+ * several prefetches at once, e.g. the links that entered the viewport in one
+ * IntersectionObserver callback, can take IDs up front to order them.
+ */
+export function allocateAppPrefetchSortId(): number {
+  appPrefetchSortIdCounter += 1;
+  return appPrefetchSortIdCounter;
+}
+
+/**
+ * Give a queued request the hover priority, and move the previously hovered
+ * link's request back to the default priority. It keeps its sort ID, so it
+ * still runs ahead of the requests scheduled before its hover
+ * (trackMostRecentlyHoveredLink in Next.js's scheduler.ts).
+ */
+function markMostRecentIntent(runner: () => void, order: AppPrefetchQueueOrder): void {
+  if (mostRecentIntentRunner !== null && mostRecentIntentRunner !== runner) {
+    const previous = appPrefetchQueueOrders.get(mostRecentIntentRunner);
+    if (previous) previous.intent = false;
+  }
+  mostRecentIntentRunner = runner;
+  order.intent = true;
+}
+
+/**
+ * Take the queued request that runs next, if it has bandwidth. Only the first
+ * in order is considered: when it has none, a later one at the same or a lower
+ * priority has none either.
+ */
+function takeNextQueuedAppPrefetch(): (() => void) | undefined {
+  let bestIndex = -1;
+  let best: AppPrefetchQueueOrder | undefined;
+  for (let index = 0; index < defaultAppPrefetchQueue.length; index += 1) {
+    const order = appPrefetchQueueOrders.get(defaultAppPrefetchQueue[index]!);
+    if (order === undefined) continue;
+    if (
+      best === undefined ||
+      (order.intent && !best.intent) ||
+      (order.intent === best.intent && order.sortId > best.sortId)
+    ) {
+      best = order;
+      bestIndex = index;
+    }
+  }
+  if (best === undefined) return undefined;
+  const limit = best.intent ? MAX_INTENT_APP_PREFETCH_REQUESTS : MAX_DEFAULT_APP_PREFETCH_REQUESTS;
+  if (activeDefaultAppPrefetchRequests >= limit) return undefined;
+  return defaultAppPrefetchQueue.splice(bestIndex, 1)[0];
+}
+
+/**
+ * Move a still-queued request ahead of the others at its priority, as if it
+ * were scheduled now, and give a "high" one the hover priority. Ported from
+ * bumpPrefetchTask in Next.js's scheduler.ts, which a Link's hover calls on
+ * its viewport prefetch. No-op once the request has started.
+ */
+export function bumpAppPrefetchFetch(
+  promise: Promise<Response> | undefined,
+  priority: "low" | "high",
+  sortId: number = allocateAppPrefetchSortId(),
+): void {
+  const runner = promise && appPrefetchFetchControls.get(promise)?.runner;
+  if (runner === undefined || !defaultAppPrefetchQueue.includes(runner)) return;
+  const order = appPrefetchQueueOrders.get(runner);
+  if (order === undefined) return;
+  order.sortId = Math.max(order.sortId, sortId);
+  if (priority === "high") markMostRecentIntent(runner, order);
+  scheduleDefaultAppPrefetchDrain();
+}
+
 let resumesWhenOnline = false;
 
 function drainDefaultAppPrefetchQueue(): void {
@@ -152,11 +242,8 @@ function drainDefaultAppPrefetchQueue(): void {
     }
     return;
   }
-  while (
-    revalidationCooldownTimer === null &&
-    activeDefaultAppPrefetchRequests < MAX_DEFAULT_APP_PREFETCH_REQUESTS
-  ) {
-    const run = defaultAppPrefetchQueue.shift();
+  while (revalidationCooldownTimer === null) {
+    const run = takeNextQueuedAppPrefetch();
     if (!run) return;
     activeDefaultAppPrefetchRequests += 1;
     run();
@@ -182,9 +269,16 @@ export function releaseAppPrefetchFetchSlot(response: Response): void {
 }
 
 /**
- * Low-priority App Router prefetches share a small request queue. The consumer
- * must either snapshot the returned Response with snapshotRscResponse() or call
- * releaseAppPrefetchFetchSlot() when it drops the response without consuming it.
+ * App Router prefetches share a small request queue, ordered like Next.js's
+ * prefetch scheduler. The consumer must either snapshot the returned Response
+ * with snapshotRscResponse() or call releaseAppPrefetchFetchSlot() when it
+ * drops the response without consuming it.
+ *
+ * A "high" request is a hovered link's: it takes the hover priority and the
+ * larger hover bandwidth, and starts at once when that has room. A "low" one
+ * waits for one of the default slots. Among queued requests of a priority, the
+ * one with the highest `sortId` runs first; by default each request gets a new
+ * one, so the most recently scheduled runs first.
  *
  * `isWanted` is checked when a queued request reaches a free slot. Returning
  * false drops it without fetching, like a cancelled Next.js prefetch task. A
@@ -194,35 +288,11 @@ export function scheduleAppPrefetchFetch(
   fetcher: (signal: AbortSignal) => Promise<Response>,
   priority: "low" | "high",
   isWanted?: () => boolean,
+  sortId: number = allocateAppPrefetchSortId(),
 ): Promise<Response> {
   const controller = new AbortController();
   if (priority === "high" && revalidationCooldownTimer !== null) {
     return scheduleCooldownHighPriorityFetch(fetcher, controller, isWanted);
-  }
-  if (priority === "high") {
-    const promise = fetcher(controller.signal);
-    const control = { cancel: () => controller.abort() };
-    appPrefetchFetchControls.set(promise, control);
-    void promise.then(
-      (response) => {
-        // Keep cancellation live while the response body streams. The
-        // consumer releases this after snapshotting (or when dropping a
-        // non-success response), matching the low-priority lifecycle below.
-        (response as Response & Record<symbol, (() => void) | undefined>)[
-          APP_PREFETCH_FETCH_SLOT_RELEASE_KEY
-        ] = () => appPrefetchFetchControls.delete(promise);
-      },
-      (error: unknown) => {
-        appPrefetchFetchControls.delete(promise);
-        // A network error enters the offline state, as every failed prefetch
-        // does in Next.js (segment-cache/cache.ts); the rejection still drops
-        // this one's cache entry.
-        if (process.env.__NEXT_USE_OFFLINE && !controller.signal.aborted) {
-          checkOfflineError(error);
-        }
-      },
-    );
-    return promise;
   }
 
   let runner!: (promoted?: boolean) => void;
@@ -257,8 +327,8 @@ export function scheduleAppPrefetchFetch(
             resolve(response);
           },
           (error: unknown) => {
-            // A prefetch that lost the network goes back to the head of the
-            // queue, still pending, and is sent again when the connection
+            // A prefetch that lost the network goes back to the queue in its
+            // place (its order is kept), still pending, and is sent again when the connection
             // returns, unless it is no longer wanted by then. In Next.js the
             // failed entry is stale at once, so its task fetches it again once
             // the scheduler is pinged on reconnect.
@@ -298,6 +368,8 @@ export function scheduleAppPrefetchFetch(
     controller.abort();
     rejectPromise(controller.signal.reason);
   };
+  const order: AppPrefetchQueueOrder = { intent: false, sortId };
+  appPrefetchQueueOrders.set(runner, order);
   defaultAppPrefetchQueue.push(runner);
   appPrefetchFetchControls.set(promise, {
     runner,
@@ -307,6 +379,20 @@ export function scheduleAppPrefetchFetch(
       else cancelQueued();
     },
   });
+  if (priority === "high") {
+    markMostRecentIntent(runner, order);
+    // A hover's request starts in the same task when the hover bandwidth has
+    // room, as before any queued request; it was wanted a moment ago.
+    if (
+      activeDefaultAppPrefetchRequests < MAX_INTENT_APP_PREFETCH_REQUESTS &&
+      !(process.env.__NEXT_USE_OFFLINE && getOffline() !== null)
+    ) {
+      defaultAppPrefetchQueue.splice(defaultAppPrefetchQueue.indexOf(runner), 1);
+      activeDefaultAppPrefetchRequests += 1;
+      runner(true);
+      return promise;
+    }
+  }
   scheduleDefaultAppPrefetchDrain();
   return promise;
 }

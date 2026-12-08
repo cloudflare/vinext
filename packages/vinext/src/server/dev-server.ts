@@ -10,6 +10,7 @@ import type { NextI18nConfig } from "../config/next-config.js";
 import { NEXTJS_CACHE_HEADER, NEXTJS_DEPLOYMENT_ID_HEADER } from "./headers.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
 import { DEV_DOCUMENT_CACHE_CONTROL } from "./cache-control.js";
+import { isNonHtmlSubresourceRequest } from "./non-html-sec-fetch-dest.js";
 import {
   PRERENDER_REVALIDATE_HEADER,
   PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
@@ -912,6 +913,21 @@ export function createSSRHandler(
       : matchRoute(localeStrippedUrl, routes);
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
+      if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+        res.removeHeader("content-encoding");
+        res.removeHeader("content-length");
+        res.removeHeader("transfer-encoding");
+        res.writeHead(404, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+        });
+        res.end(req.method === "HEAD" ? undefined : "Not Found");
+        return;
+      }
       if (isDataReq) {
         // A JSON 404 makes the client router hard-navigate. As in Next.js
         // router-server.ts, a middleware app's miss also names the requested
@@ -2382,6 +2398,9 @@ async function renderErrorPage(
           assetHeadHTML,
           scripts: errorScripts,
           scriptLoader,
+          // Like the page render: `ctx.defaultGetInitialProps()` gives the
+          // styled-jsx styles the request nonce (Next.js render.tsx).
+          scriptNonce,
           DocumentComponent,
           statusCode,
           documentContext: {
@@ -2418,7 +2437,18 @@ async function renderErrorPage(
             : undefined,
         });
       } else {
-        const bodyHtml = await tracePagesDocument(errorPage, () => renderToStringAsync(element));
+        // Next.js renders error pages through the same per-render styled-jsx
+        // registry as pages (render.tsx), so a custom 404's `<style jsx>`
+        // rules reach <head>. Loaded through the module runner, like the
+        // compiled `styled-jsx/style` imports of the error page.
+        const styledJsx = createPagesStyledJsxRegistry(
+          (await runner.import(STYLED_JSX_RUNTIME_ID)) as PagesStyledJsxRuntime | undefined,
+        );
+        const bodyHtml = await tracePagesDocument(errorPage, () =>
+          renderToStringAsync(styledJsx.wrap(element) as React.ReactElement),
+        );
+        // Same nonce as the page render's Document `styles`.
+        const styledJsxHTML = styledJsx.takeStylesHTML({ nonce: scriptNonce });
         // The body rendered whole, so every next/script beforeInteractive
         // script is known before the head is built.
         const beforeInteractive = renderPagesBeforeInteractiveScripts(
@@ -2446,6 +2476,7 @@ async function renderErrorPage(
   ${protectAssetTags(beforeInteractive.head)}
   ${assetHeadHTML}
   ${traceMetaHTML}
+  ${styledJsxHTML}
 </head>
 <body>
   <div id="__next">${protectAssetTags(bodyHtml)}</div>

@@ -1544,6 +1544,63 @@ describe("Pages Router integration", () => {
     expect(JSON.parse(nextDataMatch![1]).buildId).toBe("test-build-id");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    // `script` is left out: Vite's dev transform middleware answers it first.
+    for (const dest of ["image", "font", "manifest", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the custom 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/nonexistent`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+
+    // Next.js checks before its `_next/data` miss response, so a data miss
+    // gets the same 404, while a fetch() of it keeps the JSON miss.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const dataUrl = `${baseUrl}/_next/data/${buildId}/subresource-404/missing.json`;
+    const dataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "image" } });
+    expect(dataMiss.status).toBe(404);
+    expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await dataMiss.text()).toBe("Not Found");
+    const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
+    expect(await fetchedDataMiss.text()).toBe("{}");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   // Ported from Next.js: test/integration/404-page/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/integration/404-page/test/index.test.ts
   it("answers a direct /404 request with 404 in dev", async () => {
@@ -9939,6 +9996,62 @@ describe("Production server middleware (Pages Router)", () => {
     // Ensure encoded variants like /%2Evite/ are also blocked
     const res = await fetch(`${prodUrl}/%2Evite/ssr-manifest.json`);
     expect(res.status).toBe(404);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${prodUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the custom 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${prodUrl}/nonexistent`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${prodUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${prodUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+
+    // Next.js checks before its `_next/data` miss response, so a data miss
+    // gets the same 404, while a fetch() of it keeps the JSON miss.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const dataUrl = `${prodUrl}/_next/data/${buildId}/subresource-404/missing.json`;
+    const dataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "image" } });
+    expect(dataMiss.status).toBe(404);
+    expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await dataMiss.text()).toBe("Not Found");
+    const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
+    expect(await fetchedDataMiss.text()).toBe("{}");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${prodUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
   });
 
   // Next.js has no `.html` route aliases: `/about.html` is its own path.

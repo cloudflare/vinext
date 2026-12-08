@@ -306,12 +306,12 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
   });
 
   it.each([
-    ["missing", null, 503],
-    ["different", "previous-stage", 503],
-    ["matching", "current-stage", 200],
+    ["missing", null, "rendered by the gateway"],
+    ["different", "previous-stage", "rendered by the gateway"],
+    ["matching", "current-stage", "response-stage body"],
   ] as const)(
     "%s named-stage identity is validated before the request stage stamps its own identity",
-    async (_label, responseStageIdentity, expectedStatus) => {
+    async (_label, responseStageIdentity, expectedBody) => {
       vi.stubEnv("__VINEXT_RSC_BUILD_IDENTITY", "current-stage");
       const binding = vi.fn(() => ({
         fetch() {
@@ -323,6 +323,7 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
           });
         },
       }));
+      stages.response.mockResolvedValue(new Response("rendered by the gateway"));
       stages.request.mockImplementation(async (request, _env, _ctx, dispatch) => {
         const response = await dispatch(request, { kind: "app-page" }, { cache: "shared" });
         const headers = new Headers(response.headers);
@@ -338,16 +339,83 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
         { exports: { VinextCachedResponse: binding } },
       );
 
-      expect(response.status).toBe(expectedStatus);
+      const fellBack = expectedBody === "rendered by the gateway";
+      expect(response.status).toBe(200);
       expect(response.headers.get(VINEXT_CDN_BUILD_ID_HEADER)).toBe("current-stage");
+      // A gateway render never went through the shared stage, so it carries
+      // no shared browser policy.
       expect(response.headers.get("Cache-Control")).toBe(
-        expectedStatus === 503 ? "no-store" : "private, max-age=0, must-revalidate",
+        fellBack ? null : "private, max-age=0, must-revalidate",
       );
-      await expect(response.text()).resolves.toBe(
-        expectedStatus === 503 ? "" : "response-stage body",
-      );
+      await expect(response.text()).resolves.toBe(expectedBody);
+      if (fellBack) {
+        expect(stages.response).toHaveBeenCalledOnce();
+        expect(stages.response.mock.calls[0]![5]).toEqual({ cache: "bypass" });
+      } else {
+        expect(stages.response).not.toHaveBeenCalled();
+      }
     },
   );
+
+  it("renders in the gateway when a rollout routes the loopback to another version (#3623)", async () => {
+    // Next.js has no equivalent: the loopback between named Worker
+    // entrypoints is Cloudflare-specific. During a single-version rollout the
+    // other version's cached stage answers an empty 503 for a mismatched
+    // expected identity; the visitor must still get the page.
+    vi.stubEnv("__VINEXT_RSC_BUILD_IDENTITY", "current-stage");
+    const binding = vi.fn(() => ({
+      fetch() {
+        return new Response(null, {
+          status: 503,
+          headers: { "Cache-Control": "no-store", [VINEXT_CDN_BUILD_ID_HEADER]: "next-stage" },
+        });
+      },
+    }));
+    stages.request.mockImplementation((request, _env, _ctx, dispatch) =>
+      dispatch(request, { kind: "app-route" }, { cache: "shared" }),
+    );
+    stages.response.mockResolvedValue(Response.json({ session: null }));
+
+    const response = await worker.fetch(
+      new Request("https://example.com/api/auth/get-session"),
+      {},
+      { exports: { VinextCachedResponse: binding } },
+    );
+
+    expect(binding).toHaveBeenCalledOnce();
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ session: null });
+    expect(response.headers.get(VINEXT_CDN_BUILD_ID_HEADER)).toBe("current-stage");
+    expect(stages.response.mock.calls[0]![3]).toEqual({ kind: "app-route" });
+    expect(stages.response.mock.calls[0]![5]).toEqual({ cache: "bypass" });
+  });
+
+  it("keeps a warm-up on a mismatched loopback retryable instead of rendering", async () => {
+    vi.stubEnv("__VINEXT_RSC_BUILD_IDENTITY", "current-stage");
+    const binding = vi.fn(() => ({
+      fetch() {
+        return new Response(null, {
+          status: 503,
+          headers: { [VINEXT_CDN_BUILD_ID_HEADER]: "next-stage" },
+        });
+      },
+    }));
+    stages.request.mockImplementation((request, _env, _ctx, dispatch) =>
+      dispatch(request, { kind: "app-page" }, { cache: "shared" }),
+    );
+
+    const response = await worker.fetch(
+      new Request("https://example.com/page", {
+        headers: { "user-agent": "vinext-cloudflare-cdn-warm" },
+      }),
+      {},
+      { exports: { VinextCachedResponse: binding } },
+    );
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(stages.response).not.toHaveBeenCalled();
+  });
 
   it("cancels a response from a mismatched named stage", async () => {
     vi.stubEnv("__VINEXT_RSC_BUILD_IDENTITY", "current-stage");
@@ -362,6 +430,7 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
     stages.request.mockImplementation((request, _env, _ctx, dispatch) =>
       dispatch(request, { kind: "app-page" }, { cache: "shared" }),
     );
+    stages.response.mockResolvedValue(new Response("rendered by current-stage"));
 
     const response = await worker.fetch(
       new Request("https://example.com/page"),
@@ -369,11 +438,11 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
       { exports: { VinextCachedResponse: binding } },
     );
 
-    expect(response.status).toBe(503);
+    await expect(response.text()).resolves.toBe("rendered by current-stage");
     await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
   });
 
-  it("makes a pre-fix named stage fail before render or Workers Cache admission", async () => {
+  it("keeps a pre-fix named stage's answer out of the render and Workers Cache admission", async () => {
     // No Next.js test port applies: propagation between named Worker
     // entrypoints and Workers Cache admission is Cloudflare-specific.
     vi.stubEnv("__VINEXT_RSC_BUILD_IDENTITY", "current-stage");
@@ -418,19 +487,23 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
     });
     const context = { exports: { VinextCachedResponse: binding } };
 
+    // The gateway renders the page itself (#3623), but nothing reaches the
+    // other version's cache and the edge policy stays private.
     const first = await worker.fetch(new Request("https://example.com/page"), {}, context);
-    expect(first.status).toBe(503);
-    expect(first.headers.get("Cache-Control")).toBe("no-store");
+    expect(first.status).toBe(200);
+    await expect(first.text()).resolves.toBe("rendered by current-stage");
+    expect(first.headers.get("Cloudflare-CDN-Cache-Control")).toBeNull();
     expect(cachedResponses).toHaveProperty("size", 0);
     expect(coldResponseMetadata).toEqual([
       { edgeCacheControl: null, identity: "previous-stage", status: 400 },
     ]);
-    expect(renderedBy).toEqual([]);
+    expect(renderedBy).toEqual(["current-stage"]);
+    expect(stages.response.mock.calls[0]![5]).toEqual({ cache: "bypass" });
 
     const retry = await worker.fetch(new Request("https://example.com/page"), {}, context);
     expect(retry.status).toBe(200);
     await expect(retry.text()).resolves.toBe("rendered by current-stage");
-    expect(renderedBy).toEqual(["current-stage"]);
+    expect(renderedBy).toEqual(["current-stage", "current-stage"]);
     expect(cachedResponses).toHaveProperty("size", 1);
     expect(coldResponseMetadata).toEqual([
       { edgeCacheControl: null, identity: "previous-stage", status: 400 },
@@ -444,7 +517,7 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
     const hit = await worker.fetch(new Request("https://example.com/page"), {}, context);
     expect(hit.status).toBe(200);
     await expect(hit.text()).resolves.toBe("rendered by current-stage");
-    expect(renderedBy).toEqual(["current-stage"]);
+    expect(renderedBy).toEqual(["current-stage", "current-stage"]);
     expect(coldDispatch).toBe(2);
   });
 
@@ -878,6 +951,48 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
       /^https:\/\/example\.com\/render\?__vinext_cache_key=[0-9a-f]{64}$/,
     );
     expect(stages.response).not.toHaveBeenCalled();
+  });
+
+  it("keeps the validators a custom worker entry sets on a streamed shared response (#2947)", async () => {
+    // Next.js has no worker entry: this locks in that vinext hands a custom
+    // entry its response and never touches what the entry returns.
+    const chunks = ["<html>", "streamed", "</html>"];
+    const binding = vi.fn(() => ({
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+              controller.close();
+            },
+          }),
+          { headers: { "Content-Type": "text/html", "CF-Cache-Status": "MISS" } },
+        ),
+    }));
+    stages.request.mockImplementation((request, _env, _ctx, dispatch) =>
+      dispatch(request, { kind: "app-page" }, { cache: "shared" }),
+    );
+    const customEntry = {
+      async fetch(request: Request, env: unknown, ctx: Parameters<typeof worker.fetch>[2]) {
+        const response = await worker.fetch(request, env, ctx);
+        const bytes = await response.arrayBuffer();
+        const headers = new Headers(response.headers);
+        headers.set("ETag", 'W/"custom-entry"');
+        headers.set("Content-Length", String(bytes.byteLength));
+        return new Response(bytes, { status: 200, statusText: response.statusText, headers });
+      },
+    };
+
+    const response = await customEntry.fetch(
+      new Request("https://example.com/en"),
+      {},
+      { exports: { VinextCachedResponse: binding } },
+    );
+
+    expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(response.headers.get("ETag")).toBe('W/"custom-entry"');
+    expect(response.headers.get("Content-Length")).toBe(String(chunks.join("").length));
+    await expect(response.text()).resolves.toBe(chunks.join(""));
   });
 
   it("returns redirects from shared dispatch instead of following them", async () => {
@@ -1796,6 +1911,49 @@ describe("Cloudflare CDN multi-stage Worker facade", () => {
     expect(response.headers.get("Cache-Tag")).toBeNull();
     expect(response.headers.get("Vary")).toBe("RSC, Accept-Language");
     await expect(response.text()).resolves.toBe("variant");
+  });
+
+  it("retains tagged responses that vary by the host the cache-facing URL keys (#3318)", async () => {
+    // Next.js has no Workers Cache: the Vary/Cache-Tag interaction is
+    // Cloudflare-specific. Multi-tenant Workers partition by host this way.
+    stages.response.mockResolvedValue(
+      new Response("tenant page", {
+        headers: {
+          "CDN-Cache-Control": "public, max-age=300",
+          "Cache-Tag": "tenant-tag",
+          Vary: `${VINEXT_RSC_VARY_HEADER}, Host`,
+        },
+      }),
+    );
+
+    const response = await createEntrypoint(responseStageInvocation({ kind: "app-page" })).fetch(
+      new Request("https://tenant-a.example/page"),
+    );
+
+    expect(response.headers.get("Cache-Control")).not.toBe("no-store");
+    expect(response.headers.get("CDN-Cache-Control")).toBe("public, max-age=300");
+    expect(response.headers.get("Cache-Tag")).toBe("tenant-tag");
+  });
+
+  it("warns once when a custom Vary keeps a tagged response out of Workers Cache (#3318)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const tagged = () =>
+      new Response("variant", {
+        headers: { "Cache-Tag": "variant-tag", Vary: "X-Tenant-Plan" },
+      });
+    stages.response.mockResolvedValueOnce(tagged()).mockResolvedValueOnce(tagged());
+
+    for (let i = 0; i < 2; i++) {
+      const response = await createEntrypoint(responseStageInvocation({ kind: "app-page" })).fetch(
+        new Request("https://example.com/page"),
+      );
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+    }
+
+    const varyWarnings = warn.mock.calls.filter(([message]) =>
+      String(message).includes('"x-tenant-plan"'),
+    );
+    expect(varyWarnings).toHaveLength(1);
   });
 
   it("retains tagged responses with framework-owned RSC variance", async () => {

@@ -216,6 +216,15 @@ function prependUtf8(html: string, stream: ReadableStream<Uint8Array>): Readable
   });
 }
 
+/**
+ * `integrity` attribute for a bootstrap chunk URL when `experimental.sri`
+ * recorded a hash for it at build time (production only, as in Next.js).
+ */
+function createIntegrityAttribute(url: string): string {
+  const integrity = pagesClientAssets.integrity?.[url];
+  return integrity ? ` integrity="${escapeHtmlAttr(integrity)}"` : "";
+}
+
 function buildBootstrapModuleScript(
   bootstrapModuleUrl?: string,
   nonce?: string,
@@ -230,7 +239,7 @@ function buildBootstrapModuleScript(
   return (
     `<script type="module"${createNonceAttribute(nonce)} src="` +
     escapeHtmlAttr(bootstrapModuleUrl) +
-    `"${crossOriginAttribute} id="_R_" async="" fetchPriority="low"></script>`
+    `"${crossOriginAttribute}${createIntegrityAttribute(bootstrapModuleUrl)} id="_R_" async="" fetchPriority="low"></script>`
   );
 }
 
@@ -404,7 +413,26 @@ function extractBootstrapModuleUrl(bootstrapScriptContent?: string): string | un
 
 function buildModulePreloadHtml(bootstrapModuleUrl?: string, nonce?: string): string {
   if (!bootstrapModuleUrl) return "";
-  return `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(bootstrapModuleUrl)}" crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`;
+  const urls = [bootstrapModuleUrl];
+  // With experimental.sri, the error shell also preloads the chunks the
+  // replaced React render preinitialised, with their hashes: a module's
+  // static imports do not inherit its integrity check, so without these the
+  // browser would fetch them unverified.
+  if (pagesClientAssets.integrity) {
+    urls.push(
+      ...(pagesClientAssets.appBootstrapPreinitModules ?? []),
+      ...(pagesClientAssets.appBootstrapPreloadModules ?? []),
+    );
+    if (pagesClientAssets.appRouteManifestModule) {
+      urls.push(pagesClientAssets.appRouteManifestModule);
+    }
+  }
+  return urls
+    .map(
+      (url) =>
+        `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(url)}"${createIntegrityAttribute(url)} crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`,
+    )
+    .join("");
 }
 
 function buildHeadInjectionHtml(
@@ -720,10 +748,14 @@ export async function handleSsr(
           // already preloads the bootstrap module at low priority.
           for (const moduleUrl of pagesClientAssets.appBootstrapPreinitModules ?? []) {
             // React forwards fetchPriority; its types leave it out.
+            // `integrity` is the experimental.sri hash recorded at build
+            // time, or undefined when the option is off (Next.js's
+            // required-scripts.tsx preinits its root main files the same way).
             preinitModule(moduleUrl, {
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: pagesClientAssets.integrity?.[moduleUrl],
               nonce: options?.scriptNonce,
             } as PreinitModuleOptions);
           }
@@ -735,6 +767,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: pagesClientAssets.integrity?.[moduleUrl],
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -748,6 +781,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: pagesClientAssets.integrity?.[pagesClientAssets.appRouteManifestModule],
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -908,7 +942,13 @@ export async function handleSsr(
           //    `<script type="module" src=…>` tag, so nonce-based CSP
           //    (`script-src 'nonce-…' 'strict-dynamic'`) keeps working.
           bootstrapModules: bootstrapModuleUrl
-            ? [{ src: bootstrapModuleUrl, crossOrigin: assetCrossOrigin }]
+            ? [
+                {
+                  src: bootstrapModuleUrl,
+                  crossOrigin: assetCrossOrigin,
+                  integrity: pagesClientAssets.integrity?.[bootstrapModuleUrl],
+                },
+              ]
             : undefined,
           formState: options?.formState ?? null,
           nonce: options?.scriptNonce,

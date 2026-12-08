@@ -10,12 +10,20 @@
 // hydrateRoot(document, ...) tree — necessary because most of the errors we
 // want to surface are exactly the ones that take that tree down.
 
-import { Fragment, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  Fragment,
+  captureOwnerStack,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import type { InitialDevServerErrorPayload } from "../server/dev-initial-server-error.js";
 import { VINEXT_DEV_ERROR_RECOVERY_EVENT } from "../utils/dev-error-recovery-event.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import { formatConsoleArgs, parseConsoleArgs } from "./dev-console-args.js";
 import {
   type OverlayState,
   type OverlayCodeFrame,
@@ -64,6 +72,69 @@ function rememberReported(error: unknown): void {
 
 function alreadyReported(error: unknown): boolean {
   return !!error && typeof error === "object" && reportedErrors.has(error);
+}
+
+// The console.error in place before the App Router interception below.
+const originalConsoleError = globalThis.console.error;
+function originConsoleError(...args: unknown[]): void {
+  originalConsoleError.apply(globalThis.console, args);
+}
+let consoleErrorIntercepted = false;
+// vite/client prints a `vite:error` payload as
+// console.error(`[vite] Internal Server Error\n${message}\n${stack}`).
+const VITE_ERROR_CONSOLE_ECHO_PREFIX = "[vite] Internal Server Error\n";
+
+/**
+ * Shows each console.error of the App Router in the overlay as a collapsed
+ * "Console Error", as Next.js's dev overlay does.
+ *
+ * React 19 reports an attribute-only hydration mismatch ("A tree hydrated but
+ * some attributes of the server rendered HTML didn't match the client
+ * properties") through console.error alone: it calls neither
+ * onRecoverableError nor onCaughtError, and leaves the attribute unpatched, so
+ * the window listeners and root callbacks never see it. Server logs React
+ * replays in the browser go through the same call, with their own badge.
+ *
+ * Ported from Next.js: packages/next/src/next-devtools/userspace/app/errors/intercept-console-error.ts
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/next-devtools/userspace/app/errors/intercept-console-error.ts
+ */
+export function installConsoleErrorInterception(): void {
+  if (typeof window === "undefined" || consoleErrorIntercepted) return;
+  consoleErrorIntercepted = true;
+  window.console.error = function error(...args: unknown[]) {
+    const { error: replayedError } = parseConsoleArgs(args);
+    // React logs a component error as (error, ...) and a warning as
+    // (format, ...values); a logged Error may also come second, after a label.
+    // https://github.com/facebook/react/blob/d50323eb845c5fde0d720cae888bf35dedd05506/packages/react-reconciler/src/ReactFiberErrorLogger.js#L78
+    const maybeError = replayedError ?? (args[0] instanceof Error ? args[0] : args[1]);
+    // Like Next.js, a navigation signal (notFound(), redirect()) is the
+    // router's control flow, not an error: it's neither shown nor printed.
+    if (isNavigationSignalError(maybeError)) return;
+    // Vite's client prints each `vite:error` payload after notifying its
+    // listeners, and the overlay already shows that payload as a Build Error.
+    const isViteErrorEcho =
+      typeof args[0] === "string" && args[0].startsWith(VITE_ERROR_CONSOLE_ECHO_PREFIX);
+    if (!isViteErrorEcho && !(maybeError instanceof Error && alreadyReported(maybeError))) {
+      // A warning has no Error: its message is what the console prints, the
+      // component diff of a hydration warning included.
+      const consoleError =
+        maybeError instanceof Error ? maybeError : new Error(formatConsoleArgs(args));
+      // The owner stack is only current during the call itself.
+      const ownerStack =
+        typeof captureOwnerStack === "function" ? (captureOwnerStack() ?? undefined) : undefined;
+      // The overlay's own React root may log while rendering, so the report,
+      // which updates that root's store, waits until the call returns, as
+      // Next.js's handleConsoleError does.
+      queueMicrotask(() =>
+        reportDevError(consoleError, {
+          componentStack: ownerStack,
+          expand: false,
+          source: "console",
+        }),
+      );
+    }
+    originConsoleError(...args);
+  };
 }
 
 export function installDevErrorOverlay(): void {
@@ -286,7 +357,7 @@ export function normalizeViteHmrError(payload: ViteHmrErrorPayload): NormalizedV
 
 function reportDevError(
   error: unknown,
-  options: { source: Source; componentStack?: string },
+  options: { source: Source; componentStack?: string; expand?: boolean },
 ): void {
   if (typeof window === "undefined") return;
 
@@ -301,16 +372,19 @@ function reportDevError(
   const stack = error instanceof Error ? error.stack : undefined;
 
   ensureMounted();
-  const id = reportToOverlay({
-    source: options.source,
-    name: error instanceof Error ? error.name : undefined,
-    message,
-    stack,
-    ignoredStackFrames: undefined,
-    projectRoot: undefined,
-    codeFrame: undefined,
-    componentStack: options.componentStack,
-  });
+  const id = reportToOverlay(
+    {
+      source: options.source,
+      name: error instanceof Error ? error.name : undefined,
+      message,
+      stack,
+      ignoredStackFrames: undefined,
+      projectRoot: undefined,
+      codeFrame: undefined,
+      componentStack: options.componentStack,
+    },
+    { expand: options.expand },
+  );
 
   void resolveBrowserStackTrace(stack).then((mappedStackTrace) => {
     if (
@@ -340,9 +414,11 @@ export function devOnCaughtError(
 ): void {
   if (isNavigationSignalError(error)) return;
 
-  console.error(error);
+  // The original console.error: the interception would report these lines
+  // again as console errors.
+  originConsoleError(error);
   if (errorInfo?.componentStack) {
-    console.error("The above error occurred in a React component:\n" + errorInfo.componentStack);
+    originConsoleError("The above error occurred in a React component:\n" + errorInfo.componentStack);
   }
   reportDevError(error, { source: "caught", componentStack: errorInfo?.componentStack });
 }
@@ -358,9 +434,11 @@ export function devOnUncaughtError(
 ): void {
   if (isNavigationSignalError(error)) return;
 
-  console.error(error);
+  // The original console.error: the interception would report these lines
+  // again as console errors.
+  originConsoleError(error);
   if (errorInfo?.componentStack) {
-    console.error("The above error occurred in a React component:\n" + errorInfo.componentStack);
+    originConsoleError("The above error occurred in a React component:\n" + errorInfo.componentStack);
   }
   reportDevError(error, { source: "uncaught", componentStack: errorInfo?.componentStack });
 }
@@ -457,6 +535,7 @@ const SOURCE_LABEL: Record<Source, string> = {
   caught: "Runtime Error",
   "window-error": "Unhandled Script Error",
   unhandledrejection: "Unhandled Promise Rejection",
+  console: "Console Error",
 };
 
 function DevErrorOverlayApp(): React.ReactNode {

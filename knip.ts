@@ -89,6 +89,7 @@ export default {
         "src/server/app-prerender-static-params.ts",
         "src/server/app-route-handler-dispatch.ts",
         "src/server/app-route-module-loader.ts",
+        "src/server/app-route-tree-prefetch.ts",
         "src/server/nitro-public-files.ts",
         "src/server/nitro-public-files-plugin.ts",
         // Client-side instrumentation bundle: loaded as a side-effect module

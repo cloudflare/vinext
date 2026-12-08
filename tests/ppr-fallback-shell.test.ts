@@ -74,6 +74,36 @@ describe("ppr fallback shell cache task tracking", () => {
     expect(state.pendingCacheTasks).toBe(0);
   });
 
+  // #4362 (vercel/next.js#100673): a failing "use cache" read by both a page and
+  // generateMetadata must end both tracked reads, or the shell never reaches
+  // cache-ready and the error document never finishes. vinext tracks a read as
+  // the cache call's promise (not a Flight stream), so a rejection ends it.
+  it("ends every tracked read of a failing cache, the joined one included", async () => {
+    setCacheHandler(new MemoryCacheHandler());
+    const state = createPprFallbackShellState({
+      fallbackParamNames: ["slug"],
+      routePattern: "/:locale/items/:slug",
+    });
+    const failure = new Error("Failed to load item");
+    const getItem = registerCachedFunction(async (_id: string) => {
+      cacheLife("hours");
+      await delay(5);
+      throw failure;
+    }, "ppr-fallback-shell:failing-item");
+
+    await runWithRequestContext(createRequestContext(), () =>
+      runWithPprFallbackShellState(state, async () => {
+        // The page and generateMetadata read the same entry concurrently.
+        const reads = await Promise.allSettled([getItem("1"), getItem("1")]);
+        expect(reads.map((read) => read.status)).toEqual(["rejected", "rejected"]);
+      }),
+    );
+
+    await waitForPprFallbackShellCacheReady(state);
+    expect(state.pendingCacheTasks).toBe(0);
+    state.abortController.abort();
+  });
+
   it("completes independent child public cache work before cache-ready when parent hits dynamic boundary", async () => {
     const state = createPprFallbackShellState({
       fallbackParamNames: ["slug"],

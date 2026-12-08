@@ -47,6 +47,7 @@ import {
 } from "./cacheability-manifest.js";
 import { applyResponseStagePolicyHeaders } from "./response-stage-policy.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { generateETag, generatesETags } from "./http-conditional.js";
 
 type CacheabilityProbeRouteState =
   | "dynamic"
@@ -950,17 +951,27 @@ async function finalizeWorkerCacheabilityAdmission(
   ) {
     return responseWithCachePolicy(response, captured.body, null, browserCacheControl);
   }
-  return responseWithCachePolicy(
-    response,
+  const admittedBody =
     representation === "html" && state.clientTraceMetadataMarker
       ? await stripSharedHtmlClientTraceMetadata(captured.body, state.clientTraceMetadataMarker)
-      : captured.body,
+      : captured.body;
+  // Next.js sends an App page's document it stores with the ETag of the
+  // string it buffered (server/response-cache/utils.ts, server/send-payload.ts).
+  const etagHtml =
+    state.route.kind === "app-page" && representation === "html" && generatesETags()
+      ? await new Response(admittedBody).text()
+      : null;
+  const admitted = responseWithCachePolicy(
+    response,
+    etagHtml ?? admittedBody,
     outcome,
     browserCacheControl,
     // The body is complete, so the response can take the status and stale
     // time its render resolved, as Next.js sends a buffered cache entry.
     rendererOutcome ?? undefined,
   );
+  if (etagHtml !== null) admitted.headers.set("ETag", generateETag(etagHtml));
+  return admitted;
 }
 
 export async function finalizeWorkerCacheabilityResponse(

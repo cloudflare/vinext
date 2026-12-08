@@ -34,6 +34,7 @@ import {
 import { buildPageCacheTags } from "./implicit-tags.js";
 import { markFrameworkLinkHeaders } from "./app-response-header-provenance.js";
 import type { AppPagePprShellResume } from "./app-page-stream.js";
+import { sendAppPageDocument, type AppPageConditionalRequest } from "./app-page-etag.js";
 export {
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
@@ -66,6 +67,7 @@ export type AppPageCacheOutcomeMetric = Readonly<{
     | "own-shell-entry"
     | "query-variant-unproven"
     | "read-error"
+    | "rewrite-target-prerender"
     | "served"
     | "stale-dynamic-rsc"
     | "stale-empty-entry";
@@ -98,6 +100,8 @@ type AppPageCacheRenderResult = {
 type BuildAppPageCachedResponseOptions = {
   cacheControl?: CacheControlMetadata;
   cacheState: "HIT" | "STALE";
+  /** The request's conditional headers, which a stored document answers. */
+  conditionalRequest?: AppPageConditionalRequest;
   expireSeconds?: number;
   isEdgeRuntime?: boolean;
   isRoutePPREnabled?: boolean;
@@ -115,6 +119,8 @@ type BuildAppPageCachedResponseOptions = {
 type ReadAppPageCacheResponseOptions = {
   cleanPathname: string;
   clearRequestContext: () => void;
+  /** The request's conditional headers, which a stored document answers. */
+  conditionalRequest?: AppPageConditionalRequest;
   isEdgeRuntime?: boolean;
   isRoutePPREnabled?: boolean;
   isRscRequest: boolean;
@@ -144,6 +150,13 @@ type ReadAppPageCacheResponseOptions = {
   recordCacheOutcome?: AppPageCacheOutcomeRecorder;
   renderedPathAndSearch?: string | null;
   renderMode?: AppRscRenderMode;
+  /**
+   * After a rewrite (config or middleware), the key of the same artifact under
+   * the resolved pathname, or null when the request was not rewritten. Its
+   * entry is read only when the request's own key has none, and served only
+   * when it is a fresh build-time prerender.
+   */
+  rewriteTargetKey?: (artifact: "html" | "rsc") => string | null;
   expireSeconds?: number;
   revalidateSeconds: number;
   /**
@@ -165,6 +178,8 @@ type ReadAppPageCacheResponseOptions = {
 type ServeAppPageFallbackShellCacheEntryOptions = {
   cached: ISRCacheEntry;
   clearRequestContext: () => void;
+  /** The request's conditional headers, which a served shell answers. */
+  conditionalRequest?: AppPageConditionalRequest;
   expireSeconds?: number;
   fallbackPathname: string;
   isEdgeRuntime?: boolean;
@@ -500,13 +515,16 @@ export function buildAppPageCachedResponse(
     headers: htmlHeaders,
   });
   markFrameworkLinkHeaders(response.headers, cachedValue.headers?.link);
-  return response;
+  // A stored document is the string Next.js sends with its ETag. Its RSC
+  // payload, a Buffer, is sent without one.
+  return sendAppPageDocument(response, cachedValue.html, options.conditionalRequest);
 }
 
 type ServeAppPageCachedHtmlOptions = {
   cached: ISRCacheEntry | null;
   cachedValue: CachedAppPageValue;
   clearRequestContext: () => void;
+  conditionalRequest?: AppPageConditionalRequest;
   emptyDebugMessage: string;
   expireSeconds?: number;
   isEdgeRuntime?: boolean;
@@ -545,6 +563,7 @@ async function serveAppPageCachedHtml(
   const response = buildAppPageCachedResponse(responseValue, {
     cacheState,
     cacheControl: options.cached?.value.cacheControl,
+    conditionalRequest: options.conditionalRequest,
     expireSeconds: options.expireSeconds,
     isEdgeRuntime: options.isEdgeRuntime,
     isRscRequest: false,
@@ -594,8 +613,65 @@ export async function readAppPageCacheResponse(
   try {
     const cached = await options.isrGet(isrKey);
     const cachedValue = getCachedAppPageValue(cached);
-    if (!options.isRscRequest || isrKey === options.isrRscKey(options.cleanPathname, null)) {
+    const isPageEntryKey =
+      !options.isRscRequest || isrKey === options.isrRscKey(options.cleanPathname, null);
+    if (isPageEntryKey) {
       options.onPageEntryRead?.(cached);
+    }
+
+    // Next.js keys a page's cache entry by the resolved pathname
+    // (build/templates/app-page.ts), so a URL a rewrite maps to a prerendered
+    // path serves that prerender. Here a rewritten request has an entry of
+    // its own, keyed by its source pathname too (usePathname() reads it), so
+    // its renders never land in the destination's entry. Before that entry
+    // exists, the destination's build-time prerender answers, as in Next.js,
+    // where the build writes the destination's key alone: without this, no
+    // rewritten URL ever read a prerender (cloudflare/vinext#3672). A stale
+    // or runtime-rendered destination entry is left to the destination: the
+    // request renders and stores its own entry instead.
+    if (!cached && isPageEntryKey && options.rewriteTargetKey) {
+      const targetKey = options.rewriteTargetKey(artifact);
+      const target = targetKey && targetKey !== isrKey ? await options.isrGet(targetKey) : null;
+      const targetValue = getCachedAppPageValue(target);
+      if (
+        targetKey &&
+        target &&
+        !target.isStale &&
+        !target.isExpired &&
+        targetValue?.prerendered === true &&
+        !isAppPprDynamicFallbackShellHtml(targetValue.html)
+      ) {
+        const targetResponse = buildAppPageCachedResponse(targetValue, {
+          cacheState: "HIT",
+          cacheControl: target.value.cacheControl,
+          expireSeconds: options.expireSeconds,
+          isEdgeRuntime: options.isEdgeRuntime,
+          isRoutePPREnabled: options.isRoutePPREnabled,
+          isRscRequest: options.isRscRequest,
+          middlewareHeaders: options.middlewareHeaders,
+          middlewareStatus: options.middlewareStatus,
+          mountedSlotsHeader: options.mountedSlotsHeader,
+          params: await resolveCachedResponseParams(targetValue),
+          renderedPathAndSearch: options.renderedPathAndSearch,
+          revalidateSeconds: options.revalidateSeconds,
+        });
+        if (targetResponse) {
+          recordAppPageCacheOutcome(options.recordCacheOutcome, {
+            artifact,
+            cacheKey: targetKey,
+            outcome: "hit",
+            reason: "rewrite-target-prerender",
+          });
+          options.isrDebug?.(
+            options.isRscRequest
+              ? "HIT (RSC, rewrite destination prerender)"
+              : "HIT (HTML, rewrite destination prerender)",
+            options.cleanPathname,
+          );
+          options.clearRequestContext();
+          return targetResponse;
+        }
+      }
     }
 
     if (cached?.isExpired) {
@@ -656,6 +732,7 @@ export async function readAppPageCacheResponse(
       const hitResponse = buildAppPageCachedResponse(cachedValue, {
         cacheState: "HIT",
         cacheControl: cached?.value.cacheControl,
+        conditionalRequest: options.conditionalRequest,
         expireSeconds: options.expireSeconds,
         isEdgeRuntime: options.isEdgeRuntime,
         isRoutePPREnabled: options.isRoutePPREnabled,
@@ -861,6 +938,7 @@ export async function readAppPageCacheResponse(
       const staleResponse = buildAppPageCachedResponse(cachedValue, {
         cacheState: "STALE",
         cacheControl: cached.value.cacheControl,
+        conditionalRequest: options.conditionalRequest,
         expireSeconds: options.expireSeconds,
         isEdgeRuntime: options.isEdgeRuntime,
         isRoutePPREnabled: options.isRoutePPREnabled,
@@ -962,6 +1040,7 @@ export async function serveAppPageFallbackShellCacheEntry(
       cached,
       cachedValue,
       clearRequestContext: options.clearRequestContext,
+      conditionalRequest: options.conditionalRequest,
       emptyDebugMessage: "MISS (empty fallback shell)",
       expireSeconds: options.expireSeconds,
       isEdgeRuntime: options.isEdgeRuntime,

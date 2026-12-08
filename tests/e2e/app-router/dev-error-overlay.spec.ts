@@ -245,6 +245,30 @@ test.describe("Dev error overlay", () => {
     );
   });
 
+  // React 19 reports an attribute-only hydration mismatch to console.error
+  // alone; Next.js shows it as a collapsed "Console Error" (issue #2705).
+  // Ref: test/development/acceptance-app/hydration-error.test.ts
+  // ("should show correct hydration error when extra attributes set on server").
+  test("surfaces an attribute-only hydration mismatch as a collapsed console error", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-attribute-mismatch`);
+    await waitForAppRouterHydration(page);
+    // React doesn't patch the attribute.
+    await expect(page.getByTestId("attribute-mismatch")).toHaveAttribute("aria-label", "auto");
+
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(dialog).toBeHidden();
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    const message = page.getByTestId("vinext-dev-error-message");
+    await expect(message).toContainText("didn't match the client properties");
+    await expect(message).toContainText('aria-label="light"');
+    await expect(message).toContainText('aria-label="auto"');
+  });
+
   // Next.js only reports window "error" events that carry an `error` value:
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/next-devtools/userspace/app/errors/use-error-handler.ts
   test("ignores window error events without an error value (ResizeObserver loop)", async ({

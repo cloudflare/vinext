@@ -16,6 +16,7 @@ import {
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
 import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
+import { generateETag } from "../packages/vinext/src/server/http-conditional.js";
 import { PRERENDER_BINDINGS_UNAVAILABLE_KEY } from "../packages/vinext/src/server/prerender-bindings-unavailable.js";
 import {
   createAppPageLayoutGate,
@@ -937,6 +938,47 @@ describe("app page render lifecycle", () => {
     await expect(response.text()).resolves.toBe("<html>dynamic</html>");
     await Promise.all(common.waitUntilPromises.splice(0));
     expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  // Next.js stores an ISR MISS before it sends it, as the string whose ETag
+  // send-payload.ts computes, and answers a matching If-None-Match with a 304.
+  // A MISS without one streams under the pending no-store policy.
+  it("answers a conditional ISR MISS with the stored page's ETag and a 304", async () => {
+    const render = (conditionalRequest?: { ifNoneMatch: string }) => {
+      const common = createCommonOptions();
+      return {
+        common,
+        response: renderAppPageLifecycle({
+          ...common.options,
+          conditionalRequest,
+          isProduction: true,
+          revalidateSeconds: 60,
+        }),
+      };
+    };
+
+    const plain = render();
+    const streamed = await plain.response;
+    expect(streamed.headers.has("ETag")).toBe(false);
+    const html = await streamed.text();
+    await Promise.all(plain.common.waitUntilPromises.splice(0));
+    expect(plain.common.isrSet).toHaveBeenCalled();
+
+    const etag = generateETag(html);
+    const conditional = render({ ifNoneMatch: etag });
+    const notModified = await conditional.response;
+    await Promise.all(conditional.common.waitUntilPromises.splice(0));
+    expect(conditional.common.isrSet).toHaveBeenCalled();
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("ETag")).toBe(etag);
+    expect(await notModified.text()).toBe("");
+
+    const other = render({ ifNoneMatch: '"other"' });
+    const sent = await other.response;
+    await Promise.all(other.common.waitUntilPromises.splice(0));
+    expect(sent.status).toBe(200);
+    expect(sent.headers.get("ETag")).toBe(etag);
+    expect(await sent.text()).toBe(html);
   });
 
   // A Suspense boundary, such as a loading.tsx, caught the page's notFound()

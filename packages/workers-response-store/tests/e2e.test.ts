@@ -13,7 +13,7 @@ import type {
   ResponseStoreRefreshOptions,
   SerializableValue,
 } from "../src/index.js";
-import { edgeCacheControl } from "../src/cache-policy.js";
+import { edgeCacheControl, failedRegenerationWindow } from "../src/cache-policy.js";
 import { IsolateNegativeCache } from "../src/isolate-negative-cache.js";
 import { mapSettledWithR2Concurrency } from "../src/r2-concurrency.js";
 
@@ -487,6 +487,63 @@ test("an edge copy never goes stale later than its entry", () => {
     edgeCacheControl(11_900, 71_900, 10_000, false),
     "max-age=1, stale-while-revalidate=0, stale-if-error=0",
   );
+});
+
+// Next.js's retainPreviousCacheEntry: revalidate = clamp(revalidate || 3, 3, 30), expire =
+// max(revalidate + 3, expire).
+test("a failed regeneration's retry window follows Next.js", () => {
+  const window = (headers: Record<string, string>) =>
+    failedRegenerationWindow(new Headers(headers));
+
+  assert.deepEqual(window({ "Cache-Control": "public, max-age=10, stale-while-revalidate=60" }), {
+    freshSeconds: 10,
+    expireSeconds: 70,
+  });
+  // Clamped to 3 s, and servable for at least 3 s beyond that.
+  assert.deepEqual(window({ "Cache-Control": "public, max-age=1, stale-while-revalidate=1" }), {
+    freshSeconds: 3,
+    expireSeconds: 6,
+  });
+  assert.deepEqual(window({ "Cache-Control": "public, max-age=0, stale-while-revalidate=30" }), {
+    freshSeconds: 3,
+    expireSeconds: 30,
+  });
+  // Clamped to 30 s; the original lifetime is longer than 33 s.
+  assert.deepEqual(window({ "Cache-Control": "public, max-age=600, stale-while-revalidate=5" }), {
+    freshSeconds: 30,
+    expireSeconds: 605,
+  });
+  // The edge policy decides, as for the entry's own windows.
+  assert.deepEqual(
+    window({
+      "Cache-Control": "public, max-age=600",
+      "Cloudflare-CDN-Cache-Control": "public, max-age=10, stale-while-revalidate=20",
+    }),
+    { freshSeconds: 10, expireSeconds: 30 },
+  );
+  // vinext stores `revalidate = false` as one year, which Next.js retries after 3 s.
+  assert.deepEqual(
+    window({ "Cloudflare-CDN-Cache-Control": "public, max-age=31536000, stale-while-revalidate=60" }),
+    { freshSeconds: 3, expireSeconds: 31_536_060 },
+  );
+  // No stale serving: the retry window only, so the entry still hard-expires.
+  assert.deepEqual(window({ "Cache-Control": "s-maxage=60, stale-while-revalidate=60" }), {
+    freshSeconds: 30,
+    expireSeconds: 30,
+  });
+  assert.deepEqual(window({ "Cache-Control": "public, max-age=1, must-revalidate" }), {
+    freshSeconds: 3,
+    expireSeconds: 3,
+  });
+  // Never reused, so never made fresh.
+  for (const cacheControl of [
+    "private, max-age=60, stale-while-revalidate=60",
+    "no-store, max-age=60",
+    "public, no-cache, stale-while-revalidate=30",
+    "public, max-age=0",
+  ]) {
+    assert.equal(window({ "Cache-Control": cacheControl }), null, cacheControl);
+  }
 });
 
 test("isolate miss caching expires and evicts least-recently-used keys", () => {

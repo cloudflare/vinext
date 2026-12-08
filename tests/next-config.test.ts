@@ -2529,6 +2529,34 @@ describe("resolveNextConfig crossOrigin", () => {
   });
 });
 
+describe("resolveNextConfig experimental.sri", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("defaults sriAlgorithm to undefined, also for sri without an algorithm", async () => {
+    expect((await resolveNextConfig({})).sriAlgorithm).toBeUndefined();
+    expect((await resolveNextConfig({ experimental: { sri: {} } })).sriAlgorithm).toBeUndefined();
+  });
+
+  it("reads experimental.sri.algorithm from next.config", async () => {
+    for (const algorithm of ["sha256", "sha384", "sha512"] as const) {
+      const resolved = await resolveNextConfig({ experimental: { sri: { algorithm } } });
+      expect(resolved.sriAlgorithm).toBe(algorithm);
+    }
+  });
+
+  it("warns about unsupported experimental.sri.algorithm values", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      experimental: { sri: { algorithm: "md5" as "sha256" } },
+    });
+
+    expect(resolved.sriAlgorithm).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"experimental.sri.algorithm"'));
+  });
+});
+
 describe("resolveNextConfig scrollRestoration", () => {
   it("defaults scrollRestoration to false", async () => {
     const resolved = await resolveNextConfig({});
@@ -2648,6 +2676,20 @@ describe("resolveNextConfig instrumentationClientRouterTransitionEvents", () => 
       experimental: { instrumentationClientRouterTransitionEvents: true },
     });
     expect(resolved.instrumentationClientRouterTransitionEvents).toBe(true);
+  });
+});
+
+describe("resolveNextConfig parallelRouteMetadata", () => {
+  it("defaults experimental.parallelRouteMetadata to false", async () => {
+    const resolved = await resolveNextConfig({});
+    expect(resolved.parallelRouteMetadata).toBe(false);
+  });
+
+  it("reads experimental.parallelRouteMetadata from next.config", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { parallelRouteMetadata: true },
+    });
+    expect(resolved.parallelRouteMetadata).toBe(true);
   });
 });
 
@@ -3145,6 +3187,7 @@ describe("detectNextIntlConfig", () => {
       appNavFailHandling: false,
       instrumentationClientRouterTransitionEvents: false,
       gestureTransition: false,
+      parallelRouteMetadata: false,
       useOffline: false,
       prefetchInlining: false,
       staticPageGenerationTimeout: 60,
@@ -3192,6 +3235,7 @@ describe("detectNextIntlConfig", () => {
       emotion: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
+      sriAlgorithm: undefined,
       reactStrictMode: null,
       scrollRestoration: false,
       compilerDefine: {},

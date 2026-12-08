@@ -3516,6 +3516,73 @@ module.exports = { plugins: [cloudflare()] };
     expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
   });
 
+  it("returns true for an ESM namespace import", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+import vinext from "vinext";
+import * as Vite from "vite";
+
+export default Vite.defineConfig({
+  plugins: [
+    vinext(),
+    CloudflareVitePlugin.cloudflare({
+      viteEnvironment: { childEnvironments: ["ssr"], name: "rsc" },
+    }),
+  ],
+});
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("returns true for a namespace import preceded by a type-only import", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import type { PluginConfig } from "@cloudflare/vite-plugin";
+import * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+const cfg: PluginConfig = {};
+export default { plugins: [CloudflareVitePlugin.cloudflare(cfg)] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("returns true for a CommonJS namespace require", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.cjs",
+      `const CloudflareVitePlugin = require("@cloudflare/vite-plugin");
+module.exports = { plugins: [CloudflareVitePlugin.cloudflare()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("returns false for a type-only namespace import or unused namespace import", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import type * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+const cloudflare = () => null;
+export default { plugins: [cloudflare()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
+
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `import * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+const cloudflare = () => null;
+export default { plugins: [cloudflare()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
+  });
+
   it.each(["cjs", "mts", "cts"])("detects a cache adapter in vite.config.%s", (extension) => {
     writeFile(
       tmpDir,

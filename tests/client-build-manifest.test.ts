@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -767,6 +768,77 @@ describe("computeClientRuntimeMetadata", () => {
     expect(routeManifestModule("/docs/", "https://cdn.example.com/assets")).toBe(
       "https://cdn.example.com/assets/_next/static/route-manifest.js",
     );
+  });
+
+  it("hashes the App Router bootstrap chunks for experimental.sri, keyed by served URL", async () => {
+    await fsp.writeFile(
+      path.join(clientDir, ".vite", "manifest.json"),
+      JSON.stringify({
+        "virtual:vinext-app-browser-entry": {
+          file: "_next/static/app-entry.js",
+          isEntry: true,
+          imports: ["shared.js", "vendor.js"],
+          dynamicImports: ["virtual:vinext-app-route-manifest", "lazy.js"],
+        },
+        "shared.js": { file: "_next/static/shared.js" },
+        "vendor.js": { file: "_next/static/vendor.js" },
+        "virtual:vinext-app-route-manifest": {
+          file: "_next/static/route-manifest.js",
+          isDynamicEntry: true,
+        },
+        "lazy.js": { file: "_next/static/lazy.js", isDynamicEntry: true },
+      }),
+    );
+    await fsp.writeFile(
+      path.join(clientDir, "vinext-client-entry-manifest.json"),
+      JSON.stringify({
+        appBrowserEntry: "_next/static/app-entry.js",
+        // Preloaded rather than preinitialized, and hashed all the same.
+        appBrowserRuntime: "_next/static/vendor.js",
+        appRouteManifest: "_next/static/route-manifest.js",
+      }),
+    );
+    await fsp.mkdir(path.join(clientDir, "_next/static"), { recursive: true });
+    for (const name of ["app-entry", "shared", "vendor", "route-manifest", "lazy"]) {
+      await fsp.writeFile(path.join(clientDir, `_next/static/${name}.js`), `// ${name}\n`);
+    }
+    const hash = (algorithm: string, name: string) =>
+      `${algorithm}-` + createHash(algorithm).update(`// ${name}\n`).digest("base64");
+
+    // Off by default: no hashes, and no key in the client assets module.
+    expect(
+      computeClientRuntimeMetadata({ clientDir, assetBase: "/", assetPrefix: "" }).integrity,
+    ).toBeUndefined();
+
+    const metadata = computeClientRuntimeMetadata({
+      clientDir,
+      assetBase: "/",
+      assetPrefix: "",
+      sriAlgorithm: "sha256",
+    });
+    expect(metadata.appBootstrapPreinitModules).toEqual(["/_next/static/shared.js"]);
+    expect(metadata.appBootstrapPreloadModules).toEqual(["/_next/static/vendor.js"]);
+    // The lazy chunk, which the client runtime loads later, is not hashed.
+    expect(metadata.integrity).toEqual({
+      "/_next/static/app-entry.js": hash("sha256", "app-entry"),
+      "/_next/static/shared.js": hash("sha256", "shared"),
+      "/_next/static/vendor.js": hash("sha256", "vendor"),
+      "/_next/static/route-manifest.js": hash("sha256", "route-manifest"),
+    });
+
+    expect(
+      computeClientRuntimeMetadata({
+        clientDir,
+        assetBase: "/",
+        assetPrefix: "https://cdn.example.com",
+        sriAlgorithm: "sha384",
+      }).integrity,
+    ).toEqual({
+      "https://cdn.example.com/_next/static/app-entry.js": hash("sha384", "app-entry"),
+      "https://cdn.example.com/_next/static/shared.js": hash("sha384", "shared"),
+      "https://cdn.example.com/_next/static/vendor.js": hash("sha384", "vendor"),
+      "https://cdn.example.com/_next/static/route-manifest.js": hash("sha384", "route-manifest"),
+    });
   });
 
   it("finds the App Router client reference chunks, with the asset prefix", async () => {

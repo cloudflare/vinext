@@ -33,7 +33,10 @@ import {
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
 } from "../packages/vinext/src/server/app-rsc-vary.js";
 import { decodeBrowserRouteManifest } from "../packages/vinext/src/routing/browser-route-manifest.js";
-import type { PrefetchCacheEntry } from "../packages/vinext/src/shims/app-router-navigation.js";
+import type {
+  CachedRscResponse,
+  PrefetchCacheEntry,
+} from "../packages/vinext/src/shims/app-router-navigation.js";
 
 type Navigation = typeof import("../packages/vinext/src/shims/app-router-navigation.js");
 let consumePrefetchResponse: Navigation["consumePrefetchResponse"];
@@ -1170,7 +1173,377 @@ describe("prefetch cache eviction", () => {
     expect(pingVisibleLinks).not.toHaveBeenCalled();
   });
 
-  it("keeps route-tree, static and full prefetches across a dynamic-only invalidation", () => {
+  it("drops only BFCache-equivalent entries for a dynamic-only revalidation", async () => {
+    // Next.js: a refresh() Server Action evicts only the BFCache and keeps
+    // every prefetch without re-prefetching (server-action-reducer.ts calls
+    // invalidateEntirePrefetchCache() only for ActionDidRevalidateStaticAndDynamic).
+    vi.useFakeTimers();
+    try {
+      const queue =
+        await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+      let inFlightSignal: AbortSignal | undefined;
+      const inFlight = queue.scheduleAppPrefetchFetch((signal) => {
+        inFlightSignal = signal;
+        return new Promise<Response>(() => {});
+      }, "high");
+      // A low-priority request the queue already sent keeps its runner but has
+      // left the queue.
+      let inFlightLowSignal: AbortSignal | undefined;
+      const inFlightLow = queue.scheduleAppPrefetchFetch((signal) => {
+        inFlightLowSignal = signal;
+        return new Promise<Response>(() => {});
+      }, "low");
+      await Promise.resolve();
+      expect(inFlightLowSignal).toBeDefined();
+      // The Server Action starts the cooldown first, so a queued request is sent
+      // after the revalidation.
+      queue.startAppPrefetchRevalidationCooldown();
+      const queued = queue.scheduleAppPrefetchFetch(() => new Promise<Response>(() => {}), "low");
+      const cache = getPrefetchCache();
+      const prefetched = getPrefetchedUrls();
+      const snapshot = {
+        buffer: new TextEncoder().encode("flight").buffer,
+        contentType: "text/x-component",
+        paramsHeader: null,
+        renderedPathAndSearch: null,
+        url: "/",
+      };
+      const entries: Record<string, Partial<PrefetchCacheEntry>> = {
+        "/navigation-response.rsc": {},
+        // A visited seed of a prefetch Next.js keeps in its segment cache.
+        "/held-navigation-response.rsc": { heldOutsideBfcache: true },
+        "/auto-dynamic.rsc": {
+          prefetchKind: "navigation",
+          verbatimDynamicStaleTime: true,
+          snapshot: { ...snapshot, dynamicStaleTimeSeconds: 0 },
+        },
+        "/auto-completed-dynamic.rsc": {
+          prefetchKind: "navigation",
+          verbatimDynamicStaleTime: true,
+          snapshot: { ...snapshot, completedDynamicStaleTimeSeconds: 0 },
+        },
+        "/auto-in-flight.rsc": {
+          prefetchKind: "navigation",
+          verbatimDynamicStaleTime: true,
+          fetchPromise: inFlight,
+          outcome: "pending",
+          pending: new Promise(() => {}),
+          snapshot: undefined,
+        },
+        "/auto-in-flight-low.rsc": {
+          prefetchKind: "navigation",
+          verbatimDynamicStaleTime: true,
+          fetchPromise: inFlightLow,
+          outcome: "pending",
+          pending: new Promise(() => {}),
+          snapshot: undefined,
+        },
+        "/auto-queued.rsc": {
+          prefetchKind: "navigation",
+          verbatimDynamicStaleTime: true,
+          fetchPromise: queued,
+          outcome: "pending",
+          pending: new Promise(() => {}),
+          snapshot: undefined,
+        },
+        "/auto-static.rsc": { prefetchKind: "navigation", verbatimDynamicStaleTime: true },
+        // A gated prefetch has no queue entry of its own, so it can't be told
+        // apart from one already in flight.
+        "/auto-gated.rsc": {
+          prefetchKind: "navigation",
+          verbatimDynamicStaleTime: true,
+          fetchPromise: queue.markGatedAppPrefetchFetch(new Promise<Response>(() => {})),
+          outcome: "pending",
+          pending: new Promise(() => {}),
+          snapshot: undefined,
+        },
+        // An automatic full prefetch kept only to learn the route holds a
+        // dynamic render; one whose page rendered statically is kept.
+        "/learning-dynamic.rsc": {
+          cacheForNavigation: false,
+          dynamicStaleTime: "learning-only",
+          prefetchKind: "navigation",
+          snapshot: { ...snapshot, dynamicStaleTimeSeconds: 30 },
+        },
+        "/learning-static.rsc": {
+          cacheForNavigation: false,
+          dynamicStaleTime: "learning-only",
+          prefetchKind: "navigation",
+        },
+        "/full.rsc": {
+          prefetchKind: "navigation",
+          dynamicStaleTime: "full-prefetch",
+          snapshot: { ...snapshot, dynamicStaleTimeSeconds: 0 },
+        },
+        "/static-shell.rsc": {
+          outcome: "pending",
+          pending: new Promise(() => {}),
+          prefetchKind: "static-shell",
+          snapshot: undefined,
+        },
+        "/loading-shell.rsc": { prefetchKind: "loading-shell" },
+        "/route-tree.rsc": { prefetchKind: "route-tree" },
+      };
+      const invalidated = new Map<string, ReturnType<typeof vi.fn>>();
+      for (const [key, overrides] of Object.entries(entries)) {
+        const onInvalidate = vi.fn();
+        invalidated.set(key, onInvalidate);
+        cache.set(key, {
+          cacheForNavigation: true,
+          outcome: "cache-seeded",
+          snapshot: { ...snapshot, url: key },
+          timestamp: Date.now(),
+          onInvalidateCallbacks: new Set([onInvalidate]),
+          ...overrides,
+        });
+        prefetched.add(key);
+      }
+      const pingVisibleLinks = vi.fn();
+      Reflect.set(globalThis.window, Symbol.for("vinext.navigationRuntime"), {
+        bootstrap: { routeManifest: null, rsc: undefined },
+        functions: { pingVisibleLinks },
+      });
+
+      invalidateDynamicPrefetchCache();
+
+      const dropped = [
+        "/navigation-response.rsc",
+        "/auto-dynamic.rsc",
+        "/auto-completed-dynamic.rsc",
+        "/auto-in-flight.rsc",
+        "/auto-in-flight-low.rsc",
+        "/auto-gated.rsc",
+        "/learning-dynamic.rsc",
+      ];
+      expect([...cache.keys()].sort()).toEqual(
+        Object.keys(entries)
+          .filter((key) => !dropped.includes(key))
+          .sort(),
+      );
+      expect([...prefetched].sort()).toEqual([...cache.keys()].sort());
+      expect(inFlightSignal?.aborted).toBe(true);
+      expect(inFlightLowSignal?.aborted).toBe(true);
+      expect(pingVisibleLinks).not.toHaveBeenCalled();
+      // Next.js calls no onInvalidate for a BFCache eviction; the callbacks of
+      // dropped entries still run on the next cache invalidation.
+      for (const onInvalidate of invalidated.values()) {
+        expect(onInvalidate).not.toHaveBeenCalled();
+      }
+      invalidatePrefetchCache();
+      for (const onInvalidate of invalidated.values()) {
+        expect(onInvalidate).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      await vi.advanceTimersByTimeAsync(300);
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops an automatic prefetch for a dynamic-only revalidation only if it rendered dynamically", async () => {
+    const responses = new Map<string, Record<string, string>>([
+      ["/auto-dynamic.rsc", { [VINEXT_DYNAMIC_STALE_TIME_HEADER]: "30" }],
+      ["/auto-static.rsc", {}],
+    ]);
+    for (const [rscUrl, headers] of responses) {
+      prefetchRscResponse(
+        rscUrl,
+        Promise.resolve(
+          new Response("flight", { headers: { "content-type": "text/x-component", ...headers } }),
+        ),
+        null,
+        null,
+        undefined,
+        { cacheForNavigation: true, dynamicStaleTime: "verbatim", prefetchKind: "navigation" },
+      );
+    }
+    // A full prefetch keeps its dynamic data, as a prefetch={true} payload does
+    // in Next.js; search-agnostic and optimistic shells never reuse it verbatim.
+    const kept = {
+      "/full-dynamic.rsc": { dynamicStaleTime: "full-prefetch" as const },
+      "/search-agnostic.rsc": { searchAgnosticShell: true },
+      "/optimistic-shell.rsc": { optimisticRouteShell: true },
+    };
+    for (const [rscUrl, behavior] of Object.entries(kept)) {
+      prefetchRscResponse(
+        rscUrl,
+        Promise.resolve(
+          new Response("flight", {
+            headers: {
+              "content-type": "text/x-component",
+              [VINEXT_DYNAMIC_STALE_TIME_HEADER]: "30",
+            },
+          }),
+        ),
+        null,
+        null,
+        undefined,
+        { cacheForNavigation: true, prefetchKind: "navigation", ...behavior },
+      );
+    }
+    await Promise.all(
+      [...getPrefetchCache().values()].map((entry) => Promise.resolve(entry.pending)),
+    );
+
+    invalidateDynamicPrefetchCache();
+
+    expect([...getPrefetchCache().keys()].sort()).toEqual(
+      ["/auto-static.rsc", ...Object.keys(kept)].sort(),
+    );
+  });
+
+  it.each([
+    { name: "a nonzero", dynamicStaleTime: undefined, dropsCommittedPages: true },
+    { name: "a zero", dynamicStaleTime: "0", dropsCommittedPages: false },
+  ])(
+    "drops entries for the pages a dynamic-only revalidation rendered only with $name staleTimes.dynamic",
+    async ({ dynamicStaleTime, dropsCommittedPages }) => {
+      // Next.js writes the action's render to its BFCache, which a regular
+      // navigation reads before any prefetch until staleTimes.dynamic elapses
+      // (readFromBFCacheDuringRegularNavigation in ppr-navigations.ts).
+      let invalidate = invalidateDynamicPrefetchCache;
+      let cache = getPrefetchCache();
+      let prefetched = getPrefetchedUrls();
+      if (dynamicStaleTime !== undefined) {
+        vi.stubEnv("__NEXT_CLIENT_ROUTER_DYNAMIC_STALETIME", dynamicStaleTime);
+        vi.resetModules();
+        const nav = await import("../packages/vinext/src/shims/app-router-navigation.js");
+        invalidate = nav.invalidateDynamicPrefetchCache;
+        cache = nav.getPrefetchCache();
+        prefetched = nav.getPrefetchedUrls();
+      }
+      try {
+        const snapshot = {
+          buffer: new TextEncoder().encode("flight").buffer,
+          contentType: "text/x-component",
+          paramsHeader: null,
+          renderedPathAndSearch: null,
+          url: "/",
+        };
+        const entries: Record<string, Partial<PrefetchCacheEntry>> = {
+          "/action-page?tab=1&_rsc=a": { heldOutsideBfcache: true },
+          [AppElementsWire.encodeCacheKey("/action-page?tab=1&_rsc=b", "/feed")]: {
+            dynamicStaleTime: "full-prefetch",
+            prefetchKind: "navigation",
+          },
+          "/redirect-target?_rsc=c": {
+            dynamicStaleTime: "full-prefetch",
+            prefetchKind: "navigation",
+          },
+          "/action-page?_rsc=d": { heldOutsideBfcache: true },
+          "/other?_rsc=e": { heldOutsideBfcache: true },
+        };
+        for (const [cacheKey, overrides] of Object.entries(entries)) {
+          cache.set(cacheKey, {
+            cacheForNavigation: true,
+            outcome: "cache-seeded",
+            snapshot: { ...snapshot, url: cacheKey },
+            timestamp: Date.now(),
+            ...overrides,
+          });
+          prefetched.add(cacheKey);
+        }
+
+        invalidate(["http://localhost/action-page?tab=1#top", "http://localhost/redirect-target"]);
+
+        expect([...cache.keys()].sort()).toEqual(
+          dropsCommittedPages
+            ? ["/action-page?_rsc=d", "/other?_rsc=e"]
+            : Object.keys(entries).sort(),
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it("keeps an automatic prefetch a full prefetch joined for a dynamic-only revalidation", async () => {
+    const { promotePrefetchCacheEntryForNavigation } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    prefetchRscResponse(
+      "/joined.rsc",
+      Promise.resolve(
+        new Response("flight", {
+          headers: {
+            "content-type": "text/x-component",
+            [VINEXT_DYNAMIC_STALE_TIME_HEADER]: "30",
+          },
+        }),
+      ),
+      null,
+      null,
+      undefined,
+      { cacheForNavigation: true, dynamicStaleTime: "verbatim", prefetchKind: "navigation" },
+    );
+    const entry = getPrefetchCache().get("/joined.rsc")!;
+    // Next.js keeps the full prefetch outside its BFCache.
+    promotePrefetchCacheEntryForNavigation("/joined.rsc", entry);
+    await Promise.resolve(entry.pending);
+
+    invalidateDynamicPrefetchCache();
+
+    expect([...getPrefetchCache().keys()]).toEqual(["/joined.rsc"]);
+  });
+
+  it("gives a pending automatic prefetch a full prefetch joined the full-prefetch lifetime", async () => {
+    const { promotePrefetchCacheEntryForNavigation } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    for (const rscUrl of ["/joined-pending.rsc", "/joined-settled.rsc"]) {
+      prefetchRscResponse(
+        rscUrl,
+        Promise.resolve(
+          new Response("flight", {
+            headers: {
+              "content-type": "text/x-component",
+              [VINEXT_DYNAMIC_STALE_TIME_HEADER]: "0",
+            },
+          }),
+        ),
+        null,
+        null,
+        undefined,
+        { cacheForNavigation: true, dynamicStaleTime: "verbatim", prefetchKind: "navigation" },
+      );
+    }
+    const cache = getPrefetchCache();
+    const pending = cache.get("/joined-pending.rsc")!;
+    promotePrefetchCacheEntryForNavigation("/joined-pending.rsc", pending);
+    await Promise.resolve(pending.pending);
+    const settled = cache.get("/joined-settled.rsc")!;
+    await Promise.resolve(settled.pending);
+    promotePrefetchCacheEntryForNavigation("/joined-settled.rsc", settled);
+    // A response that settled while its snapshot is still being prepared.
+    const timestamp = Date.now();
+    const preparing: PrefetchCacheEntry = {
+      cacheForNavigation: true,
+      expiresAt: timestamp,
+      outcome: "pending",
+      pending: new Promise(() => {}),
+      prefetchKind: "navigation",
+      snapshot: {
+        buffer: new TextEncoder().encode("flight").buffer,
+        contentType: "text/x-component",
+        dynamicStaleTimeSeconds: 0,
+        paramsHeader: null,
+        renderedPathAndSearch: null,
+        url: "/joined-preparing.rsc",
+      },
+      timestamp,
+      verbatimDynamicStaleTime: true,
+    };
+    cache.set("/joined-preparing.rsc", preparing);
+    promotePrefetchCacheEntryForNavigation("/joined-preparing.rsc", preparing);
+
+    // A prefetch={true} payload with a zero dynamic stale time takes the static
+    // window, as Next.js's full prefetch does. An automatic prefetch that
+    // already settled keeps its zero bound.
+    expect(pending.expiresAt! - pending.timestamp).toBe(PREFETCH_CACHE_TTL);
+    expect(preparing.expiresAt! - preparing.timestamp).toBe(PREFETCH_CACHE_TTL);
+    expect(settled.expiresAt! - settled.timestamp).toBe(0);
+  });
+
+  it("marks a consumed prefetch Next.js keeps outside its BFCache", async () => {
+    const { isConsumedPrefetchHeldOutsideBfcache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
     const cache = getPrefetchCache();
     const prefetched = getPrefetchedUrls();
     const snapshot = {
@@ -1178,76 +1551,240 @@ describe("prefetch cache eviction", () => {
       contentType: "text/x-component",
       paramsHeader: null,
       renderedPathAndSearch: null,
-      url: "/static.rsc",
+      url: "/",
     };
-    const dynamicSnapshot = { ...snapshot, dynamicStaleTimeSeconds: 30 };
-    const entries: Record<string, PrefetchCacheEntry> = {
-      "/visited.rsc": { cacheForNavigation: true, outcome: "cache-seeded", snapshot, timestamp: 0 },
-      "/static.rsc": {
-        cacheForNavigation: true,
-        outcome: "cache-seeded",
-        prefetchKind: "navigation",
-        snapshot,
-        timestamp: 0,
-      },
-      "/dynamic.rsc": {
-        cacheForNavigation: true,
-        outcome: "cache-seeded",
-        prefetchKind: "navigation",
-        snapshot: dynamicSnapshot,
-        timestamp: 0,
-      },
-      "/pending.rsc": {
-        cacheForNavigation: true,
-        outcome: "pending",
-        prefetchKind: "navigation",
-        timestamp: 0,
-      },
-      "/learning.rsc": {
-        cacheForNavigation: false,
-        dynamicStaleTime: "learning-only",
-        outcome: "cache-seeded",
-        prefetchKind: "navigation",
-        snapshot: dynamicSnapshot,
-        timestamp: 0,
-      },
-      "/learning-static.rsc": {
-        cacheForNavigation: false,
-        dynamicStaleTime: "learning-only",
-        outcome: "cache-seeded",
-        prefetchKind: "navigation",
-        snapshot,
-        timestamp: 0,
-      },
-      "/route-tree.rsc": {
-        cacheForNavigation: false,
-        outcome: "cache-seeded",
-        prefetchKind: "route-tree",
-        snapshot: dynamicSnapshot,
-        timestamp: 0,
-      },
-      "/full.rsc": {
-        cacheForNavigation: true,
-        dynamicStaleTime: "full-prefetch",
-        outcome: "cache-seeded",
-        prefetchKind: "navigation",
-        snapshot: dynamicSnapshot,
-        timestamp: 0,
-      },
+    const entries: Record<string, [Partial<PrefetchCacheEntry>, boolean]> = {
+      "/full.rsc": [
+        {
+          dynamicStaleTime: "full-prefetch",
+          prefetchKind: "navigation",
+          snapshot: { ...snapshot, dynamicStaleTimeSeconds: 30 },
+        },
+        true,
+      ],
+      "/auto-static.rsc": [{ prefetchKind: "navigation", verbatimDynamicStaleTime: true }, true],
+      "/auto-dynamic.rsc": [
+        {
+          prefetchKind: "navigation",
+          verbatimDynamicStaleTime: true,
+          snapshot: { ...snapshot, dynamicStaleTimeSeconds: 30 },
+        },
+        false,
+      ],
+      "/held-seed.rsc": [{ heldOutsideBfcache: true }, true],
+      "/navigation-response.rsc": [{}, false],
     };
-    const invalidated: string[] = [];
-    for (const [key, entry] of Object.entries(entries)) {
-      entry.onInvalidateCallbacks = new Set([() => invalidated.push(key)]);
-      cache.set(key, entry);
-      prefetched.add(key);
+    for (const [rscUrl, [overrides, held]] of Object.entries(entries)) {
+      cache.set(rscUrl, {
+        cacheForNavigation: true,
+        outcome: "cache-seeded",
+        snapshot: { ...snapshot, url: rscUrl },
+        timestamp: Date.now(),
+        ...overrides,
+      });
+      prefetched.add(rscUrl);
+      const consumed = consumePrefetchResponse(rscUrl);
+      expect(consumed).not.toBeNull();
+      expect([rscUrl, isConsumedPrefetchHeldOutsideBfcache(consumed!)]).toEqual([rscUrl, held]);
+    }
+  });
+
+  describe("empty-search fallback", () => {
+    // Ported from Next.js:
+    // test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params-shared-loading-state.test.ts
+    // A navigation to a pathname with a search string reuses the pathname's
+    // static prefetch when it has none of its own, or only one in flight.
+    const prefetchedRscUrl = "/search-params-shared-loading-state/target-page?_rsc=prefetched";
+    const targetRscUrl =
+      "/search-params-shared-loading-state/target-page?param=test&_rsc=navigation";
+
+    function staticSnapshot(overrides: Partial<CachedRscResponse> = {}): CachedRscResponse {
+      return {
+        buffer: new TextEncoder().encode("static-flight").buffer,
+        contentType: "text/x-component",
+        mountedSlotsHeader: null,
+        paramsHeader: null,
+        renderedPathAndSearch: null,
+        url: prefetchedRscUrl,
+        ...overrides,
+      };
     }
 
-    invalidateDynamicPrefetchCache();
+    function seedStaticPrefetch(
+      snapshot: CachedRscResponse = staticSnapshot(),
+      overrides: Partial<PrefetchCacheEntry> = {},
+    ): void {
+      getPrefetchCache().set(prefetchedRscUrl, {
+        cacheForNavigation: true,
+        outcome: "cache-seeded",
+        prefetchKind: "navigation",
+        snapshot,
+        timestamp: Date.now(),
+        ...overrides,
+      });
+      getPrefetchedUrls().add(prefetchedRscUrl);
+    }
 
-    const kept = ["/static.rsc", "/learning-static.rsc", "/route-tree.rsc", "/full.rsc"];
-    expect([...cache.keys()]).toEqual(kept);
-    expect(prefetched).toEqual(new Set(kept));
-    expect(invalidated).toEqual(["/visited.rsc", "/dynamic.rsc", "/pending.rsc", "/learning.rsc"]);
+    it("reuses a static empty-search prefetch for a searched navigation and keeps it", () => {
+      seedStaticPrefetch(
+        staticSnapshot({ renderedPathAndSearch: "/search-params-shared-loading-state/target-page" }),
+      );
+
+      // Only navigations opt in: a Link to the searched URL still prefetches it.
+      expect(hasPrefetchCacheEntryForNavigation(targetRscUrl, null, null)).toBe(false);
+      expect(consumePrefetchResponse(targetRscUrl, null, null)).toBeNull();
+      expect(
+        hasPrefetchCacheEntryForNavigation(targetRscUrl, null, null, {
+          allowEmptySearchFallback: true,
+        }),
+      ).toBe(true);
+      const consumed = consumePrefetchResponse(targetRscUrl, null, null, {
+        allowEmptySearchFallback: true,
+      });
+      expect(consumed?.url).toBe(targetRscUrl);
+      // Rendered for the requested search, as Next.js's optimistic route is.
+      expect(consumed?.renderedPathAndSearch).toBe(
+        "/search-params-shared-loading-state/target-page?param=test",
+      );
+      expect(new TextDecoder().decode(consumed!.buffer)).toBe("static-flight");
+      // The entry still serves its own URL.
+      expect(getPrefetchCache().has(prefetchedRscUrl)).toBe(true);
+      expect(getPrefetchedUrls().has(prefetchedRscUrl)).toBe(true);
+      expect(
+        peekPrefetchResponseForNavigation(targetRscUrl, null, null, {
+          allowEmptySearchFallback: true,
+        })?.url,
+      ).toBe(targetRscUrl);
+    });
+
+    it("keeps the search string a rewrite gave the pathname", () => {
+      seedStaticPrefetch(staticSnapshot({ renderedPathAndSearch: "/rewritten?from=rewrite" }));
+
+      expect(
+        consumePrefetchResponse(targetRscUrl, null, null, { allowEmptySearchFallback: true })
+          ?.renderedPathAndSearch,
+      ).toBe("/rewritten?from=rewrite");
+    });
+
+    it("uses the fallback instead of waiting on the searched URL's own pending prefetch", async () => {
+      seedStaticPrefetch();
+      const deferred = createDeferredResponse();
+      prefetchRscResponse(targetRscUrl, deferred.promise, null, null);
+
+      const consumed = await consumePrefetchResponseForNavigation(targetRscUrl, null, null, {
+        allowEmptySearchFallback: true,
+      });
+
+      expect(consumed?.url).toBe(targetRscUrl);
+      expect(new TextDecoder().decode(consumed!.buffer)).toBe("static-flight");
+      expect(getPrefetchCache().has(prefetchedRscUrl)).toBe(true);
+      deferred.resolve(
+        new Response("searched-flight", { headers: { "content-type": "text/x-component" } }),
+      );
+    });
+
+    it("prefers the searched URL's own settled prefetch", () => {
+      seedStaticPrefetch();
+      getPrefetchCache().set(targetRscUrl, {
+        cacheForNavigation: true,
+        outcome: "cache-seeded",
+        prefetchKind: "navigation",
+        snapshot: {
+          ...staticSnapshot(),
+          buffer: new TextEncoder().encode("searched-flight").buffer,
+          url: targetRscUrl,
+        },
+        timestamp: Date.now(),
+      });
+
+      const consumed = consumePrefetchResponse(targetRscUrl, null, null, {
+        allowEmptySearchFallback: true,
+      });
+      expect(new TextDecoder().decode(consumed!.buffer)).toBe("searched-flight");
+    });
+
+    it.each<[string, CachedRscResponse, Partial<PrefetchCacheEntry>]>([
+      ["rendered dynamically", staticSnapshot({ dynamicStaleTimeSeconds: 30 }), {}],
+      [
+        "became dynamic while streaming",
+        staticSnapshot({ completedDynamicStaleTimeSeconds: 30, dynamicStaleTimeSeconds: 30 }),
+        {},
+      ],
+      [
+        "streamed before its cache lifetime resolved",
+        staticSnapshot({ serverStaleTime: { kind: "pending" } }),
+        {},
+      ],
+      ["redirected", staticSnapshot({ redirectHeader: "/elsewhere" }), {}],
+      ["is a static shell", staticSnapshot({ staticShell: "partial" }), {}],
+      ["only teaches the route", staticSnapshot(), { dynamicStaleTime: "learning-only" }],
+      ["is a loading shell", staticSnapshot(), { prefetchKind: "loading-shell" }],
+      ["isn't reusable for navigation", staticSnapshot(), { cacheForNavigation: false }],
+      ["expired", staticSnapshot(), { expiresAt: Date.now() - 1 }],
+    ])("doesn't reuse an empty-search prefetch that %s", async (_name, snapshot, overrides) => {
+      seedStaticPrefetch(snapshot, overrides);
+
+      expect(
+        hasPrefetchCacheEntryForNavigation(targetRscUrl, null, null, {
+          allowEmptySearchFallback: true,
+        }),
+      ).toBe(false);
+      expect(
+        consumePrefetchResponse(targetRscUrl, null, null, { allowEmptySearchFallback: true }),
+      ).toBeNull();
+      await expect(
+        consumePrefetchResponseForNavigation(targetRscUrl, null, null, {
+          allowEmptySearchFallback: true,
+        }),
+      ).resolves.toBeNull();
+    });
+
+    it("doesn't reuse an empty-search prefetch still in flight", async () => {
+      const deferred = createDeferredResponse();
+      prefetchRscResponse(prefetchedRscUrl, deferred.promise, null, null);
+
+      // In flight, it isn't known to be static yet.
+      await expect(
+        consumePrefetchResponseForNavigation(targetRscUrl, null, null, {
+          allowEmptySearchFallback: true,
+        }),
+      ).resolves.toBeNull();
+      deferred.resolve(
+        new Response("static-flight", { headers: { "content-type": "text/x-component" } }),
+      );
+    });
+
+    it("doesn't reuse another pathname's or another search string's prefetch", () => {
+      for (const rscUrl of [
+        "/search-params-shared-loading-state/target-page/child?_rsc=a",
+        "/search-params-shared-loading-state/target-page?other=1&_rsc=b",
+      ]) {
+        getPrefetchCache().set(rscUrl, {
+          cacheForNavigation: true,
+          outcome: "cache-seeded",
+          prefetchKind: "navigation",
+          snapshot: { ...staticSnapshot(), url: rscUrl },
+          timestamp: Date.now(),
+        });
+      }
+
+      expect(
+        consumePrefetchResponse(targetRscUrl, null, null, { allowEmptySearchFallback: true }),
+      ).toBeNull();
+    });
+
+    it("doesn't stand in for a navigation without a search string", () => {
+      seedStaticPrefetch();
+
+      expect(
+        consumePrefetchResponse(
+          "/search-params-shared-loading-state/target-page?_rsc=navigation",
+          null,
+          null,
+          { allowEmptySearchFallback: true },
+        )?.url,
+      ).toBe(prefetchedRscUrl);
+    });
   });
 
   it("reuses a prefetched response only when mounted-slot context matches", () => {

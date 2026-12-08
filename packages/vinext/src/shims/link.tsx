@@ -90,6 +90,8 @@ import { getCurrentRoutePathnameForWarning } from "./internal/route-pattern-for-
 import { normalizeRouterHref, resolvePagesRouterHref } from "./internal/normalize-router-href.js";
 import { formatUrlObject, formatUrlObjectWithValidation } from "./internal/format-url-object.js";
 import {
+  allocateAppPrefetchSortId,
+  bumpAppPrefetchFetch,
   cancelQueuedAppPrefetchFetch,
   getAppPrefetchFetchClaimSequence,
   isAppPrefetchFetchClaimed,
@@ -658,7 +660,7 @@ function prefetchUrl(
           autoPrefetch.dynamicStaleTime !== "full-prefetch" &&
           hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
         ) {
-          joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner);
+          joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner, priority);
           return;
         }
         if (autoPrefetch.cacheForNavigation) {
@@ -713,7 +715,7 @@ function prefetchUrl(
             );
             shellEntry = shellCache.get(shellCacheKey);
           } else {
-            joinOwnedLinkPrefetch(shellEntry.fetchPromise, owner);
+            joinOwnedLinkPrefetch(shellEntry.fetchPromise, owner, priority);
           }
           await shellEntry?.pending?.catch(() => {});
         };
@@ -764,7 +766,7 @@ function prefetchUrl(
         // A full prefetch that joins a pending automatic one must not be left
         // with a learning-only result if that page renders dynamically.
         const onReuse = (entry: PrefetchCacheEntry, matchedCacheKey: string) => {
-          joinOwnedLinkPrefetch(entry.fetchPromise, owner);
+          joinOwnedLinkPrefetch(entry.fetchPromise, owner, priority);
           if (autoPrefetch.dynamicStaleTime === "full-prefetch") {
             promotePrefetchCacheEntryForNavigation(matchedCacheKey, entry);
           }
@@ -1124,6 +1126,12 @@ type LinkPrefetchInstance = {
   /** How many times this Link has left the viewport or unmounted. */
   leaveCount: number;
   pagesRouteHref?: string;
+  /**
+   * The queue order of this Link's prefetch requests (see
+   * `scheduleAppPrefetchFetch`), taken when it enters the viewport or is
+   * hovered.
+   */
+  prefetchSortId?: number;
   queuedViewportPrefetch: boolean;
   routerMode: LinkPrefetchRouterMode;
   viewportPrefetched: boolean;
@@ -1163,6 +1171,8 @@ type OwnedLinkPrefetch = {
   claimable?: Promise<Response>;
   /** The claim sequence when the last owner left; later claims are ignored. */
   droppedAt?: number;
+  /** The queue order of its requests, from the Link that created it. */
+  sortId?: number;
 };
 
 const ownedLinkPrefetches = new WeakMap<Promise<Response>, OwnedLinkPrefetch>();
@@ -1184,7 +1194,11 @@ function createOwnedLinkPrefetch(
   owner: LinkPrefetchInstance | undefined,
 ): OwnedLinkPrefetch | undefined {
   if (owner === undefined) return undefined;
-  return { owners: new Set([owner]), requests: [] };
+  return {
+    owners: new Set([owner]),
+    requests: [],
+    ...(owner.prefetchSortId === undefined ? {} : { sortId: owner.prefetchSortId }),
+  };
 }
 
 function hasVisibleOwner(owned: OwnedLinkPrefetch): boolean {
@@ -1215,6 +1229,7 @@ function scheduleOwnedLinkPrefetch(
     fetcher,
     priority,
     owned && (() => isOwnedLinkPrefetchWanted(owned)),
+    owned?.sortId,
   );
   owned?.requests.push(request);
   return request;
@@ -1255,11 +1270,27 @@ function trackOwnedLinkPrefetch(
 function joinOwnedLinkPrefetch(
   fetchPromise: Promise<Response> | undefined,
   owner: LinkPrefetchInstance | undefined,
+  priority: "low" | "high" = "low",
 ): void {
   const owned = fetchPromise && ownedLinkPrefetches.get(fetchPromise);
   if (!owned || owner === undefined) return;
   owned.owners.add(owner);
   owner.ownedPrefetches.add(owned);
+  // A hovered Link that joins another Link's queued prefetch moves it ahead.
+  if (priority === "high") bumpOwnedLinkPrefetch(owned, owner.prefetchSortId);
+}
+
+/**
+ * Move a prefetch's queued requests ahead of the others, with the hover
+ * priority for a "high" one. Ported from Next.js's rescheduleLinkPrefetch
+ * (client/components/links.ts), which bumps a Link's prefetch task on hover.
+ */
+function bumpOwnedLinkPrefetch(
+  owned: OwnedLinkPrefetch,
+  sortId: number = allocateAppPrefetchSortId(),
+): void {
+  owned.sortId = Math.max(owned.sortId ?? 0, sortId);
+  for (const request of owned.requests) bumpAppPrefetchFetch(request, "high", owned.sortId);
 }
 
 /** Called when a Link leaves the viewport or unmounts. */
@@ -1278,9 +1309,17 @@ function releaseOwnedLinkPrefetches(instance: LinkPrefetchInstance): void {
 
 function drainVisibleAppPrefetchQueue(): void {
   visibleAppPrefetchDrainScheduled = false;
-  while (true) {
-    const instance = visibleAppPrefetchQueue.pop();
-    if (!instance) return;
+  const batch = visibleAppPrefetchQueue.splice(0);
+  // Like Next.js, the Link nearest the top of the document, the first the
+  // IntersectionObserver reported, is prefetched first. Next.js schedules the
+  // entries in reverse so the top one is the most recent (links.ts); here each
+  // request is scheduled only after its RSC URL is hashed, so the batch is
+  // sent in document order, for the top Links to take the free slots, and its
+  // sort IDs are taken in reverse, for the top one to leave the queue first.
+  for (let index = batch.length - 1; index >= 0; index -= 1) {
+    batch[index]!.prefetchSortId = allocateAppPrefetchSortId();
+  }
+  for (const instance of batch) {
     instance.queuedViewportPrefetch = false;
     if (!instance.isVisible || instance.routerMode !== "app") continue;
     prefetchUrl(instance.href, instance.mode, "low", instance.pagesRouteHref, undefined, instance);
@@ -1739,6 +1778,12 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     // Next.js ignores intent on a Link that isn't visible yet
     // (rescheduleLinkPrefetch in client/components/links.ts).
     if (owner && !owner.isVisible) return;
+    if (owner) {
+      // The hover reschedules the Link's prefetch as the most recent one, with
+      // the hover priority, including requests its viewport prefetch queued.
+      owner.prefetchSortId = allocateAppPrefetchSortId();
+      for (const owned of owner.ownedPrefetches) bumpOwnedLinkPrefetch(owned, owner.prefetchSortId);
+    }
     prefetchUrl(
       normalizedHref,
       intentMode,

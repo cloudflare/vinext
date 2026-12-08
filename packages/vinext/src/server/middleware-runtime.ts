@@ -106,6 +106,13 @@ type ExecuteMiddlewareOptions = {
    * request as its page path while the matcher still tests the raw URL.
    */
   skipProxyUrlNormalize?: boolean;
+  /**
+   * The request the matcher's `has`/`missing` conditions test, when it differs
+   * from `request`. App Router strips the flight headers from the request
+   * middleware sees, but Next.js tests the matcher against the request as it
+   * arrived (see `middlewareMatcherRequest` in app-middleware.ts).
+   */
+  matcherRequest?: Request;
   module: MiddlewareModule;
   normalizedPathname?: string;
   /** Called only after the configured matcher accepts this request. */
@@ -625,7 +632,7 @@ async function executeMiddlewareModule(
       matchesMiddleware(
         candidate,
         matcher,
-        options.request,
+        options.matcherRequest ?? options.request,
         options.i18nConfig,
         requestedLocaleContext,
       ),

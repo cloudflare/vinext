@@ -770,12 +770,153 @@ function isPrefetchCacheEntryCompatibleWithMountedSlots(
   );
 }
 
+type PrefetchCacheEntryMatch = {
+  cacheKey: string;
+  entry: PrefetchCacheEntry;
+  /**
+   * Set when the entry is another URL's: the same pathname without a search
+   * string, standing in for this RSC URL (see `findEmptySearchPrefetchFallback`).
+   */
+  searchFallbackRscUrl?: string;
+};
+
+type FindPrefetchCacheEntryOptions = {
+  /**
+   * Let a navigation with a search string reuse the settled entry of its
+   * pathname without one, when it has no entry of its own or only one still in
+   * flight.
+   */
+  allowEmptySearchFallback?: boolean;
+};
+
 function findPrefetchCacheEntryForNavigation(
   rscUrl: string,
   interceptionContext: string | null,
   mountedSlotsHeader: string | null,
   additionalRscUrls: readonly string[] = [],
-): { cacheKey: string; entry: PrefetchCacheEntry } | null {
+  options: FindPrefetchCacheEntryOptions = {},
+): PrefetchCacheEntryMatch | null {
+  const match = findOwnPrefetchCacheEntryForNavigation(
+    rscUrl,
+    interceptionContext,
+    mountedSlotsHeader,
+    additionalRscUrls,
+  );
+  if (
+    options.allowEmptySearchFallback !== true ||
+    (match !== null && match.entry.pending === undefined)
+  ) {
+    return match;
+  }
+  // Like Next.js, a navigation whose own entry is missing or still in flight
+  // doesn't block on a request when the pathname was already prefetched.
+  return (
+    findEmptySearchPrefetchFallback(rscUrl, interceptionContext, mountedSlotsHeader) ?? match
+  );
+}
+
+/**
+ * Whether an entry's payload is the same for any search string of its URL: a
+ * settled, navigation-reusable page payload that rendered statically. A page
+ * reads search params on the server only through a dynamic render, which
+ * carries a dynamic stale time, so a static payload has none in it; client
+ * components read them from the URL. Shells, learning-only payloads, redirects
+ * and renders whose cache lifetime was still pending are left out.
+ */
+function canServeAnotherSearch(entry: PrefetchCacheEntry): boolean {
+  const snapshot = entry.snapshot;
+  return (
+    snapshot !== undefined &&
+    entry.pending === undefined &&
+    entry.outcome === "cache-seeded" &&
+    entry.cacheForNavigation !== false &&
+    (entry.prefetchKind === undefined || entry.prefetchKind === "navigation") &&
+    entry.optimisticRouteShell !== true &&
+    entry.searchAgnosticShell !== true &&
+    entry.dynamicStaleTime !== "learning-only" &&
+    snapshot.staticShell === undefined &&
+    snapshot.redirectHeader === undefined &&
+    snapshot.serverStaleTime?.kind !== "pending" &&
+    !isStaleTimeSeconds(snapshot.dynamicStaleTimeSeconds) &&
+    snapshot.completedDynamicStaleTimeSeconds === undefined
+  );
+}
+
+/**
+ * The settled entry of an RSC URL's pathname without a search string, which a
+ * navigation to the URL can reuse in place of its own.
+ *
+ * Ported from Next.js: deprecated_requestOptimisticRouteCacheEntry in
+ * packages/next/src/client/components/segment-cache/cache.ts, which bases a
+ * navigation with no fulfilled route entry on the route of the same pathname
+ * with an empty search string; with optimistic routing, the static segments it
+ * reuses don't vary on search params either. Like Next.js, it assumes the
+ * server doesn't redirect or rewrite the URL differently for its search string.
+ */
+function findEmptySearchPrefetchFallback(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+): PrefetchCacheEntryMatch | null {
+  let target: URL;
+  try {
+    target = parseRscRequestPath(rscUrl);
+  } catch {
+    return null;
+  }
+  stripRscCacheBustingSearchParam(target);
+  if (target.search === "") return null;
+  const now = Date.now();
+  for (const [cacheKey, entry] of getPrefetchCache()) {
+    if (!canServeAnotherSearch(entry)) continue;
+    const source = AppElementsWire.decodeCacheKey(cacheKey);
+    if (source.interceptionContext !== interceptionContext) continue;
+    if (normalizeRscCacheLookupUrl(source.rscUrl) !== target.pathname) continue;
+    if (
+      !isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader, interceptionContext)
+    ) {
+      continue;
+    }
+    if (resolvePrefetchCacheEntryExpiresAt(entry) <= now) continue;
+    return { cacheKey, entry, searchFallbackRscUrl: rscUrl };
+  }
+  return null;
+}
+
+/**
+ * The payload of an empty-search fallback, addressed to the URL it stands in
+ * for. Like Next.js, the rendered search is the requested one unless the
+ * pathname was rewritten to a search string of its own. The entry is left in
+ * the cache for its own URL, and its prepared elements, built for that URL,
+ * are not passed on.
+ */
+function readEmptySearchPrefetchFallback(match: PrefetchCacheEntryMatch): CachedRscResponse | null {
+  const { entry, searchFallbackRscUrl } = match;
+  const snapshot = entry.snapshot;
+  if (searchFallbackRscUrl === undefined || snapshot === undefined) return null;
+  const target = parseRscRequestPath(searchFallbackRscUrl);
+  stripRscCacheBustingSearchParam(target);
+  const rendered = snapshot.renderedPathAndSearch;
+  const result: CachedRscResponse = {
+    ...snapshot,
+    renderedPathAndSearch:
+      rendered === null || rendered.includes("?") ? rendered : `${rendered}${target.search}`,
+    url: searchFallbackRscUrl,
+    ...(entry.expiresAt !== undefined || snapshot.expiresAt !== undefined
+      ? { expiresAt: resolvePrefetchCacheEntryDataExpiresAt(entry) }
+      : {}),
+  };
+  delete result.preparedElements;
+  if (!holdsBfcacheOnlyData(entry)) consumedPrefetchesHeldOutsideBfcache.add(result);
+  return result;
+}
+
+function findOwnPrefetchCacheEntryForNavigation(
+  rscUrl: string,
+  interceptionContext: string | null,
+  mountedSlotsHeader: string | null,
+  additionalRscUrls: readonly string[],
+): PrefetchCacheEntryMatch | null {
   const cache = getPrefetchCache();
   const rscUrls = [rscUrl, ...additionalRscUrls];
 
@@ -836,13 +977,14 @@ export function hasPrefetchCacheEntryForNavigation(
     onReuse?: (entry: PrefetchCacheEntry, cacheKey: string) => void;
     /** Whether an in-flight entry counts as reusable. Defaults to true. */
     reusePending?: boolean;
-  } = {},
+  } & FindPrefetchCacheEntryOptions = {},
 ): boolean {
   const match = findPrefetchCacheEntryForNavigation(
     rscUrl,
     interceptionContext,
     mountedSlotsHeader,
     options.additionalRscUrls,
+    options,
   );
   if (match === null) return false;
 
@@ -1756,6 +1898,10 @@ export function seedPrefetchResponseSnapshot(
   fallbackTtlMs: number = DYNAMIC_NAVIGATION_CACHE_TTL,
   reuseAfterHistoryRestore: boolean = false,
   expiresAt: number = resolveCachedRscResponseExpiresAt(Date.now(), snapshot, fallbackTtlMs),
+  // A visited response built from a full or static-shell prefetch holds data
+  // Next keeps in the segment cache, outside the BFCache, so a dynamic-only
+  // revalidation (refresh() in an action) must not evict it.
+  heldOutsideBfcache: boolean = false,
 ): void {
   const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
   const cache = getPrefetchCache();
@@ -1768,6 +1914,7 @@ export function seedPrefetchResponseSnapshot(
     cacheForNavigation: true,
     cacheKeys: new Set([cacheKey]),
     expiresAt,
+    ...(heldOutsideBfcache ? { heldOutsideBfcache: true } : {}),
     mountedSlotsHeader,
     outcome: "cache-seeded",
     reuseAfterHistoryRestore,
@@ -2326,15 +2473,17 @@ export function peekPrefetchResponseForNavigation(
   rscUrl: string,
   interceptionContext: string | null = null,
   mountedSlotsHeader: string | null = null,
-  options?: { additionalRscUrls?: readonly string[] },
+  options?: { additionalRscUrls?: readonly string[] } & FindPrefetchCacheEntryOptions,
 ): CachedRscResponse | null {
   const match = findPrefetchCacheEntryForNavigation(
     rscUrl,
     interceptionContext,
     mountedSlotsHeader,
     options?.additionalRscUrls,
+    options,
   );
   if (!match) return null;
+  if (match.searchFallbackRscUrl !== undefined) return readEmptySearchPrefetchFallback(match);
 
   const { cacheKey, entry } = match;
   if (entry.pending || entry.outcome !== "cache-seeded") return null;
@@ -2361,7 +2510,7 @@ export function consumePrefetchResponse(
   rscUrl: string,
   interceptionContext: string | null = null,
   mountedSlotsHeader: string | null = null,
-  options?: { additionalRscUrls?: readonly string[] },
+  options?: { additionalRscUrls?: readonly string[] } & FindPrefetchCacheEntryOptions,
 ): CachedRscResponse | null {
   const cache = getPrefetchCache();
   const exactCacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
@@ -2383,8 +2532,10 @@ export function consumePrefetchResponse(
     interceptionContext,
     mountedSlotsHeader,
     options?.additionalRscUrls,
+    options,
   );
   if (!match) return null;
+  if (match.searchFallbackRscUrl !== undefined) return readEmptySearchPrefetchFallback(match);
   const { cacheKey, entry } = match;
 
   return consumeMatchedPrefetchResponse(cacheKey, entry, mountedSlotsHeader);
@@ -2472,7 +2623,7 @@ export function isConsumedPrefetchHeldOutsideBfcache(snapshot: CachedRscResponse
 type ConsumePrefetchResponseForNavigationOptions = {
   additionalRscUrls?: readonly string[];
   shouldConsume?: () => boolean;
-};
+} & FindPrefetchCacheEntryOptions;
 
 export async function consumePrefetchResponseForNavigation(
   rscUrl: string,
@@ -2486,6 +2637,7 @@ export async function consumePrefetchResponseForNavigation(
     interceptionContext,
     mountedSlotsHeader,
     options?.additionalRscUrls,
+    options,
   );
   if (!match) return null;
   const { cacheKey, entry } = match;
@@ -2494,6 +2646,7 @@ export async function consumePrefetchResponseForNavigation(
   // the caller prepared this lookup must not promote its destination past the
   // concurrency cap, where it would compete with the current navigation.
   if (options?.shouldConsume?.() === false) return null;
+  if (match.searchFallbackRscUrl !== undefined) return readEmptySearchPrefetchFallback(match);
 
   // Claim only a request that was still in flight when this navigation began.
   // A zero dynamic stale time may expire the completed entry immediately, but

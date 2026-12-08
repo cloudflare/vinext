@@ -235,7 +235,6 @@ describe("legacy image blur placeholder", () => {
   });
 });
 
-
 // Next.js's getWidths (client/legacy/image.tsx): fill and responsive images
 // offer every device width, fixed and intrinsic ones their 1x and 2x widths.
 describe("legacy image srcSet widths", () => {
@@ -314,6 +313,16 @@ describe("legacy image remote sources", () => {
     expect(img.src).toBe("https://images.example.com/a.jpg");
   });
 
+  // Where the server fetches remote sources (the Node.js server, Workers),
+  // an allowed remote image goes through /_next/image, as in Next.js.
+  it("sends an allowed remote image through the optimizer when the server fetches remote sources", async () => {
+    vi.stubEnv("__VINEXT_IMAGE_REMOTE_OPTIMIZATION", "true");
+    const Image = await importWithRemotePatterns("production");
+    expect(image(renderWith(Image, "https://images.example.com/a.jpg")).src).toBe(
+      "/_next/image?url=https%3A%2F%2Fimages.example.com%2Fa.jpg&w=128&q=75",
+    );
+  });
+
   it("keeps the optimizer URL for an unconfigured host in production", async () => {
     const Image = await importWithRemotePatterns("production");
     expect(image(renderWith(Image, "https://other.example.com/a.jpg")).src).toBe(
@@ -344,5 +353,52 @@ describe("legacy image remote sources", () => {
     expect(() => renderWith(Image, "https://other.example.com/a.jpg")).toThrow(
       'Invalid src prop (https://other.example.com/a.jpg) on `next/image`, hostname "other.example.com" is not configured under images in your `next.config.js`',
     );
+  });
+});
+
+// Next.js's client/legacy/image.tsx picks the loader from images.loader.
+describe("legacy image configured loaders", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  async function importWithLoader(loader: string, path: string) {
+    vi.stubEnv("__VINEXT_IMAGE_LOADER", loader);
+    vi.stubEnv("__VINEXT_IMAGE_PATH", path);
+    vi.resetModules();
+    return (await import("../packages/vinext/src/shims/legacy-image.js")).default;
+  }
+
+  function src(Image: typeof LegacyImage): string {
+    return image(
+      renderToStaticMarkup(
+        React.createElement(Image, {
+          src: "/photo.jpg",
+          alt: "",
+          width: 64,
+          height: 64,
+          layout: "fixed",
+          priority: true,
+        }),
+      ),
+    ).src;
+  }
+
+  it("builds imgix URLs", async () => {
+    const Image = await importWithLoader("imgix", "https://example.imgix.net/");
+    expect(src(Image)).toBe("https://example.imgix.net/photo.jpg?auto=format&fit=max&w=128");
+  });
+
+  it("builds cloudinary URLs", async () => {
+    const Image = await importWithLoader("cloudinary", "https://res.cloudinary.com/demo/image/upload/");
+    expect(src(Image)).toBe(
+      "https://res.cloudinary.com/demo/image/upload/f_auto,c_limit,w_128,q_auto/photo.jpg",
+    );
+  });
+
+  it("builds akamai URLs", async () => {
+    const Image = await importWithLoader("akamai", "https://example.akamaized.net/");
+    expect(src(Image)).toBe("https://example.akamaized.net/photo.jpg?imwidth=128");
   });
 });

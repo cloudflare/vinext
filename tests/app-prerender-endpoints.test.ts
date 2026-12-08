@@ -313,7 +313,6 @@ describe("App prerender endpoint helpers", () => {
     );
 
     expect(collectPrefetchHints).toHaveBeenCalledWith({
-      affinity: null,
       pathname: "/blog/hello",
       pattern: "/blog/:slug",
       rscData: new Uint8Array([1, 2, 3]),
@@ -322,24 +321,49 @@ describe("App prerender endpoint helpers", () => {
     await expect(response?.json()).resolves.toMatchObject({ name: "", prefetchHints: 0 });
   });
 
-  it("discards an unconsumed build-time prefetch head by affinity", async () => {
-    const discardPrefetchHead = vi.fn();
+  it("answers 404 for a path the collector does not match, and 400 without its route", async () => {
+    const collectPrefetchHints = vi.fn(async () => null);
+    const options = {
+      collectPrefetchHints,
+      isPrerenderEnabled: () => true,
+      pathname: "/__vinext/prerender/prefetch-hints",
+      staticParamsMap: {},
+    };
+
+    const unmatched = await handleAppPrerenderEndpoint(
+      new Request(
+        "http://localhost/__vinext/prerender/prefetch-hints?pathname=%2Fapi&pattern=%2Fapi",
+        { body: new Uint8Array([1]), method: "POST" },
+      ),
+      options,
+    );
+    expect(unmatched?.status).toBe(404);
+
+    const missing = await handleAppPrerenderEndpoint(
+      new Request("http://localhost/__vinext/prerender/prefetch-hints", { method: "POST" }),
+      options,
+    );
+    expect(missing?.status).toBe(400);
+    expect(collectPrefetchHints).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the prefetch-hints endpoint closed outside prerendering", async () => {
+    const collectPrefetchHints = vi.fn();
     const response = await handleAppPrerenderEndpoint(
-      new Request("http://localhost/__vinext/prerender/prefetch-hints", {
-        method: "DELETE",
-      }),
+      new Request(
+        "http://localhost/__vinext/prerender/prefetch-hints?pathname=%2F&pattern=%2F",
+        { body: new Uint8Array([1]), method: "POST" },
+      ),
       {
-        collectPrefetchHints: vi.fn(),
-        discardPrefetchHead,
-        isPrerenderEnabled: () => true,
+        collectPrefetchHints,
+        isPrerenderEnabled: () => false,
         pathname: "/__vinext/prerender/prefetch-hints",
-        prerenderAffinity: "render-3",
         staticParamsMap: {},
       },
     );
 
-    expect(response?.status).toBe(204);
-    expect(discardPrefetchHead).toHaveBeenCalledWith("render-3");
+    expect(response?.status).toBe(404);
+    expect(collectPrefetchHints).not.toHaveBeenCalled();
   });
 
   it("calls generateStaticParams with object parent params and serializes the result", async () => {

@@ -6,7 +6,10 @@ import {
   type AppRouteTreePrefetchRoute,
   type TreePrefetch,
 } from "../packages/vinext/src/server/app-route-tree-prefetch.js";
-import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
+import {
+  AppElementsWire,
+  APP_ROUTE_HEAD_ID_PREFIX,
+} from "../packages/vinext/src/server/app-elements.js";
 
 const ParentInlinedIntoSelf = 0b100000;
 const InlinedIntoChild = 0b1000000;
@@ -129,6 +132,32 @@ describe("App Router route tree prefetch", () => {
         }),
       ]),
     );
+  });
+
+  it("measures the head from the payload's own route head entry", async () => {
+    // Next.js measures the head decoded from the page payload itself
+    // (collect-segment-data.tsx collectPrefetchHints), not a second render.
+    const pageId = AppElementsWire.encodePageId("/products", null);
+    const routeId = AppElementsWire.encodeRouteId("/products", null);
+    const rendered: unknown[] = [];
+    const sizes = await measureAppRouteTreePrefetchSizes(
+      {
+        __layoutIds: [],
+        [`${APP_ROUTE_HEAD_ID_PREFIX}${routeId}`]: "payload head",
+        [pageId]: "page output",
+        [routeId]: "route output",
+      },
+      (model) => {
+        const rsc = (model as Record<string, unknown>).rsc;
+        rendered.push(rsc);
+        return new Blob([String(rsc)]).stream();
+      },
+    );
+
+    expect(rendered).toContain("payload head");
+    expect(rendered).not.toContain("route output");
+    expect(sizes.head).toBeGreaterThan(0);
+    expect(sizes.page).toBeGreaterThan(0);
   });
 
   it("keeps full parallel-slot identities and recognizes children-slot pages", async () => {

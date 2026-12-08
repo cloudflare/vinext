@@ -459,3 +459,34 @@ test.describe("production next.config cacheLife profiles", () => {
     expect(rsc["x-nextjs-stale-time"]).toBe("30");
   });
 });
+
+// Issue #2924. Ported from Next.js: test/e2e/app-dir/use-cache-private
+// (use-cache-private.test.ts), production branches.
+test.describe('production "use cache: private" in a route handler', () => {
+  test("dedupes private caches within a route handler request", async ({ request }) => {
+    const response = await request.get("/use-cache-private-route-handler?id=dedupe", {
+      headers: { cookie: "use-cache-private-test=from-cookie" },
+    });
+    expect(response.status()).toBe(200);
+    const { concurrentA, concurrentB, sequential } = await response.json();
+
+    expect(concurrentA).toMatch(/^dedupe:from-cookie:/);
+    expect(concurrentB).toBe(concurrentA);
+    expect(sequential).toBe(concurrentA);
+  });
+
+  test("does not share a route handler private cache entry across requests", async ({
+    request,
+  }) => {
+    const fetchValue = async () => {
+      const response = await request.get("/use-cache-private-route-handler?id=cross-request");
+      expect(response.status()).toBe(200);
+      return (await response.json()).concurrentA as string;
+    };
+
+    // In production private entries are neither persisted nor shared across
+    // requests, so every request runs the cache function again.
+    const initialValue = await fetchValue();
+    expect(await fetchValue()).not.toBe(initialValue);
+  });
+});

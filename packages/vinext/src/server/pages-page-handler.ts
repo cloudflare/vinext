@@ -115,6 +115,8 @@ import {
   type PagesGetInitialPropsRouter,
 } from "./pages-get-initial-props.js";
 import { logRequestError } from "./request-error-log.js";
+import { notFoundStaticAssetResponse } from "./http-error-responses.js";
+import { isNonHtmlSubresourceRequest } from "./non-html-sec-fetch-dest.js";
 import type { FontOwners, FontPreload } from "vinext/shims/font-utils";
 
 export async function renderTracedPagesPageResponse(
@@ -721,6 +723,13 @@ export function createPagesPageHandler(
     let renderAsPath = asPath;
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
+      if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+        return notFoundStaticAssetResponse();
+      }
       if (isDataReq) {
         return buildNextDataNotFoundResponse();
       }
@@ -891,6 +900,9 @@ export function createPagesPageHandler(
       isOnDemandRevalidate: isOnDemandRevalidateRequest(
         request.headers.get(PRERENDER_REVALIDATE_HEADER),
       ),
+      // A Pages render has no headers context, so a CDN adapter that reads
+      // under the request's host (Static Assets, #5161) takes it from here.
+      requestHost: request.headers.get("host"),
     });
 
     // The req/res `_app`, the page data and `_document` share for this render.

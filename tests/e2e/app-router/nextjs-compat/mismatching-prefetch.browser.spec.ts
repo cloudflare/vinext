@@ -3,7 +3,7 @@ import type { Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Route } from "@playwright/test";
 import { linkFixtureNodeModules, waitForAppRouterHydration } from "../../helpers";
 
 type ProductionApp = {
@@ -19,7 +19,16 @@ async function closeServer(server: Server): Promise<void> {
   await closed;
 }
 
-async function writeFixture(fixtureRoot: string): Promise<void> {
+/**
+ * `middleware`: vinext's own variant, a page with loading.tsx and middleware
+ * that skips prefetches in its body.
+ * `next-proxy`: the Next.js fixture as written, a Cache Components page whose
+ * own Suspense boundary holds the dynamic content and a proxy whose matcher
+ * skips prefetches with `missing: Next-Router-Prefetch`.
+ */
+type FixtureVariant = "middleware" | "next-proxy";
+
+async function writeFixture(fixtureRoot: string, variant: FixtureVariant): Promise<void> {
   const appDir = path.join(fixtureRoot, "app");
   const sourceDir = path.join(appDir, "mismatching-prefetch");
   const dynamicDir = path.join(sourceDir, "dynamic-page", "[param]");

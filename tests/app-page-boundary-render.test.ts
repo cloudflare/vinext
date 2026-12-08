@@ -1416,6 +1416,64 @@ describe("app page boundary render helpers", () => {
     });
   });
 
+  it("leaves the convention's head out of a Cache Components prerender's error shell", async () => {
+    // Next.js 16.4.6 (vercel/next.js#94134) renders the cacheComponents
+    // prerender's error recovery payload with shouldRenderMetadataAndViewport
+    // false: a dynamic not-found generateViewport() or generateMetadata() must
+    // not hold back (or abandon) the shell. The route's head still renders.
+    // Ref: test/e2e/app-dir/cache-components-errors (not-found-dynamic-head).
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const common = createCommonOptions();
+    const conventionViewport = vi.fn(() => new Promise<never>(() => {}));
+    const conventionMetadata = vi.fn(() => new Promise<never>(() => {}));
+    const rendered = await workUnitAsyncStorage.run(
+      {
+        type: "prerender",
+        renderSignal: new AbortController().signal,
+        route: "/not-found-dynamic-head/[slug]",
+        signalPrerenderBailout: () => {},
+      },
+      () =>
+        renderAppPageHttpAccessFallback<TestModule>({
+          ...common,
+          matchedParams: { slug: "missing" },
+          renderToReadableStream: renderElementToFizzStream,
+          route: {
+            layoutTreePositions: [0],
+            layouts: [rootLayoutModule],
+            notFound: {
+              default: NotFoundBoundary,
+              generateMetadata: conventionMetadata,
+              generateViewport: conventionViewport,
+            },
+            notFoundTreePosition: 2,
+            page: { default: () => null },
+            pattern: "/not-found-dynamic-head/[slug]",
+            routeSegments: ["not-found-dynamic-head", "[slug]"],
+          },
+          routeHead: {
+            prepared: {
+              accessError: Promise.resolve(null),
+              metadata: Promise.resolve({ title: "Route title" }),
+              metadataPlacement: "head" as const,
+              viewport: Promise.resolve({ themeColor: "#222222" }),
+            },
+            observeSearchParams: false,
+            searchParams: new URLSearchParams(),
+            streamMetadata: true,
+          },
+          statusCode: 404,
+        }),
+    );
+    const html = await rendered?.text();
+    expect(rendered?.status).toBe(404);
+    expect(html).toContain("<title>Route title</title>");
+    expect(html).toContain('name="theme-color" content="#222222"');
+    expect(conventionViewport).not.toHaveBeenCalled();
+    expect(conventionMetadata).not.toHaveBeenCalled();
+  });
+
   it("drops a redirect() or an error from the convention's generateMetadata(), as Next.js's error shell does", async () => {
     // Next.js 16.2.7 answers 404 with no redirect for a browser and an
     // HTML-limited bot alike: its error shell's metadata has no outlet.

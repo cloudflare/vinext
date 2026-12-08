@@ -111,7 +111,7 @@ catalog:
   vite-plugin-commonjs: ^0.10.4
   vite-plus: 1.9.0
   vitest: 5.1.2
-  web-vitals: ^4.2.4
+  web-vitals: ^6.2.2
   wrangler: ^4.153.0
   zod: 3.24.3
   knip: ^6.16.0

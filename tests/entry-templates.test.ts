@@ -10,7 +10,7 @@ import os from "node:os";
 import vm from "node:vm";
 import { toSlash } from "pathslash";
 import { parseAst } from "vite";
-import { describe, it, expect } from "vite-plus/test";
+import { describe, it, expect, vi } from "vite-plus/test";
 import {
   generateBrowserEntry,
   generateBrowserRouteManifestModule,
@@ -2994,6 +2994,52 @@ describe("App Router entry templates", () => {
     expect(code).toContain(
       "authorizationParams: pickParams(authorizationRoute, intercept.authorizationSourceParams)",
     );
+  });
+
+  it("guards a Node server build against loading in workerd, before any other import (#3185)", async () => {
+    const guarded = generateRscEntry(
+      "/tmp/test/app",
+      minimalAppRoutes,
+      null,
+      [],
+      null,
+      "",
+      false,
+      { nodeServerBuild: true },
+    );
+    const guardImport = guarded.indexOf("/node-build-workerd-guard.js");
+    expect(guardImport).toBeGreaterThanOrEqual(0);
+    expect(guardImport).toBeLessThan(guarded.indexOf("/server-globals.js"));
+    expect(guarded.slice(0, guardImport).match(/^import /gm)).toBeNull();
+
+    for (const code of [
+      generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false),
+      generateRscEntry(
+        "/tmp/test/app",
+        minimalAppRoutes,
+        null,
+        [],
+        null,
+        "",
+        false,
+        { nodeServerBuild: true },
+        null,
+        true,
+      ),
+    ]) {
+      expect(code).not.toContain("node-build-workerd-guard");
+    }
+
+    // The guard names the fix in workerd, and stays inert on Node.
+    const guard = await import("../packages/vinext/src/server/node-build-workerd-guard.js");
+    expect(guard.isRunningInWorkerd()).toBe(false);
+    vi.stubGlobal("navigator", { userAgent: "Cloudflare-Workers" });
+    try {
+      expect(guard.isRunningInWorkerd()).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(guard.NODE_BUILD_IN_WORKERD_MESSAGE).toContain("add cloudflare() to vite.config");
   });
 
   it("installs server globals before App Router user modules are imported", () => {

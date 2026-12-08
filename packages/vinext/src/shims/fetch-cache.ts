@@ -1221,6 +1221,9 @@ function cloneDedupeResponse(response: Response): [Response, Response] {
   return [buildDedupeClone(body1, response), buildDedupeClone(body2, response)];
 }
 
+/** Statuses a `Response` can be built with whose body must be null (Fetch spec). */
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
 function buildCachedFetchResponse(
   data: CachedFetchValue["data"],
   input: string | URL | Request,
@@ -1230,8 +1233,16 @@ function buildCachedFetchResponse(
   // Entries written before framing was stripped, or by another runtime that
   // stored a decoded body, still carry the compressed message's headers.
   omitStaleDecodedFramingHeaders(headers, body);
-  const response = new Response(body, {
-    status: data.status ?? 200,
+  const status = data.status ?? 200;
+  // The Fetch spec's null body statuses (101, 103, 204, 205, 304) reject any
+  // non-null body, an empty Buffer included: `new Response(Buffer.alloc(0),
+  // { status: 204 })` throws a TypeError. vinext stores only 200s itself, but
+  // a shared handler another writer filled can hold a 204/205/304, and the hit
+  // must rebuild it with the null body the original response carried. Next.js
+  // 16.4.6 (patch-fetch.ts) passes the Buffer unconditionally, so such a hit
+  // throws there; this keeps it working. 101/103 can't be constructed at all.
+  const response = new Response(NULL_BODY_STATUSES.has(status) ? null : body, {
+    status,
     headers,
   });
   // `data.url` is typed as required, but cached entries may cross a

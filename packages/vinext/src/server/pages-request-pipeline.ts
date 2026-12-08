@@ -64,6 +64,7 @@ import {
   methodNotAllowedResponse,
   sanitizeMethodNotAllowedHeaders,
 } from "./http-error-responses.js";
+import { isNonHtmlSubresourceRequest } from "./non-html-sec-fetch-dest.js";
 import {
   markRouteCacheabilityDynamic,
   resetRouteCacheability,
@@ -968,6 +969,11 @@ export async function runPagesRequest(
   // Like Next.js, only a pathname under the basePath resolves to a file, API
   // route, or page. A rewrite's destination decides this, not the request.
   const isOutsideBasePathUnclaimed = () => basePath && !resolvedPathnameHasBasePath;
+  // A subresource (an image, a font...) gets the plain-text 404 too, as in
+  // Next.js's router-server.ts `isNonHtmlSecFetchDest()` check.
+  const isPlainTextNotFound = () =>
+    isMissingBuildAsset() ||
+    isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"));
   // Like Next.js, keep the routing response headers (config headers and
   // middleware next() headers) and the middleware status on the
   // outside-basePath 404, as on any other response.
@@ -982,7 +988,7 @@ export async function runPagesRequest(
         middlewareHeaders,
         middlewareStatus,
       ),
-      isMissingBuildAsset(),
+      isPlainTextNotFound(),
     ),
   });
 
@@ -1347,7 +1353,10 @@ export async function runPagesRequest(
       deps.hasMiddleware &&
       !renderPageMatch &&
       response.status === 404 &&
-      (middlewareStatus === undefined || middlewareStatus === 200 || middlewareStatus === 404)
+      (middlewareStatus === undefined || middlewareStatus === 200 || middlewareStatus === 404) &&
+      // Next.js answers a subresource's data miss with the plain-text 404
+      // before its middleware soft miss, as the page handler did.
+      !isPlainTextNotFound()
     ) {
       const headers = new Headers(response.headers);
       headers.set("content-type", "application/json");

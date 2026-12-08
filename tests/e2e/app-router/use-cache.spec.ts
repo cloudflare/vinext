@@ -454,4 +454,41 @@ test.describe('"use cache: private"', () => {
     await expect(page.getByTestId("search-param")).toBeVisible();
     await expect(page.getByTestId("search-param")).toHaveText("bar");
   });
+
+  // Issue #2924. Ported from Next.js: test/e2e/app-dir/use-cache-private
+  // ("dedupes private caches within a route handler request").
+  test("dedupes private caches within a route handler request", async ({ request }) => {
+    const response = await request.get(`${BASE}/use-cache-private-route-handler?id=dedupe`, {
+      headers: { cookie: "use-cache-private-test=from-cookie" },
+    });
+    expect(response.status()).toBe(200);
+    const { concurrentA, concurrentB, sequential } = await response.json();
+
+    // The cache function read the request's cookie.
+    expect(concurrentA).toMatch(/^dedupe:from-cookie:/);
+    // Two concurrent calls join a single in-flight invocation.
+    expect(concurrentB).toBe(concurrentA);
+    // A call made after the in-flight window is served the retained entry.
+    expect(sequential).toBe(concurrentA);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/use-cache-private ("does not share a
+  // route handler private cache entry across requests"), dev branch: the dev
+  // server persists the private entry (issue #2110), always stale, so the next
+  // request serves it while a fresh one warms in the background.
+  test("serves a route handler private entry stale in dev, then the warmed one", async ({
+    request,
+  }) => {
+    const fetchValue = async () => {
+      const response = await request.get(`${BASE}/use-cache-private-route-handler?id=cross-request`);
+      expect(response.status()).toBe(200);
+      return (await response.json()).concurrentA as string;
+    };
+
+    const initialValue = await fetchValue();
+    expect(await fetchValue()).toBe(initialValue);
+    await expect(async () => {
+      expect(await fetchValue()).not.toBe(initialValue);
+    }).toPass({ timeout: 10_000 });
+  });
 });

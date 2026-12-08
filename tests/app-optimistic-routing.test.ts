@@ -1,8 +1,21 @@
-import { describe, expect, it } from "vite-plus/test";
-import { createElement, isValidElement, Suspense } from "react";
+import { describe, expect, it, vi } from "vite-plus/test";
+import {
+  createElement,
+  Fragment,
+  isValidElement,
+  Suspense,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
+import { ErrorBoundary, RedirectBoundary } from "vinext/shims/error-boundary";
+import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
+import { Slot } from "vinext/shims/slot";
 import {
   AppElementsWire,
+  APP_BFCACHE_SEGMENT_IDENTITIES_KEY,
   APP_PREFETCH_LOADING_SHELL_MARKER_KEY,
+  APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY,
+  APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY,
   APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY,
   APP_STREAMING_METADATA_BODY_ID_PREFIX,
   readOptimisticStateKeyRebinder,
@@ -21,6 +34,7 @@ import {
   matchOptimisticRouteManifestRoute,
   resolveOptimisticNavigationParamsForHref,
   resolveOptimisticNavigationPayload,
+  settleOptimisticRouteRows,
   type OptimisticRouteTemplate,
 } from "../packages/vinext/src/server/app-optimistic-routing.js";
 import type {
@@ -29,7 +43,10 @@ import type {
   RouteManifestRoute,
   RouteManifestSlotBinding,
 } from "../packages/vinext/src/routing/app-route-graph.js";
-import { createAppPageSourcePage } from "../packages/vinext/src/server/app-page-segment-state.js";
+import {
+  createAppPageSourcePage,
+  resolveAppPageRouteStateKey,
+} from "../packages/vinext/src/server/app-page-segment-state.js";
 import {
   createBfcacheChildSegmentStateKey,
   createNestedBfcacheSlotSegmentId,
@@ -175,6 +192,88 @@ function createBlogLoadingShellElements(
   };
 }
 
+function blogRouteStateKey(slug: string): string {
+  return resolveAppPageRouteStateKey(["blog", "[slug]"], { slug });
+}
+
+function routeElementId(slug: string): string {
+  return AppElementsWire.encodeRouteId(`/blog/${slug}`, null);
+}
+
+function blogPageIdentity(slug: string): string {
+  return deriveBfcacheSegmentIdentity({
+    boundSegmentKey: blogRouteStateKey(slug),
+    graphId: "page:/blog/:slug",
+    kind: "page",
+    rootBoundaryId: "/",
+  });
+}
+
+// A loading shell that stops at the route's own loading.tsx: the route entry
+// and page entry carry the boundaries the full render keys by route state,
+// which the server names.
+function createBlogMirroredLoadingShellElements(slug: string): AppElements {
+  const routeId = routeElementId(slug);
+  const pageId = AppElementsWire.encodePageId(`/blog/${slug}`, null);
+  const key = blogRouteStateKey(slug);
+  return {
+    ...AppElementsWire.createMetadataEntries({
+      bfcacheSegmentIdentities: { [pageId]: blogPageIdentity(slug) },
+      interceptionContext: null,
+      layoutIds: ["layout:/"],
+      rootLayoutTreePath: "/",
+      routeGraphId: "route:/blog/:slug",
+      routeId,
+    }),
+    [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
+    [APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY]: key,
+    [pageId]: createElement(Suspense, { fallback: createElement("p", null, "Loading"), key }, null),
+    [routeId]: createElement(
+      "main",
+      null,
+      createElement(Suspense, { fallback: createElement("p", null, "Loading"), key }, "Page slot"),
+    ),
+  };
+}
+
+function learnBlogShell(elements: AppElements, slug: string): OptimisticRouteTemplate {
+  const template = createOptimisticRouteTemplate({
+    allowLoadingShell: true,
+    basePath: "",
+    elements,
+    href: `/blog/${slug}`,
+    interceptionContext: null,
+    mountedSlotsHeader: null,
+    routeManifest: blogManifest(),
+  });
+  if (template === null) throw new Error("Expected optimistic route template");
+  return template;
+}
+
+// Commits a blog template for /blog/<slug>, as a navigation there does.
+function commitBlogShell(template: OptimisticRouteTemplate, slug: string): AppElements | null {
+  return createOptimisticRouteElements(template, { slug }, blogRouteStateKey(slug));
+}
+
+function readSuspense(value: unknown) {
+  if (
+    !isValidElement<{ children?: unknown; fallback?: unknown }>(value) ||
+    value.type !== Suspense
+  ) {
+    throw new Error("Expected a Suspense boundary");
+  }
+  return value;
+}
+
+function readChild(value: unknown): unknown {
+  if (!isValidElement<{ children?: unknown }>(value)) throw new Error("Expected an element");
+  return value.props.children;
+}
+
+function readTypeName(value: unknown): string | undefined {
+  return isValidElement(value) ? (value.type as { name?: string }).name : undefined;
+}
+
 function staticSettingsManifest(): RouteManifest {
   return manifest([
     route({
@@ -295,7 +394,7 @@ describe("App Router optimistic routing", () => {
     }
 
     const pageId = AppElementsWire.encodePageId("/blog/post-1", null);
-    const optimisticElements = createOptimisticRouteElements(template);
+    const optimisticElements = createOptimisticRouteElements(template)!;
     expect(optimisticElements[pageId]).not.toBe(elements[pageId]);
 
     const navigationPayload = resolveOptimisticNavigationPayload({
@@ -411,7 +510,7 @@ describe("App Router optimistic routing", () => {
       [pageId]: pageIdentity("/blog/post-1"),
     });
     // Its own URL keeps the learned keys.
-    const ownElements = createOptimisticRouteElements(template);
+    const ownElements = createOptimisticRouteElements(template)!;
     expect(ownElements[routeId]).toBe(elements[routeId]);
     expect(readOptimisticStateKeyRebinder(ownElements)).toBeNull();
   });
@@ -586,7 +685,7 @@ describe("App Router optimistic routing", () => {
     });
 
     expect(template?.pageElementIds).toEqual([childrenSlotId]);
-    expect(createOptimisticRouteElements(template!)[childrenSlotId]).not.toBe(
+    expect(createOptimisticRouteElements(template!)![childrenSlotId]).not.toBe(
       elements[childrenSlotId],
     );
   });
@@ -2010,6 +2109,9 @@ describe("optimistic route template store", () => {
       pageElementIds: [],
       params: {},
       routeId,
+      routeStateKey: null,
+      shellSlotIds: [],
+      urlRouteStateKey: "[]",
     };
   }
 

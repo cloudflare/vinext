@@ -2699,6 +2699,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       pathname === "/__vinext/prerender/static-params" ||
       pathname === "/__vinext/prerender/param-matching" ||
       pathname === "/__vinext/prerender/pages-static-paths" ||
+      pathname === "/__vinext/prerender/prefetch-hints" ||
       pathname === "/__vinext/prerender/metadata-routes" ||
       // Only the prerender serves it; at runtime it is an ordinary request.
       (pathname === VINEXT_PRERENDER_NOT_FOUND_PATH && process.env.VINEXT_PRERENDER === "1")

@@ -59,8 +59,9 @@ import {
   CACHE_FUNCTION_REVALIDATOR_ID,
   captureResponseStoreDataRegeneration,
   DATA_REVALIDATOR_ID,
+  isResponseStorePageShell,
+  PAGE_SHELL_HEADER,
   runWithResponseStoreInvocation,
-  SHELL_REPLAY,
   setResponseStore,
   trackResponseStoreRegenerationWork,
   type ResponseStoreInvocationCapture,
@@ -349,20 +350,28 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
         // entry may be read in the part of the page a stored shell holds,
         // which only a whole render runs: resuming the shell would never call
         // the cached function, and the regeneration would rewrite nothing.
-        const isShell = input.args.length > 2 && input.args[1] === SHELL_REPLAY;
-        return captureResponseStoreDataRegeneration(input.args[0], async () => {
-          const response = await invokeResponseStage(
-            restoreRequest(invocation),
-            invocation.props,
-            env,
-            ctx,
-            isShell ? { cache: "bypass" } : { cache: "bypass", regeneratesDataEntry: true },
-          );
-          await response.body?.pipeTo(new WritableStream());
-          // The App and Pages response stages refuse another build's invocation
-          // with a 409. The entry outlives deploys; its page replay doesn't.
-          if (response.status === 409) return "incompatible";
-        });
+        // A path's own shell under its page's keys regenerates under them.
+        const replay = input.args.length > 2 ? parseDataReplay(input.args[1]) : undefined;
+        const isShell = replay?.shell === true;
+        const pageParts = replay?.pageParts;
+        return captureResponseStoreDataRegeneration(
+          input.args[0],
+          async () => {
+            const response = await invokeResponseStage(
+              restoreRequest(invocation),
+              invocation.props,
+              env,
+              ctx,
+              isShell ? { cache: "bypass" } : { cache: "bypass", regeneratesDataEntry: true },
+              pageParts ? { pageParts } : undefined,
+            );
+            await response.body?.pipeTo(new WritableStream());
+            // The App and Pages response stages refuse another build's invocation
+            // with a 409. The entry outlives deploys; its page replay doesn't.
+            if (response.status === 409) return "incompatible";
+          },
+          replay?.ownShell === true,
+        );
       }
       throw new Error(`Unknown vinext response-store revalidator ${input.id}`);
     },
@@ -386,6 +395,10 @@ async function cacheRequest(invocation: StoredInvocation): Promise<Request> {
     RESPONSE_STORE_KEY_PARAM,
     `v1.${[...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`,
   );
+  return storeKeyRequest(url.toString());
+}
+
+function storeKeyRequest(url: string): Request {
   // The opaque URL already partitions these selectors. Keep every Vary field
   // present so cache-selection rules agree on the selected representation.
   return new Request(url, {
@@ -394,6 +407,40 @@ async function cacheRequest(invocation: StoredInvocation): Promise<Request> {
     // A stored redirect is the response; following it would look up its target.
     redirect: "manual",
   });
+}
+
+/**
+ * What a data revalidator replays beside the render: whether its entry is a
+ * shell, its page's keys, and whether the entry is a part of a path's own
+ * shell. Entries stored before page keys were replayed carry
+ * the data cache's `SHELL_REPLAY`, which reads as a shell without page keys.
+ */
+function parseDataReplay(value: unknown): {
+  ownShell: boolean;
+  pageParts: ResponseStoreInvocationCapture["pageParts"];
+  shell: boolean;
+} {
+  let replay: unknown;
+  try {
+    replay = typeof value === "string" ? JSON.parse(value) : undefined;
+  } catch {
+    replay = undefined;
+  }
+  if (replay === null || typeof replay !== "object") {
+    return { ownShell: false, pageParts: undefined, shell: false };
+  }
+  const document = Reflect.get(replay, "document");
+  const rsc = Reflect.get(replay, "rsc");
+  const pageParts = {
+    ...(typeof document === "string" ? { document: storeKeyRequest(document) } : {}),
+    ...(typeof rsc === "string" ? { rsc: storeKeyRequest(rsc) } : {}),
+  };
+  return {
+    ownShell: Reflect.get(replay, "ownShell") === true,
+    pageParts: Object.keys(pageParts).length ? pageParts : undefined,
+    // A path's own shell is a shell too.
+    shell: Reflect.get(replay, "shell") === true || Reflect.get(replay, "ownShell") === true,
+  };
 }
 
 /**
@@ -406,19 +453,21 @@ async function cacheRequest(invocation: StoredInvocation): Promise<Request> {
  * holds the context.
  */
 function withoutRequestScopedHeaders(response: Response, responseStageProps: unknown): Response {
-  if (
-    responseStageProps === null ||
-    typeof responseStageProps !== "object" ||
-    Reflect.get(responseStageProps, "kind") !== "app-page" ||
-    Reflect.get(responseStageProps, "isRscRequest") !== true
-  ) {
-    return response;
-  }
+  const isAppPageRsc =
+    responseStageProps !== null &&
+    typeof responseStageProps === "object" &&
+    Reflect.get(responseStageProps, "kind") === "app-page" &&
+    Reflect.get(responseStageProps, "isRscRequest") === true;
+  // Only the data cache marks a path's own shell, which is never served.
+  if (!isAppPageRsc && !response.headers.has(PAGE_SHELL_HEADER)) return response;
   const headers = new Headers(response.headers);
-  if (Reflect.get(responseStageProps, "interceptionContext") == null) {
-    headers.delete(VINEXT_PARAMS_HEADER);
+  headers.delete(PAGE_SHELL_HEADER);
+  if (isAppPageRsc) {
+    if (Reflect.get(responseStageProps, "interceptionContext") == null) {
+      headers.delete(VINEXT_PARAMS_HEADER);
+    }
+    headers.delete(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER);
   }
-  headers.delete(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER);
   return new Response(response.body, {
     headers,
     status: response.status,
@@ -545,6 +594,7 @@ async function putOtherPagePart(
   part: PagePart | undefined,
   capture: ResponseStoreInvocationCapture,
   stored: Response,
+  replacesShell = false,
 ): Promise<void> {
   let response: Response;
   if (part?.kind === "rsc" && capture.rscData) {
@@ -561,7 +611,10 @@ async function putOtherPagePart(
       coalesce: true,
       // Replacing a stored part doesn't purge its edge copy: one more purge for
       // every regeneration would spend the account's shared purge budget. The
-      // edge keeps an earlier render's part until its own policy ends.
+      // edge keeps an earlier render's part until its own policy ends. A path's
+      // own shell, which the gateway or the render found there, is purged, as
+      // the gateway's read would find it, not the page.
+      ...(replacesShell ? { purgeExisting: true } : {}),
       revalidator: routeRevalidator(JSON.stringify(part.invocation), true),
     },
   );
@@ -677,6 +730,36 @@ async function forStorage(response: Response, responseStageProps: unknown): Prom
 }
 
 /**
+ * Whether Next.js sends this App page document with its ETag on a MISS too.
+ * Its response cache buffers a page it stores into the string it sends
+ * (server/response-cache/utils.ts), and `sendRenderResult` hashes that string
+ * (server/send-payload.ts). The App render streams it here, and the adapter
+ * stores it, so the adapter buffers it to send its ETag, which replaces one the
+ * page set, as `sendEtagResponse` does.
+ */
+function sendsAppPageContentEtag(responseStageProps: unknown, rendered: Response): boolean {
+  if (responseStageProps === null || typeof responseStageProps !== "object") return false;
+  const kind = Reflect.get(responseStageProps, "kind");
+  return (
+    (kind === "app-page" || kind === "app-not-found") &&
+    generatesETags() &&
+    answersConditionalRequest(responseStageProps, rendered.status)
+  );
+}
+
+/** Whether a request's validators match a page's ETag, as Next.js's `fresh` checks. */
+function isRequestFresh(request: Request, etag: string): boolean {
+  return isPageNotModified(
+    {
+      cacheControl: request.headers.get("Cache-Control") ?? undefined,
+      ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
+      ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
+    },
+    etag,
+  );
+}
+
+/**
  * Send a stored response as Next.js sends a cached one, answering a page's
  * conditional request. With `generateEtags: false`, Next.js keeps an ETag the
  * page set but never answers a conditional request with it.
@@ -700,19 +783,13 @@ function storedForRequest(
   return etag &&
     generatesETags() &&
     answersConditionalRequest(responseStageProps, stored.status) &&
-    isPageNotModified(
-      {
-        cacheControl: request.headers.get("Cache-Control") ?? undefined,
-        ifModifiedSince: request.headers.get("If-Modified-Since") ?? undefined,
-        ifNoneMatch: request.headers.get("If-None-Match") ?? undefined,
-      },
-      etag,
-    )
+    isRequestFresh(request, etag)
     ? notModifiedResponse(stored)
     : stored;
 }
 
-async function readStoredResponse(key: Request): Promise<Response | null> {
+/** A stored response, `null` for the Store's miss, or `undefined` when the lookup failed. */
+async function readStoredResponse(key: Request): Promise<Response | null | undefined> {
   try {
     const response = await responseStore.fetch(key);
     // The backend's marker distinguishes a stored 404 from its 404 cache miss.
@@ -735,7 +812,7 @@ async function readStoredResponse(key: Request): Promise<Response | null> {
         error: error instanceof Error ? error.message : String(error),
       }),
     );
-    return null;
+    return undefined;
   }
 }
 
@@ -842,13 +919,39 @@ const handler = {
           ? otherPagePart(identityRequest, identityProps)
           : undefined;
       // A warm-up renders the page again when its RSC payload is missing.
-      const rscKey =
-        isWarmup && otherPart?.kind === "rsc"
-          ? await cacheRequest(otherPart.invocation)
-          : undefined;
+      const warmupOtherKey =
+        isWarmup && otherPart ? await cacheRequest(otherPart.invocation) : undefined;
+      const rscKey = otherPart?.kind === "rsc" ? warmupOtherKey : undefined;
       const invocation = prepareInvocation(identityRequest, identityProps);
       const key = await cacheRequest(invocation);
-      const stored = await readStoredResponse(key);
+      let stored = await readStoredResponse(key);
+      // A path's own shell, stored under its page's keys, isn't the page: the
+      // render reads it instead of the Store. A dispatch storing its own part
+      // only, whose key a warm-up's shell may have reached, renders too.
+      const foundShell = !!stored && isResponseStorePageShell(stored);
+      // What the read found for the render: the Store's miss, or a shell. A
+      // failed lookup, or a shell that can't be read, is left to the
+      // render's own read.
+      let ownPartRead: Response | null | undefined = stored === null ? null : undefined;
+      if (stored && foundShell && !otherPart) {
+        void stored.body?.cancel().catch(() => {});
+        stored = null;
+      } else if (stored && foundShell) {
+        try {
+          // Buffered as bytes, which the render's read decodes once.
+          ownPartRead = new Response(await stored.arrayBuffer(), stored);
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              message: "Vinext response-store failed to read a path's own shell",
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        }
+        stored = null;
+      }
+      // Whether the other part is a shell, as the warm-up's read found it.
+      let otherPartIsShell = false;
       if (stored) {
         if (!rscKey) {
           return publicResponse(
@@ -863,21 +966,50 @@ const handler = {
         const storedRsc = await readStoredResponse(rscKey);
         if (storedRsc) {
           void storedRsc.body?.cancel().catch(() => {});
-          return publicResponse(
-            storedForRequest(stored, stageRequest, props),
-            "HIT",
-            props,
-            false,
-            request.method,
-          );
+          if (!isResponseStorePageShell(storedRsc)) {
+            return publicResponse(
+              storedForRequest(stored, stageRequest, props),
+              "HIT",
+              props,
+              false,
+              request.method,
+            );
+          }
+          otherPartIsShell = true;
         }
         void stored.body?.cancel().catch(() => {});
       }
 
+      // Only a render needs the other part's key, so a hit doesn't hash it.
+      const otherKey =
+        warmupOtherKey ?? (otherPart ? await cacheRequest(otherPart.invocation) : undefined);
+      const ownPart = otherPart && (otherPart.kind === "rsc" ? "document" : "rsc");
       const capture: ResponseStoreInvocationCapture = {
         ...(isWarmup ? {} : { streamResponse: true }),
         ...otherPagePartCapture(otherPart),
+        // A path's own shell is stored under the page's keys: the render's
+        // shell reads and writes name their part, and its first read of the
+        // dispatch's own part takes what this read found there.
+        ...(ownPart && otherKey
+          ? {
+              pageParts: { [ownPart]: key, [otherPart.kind]: otherKey },
+              ...(ownPartRead === undefined
+                ? {}
+                : { pageShell: { part: ownPart, response: ownPartRead } }),
+            }
+          : {}),
       };
+      // A page stored over a shell purges the shell's edge copies, which the
+      // gateway's read would otherwise find instead of the page: a shell the
+      // gateway or the render found. A path's own shell stores both parts, so
+      // the other part of one found under the dispatch's key is a shell too.
+      const replacesOwnShell = () =>
+        foundShell || (ownPart !== undefined && capture.pageShellParts?.has(ownPart) === true);
+      const replacesShell = () => (replacesOwnShell() ? { purgeExisting: true } : {});
+      const replacesOtherShell = () =>
+        replacesOwnShell() ||
+        otherPartIsShell ||
+        (otherPart !== undefined && capture.pageShellParts?.has(otherPart.kind) === true);
       const serializedInvocation = JSON.stringify(invocation);
       // A Pages render can read the request host, so a Pages page regenerates
       // from the request that filled it, not the identity. An entry keyed by
@@ -920,13 +1052,14 @@ const handler = {
               }
               const stored = withoutRequestScopedHeaders(admitted, props);
               try {
-                await putOtherPagePart(otherPart, capture, stored);
+                await putOtherPagePart(otherPart, capture, stored, replacesOtherShell());
               } catch (error) {
                 await stored.body?.cancel().catch(() => {});
                 throw error;
               }
               await responseStore.put(key, await forStorage(stored, props), {
                 coalesce: true,
+                ...replacesShell(),
                 revalidator: routeRevalidator(revalidatorInvocation, otherPart !== undefined),
               });
             })
@@ -939,9 +1072,38 @@ const handler = {
               );
             }),
         );
-        // The foreground can precede admission. Retain browser revalidation
-        // until the completed response has a proven policy.
-        if (!capture.notModified) return publicResponse(rendered, "MISS", props, true);
+        if (!capture.notModified) {
+          // The foreground can precede admission. Retain browser revalidation
+          // until the completed response has a proven policy.
+          if (
+            !stageRequest.headers.has("If-None-Match") ||
+            !sendsAppPageContentEtag(props, rendered)
+          ) {
+            return publicResponse(rendered, "MISS", props, true);
+          }
+          // Next.js stores a page before it sends it, with the ETag of its
+          // payload, and answers a request it matches with a 304, so a
+          // conditional request for an App page waits for admission. Any
+          // other streams under the pending policy, which no browser keeps to
+          // revalidate. A page that isn't stored is sent as it rendered.
+          const body = await rendered.arrayBuffer();
+          const admitted = await capture.admittedResponse.catch(() => null);
+          if (!admitted || !isCacheable(admitted, stageRequest)) {
+            return publicResponse(new Response(body, rendered), "MISS", props, true);
+          }
+          const headers = new Headers(admitted.headers);
+          headers.set("ETag", generateETag(new TextDecoder().decode(body)));
+          const page = new Response(body, {
+            headers,
+            status: admitted.status,
+            statusText: admitted.statusText,
+          });
+          return publicResponse(
+            isRequestFresh(stageRequest, headers.get("ETag")!) ? notModifiedResponse(page) : page,
+            "MISS",
+            props,
+          );
+        }
         // A 304 has no body to send ahead of admission, and it updates the
         // client's stored headers, so it carries the admitted page's policy.
         const notModified = notModifiedResponse(rendered);
@@ -965,11 +1127,16 @@ const handler = {
 
       const [foregroundBody, cacheBody] = rendered.body ? rendered.body.tee() : [null, null];
       const cacheResponse = withoutRequestScopedHeaders(new Response(cacheBody, rendered), props);
+      // The ETag the stored App page gets, which Next.js sends on its MISS.
+      let contentEtag: string | null = null;
       try {
         // A manifest-backed admission completes the response before it returns.
-        await putOtherPagePart(otherPart, capture, cacheResponse);
-        await responseStore.put(key, await forStorage(cacheResponse, props), {
+        await putOtherPagePart(otherPart, capture, cacheResponse, replacesOtherShell());
+        const stored = await forStorage(cacheResponse, props);
+        if (sendsAppPageContentEtag(props, rendered)) contentEtag = stored.headers.get("ETag");
+        await responseStore.put(key, stored, {
           coalesce: true,
+          ...replacesShell(),
           revalidator: routeRevalidator(revalidatorInvocation, otherPart !== undefined),
         });
       } catch (error) {
@@ -984,7 +1151,14 @@ const handler = {
         );
       }
 
-      return publicResponse(foreground(new Response(foregroundBody, rendered)), "MISS", props);
+      const page = new Response(foregroundBody, rendered);
+      if (contentEtag) {
+        page.headers.set("ETag", contentEtag);
+        if (!capture.notModified && isRequestFresh(stageRequest, contentEtag)) {
+          return publicResponse(notModifiedResponse(page), "MISS", props);
+        }
+      }
+      return publicResponse(foreground(page), "MISS", props);
     };
 
     const { handleRequestStage } = await loadVinextRequestStage<

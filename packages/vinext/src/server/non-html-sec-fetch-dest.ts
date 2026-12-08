@@ -28,3 +28,20 @@ const NON_HTML_SEC_FETCH_DESTS = new Set([
 export function isNonHtmlSecFetchDest(value: string | null | undefined): boolean {
   return typeof value === "string" && NON_HTML_SEC_FETCH_DESTS.has(value);
 }
+
+/**
+ * Whether a route miss gets the plain-text `"Not Found"` 404 instead of the
+ * rendered not-found page: a GET or HEAD for a subresource that can't display
+ * HTML (an image, a font, a manifest...). Next.js's router-server.ts checks
+ * this before rendering the 404 route, and before its `_next/data` miss.
+ */
+export function isNonHtmlSubresourceRequest(
+  method: string | undefined,
+  secFetchDest: string | string[] | null | undefined,
+): boolean {
+  return (
+    (method === "GET" || method === "HEAD") &&
+    typeof secFetchDest === "string" &&
+    isNonHtmlSecFetchDest(secFetchDest)
+  );
+}

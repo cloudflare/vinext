@@ -67,12 +67,14 @@ import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "../server/headers.js";
+import type { TreePrefetch } from "../server/app-route-tree-prefetch.js";
 import {
   encodePrerenderRouteParams,
   serializePrerenderRouteParamsHeader,
@@ -265,11 +267,15 @@ export type PrerenderRouteResult =
       routeSegments?: string[];
       /** Set to true when this is a PPR fallback shell. */
       fallback?: boolean;
+      /** Build-time segment prefetch hints (the route's first measured path wins). */
+      prefetchHints?: TreePrefetch;
     }
   | {
       route: string;
       status: "skipped";
       reason: "ssr" | "dynamic" | "no-static-params" | "empty-static-params" | "api" | "internal";
+      /** Hints measured from a dynamic Cache Components render that is not stored. */
+      prefetchHints?: TreePrefetch;
     }
   | {
       route: string;
@@ -1697,7 +1703,7 @@ export async function prerenderApp({
       ? { [VINEXT_PRERENDER_SECRET_HEADER]: prerenderSecret }
       : {};
 
-    rscHandler = (req: Request) => {
+    rscHandler = async (req: Request) => {
       // Forward the request to a prod server (round-robin across the render
       // pool when one was forked; otherwise the single prerender server).
       // `redirect: "manual"` ensures pages that call `redirect()` surface as
@@ -1711,10 +1717,14 @@ export async function prerenderApp({
       const parsed = new URL(req.url);
       const port = renderPorts[renderRoundRobin++ % renderPorts.length];
       const url = `http://127.0.0.1:${port}${parsed.pathname}${parsed.search}`;
+      // Buffered: Node's fetch refuses a stream body without `duplex: "half"`,
+      // and the prefetch-hints POST carries the page's Flight payload.
+      const body =
+        req.method !== "GET" && req.method !== "HEAD" ? await req.arrayBuffer() : undefined;
       return fetch(url, {
         method: req.method,
         headers: { ...secretHeaders, ...Object.fromEntries(req.headers.entries()) },
-        body: req.method !== "GET" && req.method !== "HEAD" ? req.body : undefined,
+        body,
         redirect: "manual",
       });
     };
@@ -2429,12 +2439,22 @@ export async function prerenderApp({
               mode === "export" ? null : readPrerenderSpecialErrorHeader(response.headers);
             const isSpecialError = specialError !== null;
             const ok = response.ok || isSpecialError;
-            if (!ok || cacheControl.includes("no-store")) {
+            // A dynamic Cache Components page is not stored, but Next.js still
+            // measures its segment prefetch hints from the cached data it
+            // rendered (export/routes/app-page.ts collects them for every
+            // prerendered page), so its document is read for its payload.
+            const hasCacheComponentData = responseCacheLife !== null || cacheTags.length > 0;
+            const measuresDynamicRender =
+              Boolean(config.prefetchInlining) &&
+              config.cacheComponents === true &&
+              hasCacheComponentData;
+            if (!ok || (cacheControl.includes("no-store") && !measuresDynamicRender)) {
               await response.body?.cancel();
               return {
                 cacheControl,
                 linkHeader,
                 html: null,
+                hasCacheComponentData,
                 ok,
                 requestCacheLife: null,
                 tags: [],
@@ -2454,6 +2474,7 @@ export async function prerenderApp({
               cacheControl,
               linkHeader,
               html,
+              hasCacheComponentData,
               ok: true,
               requestCacheLife: responseCacheLife ?? processCacheLife,
               status: response.status,
@@ -2495,7 +2516,8 @@ export async function prerenderApp({
         // as a dynamic skip even for concrete generateStaticParams paths: a
         // generated param decides which URLs are admissible, not that the
         // render output is reusable.
-        if (htmlCacheControl.includes("no-store")) {
+        const isDynamicRender = htmlCacheControl.includes("no-store");
+        if (isDynamicRender) {
           // Like Next.js, an `ensureStatic = "navigation"` page that needs
           // request-time data, even behind Suspense, fails the build.
           if (ensureStaticNavigation) {
@@ -2506,7 +2528,11 @@ export async function prerenderApp({
               fatal: true,
             };
           }
-          return { route: routePattern, status: "skipped", reason: "dynamic" };
+          // Only a Cache Components render with cached data goes on, to have
+          // its prefetch hints measured; it is still not stored.
+          if (htmlRender.html === null || isFallback || htmlRender.isSpecialError) {
+            return { route: routePattern, status: "skipped", reason: "dynamic" };
+          }
         }
 
         if (htmlRender.html === null) {
@@ -2565,6 +2591,42 @@ export async function prerenderApp({
             );
           }
           rscData = new Uint8Array(await rscRes.arrayBuffer());
+        }
+
+        // Like Next.js's build (export/routes/app-page.ts collectPrefetchHints),
+        // measure the segment prefetch hints from the page's own Flight
+        // payload, so the route tree prefetch serves measured sizes instead of
+        // its runtime estimate. The server answers 404 for a path it does not
+        // match to this route (a rewrite or a route handler), which has none.
+        let prefetchHints: TreePrefetch | undefined;
+        if (config.prefetchInlining && rscData !== null && !isFallback) {
+          const search = new URLSearchParams({ pathname: urlPath, pattern: routePattern });
+          const hintsResponse = await rscHandler(
+            new Request(`http://localhost${VINEXT_PRERENDER_PREFETCH_HINTS_PATH}?${search}`, {
+              body: rscData.slice().buffer,
+              headers: { "content-type": "application/octet-stream" },
+              method: "POST",
+            }),
+          );
+          if (hintsResponse.status === 404) {
+            await hintsResponse.body?.cancel();
+          } else if (!hintsResponse.ok) {
+            const detail = await hintsResponse.text();
+            throw new Error(
+              `[vinext] prerenderApp: prefetch hint collection returned ${hintsResponse.status} for ${urlPath}: ${detail}`,
+            );
+          } else {
+            prefetchHints = (await hintsResponse.json()) as TreePrefetch;
+          }
+        }
+
+        if (isDynamicRender) {
+          return {
+            route: routePattern,
+            status: "skipped",
+            reason: "dynamic",
+            ...(prefetchHints ? { prefetchHints } : {}),
+          };
         }
 
         const outputFiles: string[] = [];
@@ -2658,6 +2720,7 @@ export async function prerenderApp({
           ...(htmlRender.isSpecialError ? { responseStatus: htmlRender.status } : {}),
           ...(urlPath !== routePattern ? { path: urlPath } : {}),
           ...(isFallback ? { fallback: true } : {}),
+          ...(prefetchHints ? { prefetchHints } : {}),
         };
       } catch (e) {
         recordRenderError(e);
@@ -2839,11 +2902,26 @@ export function writePrerenderIndex(
     return { route: r.route, status: r.status, error: r.error };
   });
 
+  // One hint tree per route pattern: a route's segment shape is the same for
+  // every path, so the first measured path stands for all of them, like
+  // Next.js keeping one prefetch-hints.json entry per page.
+  const prefetchHints: Record<string, TreePrefetch> = {};
+  for (const route of routes) {
+    if (
+      (route.status === "rendered" || route.status === "skipped") &&
+      route.prefetchHints !== undefined &&
+      !(route.route in prefetchHints)
+    ) {
+      prefetchHints[route.route] = route.prefetchHints;
+    }
+  }
+
   const index = {
     ...(buildId ? { buildId } : {}),
     ...(typeof trailingSlash === "boolean" ? { trailingSlash } : {}),
     routes: indexRoutes,
     pregeneratedConcretePaths: buildPregeneratedConcretePathTable({ routes: indexRoutes }),
+    ...(Object.keys(prefetchHints).length > 0 ? { prefetchHints } : {}),
   };
   fs.writeFileSync(
     path.join(outDir, "vinext-prerender.json"),

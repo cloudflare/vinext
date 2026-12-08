@@ -430,9 +430,11 @@ async function serveFallbackShell<TRoute extends AppPageDispatchRoute>(
     if (cached === null) return null;
   }
 
+  const { readAppPageConditionalRequest } = await import("./app-page-etag.js");
   return serveAppPageFallbackShellCacheEntry({
     cached,
     clearRequestContext: options.clearRequestContext,
+    conditionalRequest: readAppPageConditionalRequest(options.request),
     expireSeconds: options.expireSeconds,
     fallbackPathname,
     isEdgeRuntime: options.isEdgeRuntime,

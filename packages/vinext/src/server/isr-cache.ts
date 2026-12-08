@@ -626,7 +626,10 @@ export function appIsrCacheKey(
   buildId = process.env.__VINEXT_BUILD_ID,
 ): string {
   // Keep incompatible App cache identities unreachable even when generateBuildId is stable.
-  const prefix = buildId ? `app:v2:${buildId}` : "app:v2";
+  // v3: a Cache Components page's own PPR shell is stored under its page's
+  // HTML and RSC keys (Next.js's `ssgCacheKey` APP_PAGE entry with `postponed`),
+  // where a v2 reader would serve the shell as the finished page.
+  const prefix = buildId ? `app:v3:${buildId}` : "app:v3";
   return buildCacheKey(prefix, pathname, suffix);
 }
 

@@ -19,6 +19,14 @@ import createStaticAssetsCacheAdapter, {
   StaticAssetsCacheAdapter,
 } from "../packages/cloudflare/src/cache/static-assets-adapter.runtime.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import {
+  headersContextFromRequest,
+  runWithHeadersContext,
+} from "../packages/vinext/src/shims/headers.js";
+import {
+  createRequestContext,
+  runWithRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
 
 describe("staticAssetsAdapter", () => {
   const roots: string[] = [];
@@ -563,6 +571,55 @@ describe("staticAssetsAdapter", () => {
     await started;
     expect(await adapter.get("missing")).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads the Assets binding under the host of the request it serves (#5161)", async () => {
+    const urls: string[] = [];
+    const adapter = new StaticAssetsCacheAdapter({
+      async fetch(input: RequestInfo | URL) {
+        urls.push(String(input));
+        return Response.json({});
+      },
+    });
+    await runWithHeadersContext(
+      headersContextFromRequest(
+        new Request("https://example.com/blog", { headers: { host: "shop.example.com:8443" } }),
+      ),
+      () => adapter.get("missing"),
+    );
+    expect(urls).toEqual(["https://shop.example.com:8443/_vinext/static-cache/index.json"]);
+  });
+
+  it("reads under the host a Pages render records on its request context (#5161)", async () => {
+    const urls: string[] = [];
+    const adapter = new StaticAssetsCacheAdapter({
+      async fetch(input: RequestInfo | URL) {
+        urls.push(String(input));
+        return Response.json({});
+      },
+    });
+    await runWithRequestContext(createRequestContext({ requestHost: "pages.example.com" }), () =>
+      adapter.get("missing"),
+    );
+    expect(urls).toEqual(["https://pages.example.com/_vinext/static-cache/index.json"]);
+  });
+
+  it("keeps the reserved host for reads outside a request or with a malformed Host", async () => {
+    const urls: string[] = [];
+    const assets = {
+      async fetch(input: RequestInfo | URL) {
+        urls.push(String(input));
+        return new Response(null, { status: 503 });
+      },
+    };
+    await new StaticAssetsCacheAdapter(assets).get("missing");
+    await runWithHeadersContext(
+      headersContextFromRequest(
+        new Request("https://example.com/", { headers: { host: "evil.example/path" } }),
+      ),
+      () => new StaticAssetsCacheAdapter(assets).get("missing"),
+    );
+    expect(urls.map((url) => new URL(url).host)).toEqual(["vinext.invalid", "vinext.invalid"]);
   });
 
   it("remembers that the build packaged no cache index", async () => {

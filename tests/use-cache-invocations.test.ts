@@ -200,6 +200,27 @@ describe("use cache request-scoped invocations", () => {
       });
     });
 
+    it("joins private calls started in the same turn, then serves a later call the completed entry (#2924)", async () => {
+      // Ported from Next.js: test/e2e/app-dir/use-cache-private/app/route-handler/route.ts,
+      // which starts both calls in one `Promise.all` with fresh argument
+      // objects, so neither has registered its entry when the other starts.
+      let executions = 0;
+      const cached = registerPrivate(async ({ id }: { id: string }) => {
+        executions++;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return `${id}:${Math.random()}`;
+      }, "test:private-same-turn");
+
+      await runWithRequestContext(createRequestContext(), async () => {
+        const [a, b] = await Promise.all([cached({ id: "dedupe" }), cached({ id: "dedupe" })]);
+        expect(b).toBe(a);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await expect(cached({ id: "dedupe" })).resolves.toBe(a);
+      });
+
+      expect(executions).toBe(1);
+    });
+
     it("does not share private pending invocations across request contexts", async () => {
       let executions = 0;
       const cached = registerPrivate(async ({ id }: { id: number }) => {
@@ -255,6 +276,62 @@ describe("use cache request-scoped invocations", () => {
       const outerWrites = handler.writes.filter(({ key }) => key.includes("nested-dedupe-outer"));
       expect(outerWrites).toHaveLength(2);
       for (const write of outerWrites) expect(write.tags).toContain("inner-tag");
+    });
+
+    it("hands a joined inner cache's metadata to the joiner before the inner write settles (#3321)", async () => {
+      // Like Next.js (vercel/next.js d0df62e): a joiner must not wait for the
+      // leader's (possibly remote) handler write to inherit the inner entry.
+      const innerWrite = createDeferred<void>();
+      class SlowInnerWriteHandler extends CountingCacheHandler {
+        override async set(
+          key: string,
+          data: IncrementalCacheValue | null,
+          ctx?: Record<string, unknown>,
+        ): Promise<void> {
+          if (key.includes("slow-write-inner")) await innerWrite.promise;
+          return super.set(key, data, ctx);
+        }
+      }
+      const handler = new SlowInnerWriteHandler();
+      setDataCacheHandler(handler);
+      const started = createDeferred<void>();
+      const release = createDeferred<void>();
+      let innerExecutions = 0;
+      const inner = registerCachedFunction(async () => {
+        cacheTag("slow-inner-tag");
+        innerExecutions++;
+        started.resolve();
+        await release.promise;
+        return `inner:${innerExecutions}`;
+      }, "test:slow-write-inner");
+      const outerA = registerCachedFunction(
+        async () => `a(${await inner()})`,
+        "test:slow-write-outer-a",
+      );
+      const outerB = registerCachedFunction(
+        async () => `b(${await inner()})`,
+        "test:slow-write-outer-b",
+      );
+
+      await runWithRequestContext(createRequestContext(), async () => {
+        const a = outerA();
+        await started.promise;
+        const b = outerB();
+        await nextTask();
+        release.resolve();
+
+        // The inner write is still pending, yet the joining outer finishes,
+        // tagged with the inner cache's tag.
+        await expect(b).resolves.toBe("b(inner:1)");
+        const outerBWrite = handler.writes.find(({ key }) => key.includes("slow-write-outer-b"));
+        expect(outerBWrite?.tags).toContain("slow-inner-tag");
+        expect(handler.writes.some(({ key }) => key.includes("slow-write-inner"))).toBe(false);
+
+        innerWrite.resolve();
+        await expect(a).resolves.toBe("a(inner:1)");
+      });
+
+      expect(innerExecutions).toBe(1);
     });
   });
 

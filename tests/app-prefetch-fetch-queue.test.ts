@@ -158,3 +158,147 @@ describe("app prefetch fetch queue revalidation cooldown", () => {
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
 });
+
+// Ported from Next.js:
+// test/e2e/app-dir/segment-cache/prefetch-scheduling/prefetch-scheduling.test.ts
+// The scheduler runs the most recently hovered link's task first, then the
+// most recently scheduled ones (compareQueuePriority in scheduler.ts), and lets
+// the hovered link exceed the default limit of 4 requests (hasNetworkBandwidth).
+describe("app prefetch fetch queue priority", () => {
+  function track(queue: FetchQueue) {
+    const started: string[] = [];
+    const releases = new Map<string, () => void>();
+    const schedule = (
+      name: string,
+      priority: "low" | "high",
+      sortId?: number,
+    ): Promise<Response> =>
+      queue.scheduleAppPrefetchFetch(
+        () => {
+          started.push(name);
+          return new Promise<Response>((resolve) => {
+            releases.set(name, () => {
+              const response = new Response(name);
+              resolve(response);
+              void Promise.resolve().then(() => queue.releaseAppPrefetchFetchSlot(response));
+            });
+          });
+        },
+        priority,
+        undefined,
+        sortId,
+      );
+    return { releases, schedule, started };
+  }
+
+  it("sends the most recently scheduled queued prefetch first", async () => {
+    const queue = await loadQueue();
+    const { releases, schedule, started } = track(queue);
+
+    for (const name of ["1", "2", "3", "4", "5", "6", "7"]) {
+      void schedule(name, "low");
+      await flushMicrotasks();
+    }
+    expect(started).toEqual(["1", "2", "3", "4"]);
+
+    releases.get("1")!();
+    await flushMicrotasks();
+    expect(started.at(-1)).toBe("7");
+  });
+
+  it("orders queued prefetches by the sort IDs they were given", async () => {
+    const queue = await loadQueue();
+    const { releases, schedule, started } = track(queue);
+    // Links that entered the viewport together take their IDs in reverse, so
+    // the one nearest the top of the document runs first.
+    const ids = [3, 2, 1].map(() => queue.allocateAppPrefetchSortId());
+    for (const name of ["a", "b", "c", "d"]) void schedule(name, "low");
+    void schedule("top", "low", ids[2]);
+    void schedule("middle", "low", ids[1]);
+    void schedule("bottom", "low", ids[0]);
+    await flushMicrotasks();
+    expect(new Set(started)).toEqual(new Set(["a", "b", "c", "d"]));
+
+    for (const name of ["a", "b", "c"]) {
+      releases.get(name)!();
+      await flushMicrotasks();
+    }
+    expect(started.slice(4)).toEqual(["top", "middle", "bottom"]);
+  });
+
+  it("lets a hovered link's prefetch exceed the default limit, up to the hover limit", async () => {
+    const queue = await loadQueue();
+    const { schedule, started } = track(queue);
+
+    for (let index = 0; index < 4; index++) void schedule(`low-${index}`, "low");
+    await flushMicrotasks();
+    void schedule("queued", "low");
+    // Sent in the same task, past the 4 default slots.
+    void schedule("hover", "high");
+    expect(started.at(-1)).toBe("hover");
+    for (let index = 0; index < 7; index++) void schedule(`hover-${index}`, "high");
+    // 12 requests in flight: the next hover waits like the default ones.
+    void schedule("hover-over-limit", "high");
+    await flushMicrotasks();
+    expect(started).toHaveLength(12);
+    expect(started).not.toContain("hover-over-limit");
+    expect(started).not.toContain("queued");
+  });
+
+  it("moves a queued prefetch ahead when its link is hovered", async () => {
+    const queue = await loadQueue();
+    const { releases, schedule, started } = track(queue);
+
+    for (let index = 0; index < 4; index++) void schedule(`low-${index}`, "low");
+    const six = schedule("6", "low");
+    void schedule("5", "low");
+    await flushMicrotasks();
+    expect(started).toHaveLength(4);
+
+    // The hover bandwidth has room, so the bumped request is sent at once.
+    queue.bumpAppPrefetchFetch(six, "high");
+    await flushMicrotasks();
+    expect(started.at(-1)).toBe("6");
+
+    releases.get("low-0")!();
+    releases.get("6")!();
+    await flushMicrotasks();
+    expect(started.at(-1)).toBe("5");
+  });
+
+  it("keeps the hover priority only for the most recently hovered link", async () => {
+    const queue = await loadQueue();
+    const { releases, schedule, started } = track(queue);
+
+    // Fill the hover bandwidth so hovered requests stay queued.
+    for (let index = 0; index < 12; index++) void schedule(`busy-${index}`, "high");
+    void schedule("older", "low");
+    const six = schedule("6", "low");
+    const seven = schedule("7", "low");
+    void schedule("8", "low");
+    await flushMicrotasks();
+    queue.bumpAppPrefetchFetch(six, "high");
+    queue.bumpAppPrefetchFetch(seven, "high");
+
+    // Only the latest hover may use the hover bandwidth.
+    releases.get("busy-0")!();
+    await flushMicrotasks();
+    expect(started.at(-1)).toBe("7");
+    // The previous hover went back to the default priority but stays ahead
+    // of the requests scheduled before it.
+    for (let index = 1; index < 10; index++) releases.get(`busy-${index}`)!();
+    await flushMicrotasks();
+    expect(started.at(-1)).toBe("6");
+  });
+
+  it("doesn't move a prefetch that was already sent", async () => {
+    const queue = await loadQueue();
+    const { schedule, started } = track(queue);
+
+    const first = schedule("first", "low");
+    await flushMicrotasks();
+    queue.bumpAppPrefetchFetch(first, "high");
+    await flushMicrotasks();
+    expect(started).toEqual(["first"]);
+  });
+});

@@ -120,7 +120,26 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
   resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
   /** Called when the render turns out dynamic, so its document isn't stored. */
   onDynamicRender?: () => void;
+  /**
+   * Called once with the document it stores, or `null`: before its writes
+   * start, once the render is complete, or at once when the response is never
+   * stored here.
+   */
+  onStoreDecision?: (stored: AppPageStoredDocument | null) => void;
   waitUntil?: (promise: Promise<void>) => void;
+};
+
+/**
+ * A MISS's document as it is stored, and the headers a HIT of it sends. Next.js
+ * sends a MISS it stores as the string it stores, with the entry's policy
+ * (build/templates/app-page-runtime.ts gives the response the cache entry's
+ * `cacheControl`; server/response-cache/utils.ts sends the stored string).
+ */
+export type AppPageStoredDocument = {
+  /** The entry's policy, or `null` to keep the response's headers. */
+  cacheControl: string | null;
+  html: string;
+  tags: readonly string[];
 };
 
 type ScheduleAppPageRscCacheWriteOptions = {
@@ -409,6 +428,8 @@ export function finalizeAppPageHtmlCacheResponse(
 ): Response {
   const probeResponse = finalizeEvaluatedAppPageResponse(response, options);
   if (probeResponse) {
+    // The CDN adapter stores the completed response, not this render.
+    options.onStoreDecision?.(null);
     if (options.capturedRscDataPromise) {
       const adapter = getCdnCacheAdapter();
       if (adapter.captureAppPageRscData) {
@@ -420,6 +441,7 @@ export function finalizeAppPageHtmlCacheResponse(
     return probeResponse;
   }
   if (options.bypassInterceptionContextCache === true) {
+    options.onStoreDecision?.(null);
     void options.capturedRscDataPromise?.catch(() => {});
     const headers = new Headers(response.headers);
     applyUncacheableVariantNoStoreHeaders(headers, {
@@ -450,6 +472,12 @@ export function finalizeAppPageHtmlCacheResponse(
     });
   }
 
+  let decided = false;
+  const decideStore = (stored: AppPageStoredDocument | null): void => {
+    if (decided) return;
+    decided = true;
+    options.onStoreDecision?.(stored);
+  };
   const cachePromise = (async () => {
     try {
       let cachedHtml = streamForCache ? await readStreamAsText(streamForCache) : "";
@@ -514,6 +542,17 @@ export function finalizeAppPageHtmlCacheResponse(
         options.isrDebug?.("HTML cache write skipped (searchParams not proven unread)", htmlKey);
         return;
       }
+      // Next.js sends the document it stores, whose policy is now known: the
+      // render completed without dynamic usage, which the pending policy waits
+      // for (shims/cdn-cache.ts).
+      decideStore({
+        cacheControl:
+          options.preserveClientResponseHeaders === true
+            ? null
+            : appPageCacheControlHeader(cacheControl),
+        html: cachedHtml,
+        tags: pageTags,
+      });
       const writes = [
         options.isrSet(
           htmlKey,
@@ -542,6 +581,8 @@ export function finalizeAppPageHtmlCacheResponse(
       options.isrDebug?.("HTML cache written", htmlKey);
     } catch (cacheError) {
       console.error("[vinext] ISR cache write error:", cacheError);
+    } finally {
+      decideStore(null);
     }
   })();
 

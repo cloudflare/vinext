@@ -254,16 +254,20 @@ function createFetchActionRequest(headers?: HeadersInit): Request {
   });
 }
 
-function createRscOptions(
-  overrides: Partial<
-    HandleServerActionRscRequestOptions<
-      string,
-      TestRoute,
-      TestInterceptOptions,
-      TestTemporaryReferences
-    >
-  > = {},
-): HandleServerActionRscRequestOptions<
+type TestRscOptions = HandleServerActionRscRequestOptions<
+  string,
+  TestRoute,
+  TestInterceptOptions,
+  TestTemporaryReferences
+>;
+
+function createRscOptions({
+  matchRoute: matchRouteOverride,
+  ...overrides
+}: Partial<TestRscOptions> & {
+  /** Resolves the current route and the redirect targets the test dispatches. */
+  matchRoute?: (pathname: string) => TestRscOptions["currentRouteMatch"];
+} = {}): HandleServerActionRscRequestOptions<
   string,
   TestRoute,
   TestInterceptOptions,
@@ -273,7 +277,7 @@ function createRscOptions(
 
   const cleanPathname = overrides.cleanPathname ?? "/dashboard";
   const matchRoute =
-    overrides.matchRoute ??
+    matchRouteOverride ??
     (() => ({
       params: {},
       route,
@@ -394,7 +398,6 @@ function createRscOptions(
         ? overrides.currentRouteMatch
         : matchRoute(cleanPathname),
     currentRoutePathname: overrides.currentRoutePathname ?? cleanPathname,
-    matchRoute,
   };
   const loadServerAction = options.loadServerAction;
   options.loadServerAction = async (actionId) =>

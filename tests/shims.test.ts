@@ -12800,6 +12800,44 @@ describe("double-encoded path handling in middleware", () => {
     expect(capturedHeaders?.get("x-user-visible")).toBe("keep");
   });
 
+  it("App Router middleware matcher conditions test the inbound Flight headers", async () => {
+    // Next.js matches middleware against the request as it arrived and only
+    // then strips FLIGHT_HEADERS for the middleware itself, so a matcher that
+    // excludes prefetches skips them. Ported from the Next.js fixture
+    // test/e2e/app-dir/concurrent-navigations/proxy.ts (mismatching-prefetch).
+    const { applyAppMiddleware } = await import("../packages/vinext/src/server/app-middleware.js");
+    const seen: Array<string | null> = [];
+    const module = {
+      default: (req: Request) => {
+        seen.push(req.headers.get("next-router-prefetch"));
+        return new Response(null, { headers: { "x-middleware-next": "1" } });
+      },
+      config: {
+        matcher: [
+          { source: "/:path*", missing: [{ type: "header", key: "Next-Router-Prefetch" }] },
+        ],
+      },
+    };
+    const run = (headers: Record<string, string>) =>
+      applyAppMiddleware({
+        cleanPathname: "/dynamic-page/a",
+        context: { headers: null, requestHeaders: null, status: null },
+        isProxy: true,
+        module,
+        request: new Request("http://localhost:3000/dynamic-page/a", { headers }),
+      });
+
+    const prefetch = await run({ rsc: "1", "next-router-prefetch": "1" });
+    expect(prefetch.kind).toBe("continue");
+    expect(prefetch.matched).toBe(false);
+    expect(seen).toEqual([]);
+
+    const navigation = await run({ rsc: "1" });
+    expect(navigation.matched).toBe(true);
+    // The middleware itself still never sees the Flight headers.
+    expect(seen).toEqual([null]);
+  });
+
   it("App Router Flight header stripping does not lock the original request body", async () => {
     const { applyAppMiddleware } = await import("../packages/vinext/src/server/app-middleware.js");
     const request = new Request("http://localhost:3000/actions", {

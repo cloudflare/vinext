@@ -3817,6 +3817,182 @@ describe("routeStaticParamSets", () => {
   });
 });
 
+// Ported from cloudflare/vinext#2855 (segment prefetch inlining): Next.js
+// measures each prerendered page's segment prefetch hints at build time
+// (export/routes/app-page.ts → collectPrefetchHints).
+describe("prerenderApp — prefetch hint collection", () => {
+  const HINT_TREE = { name: "", param: null, prefetchHints: 64, slots: null };
+
+  async function prerenderRootPage(options: {
+    cacheControl: string;
+    cacheTags?: string;
+    hintsStatus: number;
+  }) {
+    const root = tmpDir("vinext-prerender-prefetch-hints-");
+    const outDir = path.join(root, "out");
+    const appDir = path.join(root, "app");
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(appDir, "page.tsx"),
+      "export default function Page() { return null; }\n",
+    );
+
+    const hintRequests: { body: string; method: string; search: string }[] = [];
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/__vinext/prerender/prefetch-hints") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          hintRequests.push({
+            body: Buffer.concat(chunks).toString("utf8"),
+            method: req.method ?? "",
+            search: url.search,
+          });
+          res.statusCode = options.hintsStatus;
+          if (options.hintsStatus === 200) {
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify(HINT_TREE));
+          } else {
+            res.end("no matching route");
+          }
+        });
+        return;
+      }
+      if (url.pathname === VINEXT_PRERENDER_NOT_FOUND_PATH) {
+        res.statusCode = 404;
+        res.end("<html><body>not found</body></html>");
+        return;
+      }
+      res.setHeader("cache-control", options.cacheControl);
+      if (options.cacheTags) res.setHeader("x-next-cache-tags", options.cacheTags);
+      res.setHeader("content-type", "text/html");
+      res.end(
+        "<!DOCTYPE html><html><body>" +
+          runtimeRscChunkScript('0:["$","div",null,{"children":"home"}]\n') +
+          runtimeRscDoneScript() +
+          "</body></html>",
+      );
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const routes = await appRouter(appDir);
+      const config = await resolveNextConfig({
+        cacheComponents: true,
+        experimental: { prefetchInlining: true },
+      });
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes,
+        outDir,
+        config,
+        _prodServer: { port },
+      });
+      return {
+        hintRequests,
+        htmlWritten: fs.existsSync(path.join(outDir, "index.html")),
+        route: result.routes.find((entry) => entry.route === "/"),
+      };
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("posts the page's Flight payload and keeps the measured tree on the route", async () => {
+    const { hintRequests, route } = await prerenderRootPage({
+      cacheControl: "s-maxage=31536000",
+      hintsStatus: 200,
+    });
+
+    expect(hintRequests).toHaveLength(1);
+    expect(hintRequests[0].method).toBe("POST");
+    expect(new URLSearchParams(hintRequests[0].search).get("pathname")).toBe("/");
+    expect(new URLSearchParams(hintRequests[0].search).get("pattern")).toBe("/");
+    expect(hintRequests[0].body).toContain('"children":"home"');
+    expect(route).toMatchObject({ route: "/", status: "rendered", prefetchHints: HINT_TREE });
+  });
+
+  it("keeps a rendered route when hint collection has no matching route", async () => {
+    const { hintRequests, route } = await prerenderRootPage({
+      cacheControl: "s-maxage=31536000",
+      hintsStatus: 404,
+    });
+
+    expect(hintRequests).toHaveLength(1);
+    expect(route).toMatchObject({ route: "/", status: "rendered" });
+    expect(route).not.toHaveProperty("prefetchHints");
+  });
+
+  it("skips an ordinary dynamic route without invoking the collector", async () => {
+    const { hintRequests, route } = await prerenderRootPage({
+      cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
+      hintsStatus: 500,
+    });
+
+    expect(route).toEqual({ route: "/", status: "skipped", reason: "dynamic" });
+    expect(hintRequests).toHaveLength(0);
+  });
+
+  it("measures a dynamic Cache Components render with cached data without storing it", async () => {
+    const { hintRequests, htmlWritten, route } = await prerenderRootPage({
+      cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
+      cacheTags: "posts",
+      hintsStatus: 200,
+    });
+
+    expect(hintRequests).toHaveLength(1);
+    expect(route).toEqual({
+      route: "/",
+      status: "skipped",
+      reason: "dynamic",
+      prefetchHints: HINT_TREE,
+    });
+    expect(htmlWritten).toBe(false);
+  });
+
+  it("writes one hint tree per route pattern into the prerender index", () => {
+    const outDir = tmpDir("vinext-prerender-prefetch-hints-index-");
+    try {
+      const second = { ...HINT_TREE, prefetchHints: 128 };
+      writePrerenderIndex(
+        [
+          {
+            route: "/blog/:slug",
+            status: "rendered",
+            outputFiles: [],
+            revalidate: false,
+            router: "app",
+            path: "/blog/a",
+            prefetchHints: HINT_TREE,
+          },
+          {
+            route: "/blog/:slug",
+            status: "rendered",
+            outputFiles: [],
+            revalidate: false,
+            router: "app",
+            path: "/blog/b",
+            prefetchHints: second,
+          },
+          { route: "/live", status: "skipped", reason: "dynamic", prefetchHints: second },
+        ],
+        outDir,
+      );
+      const index = JSON.parse(fs.readFileSync(path.join(outDir, "vinext-prerender.json"), "utf8"));
+      expect(index.prefetchHints).toEqual({ "/blog/:slug": HINT_TREE, "/live": second });
+      expect(JSON.stringify(index.routes)).not.toContain("prefetchHints");
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => {
   async function prerenderDynamicRootParamRoute(
     cacheComponents: boolean,

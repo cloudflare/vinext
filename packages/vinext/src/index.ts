@@ -390,8 +390,10 @@ import {
   createUseCacheCallablePlugin,
   findModuleUseCacheDirective,
 } from "./plugins/use-cache-callable.js";
+import { createDevRouteRescan } from "./routing/dev-route-rescan.js";
 import { generateRouteTypes } from "./typegen.js";
 import { collectHostEntryOptimizeDepsIncludes } from "./plugins/host-entry-optimize-deps.js";
+import { findPrebundlableFrameworkExcludes } from "./plugins/rsc-framework-optimize-deps.js";
 import {
   mergeOptimizeDepsExclude,
   SSR_EXTERNAL_REACT_ENTRIES,
@@ -2931,6 +2933,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // VINEXT_OPTIMIZE_DEPS_EXCLUDE plus every bare specifier vinext resolves to
   // its own modules — populated in config() alongside nextShimMap.
   let shimOptimizeDepsExclude: readonly string[] = VINEXT_OPTIMIZE_DEPS_EXCLUDE;
+  // The rsc optimizer excludes asked for before @vitejs/plugin-rsc adds its
+  // framework packages: the app's, earlier plugins' and vinext's own. Set in
+  // config(), read in configResolved() (cloudflare/vinext#2813).
+  let explicitRscOptimizeDepsExclude: ReadonlySet<string> = new Set();
   // Server optimizers pre-bundle for platform "node" (or "neutral" on
   // Cloudflare), where Vite keeps require() calls to excluded ids instead of
   // turning them into imports as it does for the browser. A CommonJS library's
@@ -4598,6 +4604,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // instrumentation-client-state.ts drops out when the flag is off.
         defines["process.env.__NEXT_INSTRUMENTATION_CLIENT_ROUTER_TRANSITION_EVENTS"] =
           JSON.stringify(nextConfig.instrumentationClientRouterTransitionEvents);
+        // Raw boolean, as Next.js's define-env.ts emits it: the opt-in
+        // per-branch metadata resolution for parallel routes.
+        defines["process.env.__NEXT_PARALLEL_ROUTE_METADATA"] = JSON.stringify(
+          nextConfig.parallelRouteMetadata,
+        );
         defines["process.env.__NEXT_TEST_MODE"] = JSON.stringify(
           process.env.__NEXT_TEST_MODE ?? false,
         );
@@ -5873,6 +5884,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               }
             } catch {}
           }
+          // vinext:config runs before plugin-rsc's config hook, so these are
+          // the rsc excludes nobody but plugin-rsc's framework crawl adds later.
+          explicitRscOptimizeDepsExclude = new Set([
+            ...incomingExclude,
+            ...shimOptimizeDepsExclude,
+            ...userServerExternalPackages,
+            ...(config.environments?.rsc?.optimizeDeps?.exclude ?? []),
+          ]);
           const appClientInput: Record<string, string> = { index: VIRTUAL_APP_BROWSER_ENTRY };
           if (hasPagesDir) {
             appClientInput["vinext-client-entry"] = VIRTUAL_CLIENT_ENTRY;
@@ -6362,6 +6381,29 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               optimizer.include = optimizer.include.filter(
                 (id) => !isExcludedShim(id.slice(id.lastIndexOf(">") + 1).trim()),
               );
+            }
+            // rsc on Cloudflare: plugin-rsc's root probes register every
+            // dependency of a framework package it excluded as a late
+            // discovery, and the Workers runner hangs on the re-optimizations
+            // (#2813). Directive-free ones go back to the scanner instead, so
+            // the first optimize bundles their whole graph.
+            if (
+              hasAppDir &&
+              name === "rsc" &&
+              hasCloudflarePlugin &&
+              !optimizer.noDiscovery &&
+              optimizer.exclude?.length
+            ) {
+              const prebundlable = new Set(
+                findPrebundlableFrameworkExcludes(
+                  optimizer.exclude,
+                  config.root,
+                  explicitRscOptimizeDepsExclude,
+                ),
+              );
+              if (prebundlable.size > 0) {
+                optimizer.exclude = optimizer.exclude.filter((id) => !prebundlable.has(id));
+              }
             }
             // rsc: the multi-stage host-entry transform re-exports the
             // adapter's Worker entry, which the scanner never sees. Without
@@ -7150,6 +7192,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 htmlLimitedBots: nextConfig?.htmlLimitedBots,
                 clientTraceMetadata: nextConfig?.clientTraceMetadata,
                 nodeOpenTelemetryLoader: registerNodeOpenTelemetryLoader,
+                nodeServerBuild:
+                  this.environment.config.command === "build" &&
+                  !hasCloudflarePlugin &&
+                  !hasNitroPlugin,
                 assetPrefix: nextConfig?.assetPrefix,
                 crossOrigin: nextConfig?.crossOrigin,
                 skipProxyUrlNormalize: nextConfig?.skipProxyUrlNormalize,
@@ -8539,7 +8585,6 @@ export const loadServerActionClient = ${
             });
         }
 
-        let hybridRouteValidation: Promise<void> = Promise.resolve();
         let hybridRouteValidationError: Error | null = null;
         function sendHybridRouteValidationError(error: Error) {
           server.ws.send({
@@ -8551,38 +8596,34 @@ export const loadServerActionClient = ${
           if (hybridRouteValidationError)
             sendHybridRouteValidationError(hybridRouteValidationError);
         });
-        function revalidateHybridRoutes() {
-          if (!hasAppDir || !hasPagesDir) return;
-          hybridRouteValidation = hybridRouteValidation
-            .catch(() => {})
-            .then(async () => {
-              const [appRoutes, pageRoutes, apiRoutes] = await Promise.all([
-                appRouter(appDir, nextConfig?.pageExtensions, fileMatcher),
-                pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
-                apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
-              ]);
-              validateHybridRouteConflicts(
-                [...pageRoutes, ...apiRoutes].map((route) => ({
+        async function revalidateHybridRoutes() {
+          try {
+            const [appRoutes, pageRoutes, apiRoutes] = await Promise.all([
+              appRouter(appDir, nextConfig?.pageExtensions, fileMatcher),
+              pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+              apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher),
+            ]);
+            validateHybridRouteConflicts(
+              [...pageRoutes, ...apiRoutes].map((route) => ({
+                ...route,
+                sourcePath: path.relative(root, route.filePath),
+              })),
+              appRoutes
+                .filter((route) => route.pagePath !== null || route.routePath !== null)
+                .map((route) => ({
                   ...route,
-                  sourcePath: path.relative(root, route.filePath),
+                  sourcePath: path.relative(root, route.pagePath ?? route.routePath!),
                 })),
-                appRoutes
-                  .filter((route) => route.pagePath !== null || route.routePath !== null)
-                  .map((route) => ({
-                    ...route,
-                    sourcePath: path.relative(root, route.pagePath ?? route.routePath!),
-                  })),
-              );
-              if (hybridRouteValidationError) {
-                hybridRouteValidationError = null;
-                server.ws.send({ type: "full-reload" });
-              }
-            })
-            .catch((error) => {
-              const err = error instanceof Error ? error : new Error(String(error));
-              hybridRouteValidationError = err;
-              sendHybridRouteValidationError(err);
-            });
+            );
+            if (hybridRouteValidationError) {
+              hybridRouteValidationError = null;
+              server.ws.send({ type: "full-reload" });
+            }
+          } catch (error) {
+            const err = error instanceof Error ? error : new Error(String(error));
+            hybridRouteValidationError = err;
+            sendHybridRouteValidationError(err);
+          }
         }
 
         // Strict App Router route matching, reported in dev like Next.js's
@@ -8615,9 +8656,6 @@ export const loadServerActionClient = ${
           }
           previousStrictRouteMatchingErrors = key;
         }
-
-        let appRouteTypeGeneration: Promise<void> | null = null;
-        let appRouteTypeGenerationPending = false;
 
         function isPagesAppFile(filePath: string): boolean {
           const relativePath = path.relative(pagesDir, filePath);
@@ -8652,31 +8690,24 @@ export const loadServerActionClient = ${
           );
         }
 
-        async function drainAppRouteTypeGeneration() {
-          while (appRouteTypeGenerationPending) {
-            appRouteTypeGenerationPending = false;
+        // Route type generation and hybrid route validation share one runner:
+        // a watcher burst during a pass asks for one trailing pass over the
+        // latest files, so a route removed and restored mid-scan publishes
+        // its conflict once (cloudflare/vinext#5083, vercel/next.js#102735).
+        let routeTypesDirty = true;
+        const rescanRoutes = createDevRouteRescan(async () => {
+          if (routeTypesDirty) {
+            routeTypesDirty = false;
             try {
               await writeRouteTypes();
             } catch (error) {
               warnRouteTypeGenerationFailure(error);
             }
           }
-        }
+          if (hasAppDir && hasPagesDir) await revalidateHybridRoutes();
+        });
 
-        function regenerateAppRouteTypes() {
-          appRouteTypeGenerationPending = true;
-          if (appRouteTypeGeneration) return;
-
-          appRouteTypeGeneration = drainAppRouteTypeGeneration().finally(() => {
-            appRouteTypeGeneration = null;
-            // A watcher event may have arrived after the drain loop's final
-            // check but before this finally runs; restart the loop if so.
-            if (appRouteTypeGenerationPending) regenerateAppRouteTypes();
-          });
-        }
-
-        regenerateAppRouteTypes();
-        revalidateHybridRoutes();
+        void rescanRoutes();
         revalidateStrictRouteMatching();
 
         // Node throws on unhandled 'error' events on sockets. When a browser
@@ -8769,7 +8800,7 @@ export const loadServerActionClient = ${
           }
           if (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher)) {
             invalidateAppRoutingModules();
-            regenerateAppRouteTypes();
+            routeTypesDirty = true;
             routeChanged = true;
           }
           if (routeChanged) {
@@ -8777,7 +8808,7 @@ export const loadServerActionClient = ${
             if (hasPagesDir) invalidatePagesHydrationProxies();
             if (!hasAppDir) server.ws.send({ type: "full-reload" });
             invalidateHybridClientEntries();
-            revalidateHybridRoutes();
+            if (hasAppDir) void rescanRoutes();
             revalidateStrictRouteMatching();
           }
         });
@@ -8835,7 +8866,7 @@ export const loadServerActionClient = ${
           }
           if (hasAppDir && shouldInvalidateAppRouteFile(appDir, filePath, fileMatcher)) {
             invalidateAppRoutingModules();
-            regenerateAppRouteTypes();
+            routeTypesDirty = true;
             routeChanged = true;
           }
           if (routeChanged) {
@@ -8843,7 +8874,7 @@ export const loadServerActionClient = ${
             if (hasPagesDir) invalidatePagesHydrationProxies();
             if (!hasAppDir) server.ws.send({ type: "full-reload" });
             invalidateHybridClientEntries();
-            revalidateHybridRoutes();
+            if (hasAppDir) void rescanRoutes();
             revalidateStrictRouteMatching();
           }
         });
@@ -11640,6 +11671,7 @@ export const loadServerActionClient = ${
               assetBase: envConfig.base ?? "/",
               assetPrefix: nextConfig.assetPrefix,
               includeClientEntry: !hasAppDir ? true : hasPagesDir ? "pages-client-entry" : false,
+              sriAlgorithm: nextConfig.sriAlgorithm,
             });
 
             let ssrManifest: Record<string, string[]> | undefined;
@@ -11657,6 +11689,7 @@ export const loadServerActionClient = ${
               appBootstrapPreinitModules: runtimeMetadata.appBootstrapPreinitModules,
               appBootstrapPreloadModules: runtimeMetadata.appBootstrapPreloadModules,
               appRouteManifestModule: runtimeMetadata.appRouteManifestModule,
+              integrity: runtimeMetadata.integrity,
               appClientReferenceChunks: runtimeMetadata.appClientReferenceChunks,
               ssrManifest,
               cssGraph: runtimeMetadata.cssGraph,

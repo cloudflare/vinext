@@ -275,8 +275,8 @@ catalogs:
       specifier: 5.1.2
       version: 5.1.2
     web-vitals:
-      specifier: ^4.2.4
-      version: 4.2.4
+      specifier: ^6.2.2
+      version: 6.2.2
     wrangler:
       specifier: ^4.153.0
       version: 4.153.0
@@ -1306,7 +1306,7 @@ importers:
         version: 0.10.4
       web-vitals:
         specifier: 'catalog:'
-        version: 4.2.4
+        version: 6.2.2
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -11784,9 +11784,6 @@ packages:
   web-namespaces@2.0.1:
     resolution: {integrity: sha512-bKr1DkiNa2krS7qxNtdrtHAmzuYGFQLiQ13TsorsdT6ULTkPLKuu5+GsFpDlg6JFjUTwX2DyhMPG2be8uPrqsQ==}
 
-  web-vitals@4.2.4:
-    resolution: {integrity: sha512-r4DIlprAGwJ7YM11VZp4R884m0Vmgr6EAKe3P+kO0PPj3Unqyvv59rczf6UiGcb9Z8QxZVcqKNwv/g0WNdWwsw==}
-
   web-vitals@6.2.2:
     resolution: {integrity: sha512-oto5x6dLEgrRqfcWed+pZEUb2q6ikbFmqF54CRDhI/QGbn+qxC49b4C4OkbH+kb9C3a8shpFD3SgR9kRcs80ZQ==}
 
@@ -21134,8 +21131,6 @@ snapshots:
   walk-up-path@4.0.0: {}
 
   web-namespaces@2.0.1: {}
-
-  web-vitals@4.2.4: {}
 
   web-vitals@6.2.2: {}
 

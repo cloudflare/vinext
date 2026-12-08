@@ -150,6 +150,39 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1); // Only one real fetch
   });
 
+  // A cached 204/205/304 is rebuilt with a null body: the Fetch spec rejects
+  // `new Response(Buffer.alloc(0), { status: 204 })`, so the hit used to throw.
+  // vinext (like Next.js) only stores 200s itself, so such an entry comes from
+  // a shared handler another writer filled; seed it through the handler.
+  it.each([204, 205, 304])("serves a cached %i hit with a null body", async (status) => {
+    class NullBodyEntryHandler extends MemoryCacheHandler {
+      override async get(): ReturnType<InstanceType<typeof MemoryCacheHandler>["get"]> {
+        return {
+          lastModified: Date.now(),
+          value: {
+            kind: "FETCH",
+            data: {
+              headers: { "x-origin": "1" },
+              body: "",
+              status,
+              url: `https://api.example.com/null-body-${status}`,
+            },
+            revalidate: 60,
+          },
+        };
+      }
+    }
+    setCacheHandler(new NullBodyEntryHandler());
+
+    const response = await fetch(`https://api.example.com/null-body-${status}`, {
+      cache: "force-cache",
+    });
+    expect(response.status).toBe(status);
+    expect(response.body).toBeNull();
+    expect(response.headers.get("x-origin")).toBe("1");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   // Next.js's patch-fetch skips `incrementalCache.get` when
   // `workStore.isOnDemandRevalidate`, but still fetches and stores the fresh
   // response:

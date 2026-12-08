@@ -1,0 +1,66 @@
+import { afterEach, describe, expect, it } from "vite-plus/test";
+import {
+  formatConsoleArgs,
+  parseConsoleArgs,
+} from "../packages/vinext/src/client/dev-console-args.js";
+import {
+  dismissOverlay,
+  getOverlaySnapshot,
+  minimizeOverlay,
+  reportToOverlay,
+} from "../packages/vinext/src/client/dev-error-overlay-store.js";
+
+function overlayError(message: string, source: "console" | "caught") {
+  return {
+    source,
+    name: "Error",
+    message,
+    stack: undefined,
+    ignoredStackFrames: undefined,
+    projectRoot: undefined,
+    codeFrame: undefined,
+    componentStack: undefined,
+  };
+}
+
+describe("console.error in the dev overlay (#2705)", () => {
+  afterEach(() => dismissOverlay());
+
+  it("formats a React hydration warning with its component diff", () => {
+    // React 19's attribute mismatch passes its diff through `%s`.
+    const message = formatConsoleArgs([
+      "A tree hydrated but some attributes of the server rendered HTML didn't match the client properties. This won't be patched up.%s",
+      '\n  <button\n+   aria-label="light"\n-   aria-label="auto"\n  >',
+    ]);
+    expect(message).toContain("didn't match the client properties");
+    expect(message).toContain('+   aria-label="light"');
+    expect(message).toContain('-   aria-label="auto"');
+    expect(formatConsoleArgs(["%c styled", "color: red", 1, { a: "b" }])).toBe('[ styled 1 {a: "b"}');
+  });
+
+  it("reads the environment and the error of a log React replays from the server", () => {
+    const error = new Error("server boom");
+    expect(
+      parseConsoleArgs(["%c%s%c%o\n\n%s\n\n%s\n", "background: #e6e6e6", " Server ", "", error]),
+    ).toEqual({ environmentName: "Server", error });
+    expect(parseConsoleArgs(["plain", 1])).toEqual({ environmentName: null, error: null });
+  });
+
+  it("collapses a console error, and leaves an open dialog on the error it shows", () => {
+    // Like Next.js's collapsed "Console Error" issue.
+    reportToOverlay(overlayError("first warning", "console"), { expand: false });
+    expect(getOverlaySnapshot()).toMatchObject({ index: 0, minimized: true });
+    expect(getOverlaySnapshot().errors).toHaveLength(1);
+
+    reportToOverlay(overlayError("runtime failure", "caught"));
+    expect(getOverlaySnapshot()).toMatchObject({ index: 1, minimized: false });
+
+    reportToOverlay(overlayError("second warning", "console"), { expand: false });
+    expect(getOverlaySnapshot()).toMatchObject({ index: 1, minimized: false });
+    expect(getOverlaySnapshot().errors).toHaveLength(3);
+
+    minimizeOverlay();
+    reportToOverlay(overlayError("third warning", "console"), { expand: false });
+    expect(getOverlaySnapshot().minimized).toBe(true);
+  });
+});

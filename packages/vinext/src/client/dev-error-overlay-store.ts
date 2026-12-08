@@ -8,7 +8,8 @@ export type Source =
   | "uncaught"
   | "caught"
   | "window-error"
-  | "unhandledrejection";
+  | "unhandledrejection"
+  | "console";
 
 export type ReportedError = {
   id: number;
@@ -66,19 +67,28 @@ export function getOverlaySnapshot(): OverlayState {
   return snapshot;
 }
 
-export function reportToOverlay(error: Omit<ReportedError, "id">): number {
-  // Any new error pops the dialog open, regardless of source or current
-  // state. The developer can minimize once they've taken stock; subsequent
-  // failures will re-expand.
+export function reportToOverlay(
+  error: Omit<ReportedError, "id">,
+  options: { expand?: boolean } = {},
+): number {
+  // A new error pops the dialog open, whatever the current state. The
+  // developer can minimize once they've taken stock; subsequent failures will
+  // re-expand. A console error is the exception (`expand: false`): like
+  // Next.js's collapsed "Console Error" issue, it only joins the list behind
+  // the indicator, and leaves an open dialog on the error it shows.
+  const expand = options.expand !== false;
   const id = nextErrorId++;
   const next = [...snapshot.errors, { ...error, id }];
   const dropped = next.length > MAX_DEV_OVERLAY_ERRORS ? next.length - MAX_DEV_OVERLAY_ERRORS : 0;
   const errors = dropped > 0 ? next.slice(dropped) : next;
-  snapshot = {
-    errors,
-    index: errors.length - 1,
-    minimized: false,
-  };
+  const isFirst = snapshot.errors.length === 0;
+  snapshot = expand
+    ? { errors, index: errors.length - 1, minimized: false }
+    : {
+        errors,
+        index: isFirst ? 0 : Math.max(0, Math.min(snapshot.index - dropped, errors.length - 1)),
+        minimized: isFirst ? true : snapshot.minimized,
+      };
   emit();
   return id;
 }

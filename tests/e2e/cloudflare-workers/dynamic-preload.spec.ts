@@ -53,7 +53,11 @@ test.describe("Cloudflare Workers dynamic preloads", () => {
       for (const pass of ["first", "second"]) {
         const response = await request.get(`${BASE_URL}${route}`);
         expect(response.status()).toBe(200);
-        const preloads = (await response.text()).match(/<link\b[^>]*\brel="modulepreload"[^>]*>/g);
+        // Route modules are modulepreloads; next/dynamic chunks are
+        // `rel="preload" as="script"` like Next.js (cloudflare/vinext#5085).
+        const preloads = (await response.text()).match(
+          /<link\b[^>]*\brel="(?:module)?preload"[^>]*>/g,
+        );
         expect(preloads?.length, `${route} (${pass})`).toBeGreaterThan(1);
         expect(
           preloads!.filter((tag) => !tag.includes('nonce="vinext-test-nonce"')),

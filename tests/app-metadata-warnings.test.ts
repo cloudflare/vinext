@@ -10,7 +10,10 @@ import path from "node:path";
 import type { ViteDevServer } from "vite";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { createAppMetadataWarnings } from "../packages/vinext/src/server/app-metadata-warnings.js";
-import { prepareAppPageHead } from "../packages/vinext/src/server/app-page-head.js";
+import {
+  prepareAppPageHead,
+  resolveActiveParallelRouteHeadInputs,
+} from "../packages/vinext/src/server/app-page-head.js";
 import { mergeMetadataEntries } from "../packages/vinext/src/shims/metadata.js";
 import { startFixtureServer } from "./helpers.js";
 
@@ -188,6 +191,60 @@ describe("createAppMetadataWarnings", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(warn.mock.calls).toEqual([]);
     } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("logs only the shown branch's warnings with parallelRouteMetadata", async () => {
+    // Next.js 16.4 gives each parallel branch its own warning set, cloned at
+    // the fork, and logs the selected branch's once it resolves.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/resolve-metadata-parallel.ts
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    let themeColorReads = 0;
+    try {
+      const prepared = prepareAppPageHead<Record<string, unknown>>({
+        layoutModules: [{ metadata: { title: "Root" } }],
+        layoutTreePositions: [0],
+        metadataRoutes: [],
+        pageModule: {
+          metadata: {
+            get themeColor() {
+              themeColorReads += 1;
+              return "red";
+            },
+            title: "Feed",
+          },
+        },
+        parallelRouteMetadata: true,
+        parallelRoutes: resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+          layoutTreePositions: [0],
+          params: {},
+          routeSegments: ["feed"],
+          slots: {
+            side: {
+              layoutIndex: 0,
+              name: "side",
+              ownerTreePosition: 0,
+              page: { metadata: { colorScheme: "dark", title: "Slot" } },
+              pageTreePosition: 0,
+              routeSegments: [],
+            },
+          },
+        }).map((input) => input.head),
+        params: {},
+        routePath: "/feed",
+        routeSegments: ["feed"],
+      });
+      await expect(prepared.metadata).resolves.toMatchObject({ title: "Feed" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+        expect.stringContaining("Unsupported metadata themeColor"),
+      ]);
+      // The merge reads each value once; the warnings reuse what it read.
+      expect(themeColorReads).toBe(1);
+    } finally {
+      vi.unstubAllEnvs();
       warn.mockRestore();
     }
   });

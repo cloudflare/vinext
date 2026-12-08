@@ -20,6 +20,7 @@ import {
   finalizeAppPageCacheabilityEvaluationResponse,
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
+  type AppPageStoredDocument,
 } from "./app-page-cache-finalizer.js";
 import {
   buildAppPageFontLinkHeader,
@@ -105,6 +106,8 @@ import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js"
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { traceResponseStartWithCompletion } from "./response-start-tracing.js";
+import { generatesETags } from "./http-conditional.js";
+import { sendStoredAppPageDocument, type AppPageConditionalRequest } from "./app-page-etag.js";
 import {
   copyLinkHeaderProvenance,
   getFrameworkLinkHeader,
@@ -169,6 +172,8 @@ type RenderAppPageLifecycleOptionsBase = {
   consumeRenderObservationState?: () => AppPageRenderObservationState;
   /** Read and clear any invalid dynamic usage error recorded during render (dev-only). */
   consumeInvalidDynamicUsageError?: () => unknown;
+  /** The request's conditional headers, which a stored document answers. */
+  conditionalRequest?: AppPageConditionalRequest;
   createRscOnErrorHandler: (
     pathname: string,
     routePath: string,
@@ -1341,8 +1346,19 @@ async function renderAppPageLifecycleImpl(
       resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
       status?: number;
     },
-  ): Response =>
-    finalizeAppPageHtmlCacheResponse(response, {
+  ): Response | Promise<Response> => {
+    // Next.js stores a page before it sends it, and sends the string it stored
+    // with its ETag, answering a request it matches with a 304. So a document
+    // whose store decision is pending waits for it. With `generateEtags: false`
+    // vinext streams it under the pending policy instead.
+    let resolveStored: ((stored: AppPageStoredDocument | null) => void) | undefined;
+    const decided: { stored?: AppPageStoredDocument | null } = {};
+    const stored = generatesETags()
+      ? new Promise<AppPageStoredDocument | null>((resolve) => {
+          resolveStored = resolve;
+        })
+      : null;
+    const streamed = finalizeAppPageHtmlCacheResponse(response, {
       bypassInterceptionContextCache: options.bypassInterceptionContextCache,
       capturedDynamicUsageBeforeContextCleanup: write.capturedDynamicUsageBeforeContextCleanup,
       capturedRscDataPromise: capturedRscDataRef.value,
@@ -1403,10 +1419,20 @@ async function renderAppPageLifecycleImpl(
       onDynamicRender: write.status === undefined ? options.onDynamicRender : undefined,
       resolveStoredStatus: write.resolveStoredStatus,
       status: write.status,
+      onStoreDecision: stored
+        ? (isStored) => {
+            decided.stored = isStored;
+            resolveStored?.(isStored);
+          }
+        : undefined,
       waitUntil(cachePromise) {
         options.waitUntil?.(cachePromise);
       },
     });
+    // A response the adapter stores, or one never stored, keeps streaming.
+    if (!stored || decided.stored === null) return streamed;
+    return sendStoredAppPageDocument(streamed, stored, options.conditionalRequest);
+  };
 
   // Whether a special error that escaped the shell may be stored, before its
   // response renders.
@@ -1518,7 +1544,7 @@ async function renderAppPageLifecycleImpl(
   const finalizeShellSpecialErrorResponse = (
     response: Response,
     specialError: AppPageSpecialError,
-  ): Response => {
+  ): Response | Promise<Response> => {
     // A response the boundary replaced, such as a 500 from a failing
     // not-found boundary, is not the special error's document. As in Next.js,
     // generateMetadata()'s special error, which rejects the shell only for a
@@ -1546,7 +1572,7 @@ async function renderAppPageLifecycleImpl(
     copyLinkHeaderProvenance(response.headers, policyResponse.headers);
     if (!shouldWriteHtmlCache) return policyResponse;
 
-    const clientResponse = finalizeHtmlCacheWrite(policyResponse, {
+    const finalized = finalizeHtmlCacheWrite(policyResponse, {
       capturedDynamicUsageBeforeContextCleanup: () => dynamicUsedDuringRender,
       // The response's headers carry this request's middleware headers, which
       // replay merges again, so only the page's own are stored.
@@ -1555,8 +1581,13 @@ async function renderAppPageLifecycleImpl(
       linkHeader: getFrameworkLinkHeader(response.headers),
       status: response.status,
     });
-    copyLinkHeaderProvenance(response.headers, clientResponse.headers);
-    return clientResponse;
+    const withProvenance = (clientResponse: Response): Response => {
+      copyLinkHeaderProvenance(response.headers, clientResponse.headers);
+      return clientResponse;
+    };
+    return finalized instanceof Response
+      ? withProvenance(finalized)
+      : finalized.then(withProvenance);
   };
 
   const htmlRender = await renderAppPageHtmlStreamWithRecovery({

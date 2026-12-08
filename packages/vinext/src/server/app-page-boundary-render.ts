@@ -10,6 +10,7 @@ import {
 import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
 import { withUseCacheLayoutMarker } from "vinext/shims/internal/app-page-props-cache-key";
 import { peekDynamicUsage } from "vinext/shims/headers";
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import { MetadataHead, ViewportHead, type Metadata, type Viewport } from "vinext/shims/metadata";
 import type { NavigationContext } from "vinext/shims/navigation";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
@@ -1168,9 +1169,19 @@ async function renderHttpAccessFallback<TModule extends AppPageModule>(
         // which the viewport hits before any byte is sent. An RSC response is
         // the route's own payload, without an error shell.
         // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx (getErrorRSCPayload)
-        const conventionHeadBranches = options.isRscRequest
-          ? null
-          : startConventionHead({ errorShell: true });
+        //
+        // A Cache Components prerender (the build's, or a fallback shell's)
+        // leaves the convention's head out of its error shell: Next.js renders
+        // that shell's payload with `shouldRenderMetadataAndViewport = false`,
+        // because the shell only bootstraps the route's own Flight data, whose
+        // head the browser recovers on hydration. Resolving it here would let
+        // a dynamic not-found generateMetadata() or generateViewport() suspend
+        // the prerender and abandon the whole shell (vercel/next.js#94134).
+        const isCacheComponentsPrerender = workUnitAsyncStorage.getStore()?.type === "prerender";
+        const conventionHeadBranches =
+          options.isRscRequest || isCacheComponentsPrerender
+            ? null
+            : startConventionHead({ errorShell: true });
         const isHtmlLimitedBot = options.serveStreamingMetadata === false;
         let conventionHead: typeof head | null = null;
         if (conventionHeadBranches && isHtmlLimitedBot) {

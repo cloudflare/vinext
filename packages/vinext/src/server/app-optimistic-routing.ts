@@ -1,4 +1,13 @@
-import { createElement, isValidElement, Suspense, type ReactNode } from "react";
+import { cloneElement, createElement, isValidElement, Suspense, type ReactNode } from "react";
+import {
+  ErrorBoundary,
+  ForbiddenBoundary,
+  NotFoundBoundary,
+  RedirectBoundary,
+  UnauthorizedBoundary,
+} from "vinext/shims/error-boundary";
+import { LayoutSegmentProvider } from "vinext/shims/layout-segment-context";
+import { Slot } from "vinext/shims/slot";
 import { isUnknownRecord } from "../utils/record.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { decodeMatchedParams, splitPathnameForRouteMatch } from "../routing/utils.js";
@@ -24,6 +33,8 @@ import {
   AppElementsWire,
   APP_BFCACHE_SEGMENT_IDENTITIES_KEY,
   APP_PREFETCH_LOADING_SHELL_MARKER_KEY,
+  APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY,
+  APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY,
   APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY,
   APP_STREAMING_METADATA_BODY_ID_PREFIX,
   setOptimisticStateKeyRebinder,
@@ -59,6 +70,16 @@ export type OptimisticRouteTemplate = {
   /** The navigation params of the URL the template was learned from. */
   params: Readonly<Record<string, string | string[]>>;
   routeId: string;
+  /**
+   * Route state key a loading shell that mirrors the route's own boundaries
+   * keys them by, as the server rendered them for the URL the template was
+   * learned from. Null when the shell does not mirror them.
+   */
+  routeStateKey: string | null;
+  /** Slot entries in which such a shell renders the route's loading boundary. */
+  shellSlotIds: readonly string[];
+  /** Route state key of the URL the template was learned from. */
+  urlRouteStateKey: string;
 };
 
 type OptimisticNavigationPayload = {
@@ -73,13 +94,20 @@ const routeTrieCache = new WeakMap<BrowserRouteManifest, OptimisticRouteTrieNode
 // Shared never-settling thenable used to suspend optimistic page segments until
 // the real RSC payload replaces them.
 const OPTIMISTIC_ROUTE_SEGMENT_SUSPENSE_TRIGGER = new Promise<never>(() => {});
+const REACT_LAZY_TYPE = Symbol.for("react.lazy");
 
+/**
+ * With `urlRouteStateKey`, keys the template learned from that URL. Without
+ * it, keys the route's latest template, which other URLs of the route reuse.
+ */
 export function getOptimisticRouteTemplateKey(options: {
   interceptionContext: string | null;
   mountedSlotsHeader: string | null;
   routeId: string;
+  urlRouteStateKey?: string | null;
 }): string {
-  return `${options.routeId}\0${options.interceptionContext ?? ""}\0${options.mountedSlotsHeader ?? ""}`;
+  const key = `${options.routeId}\0${options.interceptionContext ?? ""}\0${options.mountedSlotsHeader ?? ""}`;
+  return options.urlRouteStateKey == null ? key : `${key}\0${options.urlRouteStateKey}`;
 }
 
 export function getOptimisticPrefetchSourceKey(options: {
@@ -167,6 +195,17 @@ function mergeParams(
   for (const [key, value] of Object.entries(source)) {
     target[key] = value;
   }
+}
+
+// The route state key of a URL, as the server keys the route's boundaries for
+// it (segmentPlan.routeResetKey): route groups left out, params canonical.
+function resolveUrlRouteStateKey(
+  match: OptimisticRouteMatch,
+  rawUrlParts: readonly string[],
+): string {
+  const routeParams = extractRawRoutePatternParams(match.route.patternParts, rawUrlParts);
+  canonicalizeAppPageParams(routeParams);
+  return resolveAppPagePatternStateKey(match.route.patternParts, routeParams);
 }
 
 function resolveOptimisticNavigationParams(options: {
@@ -452,6 +491,8 @@ export function createOptimisticRouteTemplate(options: {
   const isLoadingShell =
     options.elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY] === "LoadingBoundary";
   const loadingTreePosition = options.elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY];
+  const routeStateKey = options.elements[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY];
+  const shellSlotIds = options.elements[APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY];
   return {
     elements: options.elements,
     loadingTreePosition:
@@ -469,17 +510,435 @@ export function createOptimisticRouteTemplate(options: {
       urlParts: urlParts.normalized,
     }).navigationParams,
     routeId: match.route.id,
+    routeStateKey: isLoadingShell && typeof routeStateKey === "string" ? routeStateKey : null,
+    shellSlotIds:
+      isLoadingShell && Array.isArray(shellSlotIds)
+        ? shellSlotIds.filter((id): id is string => typeof id === "string")
+        : [],
+    urlRouteStateKey: resolveUrlRouteStateKey(match, urlParts.raw),
   };
 }
 
+const PENDING_LAZY: unique symbol = Symbol("vinext.pendingLazy");
+const ignoreSettled = (): void => {};
+const MAX_SHELL_READ_DEPTH = 100;
+
+// Flight decodes a deferred row as a lazy element, and a client component's
+// type as a lazy until its module loads. A row can resolve to another lazy:
+// Flight wraps an element whose props still wait on another row in one. Once
+// resolved, each lazy reads synchronously; otherwise its initializer throws
+// and this returns PENDING_LAZY.
+function readLazy(value: unknown, onPending?: (thrown: unknown) => void): unknown {
+  let current = value;
+  for (let depth = 0; depth <= MAX_SHELL_READ_DEPTH; depth++) {
+    if (!isUnknownRecord(current) || Reflect.get(current, "$$typeof") !== REACT_LAZY_TYPE) {
+      return current;
+    }
+    const init = Reflect.get(current, "_init");
+    if (typeof init !== "function") return current;
+    try {
+      current = init(Reflect.get(current, "_payload"));
+    } catch (thrown) {
+      onPending?.(thrown);
+      return PENDING_LAZY;
+    }
+  }
+  onPending?.(undefined);
+  return PENDING_LAZY;
+}
+
+// How much of a row the commit renders above the shell's mirrored boundary:
+// the route's whole chain, else the app's output outside its own Suspense
+// boundaries, which show their fallback instead.
+type ShellRowRead = "chain" | "output";
+
+// Reads what a commit renders above the shell's mirrored boundary, and the
+// fallback of any Suspense boundary read, which the commit shows. Calls
+// `onPending` with what each unread lazy throws, or undefined past the depth
+// limit or for an iterator, which reading would consume.
+function visitUnreadLazies(
+  value: unknown,
+  read: ShellRowRead,
+  onPending: (thrown: unknown) => void,
+  depth = 0,
+  seen = new Set<object>(),
+): void {
+  if (depth > MAX_SHELL_READ_DEPTH) {
+    onPending(undefined);
+    return;
+  }
+  const resolved = readLazy(value, onPending);
+  if (typeof resolved !== "object" || resolved === null || seen.has(resolved)) return;
+  seen.add(resolved);
+  const visit = (entry: unknown, entryRead: ShellRowRead) =>
+    visitUnreadLazies(entry, entryRead, onPending, depth + 1, seen);
+  if (Array.isArray(resolved)) {
+    for (const entry of resolved) visit(entry, read);
+    return;
+  }
+  if (!isValidElement(resolved)) {
+    if (typeof Reflect.get(resolved, "then") === "function") {
+      // React renders a promise's value once it has fulfilled. Flight decodes
+      // one with its status, and parses its row when it is first awaited, as
+      // React awaits it. Any other promise is tracked as React tracks it.
+      const thenable = resolved as PromiseLike<unknown>;
+      if (typeof Reflect.get(thenable, "status") !== "string") {
+        Reflect.set(thenable, "status", "pending");
+        thenable.then(
+          (fulfilled) => {
+            if (Reflect.get(thenable, "status") !== "pending") return;
+            Reflect.set(thenable, "status", "fulfilled");
+            Reflect.set(thenable, "value", fulfilled);
+          },
+          (reason: unknown) => {
+            if (Reflect.get(thenable, "status") !== "pending") return;
+            Reflect.set(thenable, "status", "rejected");
+            Reflect.set(thenable, "reason", reason);
+          },
+        );
+      } else if (Reflect.get(thenable, "status") !== "fulfilled") {
+        thenable.then(ignoreSettled, ignoreSettled);
+      }
+      const status = Reflect.get(thenable, "status");
+      if (status === "fulfilled") visit(Reflect.get(thenable, "value"), read);
+      else onPending(status === "rejected" ? Reflect.get(thenable, "reason") : thenable);
+      return;
+    }
+    // A client component renders the elements nested in a prop's plain
+    // objects too. Flight's own objects, a promise's chunk say, aren't plain.
+    const prototype = Object.getPrototypeOf(resolved);
+    if (prototype === Object.prototype || prototype === null) {
+      if (read === "output") for (const entry of Object.values(resolved)) visit(entry, read);
+    } else if (resolved instanceof Set || resolved instanceof Map) {
+      // Flight keeps both, and React renders their entries as children.
+      for (const entry of resolved) visit(entry, read);
+    } else if (Symbol.iterator in resolved && !ArrayBuffer.isView(resolved)) {
+      onPending(undefined);
+    }
+    return;
+  }
+  const type = readLazy(resolved.type, onPending);
+  const props = Reflect.get(resolved, "props");
+  if (!isUnknownRecord(props)) return;
+  // A client loading.tsx is a lazy type until its module loads. A fallback is
+  // the app's output, in the route's chain too.
+  if (type === Suspense) {
+    visit(Reflect.get(props, "fallback"), "output");
+    if (read === "output") return;
+  }
+  if (read === "chain") {
+    visit(Reflect.get(props, "children"), read);
+  } else {
+    // A client component renders the elements it is passed in any prop.
+    for (const entry of Object.values(props)) visit(entry, read);
+  }
+}
+
+// The rows a commit renders: the route entry's chain, and the layout,
+// template, page and slot entries, each the app's output inside a boundary at
+// most. The page is left out of a mirroring shell, so its entry is the
+// boundary alone.
+function forEachShellRow(
+  elements: Readonly<Record<string, unknown>>,
+  visit: (value: unknown, read: ShellRowRead) => void,
+): void {
+  for (const id of Object.keys(elements)) {
+    const kind = AppElementsWire.parseElementKey(id)?.kind;
+    if (kind === "route") visit(elements[id], "chain");
+    else if (kind === "layout" || kind === "template" || kind === "page" || kind === "slot") {
+      visit(elements[id], "output");
+    }
+  }
+}
+
+const SETTLE_OPTIMISTIC_ROUTE_ROWS_TIMEOUT_MS = 50;
+
+/**
+ * Flight parses a row the first time it is read, and a row that renders a
+ * client component then waits for its module. Reads the entries a mirroring
+ * loading shell commits and rebinds until they resolve, so they read
+ * synchronously when it is committed. The navigation's request waits for this,
+ * so a module that is slow to load gives up the shell, left pending, rather
+ * than holding the navigation.
+ */
+export async function settleOptimisticRouteRows(elements: AppElements): Promise<void> {
+  if (elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY] !== "LoadingBoundary") return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), SETTLE_OPTIMISTIC_ROUTE_ROWS_TIMEOUT_MS);
+  });
+  try {
+    // Each pass reads a level deeper.
+    for (let pass = 0; pass <= MAX_SHELL_READ_DEPTH; pass++) {
+      const pending: PromiseLike<unknown>[] = [];
+      forEachShellRow(elements, (value, read) =>
+        visitUnreadLazies(value, read, (thrown) => {
+          // A pending lazy throws its thenable; a failed one throws its error.
+          if (isUnknownRecord(thrown) && typeof Reflect.get(thrown, "then") === "function") {
+            pending.push(thrown as unknown as PromiseLike<unknown>);
+          }
+        }),
+      );
+      if (pending.length === 0) return;
+      if ((await Promise.race([Promise.allSettled(pending), timeout])) === "timeout") return;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Replaces the children of the first Suspense boundary along an entry's
+// children chain with the optimistic suspender, keeping every element above
+// it. Flight decodes an entry behind a dependency barrier, a keyless server
+// component, as a one-element array. Returns PENDING_LAZY when part of the
+// chain is unread, and null when the entry has no boundary.
+function suspendInsideFirstBoundary(value: unknown, depth = 0): unknown {
+  if (depth > MAX_SHELL_READ_DEPTH) return PENDING_LAZY;
+  const resolved = readLazy(value);
+  if (resolved === PENDING_LAZY) return PENDING_LAZY;
+  if (Array.isArray(resolved)) {
+    if (resolved.length !== 1) return null;
+    const inner = suspendInsideFirstBoundary(resolved[0], depth + 1);
+    return inner === null || inner === PENDING_LAZY ? inner : [inner];
+  }
+  if (!isValidElement(resolved)) return null;
+  const type = readLazy(resolved.type);
+  if (type === PENDING_LAZY) return PENDING_LAZY;
+  if (type === Suspense) {
+    return cloneElement(resolved, undefined, createElement(OptimisticRouteSegment));
+  }
+  // The owner's error boundary wraps a slot's loading boundary.
+  if (type !== ErrorBoundary) return null;
+  const props = Reflect.get(resolved, "props");
+  if (!isUnknownRecord(props)) return null;
+  const inner = suspendInsideFirstBoundary(Reflect.get(props, "children"), depth + 1);
+  return inner === null || inner === PENDING_LAZY
+    ? inner
+    : cloneElement(resolved, undefined, inner as ReactNode);
+}
+
+// What a segment's key gives `useSelectedLayoutSegment()`, as the server
+// resolves a LayoutSegmentProvider's segments: a param's value (a dynamic
+// segment's key is `name|value|type`), or null for an empty optional
+// catch-all, which is left out. A param's name may contain `|`, but its value
+// is URL-encoded, so the key is read from its end.
+function readSegmentValue(segmentKey: string): string | null {
+  const param = /^.+\|([^|]*)\|(d|c|oc)$/s.exec(segmentKey);
+  if (param === null) return segmentKey;
+  return param[2] === "oc" && param[1] === "" ? null : param[1];
+}
+
+// Pairs each changed segment value of one route state key with the other's,
+// for the segment maps of layout segment providers, which list the values
+// below their layout, route groups included. Returns null when a changed value
+// can't be told apart from another segment's, or an optional catch-all gains
+// or loses its segments, which shifts a map's positions.
+function createSegmentValueMap(fromKey: string, toKey: string): Map<string, string> | null {
+  let from: unknown;
+  let to: unknown;
+  try {
+    from = JSON.parse(fromKey);
+    to = JSON.parse(toKey);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(from) || !Array.isArray(to) || from.length !== to.length) return null;
+  const segmentValues = new Map<string, string>();
+  // Providers also list the page's own segment, a default's, and a slot's
+  // virtual segment, which a param can be spelled like.
+  const unchanged = new Set<string>([APP_PAGE_SEGMENT_KEY, APP_PAGE_DEFAULT_SEGMENT_KEY, "(__SLOT__)"]);
+  for (let index = 0; index < from.length; index++) {
+    const segmentKey: unknown = from[index];
+    const targetSegmentKey: unknown = to[index];
+    if (typeof segmentKey !== "string" || typeof targetSegmentKey !== "string") return null;
+    const value = readSegmentValue(segmentKey);
+    const targetValue = readSegmentValue(targetSegmentKey);
+    if (value === targetValue) {
+      if (value !== null) unchanged.add(value);
+      continue;
+    }
+    // A route group is spelled like this, and route state keys leave groups out.
+    if (value === null || targetValue === null || /^\(.*\)$/s.test(value)) return null;
+    const paired = segmentValues.get(value);
+    if (paired !== undefined && paired !== targetValue) return null;
+    segmentValues.set(value, targetValue);
+  }
+  for (const value of unchanged) {
+    if (segmentValues.has(value)) return null;
+  }
+  return segmentValues;
+}
+
+// The `children` segments of a layout segment provider's map, for the target.
+// Named slots' segments are bound to params of their own.
+function rebindSegmentMap(
+  segmentMap: unknown,
+  segmentValues: ReadonlyMap<string, string>,
+): unknown {
+  if (!isUnknownRecord(segmentMap)) return segmentMap;
+  const children = Reflect.get(segmentMap, "children");
+  if (!Array.isArray(children)) return segmentMap;
+  let changed = false;
+  const reboundChildren = children.map((segment: unknown) => {
+    const rebound = typeof segment === "string" ? segmentValues.get(segment) : undefined;
+    if (rebound === undefined) return segment;
+    changed = true;
+    return rebound;
+  });
+  return changed ? { ...segmentMap, children: reboundChildren } : segmentMap;
+}
+
+const RESET_KEY_BOUNDARY_TYPES: ReadonlySet<unknown> = new Set([
+  ErrorBoundary,
+  ForbiddenBoundary,
+  NotFoundBoundary,
+  RedirectBoundary,
+  UnauthorizedBoundary,
+]);
+
+type ShellRebinding = {
+  /** Rebinds segment state keys, bare or nested in JSON arrays. */
+  keys: (stateKey: string) => string;
+  values: ReadonlyMap<string, string>;
+};
+
+// Rebinds the keys of vinext's boundaries along the children chain: loading
+// boundaries, the slots of templates, and the reset keys of error,
+// access-fallback and redirect boundaries, which keep a caught fallback until
+// their reset key changes. Layout segment providers get the target's segments.
+// With `descend` false, only the top element is rebound, so the app's output
+// below it keeps its keys and props. Flags `incomplete` when part of the chain
+// can't be read.
+function rebindElementKeys(
+  value: unknown,
+  rebinding: ShellRebinding,
+  descend: boolean,
+  incomplete: { found: boolean },
+  depth = 0,
+): unknown {
+  // Past the depth limit, boundaries keyed for the learned URL could remain.
+  if (depth > MAX_SHELL_READ_DEPTH) {
+    incomplete.found = true;
+    return value;
+  }
+  const resolved = readLazy(value);
+  if (resolved === PENDING_LAZY) {
+    incomplete.found = true;
+    return value;
+  }
+  if (Array.isArray(resolved)) {
+    let changed = false;
+    const entries = resolved.map((entry) => {
+      const rebound = rebindElementKeys(entry, rebinding, descend, incomplete, depth + 1);
+      if (rebound !== entry) changed = true;
+      return rebound;
+    });
+    return changed ? entries : value;
+  }
+  const element = resolved;
+  if (!isValidElement(element)) return value;
+
+  const elementProps = Reflect.get(element, "props");
+  if (!isUnknownRecord(elementProps)) return value;
+  const children = Reflect.get(elementProps, "children");
+  const reboundChildren = descend
+    ? rebindElementKeys(children, rebinding, descend, incomplete, depth + 1)
+    : children;
+  const resetKey = Reflect.get(elementProps, "resetKey");
+  const segmentMap = Reflect.get(elementProps, "segmentMap");
+  const type = readLazy(element.type);
+  if (type === PENDING_LAZY) {
+    // A key, reset key or segment map that names a changed segment may belong
+    // to one of vinext's boundaries, which can't be told until its module loads.
+    if (
+      (element.key !== null && rebinding.keys(element.key) !== element.key) ||
+      (typeof resetKey === "string" && rebinding.keys(resetKey) !== resetKey) ||
+      rebindSegmentMap(segmentMap, rebinding.values) !== segmentMap
+    ) {
+      incomplete.found = true;
+    }
+  }
+  const key =
+    element.key !== null && (type === Suspense || type === Slot)
+      ? rebinding.keys(element.key)
+      : element.key;
+  const reboundResetKey =
+    typeof resetKey === "string" && RESET_KEY_BOUNDARY_TYPES.has(type)
+      ? rebinding.keys(resetKey)
+      : resetKey;
+  const reboundSegmentMap =
+    type === LayoutSegmentProvider ? rebindSegmentMap(segmentMap, rebinding.values) : segmentMap;
+  if (
+    reboundChildren === children &&
+    key === element.key &&
+    reboundResetKey === resetKey &&
+    reboundSegmentMap === segmentMap
+  ) {
+    return value;
+  }
+  const props: Record<string, unknown> = {};
+  if (key !== element.key) props.key = key;
+  if (reboundResetKey !== resetKey) props.resetKey = reboundResetKey;
+  if (reboundSegmentMap !== segmentMap) props.segmentMap = reboundSegmentMap;
+  return reboundChildren === children
+    ? cloneElement(element, props)
+    : cloneElement(element, props, reboundChildren as ReactNode);
+}
+
+/**
+ * The elements an optimistic navigation commits for `params`, or null when a
+ * loading shell can't be committed for that target.
+ *
+ * A loading shell that mirrors the route's own boundaries (the server names
+ * its route state key) commits by suspending inside the page entry's and the
+ * mirrored slots' boundaries, so the real payload, which renders the same
+ * keyed boundaries, keeps the fallback the commit mounted instead of mounting
+ * a second one (Next.js renders one LoadingBoundary for both). Committed for
+ * another URL of the route, those boundaries are keyed for the target, as its
+ * real payload keys them.
+ */
 export function createOptimisticRouteElements(
   template: OptimisticRouteTemplate,
   params: Readonly<Record<string, string | string[]>> = template.params,
-): AppElements {
+  targetRouteStateKey: string = template.urlRouteStateKey,
+): AppElements | null {
   const elements: Record<string, AppElementValue> = { ...template.elements };
+  const isLoadingShell =
+    template.elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY] === "LoadingBoundary";
+  const mirrorsRouteBoundaries = isLoadingShell && template.routeStateKey !== null;
   for (const pageElementId of template.pageElementIds) {
-    elements[pageElementId] = createElement(OptimisticRouteSegment);
+    if (!mirrorsRouteBoundaries) {
+      elements[pageElementId] = createElement(OptimisticRouteSegment);
+      continue;
+    }
+    // The page entry of a page with a render dependency carries the route's
+    // loading boundary without the page; the others are empty, and the route
+    // entry's boundary catches the suspender.
+    const suspended = suspendInsideFirstBoundary(template.elements[pageElementId]);
+    // Its boundary can't be mirrored, and a bare suspender in its place would
+    // be replaced by the real payload's boundary, remounting the fallback.
+    if (suspended === PENDING_LAZY) return null;
+    elements[pageElementId] = (suspended ??
+      createElement(OptimisticRouteSegment)) as AppElementValue;
   }
+  if (mirrorsRouteBoundaries) {
+    for (const slotId of template.shellSlotIds) {
+      const suspended = suspendInsideFirstBoundary(template.elements[slotId]);
+      if (suspended === PENDING_LAZY) return null;
+      if (suspended !== null) elements[slotId] = suspended as AppElementValue;
+    }
+    // A row left unread when settling gave up would suspend, or throw, above
+    // the boundary the shell mirrors, without its fallback, and so would an
+    // unread fallback.
+    let unread = false;
+    forEachShellRow(elements, (value, read) =>
+      visitUnreadLazies(value, read, () => {
+        unread = true;
+      }),
+    );
+    if (unread) return null;
+  }
+
   // Like Next.js's reifyRouteTree for the route tree it learned: segments keyed
   // by a param the two URLs bind differently key by the target's value, so the
   // optimistic segments don't replace the learned URL's retained entry. A
@@ -487,10 +946,63 @@ export function createOptimisticRouteElements(
   // learned tree, which rebinds it with the same function.
   const reify = createAppPageSegmentStateKeyRebinder(template.params, params);
   if (reify === null) return elements;
-  setOptimisticStateKeyRebinder(elements, reify);
 
   const metadata = AppElementsWire.readMetadata(template.elements);
   const identities = metadata.bfcacheSegmentIdentities;
+  const routeStateKey = template.routeStateKey;
+  if (mirrorsRouteBoundaries && routeStateKey !== null) {
+    // The target is the URL the shell was rendered for, so its real payload
+    // renders the same keys, rewritten or not.
+    if (targetRouteStateKey !== template.urlRouteStateKey) {
+      // A shell learned through a rewrite renders a route state its URL
+      // doesn't name. Another target's real payload may be rewritten to that
+      // state too, or elsewhere, so which state to key the shell for can't be
+      // told from the target's URL.
+      if (routeStateKey !== template.urlRouteStateKey) return null;
+      // A layout bound to a changed segment was rendered with the learned
+      // URL's params. Keyed for the target it would show them; keyed for the
+      // learned URL it would sit under boundaries keyed for the target. As
+      // Next.js keys a layout's segment data by its params (vary path), the
+      // navigation waits for the real payload instead, unless the target's
+      // own shell was prefetched.
+      for (const [id, identity] of Object.entries(identities)) {
+        if (AppElementsWire.parseElementKey(id)?.kind === "layout" && reify(identity) !== identity) {
+          return null;
+        }
+      }
+      const segmentValues = createSegmentValueMap(routeStateKey, targetRouteStateKey);
+      if (segmentValues === null) return null;
+      // The shell's boundaries are keyed for the URL it was learned from, which
+      // may be the mounted page: suspending inside a boundary that already shows
+      // its content would hold that page instead of the fallback. Key them for
+      // the target, as its real payload does. Route entries hold vinext's
+      // boundary chain, so all of it is rebound; page, layout, template and
+      // mirrored slot entries are the app's output inside a boundary at most,
+      // so only that boundary is.
+      const shellSlotIds = new Set(template.shellSlotIds);
+      const pageElementIds = new Set(template.pageElementIds);
+      const incomplete = { found: false };
+      for (const id of Object.keys(elements)) {
+        const kind = AppElementsWire.parseElementKey(id)?.kind;
+        if (
+          kind === "route" ||
+          kind === "layout" ||
+          kind === "template" ||
+          pageElementIds.has(id) ||
+          shellSlotIds.has(id)
+        ) {
+          elements[id] = rebindElementKeys(
+            elements[id],
+            { keys: reify, values: segmentValues },
+            kind === "route",
+            incomplete,
+          ) as AppElementValue;
+        }
+      }
+      if (incomplete.found) return null;
+    }
+  }
+  setOptimisticStateKeyRebinder(elements, reify);
   if (Object.keys(identities).length > 0) {
     elements[APP_BFCACHE_SEGMENT_IDENTITIES_KEY] = Object.fromEntries(
       Object.entries(identities).map(([id, identity]) => [id, reify(identity)]),
@@ -846,7 +1358,7 @@ export function resolveOptimisticNavigationPayload(options: {
   interceptionContext: string | null;
   mountedSlotsHeader: string | null;
   routeManifest: BrowserRouteManifest;
-  templates: ReadonlyMap<string, OptimisticRouteTemplate>;
+  templates: Pick<ReadonlyMap<string, OptimisticRouteTemplate>, "get">;
 }): OptimisticNavigationPayload | null {
   if (options.interceptionContext !== null) return null;
 
@@ -860,13 +1372,19 @@ export function resolveOptimisticNavigationPayload(options: {
   });
   if (match === null) return null;
 
-  const template = options.templates.get(
-    getOptimisticRouteTemplateKey({
-      interceptionContext: options.interceptionContext,
-      mountedSlotsHeader: options.mountedSlotsHeader,
-      routeId: match.route.id,
-    }),
-  );
+  const targetRouteStateKey = resolveUrlRouteStateKey(match, urlParts.raw);
+  const templateKey = {
+    interceptionContext: options.interceptionContext,
+    mountedSlotsHeader: options.mountedSlotsHeader,
+    routeId: match.route.id,
+  };
+  // A shell learned from the target itself was rendered for its params, as
+  // Next.js commits a URL's own prefetched shell. Other URLs of the route
+  // reuse its latest one, keyed for them.
+  const template =
+    options.templates.get(
+      getOptimisticRouteTemplateKey({ ...templateKey, urlRouteStateKey: targetRouteStateKey }),
+    ) ?? options.templates.get(getOptimisticRouteTemplateKey(templateKey));
   if (template === undefined) return null;
   if (template.mountedSlotsHeader !== options.mountedSlotsHeader) return null;
 
@@ -876,8 +1394,10 @@ export function resolveOptimisticNavigationPayload(options: {
     routeManifest: options.routeManifest,
     urlParts: urlParts.normalized,
   });
+  const elements = createOptimisticRouteElements(template, navigationParams, targetRouteStateKey);
+  if (elements === null) return null;
   return {
-    elements: createOptimisticRouteElements(template, navigationParams),
+    elements,
     params: navigationParams,
     routeParams,
     template,
@@ -888,6 +1408,20 @@ export function resolveOptimisticNavigationPayload(options: {
 export type LearnedOptimisticRouteTemplate = {
   key: string;
   template: OptimisticRouteTemplate;
+  /** The key of the URL's own template (`getOptimisticRouteTemplateKey` with its route state key). */
+  urlKey?: string;
+};
+
+/** The prefetch cache entry a source is learned from. */
+export type OptimisticRouteTemplateSourceEntry = {
+  cacheKey: string;
+  entry: object;
+};
+
+type LearnedOptimisticRouteTemplateSource = {
+  cacheKey: string;
+  entry: WeakRef<object>;
+  urlKey: string | null;
 };
 
 /**
@@ -908,19 +1442,79 @@ export type LearnedOptimisticRouteTemplate = {
  */
 export function createOptimisticRouteTemplateStore() {
   const templates = new Map<string, OptimisticRouteTemplate>();
-  const learnedSources = new Set<string>();
-  const learning = new Map<string, Promise<void>>();
+  // A source learned from a prefetch entry is kept while that entry stays in
+  // the prefetch cache; one learned without an entry, until `clear()`.
+  const learnedSources = new Map<string, LearnedOptimisticRouteTemplateSource | null>();
+  const learning = new Map<string, { entry: object | null; promise: Promise<void> }>();
+  // Each URL's own template is held by the prefetch entry it was learned from,
+  // so it is freed with the entry however the cache drops it (consumption,
+  // expiry, invalidation or eviction), and read only while that entry is still
+  // the one in the cache. The source that owns each URL key is in `urlOwners`.
+  const urlTemplates = new WeakMap<object, OptimisticRouteTemplate>();
+  const urlOwners = new Map<string, string>();
   const retiredRouteIds = new Set<string>();
   let generation = 0;
   let retirementEpoch = 0;
 
+  const readLiveEntry = (
+    source: LearnedOptimisticRouteTemplateSource,
+    prefetchCache: ReadonlyMap<string, object>,
+  ): object | undefined => {
+    const entry = source.entry.deref();
+    return entry !== undefined && prefetchCache.get(source.cacheKey) === entry ? entry : undefined;
+  };
+
   return {
     templates: templates as ReadonlyMap<string, OptimisticRouteTemplate>,
+    /**
+     * Reads a template by key: a URL's own template while its prefetch is still
+     * the one in the cache (the cache may have changed while learning ran),
+     * else the route's latest one.
+     */
+    lookup(prefetchCache: ReadonlyMap<string, object>): Pick<
+      ReadonlyMap<string, OptimisticRouteTemplate>,
+      "get"
+    > {
+      return {
+        get(key) {
+          const sourceKey = urlOwners.get(key);
+          if (sourceKey !== undefined) {
+            const source = learnedSources.get(sourceKey);
+            const entry = source ? readLiveEntry(source, prefetchCache) : undefined;
+            const template = entry === undefined ? undefined : urlTemplates.get(entry);
+            if (template !== undefined && !retiredRouteIds.has(template.routeId)) return template;
+          }
+          return templates.get(key);
+        },
+      };
+    },
+    /**
+     * Forgets each source whose prefetch has left the cache or been replaced,
+     * so a new prefetch at its key is learned again. Once the source that owns
+     * a URL's template goes, the URL's other sources are forgotten too, so the
+     * next learning pass relearns its template from one of them.
+     */
+    prune(prefetchCache: ReadonlyMap<string, object>): void {
+      for (const [sourceKey, source] of learnedSources) {
+        if (source === null || readLiveEntry(source, prefetchCache) !== undefined) continue;
+        learnedSources.delete(sourceKey);
+        if (source.urlKey === null || urlOwners.get(source.urlKey) !== sourceKey) continue;
+        urlOwners.delete(source.urlKey);
+        for (const [siblingKey, sibling] of learnedSources) {
+          if (sibling?.urlKey === source.urlKey) learnedSources.delete(siblingKey);
+        }
+      }
+    },
+    /** The learner in flight for a source, and the entry it decodes. */
+    inFlight(sourceKey: string): { entry: object | null; promise: Promise<void> } | undefined {
+      return learning.get(sourceKey);
+    },
     clear(): void {
       generation += 1;
       templates.clear();
       learnedSources.clear();
       learning.clear();
+      urlOwners.clear();
     },
     forgetRetiredRoutes(): void {
       retiredRouteIds.clear();
@@ -935,6 +1529,7 @@ export function createOptimisticRouteTemplateStore() {
       for (const [key, template] of templates) {
         if (template.routeId === routeId) templates.delete(key);
       }
+      // URL templates of the route are skipped on lookup while it is retired.
     },
     hasSource(sourceKey: string): boolean {
       return learnedSources.has(sourceKey) || learning.has(sourceKey);
@@ -942,25 +1537,35 @@ export function createOptimisticRouteTemplateStore() {
     learn(
       sourceKey: string,
       learnTemplate: () => Promise<LearnedOptimisticRouteTemplate | null>,
+      source?: OptimisticRouteTemplateSourceEntry,
     ): Promise<void> {
       const learnedGeneration = generation;
       const promise: Promise<void> = learnTemplate()
         .then((learned) => {
           if (learned === null || learnedGeneration !== generation) return;
+          const urlKey = learned.urlKey ?? null;
+          learnedSources.set(
+            sourceKey,
+            source === undefined
+              ? null
+              : { cacheKey: source.cacheKey, entry: new WeakRef(source.entry), urlKey },
+          );
           // A source of a retired route stays learned, so it isn't read again.
-          if (!retiredRouteIds.has(learned.template.routeId)) {
-            templates.set(learned.key, learned.template);
+          if (retiredRouteIds.has(learned.template.routeId)) return;
+          templates.set(learned.key, learned.template);
+          if (source !== undefined && urlKey !== null) {
+            urlTemplates.set(source.entry, learned.template);
+            urlOwners.set(urlKey, sourceKey);
           }
-          learnedSources.add(sourceKey);
         })
         .finally(() => {
-          if (learning.get(sourceKey) === promise) learning.delete(sourceKey);
+          if (learning.get(sourceKey)?.promise === promise) learning.delete(sourceKey);
         });
-      learning.set(sourceKey, promise);
+      learning.set(sourceKey, { entry: source?.entry ?? null, promise });
       return promise;
     },
     pendingLearning(): Promise<void>[] {
-      return [...learning.values()];
+      return [...learning.values()].map(({ promise }) => promise);
     },
   };
 }

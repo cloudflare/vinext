@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import vm from "node:vm";
 import { injectPregeneratedConcretePaths } from "../packages/vinext/src/build/inject-pregenerated-paths.js";
 import {
   clearPregeneratedConcretePaths,
@@ -24,11 +25,39 @@ beforeEach(() => {
 afterEach(() => {
   clearPregeneratedConcretePaths();
   delete globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS;
+  delete globalThis.__VINEXT_PREFETCH_HINTS__;
   fs.rmSync(tmpDir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
 
 describe("injectPregeneratedConcretePaths", () => {
+  it("injects immutable prefetch hint trees from the prerender manifest", () => {
+    const tree = { name: "", param: null, prefetchHints: 64, slots: null };
+    writeFile("dist/server/index.js", "export default {};\n");
+    writeFile(
+      "dist/server/vinext-prerender.json",
+      JSON.stringify({ prefetchHints: { "/blog/:slug": tree } }),
+    );
+
+    injectPregeneratedConcretePaths(tmpDir);
+
+    const sidecar = fs.readFileSync(
+      path.join(tmpDir, "dist/server", PREGENERATED_CONCRETE_PATHS_MODULE),
+      "utf-8",
+    );
+    expect(sidecar).toContain("globalThis.__VINEXT_PREFETCH_HINTS__ =");
+    expect(sidecar).toContain(JSON.stringify({ "/blog/:slug": tree }));
+    expect(globalThis.__VINEXT_PREFETCH_HINTS__).toEqual({ "/blog/:slug": tree });
+    expect(Object.isFrozen(globalThis.__VINEXT_PREFETCH_HINTS__)).toBe(true);
+    expect(Object.isFrozen(globalThis.__VINEXT_PREFETCH_HINTS__?.["/blog/:slug"])).toBe(true);
+
+    // The sidecar's own code freezes the tree it installs in a fresh isolate.
+    delete globalThis.__VINEXT_PREFETCH_HINTS__;
+    vm.runInThisContext(sidecar);
+    expect(globalThis.__VINEXT_PREFETCH_HINTS__).toEqual({ "/blog/:slug": tree });
+    expect(Object.isFrozen(globalThis.__VINEXT_PREFETCH_HINTS__?.["/blog/:slug"])).toBe(true);
+  });
+
   it("updates the sidecar without rewriting the built entry or its sourcemap", () => {
     const entry = 'import { handler } from "vinext/server/fetch-handler";\n';
     const sourceMap = '{"version":3,"sources":["entry.ts"]}\n';

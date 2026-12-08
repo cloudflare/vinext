@@ -19,15 +19,17 @@ function parseSeconds(value: string | undefined): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-/**
- * `generatedAt` dates the response from when its generation started: it is at least that old,
- * and its stale-while-revalidate window still ends that long after its max-age.
- */
-export function deriveCachePolicy(
-  headers: Headers,
-  now = Date.now(),
-  generatedAt?: number,
-): CachePolicy {
+type CacheLifetime = {
+  /** Seconds the response is fresh for, counted from its generation. */
+  maxAge: number;
+  /** `private`, `no-store` or `no-cache`: the response must not be reused unvalidated. */
+  reuseForbidden: boolean;
+  /** `s-maxage`, `must-revalidate` or `proxy-revalidate`: no stale serving. */
+  staleServingForbidden: boolean;
+  staleWhileRevalidate: number;
+};
+
+function parseCacheLifetime(headers: Headers): CacheLifetime {
   const cacheControl =
     headers.get("Cloudflare-CDN-Cache-Control") ??
     headers.get("CDN-Cache-Control") ??
@@ -49,10 +51,28 @@ export function deriveCachePolicy(
     directives.has("must-revalidate") ||
     directives.has("proxy-revalidate");
 
-  const maxAge =
-    cacheStorageForbidden || directives.has("no-cache")
+  const reuseForbidden = cacheStorageForbidden || directives.has("no-cache");
+  const maxAge = reuseForbidden
+    ? 0
+    : (parseSeconds(directives.get("s-maxage")) ?? parseSeconds(directives.get("max-age")) ?? 0);
+  const staleWhileRevalidate =
+    cacheStorageForbidden || staleServingForbidden
       ? 0
-      : (parseSeconds(directives.get("s-maxage")) ?? parseSeconds(directives.get("max-age")) ?? 0);
+      : (parseSeconds(directives.get("stale-while-revalidate")) ?? 0);
+
+  return { maxAge, reuseForbidden, staleServingForbidden, staleWhileRevalidate };
+}
+
+/**
+ * `generatedAt` dates the response from when its generation started: it is at least that old,
+ * and its stale-while-revalidate window still ends that long after its max-age.
+ */
+export function deriveCachePolicy(
+  headers: Headers,
+  now = Date.now(),
+  generatedAt?: number,
+): CachePolicy {
+  const { maxAge, staleWhileRevalidate } = parseCacheLifetime(headers);
   // Windows count from the exact generation start; the stored `Age` is whole seconds.
   const ageMs = Math.max(
     (parseSeconds(headers.get("Age") ?? undefined) ?? 0) * 1000,
@@ -61,11 +81,6 @@ export function deriveCachePolicy(
   const initialAge = Math.floor(ageMs / 1000);
   const freshUntil = now + Math.max(0, maxAge * 1000 - ageMs);
 
-  const staleWhileRevalidate =
-    cacheStorageForbidden || staleServingForbidden
-      ? 0
-      : (parseSeconds(directives.get("stale-while-revalidate")) ?? 0);
-
   const staleMsUsed = generatedAt === undefined ? 0 : Math.max(0, ageMs - maxAge * 1000);
 
   return {
@@ -73,6 +88,41 @@ export function deriveCachePolicy(
     initialAge,
     freshUntil,
     swrUntil: freshUntil + Math.max(0, staleWhileRevalidate * 1000 - staleMsUsed),
+  };
+}
+
+/** Seconds from a re-store until it is stale (`freshSeconds`) and until it expires. */
+export type RetainedWindow = { freshSeconds: number; expireSeconds: number };
+
+// Vinext stores `revalidate = false` as this one-year lifetime (`s-maxage=31536000`).
+const STATIC_REVALIDATE_SECONDS = 31_536_000;
+const MIN_RETRY_SECONDS = 3;
+const MAX_RETRY_SECONDS = 30;
+
+/**
+ * The window a failed regeneration re-stores the entry it was replacing for, as Next.js's
+ * `ResponseCache.retainPreviousCacheEntry` does (packages/next/src/server/response-cache/index.ts):
+ * fresh again for its `revalidate` clamped to 3-30 s (`revalidate || 3`, so `revalidate = false`
+ * retries after 3 s), and servable for at least 3 s beyond that or its original lifetime,
+ * whichever is longer. `headers` are the entry's stored response headers, read with the parser
+ * its policy came from.
+ *
+ * A policy that forbids stale serving (`s-maxage`, `must-revalidate`, `proxy-revalidate`) gets
+ * the retry window but no stale window, so the entry still hard-expires. Returns null for one
+ * that must not be reused at all (`private`, `no-store`, `no-cache`, or a zero lifetime with no
+ * stale window): a retry window would make it fresh at the edge, and Next.js never caches those.
+ */
+export function failedRegenerationWindow(headers: Headers): RetainedWindow | null {
+  const { maxAge, reuseForbidden, staleServingForbidden, staleWhileRevalidate } =
+    parseCacheLifetime(headers);
+  if (reuseForbidden || (maxAge === 0 && staleWhileRevalidate === 0)) return null;
+  const revalidate = maxAge === STATIC_REVALIDATE_SECONDS ? MIN_RETRY_SECONDS : maxAge;
+  const freshSeconds = Math.min(Math.max(revalidate, MIN_RETRY_SECONDS), MAX_RETRY_SECONDS);
+  return {
+    freshSeconds,
+    expireSeconds: staleServingForbidden
+      ? freshSeconds
+      : Math.max(freshSeconds + MIN_RETRY_SECONDS, maxAge + staleWhileRevalidate),
   };
 }
 

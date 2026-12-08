@@ -1426,6 +1426,24 @@ describe("App Router Production server (startProdServer)", () => {
     },
   );
 
+  // Ported from Next.js: test/e2e/app-dir/dynamic-css/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/dynamic-css/index.test.ts
+  // ("should preload all chunks of dynamic component during SSR"), via
+  // cloudflare/vinext#5085. Next.js hints the chunks as `rel="preload"
+  // as="script"`; vinext's chunks are ES modules, so the hint is CORS-mode
+  // (crossorigin="") for the module import to reuse it.
+  it("hints a rendered next/dynamic component's chunks as low-priority script preloads", async () => {
+    const html = await (await fetch(`${baseUrl}/nextjs-compat/dynamic`)).text();
+    const preloads = (html.match(/<link\b[^>]*>/g) ?? []).filter(
+      (tag) => /\brel="preload"/.test(tag) && /\bas="script"/.test(tag),
+    );
+    expect(preloads.length).toBeGreaterThan(0);
+    for (const tag of preloads) {
+      expect(tag).toMatch(/\bfetchpriority="low"/i);
+      expect(tag).toMatch(/\bcrossorigin=""/i);
+    }
+  });
+
   it("leaves no text separator before a next/dynamic component without loading that follows text", async () => {
     // Render twice so the lazy import is resolved.
     await (await fetch(`${baseUrl}/nextjs-compat/dynamic/use-id`)).text();
@@ -1446,7 +1464,7 @@ describe("App Router Production server (startProdServer)", () => {
     expect(useIdKey).toBeDefined();
     const dynamicScriptPreloads = (html.match(/<link\b[^>]*>/g) ?? []).filter(
       (tag) =>
-        /\brel="modulepreload"/.test(tag) &&
+        /\brel="preload"/.test(tag) &&
         /\bfetchpriority="low"/i.test(tag) &&
         tag.includes(`href="/${clientManifest[useIdKey!].file}"`),
     );
@@ -1745,7 +1763,10 @@ describe("App Router Production server (startProdServer)", () => {
           expect(tag).toContain(`crossorigin="${expectedCrossOrigin}"`);
         }
 
-        const bootstrapSrc = /\bsrc="([^"]+)"/.exec(cdnAssetScripts[0])?.[1];
+        // The bootstrap module is the `_R_` script; another CDN script may
+        // precede it (cloudflare/vinext#5085).
+        const bootstrapScript = cdnAssetScripts.find((tag) => tag.includes('id="_R_"'));
+        const bootstrapSrc = bootstrapScript && /\bsrc="([^"]+)"/.exec(bootstrapScript)?.[1];
         expect(bootstrapSrc).toBeTruthy();
         const bootstrapPreloads = (html.match(/<link\b[^>]*>/g) ?? []).filter(
           (tag) =>
@@ -2526,6 +2547,49 @@ describe("App Router Production server (startProdServer)", () => {
     expect(res.status).toBe(404);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the not-found page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/does-not-exist`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   // Next.js skips the compression middleware entirely for `compress: false`
   // (server/lib/router-server.ts).
   it("does not compress responses when next.config sets compress: false", async () => {
@@ -3218,6 +3282,21 @@ describe("App Router Production server (startProdServer)", () => {
 
       const withoutBasePathRes = await fetch(`${tmpBaseUrl}/logo/logo.svg`);
       expect(withoutBasePathRes.status).toBe(404);
+
+      // Next.js applies its `isNonHtmlSecFetchDest()` 404 outside the
+      // basePath too (router-server.ts).
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${tmpBaseUrl}/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+        });
+        expect(res.status, method).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
 
       // Next.js serves the image endpoint only under basePath, and middleware
       // runs before it reads a source, which must carry the basePath itself.
