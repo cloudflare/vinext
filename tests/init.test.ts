@@ -12,6 +12,7 @@ import {
   getInitDeps,
   isDepInstalled,
   getReactUpgradeDeps,
+  getInstallCommandEnv,
   updateGitignore,
   type InitOptions,
 } from "../packages/vinext/src/init.js";
@@ -2482,7 +2483,11 @@ describe("init — dependency installation", () => {
       },
     });
 
-    expect(result.installedDeps).toEqual([]);
+    // The blocked adds still land in package.json (#3198), so the follow-up
+    // `pnpm install` installs them.
+    expect(result.installedDeps).toContain("vinext");
+    expect(result.installedDeps).toContain("vite");
+    expect(result.dependencyInstallNeedsApproval).toBe(true);
     expect(output).toContain("Dependency installation is waiting for build-script approval");
     expect(output).toContain(
       "Dependency installation is incomplete because pnpm blocked dependency build scripts:",
@@ -2491,7 +2496,162 @@ describe("init — dependency installation", () => {
     expect(output).toContain("pnpm approve-builds");
     expect(output).toContain("2. Finish installing dependencies:");
     expect(output).toContain("pnpm install");
-    expect(output).not.toContain("Added dependencies to devDependencies:");
+    expect(output).toContain("vinext init finished, but dependency installation is incomplete");
+    expect(output).not.toContain("vinext init complete!");
+  });
+
+  // Issue #3198: pnpm stops `pnpm add -D ...` with ERR_PNPM_IGNORED_BUILDS after
+  // it has written pnpm-lock.yaml but before it saves package.json. Without the
+  // entries, every frozen install fails with ERR_PNPM_OUTDATED_LOCKFILE.
+  it("keeps package.json in step with the lockfile when pnpm blocks build scripts", async () => {
+    setupProject(tmpDir, { router: "pages" });
+    writeFile(tmpDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+
+    const { result, output } = await runInit(tmpDir, {
+      platform: "cloudflare",
+      cloudflare: {
+        dataCache: "none",
+        cdnCache: "none",
+        imageOptimization: "none",
+        legacyWrangler: true,
+      },
+      _exec: (cmd) => {
+        if (!cmd.includes(" -D ")) {
+          // The runtime add succeeds and pnpm saves package.json itself.
+          const pkg = readPkg(tmpDir) as { dependencies: Record<string, string> };
+          pkg.dependencies.vinext = "^1.2.3";
+          pkg.dependencies["@vinext/cloudflare"] = "^1.2.3";
+          writeFile(tmpDir, "package.json", JSON.stringify(pkg, null, 2));
+          return;
+        }
+        // The dev add resolves and locks, then stops on the blocked builds.
+        writeFile(
+          tmpDir,
+          "pnpm-lock.yaml",
+          [
+            "lockfileVersion: '9.0'",
+            "",
+            "settings:",
+            "  autoInstallPeers: true",
+            "",
+            "importers:",
+            "",
+            "  .:",
+            "    dependencies:",
+            "      '@vinext/cloudflare':",
+            "        specifier: ^1.2.3",
+            "        version: 1.2.3",
+            "      vinext:",
+            "        specifier: ^1.2.3",
+            "        version: 1.2.3",
+            "    devDependencies:",
+            "      '@cloudflare/vite-plugin':",
+            "        specifier: '1'",
+            "        version: 1.54.5(vite@8.2.2)",
+            "      '@vitejs/plugin-react':",
+            "        specifier: ^6.1.1",
+            "        version: 6.1.1(vite@8.2.2)",
+            "      vite:",
+            "        specifier: ^8.2.2",
+            "        version: 8.2.2",
+            "      wrangler:",
+            "        specifier: ^4.129.1",
+            "        version: 4.129.1",
+            "",
+            "packages:",
+            "",
+            "  vite@8.2.2:",
+            "    resolution: {integrity: sha512-x}",
+            "",
+          ].join("\n"),
+        );
+        throw Object.assign(new Error("Command failed with exit code 1"), {
+          output:
+            "ERR_PNPM_IGNORED_BUILDS  Ignored build scripts: esbuild@0.28.1, workerd@1.20260907.1\n" +
+            'Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.',
+        });
+      },
+    });
+
+    expect(readPkg(tmpDir).devDependencies).toEqual({
+      "@cloudflare/vite-plugin": "1",
+      "@vitejs/plugin-react": "^6.1.1",
+      vite: "^8.2.2",
+      wrangler: "^4.129.1",
+    });
+    expect(result.dependencyInstallNeedsApproval).toBe(true);
+    expect(result.installedDeps).toEqual(
+      expect.arrayContaining([
+        "@cloudflare/vite-plugin",
+        "@vitejs/plugin-react",
+        "vite",
+        "wrangler",
+      ]),
+    );
+    expect(output).toContain("vinext init finished, but dependency installation is incomplete");
+  });
+
+  it("reads the lockfile importer of a workspace project", async () => {
+    const appDir = path.join(tmpDir, "apps", "web");
+    setupProject(appDir, { router: "pages" });
+    writeFile(tmpDir, "pnpm-workspace.yaml", "packages:\n  - apps/*\n");
+    // What the blocked `pnpm add` locked for the workspace project.
+    writeFile(
+      tmpDir,
+      "pnpm-lock.yaml",
+      [
+        "lockfileVersion: '9.0'",
+        "",
+        "importers:",
+        "",
+        "  .: {}",
+        "",
+        "  apps/web:",
+        "    dependencies:",
+        "      vinext:",
+        "        specifier: ~1.2.3",
+        "        version: 1.2.3",
+        "    devDependencies:",
+        "      vite:",
+        "        specifier: 8.2.2",
+        "        version: 8.2.2",
+        "",
+      ].join("\n"),
+    );
+
+    await runInit(appDir, {
+      platform: "node",
+      _exec: () => {
+        throw Object.assign(new Error("pnpm add failed"), {
+          output: "ERR_PNPM_IGNORED_BUILDS Ignored build scripts: esbuild",
+        });
+      },
+    });
+
+    const pkg = readPkg(appDir) as {
+      dependencies: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
+    expect(pkg.dependencies.vinext).toBe("~1.2.3");
+    expect(pkg.devDependencies.vite).toBe("8.2.2");
+    // Not in the lockfile: the requested spec, for the follow-up install.
+    expect(pkg.devDependencies["@vitejs/plugin-react"]).toBe("latest");
+  });
+
+  // Issue #2863: with FORCE_COLOR, pnpm's output arrives colored; the
+  // blocked-builds detection must read through the color codes.
+  it("detects blocked builds in colored pnpm output", async () => {
+    setupProject(tmpDir, { router: "pages" });
+    writeFile(tmpDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    const esc = String.fromCharCode(27);
+
+    const { result } = await runInit(tmpDir, {
+      platform: "node",
+      _inspectPnpmIgnoredBuilds: () =>
+        `${esc}[33mAutomatically ignored builds during installation:${esc}[39m\n  ${esc}[1mesbuild${esc}[22m\n`,
+    });
+
+    expect(result.dependencyInstallNeedsApproval).toBe(true);
   });
 
   it("detects blocked builds after a successful pnpm install", async () => {
@@ -3478,5 +3638,123 @@ describe("init — .gitignore", () => {
     expect(content).toContain(".next/");
     expect(content).toContain("/dist/");
     expect(content).toContain(".vinext/");
+  });
+});
+
+// Issue #2965: the legacy Wrangler scripts read dist/server/wrangler.json, but a
+// bare cloudflare() in a Pages Router app emits the Worker to dist/<worker-name>/.
+describe("init — legacy Wrangler Pages Router output", () => {
+  it.each(["none", "workers-cache"] as const)(
+    "pins the Worker to the ssr environment in dist/server (CDN cache: %s)",
+    async (cdnCache) => {
+      setupProject(tmpDir, { router: "pages" });
+
+      await runInit(tmpDir, {
+        cloudflare: {
+          dataCache: "none",
+          cdnCache,
+          imageOptimization: "none",
+          legacyWrangler: true,
+        },
+      });
+
+      const config = readFile(tmpDir, "vite.config.ts");
+      expect(config).toContain('environments: { ssr: { build: { outDir: "dist/server" } } }');
+      expect(config).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(readPkg(tmpDir).scripts).toMatchObject({
+        "start:vinext": "wrangler dev --config dist/server/wrangler.json",
+        "deploy:vinext": "vinext-cloudflare deploy --config dist/server/wrangler.json",
+      });
+    },
+  );
+
+  it("leaves the cf Pages Router config to name its own Worker output", async () => {
+    setupProject(tmpDir, { router: "pages" });
+
+    await runInit(tmpDir, {
+      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+    });
+
+    const config = readFile(tmpDir, "vite.config.ts");
+    expect(config).not.toContain("environments:");
+    expect(config).toContain("cloudflare()");
+    expect(readPkg(tmpDir).scripts).toMatchObject({ "deploy:vinext": "vinext-cloudflare deploy" });
+  });
+});
+
+// Issue #3240: the vinext plugin only auto-injects @mdx-js/rollup when it is
+// installed, so init must install it for an MDX app.
+describe("init — MDX", () => {
+  it.each([
+    ["an .mdx page", (dir: string) => writeFile(dir, "pages/about.mdx", "# About\n")],
+    [
+      "@next/mdx in next.config",
+      (dir: string) =>
+        writeFile(
+          dir,
+          "next.config.mjs",
+          'import createMDX from "@next/mdx";\nexport default createMDX()({ pageExtensions: ["tsx", "mdx"] });\n',
+        ),
+    ],
+  ])("installs @mdx-js/rollup for %s", async (_label, addMdx) => {
+    setupProject(tmpDir, { router: "pages" });
+    addMdx(tmpDir);
+
+    const { result, execCalls } = await runInit(tmpDir, { platform: "node" });
+
+    expect(result.installedDeps).toContain("@mdx-js/rollup");
+    expect(
+      execCalls.some(({ cmd }) => cmd.includes(" -D ") && cmd.includes('"@mdx-js/rollup"')),
+    ).toBe(true);
+  });
+
+  it("writes @mdx-js/rollup to devDependencies with --no-install", async () => {
+    setupProject(tmpDir, { router: "app" });
+    writeFile(tmpDir, "app/docs/page.mdx", "# Docs\n");
+
+    await runInit(tmpDir, { platform: "node", install: false });
+
+    expect((readPkg(tmpDir).devDependencies as Record<string, string>)["@mdx-js/rollup"]).toBe(
+      "latest",
+    );
+  });
+
+  it("does not add @mdx-js/rollup to an app without MDX, or one that declares it", async () => {
+    setupProject(tmpDir, { router: "pages" });
+    const { result } = await runInit(tmpDir, { platform: "node" });
+    expect(result.installedDeps).not.toContain("@mdx-js/rollup");
+
+    const declared = createTmpDir();
+    try {
+      setupProject(declared, {
+        router: "pages",
+        extraPkg: { devDependencies: { "@mdx-js/rollup": "^3.1.0" } },
+      });
+      writeFile(declared, "pages/about.mdx", "# About\n");
+      const { result: declaredResult } = await runInit(declared, { platform: "node" });
+      expect(declaredResult.installedDeps).not.toContain("@mdx-js/rollup");
+    } finally {
+      fs.rmSync(declared, { recursive: true, force: true });
+    }
+  });
+});
+
+// Issue #2863: the install output is piped (to detect blocked pnpm builds), so
+// pnpm sees no TTY and drops its colors unless init asks for them.
+describe("getInstallCommandEnv", () => {
+  // process.env typing requires NODE_ENV; these cases only need the color keys.
+  const env = (vars: Record<string, string>) => vars as NodeJS.ProcessEnv;
+
+  it("forces colors when init writes to a terminal", () => {
+    expect(getInstallCommandEnv(env({ PATH: "/bin" }), true)).toEqual({
+      PATH: "/bin",
+      FORCE_COLOR: "1",
+    });
+  });
+
+  it("keeps the environment as is off a terminal or when color is configured", () => {
+    expect(getInstallCommandEnv(env({ PATH: "/bin" }), false)).toEqual({ PATH: "/bin" });
+    expect(getInstallCommandEnv(env({ NO_COLOR: "1" }), true)).toEqual({ NO_COLOR: "1" });
+    expect(getInstallCommandEnv(env({ FORCE_COLOR: "0" }), true)).toEqual({ FORCE_COLOR: "0" });
   });
 });

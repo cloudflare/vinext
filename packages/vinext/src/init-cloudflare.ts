@@ -1672,6 +1672,22 @@ export function generatePagesRouterViteConfig(
   assetsDirectory = "dist/client",
 ): string {
   const legacyStaticAssets = options.legacyWrangler && options.cdnCache === "static-assets";
+  // The legacy Wrangler scripts (`wrangler dev` / `vinext-cloudflare deploy
+  // --config dist/server/wrangler.json`) and the deploy tooling's two-stage
+  // warming default all read the Worker build from dist/server. A bare
+  // `cloudflare()` in a Pages Router app (which has no `rsc` environment to
+  // pin it to, unlike the App Router config) names the Worker environment
+  // after the Worker and emits it to dist/<worker-name>/, so those scripts
+  // point at a file the build never writes (#2965). Pin the Worker to the
+  // `ssr` environment and give that environment the dist/server outDir.
+  const pinWorkerToSsr = options.legacyWrangler === true;
+  const environments = pinWorkerToSsr
+    ? `  environments: { ${legacyStaticAssets ? `client: { build: { outDir: ${JSON.stringify(assetsDirectory)} } }, ` : ""}ssr: { build: { outDir: "dist/server" } } },\n`
+    : "";
+  const cloudflareOptions = [
+    ...(serviceBinding ? ["auxiliaryWorkers: [{ config: responseStoreServiceBinding }]"] : []),
+    ...(pinWorkerToSsr ? ['viteEnvironment: { name: "ssr" }'] : []),
+  ];
   const imports: string[] = [
     `import { defineConfig } from "vite";`,
     `import vinext from "vinext";`,
@@ -1693,7 +1709,7 @@ export function generatePagesRouterViteConfig(
   return `${imports.join("\n")}
 
 export default defineConfig({
-${legacyStaticAssets ? `  environments: { client: { build: { outDir: ${JSON.stringify(assetsDirectory)} } }, ssr: { build: { outDir: "dist/server" } } },\n` : ""}  plugins: [
+${environments}  plugins: [
 ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    ${vinextExpression(
     options,
     "vinext",
@@ -1704,7 +1720,7 @@ ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    $
     assetsBinding,
     assetsDirectory,
   ).replace(/\n/g, "\n    ")},
-    cloudflare(${legacyStaticAssets ? '{ viteEnvironment: { name: "ssr" } }' : serviceBinding ? "{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }] }" : ""}),
+    cloudflare(${cloudflareOptions.length > 0 ? `{ ${cloudflareOptions.join(", ")} }` : ""}),
   ],${hasCssModules ? cssModulesConfigSource() : ""}
 });
 `;

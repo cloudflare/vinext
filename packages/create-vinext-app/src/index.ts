@@ -489,7 +489,7 @@ export async function createVinextApp(options: CreateVinextAppOptions): Promise<
   console.log(`Creating a new vinext app in ${root}.\n`);
   writeTemplate(root, appName, options.packageManager, options.initOptions);
 
-  await init({
+  const { dependencyInstallNeedsApproval } = await init({
     root,
     port: false,
     skipCheck: true,
@@ -504,6 +504,16 @@ export async function createVinextApp(options: CreateVinextAppOptions): Promise<
     console.log("Skipping git initialization.\n");
   } else if (tryGitInit(root)) {
     console.log("Initialized a git repository.\n");
+  }
+
+  // pnpm stopped on blocked build scripts: the files are written, but the app
+  // cannot run (or install from its lockfile) until the user approves them,
+  // so this is not a success yet (#3198). init printed the recovery steps.
+  if (dependencyInstallNeedsApproval) {
+    console.log(
+      `Created ${appName} at ${root}, but dependency installation is incomplete. Run \`pnpm approve-builds\` and then \`pnpm install\` in ${root} to finish.`,
+    );
+    return;
   }
 
   console.log(`Success! Created ${appName} at ${root}`);
