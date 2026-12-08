@@ -2077,6 +2077,45 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  // Ported from Next.js's segment cache scheduler: a segment that exports
+  // `prefetch = "force-disabled"` never initiates a prefetch
+  // (`StaticPrefetchDisabled`), and the page is the one vinext prefetches.
+  it.each([
+    ["an automatic prefetch", {}],
+    ["prefetch={true}", { prefetch: true }],
+  ] as const)(
+    "never prefetches a page that exports prefetch = force-disabled: %s",
+    async (_name, props) => {
+      const observer = stubIntersectionObserver();
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      const result = await renderIsolatedLink({
+        href: "/disabled-prefetch-target",
+        nodeEnv: "production",
+        props,
+        windowOverrides: {
+          __VINEXT_LINK_PREFETCH_ROUTES__: [
+            {
+              canPrefetchLoadingShell: false,
+              isDynamic: false,
+              patternParts: ["disabled-prefetch-target"],
+              prefetchDisabled: true,
+            },
+          ],
+        },
+      });
+
+      try {
+        observer.dispatchIntersectingEntry(result.anchor);
+        result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+        await flushPrefetchTasks();
+
+        expect(result.fetch).not.toHaveBeenCalled();
+      } finally {
+        result.restoreNodeEnv();
+      }
+    },
+  );
+
   it("re-prefetches visible links after the prefetch cache is invalidated", async () => {
     const observer = stubIntersectionObserver();
 
@@ -4404,14 +4443,22 @@ describe("Link prefetch scheduling", () => {
   // a route without Partial Prefetching reports that its prefetch included
   // the route's dynamic data.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/app-router-state.ts
+  // A segment's `instant = false` opts the route out (`SubtreeHasInstantFalse`).
   it.each([
-    ["prefetch={true} to a route without Partial Prefetching", true, false, true],
-    ['prefetch="navigation" to a route without Partial Prefetching', "navigation", false, true],
-    ["prefetch={true} to a Partial Prefetching route", true, true, false],
-    ["the default prefetch", undefined, false, false],
+    ["prefetch={true} to a route without Partial Prefetching", true, false, false, true],
+    [
+      'prefetch="navigation" to a route without Partial Prefetching',
+      "navigation",
+      false,
+      false,
+      true,
+    ],
+    ["prefetch={true} to a Partial Prefetching route", true, true, false, false],
+    ["prefetch={true} to a route with instant = false", true, false, true, false],
+    ["the default prefetch", undefined, false, false, false],
   ] as const)(
     "warns about a navigation from %s: %s",
-    async (_name, prefetch, partialPrefetching, warns) => {
+    async (_name, prefetch, partialPrefetching, instantFalse, warns) => {
       vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
       const result = await renderIsolatedLink({
@@ -4424,6 +4471,7 @@ describe("Link prefetch scheduling", () => {
               canPrefetchLoadingShell: false,
               isDynamic: false,
               ...(partialPrefetching ? { partialPrefetching: true } : {}),
+              ...(instantFalse ? { instantFalse: true } : {}),
               patternParts: ["dashboard"],
             },
           ],

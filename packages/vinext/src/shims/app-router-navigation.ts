@@ -2945,6 +2945,7 @@ const _appRouter: AppRouterInstance = {
       const [
         {
           hasAppRouteInstantConfig,
+          isAppRoutePrefetchDisabled,
           resolveAutoAppRoutePrefetch,
           resolveFullAppRoutePrefetch,
           resolvePartialAppRoutePrefetch,
@@ -2957,6 +2958,11 @@ const _appRouter: AppRouterInstance = {
         import("./internal/app-static-shell-vary-params.js"),
       ]);
       if (setup.cancelled) return;
+      // Like Next.js, a page that exports `prefetch = "force-disabled"` is
+      // never prefetched, not even by an explicit call.
+      if (isAppRoutePrefetchDisabled(rewrittenPrefetchHref ?? fullHref, interceptionContext)) {
+        return;
+      }
       // Like Next.js, a route with an `unstable_instant` config ignores a full
       // prefetch: it's prefetched as an automatic one.
       // "prefetch" is an alias for "full", and "navigation" (prefetch through

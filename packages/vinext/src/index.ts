@@ -79,6 +79,8 @@ import {
   readAppInterceptInstantConfig,
   readAppPageRouteInstantConfig,
   readAppPageRouteHasPartialPrefetching,
+  readAppInterceptPrefetchHints,
+  readAppPageRoutePrefetchHints,
 } from "./build/app-page-static-eligibility.js";
 import { rewriteOutputRootExternals } from "./build/output-root-externals.js";
 
@@ -313,6 +315,7 @@ import {
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
 } from "./client/instrumentation-client-inject.js";
 import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-only.js";
+import { createAppSegmentConfigValidationPlugin } from "./plugins/app-segment-config-validation.js";
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
@@ -3553,6 +3556,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       },
       serverOnlyShimPath: resolveShimModulePath(shimsDir, "server-only"),
     }),
+    // Next.js validates a segment's Cache Components config while reading the
+    // segment (`getAppPageStaticInfo`).
+    createAppSegmentConfigValidationPlugin({
+      getAppDirs: () =>
+        hasAppDir
+          ? [...new Set([toSlash(appDir), toSlash(tryRealpathSync(appDir) ?? appDir)])]
+          : null,
+      getCacheComponents: () => nextConfig?.cacheComponents === true,
+      isSegmentFile: (filePath) =>
+        (fileMatcher.isAppRouterPage(filePath) && !fileMatcher.isAppRouterRoute(filePath)) ||
+        fileMatcher.isAppLayoutFile(filePath) ||
+        fileMatcher.isAppDefaultFile(filePath),
+      stripExtension: (filePath) => fileMatcher.stripExtension(filePath),
+    }),
     createPagesNodeExternalsPlugin({
       getRoot: () => root,
       getPagesDir: () => (hasPagesDir ? pagesDir : null),
@@ -6598,10 +6615,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               pageExtensionsIncludeMdx(nextConfig?.pageExtensions ?? [])
                 ? await loadMdxEsmReader(root)
                 : null;
-            const partialPrefetchMdxEsm =
+            // Partial Prefetching and the prefetch hints read every segment's
+            // config with Cache Components, dev included.
+            const segmentPrefetchMdxEsm =
               readMdxEsm ??
               (nextConfig?.cacheComponents === true &&
-              !nextConfig.partialPrefetching &&
               pageExtensionsIncludeMdx(nextConfig.pageExtensions ?? [])
                 ? await loadMdxEsmReader(root)
                 : null);
@@ -6634,7 +6652,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               nextConfig?.cacheComponents === true
                 ? (route) =>
                     nextConfig.partialPrefetching ||
-                    readAppPageRouteHasPartialPrefetching(route, partialPrefetchMdxEsm)
+                    readAppPageRouteHasPartialPrefetching(route, segmentPrefetchMdxEsm)
+                : undefined,
+              // `prefetch = "force-disabled"` and `instant = false` need Cache
+              // Components too.
+              nextConfig?.cacheComponents === true
+                ? {
+                    route: (route) => readAppPageRoutePrefetchHints(route, segmentPrefetchMdxEsm),
+                    intercept: (intercept, layoutPaths) =>
+                      readAppInterceptPrefetchHints(intercept, layoutPaths, segmentPrefetchMdxEsm),
+                  }
                 : undefined,
             );
           }

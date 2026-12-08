@@ -27,8 +27,10 @@ import {
   isAppInterceptRenderedDynamically,
   isAppPageRouteRenderedDynamically,
   readAppInterceptInstantConfig,
+  readAppInterceptPrefetchHints,
   readAppPageRouteHasPartialPrefetching,
   readAppPageRouteInstantConfig,
+  readAppPageRoutePrefetchHints,
 } from "../packages/vinext/src/build/app-page-static-eligibility.js";
 import {
   generateAppRequestRscEntry,
@@ -755,6 +757,94 @@ describe("App Router generated manifest construction", () => {
         hasPartialPrefetching,
       );
       expect(entryCode).toContain('"partialPrefetching":true');
+    } finally {
+      fs.rmSync(tmpDir, { force: true, recursive: true });
+    }
+  });
+
+  // Next.js's `PrefetchHint.PrefetchDisabled` (a segment's own
+  // `prefetch = "force-disabled"`) and `SubtreeHasInstantFalse` (any segment's
+  // `instant = false`) route tree hints.
+  it("records which pages disable prefetching and which routes set instant = false", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-prefetch-hints-"));
+    const appDir = path.join(tmpDir, "app");
+    const page = "export default function Page() { return null; }\n";
+    const layout = "export default function Layout({ children }) { return children; }\n";
+    const write = (relativePath: string, source: string) => {
+      fs.mkdirSync(path.dirname(path.join(appDir, relativePath)), { recursive: true });
+      fs.writeFileSync(path.join(appDir, relativePath), source);
+    };
+    try {
+      write("layout.tsx", layout);
+      write("page.tsx", page);
+      write("disabled/page.tsx", `export const prefetch = "force-disabled";\n${page}`);
+      // A layout's opt-out is its own: the page below still prefetches.
+      write("layout-disabled/layout.tsx", `export const prefetch = "force-disabled";\n${layout}`);
+      write("layout-disabled/page.tsx", page);
+      write("opted-out/layout.tsx", `export const instant = false;\n${layout}`);
+      write("opted-out/page.tsx", page);
+      write("slot/layout.tsx", layout);
+      write("slot/page.tsx", page);
+      write("slot/@panel/page.tsx", `export const instant = false;\n${page}`);
+      write("feed/page.tsx", page);
+      write("photos/[id]/page.tsx", page);
+      write(
+        "feed/(..)photos/[id]/page.tsx",
+        `export const prefetch = "force-disabled";\nexport const instant = false;\n${page}`,
+      );
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const prefetchHintsReader = {
+        route: (route: AppRoute) => readAppPageRoutePrefetchHints(route, null),
+        intercept: (
+          intercept: AppRoute["siblingIntercepts"][number],
+          layoutPaths: readonly string[],
+        ) => readAppInterceptPrefetchHints(intercept, layoutPaths, null),
+      };
+      const prefetchRoutes = toLinkPrefetchRoutes(
+        graph.routes,
+        undefined,
+        undefined,
+        undefined,
+        prefetchHintsReader,
+      );
+      expect(
+        Object.fromEntries(
+          prefetchRoutes.map((route) => [
+            route.patternParts.join("/"),
+            { prefetchDisabled: route.prefetchDisabled, instantFalse: route.instantFalse },
+          ]),
+        ),
+      ).toEqual({
+        "": { prefetchDisabled: undefined, instantFalse: undefined },
+        disabled: { prefetchDisabled: true, instantFalse: undefined },
+        feed: { prefetchDisabled: undefined, instantFalse: undefined },
+        "layout-disabled": { prefetchDisabled: undefined, instantFalse: undefined },
+        "opted-out": { prefetchDisabled: undefined, instantFalse: true },
+        "photos/:id": { prefetchDisabled: undefined, instantFalse: undefined },
+        slot: { prefetchDisabled: undefined, instantFalse: true },
+      });
+      expect(
+        prefetchRoutes.find((route) => route.patternParts.join("/") === "photos/:id")?.intercepts,
+      ).toEqual([
+        {
+          instantFalse: true,
+          prefetchDisabled: true,
+          sourcePatternParts: ["feed"],
+          targetPatternParts: ["photos", ":id"],
+        },
+      ]);
+      const entryCode = generateBrowserEntry(
+        graph.routes,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        prefetchHintsReader,
+      );
+      expect(entryCode).toContain('"prefetchDisabled":true');
+      expect(entryCode).toContain('"instantFalse":true');
     } finally {
       fs.rmSync(tmpDir, { force: true, recursive: true });
     }

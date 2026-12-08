@@ -191,12 +191,19 @@ export function readAppInterceptInstantConfig(
   layoutPaths: readonly string[],
   readMdxEsm: ((source: string) => string) | null,
 ): "runtime" | "static" | null {
+  return readInstantConfig(
+    [...ancestorLayoutsOf(intercept, layoutPaths), intercept.pagePath],
+    readMdxEsm,
+  );
+}
+
+/** The candidate layouts on the intercepting page's folder chain. */
+function ancestorLayoutsOf(intercept: AppRouteIntercept, layoutPaths: readonly string[]): string[] {
   const pageDir = path.dirname(intercept.pagePath);
-  const ancestorLayoutPaths = layoutPaths.filter((layoutPath) => {
+  return layoutPaths.filter((layoutPath) => {
     const relative = path.relative(path.dirname(layoutPath), pageDir);
     return !relative.startsWith("..") && !path.isAbsolute(relative);
   });
-  return readInstantConfig([...ancestorLayoutPaths, intercept.pagePath], readMdxEsm);
 }
 
 /**
@@ -227,6 +234,89 @@ export function readAppPageRouteHasPartialPrefetching(
       return false;
     }
   });
+}
+
+/**
+ * Prefetch hints a route's segment config gives the client, as Next.js's
+ * route tree carries them:
+ * - `prefetchDisabled`: the page exports `prefetch = "force-disabled"`
+ *   (`PrefetchHint.PrefetchDisabled`). The opt-out is the segment's own, so a
+ *   layout's only keeps its data out of a prefetch, which vinext's one-request
+ *   page prefetch can't split. A page's means the route is never prefetched.
+ * - `instantFalse`: a segment exports `instant = false`
+ *   (`PrefetchHint.SubtreeHasInstantFalse`), which only silences the dev
+ *   warning for a `<Link prefetch={true}>` to a route without Partial
+ *   Prefetching.
+ */
+export type AppPagePrefetchHints = { prefetchDisabled?: true; instantFalse?: true };
+
+function readSegmentPrefetchHints(
+  filePath: string | null | undefined,
+  readMdxEsm: ((source: string) => string) | null,
+): { prefetchDisabled: boolean; instantFalse: boolean } {
+  const none = { prefetchDisabled: false, instantFalse: false };
+  if (!filePath) return none;
+  let code: string;
+  try {
+    code = fs.readFileSync(filePath, "utf8");
+    if (filePath.toLowerCase().endsWith(".mdx")) code = readMdxEsm?.(code) ?? "";
+  } catch {
+    return none;
+  }
+  if (!/\b(?:unstable_)?(?:instant|prefetch)\b/.test(code)) return none;
+  const prefetch =
+    extractExportConstString(code, "prefetch") ??
+    extractExportConstString(code, "unstable_prefetch");
+  const instant =
+    extractExportConstBoolean(code, "instant") ??
+    extractExportConstBoolean(code, "unstable_instant");
+  return { prefetchDisabled: prefetch === "force-disabled", instantFalse: instant === false };
+}
+
+function toPrefetchHints(
+  pagePath: string | null | undefined,
+  segmentPaths: readonly (string | null | undefined)[],
+  readMdxEsm: ((source: string) => string) | null,
+): AppPagePrefetchHints {
+  const prefetchDisabled = readSegmentPrefetchHints(pagePath, readMdxEsm).prefetchDisabled;
+  const instantFalse = [pagePath, ...segmentPaths].some(
+    (filePath) => readSegmentPrefetchHints(filePath, readMdxEsm).instantFalse,
+  );
+  return {
+    ...(prefetchDisabled ? { prefetchDisabled: true as const } : {}),
+    ...(instantFalse ? { instantFalse: true as const } : {}),
+  };
+}
+
+/** The route's `AppPagePrefetchHints`, parallel slots' segments included. */
+export function readAppPageRoutePrefetchHints(
+  route: AppRoute,
+  readMdxEsm: ((source: string) => string) | null,
+): AppPagePrefetchHints {
+  return toPrefetchHints(
+    route.pagePath,
+    [
+      ...route.layouts,
+      ...route.parallelSlots.flatMap((slot) => [
+        ...(slot.configLayoutPaths ?? []),
+        slot.layoutPath,
+        slot.pagePath ?? slot.defaultPath,
+      ]),
+    ],
+    readMdxEsm,
+  );
+}
+
+/**
+ * An intercepting page's `AppPagePrefetchHints`, read from it and the layouts
+ * above it, as `readAppInterceptInstantConfig` reads its `instant` config.
+ */
+export function readAppInterceptPrefetchHints(
+  intercept: AppRouteIntercept,
+  layoutPaths: readonly string[],
+  readMdxEsm: ((source: string) => string) | null,
+): AppPagePrefetchHints {
+  return toPrefetchHints(intercept.pagePath, ancestorLayoutsOf(intercept, layoutPaths), readMdxEsm);
 }
 
 /**

@@ -278,6 +278,35 @@ export function hasPartialPrefetchingConfig(code: string): boolean {
 }
 
 /**
+ * Which of `names` a segment module exports at runtime, the string value of
+ * each one exported as a string literal, and whether the module is a
+ * `"use client"` module, from one parse. Null when the source doesn't parse.
+ */
+export function readSegmentConfigExports(
+  code: string,
+  names: readonly string[],
+): {
+  exportedNames: string[];
+  stringValues: ReadonlyMap<string, string>;
+  isClientModule: boolean;
+} | null {
+  const program = parseRouteModule(code);
+  if (program === null) return null;
+  const exportedNames = names.filter((name) => hasRuntimeExportedNameInProgram(program, name));
+  const stringValues = new Map<string, string>();
+  for (const name of exportedNames) {
+    const value = extractExportConstStringFromProgram(program, name);
+    if (value !== null) stringValues.set(name, value);
+  }
+  let isClientModule = false;
+  for (const node of program.body) {
+    if (node.type !== "ExpressionStatement" || typeof node.directive !== "string") break;
+    if (node.directive === "use client") isClientModule = true;
+  }
+  return { exportedNames, stringValues, isClientModule };
+}
+
+/**
  * Extracts the string value of `export const <name> = "value"`.
  * Handles TypeScript annotations/assertions and no-substitution template literals.
  * Returns null if the export is absent or not a string literal.

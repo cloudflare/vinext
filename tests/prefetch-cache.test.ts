@@ -4160,6 +4160,67 @@ describe("static-shell prefetch", () => {
     expect(hasAppRouteInstantConfig("/photos/1", "/other")).toBe(false);
   });
 
+  // Ported from Next.js's segment cache scheduler: a page that exports
+  // `prefetch = "force-disabled"` never initiates a prefetch, not even an
+  // explicit one (`StaticPrefetchDisabled`).
+  it("never prefetches a page that exports prefetch = force-disabled", async () => {
+    useCacheComponentsProduction();
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        isDynamic: false,
+        patternParts: ["disabled"],
+        prefetchDisabled: true,
+      },
+      { canPrefetchLoadingShell: false, isDynamic: false, patternParts: ["enabled"] },
+    ];
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response("flight", { headers: { "content-type": "text/x-component" } }),
+    );
+    (globalThis as any).fetch = fetch;
+
+    appRouterInstance.prefetch("/disabled");
+    appRouterInstance.prefetch("/disabled", { kind: "full" });
+    await waitForPrefetchSetup();
+    expect(fetch).not.toHaveBeenCalled();
+
+    appRouterInstance.prefetch("/enabled", { kind: "full" });
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
+    expect(toRscUrlString(fetch.mock.calls[0]![0])).toMatch(/^\/enabled\?_rsc=/);
+  });
+
+  it("reads prefetch = force-disabled and instant = false from the route, or its intercepting page", async () => {
+    useCacheComponentsProduction();
+    (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__ = [
+      {
+        canPrefetchLoadingShell: false,
+        instantFalse: true,
+        intercepts: [
+          {
+            prefetchDisabled: true,
+            sourcePatternParts: ["feed"],
+            targetPatternParts: ["photos", ":id"],
+          },
+          { sourcePatternParts: ["gallery"], targetPatternParts: ["photos", ":id"] },
+        ],
+        isDynamic: true,
+        patternParts: ["photos", ":id"],
+      },
+      { canPrefetchLoadingShell: false, isDynamic: false, patternParts: ["feed"] },
+      { canPrefetchLoadingShell: false, isDynamic: false, patternParts: ["gallery"] },
+    ];
+    const { hasAppRouteInstantFalse, isAppRoutePrefetchDisabled } =
+      await import("../packages/vinext/src/shims/internal/app-route-prefetch-policy.js");
+
+    expect(isAppRoutePrefetchDisabled("/photos/1")).toBe(false);
+    // The intercepting page renders instead, so its config decides.
+    expect(isAppRoutePrefetchDisabled("/photos/1", "/feed")).toBe(true);
+    expect(isAppRoutePrefetchDisabled("/photos/1", "/gallery")).toBe(false);
+    expect(hasAppRouteInstantFalse("/photos/1")).toBe(true);
+    expect(hasAppRouteInstantFalse("/feed")).toBe(false);
+  });
+
   it("keeps a partial shell for navigations to show, never to consume", async () => {
     useCacheComponentsProduction();
     const rscUrl = await prefetchStaticShell("partial");

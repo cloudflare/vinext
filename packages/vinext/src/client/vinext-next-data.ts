@@ -43,6 +43,19 @@ export type VinextLinkPrefetchRoute = {
    * `SubtreeHasPartialPrefetching` route tree hint. Set with Cache Components.
    */
   partialPrefetching?: true;
+  /**
+   * The page exports `prefetch = "force-disabled"`, as Next.js's
+   * `PrefetchHint.PrefetchDisabled`: nothing prefetches it. Set with Cache
+   * Components.
+   */
+  prefetchDisabled?: true;
+  /**
+   * A segment exports `instant = false`, as Next.js's
+   * `PrefetchHint.SubtreeHasInstantFalse`, which silences the dev warning for
+   * a `<Link prefetch={true}>` to a route without Partial Prefetching. Set
+   * with Cache Components.
+   */
+  instantFalse?: true;
 };
 
 export type VinextLinkPrefetchIntercept = {
@@ -53,6 +66,10 @@ export type VinextLinkPrefetchIntercept = {
   rendersDynamically?: true;
   /** The intercepting page's `unstable_instant` config, as a route's `instant`. */
   instant?: "runtime" | "static";
+  /** The intercepting page's `prefetchDisabled`, as a route's. */
+  prefetchDisabled?: true;
+  /** `instantFalse` for the intercepting page and the layouts above it. */
+  instantFalse?: true;
 };
 
 /**

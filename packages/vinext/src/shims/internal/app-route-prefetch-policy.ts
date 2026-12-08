@@ -392,6 +392,49 @@ export function hasAppRouteInstantConfig(
   return match.route.instant !== undefined;
 }
 
+/**
+ * Whether the page the href renders exports `prefetch = "force-disabled"`.
+ * Next.js never initiates a prefetch for such a segment
+ * (`StaticPrefetchDisabled` in the segment cache's `scheduler.ts`), and the
+ * page is the segment vinext's prefetch request is for, so no `<Link>` or
+ * `router.prefetch()` fetches it. Under an interception context that the
+ * route's intercepting pages match, those pages decide instead.
+ */
+export function isAppRoutePrefetchDisabled(
+  href: string,
+  interceptionContext: string | null = null,
+): boolean {
+  const match = matchAppPrefetchRoute(href);
+  if (match === null) return false;
+  const matching = findActiveIntercepts(match.route, interceptionContext, match.pathname);
+  if (interceptionContext !== null && matching.length > 0) {
+    return matching.every((intercept) => intercept.prefetchDisabled === true);
+  }
+  return match.route.prefetchDisabled === true;
+}
+
+/**
+ * Whether a segment of the href's route exports `instant = false`, which
+ * Next.js reads (`SubtreeHasInstantFalse`) only to skip the dev warning for a
+ * `<Link prefetch={true}>` navigation to a route without Partial Prefetching.
+ */
+export function hasAppRouteInstantFalse(href: string): boolean {
+  return matchAppPrefetchRoute(href)?.route.instantFalse === true;
+}
+
+function matchAppPrefetchRoute(
+  href: string,
+): { pathname: string; route: VinextLinkPrefetchRoute } | null {
+  if (typeof window === "undefined") return null;
+  const routes = window.__VINEXT_LINK_PREFETCH_ROUTES__;
+  if (!routes) return null;
+  const routeHref = toSameOriginRouteHref(href);
+  if (routeHref === null) return null;
+  const match = matchRouteWithTrie(routeHref, routes, linkPrefetchRouteTrieCache);
+  if (!match) return null;
+  return { pathname: new URL(routeHref, "http://vinext.local").pathname, route: match.route };
+}
+
 export function resolveFullAppRoutePrefetch(): AppRoutePrefetchPolicy {
   return {
     cacheForNavigation: true,

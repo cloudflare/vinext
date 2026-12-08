@@ -68,6 +68,8 @@ import { markAppRouteDetectedOnPrefetch } from "./internal/app-route-detection.j
 import {
   canAutoPrefetchFullAppRoute,
   hasAppRouteInstantConfig,
+  hasAppRouteInstantFalse,
+  isAppRoutePrefetchDisabled,
   resolveAutoAppRoutePrefetch,
   resolveFullAppRoutePrefetch,
   createLinkPrefetchPartialError,
@@ -546,6 +548,9 @@ function prefetchUrl(
           : null;
         const prefetchPolicyHref = rewrittenPrefetchHref ?? prefetchHref;
         const interceptionContext = getPrefetchInterceptionContext(fullHref);
+        // Like Next.js, a page that exports `prefetch = "force-disabled"` is
+        // never prefetched.
+        if (isAppRoutePrefetchDisabled(prefetchPolicyHref, interceptionContext)) return;
         const mountedSlotsHeader = getMountedSlotsHeader();
         // Like Next.js's segment cache scheduler, a route that opts into
         // Partial Prefetching never gets a legacy full prefetch: a link asking
@@ -1824,12 +1829,14 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       // Partial Prefetching: its prefetch is a legacy full one, with the
       // route's dynamic data. It fires at navigation rather than prefetch
       // time, so a page full of such links isn't one warning per link, and
-      // dev doesn't prefetch anyway (vercel/next.js#94672).
+      // dev doesn't prefetch anyway (vercel/next.js#94672). A segment's
+      // `instant = false` opts the route out of the warning.
       if (
         process.env.NODE_ENV !== "production" &&
         String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
         (prefetchMode === "full" || prefetchMode === "navigation") &&
-        readAppRoutePartialPrefetching(navigateHref) === false
+        readAppRoutePartialPrefetching(navigateHref) === false &&
+        !hasAppRouteInstantFalse(navigateHref)
       ) {
         console.error(
           createLinkPrefetchPartialError(new URL(navigateHref, window.location.href).pathname),

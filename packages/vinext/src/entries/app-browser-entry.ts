@@ -30,6 +30,7 @@ export function generateBrowserEntry(
   classifier?: AppRouteDynamicRenderClassifier,
   instantConfigReader?: AppRouteInstantConfigReader,
   hasPartialPrefetching?: (route: AppRoute) => boolean,
+  prefetchHintsReader?: AppRoutePrefetchHintsReader,
 ): string {
   const entryPath = resolveRuntimeEntryModule("app-browser-entry");
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
@@ -39,6 +40,7 @@ export function generateBrowserEntry(
     classifier,
     instantConfigReader,
     hasPartialPrefetching,
+    prefetchHintsReader,
   );
   // Route handlers only feed hybrid App/Pages ownership. An App-only client
   // learns a handler URL from its non-Flight response (a prefetch miss, then a
@@ -110,6 +112,17 @@ export type AppRouteInstantConfigReader = {
     layoutPaths: readonly string[],
   ): "runtime" | "static" | null;
 };
+
+/**
+ * Reads the prefetch hints segment configs give the client
+ * (`AppPagePrefetchHints`), for routes and intercepting pages alike.
+ */
+export type AppRoutePrefetchHintsReader = {
+  route(route: AppRoute): AppRoutePrefetchHints;
+  intercept(intercept: AppRouteIntercept, layoutPaths: readonly string[]): AppRoutePrefetchHints;
+};
+
+type AppRoutePrefetchHints = { prefetchDisabled?: true; instantFalse?: true };
 
 export type AppRouteDynamicRenderClassifier = {
   route(route: AppRoute): boolean;
@@ -186,6 +199,7 @@ export function toLinkPrefetchRoutes(
   classifier?: AppRouteDynamicRenderClassifier,
   instantConfigReader?: AppRouteInstantConfigReader,
   hasPartialPrefetching?: (route: AppRoute) => boolean,
+  prefetchHintsReader?: AppRoutePrefetchHintsReader,
 ): VinextLinkPrefetchRoute[] {
   const siblingInterceptLoadingTargets: string[][] = [];
   for (const route of routes) {
@@ -196,8 +210,8 @@ export function toLinkPrefetchRoutes(
     }
   }
   const intercepts =
-    classifier || instantConfigReader
-      ? collectClassifiedIntercepts(routes, classifier, instantConfigReader)
+    classifier || instantConfigReader || prefetchHintsReader
+      ? collectClassifiedIntercepts(routes, classifier, instantConfigReader, prefetchHintsReader)
       : [];
 
   return routes.filter(isLinkPrefetchRoute).map((route) => {
@@ -210,10 +224,11 @@ export function toLinkPrefetchRoutes(
     );
     const instant = instantConfigReader?.route(route) ?? null;
     const instantRoute = instant !== null ? { ...prefetchRoute, instant } : prefetchRoute;
-    const classifiedRoute =
+    const partialRoute =
       hasPartialPrefetching?.(route) === true
         ? { ...instantRoute, partialPrefetching: true as const }
         : instantRoute;
+    const classifiedRoute = { ...partialRoute, ...prefetchHintsReader?.route(route) };
     const routeIntercepts = intercepts
       .filter(({ targetPatternParts }) =>
         interceptTargetMayMatchRoute(targetPatternParts, route.patternParts),
@@ -261,6 +276,7 @@ function collectClassifiedIntercepts(
   routes: readonly AppRoute[],
   classifier: AppRouteDynamicRenderClassifier | undefined,
   instantConfigReader: AppRouteInstantConfigReader | undefined,
+  prefetchHintsReader: AppRoutePrefetchHintsReader | undefined,
 ): { intercept: VinextLinkPrefetchIntercept; targetPatternParts: string[] }[] {
   const sources = new Map<
     string,
@@ -320,6 +336,7 @@ function collectClassifiedIntercepts(
         targetPatternParts,
         ...(rendersDynamically ? { rendersDynamically: true } : {}),
         ...(instant !== null ? { instant } : {}),
+        ...prefetchHintsReader?.intercept(intercept, allLayoutPaths),
       },
       targetPatternParts,
     };
