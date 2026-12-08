@@ -16,6 +16,12 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 
 ## Entries
 
+### #1396, fixes #1356: `resolve.conditions` per Vite environment
+
+- Decision: `not-taken`.
+- Fixed instead by: cf80a1f8f.
+- Why: it sets one condition list per environment, so on a Node.js server Edge code still resolves with `node`, which is what Next.js `test/e2e/import-conditions` checks (the fork suite fails 10 of its 12 tests with that model). It also adds `worker`/`workerd` to Edge resolution, which Next.js does not use: the test's `exports` map lists `worker` first and expects `edge-light`. The branch resolves per importer instead: bare imports from files only Edge roots reach use Turbopack's Edge conditions.
+
 ### #4960, fixes #4948: final-response cache veto recorded while the body streams
 
 - Decision: `integrated`.
