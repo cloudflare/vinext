@@ -19,8 +19,8 @@ const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-next-image
 const WRAPPER_PATH = path.join(FIXTURE_DIR, "app/image-wrapper.tsx");
 const SHIMS_DIR = toSlash(path.resolve(import.meta.dirname, "../packages/vinext/src/shims"));
 const SHIM_PATH = `${SHIMS_DIR}/image.tsx`;
-// vinext's resolve.alias target for next/image.
-const NEXT_IMAGE_ALIAS_TARGET = `${SHIMS_DIR}/image`;
+// vinext's resolve.alias target for next/image: its public facade.
+const NEXT_IMAGE_ALIAS_TARGET = `${SHIMS_DIR}/next/image`;
 const ENVIRONMENTS = ["client", "ssr"] as const;
 
 function nextImageAlias(fixtureDir: string) {
@@ -33,7 +33,7 @@ function customResolverAlias(fixtureDir: string) {
   return [
     {
       find: "next/image",
-      replacement: path.join(SHIMS_DIR, "image"),
+      replacement: path.join(SHIMS_DIR, "next", "image"),
       customResolver: () => path.join(fixtureDir, "app/image-wrapper.tsx"),
     },
   ];

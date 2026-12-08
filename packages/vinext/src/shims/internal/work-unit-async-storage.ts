@@ -32,6 +32,13 @@ export type RequestStore = {
    * (Next.js's `requestStore.stagedFallbackParams`).
    */
   readonly stagedFallbackParams?: ReadonlySet<string> | null;
+  /**
+   * The "use cache" and cached fetch fills a staged navigation counts, so its
+   * embedded runtime prefetch starts once they settled (Next.js's
+   * `requestStore.cacheSignal` under Partial Prefetching, app-render.tsx:1028-1055,
+   * v16.4.6). Absent when the navigation embeds no runtime prefetch.
+   */
+  readonly cacheTasks?: StagedPrerenderCacheTasks;
 };
 
 export type PrerenderStore = {

@@ -3242,7 +3242,11 @@ describe("Link prefetch scheduling", () => {
   // Ported from Next.js's Partial Prefetching (vercel/next.js#94510): a Link
   // to a route that opts in prefetches its App Shell by default, and
   // `prefetch={true}` / `prefetch="navigation"` prefetch it up to their stage,
-  // never as a legacy full prefetch.
+  // never as a legacy full prefetch. Those two go in Next's two phases
+  // (scheduler.ts:2672-2686): the App Shell first, then, once it settled, the
+  // stage, as a runtime request (test/e2e/app-dir/segment-cache/
+  // prefetch-static-shell, "speculative: uses a runtime prefetch when the
+  // page reads searchParams": the shell is static, the prefetch runtime).
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/segment-cache/scheduler.ts
   it.each([
     [undefined, "prefetch-app-shell"],
@@ -3277,17 +3281,31 @@ describe("Link prefetch scheduling", () => {
           return Promise.resolve(response);
         });
         observer.dispatchIntersectingEntry(result.anchor);
-        await waitForFetchCalls(result.fetch, 1);
+        const calls = prefetch === undefined ? 1 : 2;
+        await waitForFetchCalls(result.fetch, calls);
         await flushPrefetchTasks();
 
-        expect(result.fetch).toHaveBeenCalledTimes(1);
-        const fetchInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
-        expect(
-          (fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER),
-        ).toBe(renderMode);
+        expect(result.fetch).toHaveBeenCalledTimes(calls);
+        const headersAt = (index: number) =>
+          (result.fetch.mock.calls[index]?.[1] as RequestInit | undefined)?.headers as
+            | Headers
+            | undefined;
+        // The App Shell is the stored one: a static per-segment request.
+        expect(headersAt(0)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe("prefetch-app-shell");
+        expect(headersAt(0)?.get("next-router-prefetch")).toBe("1");
+        expect(headersAt(0)?.has("next-router-segment-prefetch")).toBe(true);
+        if (prefetch !== undefined) {
+          expect(headersAt(1)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(renderMode);
+          expect(headersAt(1)?.get("next-router-prefetch")).toBe("2");
+          expect(headersAt(1)?.has("next-router-segment-prefetch")).toBe(false);
+        }
         const { getPrefetchCache } =
           await import("../packages/vinext/src/shims/app-router-navigation.js");
-        expect(Array.from(getPrefetchCache().values())[0]?.prefetchKind).toBe("static-shell");
+        expect(
+          Array.from(getPrefetchCache().values()).every(
+            (entry) => entry.prefetchKind === "static-shell",
+          ),
+        ).toBe(true);
       } finally {
         result.restoreNodeEnv();
       }

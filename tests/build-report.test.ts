@@ -5,7 +5,7 @@
  * logic for both Pages Router and App Router routes, using real fixture files
  * where integration testing is needed.
  */
-import { describe, it, expect, afterEach } from "vite-plus/test";
+import { describe, it, expect, afterAll, afterEach, vi } from "vite-plus/test";
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs/promises";
@@ -23,11 +23,25 @@ import {
   detectRequestTimeApiUsage,
   formatBuildReport,
   printBuildReport,
+  definesOwnGetInitialProps,
   type ReportPageInfo,
   type RouteRow,
 } from "../packages/vinext/src/build/report.js";
 import { appRouter, invalidateAppRouteCache } from "../packages/vinext/src/routing/app-router.js";
 import { invalidateRouteCache } from "../packages/vinext/src/routing/pages-router.js";
+
+// The report colors its output as Next.js does, deciding when its color module
+// loads, so the exact-output tests below load it with colors off. The color
+// tests load it again with their own environment.
+const previousNoColor = vi.hoisted(() => {
+  const previous = process.env.NO_COLOR;
+  process.env.NO_COLOR = "1";
+  return previous;
+});
+afterAll(() => {
+  if (previousNoColor === undefined) delete process.env.NO_COLOR;
+  else process.env.NO_COLOR = previousNoColor;
+});
 
 const FIXTURES_PAGES = path.resolve("tests/fixtures/pages-basic/pages");
 const FIXTURES_APP = path.resolve("tests/fixtures/app-basic/app");
@@ -1337,5 +1351,300 @@ describe("printBuildReport prints Next.js's built-in pages", () => {
       "○  (Static)  prerendered as static content",
       "",
     ]);
+  });
+});
+
+// ─── Durations (build/utils.ts printTreeView) ─────────────────────────────────
+
+describe("formatBuildReport prerender durations", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const ssgPage = (durations: number[]): RouteRow =>
+    reportRow("/p/[slug]", {
+      isSSG: true,
+      ssgPageRoutes: durations.map((_, index) => `/p/${"abcdefghi"[index]}`),
+      ssgPageDurations: durations,
+    });
+
+  it("prints a page's time over 300ms, as Next.js's getPrettyDuration does", () => {
+    vi.stubEnv("__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT", "");
+    const out = formatBuildReport({
+      pages: [
+        reportRow("/fast", { isStatic: true, pageDuration: 300 }),
+        reportRow("/slow", { isStatic: true, pageDuration: 301 }),
+      ],
+    });
+    expect(out.split("\n").slice(1, 3)).toEqual(["┌ ○ /fast", "└ ○ /slow (301 ms)"]);
+  });
+
+  it("previews the slowest generated paths, with the average of the rest", () => {
+    vi.stubEnv("__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT", "");
+    const out = formatBuildReport({
+      pages: [ssgPage([400, 1200, 310, 500, 350, 900, 700, 320, 330])],
+    });
+    expect(out.split("\n")).toEqual([
+      "Route (pages)",
+      "─   /p/[slug] (5010 ms)",
+      "  ├ ● /p/b (1200 ms)",
+      "  ├ ● /p/f (900 ms)",
+      "  ├ ● /p/g (700 ms)",
+      "  ├ ● /p/d (500 ms)",
+      "  ├ ● /p/a (400 ms)",
+      "  ├ ● /p/e (350 ms)",
+      "  ├ ● /p/i (330 ms)",
+      "  └ ● [+2 more paths] (avg 315 ms)",
+      "",
+      "●  (SSG)  prerendered as static HTML (uses getStaticProps)",
+      "",
+    ]);
+  });
+
+  it("leaves times out under __NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT, as Next.js does", () => {
+    vi.stubEnv("__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT", "1");
+    const out = formatBuildReport({
+      pages: [
+        reportRow("/slow", { isStatic: true, pageDuration: 5000 }),
+        ssgPage([400, 1200, 310, 500, 350, 900, 700, 320, 330]),
+      ],
+    });
+    expect(out.split("\n").slice(1, 7)).toEqual([
+      "┌   /p/[slug]",
+      "│ ├ ● /p/a",
+      "│ ├ ● /p/b",
+      "│ ├ ● /p/c",
+      "│ └ ● [+6 more paths]",
+      "└ ○ /slow",
+    ]);
+  });
+
+  it("takes each Pages path's time from the prerender", () => {
+    const rows = buildReportRows({
+      pageRoutes: [
+        {
+          pattern: "/",
+          patternParts: ["/"],
+          filePath: path.join(FIXTURES_PAGES, "index.tsx"),
+          isDynamic: false,
+          params: [],
+        },
+      ],
+      prerenderResult: {
+        routes: [
+          {
+            route: "/",
+            status: "rendered",
+            outputFiles: [],
+            revalidate: false,
+            router: "pages",
+            duration: 450,
+          },
+        ],
+      },
+    });
+    expect(rows[0].info.pageDuration).toBe(450);
+  });
+});
+
+// ─── Colors (Next.js's lib/picocolors) ────────────────────────────────────────
+
+describe("formatBuildReport colors", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  async function loadReport(env: Record<string, string>) {
+    vi.resetModules();
+    vi.stubEnv("__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT", "");
+    for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+    return import("../packages/vinext/src/build/report.js");
+  }
+
+  const rows = (): RouteRow[] => [
+    reportRow("/", { isStatic: true, pageDuration: 500 }),
+    reportRow("/medium", { isStatic: true, pageDuration: 1500 }),
+    reportRow("/slow", { isSSG: true, pageDuration: 2500 }),
+  ];
+
+  it("colors what Next.js colors, measuring cells without their colors", async () => {
+    const report = await loadReport({ NO_COLOR: "", FORCE_COLOR: "1" });
+    expect(report.formatBuildReport({ pages: rows() }).split("\n")).toEqual([
+      "\x1b[4mRoute (pages)\x1b[24m",
+      "┌ ○ / (\x1b[32m500 ms\x1b[39m)",
+      "├ ○ /medium (\x1b[33m1500 ms\x1b[39m)",
+      "└ ● /slow (\x1b[31m\x1b[1m2500 ms\x1b[22m\x1b[39m)",
+      "",
+      "○  (Static)  prerendered as static content",
+      "●  (SSG)     prerendered as static HTML (uses \x1b[36mgetStaticProps\x1b[39m)",
+      "",
+    ]);
+  });
+
+  it("prints no colors under NO_COLOR, even with FORCE_COLOR", async () => {
+    const report = await loadReport({ NO_COLOR: "1", FORCE_COLOR: "1" });
+    expect(report.formatBuildReport({ pages: rows() })).not.toContain("\x1b[");
+  });
+});
+
+// ─── Custom _app with getInitialProps (build/index.ts) ────────────────────────
+
+describe("definesOwnGetInitialProps", () => {
+  const tmpRoots: string[] = [];
+
+  afterEach(async () => {
+    for (const root of tmpRoots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  async function appDefines(files: Record<string, string>): Promise<boolean> {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-gip-"));
+    tmpRoots.push(tmpRoot);
+    for (const [file, code] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(tmpRoot, file)), { recursive: true });
+      await fs.writeFile(path.join(tmpRoot, file), code);
+    }
+    return definesOwnGetInitialProps(path.join(tmpRoot, "pages", "_app.tsx"));
+  }
+
+  it("sees a getInitialProps assigned to, or declared on, the exported component", async () => {
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `import App from "next/app";
+function MyApp({ Component, pageProps }) { return <Component {...pageProps} />; }
+MyApp.getInitialProps = async (context) => App.getInitialProps(context);
+export default MyApp;`,
+      }),
+    ).toBe(true);
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `import App from "next/app";
+export default class MyApp extends App {
+  static async getInitialProps(context) { return App.getInitialProps(context); }
+}`,
+      }),
+    ).toBe(true);
+  });
+
+  it("follows a higher-order component and a relative re-export to the component", async () => {
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `import { appWithTranslation } from "next-i18next";
+const MyApp = ({ Component, pageProps }) => <Component {...pageProps} />;
+MyApp.getInitialProps = async () => ({ pageProps: {} });
+export default appWithTranslation(MyApp);`,
+      }),
+    ).toBe(true);
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `export { default } from "../lib/app";`,
+        "lib/app.tsx": `export default function MyApp({ Component, pageProps }) { return <Component {...pageProps} />; }
+MyApp.getInitialProps = async () => ({ pageProps: {} });`,
+      }),
+    ).toBe(true);
+  });
+
+  it("doesn't count one the component only inherits, or another component's", async () => {
+    // next/app's App defines `origGetInitialProps` as its own getInitialProps,
+    // so Next.js's `hasCustomGetInitialProps` is false for a subclass.
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `import App from "next/app";
+export default class MyApp extends App { render() { return null; } }`,
+      }),
+    ).toBe(false);
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `function Other() { return null; }
+Other.getInitialProps = async () => ({});
+export default function MyApp({ Component, pageProps }) { return <Component {...pageProps} />; }`,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("printBuildReport with a custom _app or _error getInitialProps", () => {
+  const tmpRoots: string[] = [];
+
+  afterEach(async () => {
+    for (const root of tmpRoots.splice(0)) {
+      invalidateRouteCache(path.join(root, "pages"));
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  async function reportFor(files: Record<string, string>) {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-app-gip-"));
+    tmpRoots.push(tmpRoot);
+    const pagesDir = path.join(tmpRoot, "pages");
+    for (const [file, code] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(pagesDir, file)), { recursive: true });
+      await fs.writeFile(path.join(pagesDir, file), code);
+    }
+    const logs: string[] = [];
+    const warnings: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((msg: string) => void logs.push(msg));
+    const warn = vi
+      .spyOn(console, "warn")
+      .mockImplementation((msg: string) => void warnings.push(msg));
+    try {
+      invalidateRouteCache(pagesDir);
+      await printBuildReport({ root: tmpRoot, pageExtensions: ["tsx", "ts", "jsx", "js"] });
+    } finally {
+      log.mockRestore();
+      warn.mockRestore();
+    }
+    return { lines: logs.join("\n").split("\n"), warnings };
+  }
+
+  const INDEX = "export default function Page() { return <div>home</div>; }";
+  const SSG =
+    "export function getStaticProps() { return { props: {} }; }\nexport default function Ssg() { return null; }";
+
+  it("marks every page without getStaticProps dynamic, and warns as Next.js does", async () => {
+    // build/index.ts:2838-2844 adds a page to staticPages only while
+    // `customAppGetInitialProps === false`, and /404 follows (3079-3082).
+    const { lines, warnings } = await reportFor({
+      "index.tsx": INDEX,
+      "ssg.tsx": SSG,
+      "_app.tsx": `import App from "next/app";
+function MyApp({ Component, pageProps }) { return <Component {...pageProps} />; }
+MyApp.getInitialProps = async (context) => App.getInitialProps(context);
+export default MyApp;`,
+    });
+
+    expect(lines).toEqual([
+      "",
+      "Route (pages)",
+      "┌ ƒ /",
+      "├   /_app",
+      "├ ƒ /404",
+      "└ ● /ssg",
+      "",
+      "●  (SSG)      prerendered as static HTML (uses getStaticProps)",
+      "ƒ  (Dynamic)  server-rendered on demand",
+      "",
+    ]);
+    expect(warnings).toEqual([
+      "Warning: You have opted-out of Automatic Static Optimization due to `getInitialProps` in `pages/_app`. This does not opt-out pages with `getStaticProps`",
+      "Read more: https://nextjs.org/docs/messages/opt-out-auto-static-optimization\n",
+    ]);
+  });
+
+  it("lists /404 dynamic when a custom _error with getInitialProps renders it", async () => {
+    const errorPage = `function Error({ statusCode }) { return <p>{statusCode}</p>; }
+Error.getInitialProps = ({ res, err }) => ({ statusCode: res ? res.statusCode : 404 });
+export default Error;`;
+    const withoutPages404 = await reportFor({ "index.tsx": INDEX, "_error.tsx": errorPage });
+    expect(withoutPages404.lines).toContain("└ ƒ /404");
+    expect(withoutPages404.warnings).toEqual([]);
+
+    // A pages/404 renders it instead.
+    const withPages404 = await reportFor({
+      "index.tsx": INDEX,
+      "404.tsx": "export default function NotFound() { return null; }",
+      "_error.tsx": errorPage,
+    });
+    expect(withPages404.lines).toContain("└ ○ /404");
   });
 });

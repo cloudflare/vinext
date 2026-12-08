@@ -16,6 +16,13 @@
  * `development` and `next build` with `production`
  * (test/e2e/swc-plugins-env).
  *
+ * SWC compiles each Wasm plugin once and caches the module under
+ * `jsc.experimental.cacheRoot`, which Next.js points at `<distDir>/cache/swc`
+ * (build/swc/options.ts:139, build/webpack-config.ts:549). vinext's
+ * `<distDir>/cache` is `.vinext/cache`, and `.vinext/dev/cache` in dev, as
+ * Next.js's dev distDir is `<distDir>/dev` (see
+ * build/server-actions-encryption-key.ts).
+ *
  * vinext runs the installed Next.js SWC transform (plugins/next-swc.ts) with
  * those plugins before Vite's own compiler. The transform also compiles JSX
  * and TypeScript, as the emotion transform does; a `@jsxImportSource` pragma
@@ -28,6 +35,13 @@ import { isForeignNodeModule } from "../utils/package-name.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { SCRIPT_MODULE_ID_RE } from "./ast-utils.js";
 import { nextSwcTransformOptions, type NextSwcLoader } from "./next-swc.js";
+
+/** The SWC plugin cache directory, Next.js's `<distDir>/cache/swc`. */
+export function swcPluginsCacheRoot(root: string, development: boolean): string {
+  return development
+    ? path.join(root, ".vinext", "dev", "cache", "swc")
+    : path.join(root, ".vinext", "cache", "swc");
+}
 
 /**
  * Next.js's resolution of `experimental.swcPlugins`
@@ -103,6 +117,7 @@ export function createSwcPluginsPlugin(options: SwcPluginsPluginOptions): Plugin
             compilerOptions: options.loader.getCompilerOptions(),
             importSource: options.getImportSource?.(this.environment?.name ?? "client"),
             plugins,
+            pluginsCacheRoot: swcPluginsCacheRoot(root, development),
           }),
         );
         return { code: result.code, map: result.map ?? null };

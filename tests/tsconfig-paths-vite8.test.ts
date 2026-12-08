@@ -412,6 +412,65 @@ describe("Vite tsconfig paths support", () => {
     );
   });
 
+  it("keeps ${configDir} fields at the project config through the class-field wrapper", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.mkdirSync(path.join(root, "config"));
+    // A shared base whose `${configDir}` means the project config's directory,
+    // which the wrapper in .vinext/ would otherwise become.
+    fs.writeFileSync(
+      path.join(root, "config", "tsconfig.base.json"),
+      JSON.stringify({
+        include: ["${configDir}/**/*.ts", "extra/**/*.ts"],
+        compilerOptions: {
+          target: "ES2022",
+          baseUrl: "${configDir}",
+          paths: { "@/*": ["${configDir}/src/*"], "~lib/*": ["lib/*"] },
+          rootDirs: ["${configDir}/src"],
+          outDir: "${configDir}/dist",
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ extends: "./config/tsconfig.base.json" }),
+    );
+
+    const configPlugin = (await findNamedPlugin(vinext({ appDir: root }), "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ tsconfig?: string; resolve?: Record<string, unknown> }>;
+    };
+    const resolvedConfig = await configPlugin.config?.(
+      { root },
+      { command: "serve", mode: "development" },
+    );
+
+    const realRoot = toSlash(fs.realpathSync(root));
+    const wrapper = `${realRoot}/.vinext/tsconfig.json`;
+    expect(resolvedConfig?.tsconfig).toBe(wrapper);
+    // Template entries expand to the project config's directory; the other
+    // entries of a rewritten field stay anchored where TypeScript anchors them
+    // (`include` at the declaring config, `paths` at the effective baseUrl).
+    expect(JSON.parse(fs.readFileSync(wrapper, "utf8"))).toEqual({
+      extends: "../tsconfig.json",
+      include: [`${realRoot}/**/*.ts`, `${realRoot}/config/extra/**/*.ts`],
+      compilerOptions: {
+        baseUrl: realRoot,
+        paths: { "@/*": [`${realRoot}/src/*`], "~lib/*": [`${realRoot}/lib/*`] },
+        rootDirs: [`${realRoot}/src`],
+        outDir: `${realRoot}/dist`,
+        useDefineForClassFields: false,
+      },
+    });
+
+    // The materialized alias expands the template too, rather than reading
+    // it as a directory name under baseUrl.
+    const alias = aliasEntriesToRecord(resolvedConfig?.resolve?.alias);
+    expect(toSlash(alias["@"])).toBe(`${realRoot}/src`);
+  });
+
   it("leaves a user-set Vite tsconfig in place of a custom tsconfig path", async () => {
     const root = setupProject({ name: "vite", version: "8.3.0" });
     process.chdir(root);

@@ -90,7 +90,7 @@ function resolveTsconfigPathCandidate(candidate: string): string | null {
  * packages/next/src/build/next-config-ts/transpile-config.ts, where parents
  * are iterated in order and later entries override earlier ones.
  */
-function normalizeExtends(extendsField: unknown): string[] {
+export function normalizeExtends(extendsField: unknown): string[] {
   if (typeof extendsField === "string") return [extendsField];
   if (Array.isArray(extendsField)) {
     return extendsField.filter((value): value is string => typeof value === "string");
@@ -102,7 +102,7 @@ function isRelativeExtends(specifier: string): boolean {
   return specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("\\");
 }
 
-function resolveTsconfigExtends(configPath: string, specifier: string): string | null {
+export function resolveTsconfigExtends(configPath: string, specifier: string): string | null {
   const fromDir = path.dirname(configPath);
   if (isRelativeExtends(specifier)) {
     return resolveTsconfigPathCandidate(path.resolve(fromDir, specifier));
@@ -164,16 +164,23 @@ function resolvePackageTsconfig(
 function materializeAliases(
   pathsConfig: Record<string, unknown>,
   baseUrl: string,
+  rootConfigDir: string,
 ): Record<string, string> {
   const aliases: Record<string, string> = {};
 
   for (const [find, rawTargets] of Object.entries(pathsConfig)) {
-    const target = Array.isArray(rawTargets)
+    const declaredTarget = Array.isArray(rawTargets)
       ? rawTargets.find((value): value is string => typeof value === "string")
       : typeof rawTargets === "string"
         ? rawTargets
         : null;
-    if (!target) continue;
+    if (!declaredTarget) continue;
+    // A leading `${configDir}` is the directory of the config the chain
+    // starts from (TypeScript 5.5); the result is absolute, so `baseUrl` no
+    // longer applies.
+    const target = declaredTarget.startsWith("${configDir}")
+      ? toSlash(path.join(rootConfigDir, declaredTarget.slice("${configDir}".length)))
+      : declaredTarget;
 
     if (find.includes("*") || target.includes("*")) {
       // Only support trailing wildcard (the common `"@/*": ["./src/*"]` form).
@@ -296,7 +303,7 @@ function readResolutionFromTsconfigFile(
   return {
     aliases: {
       ...resolution.aliases,
-      ...materializeAliases(pathsConfig, pathsBaseUrl),
+      ...materializeAliases(pathsConfig, pathsBaseUrl, rootConfigDir),
     },
     baseUrl,
     swcCompilerOptions,

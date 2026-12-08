@@ -79,7 +79,10 @@ import {
   pagesCacheIdentityOrigin,
   pagesPageSharesAcrossHosts,
 } from "./shared-cache-identity.js";
-import { getPagesResponseStageCacheDisposition } from "./pages-response-stage.js";
+import {
+  getPagesResponseStageCacheDisposition,
+  revalidatesSharedPagesPage,
+} from "./pages-response-stage.js";
 import type {
   VinextAssetFetcher,
   VinextCacheabilityProbeMode,
@@ -681,30 +684,42 @@ async function handleRequestImpl(
                 options?.noFallbackRoutes?.length ? new Set(options.noFallbackRoutes) : undefined,
               )
             : null;
+        const dispositionOptions = {
+          authorizeOnDemandRevalidate:
+            typeof authorizeOnDemandRevalidate === "function"
+              ? authorizeOnDemandRevalidate
+              : undefined,
+          hasRequestAwareDocument: hasRequestAwareDocument === true,
+          request: req,
+          requestHeadersChanged: hasRequestHeaderOverrides(
+            filteredHeaders,
+            req.headers,
+            middlewareResponseHeaders,
+          ),
+          routeDataKind: matchedPage?.route.dataKind,
+          stagedHeaders,
+        };
         const cache =
           forceCacheBypass || probeMode
             ? "bypass"
-            : getPagesResponseStageCacheDisposition({
-                authorizeOnDemandRevalidate:
-                  typeof authorizeOnDemandRevalidate === "function"
-                    ? authorizeOnDemandRevalidate
-                    : undefined,
-                hasRequestAwareDocument: hasRequestAwareDocument === true,
-                request: req,
-                requestHeadersChanged: hasRequestHeaderOverrides(
-                  filteredHeaders,
-                  req.headers,
-                  middlewareResponseHeaders,
-                ),
-                routeDataKind: matchedPage?.route.dataKind,
-                stagedHeaders,
-              });
-        const isSharedStaticPage = cache === "shared" && matchedPage?.route.dataKind === "static";
+            : getPagesResponseStageCacheDisposition(dispositionOptions);
+        // `res.revalidate()` of a page whose cookie-less GET is shared renders
+        // as that GET does (still bypassed), so the transport can store it
+        // where that GET reads it.
+        const revalidatesSharedPage =
+          cache === "bypass" &&
+          !forceCacheBypass &&
+          !probeMode &&
+          !isDataReq &&
+          revalidatesSharedPagesPage(dispositionOptions);
+        const isSharedStaticPage =
+          (cache === "shared" || revalidatesSharedPage) &&
+          matchedPage?.route.dataKind === "static";
         // Next.js keys a static page's response cache entry by its path, so
         // one entry answers every host that is not a configured i18n domain.
         // A probe classifies the shared dispatch, so it renders as one.
         const sharedAcrossHosts =
-          (cache === "shared" || probeMode !== null) &&
+          (cache === "shared" || probeMode !== null || revalidatesSharedPage) &&
           pagesPageSharesAcrossHosts(matchedPage?.route) &&
           adapterUsesSharedCacheIdentity();
         const transportedPolicyHeaders = isSharedStaticPage
@@ -750,7 +765,17 @@ async function handleRequestImpl(
                   pagesCacheIdentityOrigin(stageRequest.url, i18nConfig),
                 ),
               }
-            : { cache },
+            : revalidatesSharedPage && sharedAcrossHosts
+              ? {
+                  cache,
+                  // The identity of the page's cookie-less GET.
+                  revalidatedCacheIdentity: createSharedPagesPageCacheIdentity(
+                    new Request(stageRequest.url, { method: "GET" }),
+                    props,
+                    pagesCacheIdentityOrigin(stageRequest.url, i18nConfig),
+                  ),
+                }
+              : { cache },
           env,
           ctx,
         );

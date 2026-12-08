@@ -15,6 +15,7 @@ import { AppElementsWire } from "../packages/vinext/src/server/app-elements.js";
 import {
   dispatchAppPage,
   selectStagedFallbackParamNames,
+  usesPartialPrefetching,
 } from "../packages/vinext/src/server/app-page-dispatch.js";
 import { resolveAppPageStaticGeneration } from "../packages/vinext/src/server/app-page-static-generation.js";
 import { setPrerenderedAppRoutePatterns } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
@@ -14125,3 +14126,33 @@ describe("selectStagedFallbackParamNames", () => {
     ).toEqual(["slug"]);
   });
 });
+
+// Next.js's getPrefetchingModeForPage (app-render.tsx:5452-5470) and
+// anySegmentHasPartialPrefetchingEnabled: next.config, or any segment's
+// `prefetch = "partial"`, a parallel slot's included.
+describe("usesPartialPrefetching", () => {
+  const routeWith = (extra: Record<string, unknown>) =>
+    ({ ...createRoute(), ...extra }) as unknown as Parameters<typeof usesPartialPrefetching>[0];
+
+  it("reads a segment's prefetch config, slots included", () => {
+    expect(usesPartialPrefetching(routeWith({}))).toBe(false);
+    expect(usesPartialPrefetching(routeWith({ layouts: [{ prefetch: "partial" }] }))).toBe(true);
+    expect(usesPartialPrefetching(routeWith({ page: { prefetch: "partial" } }))).toBe(true);
+    expect(
+      usesPartialPrefetching(
+        routeWith({ slots: { modal: { page: { unstable_prefetch: "partial" } } } }),
+      ),
+    ).toBe(true);
+    expect(usesPartialPrefetching(routeWith({ page: { prefetch: "auto" } }))).toBe(false);
+  });
+
+  it("follows next.config partialPrefetching", () => {
+    vi.stubEnv("__VINEXT_PARTIAL_PREFETCHING", "true");
+    try {
+      expect(usesPartialPrefetching(routeWith({}))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+

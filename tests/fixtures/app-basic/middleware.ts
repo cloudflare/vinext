@@ -1,5 +1,5 @@
 import { headers as nextHeaders } from "next/headers";
-import { NextRequest, NextResponse, NextFetchEvent } from "next/server";
+import { NextRequest, NextResponse, type NextFetchEvent } from "next/server";
 import { recordMiddlewareInvocation } from "./instrumentation-state";
 import { REQUEST_SIGNAL_OVERRIDE_HEADER } from "./lib/request-signal-probe";
 

@@ -15,8 +15,13 @@ import {
   createArtifactCompatibilityGraphVersion,
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
-import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
 import {
+  createRuntimePayloadMetadata,
+  renderAppPageLifecycle,
+} from "../packages/vinext/src/server/app-page-render.js";
+import { trackStagedPrerenderCacheTask } from "../packages/vinext/src/shims/internal/staged-prerender-cache-tasks.js";
+import {
+  APP_RUNTIME_PREFETCH_KEY,
   APP_SHELL_BYTE_LENGTH_KEY,
   APP_STATIC_STAGE_BYTE_LENGTH_KEY,
 } from "../packages/vinext/src/server/app-elements-wire.js";
@@ -828,6 +833,89 @@ describe("app page render lifecycle", () => {
     const unstaged = await renderStaged(false);
     expect(unstaged).not.toBeNull();
     expect(unstaged && Object.hasOwn(unstaged, APP_STATIC_STAGE_BYTE_LENGTH_KEY)).toBe(false);
+  });
+
+  it("embeds a Partial Prefetching route's runtime prefetch in its staged navigation, like Next.js", async () => {
+    // Next.js's `p` (app-render.tsx:1010-1071, 1139-1191): a lazily sent
+    // stream, `~` or `#` then the runtime prefetch's Flight bytes, closed
+    // empty when that render fails.
+    const renderEmbedding = async (runtimePrefetch: () => Promise<Response | null>) => {
+      const common = createCommonOptions();
+      const { element, gate } = createGatedElements(["layout:/"]);
+      let sent: Record<string, unknown> | null = null;
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        element,
+        isRscRequest: true,
+        stagesNavigation: true,
+        partialPrefetching: true,
+        renderEmbeddedRuntimePrefetch: runtimePrefetch,
+        renderToReadableStream(outgoing) {
+          sent = outgoing as Record<string, unknown>;
+          gate.settle("layout:/");
+          return createStream(["flight-data"]);
+        },
+      });
+      await response.text();
+      const stream = (sent as Record<string, unknown> | null)?.[APP_RUNTIME_PREFETCH_KEY];
+      expect(stream).toBeInstanceOf(ReadableStream);
+      return new Uint8Array(await new Response(stream as ReadableStream<Uint8Array>).arrayBuffer());
+    };
+
+    const complete = await renderEmbedding(async () =>
+      new Response("runtime", { headers: { "X-Vinext-Static-Shell": "complete" } }),
+    );
+    expect(complete[0]).toBe(0x23);
+    expect(new TextDecoder().decode(complete.slice(1))).toBe("runtime");
+
+    const partial = await renderEmbedding(async () =>
+      new Response("runtime", { headers: { "X-Vinext-Static-Shell": "partial" } }),
+    );
+    expect(partial[0]).toBe(0x7e);
+
+    const failed = await renderEmbedding(async () => {
+      throw new Error("runtime prefetch failed");
+    });
+    expect(failed.byteLength).toBe(0);
+    const unavailable = await renderEmbedding(async () => null);
+    expect(unavailable.byteLength).toBe(0);
+  });
+
+  it("starts the embedded runtime prefetch once the navigation's cache fills settled, like Next.js", async () => {
+    // Next.js's startRuntimePrefetchRender awaits cacheSignal.cacheReady()
+    // (app-render.tsx:1045-1054), so the runtime prefetch reads filled caches.
+    const common = createCommonOptions();
+    const { element, gate } = createGatedElements(["layout:/"]);
+    let filled = false;
+    let filledAtPrefetch: boolean | null = null;
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      element,
+      isRscRequest: true,
+      stagesNavigation: true,
+      partialPrefetching: true,
+      renderEmbeddedRuntimePrefetch: async () => {
+        filledAtPrefetch = filled;
+        return new Response("runtime", { headers: { "X-Vinext-Static-Shell": "complete" } });
+      },
+      renderToReadableStream() {
+        // A "use cache" fill that outlasts the render's stages.
+        void trackStagedPrerenderCacheTask(
+          () =>
+            new Promise<void>((resolve) => {
+              setTimeout(() => {
+                filled = true;
+                resolve();
+              }, 50);
+            }),
+        );
+        gate.settle("layout:/");
+        return createStream(["flight-data"]);
+      },
+    });
+    await response.text();
+    await vi.waitFor(() => expect(filledAtPrefetch).not.toBeNull());
+    expect(filledAtPrefetch).toBe(true);
   });
 
   it("streams an RSC request once its held layouts rendered", async () => {
@@ -5283,6 +5371,46 @@ describe("static routes under the default revalidate = false", () => {
     expect(response.headers.get("cache-control")).toBe(STATIC_CACHE_CONTROL);
     expect(response.headers.get("x-vinext-cache")).toBe("STATIC");
     await response.arrayBuffer();
+  });
+});
+
+describe("createRuntimePayloadMetadata", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("resolves a runtime prefetch's sorted vary params and floored stale time on finish, like Next.js", async () => {
+    // Next.js's staleTimeIterable.close() and finishAccumulatingVaryParams in
+    // the task after the runtime prerender's last stage (app-render.tsx:1997-2003).
+    const state = { abortController: new AbortController(), varyParams: new Set(["slug", "?", "id"]) };
+    let peeks = 0;
+    const metadata = createRuntimePayloadMetadata(state, () => {
+      peeks++;
+      return { stale: 42.9 };
+    });
+    // Reads after creation still count: nothing resolves before finish.
+    state.varyParams.add("lang");
+    let settled = false;
+    void metadata.varyParams.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    metadata.finish();
+    metadata.finish();
+    await expect(metadata.varyParams).resolves.toEqual(["?", "id", "lang", "slug"]);
+    await expect(metadata.staleTime).resolves.toBe(42);
+    expect(peeks).toBe(1);
+  });
+
+  it("falls back to staleTimes.static and settles when the render aborts", async () => {
+    vi.stubEnv("__NEXT_CLIENT_ROUTER_STATIC_STALETIME", "180");
+    const state = { abortController: new AbortController(), varyParams: null };
+    const metadata = createRuntimePayloadMetadata(state, () => undefined);
+    state.abortController.abort();
+    await expect(metadata.varyParams).resolves.toEqual([]);
+    await expect(metadata.staleTime).resolves.toBe(180);
   });
 });
 

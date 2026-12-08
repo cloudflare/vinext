@@ -90,6 +90,7 @@ import {
 import { rewriteOutputRootExternals } from "./build/output-root-externals.js";
 
 import { installSocketErrorBackstop } from "./server/socket-error-backstop.js";
+import { installDevShellValidationChannel } from "./server/dev-shell-validation-channel.js";
 import {
   shouldInvalidateAppRouteFile,
   shouldRevalidateAppRouteRuntimeFile,
@@ -370,7 +371,7 @@ import { createLayoutOwnedGlobalCssPlugin } from "./plugins/layout-owned-global-
 import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-imports.js";
 import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
 import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
-import { resolveViteTsconfig } from "./config/vite-tsconfig.js";
+import { syncViteTsconfig } from "./config/vite-tsconfig.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
@@ -2747,6 +2748,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let nextTsconfig: NextTsconfig | null = null;
   let loadNextTsconfigForRoot: (() => NextTsconfig) | null = null;
   let tsconfigPathAliasesChanged: (() => boolean) | null = null;
+  let syncManagedViteTsconfig: ((next: NextTsconfig | null) => boolean) | null = null;
   let pagesBundledPackages = new Set<string>();
   let isServeCommand = false;
   // Dev-only snapshot of the runtime-qualified imports generated into the RSC
@@ -3969,6 +3971,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       current: () => nextTsconfig,
       load: () => loadNextTsconfigForRoot?.() ?? null,
       pathAliasesChanged: () => tsconfigPathAliasesChanged?.() ?? false,
+      syncViteTsconfig: (next) => syncManagedViteTsconfig?.(next) ?? false,
     }),
     // `compiler.emotion` runs before styled-jsx: a module that uses both goes
     // through Next.js's SWC transform once, with both transforms.
@@ -4600,10 +4603,21 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // resolve.tsconfigPaths value remains untouched. Vite before 8.3 has
         // no `tsconfig` option, so there only the materialized `paths`
         // aliases apply.
-        const nextTsconfigForVite =
-          canPassTsconfigToVite && config.tsconfig === undefined
-            ? (resolveViteTsconfig(root, nextTsconfig) ?? undefined)
-            : undefined;
+        const managesViteTsconfig = canPassTsconfigToVite && config.tsconfig === undefined;
+        const viteTsconfig = managesViteTsconfig ? syncViteTsconfig(root, nextTsconfig) : null;
+        const nextTsconfigForVite = viteTsconfig?.path ?? undefined;
+        // The dev watcher rewrites the wrapper on every change in the chain
+        // and compares with the latest state, so every transition is seen.
+        let viteTsconfigRestartKey = viteTsconfig?.restartKey;
+        syncManagedViteTsconfig = managesViteTsconfig
+          ? (next) => {
+              if (!next) return false;
+              const synced = syncViteTsconfig(root, next);
+              const changed = synced.restartKey !== viteTsconfigRestartKey;
+              viteTsconfigRestartKey = synced.restartKey;
+              return changed;
+            }
+          : null;
         // With a configured tsconfigPath and no file to read, Next.js reads no
         // config, while Vite would discover tsconfig.json. Before Vite 8.3,
         // native discovery would read tsconfig.json in place of any
@@ -8684,6 +8698,9 @@ export const loadServerActionClient = ${
         // Like `next dev`, the dev server logs uncaught errors from app code
         // and keeps serving. See socket-error-backstop.ts.
         installSocketErrorBackstop({ runningServer: true });
+        // Dev validates a Cache Components page's shell after it renders, as
+        // `next dev` does, and the overlay shows what it finds.
+        installDevShellValidationChannel(server.ws);
         // Dependency lists from a previous server may have been resolved with
         // other config, such as next.config aliases.
         devPagesModuleDependencyStores.clear();

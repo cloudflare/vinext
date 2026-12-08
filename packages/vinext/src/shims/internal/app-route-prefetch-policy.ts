@@ -21,6 +21,7 @@ import {
 import { matchRoutePatternPrefix, matchRoutePatternRaw } from "../../routing/route-pattern.js";
 import { decodePercentEncodedUnreserved, splitPathSegments } from "../../routing/utils.js";
 import { stripBasePath } from "../../utils/base-path.js";
+import type { PrefetchedRouteTree } from "./app-prefetched-route-tree.js";
 import { readRouteEntry } from "./app-segment-cache.js";
 
 declare global {
@@ -85,7 +86,38 @@ export type AppRoutePrefetchPolicy = {
    * hint is unset.
    */
   prefetchesAtRuntime?: true;
+  /**
+   * With a `prefetch` or `navigation` stage, the route tree's
+   * `ShouldAttemptStaticPrefetch` hint is set: the build's prerender read no
+   * request data before that stage, so the prefetch is a static request
+   * first, and a runtime one only when its response asks for it (Next.js's
+   * scheduler.ts:1158-1171, 2300-2334).
+   */
+  staticPrefetchAttempt?: true;
 };
+
+/**
+ * Whether the prefetch sends a static request first and follows it with a
+ * runtime one only when the response reports a hole for request data
+ * (`fetchAppShellWithRuntimeFallback`), as Next.js's scheduler decides per
+ * stage: the App Shell on `ShouldAttemptStaticShell`, a deeper stage on
+ * `ShouldAttemptStaticPrefetch` (scheduler.ts:1158-1171).
+ */
+export function attemptsStaticRequestFirst(policy: AppRoutePrefetchPolicy): boolean {
+  if (policy.staticShell !== true) return false;
+  switch (policy.prefetchStage) {
+    case "shell":
+      return policy.prefetchesAtRuntime !== true;
+    case "prefetch":
+    case "navigation":
+      return policy.staticPrefetchAttempt === true;
+    case undefined:
+      return false;
+    default:
+      policy.prefetchStage satisfies never;
+      return false;
+  }
+}
 
 function toSameOriginRouteHref(href: string): string | null {
   if (typeof window === "undefined") return null;
@@ -131,6 +163,8 @@ const UNMATCHED_APP_ROUTE_PREFETCH: AppRoutePrefetchPolicy = {
 
 /** Next.js's `PrefetchHint.ShouldAttemptStaticShell` (shared/lib/app-router-types.ts). */
 const PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL = 0b100000000000000;
+/** Next.js's `PrefetchHint.ShouldAttemptStaticPrefetch` (shared/lib/app-router-types.ts:295). */
+const PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_PREFETCH = 0b1000000000000000;
 
 /**
  * Whether the route's tree says its App Shell needs a runtime request: the
@@ -143,10 +177,27 @@ const PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL = 0b100000000000000;
  * (`fetchAppShellWithRuntimeFallback`).
  */
 function isAppShellStaticAttemptRuled(routeHref: string): boolean {
-  const url = new URL(routeHref, "http://vinext.local");
-  const tree =
-    readRouteEntry({ nextUrl: null, pathname: url.pathname, search: url.search })?.tree ?? null;
+  const tree = readCachedRouteTree(routeHref);
   return tree !== null && (tree.prefetchHints & PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL) === 0;
+}
+
+/**
+ * Whether the route's tree says a prefetch past the App Shell can be served
+ * statically: the build's prerender read no request data (session or URL
+ * data) before the prefetch stage, so Next.js's Speculative phase tries a
+ * static request before a runtime one (dynamic-rendering-utils.ts:401-480,
+ * stamped on every node by collect-segment-data.tsx:418-424). Unlike the App
+ * Shell's, an unknown tree doesn't try: without the build's word, the runtime
+ * prefetch is the one that's sure to hold the stage's content.
+ */
+function isStaticPrefetchAttemptHinted(routeHref: string): boolean {
+  const tree = readCachedRouteTree(routeHref);
+  return tree !== null && (tree.prefetchHints & PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_PREFETCH) !== 0;
+}
+
+function readCachedRouteTree(routeHref: string): PrefetchedRouteTree | null {
+  const url = new URL(routeHref, "http://vinext.local");
+  return readRouteEntry({ nextUrl: null, pathname: url.pathname, search: url.search })?.tree ?? null;
 }
 
 export function canAutoPrefetchFullAppRoute(href: string): boolean {
@@ -397,6 +448,7 @@ export function resolvePartialAppRoutePrefetch(
     return null;
   }
   if (readAppRoutePartialPrefetching(href) !== true) return null;
+  const routeHref = toSameOriginRouteHref(href);
   return {
     cacheForNavigation: false,
     dynamicStaleTime: "ignore",
@@ -405,6 +457,9 @@ export function resolvePartialAppRoutePrefetch(
     shouldPrefetch: true,
     staticShell: true,
     prefetchStage: stage,
+    ...(routeHref !== null && isStaticPrefetchAttemptHinted(routeHref)
+      ? { staticPrefetchAttempt: true as const }
+      : {}),
   };
 }
 

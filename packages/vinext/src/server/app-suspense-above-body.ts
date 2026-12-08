@@ -26,3 +26,17 @@ const hasSuspenseBeforeRootLayoutWithoutBodyOrImplicitBodyRegex = new RegExp(
 export function isSuspenseAboveBodyHole(componentStack: string): boolean {
   return hasSuspenseBeforeRootLayoutWithoutBodyOrImplicitBodyRegex.test(componentStack);
 }
+
+/** Next.js's `hasSuspenseRegex` (dynamic-rendering-validation.ts:87). */
+const hasSuspenseRegex = /\n\s+at Suspense \(<anonymous>\)/;
+
+/**
+ * Whether a hole a prerender aborted has a Suspense above it, so its fallback
+ * keeps the shell, as Next.js's `trackDynamicHoleInStaticShell` lets it pass
+ * (dynamic-rendering-validation.ts:758-762). A hole without one blocks the
+ * route: its stack is what dev's shell validation reports
+ * (server/app-page-dev-shell-validation.ts).
+ */
+export function isSuspenseBoundedHole(componentStack: string): boolean {
+  return hasSuspenseRegex.test(componentStack);
+}

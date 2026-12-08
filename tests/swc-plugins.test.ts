@@ -147,6 +147,23 @@ describe("experimental.swcPlugins", () => {
     expect(calls[0]!.options.envName).toBe("development");
   });
 
+  // Next.js sets `jsc.experimental.cacheRoot` to `<distDir>/cache/swc`
+  // (packages/next/src/build/swc/options.ts:139, build/webpack-config.ts:549),
+  // so SWC caches the compiled plugins there and not in `<cwd>/.swc`. Its dev
+  // distDir is `<distDir>/dev`.
+  it("caches the compiled plugins under vinext's cache directory", async () => {
+    const root = makeProject();
+    for (const [command, cacheRoot] of [
+      ["build", path.join(root, ".vinext", "cache", "swc")],
+      ["serve", path.join(root, ".vinext", "dev", "cache", "swc")],
+    ] as const) {
+      const { calls, run } = setUp(root, command, [["./swc_plugin_env_check.wasm", {}]]);
+      await run(path.join(root, "app/page.tsx"));
+      const options = calls[0]!.options as { jsc: { experimental: { cacheRoot?: string } } };
+      expect(options.jsc.experimental.cacheRoot).toBe(cacheRoot);
+    }
+  });
+
   it("skips foreign dependencies, virtual modules and vinext's own files", async () => {
     const root = makeProject();
     const vinextRoot = path.join(root, "vinext-pkg");

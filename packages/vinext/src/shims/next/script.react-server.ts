@@ -9,4 +9,9 @@
  * See shims/next/navigation.ts.
  */
 
+// The shim is a client module, so the facade is one too: a Server Component's
+// bare `next/*` import then reaches the client boundary directly, and
+// @vitejs/plugin-rsc references it by that specifier.
+"use client";
+
 export { default } from "../script.js";

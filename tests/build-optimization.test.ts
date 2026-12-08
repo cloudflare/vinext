@@ -661,7 +661,9 @@ describe("optimizeDeps.exclude for vinext", () => {
       ).toMatch(/server\/pages-client-assets\.ts$/);
       // Dep optimizers resolve only through resolve.alias, so a pre-bundled
       // library's next/image import must still reach the shim.
-      expect(aliasEntriesToRecord(result.resolve.alias)["next/image"]).toMatch(/shims[\\/]image$/);
+      expect(aliasEntriesToRecord(result.resolve.alias)["next/image"]).toMatch(
+        /shims[\\/]next[\\/]image$/,
+      );
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }

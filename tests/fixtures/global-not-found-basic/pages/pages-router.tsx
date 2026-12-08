@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { unstable_catchError } from "next/error";
+import { catchError } from "next/error";
 
 function ErrorFallback(
   { clearError }: { clearError: () => void },
-  { error, reset, unstable_retry }: Parameters<Parameters<typeof unstable_catchError>[0]>[1],
+  { error, reset, unstable_retry }: Parameters<Parameters<typeof catchError>[0]>[1],
 ) {
   const [retryError, setRetryError] = useState<string | null>(null);
 
@@ -36,7 +36,7 @@ function ErrorFallback(
   );
 }
 
-const ErrorBoundary = unstable_catchError(ErrorFallback);
+const ErrorBoundary = catchError(ErrorFallback);
 
 function ErrorThrower({ shouldThrow }: { shouldThrow: boolean }) {
   if (shouldThrow) {

@@ -44,9 +44,14 @@ export type AppSsrRenderResult = {
    * A PPR fallback shell's document is a prelude, with React's postponed
    * state for its holes, null when only its payload has them.
    * `suspenseAboveBody` is set when a hole sat below a Suspense above the
-   * body (Next.js's `hasSuspenseAboveBody`).
+   * body (Next.js's `hasSuspenseAboveBody`). `blockingHoleStacks` holds the
+   * stack of each hole outside every Suspense.
    */
-  pprShellPrelude?: { postponed: unknown; suspenseAboveBody?: boolean };
+  pprShellPrelude?: {
+    postponed: unknown;
+    suspenseAboveBody?: boolean;
+    blockingHoleStacks?: string[];
+  };
   /**
    * Preload `Link` header value emitted by React during SSR (via `onHeaders`),
    * already capped to `reactMaxHeadersLength`. Empty/undefined when React
@@ -329,7 +334,11 @@ type AppPageHtmlStreamRecoveryResult = {
   shellErrorRecovered: boolean;
   /** React-emitted preload `Link` header (already capped). */
   linkHeader?: string;
-  pprShellPrelude?: { postponed: unknown; suspenseAboveBody?: boolean };
+  pprShellPrelude?: {
+    postponed: unknown;
+    suspenseAboveBody?: boolean;
+    blockingHoleStacks?: string[];
+  };
 };
 
 type RenderAppPageHtmlStreamWithRecoveryOptions<TSpecialError> = {

@@ -490,7 +490,10 @@ export function applyPrefetchRequestKindHeaders(
  * response reports a hole for request data (`needsRuntimeRequest`) does it
  * send the runtime shell request, serially, never raced. `fetchRuntime`
  * sends that request. A route whose tree has `ShouldAttemptStaticShell`
- * unset skips the static attempt (the prefetch policy reads the bit).
+ * unset skips the static attempt (the prefetch policy reads the bit). The
+ * Speculative phase's prefetch of a deeper stage does the same when the
+ * tree's `ShouldAttemptStaticPrefetch` is set (scheduler.ts:2300-2334; see
+ * attemptsStaticRequestFirst).
  *
  * A navigation can't promote the runtime request through this promise, so
  * it's marked gated (see markGatedAppPrefetchFetch).
@@ -686,6 +689,16 @@ function resolvePrefetchCacheEntryDataExpiresAt(entry: PrefetchCacheEntry): numb
  * consumes it or the cache is invalidated.
  */
 const preparedNavigationPrefetchOptions = new WeakSet<PrefetchOptions>();
+/**
+ * The Shell phase of a `router.prefetch()` past the shell, by the options of
+ * the automatic prefetch it sends: hears, once, the request that prefetch sent,
+ * or null when it sent none, so the Speculative phase goes out after it
+ * (Next.js's scheduler.ts:2672-2686).
+ */
+const shellPhasePrefetchListeners = new WeakMap<
+  PrefetchOptions,
+  (fetchPromise: Promise<unknown> | null) => void
+>();
 /** Pinned cache keys, normalized like a navigation's lookup. */
 const preparedNavigationPins = new Set<string>();
 
@@ -3535,6 +3548,7 @@ const _appRouter: AppRouterInstance = {
       mountedSlotsHeader: mountedSlotsHeader || null,
     });
     const setup = beginPrefetchSetup(fullHref);
+    let dispatchedFetch: Promise<unknown> | null = null;
     void (async () => {
       // The interception context comes from the RouteManifest, which loads
       // from its own chunk. A call before it arrives resolves the context from
@@ -3602,6 +3616,7 @@ const _appRouter: AppRouterInstance = {
         : null;
       const [
         {
+          attemptsStaticRequestFirst,
           hasAppRouteInstantConfig,
           isAppRoutePrefetchDisabled,
           resolveAutoAppRoutePrefetch,
@@ -3632,6 +3647,18 @@ const _appRouter: AppRouterInstance = {
             options?.kind === "navigation" ? "navigation" : "prefetch",
           )
         : null;
+      if (partialPolicy !== null) {
+        // Like Next.js, the Shell phase's App Shell (the automatic prefetch of
+        // the route) settles first, then the Speculative phase prefetches the
+        // stage asked for (scheduler.ts:2672-2686).
+        const shellOptions: PrefetchOptions = { kind: "auto" };
+        const shellFetch = await new Promise<Promise<unknown> | null>((resolve) => {
+          shellPhasePrefetchListeners.set(shellOptions, resolve);
+          _appRouter.prefetch(href, shellOptions);
+        });
+        await shellFetch?.catch(() => {});
+        if (setup.cancelled) return;
+      }
       const kind =
         partialPolicy === null &&
         requestsFull &&
@@ -3679,7 +3706,11 @@ const _appRouter: AppRouterInstance = {
               : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
         );
       }
-      applyPrefetchRequestKindHeaders(headers, policy.prefetchesAtRuntime === true);
+      // A static attempt goes out as a static request; its runtime follow-up
+      // gets the runtime kind (below).
+      if (!attemptsStaticRequestFirst(policy)) {
+        applyPrefetchRequestKindHeaders(headers, policy.prefetchesAtRuntime === true);
+      }
       const { additionalRscUrls, rscUrl } = await resolveAppPrefetchRscRequest({
         fullHref,
         headers,
@@ -3852,9 +3883,7 @@ const _appRouter: AppRouterInstance = {
                 mountedSlotsHeader,
               }),
             )
-          : policy.staticShell === true &&
-              policy.prefetchStage === "shell" &&
-              policy.prefetchesAtRuntime !== true
+          : attemptsStaticRequestFirst(policy)
             ? fetchAppShellWithRuntimeFallback(
                 fetchFullRscPayload(APP_PREFETCH_PHASE_SHELL),
                 async () => {
@@ -3908,6 +3937,7 @@ const _appRouter: AppRouterInstance = {
                   }),
                 )
               : fetchFullRscPayload();
+      dispatchedFetch = fetchPromise;
       const sharedBehavior = {
         fallbackTtlMs:
           policy.fallbackTtl === "dynamic" ? DYNAMIC_NAVIGATION_CACHE_TTL : PREFETCH_CACHE_TTL,
@@ -3943,6 +3973,7 @@ const _appRouter: AppRouterInstance = {
       })
       .finally(() => {
         endPrefetchSetup(setup);
+        if (options !== undefined) shellPhasePrefetchListeners.get(options)?.(dispatchedFetch);
       });
   },
 };

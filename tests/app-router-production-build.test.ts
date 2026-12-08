@@ -1344,12 +1344,16 @@ export default function Page() {
       );
       fs.writeFileSync(
         path.join(tmpDir, "app", "log-build-id.tsx"),
+        // NextURL reached through the public API: next/server doesn't export
+        // the class itself at runtime.
         `"use client";
-import { NextURL } from "next/server";
+import { NextRequest } from "next/server";
 
 export function LogBuildId() {
   return (
-    <button onClick={() => console.log("client-next-url", new NextURL(location.href).buildId)}>
+    <button
+      onClick={() => console.log("client-next-url", new NextRequest(location.href).nextUrl.buildId)}
+    >
       log
     </button>
   );

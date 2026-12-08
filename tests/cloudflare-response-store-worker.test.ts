@@ -86,6 +86,159 @@ describe("Cloudflare Response Store Worker", () => {
     expect(store.invalidate).not.toHaveBeenCalled();
   });
 
+  // Next.js renders a revalidated page once and serves what it stored
+  // (server/api-utils/node/api-resolver.ts:247, v16.4.6). The gateway stores
+  // the revalidation's render under the key the page's GET reads, after
+  // purging the page's other stored responses.
+  it("stores the page res.revalidate() regenerated where its GET reads it", async () => {
+    const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+    const calls: string[] = [];
+    const puts: { body: string; headers: Headers; options: unknown; url: string }[] = [];
+    const store = {
+      fetch: vi.fn(
+        async (_request: Request) =>
+          new Response(null, { headers: { "X-Workers-Response-Store": "MISS" }, status: 404 }),
+      ),
+      getTagExpiration: vi.fn(async () => 0),
+      purge: vi.fn(async () => {
+        calls.push("purge");
+        return mutationResult;
+      }),
+      put: vi.fn(async (request: Request, response: Response, options?: unknown) => {
+        calls.push("put");
+        puts.push({
+          body: await response.text(),
+          headers: response.headers,
+          options,
+          url: request.url,
+        });
+        return mutationResult;
+      }),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    const identityRequest = new Request("https://cache-identity.vinext.invalid/post");
+    const identityProps = {
+      kind: "pages-page",
+      requestHost: "cache-identity.vinext.invalid",
+      resolvedUrl: "/post",
+    };
+    const pageProps = { ...identityProps, requestHost: "example.com" };
+    stages.request.mockImplementation(async (request: Request, _env, _context, dispatch) => {
+      if (request.method === "HEAD") {
+        return dispatch(request, pageProps, {
+          cache: "bypass",
+          revalidatedCacheIdentity: { props: identityProps, request: identityRequest },
+        });
+      }
+      if (new URL(request.url).pathname === "/post") {
+        return dispatch(request, pageProps, {
+          cache: "shared",
+          cacheIdentity: {
+            props: identityProps,
+            regenerateFromDispatch: true,
+            request: identityRequest,
+          },
+        });
+      }
+      return dispatch(request, { kind: "pages-api" }, { cache: "bypass" });
+    });
+    let revalidated: Response | undefined;
+    stages.response.mockImplementation(
+      async (request: Request, _env, _context, _props, dispatchRequestStage) => {
+        if (request.method === "HEAD") {
+          return new Response("<html>fresh</html>", {
+            headers: {
+              "Cloudflare-CDN-Cache-Control": "public, max-age=60",
+              "Content-Type": "text/html; charset=utf-8",
+              "x-nextjs-cache": "REVALIDATED",
+              "x-vinext-revalidated-cache-tag": encodeURIComponent("_N_T_/post"),
+            },
+          });
+        }
+        if (new URL(request.url).pathname === "/post") return new Response("<html>render</html>");
+        revalidated = await dispatchRequestStage(
+          new Request("https://example.com/post", {
+            headers: { "x-prerender-revalidate": "secret" },
+            method: "HEAD",
+          }),
+        );
+        return new Response("revalidated");
+      },
+    );
+    const handler = createVinextResponseStoreHandler(store);
+    const context = { passThroughOnException: vi.fn(), waitUntil: vi.fn() };
+    await handler.fetch(
+      new Request("https://example.com/api/revalidate", { method: "POST" }),
+      {} as never,
+      context,
+    );
+
+    expect(calls).toEqual(["purge", "put"]);
+    expect(store.purge).toHaveBeenCalledExactlyOnceWith({
+      tags: [encodeCloudflareCacheTag("_N_T_/post")],
+    });
+    expect(puts).toHaveLength(1);
+    expect(puts[0].body).toBe("<html>fresh</html>");
+    expect(puts[0].headers.get("x-vinext-revalidated-cache-tag")).toBeNull();
+    expect(puts[0].headers.get("x-nextjs-cache")).toBeNull();
+    expect(puts[0].options).toMatchObject({
+      purgeExisting: true,
+      revalidator: { id: "vinext:response" },
+    });
+    // res.revalidate() sees the success, without the tag it would purge again.
+    expect(revalidated!.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+    expect(revalidated!.headers.get("x-vinext-revalidated-cache-tag")).toBeNull();
+    expect(await revalidated!.text()).toBe("<html>fresh</html>");
+
+    // The page's GET reads the key the revalidation stored under.
+    await handler.fetch(new Request("https://example.com/post"), {} as never, context);
+    expect(store.fetch.mock.calls.map(([request]) => request.url)).toContain(puts[0].url);
+  });
+
+  it("leaves a revalidation it can't store to res.revalidate()'s purge", async () => {
+    const store = {
+      fetch: vi.fn(),
+      getTagExpiration: vi.fn(),
+      purge: vi.fn(),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    stages.request.mockImplementation(async (request: Request, _env, _context, dispatch) =>
+      request.method === "HEAD"
+        ? dispatch(request, { kind: "pages-page" }, { cache: "bypass" })
+        : dispatch(request, { kind: "pages-api" }, { cache: "bypass" }),
+    );
+    let revalidated: Response | undefined;
+    stages.response.mockImplementation(
+      async (request: Request, _env, _context, _props, dispatchRequestStage) => {
+        if (request.method === "HEAD") {
+          return new Response("<html>fresh</html>", {
+            headers: {
+              "Cloudflare-CDN-Cache-Control": "public, max-age=60",
+              "x-vinext-revalidated-cache-tag": encodeURIComponent("_N_T_/post"),
+            },
+          });
+        }
+        revalidated = await dispatchRequestStage(
+          new Request("https://example.com/post", { method: "HEAD" }),
+        );
+        return new Response("revalidated");
+      },
+    );
+    await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/api/revalidate", { method: "POST" }),
+      {} as never,
+      { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+    );
+    expect(store.purge).not.toHaveBeenCalled();
+    expect(store.put).not.toHaveBeenCalled();
+    expect(revalidated!.headers.get("x-vinext-revalidated-cache-tag")).toBe(
+      encodeURIComponent("_N_T_/post"),
+    );
+  });
+
   it.each(["unchanged", "vary", "header", "cookie", "status", "marker"])(
     "preserves browser policy after Response Store composition: %s",
     async (mutation) => {

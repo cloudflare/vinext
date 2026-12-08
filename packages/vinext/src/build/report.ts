@@ -2,8 +2,8 @@
  * Build report — prints the route table `next build` prints, as Next.js's
  * `printTreeView` does (packages/next/src/build/utils.ts in 16.4.6): its
  * symbols (○ Static, ● SSG, ◐ Partial Prerender, ƒ Dynamic), its Revalidate
- * and Expire columns, generated paths under their page, the Proxy
- * (Middleware) row and the legend.
+ * and Expire columns, generated paths under their page, prerender times over
+ * 300ms, the Proxy (Middleware) row and the legend, in its colors.
  *
  * Each route is classified from the build's prerender results, the data
  * Next.js's build classifies its pages from. A build without a prerender phase
@@ -26,6 +26,7 @@ import type { Route } from "../routing/pages-router.js";
 import type { AppRoute } from "../routing/app-router.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { findDir } from "../utils/project.js";
+import { bold, cyan, green, red, underline, yellow } from "../utils/picocolors.js";
 import type { PrerenderResult, PrerenderRouteResult } from "./prerender.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -1527,8 +1528,8 @@ export function buildReportRows(options: {
   listsPages404?: boolean;
   /** The custom `_app` has its own getInitialProps (`definesOwnGetInitialProps`). */
   customAppGetInitialProps?: boolean;
-  /** A custom `_error` has its own getInitialProps, so it isn't static. */
-  customErrorGetInitialProps?: boolean;
+  /** A custom `_error` with its own getInitialProps or getServerSideProps. */
+  nonStaticErrorPage?: boolean;
 }): RouteRow[] {
   const expireTime = options.expireTime ?? DEFAULT_EXPIRE_TIME;
   const grouped = groupPrerenderResults(options.prerenderResult);
@@ -1578,7 +1579,7 @@ export function buildReportRows(options: {
     const hasPages404 = options.pageRoutes.some((route) => route.pattern === "/404");
     const useStaticPages404 =
       options.customAppGetInitialProps !== true &&
-      (options.customErrorGetInitialProps !== true || hasPages404);
+      (options.nonStaticErrorPage !== true || hasPages404);
     for (const row of rows) {
       if (row.page === "/404") row.info = { ...row.info, isStatic: useStaticPages404 };
     }
@@ -1652,20 +1653,22 @@ function formatExpire(cacheControl: ReportCacheControl): string {
 /**
  * The `text-table` package Next.js prints its tables with: each column padded
  * to its widest cell (right-aligned columns on the left), cells joined by two
- * spaces, trailing whitespace trimmed.
+ * spaces, trailing whitespace trimmed. Like Next.js's call, a cell's width
+ * leaves out its colors (`stringLength: (str) => stripAnsi(str).length`).
  */
 function textTable(rows: readonly (readonly string[])[], align: readonly ("l" | "r")[]): string {
+  const width = (cell: string): number => stripVTControlCharacters(cell).length;
   const widths: number[] = [];
   for (const row of rows) {
     row.forEach((cell, index) => {
-      if (widths[index] === undefined || cell.length > widths[index]) widths[index] = cell.length;
+      if (widths[index] === undefined || width(cell) > widths[index]) widths[index] = width(cell);
     });
   }
   return rows
     .map((row) =>
       row
         .map((cell, index) => {
-          const padding = " ".repeat(Math.max(widths[index] - cell.length, 0));
+          const padding = " ".repeat(Math.max(widths[index] - width(cell), 0));
           return align[index] === "r" ? padding + cell : cell + padding;
         })
         .join("  ")
@@ -1675,22 +1678,37 @@ function textTable(rows: readonly (readonly string[])[], align: readonly ("l" | 
 }
 
 /**
+ * Next.js's `getPrettyDuration` (build/utils.ts:324-332 in 16.4.6): green up
+ * to a second, yellow up to two, then bold red.
+ */
+function getPrettyDuration(milliseconds: number): string {
+  const duration = `${milliseconds} ms`;
+  if (milliseconds < 1000) return green(duration);
+  if (milliseconds < 2000) return yellow(duration);
+  return red(bold(duration));
+}
+
+/**
  * Formats the build report as Next.js's `printTreeView` prints it
- * (packages/next/src/build/utils.ts in 16.4.6): one table with the App Router
- * tree, then the Pages Router tree, each with Revalidate and Expire columns
- * when a page has them, the Proxy (Middleware) row, and the legend of the
- * symbols in use. Generated paths preview 3 (4 when there are exactly 4) under
- * their page.
+ * (packages/next/src/build/utils.ts:296-600 in 16.4.6): one table with the
+ * App Router tree, then the Pages Router tree, each with Revalidate and Expire
+ * columns when a page has them, the Proxy (Middleware) row, and the legend of
+ * the symbols in use, with Next.js's colors (`../lib/picocolors`, ported as
+ * utils/picocolors.ts with its NO_COLOR, FORCE_COLOR and TTY rules).
  *
- * Next.js also prints each page's build duration over 300ms, which vinext
- * doesn't measure, as Next.js prints none under
- * `__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT`. Its colors are left out, as
- * they are without a color terminal.
+ * A page that took over 300ms to prerender prints its time, and its
+ * generated paths are then previewed slowest first, 7 of them (8 when there
+ * are exactly 8), with the average of the rest; otherwise 3 (4 when there are
+ * exactly 4) in their order. `__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT`
+ * turns the times off, as in Next.js (build/utils.ts:319-322).
  */
 export function formatBuildReport(
   trees: { app?: readonly RouteRow[]; pages?: readonly RouteRow[] },
   options: { hasMiddleware?: boolean } = {},
 ): string {
+  const minDuration = process.env.__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT ? Infinity : 300;
+  const withDuration = (text: string, duration: number): string =>
+    duration > minDuration ? `${text} (${getPrettyDuration(duration)})` : text;
   const usedSymbols = new Set<string>();
   const messages: string[][] = [];
 
@@ -1709,7 +1727,9 @@ export function formatBuildReport(
         routerType === "app" ? "Route (app)" : "Route (pages)",
         showRevalidate ? "Revalidate" : "",
         showExpire ? "Expire" : "",
-      ].filter((entry) => entry !== ""),
+      ]
+        .filter((entry) => entry !== "")
+        .map((entry) => underline(entry)),
     );
 
     const columns = (cacheControl: ReportCacheControl | undefined): [string, string] => [
@@ -1720,36 +1740,69 @@ export function formatBuildReport(
     sorted.forEach((row, index, all) => {
       const border =
         index === 0 ? (all.length === 1 ? "─" : "┌") : index === all.length - 1 ? "└" : "├";
-      const symbol = getTreeViewSymbol(row.page, row.info);
-      const hasChildRoutes = Boolean(row.info.ssgPageRoutes?.length);
+      const { info } = row;
+      const totalDuration =
+        (info.pageDuration || 0) +
+        (info.ssgPageDurations?.reduce((sum, duration) => sum + (duration || 0), 0) || 0);
+      const symbol = getTreeViewSymbol(row.page, info);
+      const hasChildRoutes = Boolean(info.ssgPageRoutes?.length);
 
       if (row.hasGSPAndRevalidateZero) {
         usedSymbols.add("ƒ");
-        messages.push([`${border} ƒ ${row.page}`, ...columns(row.info.initialCacheControl)]);
+        messages.push([
+          withDuration(`${border} ƒ ${row.page}`, totalDuration),
+          ...columns(info.initialCacheControl),
+        ]);
       }
       // A page with generated paths heads them; their rows carry the symbols.
       if (!hasChildRoutes) usedSymbols.add(symbol);
       messages.push([
-        `${border} ${hasChildRoutes ? " " : symbol} ${row.page}`,
-        ...columns(row.info.initialCacheControl),
+        withDuration(`${border} ${hasChildRoutes ? " " : symbol} ${row.page}`, totalDuration),
+        ...columns(info.initialCacheControl),
       ]);
 
-      const ssgPageRoutes = row.info.ssgPageRoutes ?? [];
+      const ssgPageRoutes = info.ssgPageRoutes ?? [];
       if (ssgPageRoutes.length === 0) return;
       const continuation = index === all.length - 1 ? " " : "│";
-      const preview = ssgPageRoutes.length === 4 ? 4 : Math.min(ssgPageRoutes.length, 3);
-      const shown = ssgPageRoutes.slice(0, preview);
-      if (ssgPageRoutes.length > preview) {
-        shown.push(`[+${ssgPageRoutes.length - preview} more paths]`);
+      const total = ssgPageRoutes.length;
+      let shown: { route: string; duration: number; avgDuration?: number }[];
+      const ssgPageDurations = info.ssgPageDurations;
+      if (ssgPageDurations?.some((duration) => duration > minDuration)) {
+        const preview = total === 8 ? 8 : Math.min(total, 7);
+        const byDuration = ssgPageRoutes
+          .map((route, routeIndex) => ({ route, duration: ssgPageDurations[routeIndex] || 0 }))
+          // Slowest first; times too small to print keep their order at the end.
+          .sort(({ duration: a }, { duration: b }) =>
+            a <= minDuration && b <= minDuration ? 0 : b - a,
+          );
+        shown = byDuration.slice(0, preview);
+        const remaining = byDuration.slice(preview);
+        if (remaining.length > 0) {
+          shown.push({
+            route: `[+${remaining.length} more paths]`,
+            duration: 0,
+            avgDuration: Math.round(
+              remaining.reduce((sum, { duration }) => sum + duration, 0) / remaining.length,
+            ),
+          });
+        }
+      } else {
+        const preview = total === 4 ? 4 : Math.min(total, 3);
+        shown = ssgPageRoutes.slice(0, preview).map((route) => ({ route, duration: 0 }));
+        if (total > preview) shown.push({ route: `[+${total - preview} more paths]`, duration: 0 });
       }
-      shown.forEach((path, pathIndex) => {
-        const inner = pathIndex === shown.length - 1 ? "└" : "├";
-        const pathInfo = row.pathInfos?.get(path);
-        const pathSymbol = getTreeViewSymbol(path, pathInfo ?? row.info);
-        usedSymbols.add(pathSymbol);
+      shown.forEach(({ route, duration, avgDuration }, routeIndex) => {
+        const inner = routeIndex === shown.length - 1 ? "└" : "├";
+        const routeInfo = row.pathInfos?.get(route);
+        const routeSymbol = getTreeViewSymbol(route, routeInfo ?? info);
+        usedSymbols.add(routeSymbol);
+        const average =
+          avgDuration !== undefined && avgDuration > minDuration
+            ? ` (avg ${getPrettyDuration(avgDuration)})`
+            : "";
         messages.push([
-          `${continuation} ${inner} ${pathSymbol} ${path}`,
-          ...columns(pathInfo?.initialCacheControl),
+          withDuration(`${continuation} ${inner} ${routeSymbol} ${route}`, duration) + average,
+          ...columns(routeInfo?.initialCacheControl),
         ]);
       });
     });
@@ -1769,7 +1822,7 @@ export function formatBuildReport(
   const legend = (
     [
       ["○", "(Static)", "prerendered as static content"],
-      ["●", "(SSG)", `prerendered as static HTML (uses ${staticFunctionInfo})`],
+      ["●", "(SSG)", `prerendered as static HTML (uses ${cyan(staticFunctionInfo)})`],
       ["◐", "(Partial Prerender)", "prerendered as static HTML with dynamic server-streamed content"],
       ["ƒ", "(Dynamic)", "server-rendered on demand"],
     ] as const
@@ -1819,15 +1872,42 @@ export async function printBuildReport(options: {
       pagesRouter(pagesDir, options.pageExtensions),
       apiRouter(pagesDir, options.pageExtensions),
     ]);
+    // Next.js finds `_app` and `_error` with the page extensions
+    // (build/utils.ts:335-338 `findPageFile`).
+    const specialPage = (name: string): string | null =>
+      options.pageExtensions
+        .map((extension) => path.join(pagesDir, `${name}.${extension}`))
+        .find((filePath) => fs.existsSync(filePath)) ?? null;
+    const customApp = specialPage("_app");
+    const customError = specialPage("_error");
+    const customErrorCode = readSource(customError);
+    const customAppGetInitialProps = customApp !== null && definesOwnGetInitialProps(customApp);
+    if (customAppGetInitialProps) {
+      // Next.js's warning, as its build prints it (build/index.ts:2942-2951).
+      console.warn(
+        bold(yellow("Warning: ")) +
+          yellow(
+            "You have opted-out of Automatic Static Optimization due to `getInitialProps` in `pages/_app`. This does not opt-out pages with `getStaticProps`",
+          ),
+      );
+      console.warn(
+        "Read more: https://nextjs.org/docs/messages/opt-out-auto-static-optimization\n",
+      );
+    }
     pagesRows = buildReportRows({
       pageRoutes,
       apiRoutes,
       prerenderResult: options.prerenderResult,
       expireTime: options.expireTime,
-      hasCustomApp: options.pageExtensions.some((extension) =>
-        fs.existsSync(`${pagesDir}/_app.${extension}`),
-      ),
+      hasCustomApp: customApp !== null,
       listsPages404: !appDir,
+      customAppGetInitialProps,
+      // build/index.ts:2377-2387 and 2922-2924: an `_error` with its own
+      // getInitialProps, or with getServerSideProps, isn't static.
+      nonStaticErrorPage:
+        customError !== null &&
+        (definesOwnGetInitialProps(customError) ||
+          (customErrorCode !== null && hasNamedExport(customErrorCode, "getServerSideProps"))),
     });
   }
 

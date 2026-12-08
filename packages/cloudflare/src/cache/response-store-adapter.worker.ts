@@ -13,9 +13,11 @@ import type {
   VinextResponseStageTransport,
 } from "vinext/server/multi-stage";
 import {
+  NEXTJS_CACHE_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
+  VINEXT_REVALIDATED_CACHE_TAG_HEADER,
   VINEXT_RSC_COMPLETION_METADATA_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
   VINEXT_STALE_TIME_PENDING_HEADER,
@@ -34,6 +36,7 @@ import {
 } from "vinext/internal/server/response-start-tracing";
 import { isWebSocketUpgradeResponse } from "vinext/internal/server/websocket-upgrade-response";
 import { isCanonicalAppPage } from "./app-page-parts.js";
+import { encodeCloudflareCacheTag } from "./cdn-adapter.runtime.js";
 import {
   finalizeGatewayResponse,
   SHARED_RESPONSE_STAGE_HEADER,
@@ -216,9 +219,92 @@ async function invokeRequestStage(
     VinextResponseStoreEnv,
     StageContext
   >();
-  return handleRequestStage(request, env, stageContext(ctx, env), (request, props, options) =>
-    invokeResponseStage(request, props, env, ctx, { cache: options.cache }),
-  );
+  return handleRequestStage(request, env, stageContext(ctx, env), async (request, props, options) => {
+    const response = await invokeResponseStage(request, props, env, ctx, { cache: options.cache });
+    return options.revalidatedCacheIdentity
+      ? storeRevalidatedPage(response, request, props, options.revalidatedCacheIdentity)
+      : response;
+  });
+}
+
+/**
+ * Store a Pages page `res.revalidate()` regenerated under the identity of the
+ * page's cookie-less GET, which reads it from then on, as Next.js stores the
+ * entry its revalidation renders and serves it
+ * (server/api-utils/node/api-resolver.ts:247, v16.4.6): the page renders once.
+ *
+ * The page's other stored responses (its `/_next/data` JSON, a HEAD, another
+ * host's) can't be keyed from this render, so the path tag is purged first,
+ * edge copies included, and the page is stored after it. The returned
+ * response then drops the regenerated tag, which would make
+ * `res.revalidate()` purge the page just stored. A failed purge leaves the
+ * tag to it and stores nothing; a failed write leaves the page to its next
+ * request.
+ */
+async function storeRevalidatedPage(
+  response: Response,
+  dispatchRequest: Request,
+  dispatchProps: unknown,
+  identity: { props: unknown; request: Request },
+): Promise<Response> {
+  const encodedTag = response.headers.get(VINEXT_REVALIDATED_CACHE_TAG_HEADER);
+  if (!encodedTag || !isCacheable(response, identity.request) || !response.body) return response;
+  const [returned, stored] = response.body.tee();
+  const headers = new Headers(response.headers);
+  try {
+    await responseStore.purge({ tags: [encodeCloudflareCacheTag(decodeURIComponent(encodedTag))] });
+  } catch (error) {
+    await stored.cancel().catch(() => {});
+    console.error(
+      JSON.stringify({
+        message: "Vinext response-store failed to purge a revalidated page",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+    return new Response(returned, response);
+  }
+  headers.delete(VINEXT_REVALIDATED_CACHE_TAG_HEADER);
+  try {
+    // Stored as a MISS of that GET stores it: the read sets its own cache
+    // state, and the regenerated tag is the revalidation's alone.
+    const storedHeaders = new Headers(headers);
+    storedHeaders.delete(NEXTJS_CACHE_HEADER);
+    const invocation = prepareInvocation(identity.request, identity.props);
+    const page = new Response(stored, {
+      headers: storedHeaders,
+      status: response.status,
+      statusText: response.statusText,
+    });
+    await responseStore.put(
+      await cacheRequest(invocation),
+      await forStorage(withoutRequestScopedHeaders(page, identity.props), identity.props),
+      {
+        coalesce: true,
+        purgeExisting: true,
+        // A Pages page regenerates from a real GET of the page, as a GET
+        // the gateway stores does (`regenerateFromDispatch`).
+        revalidator: routeRevalidator(
+          serializeDispatchInvocation(
+            prepareInvocation(new Request(dispatchRequest.url, { method: "GET" }), dispatchProps),
+          ),
+          false,
+        ),
+      },
+    );
+  } catch (error) {
+    await stored.cancel().catch(() => {});
+    console.error(
+      JSON.stringify({
+        message: "Vinext response-store failed to store a revalidated page",
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
+  return new Response(returned, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
 }
 
 async function invokeResponseStage(

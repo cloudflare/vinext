@@ -109,3 +109,97 @@ describe("resolveAutoAppRoutePrefetch prefetchesAtRuntime", () => {
     });
   });
 });
+
+// Ported from Next.js's segment cache scheduler: the Speculative phase of a
+// `<Link prefetch={true}>` to a Partial Prefetching route sends a static
+// request first only when the route tree's ShouldAttemptStaticPrefetch hint
+// is set (scheduler.ts:1158-1171, 2300-2334), and a runtime prefetch
+// otherwise (prefetch-static-shell, "speculative: uses a runtime prefetch
+// when the page reads searchParams"). The App Shell's own static attempt
+// reads ShouldAttemptStaticShell.
+describe("attemptsStaticRequestFirst", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    delete (globalThis as any).window;
+  });
+
+  async function loadFor(prefetchHints: number | null) {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    (globalThis as any).window = {
+      location: { origin: "http://localhost", href: "http://localhost/" },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        {
+          canPrefetchLoadingShell: false,
+          isDynamic: false,
+          partialPrefetching: true,
+          patternParts: ["posts"],
+        },
+      ],
+    };
+    vi.resetModules();
+    const policyModule =
+      await import("../packages/vinext/src/shims/internal/app-route-prefetch-policy.js");
+    if (prefetchHints !== null) {
+      const { describeRouteTreeSegments, upsertRouteEntry } =
+        await import("../packages/vinext/src/shims/internal/app-segment-cache.js");
+      const tree = {
+        name: "",
+        param: null,
+        prefetchHints,
+        slots: { children: { name: "posts", param: null, prefetchHints, slots: null } },
+      };
+      upsertRouteEntry({
+        buildId: null,
+        compatibilityId: null,
+        couldBeIntercepted: false,
+        key: { nextUrl: null, pathname: "/posts", search: "" },
+        rootParamNames: [],
+        segments: describeRouteTreeSegments(tree),
+        skeleton: { __route: "route:/posts", __layoutIds: [] } as never,
+        staleAt: Date.now() + 60_000,
+        status: "fulfilled",
+        tree,
+      });
+    }
+    return policyModule;
+  }
+
+  const SHOULD_ATTEMPT_STATIC_SHELL = 0b100000000000000;
+  const SHOULD_ATTEMPT_STATIC_PREFETCH = 0b1000000000000000;
+
+  it.each(["prefetch", "navigation"] as const)(
+    "sends a %s stage as a runtime prefetch while the route tree is unknown",
+    async (stage) => {
+      const { attemptsStaticRequestFirst, resolvePartialAppRoutePrefetch } = await loadFor(null);
+      const policy = resolvePartialAppRoutePrefetch("/posts", null, stage)!;
+      expect(policy.staticPrefetchAttempt).toBeUndefined();
+      expect(attemptsStaticRequestFirst(policy)).toBe(false);
+    },
+  );
+
+  it("tries a static prefetch first when the tree's ShouldAttemptStaticPrefetch is set", async () => {
+    const { attemptsStaticRequestFirst, resolvePartialAppRoutePrefetch } = await loadFor(
+      SHOULD_ATTEMPT_STATIC_SHELL | SHOULD_ATTEMPT_STATIC_PREFETCH,
+    );
+    const policy = resolvePartialAppRoutePrefetch("/posts", null, "prefetch")!;
+    expect(policy.staticPrefetchAttempt).toBe(true);
+    expect(attemptsStaticRequestFirst(policy)).toBe(true);
+  });
+
+  it("goes straight to a runtime prefetch when only the shell is static", async () => {
+    const { attemptsStaticRequestFirst, resolveAutoAppRoutePrefetch, resolvePartialAppRoutePrefetch } =
+      await loadFor(SHOULD_ATTEMPT_STATIC_SHELL);
+    expect(attemptsStaticRequestFirst(resolveAutoAppRoutePrefetch("/posts"))).toBe(true);
+    expect(attemptsStaticRequestFirst(resolvePartialAppRoutePrefetch("/posts", null, "prefetch")!)).toBe(
+      false,
+    );
+  });
+
+  it("sends the App Shell of a tree without ShouldAttemptStaticShell at runtime", async () => {
+    const { attemptsStaticRequestFirst, resolveAutoAppRoutePrefetch } = await loadFor(0);
+    const policy = resolveAutoAppRoutePrefetch("/posts");
+    expect(policy.prefetchesAtRuntime).toBe(true);
+    expect(attemptsStaticRequestFirst(policy)).toBe(false);
+  });
+});

@@ -26,16 +26,20 @@
  * so `require("next/dynamic")` is callable and is its own `.default`. Three
  * entries are written by hand instead, as plain objects without that interop
  * or a default: next/cache.js, next/server.js and next/headers.js. And
- * next/image (dist/shared/lib/image-external) and next/og
- * (dist/server/og/image-response) and next/document (dist/pages/_document)
- * don't run the interop, so their `require()` is the exports object, with
- * `default` as one of its keys.
+ * next/image (dist/shared/lib/image-external) and next/document
+ * (dist/pages/_document) don't run the interop, so their `require()` is the
+ * exports object, with `default` as one of its keys. The compiled entries
+ * without a default (next/navigation, next/constants, next/og, ...) skip the
+ * interop too: their `require()` is the exports object, without `default`.
  *
  * A required entry is rewritten here to a virtual module whose default export
- * is that view, built from the shim's own namespace, so vite-plugin-commonjs's
- * `ns.default || ns` reads it. Its keys are the shim namespace's: the same
- * export set as `import * as ns from "next/xyz"` in that environment, which
- * is what Next.js's two forms agree on. ESM imports are untouched.
+ * is that view, built from the namespace of `next/xyz` itself, the public
+ * facade (shims/next/navigation.ts), so vite-plugin-commonjs's
+ * `ns.default || ns` reads it. Its keys are the facade's: the names
+ * `import * as ns from "next/xyz"` gets in that environment, which is what
+ * Next.js's two forms agree on. ESM imports are untouched. A facade's
+ * default for an entry without one (Turbopack's `module.exports` for an ESM
+ * import) stays out of the view, like the exports object Next.js returns.
  *
  * In the react-server layer, next/form, next/image, next/legacy/image and
  * next/script are "use client" modules in Next.js, and a react-server
@@ -52,35 +56,40 @@ const VIEW_PREFIX = "virtual:next-cjs-view:";
 const RESOLVED_VIEW_PREFIX = `\0${VIEW_PREFIX}`;
 const LITERAL_REQUIRE_RE = /\brequire\s*\(\s*["'`]next\//;
 
-/** The public `next/*` entrypoints that have a CommonJS file in the next package. */
-const NEXT_CJS_ENTRIES = new Set([
-  "app",
-  "cache",
-  "client",
-  "compat/router",
-  "constants",
-  "document",
-  "dynamic",
-  "error",
-  "form",
-  "head",
-  "headers",
-  "image",
-  "legacy/image",
-  "link",
-  "navigation",
-  "offline",
-  "og",
-  "router",
-  "script",
-  "server",
-  "web-vitals",
-]);
+/**
+ * How Next.js shapes `require()` of an entry: `interop` (a default function
+ * or object becomes the module, carrying every export), `exports` (the
+ * compiled exports object, `default` included, with `__esModule`), `named`
+ * (the compiled exports object of a module without a default) or `plain` (a
+ * hand-written object).
+ */
+export type NextCjsViewShape = "interop" | "exports" | "named" | "plain";
 
-/** Entries whose compiled module doesn't run the default-export interop. */
-const NO_INTEROP_ENTRIES = new Set(["cache", "server", "headers", "image", "og", "document"]);
-/** Hand-written entries: no `__esModule` marker either. */
-const HAND_WRITTEN_ENTRIES = new Set(["cache", "server", "headers"]);
+/** The public `next/*` entrypoints that have a CommonJS file in the next package. */
+const NEXT_CJS_VIEW_SHAPES: Readonly<Record<string, NextCjsViewShape>> = {
+  app: "interop",
+  cache: "plain",
+  client: "named",
+  "compat/router": "named",
+  constants: "named",
+  document: "exports",
+  dynamic: "interop",
+  error: "interop",
+  form: "interop",
+  head: "interop",
+  headers: "plain",
+  image: "exports",
+  "legacy/image": "interop",
+  link: "interop",
+  navigation: "named",
+  offline: "named",
+  og: "named",
+  router: "interop",
+  script: "interop",
+  server: "plain",
+  "web-vitals": "named",
+};
+
 /** "use client" entries in Next.js, whose react-server `require()` is an object. */
 const CLIENT_REFERENCE_ENTRIES = new Set(["form", "image", "legacy/image", "script"]);
 
@@ -88,22 +97,12 @@ const CLIENT_REFERENCE_ENTRIES = new Set(["form", "image", "legacy/image", "scri
 export function nextCjsEntryName(specifier: string): string | null {
   if (!specifier.startsWith("next/")) return null;
   const entry = specifier.slice("next/".length).replace(/\.js$/, "");
-  return NEXT_CJS_ENTRIES.has(entry) ? entry : null;
+  return Object.hasOwn(NEXT_CJS_VIEW_SHAPES, entry) ? entry : null;
 }
 
-export type NextCjsViewShape = "interop" | "exports" | "plain";
-
-/**
- * How Next.js shapes `require()` of an entry: `interop` (a default function
- * or object becomes the module, carrying every export), `exports` (the
- * compiled exports object, `default` included, with `__esModule`) or `plain`
- * (a hand-written object).
- */
 export function nextCjsViewShape(entry: string, environmentName: string): NextCjsViewShape {
-  if (HAND_WRITTEN_ENTRIES.has(entry)) return "plain";
-  if (NO_INTEROP_ENTRIES.has(entry)) return "exports";
   if (environmentName === "rsc" && CLIENT_REFERENCE_ENTRIES.has(entry)) return "exports";
-  return "interop";
+  return NEXT_CJS_VIEW_SHAPES[entry] ?? "named";
 }
 
 /** The virtual module that exports `entry`'s CommonJS view as its default. */
@@ -130,7 +129,7 @@ if (
   view = named;
   if (shape !== "plain") {
     Object.defineProperty(view, "__esModule", { value: true });
-    if (hasDefault) view.default = defaultExport;
+    if (shape !== "named" && hasDefault) view.default = defaultExport;
   }
 }
 export default view;
@@ -149,7 +148,7 @@ export function createNextCjsViewsPlugin(
     load(id) {
       if (!id.startsWith(RESOLVED_VIEW_PREFIX)) return;
       const entry = id.slice(RESOLVED_VIEW_PREFIX.length);
-      if (!NEXT_CJS_ENTRIES.has(entry)) return;
+      if (!Object.hasOwn(NEXT_CJS_VIEW_SHAPES, entry)) return;
       return nextCjsViewModule(entry, nextCjsViewShape(entry, this.environment?.name ?? "client"));
     },
     transform: {

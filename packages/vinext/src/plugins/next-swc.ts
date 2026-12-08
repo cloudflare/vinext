@@ -149,6 +149,13 @@ export function nextSwcTransformOptions(options: {
    * Next.js's `getBaseSWCOptions` (build/swc/options.ts:118-139).
    */
   plugins?: Array<[string, unknown]>;
+  /**
+   * Where SWC caches the plugins' compiled Wasm modules, like Next.js's
+   * `jsc.experimental.cacheRoot` (build/swc/options.ts:139), which is
+   * `<distDir>/cache/swc` (build/webpack-config.ts:549). Without it, SWC
+   * writes the cache to `.swc/` in the process's working directory.
+   */
+  pluginsCacheRoot?: string;
 }): Record<string, unknown> {
   const filename = stripViteModuleQuery(options.id);
   const { compilerOptions } = options;
@@ -180,7 +187,12 @@ export function nextSwcTransformOptions(options: {
       // them as `assert`, which Node.js 22 no longer parses; keep `with`.
       experimental: {
         keepImportAttributes: true,
-        ...(options.plugins?.length ? { plugins: options.plugins } : {}),
+        ...(options.plugins?.length
+          ? {
+              plugins: options.plugins,
+              ...(options.pluginsCacheRoot ? { cacheRoot: options.pluginsCacheRoot } : {}),
+            }
+          : {}),
       },
       transform: {
         legacyDecorator: decorators,

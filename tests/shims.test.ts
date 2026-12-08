@@ -35856,7 +35856,7 @@ describe("shim alias map .js variants", () => {
     expect(missing, `Missing .js aliases for: ${missing.join(", ")}`).toEqual([]);
   });
 
-  it("resolves next/error to the react-server shim only in the RSC environment", async () => {
+  it("resolves next/error to the react-server facade only in the RSC environment", async () => {
     const plugins = vinext() as Plugin[];
     const configPlugin = plugins.find((plugin) => plugin.name === "vinext:config");
     if (!configPlugin?.resolveId || typeof configPlugin.resolveId === "function") {
@@ -35871,11 +35871,12 @@ describe("shim alias map .js variants", () => {
     };
     const resolve = viteResolve;
     // resolveId returns Vite-style ids: forward slashes on every platform.
+    // Each resolves to the public facade over the shim (shims/next/navigation.ts).
     const clientShim = toSlash(
-      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/error.tsx"),
+      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/next/error.ts"),
     );
     const reactServerShim = toSlash(
-      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/error.react-server.ts"),
+      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/next/error.react-server.ts"),
     );
 
     await expect(
@@ -35900,9 +35901,9 @@ describe("shim alias map .js variants", () => {
       filter: { id: RegExp };
       handler: (this: { environment?: { name?: string } }, id: string) => string | undefined;
     };
-    // The extensionless resolve.alias target for next/image.
+    // The extensionless resolve.alias target for next/image, its public facade.
     const aliasTarget = toSlash(
-      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/image"),
+      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/next/image"),
     );
 
     expect(hook.filter.id.test(aliasTarget)).toBe(true);
@@ -36066,7 +36067,10 @@ describe("vinext shim package-subpath resolution", () => {
       path.resolve(import.meta.dirname, "../packages/vinext/src/shims/navigation.ts"),
     );
     const expectedReactServerShim = toSlash(
-      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/navigation.react-server.ts"),
+      path.resolve(
+        import.meta.dirname,
+        "../packages/vinext/src/shims/next/navigation.react-server.ts",
+      ),
     );
     const expectedOgShim = toSlash(
       path.resolve(import.meta.dirname, "../packages/vinext/src/shims/og.tsx"),

@@ -251,6 +251,10 @@ describe("App route runtime module graph", () => {
   it.each([
     "@vinext/cloudflare",
     "@vitejs/plugin-rsc/rsc",
+    // An Edge route's after() and revalidatePath must reach the request
+    // context and cache the Node routes use (next-after-app-deploy).
+    "next/cache",
+    "next/server",
     "next/image",
     "react",
     "react/jsx-runtime",

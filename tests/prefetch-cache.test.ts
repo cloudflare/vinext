@@ -4853,7 +4853,8 @@ describe("static-shell prefetch", () => {
   // Ported from Next.js's Partial Prefetching (vercel/next.js#94510): an
   // automatic prefetch of a route that opts in gets the App Shell, and a full
   // one is prefetched like the shell, up to its stage, never with the page's
-  // dynamic data.
+  // dynamic data. A full one goes in Next's two phases (scheduler.ts:
+  // 2672-2686): the App Shell, then the stage.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/segment-cache/scheduler.ts
   it.each([
     [undefined, "prefetch-app-shell"],
@@ -4885,10 +4886,13 @@ describe("static-shell prefetch", () => {
         },
       };
       appRouterInstance.prefetch("/test", kind === undefined ? undefined : ({ kind } as never));
-      await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
-      const headers = fetch.mock.calls[0]?.[1]?.headers as Headers | undefined;
-      expect(headers?.get("X-Vinext-Rsc-Render-Mode")).toBe(renderMode);
-      expect(headers?.get("Next-Router-State-Tree")).toBeNull();
+      const calls = kind === undefined ? 1 : 2;
+      await waitForPrefetchSetup(() => fetch.mock.calls.length === calls);
+      const headersAt = (index: number) =>
+        fetch.mock.calls[index]?.[1]?.headers as Headers | undefined;
+      expect(headersAt(0)?.get("X-Vinext-Rsc-Render-Mode")).toBe("prefetch-app-shell");
+      expect(headersAt(calls - 1)?.get("X-Vinext-Rsc-Render-Mode")).toBe(renderMode);
+      expect(headersAt(calls - 1)?.get("Next-Router-State-Tree")).toBeNull();
     },
   );
 
@@ -4928,14 +4932,17 @@ describe("static-shell prefetch", () => {
       return fetch;
     }
 
+    // `requests` counts the App Shell a deeper prefetch sends first when the
+    // cache doesn't hold it yet.
     async function prefetchAndSettle(
       fetch: ReturnType<typeof vi.fn>,
       kind: "navigation" | undefined,
+      requests = 1,
     ): Promise<string> {
       const calls = fetch.mock.calls.length;
       appRouterInstance.prefetch("/test", kind === undefined ? undefined : ({ kind } as never));
-      await waitForPrefetchSetup(() => fetch.mock.calls.length === calls + 1);
-      const rscUrl = toRscUrlString(fetch.mock.calls[calls]![0]);
+      await waitForPrefetchSetup(() => fetch.mock.calls.length === calls + requests);
+      const rscUrl = toRscUrlString(fetch.mock.calls[calls + requests - 1]![0]);
       const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, null);
       await waitForPrefetchSetup(
         () => getPrefetchCache().get(cacheKey)?.outcome === "cache-seeded",
@@ -4964,11 +4971,11 @@ describe("static-shell prefetch", () => {
         body: "0:navigation",
         shell: "partial",
       }));
-      await prefetchAndSettle(fetch, "navigation");
+      await prefetchAndSettle(fetch, "navigation", 2);
 
       appRouterInstance.prefetch("/test");
       await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
     });
 
     it("keeps a complete App Shell over a deeper prefetch that would be partial", async () => {

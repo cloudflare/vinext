@@ -12,6 +12,10 @@ import {
   SyncIOMode,
 } from "vinext/shims/internal/staged-rendering";
 import { runInSequentialTasks } from "vinext/shims/internal/sequential-tasks";
+import {
+  createStagedPrerenderCacheTasks,
+  waitForStagedCacheReady,
+} from "vinext/shims/internal/staged-prerender-cache-tasks";
 import { isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
 import { markDynamicUsage } from "vinext/shims/internal/headers-state";
 import { runStagedPrerender, trackStreamCompletion } from "./app-page-staged-prerender.js";
@@ -755,7 +759,7 @@ async function writeEmbeddedRuntimePrefetch(
  * cacheLife stale time, else `staleTimes.static`, as its stale time header.
  * They settle when the shell aborts too, so Flight never waits on them.
  */
-function createRuntimePayloadMetadata(
+export function createRuntimePayloadMetadata(
   state: Pick<PprFallbackShellState, "abortController" | "varyParams">,
   peekRequestCacheLife: () => Parameters<typeof resolveClientStaleTimeSeconds>[0],
 ): {
@@ -826,6 +830,9 @@ function createStagedNavigationRender(
   const runtimePrefetch = renderEmbeddedRuntimePrefetch
     ? new TransformStream<Uint8Array, Uint8Array>()
     : null;
+  // Next.js's cacheSignal (app-render.tsx:1028-1055): the render counts its
+  // cache fills, so the runtime prefetch renders from filled caches.
+  const cacheTasks = runtimePrefetch ? createStagedPrerenderCacheTasks() : undefined;
   let resolveStaticStage!: (byteLength: number) => void;
   let resolveShell!: (byteLength: number | null) => void;
   const staticStageByteLength = new Promise<number>((resolve) => {
@@ -843,8 +850,9 @@ function createStagedNavigationRender(
         type: "request",
         stagedRendering: controller,
         stagedFallbackParams: fallbackParamNames.length > 0 ? new Set(fallbackParamNames) : null,
+        cacheTasks,
       };
-      return workUnitAsyncStorage.run(store, () => {
+      const flightStream = workUnitAsyncStorage.run(store, () => {
         return runInSequentialTasks(
           () => {
             controller.advanceStage(RenderStage.ShellStatic);
@@ -869,20 +877,27 @@ function createStagedNavigationRender(
           // (app-render.tsx:1115-1123), so what the static stage scheduled
           // runs before the dynamic stage starts.
           () => {},
-          () => {
-            controller.advanceStage(RenderStage.Dynamic);
-            if (runtimePrefetch && renderEmbeddedRuntimePrefetch) {
-              // Its own render runs in its own work unit, not this staged one.
-              workUnitAsyncStorage.exit(() => {
-                void writeEmbeddedRuntimePrefetch(
-                  runtimePrefetch.writable,
-                  renderEmbeddedRuntimePrefetch,
-                );
-              });
-            }
-          },
+          () => controller.advanceStage(RenderStage.Dynamic),
         );
       });
+      if (runtimePrefetch && renderEmbeddedRuntimePrefetch && cacheTasks) {
+        // As Next.js's startRuntimePrefetchRender (app-render.tsx:1045-1054,
+        // 1127): once the stages ran, at cacheReady. Its own render runs in its
+        // own work unit, not this staged one.
+        void flightStream.then(
+          () =>
+            workUnitAsyncStorage.exit(async () => {
+              await waitForStagedCacheReady(cacheTasks);
+              await writeEmbeddedRuntimePrefetch(
+                runtimePrefetch.writable,
+                renderEmbeddedRuntimePrefetch,
+              );
+            }),
+          // The render failed: the stream closes empty, nothing to cache.
+          () => runtimePrefetch.writable.close().catch(() => {}),
+        );
+      }
+      return flightStream;
     },
   };
 }

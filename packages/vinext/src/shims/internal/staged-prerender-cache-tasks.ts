@@ -8,7 +8,9 @@
  * them, and only work that is still pending once they settled is a hole.
  *
  * The fallback shell counts its own (ppr-fallback-shell.ts,
- * `pendingCacheTasks`); this counts them for a prerender outside one.
+ * `pendingCacheTasks`); this counts them for a prerender outside one, and for
+ * a staged navigation that embeds a runtime prefetch, which starts that
+ * prefetch once the fills settled (`waitForStagedCacheReady`).
  */
 import { workUnitAsyncStorage } from "./work-unit-async-storage.js";
 
@@ -21,11 +23,14 @@ export function createStagedPrerenderCacheTasks(): StagedPrerenderCacheTasks {
   return { pending: 0, settledWaiters: [] };
 }
 
-/** Counts `fn` as a pending cache read of the current staged prerender, if any. */
+/**
+ * Counts `fn` as a pending cache read of the current staged prerender, or of
+ * the staged navigation that counts them, if any.
+ */
 export function trackStagedPrerenderCacheTask<T>(fn: () => Promise<T>): Promise<T> {
   const store = workUnitAsyncStorage.getStore();
   const tasks =
-    store?.type === "prerender" || store?.type === "prerender-runtime"
+    store?.type === "prerender" || store?.type === "prerender-runtime" || store?.type === "request"
       ? store.cacheTasks
       : undefined;
   if (!tasks) return fn();
@@ -53,6 +58,21 @@ export function waitForStagedPrerenderCacheTasks(tasks: StagedPrerenderCacheTask
   return new Promise((resolve) => {
     tasks.settledWaiters.push(resolve);
   });
+}
+
+/**
+ * Next.js's `CacheSignal.cacheReady()` (cache-signal.ts:29-105, v16.4.6): once
+ * no cache read is pending and a task passed with none started, as a settled
+ * read can let the render go on and start more. Like Next.js's, it waits at
+ * least one task even when nothing is pending, so the render's first reads
+ * can start.
+ */
+export async function waitForStagedCacheReady(tasks: StagedPrerenderCacheTasks): Promise<void> {
+  for (;;) {
+    await waitForStagedPrerenderCacheTasks(tasks);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    if (tasks.pending === 0) return;
+  }
 }
 
 function noop(): void {}

@@ -68,6 +68,7 @@ import {
 import { interpolateDynamicRouteHref, resolveDynamicRouteHref } from "./internal/interpolate-as.js";
 import { markAppRouteDetectedOnPrefetch } from "./internal/app-route-detection.js";
 import {
+  attemptsStaticRequestFirst,
   canAutoPrefetchFullAppRoute,
   hasAppRouteInstantConfig,
   hasAppRouteInstantFalse,
@@ -406,7 +407,8 @@ function getLinkPrefetchRouterMode(): LinkPrefetchRouterMode {
  *
  * `owner` is the visible Link behind a viewport prefetch; see
  * `OwnedLinkPrefetch`. `shallowPages` limits a shallow Pages Link's prefetch
- * to the App Router marker: it fetches nothing.
+ * to the App Router marker: it fetches nothing. `onDispatched` hears, once,
+ * the request the prefetch sent or joined, or null when it sent none.
  */
 function prefetchUrl(
   href: string,
@@ -417,6 +419,7 @@ function prefetchUrl(
   owner?: LinkPrefetchInstance,
   shallowPages = false,
   pagesAsHref?: string,
+  onDispatched?: (fetchPromise: Promise<unknown> | null) => void,
 ): void {
   if (typeof window === "undefined") return;
 
@@ -425,7 +428,10 @@ function prefetchUrl(
     basePath: __basePath,
     currentOrigin: window.location.origin,
   });
-  if (prefetchHref == null) return;
+  if (prefetchHref == null) {
+    onDispatched?.(null);
+    return;
+  }
 
   const fullHref = toCanonicalBrowserNavigationHref(
     prefetchHref,
@@ -453,6 +459,7 @@ function prefetchUrl(
     target.pathname === window.location.pathname &&
     target.search === window.location.search
   ) {
+    onDispatched?.(null);
     return;
   }
   if (
@@ -466,6 +473,7 @@ function prefetchUrl(
     // Match Next.js's same-page query+hash behavior: the visible Link does not
     // issue its query RSC request during viewport prefetch. The click remains
     // authoritative and fetches the changed search state before scrolling.
+    onDispatched?.(null);
     return;
   }
 
@@ -478,6 +486,7 @@ function prefetchUrl(
       ? toAppPrefetchDestination(prefetchHref)
       : null;
     const setup = prefetchDestination === null ? null : beginPrefetchSetup(prefetchDestination);
+    let dispatchedFetch: Promise<unknown> | null = null;
     void (async () => {
       if (hasLinkAppNavigationRuntime()) {
         if (isBotUserAgent(window.navigator?.userAgent ?? "")) return;
@@ -579,6 +588,28 @@ function prefetchUrl(
                 interceptionContext,
                 mode === "navigation" ? "navigation" : "prefetch",
               );
+        if (partialPrefetch !== null) {
+          // Next.js prefetches a `<Link prefetch={true}>` to a Partial
+          // Prefetching route in two phases (scheduler.ts:2672-2686): the
+          // Shell phase's App Shell, the one an automatic prefetch of the
+          // route gets (with its own static attempt), then, once that
+          // settled, the Speculative phase's prefetch of this link's stage.
+          const shellFetch = await new Promise<Promise<unknown> | null>((resolve) => {
+            prefetchUrl(
+              href,
+              "auto",
+              priority,
+              pagesRouteHref,
+              locale,
+              owner,
+              shallowPages,
+              pagesAsHref,
+              resolve,
+            );
+          });
+          await shellFetch?.catch(() => {});
+          if (setup?.cancelled) return;
+        }
         if (mode === "navigation") mode = "full";
         // Like Next.js, a route with an `unstable_instant` config ignores a
         // full prefetch: it's prefetched as an automatic one.
@@ -652,7 +683,11 @@ function prefetchUrl(
           headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
           headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
         }
-        applyPrefetchRequestKindHeaders(headers, autoPrefetch.prefetchesAtRuntime === true);
+        // A static attempt goes out as a static request; its runtime
+        // follow-up gets the runtime kind (below).
+        if (!attemptsStaticRequestFirst(autoPrefetch)) {
+          applyPrefetchRequestKindHeaders(headers, autoPrefetch.prefetchesAtRuntime === true);
+        }
         const { additionalRscUrls, rscUrl } = await resolveAppPrefetchRscRequest({
           fullHref,
           headers,
@@ -668,7 +703,9 @@ function prefetchUrl(
           autoPrefetch.dynamicStaleTime !== "full-prefetch" &&
           hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
         ) {
-          joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner, priority);
+          const joined = getPrefetchCache().get(cacheKey)?.fetchPromise;
+          joinOwnedLinkPrefetch(joined, owner, priority);
+          dispatchedFetch = joined ?? null;
           return;
         }
         if (autoPrefetch.cacheForNavigation) {
@@ -818,6 +855,7 @@ function prefetchUrl(
         // with a learning-only result if that page renders dynamically.
         const onReuse = (entry: PrefetchCacheEntry, matchedCacheKey: string) => {
           joinOwnedLinkPrefetch(entry.fetchPromise, owner, priority);
+          dispatchedFetch = entry.fetchPromise;
           if (autoPrefetch.dynamicStaleTime === "full-prefetch") {
             promotePrefetchCacheEntryForNavigation(matchedCacheKey, entry);
           }
@@ -1007,9 +1045,7 @@ function prefetchUrl(
                   });
                 })(),
               )
-            : autoPrefetch.staticShell === true &&
-                autoPrefetch.prefetchStage === "shell" &&
-                autoPrefetch.prefetchesAtRuntime !== true
+            : attemptsStaticRequestFirst(autoPrefetch)
               ? fetchAppShellWithRuntimeFallback(
                   fetchFullRscPayload(APP_PREFETCH_PHASE_SHELL),
                   async () => {
@@ -1034,6 +1070,7 @@ function prefetchUrl(
                 )
               : fetchFullRscPayload();
         trackOwnedLinkPrefetch(owned, fetchPromise);
+        dispatchedFetch = fetchPromise;
         if (
           !__prefetchInlining &&
           mode === "full" &&
@@ -1139,6 +1176,7 @@ function prefetchUrl(
       })
       .finally(() => {
         if (setup !== null) endPrefetchSetup(setup);
+        onDispatched?.(dispatchedFetch);
       });
   };
 

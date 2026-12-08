@@ -11,6 +11,7 @@ import {
   type PreloadModuleOptions,
 } from "react-dom";
 import { Fragment, createElement as createReactElement, use } from "react";
+import * as ReactModule from "react";
 import { createFromReadableStream } from "@vitejs/plugin-rsc/ssr";
 // Resolved per environment: React's Node build on Node and the edge build under
 // workerd/edge-light, matching how Next.js loads `react-dom/server`.
@@ -111,7 +112,7 @@ import {
 import { INLINE_FONT_HREFS_ATTRIBUTE, RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
-import { isSuspenseAboveBodyHole } from "./app-suspense-above-body.js";
+import { isSuspenseAboveBodyHole, isSuspenseBoundedHole } from "./app-suspense-above-body.js";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import { ssrAppRouterInstance } from "./app-ssr-router-instance.js";
@@ -316,6 +317,16 @@ function getErrorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
   return Object.prototype.toString.call(error);
+}
+
+/**
+ * React's owner stack, which only its development build has, as Next.js's
+ * addErrorContext reads it (dynamic-rendering-validation.ts:794-798). Read
+ * through the namespace, since the production build doesn't export it.
+ */
+function captureReactOwnerStack(): string | null {
+  const capture = (ReactModule as { captureOwnerStack?: () => string | null }).captureOwnerStack;
+  return typeof capture === "function" ? capture() : null;
 }
 
 function renderInsertedHtml(element: unknown): string {
@@ -1090,6 +1101,9 @@ export async function handleSsr(
         // Whether a hole the shell's prerender left sits below a Suspense
         // above the body, Next.js's `hasSuspenseAboveBody`.
         let pprSuspenseAboveBody = false;
+        // The stacks of the holes outside every Suspense, which leave the
+        // shell empty unless a Suspense above the body allows it.
+        let pprBlockingHoleStacks: string[] = [];
         const pprShellResume = options?.pprShellResume;
         // A caught document that can't render answers by how it failed. A
         // notFound(), forbidden() or unauthorized() outside the caught
@@ -1153,6 +1167,7 @@ export async function handleSsr(
           ): Promise<ReadableStream<Uint8Array>> => {
             const htmlAbortController = new AbortController();
             pprSuspenseAboveBody = false;
+            pprBlockingHoleStacks = [];
             // Like Next.js's client prerender, sync IO in a Client Component
             // aborts the shell, leaving its boundary to the browser.
             const pendingHtml = runWithClientSyncIOTracking(htmlAbortController, undefined, () =>
@@ -1168,10 +1183,19 @@ export async function handleSsr(
                   if (
                     (htmlAbortController.signal.aborted ||
                       isPprFallbackShellAbortError(renderError)) &&
-                    typeof errorInfo?.componentStack === "string" &&
-                    isSuspenseAboveBodyHole(errorInfo.componentStack)
+                    typeof errorInfo?.componentStack === "string"
                   ) {
-                    pprSuspenseAboveBody = true;
+                    if (isSuspenseAboveBodyHole(errorInfo.componentStack)) {
+                      pprSuspenseAboveBody = true;
+                    } else if (!isSuspenseBoundedHole(errorInfo.componentStack)) {
+                      // A hole outside every Suspense, which dev's shell
+                      // validation reports with its owner stack in dev, else
+                      // its component stack, as Next.js's addErrorContext
+                      // (dynamic-rendering-validation.ts:790-809).
+                      pprBlockingHoleStacks.push(
+                        captureReactOwnerStack() || errorInfo.componentStack,
+                      );
+                    }
                   }
                   return handleRenderError(renderError);
                 },
@@ -1513,6 +1537,9 @@ export async function handleSsr(
                 pprShellPrelude: {
                   postponed: pprPostponed,
                   ...(pprSuspenseAboveBody ? { suspenseAboveBody: true } : {}),
+                  ...(pprBlockingHoleStacks.length > 0
+                    ? { blockingHoleStacks: pprBlockingHoleStacks }
+                    : {}),
                 },
               }
             : {}),

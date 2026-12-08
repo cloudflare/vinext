@@ -152,3 +152,25 @@ describe("createRuntimePrerenderStages", () => {
     expect(text.startsWith("static;")).toBe(true);
   });
 });
+
+describe("createRuntimePrerenderStages finishAccumulating", () => {
+  it("finishes the accumulators in a task after the last stage, like Next.js", async () => {
+    // app-render.tsx:1997-2003: staleTimeIterable.close() and
+    // finishAccumulatingVaryParams run after NavigationRuntime.
+    let stageAtFinish: RenderStage | null = null;
+    const stages = createRuntimePrerenderStages("navigation", null, null, () => {
+      stageAtFinish = stages.controller.currentStage;
+    });
+    const flight = stagedFlight([
+      [null, "static;"],
+      [RenderStage.NavigationRuntime, "navigation;"],
+    ]);
+    await readText(stages.render(flight.renderFlight));
+    for (let tick = 0; tick < 10 && stageAtFinish === null; tick++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+
+    expect(stageAtFinish).toBe(RenderStage.NavigationRuntime);
+  });
+});
+
