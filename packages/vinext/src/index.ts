@@ -508,6 +508,7 @@ import {
   findStrictRouteMatchingErrors,
   STRICT_ROUTE_MATCHING_DEFAULT_WARNING,
 } from "./routing/strict-route-matching-check.js";
+import { reportNextBuildError } from "./build/build-error-report.js";
 import { createPureCssChunkPreloadsPlugin } from "./plugins/pure-css-chunk-preloads.js";
 import { isServerEnvironment } from "./plugins/environment.js";
 import {
@@ -7425,7 +7426,9 @@ export const loadServerActionClient = ${
         );
         if (!error) return;
         warnStrictRouteMatchingDefaultOnce();
-        throw error;
+        // Printed unindented, as `next build` prints it: Vite's CLI indents
+        // the error a plugin throws (build/build-error-report.ts).
+        throw reportNextBuildError(error);
       },
     },
     {

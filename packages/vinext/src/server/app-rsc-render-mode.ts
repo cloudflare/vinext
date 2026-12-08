@@ -68,15 +68,25 @@ export function getStaticShellPrefetchStage(
 /**
  * The `Next-Router-Prefetch` value Next.js's client sends for a request of
  * this render mode's kind, and whether it carries `Next-Router-Segment-Prefetch`
- * (client/components/segment-cache/fetch-strategy): an App Shell is a
- * RuntimeShell request (`3`), a prefetch rendered for the request a PPRRuntime
- * one (`2`), and neither is a per-segment static request. `null` keeps the
- * static prefetch's `1` with the segment header.
+ * (client/components/segment-cache/fetch-strategy): an App Shell rendered for
+ * the request is a RuntimeShell request (`3`), a prefetch rendered for the
+ * request a PPRRuntime one (`2`), and neither is a per-segment static request.
+ * `null` keeps the static prefetch's `1` with the segment header.
+ *
+ * The App Shell is a runtime one only when the route prefetches at runtime
+ * (`appShellRendersAtRuntime`, a segment's `unstable_instant`). Otherwise the
+ * server answers with the stored App Shell, prerendered without the request's
+ * data, which is what Next.js's static App Shell attempt fetches with
+ * per-segment static requests (test/e2e/app-dir/segment-cache/
+ * prefetch-static-shell): labelling it `3` sent a static shell as a runtime one.
  */
-export function getRuntimePrefetchHeaderValue(mode: AppRscRenderMode): "2" | "3" | null {
+export function getRuntimePrefetchHeaderValue(
+  mode: AppRscRenderMode,
+  appShellRendersAtRuntime = false,
+): "2" | "3" | null {
   switch (mode) {
     case APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL:
-      return "3";
+      return appShellRendersAtRuntime ? "3" : null;
     case APP_RSC_RENDER_MODE_PREFETCH_PARTIAL:
     case APP_RSC_RENDER_MODE_PREFETCH_PARTIAL_NAVIGATION:
       return "2";

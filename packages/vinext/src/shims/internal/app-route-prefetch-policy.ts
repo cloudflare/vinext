@@ -75,6 +75,13 @@ export type AppRoutePrefetchPolicy = {
    * prefetch or navigation stage. Unset for the static shell.
    */
   prefetchStage?: "shell" | "prefetch" | "navigation";
+  /**
+   * With `staticShell`, a segment's `unstable_instant` asks for a runtime
+   * prefetch, so the server renders the shell for the request instead of
+   * serving the stored one (`prefetchesAtRuntime` in
+   * server/app-page-static-shell-prefetch.ts).
+   */
+  prefetchesAtRuntime?: true;
 };
 
 function toSameOriginRouteHref(href: string): string | null {
@@ -289,6 +296,7 @@ export function resolveAutoAppRoutePrefetch(
     ...(staticShell && route.partialPrefetching === true
       ? { prefetchStage: "shell" as const }
       : {}),
+    ...(staticShell && route.instant === "runtime" ? { prefetchesAtRuntime: true } : {}),
   };
 }
 

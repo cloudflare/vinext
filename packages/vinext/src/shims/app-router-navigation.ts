@@ -425,11 +425,16 @@ export function createAppPrefetchRequestHeaders(options: {
  * mode (see getRuntimePrefetchHeaderValue): an App Shell or a prefetch
  * rendered for the request isn't a per-segment static one. Call it before the
  * request URL's cache-busting hash, which covers these headers.
+ * `prefetchesAtRuntime` is the prefetch policy's: only then is an App Shell
+ * rendered for the request rather than served from the stored one.
  */
-export function applyPrefetchRequestKindHeaders(headers: Headers): void {
+export function applyPrefetchRequestKindHeaders(
+  headers: Headers,
+  prefetchesAtRuntime = false,
+): void {
   const mode = headers.get(VINEXT_RSC_RENDER_MODE_HEADER);
   if (mode === null || !headers.has(NEXT_ROUTER_PREFETCH_HEADER)) return;
-  const value = getRuntimePrefetchHeaderValue(parseAppRscRenderMode(mode));
+  const value = getRuntimePrefetchHeaderValue(parseAppRscRenderMode(mode), prefetchesAtRuntime);
   if (value === null) return;
   headers.set(NEXT_ROUTER_PREFETCH_HEADER, value);
   headers.delete(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER);
@@ -3098,7 +3103,7 @@ const _appRouter: AppRouterInstance = {
               : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
         );
       }
-      applyPrefetchRequestKindHeaders(headers);
+      applyPrefetchRequestKindHeaders(headers, policy.prefetchesAtRuntime === true);
       const { additionalRscUrls, rscUrl } = await resolveAppPrefetchRscRequest({
         fullHref,
         headers,

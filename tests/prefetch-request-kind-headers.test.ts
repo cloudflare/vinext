@@ -1,10 +1,10 @@
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { applyPrefetchRequestKindHeaders } from "../packages/vinext/src/shims/app-router-navigation.js";
 
 // Next.js's client marks each prefetch by its fetch strategy
 // (client/components/segment-cache): a per-segment static request carries
 // `Next-Router-Segment-Prefetch`, a runtime prefetch `Next-Router-Prefetch: 2`
-// and an App Shell `3`, without the segment header. Next.js's router-act test
+// and an App Shell rendered for the request `3`, without the segment header. Next.js's router-act test
 // helper classifies responses by these headers (test/lib/router-act.ts).
 
 function headersFor(renderMode: string): Headers {
@@ -17,13 +17,31 @@ function headersFor(renderMode: string): Headers {
 
 describe("applyPrefetchRequestKindHeaders", () => {
   it.each([
-    ["prefetch-app-shell", "3"],
     ["prefetch-partial", "2"],
     ["prefetch-partial-navigation", "2"],
   ])("sends a %s prefetch as a runtime request (%s)", (mode, value) => {
     const headers = headersFor(mode);
     applyPrefetchRequestKindHeaders(headers);
     expect(headers.get("next-router-prefetch")).toBe(value);
+    expect(headers.has("next-router-segment-prefetch")).toBe(false);
+  });
+
+  // Ported from Next.js test/e2e/app-dir/segment-cache/prefetch-static-shell
+  // ("prefetches a fully static route with static requests only") and
+  // prefetch-app-shell ("extracts the App Shell from a fully-static prerender
+  // response"): the App Shell a route without a runtime prefetch gets is the
+  // stored, prerendered one, so it arrives in a static per-segment response.
+  it("keeps the stored App Shell's prefetch a static one", () => {
+    const headers = headersFor("prefetch-app-shell");
+    applyPrefetchRequestKindHeaders(headers);
+    expect(headers.get("next-router-prefetch")).toBe("1");
+    expect(headers.get("next-router-segment-prefetch")).toBe("1");
+  });
+
+  it("sends the App Shell of a route that prefetches at runtime as a RuntimeShell request (3)", () => {
+    const headers = headersFor("prefetch-app-shell");
+    applyPrefetchRequestKindHeaders(headers, true);
+    expect(headers.get("next-router-prefetch")).toBe("3");
     expect(headers.has("next-router-segment-prefetch")).toBe(false);
   });
 
@@ -41,5 +59,53 @@ describe("applyPrefetchRequestKindHeaders", () => {
     const headers = new Headers({ "x-vinext-rsc-render-mode": "prefetch-app-shell" });
     applyPrefetchRequestKindHeaders(headers);
     expect(headers.has("next-router-prefetch")).toBe(false);
+  });
+});
+
+// The server renders an App Shell for the request only when a segment's
+// `unstable_instant` asks for a runtime prefetch (`prefetchesAtRuntime` in
+// server/app-page-static-shell-prefetch.ts); every other Partial Prefetching
+// route gets its stored App Shell. The policy says which, so the prefetch is
+// labelled as the request kind the server answers with.
+describe("resolveAutoAppRoutePrefetch prefetchesAtRuntime", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    delete (globalThis as any).window;
+  });
+
+  async function resolveFor(route: Record<string, unknown>) {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    (globalThis as any).window = {
+      location: { origin: "http://localhost", href: "http://localhost/" },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        {
+          canPrefetchLoadingShell: false,
+          isDynamic: true,
+          partialPrefetching: true,
+          patternParts: ["posts", ":id"],
+          ...route,
+        },
+      ],
+    };
+    vi.resetModules();
+    const { resolveAutoAppRoutePrefetch } =
+      await import("../packages/vinext/src/shims/internal/app-route-prefetch-policy.js");
+    return resolveAutoAppRoutePrefetch("/posts/1");
+  }
+
+  it("leaves a Partial Prefetching route's stored App Shell a static prefetch", async () => {
+    const policy = await resolveFor({});
+    expect(policy).toMatchObject({ prefetchStage: "shell", staticShell: true });
+    expect(policy.prefetchesAtRuntime).toBeUndefined();
+  });
+
+  it("marks the App Shell of a route with a runtime unstable_instant as rendered at runtime", async () => {
+    const policy = await resolveFor({ instant: "runtime" });
+    expect(policy).toMatchObject({
+      prefetchStage: "shell",
+      prefetchesAtRuntime: true,
+      staticShell: true,
+    });
   });
 });
