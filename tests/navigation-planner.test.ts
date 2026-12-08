@@ -18,6 +18,7 @@ import {
   type InterceptionSnapshot,
   type RootBoundaryTransition,
 } from "../packages/vinext/src/server/navigation-planner.js";
+import { GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID } from "../packages/vinext/src/server/app-fallback-renderer.js";
 import type {
   GraphVersion,
   RootBoundaryId,
@@ -771,6 +772,47 @@ describe("navigationPlanner root-boundary decisions", () => {
       expect(decision.trace.entries[0]?.fields.nextRootLayoutTreePath).toBe("/(site)");
     },
   );
+
+  // Regression: cloudflare/vinext#4233. A route-miss document rendered by
+  // app/global-not-found replaces the root layout, so a <Link> out of it (or a
+  // navigation into it) loads a new document, as in Next.js 4007b6bce.
+  it.each([
+    ["leaving", GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID, "/"],
+    ["entering", "/", GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID],
+  ])("hard-navigates when %s the global-not-found document", (_label, currentRoot, nextRoot) => {
+    const routeManifest = createTestRouteManifest([
+      { layoutIds: ["layout:/"], pattern: "/", rootBoundaryId: "root-boundary:/" },
+    ]);
+    const currentSnapshot: RouteSnapshot = {
+      ...createRouteSnapshot(currentRoot),
+      displayUrl: currentRoot === "/" ? "https://example.com/" : "https://example.com/missing",
+      layoutIds: currentRoot === "/" ? ["layout:/"] : [],
+      matchedUrl: currentRoot === "/" ? "/" : "/missing",
+      routeId: currentRoot === "/" ? "route:/" : "route:/missing",
+    };
+    const targetSnapshot: RouteSnapshot = {
+      ...createRouteSnapshot(nextRoot),
+      displayUrl: nextRoot === "/" ? "https://example.com/" : "https://example.com/missing",
+      layoutIds: nextRoot === "/" ? ["layout:/"] : [],
+      matchedUrl: nextRoot === "/" ? "/" : "/missing",
+      routeId: nextRoot === "/" ? "route:/" : "route:/missing",
+    };
+
+    for (const manifest of [routeManifest, null]) {
+      const decision = planFlightResponseFromSnapshots({
+        currentSnapshot,
+        routeManifest: manifest,
+        targetSnapshot,
+      });
+
+      expect(decision.kind).toBe("hardNavigate");
+      if (decision.kind !== "hardNavigate") {
+        throw new Error("Expected hardNavigate decision");
+      }
+      expect(decision.reason).toBe("rootBoundaryChanged");
+      expect(decision.url).toBe(targetSnapshot.displayUrl);
+    }
+  });
 
   it("hard-navigates different rendered roots even before the manifest is available", () => {
     const decision = planFlightResponseFromSnapshots({

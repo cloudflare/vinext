@@ -25,6 +25,19 @@ import { runOutsideRequestScopes } from "vinext/shims/internal/als-registry";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 
+/**
+ * The root boundary id of a route-miss document rendered by
+ * `app/global-not-found`. That file replaces the root layout, so its document
+ * shares no root layout with any app route. A distinct, non-null id makes the
+ * browser's rendered-root-layout comparison see leaving (or entering) it as a
+ * root layout change and load a new document. `null` would read as "unknown"
+ * and soft-commit the next route's payload inside global-not-found's own
+ * `<html>`. Next.js counts leaving the `/_not-found` segment as a root layout
+ * change for the same reason (vercel/next.js 4007b6bce,
+ * packages/next/src/client/components/render-tree.ts).
+ */
+export const GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID = "/_global-not-found";
+
 // oxlint-disable-next-line @typescript-eslint/no-explicit-any
 type AppPageComponent = import("react").ComponentType<any>;
 type AppPageModule = Record<string, unknown> & {
@@ -341,6 +354,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
             resolveChildSegments,
             rootForbiddenModule: null,
             rootLayouts: [],
+            rootLayoutTreePath: GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID,
             rootNotFoundModule: null,
             rootUnauthorizedModule: null,
             route: null,
@@ -398,7 +412,13 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         // Next.js' default layout is /_not-found's root layout, at the app
         // root, so navigating to a route group's root layout loads a new
         // document.
-        rootLayoutTreePath: useStandaloneNotFound && !hasAppRootLayout ? "/" : null,
+        // A global-not-found module without a component falls back to the
+        // built-in one, which replaces the root layout the same way.
+        rootLayoutTreePath: useGlobalNotFound
+          ? GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID
+          : useStandaloneNotFound && !hasAppRootLayout
+            ? "/"
+            : null,
         rootNotFoundModule: routeMissRootNotFoundModule,
         rootUnauthorizedModule,
         route: useStandaloneNotFound ? null : route,

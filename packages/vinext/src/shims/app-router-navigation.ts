@@ -2819,6 +2819,7 @@ const _appRouter: AppRouterInstance = {
   },
   refresh(): void {
     if (isServer) return;
+    const runtime = getNavigationRuntime()?.functions;
     // Drop cached RSC payloads for every previously-visited / prefetched route
     // before re-fetching. Next.js's refresh-reducer invalidates the entire
     // segment cache (refresh-reducer.ts → invalidateSegmentCacheEntries), so
@@ -2830,19 +2831,35 @@ const _appRouter: AppRouterInstance = {
     // runs again. vinext's refresh can fan out to slot refreshes once its
     // response arrives, so the visible links prefetch again only after it,
     // or after the navigation that superseded it.
-    getNavigationRuntime()?.functions.clearNavigationCaches?.({ pingVisibleLinks: false });
-    const rscNavigate = getNavigationRuntime()?.functions.navigate;
-    if (hasScheduledAppRouterNavigation() || !rscNavigate) {
-      getNavigationRuntime()?.functions.pingVisibleLinks?.();
+    const clearCaches = () => runtime?.clearNavigationCaches?.({ pingVisibleLinks: false });
+    const rscNavigate = runtime?.navigate;
+    if (!rscNavigate) {
+      clearCaches();
+      runtime?.pingVisibleLinks?.();
       return;
     }
     // Re-fetch the current page's RSC stream
-    const navigate = () => {
-      void rscNavigate(window.location.href, 0, "refresh", undefined, undefined, true).finally(
-        pingVisibleLinksOnceNavigationsSettle,
-      );
+    const refresh = () => {
+      clearCaches();
+      React.startTransition(() => {
+        void rscNavigate(window.location.href, 0, "refresh", undefined, undefined, true).finally(
+          pingVisibleLinksOnceNavigationsSettle,
+        );
+      });
     };
-    React.startTransition(navigate);
+    // Like Next.js's action queue, a refresh does not discard the navigation
+    // in flight, including a push() made earlier in this task. It waits for
+    // that navigation, then refreshes (and invalidates the caches) on the page
+    // the navigation landed on.
+    if (runtime.queueRefresh?.(refresh)) return;
+    // A push() in this task that started no RSC navigation (a hash change or
+    // a document load) leaves nothing to wait for; refetching now would race it.
+    if (hasScheduledAppRouterNavigation()) {
+      clearCaches();
+      runtime.pingVisibleLinks?.();
+      return;
+    }
+    refresh();
   },
   prefetch(href: string, options?: PrefetchOptions): void {
     assertSafeNavigationUrl(href);
@@ -3305,6 +3322,18 @@ export const appRouterInstance = _appRouter;
 // ---------------------------------------------------------------------------
 
 // Listen for popstate on the client
+/**
+ * Publishes the URL a raw history write set. Like Next.js's ACTION_RESTORE,
+ * the App Router root renders a written URL as a transition (#3678), so a
+ * component suspending on the new query keeps the current UI. A state-only
+ * write, or one before the App Router root mounts (or in the Pages Router),
+ * syncs the hooks at once.
+ */
+function commitShallowHistoryWrite(url: string | URL | null | undefined): void {
+  if (url && getNavigationRuntime()?.functions.commitShallowUrlUpdate?.()) return;
+  commitClientNavigationState();
+}
+
 if (!isServer) {
   const state = getClientNavigationState();
   if (state && !state.patchInstalled) {
@@ -3383,7 +3412,7 @@ if (!isServer) {
         // so a navigation still rendering must not commit over it later. Next
         // only restores when a URL is given; a state-only write keeps it.
         if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        commitClientNavigationState();
+        commitShallowHistoryWrite(url);
       }
     };
 
@@ -3419,7 +3448,7 @@ if (!isServer) {
       if (state.suppressUrlNotifyCount === 0) {
         resetStaleLinkStatus();
         if (url) getNavigationRuntime()?.functions.discardPendingNavigation?.();
-        commitClientNavigationState();
+        commitShallowHistoryWrite(url);
       }
     };
   }

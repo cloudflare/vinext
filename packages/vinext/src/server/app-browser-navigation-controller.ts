@@ -162,16 +162,26 @@ type BrowserNavigationPayloadOptions = {
 };
 
 type BrowserNavigationController = {
-  beginNavigation(): number;
+  beginNavigation(options?: { refresh?: boolean }): number;
   getActiveNavigationId(): number;
   hasBrowserRouterState(): boolean;
   getBrowserRouterState(): AppRouterState;
   isCurrentNavigation(navId: number): boolean;
+  /**
+   * Whether no navigation other than a router.refresh() has started since
+   * `navId`. A refresh keeps the scroll position (Next.js's
+   * ScrollBehavior.NoScroll), so it does not end a back/forward navigation's
+   * scroll restore.
+   */
+  isLatestNonRefreshNavigation(navId: number): boolean;
+  /** The refresh `navId` leaves the page it refreshed (it followed a redirect). */
+  markNonRefreshNavigation(navId: number): void;
   performHardNavigation(href: string, mode?: HardNavigationMode): boolean;
   waitForBrowserRouterStateReady(): Promise<void>;
   attachBrowserRouterState(
     setter: Dispatch<AppRouterState | Promise<AppRouterState>>,
     stateRef: BrowserRouterStateRef,
+    committedStateRef?: BrowserRouterStateRef,
   ): () => void;
   beginPendingBrowserRouterState(): PendingBrowserRouterState;
   abandonPendingBrowserRouterState(pending: PendingBrowserRouterState | null | undefined): void;
@@ -208,6 +218,16 @@ type BrowserNavigationController = {
    * navigation would otherwise be lost.
    */
   drainPrePaintEffects(renderId: number): void;
+  /**
+   * Settle every pending navigation commit through the given renderId as a
+   * no-commit, without waiting for NavigationCommitSignal. The signal's layout
+   * effect (and its cleanup) settles them normally, but when a render error
+   * makes the dev recovery boundary replace the subtree before the signal ever
+   * mounts, neither runs: the navigation's promise would hang and its
+   * in-flight accounting would leak, holding back the deferred refreshes of
+   * discarded server actions and every router.refresh() queued behind it.
+   */
+  settleUnmountedNavigationCommits(renderId: number): void;
   beginNavigationRenderCommit(renderId: number): void;
   commitNavigationRender(renderId: number): void;
   clearCommittedNavigationFailureTargets(renderId: number): void;
@@ -351,6 +371,7 @@ export function createAppBrowserNavigationController(
   // and causing hooks to prefer stale snapshot values indefinitely.
   let nextNavigationRenderId = 0;
   let activeNavigationId = 0;
+  let latestNonRefreshNavigationId = 0;
   let pendingUserNavigationId: number | null = null;
   let pendingUserNavigationLane: OperationLane | null = null;
   // Set between a navigation render's insertion and layout effects, while
@@ -383,6 +404,10 @@ export function createAppBrowserNavigationController(
 
   let setBrowserRouterState: Dispatch<AppRouterState | Promise<AppRouterState>> | null = null;
   let browserRouterStateRef: BrowserRouterStateRef | null = null;
+  // The state React last committed. `browserRouterStateRef` is written while
+  // BrowserRoot renders, so it can hold a transition React rendered but never
+  // committed; see discardUncommittedBrowserRouterState().
+  let committedBrowserRouterStateRef: BrowserRouterStateRef | null = null;
   let activePendingBrowserRouterState: PendingBrowserRouterState | null = null;
   let resolveBrowserRouterStateReady: (() => void) | null = null;
   let browserRouterStateReadyPromise: Promise<void> | null = null;
@@ -424,12 +449,36 @@ export function createAppBrowserNavigationController(
     resolveReady?.();
   }
 
-  function beginNavigation(): number {
+  // A navigation that supersedes another must not build on the superseded
+  // one's state unless React committed it. BrowserRoot writes the render-phase
+  // ref during render (child layout effects that navigate need the state of
+  // the commit they run in), so after an approved transition rendered but
+  // suspended on its streaming body, the ref holds that uncommitted state.
+  // Superseding the navigation aborts its stream: building on its elements
+  // committed the aborted stream into the next route, which threw into an
+  // error boundary that cannot reset on the same pathname (#3543). Next.js
+  // marks the superseded action discarded and keeps building on the last
+  // state it applied (app-router-instance.ts, runAction/dispatchAction).
+  function discardUncommittedBrowserRouterState(): void {
+    if (
+      browserRouterStateRef !== null &&
+      committedBrowserRouterStateRef !== null &&
+      browserRouterStateRef.current !== committedBrowserRouterStateRef.current
+    ) {
+      browserRouterStateRef.current = committedBrowserRouterStateRef.current;
+    }
+  }
+
+  function beginNavigation(options?: { refresh?: boolean }): number {
+    discardUncommittedBrowserRouterState();
     // User navigation owns the next visible result. Revoke any HMR payload
     // already suspended on RSC resolution so it cannot commit first and make
     // the still-current navigation look stale by advancing visible state.
     latestHmrUpdateId += 1;
     activeNavigationId += 1;
+    if (!options?.refresh) {
+      latestNonRefreshNavigationId = activeNavigationId;
+    }
     pendingUserNavigationId = activeNavigationId;
     pendingUserNavigationLane = null;
     pendingUserNavigationCommitStarted = false;
@@ -453,6 +502,15 @@ export function createAppBrowserNavigationController(
 
   function isCurrentNavigation(navId: number): boolean {
     return navId === activeNavigationId;
+  }
+
+  function isLatestNonRefreshNavigation(navId: number): boolean {
+    return navId === latestNonRefreshNavigationId;
+  }
+
+  function markNonRefreshNavigation(navId: number): void {
+    // Ids only grow, so this never moves the mark back past a newer navigation.
+    latestNonRefreshNavigationId = Math.max(latestNonRefreshNavigationId, navId);
   }
 
   function beginPendingBrowserRouterState(): PendingBrowserRouterState {
@@ -560,6 +618,7 @@ export function createAppBrowserNavigationController(
     }
 
     activeNavigationId += 1;
+    latestNonRefreshNavigationId = activeNavigationId;
     pendingUserNavigationId = null;
     pendingUserNavigationLane = null;
     // The discarded destination never shows, so neither its hash target nor
@@ -1328,9 +1387,11 @@ export function createAppBrowserNavigationController(
   function attachBrowserRouterState(
     setter: Dispatch<AppRouterState | Promise<AppRouterState>>,
     stateRef: BrowserRouterStateRef,
+    committedStateRef?: BrowserRouterStateRef,
   ): () => void {
     setBrowserRouterState = setter;
     browserRouterStateRef = stateRef;
+    committedBrowserRouterStateRef = committedStateRef ?? null;
     markBrowserRouterStateReady();
 
     return () => {
@@ -1339,6 +1400,7 @@ export function createAppBrowserNavigationController(
       }
       if (browserRouterStateRef === stateRef) {
         browserRouterStateRef = null;
+        committedBrowserRouterStateRef = null;
         browserRouterStateHasCommitted = false;
       }
     };
@@ -1350,6 +1412,8 @@ export function createAppBrowserNavigationController(
     hasBrowserRouterState,
     getBrowserRouterState,
     isCurrentNavigation,
+    isLatestNonRefreshNavigation,
+    markNonRefreshNavigation,
     performHardNavigation,
     waitForBrowserRouterStateReady,
     attachBrowserRouterState,
@@ -1363,6 +1427,8 @@ export function createAppBrowserNavigationController(
     commitSameUrlNavigatePayload,
     hmrReplaceTree,
     drainPrePaintEffects,
+    settleUnmountedNavigationCommits: (renderId: number) =>
+      settleNavigationCommits(renderId, false),
     beginNavigationRenderCommit,
     commitNavigationRender,
     clearCommittedNavigationFailureTargets,

@@ -105,6 +105,12 @@ export type NavigationRuntimeFunctions = {
    */
   notifyLinkNavigationStart?: () => void;
   pingVisibleLinks?: () => void;
+  /**
+   * Queues a router.refresh() behind the App Router navigation in flight, as
+   * Next.js's action queue does. Returns false when no navigation is in flight
+   * and the caller should refresh now.
+   */
+  queueRefresh?: (refresh: () => void) => boolean;
   preparePrefetchResponse?: (response: Response) => Promise<unknown>;
   /**
    * The visited (BFCache) response a full prefetch can be fulfilled from, and
@@ -133,6 +139,13 @@ export type NavigationRuntimeFunctions = {
    * matching Next.js' ACTION_RESTORE.
    */
   discardPendingNavigation?: () => void;
+  /**
+   * Publishes the URL a raw history.pushState/replaceState just wrote to the
+   * App Router hooks as a transition, like Next.js's ACTION_RESTORE, so a
+   * component that suspends on the new query keeps showing the current UI.
+   * Returns false when no App Router root is mounted to render it.
+   */
+  commitShallowUrlUpdate?: () => boolean;
   /**
    * Called before any history.pushState/replaceState so a navigation React is
    * committing writes its URL first, as Next.js does from an insertion effect.
@@ -193,6 +206,8 @@ export function isNavigationRuntimeFunctions(value: unknown): value is Navigatio
     isOptionalRuntimeFunction(Reflect.get(value, "notifyLinkNavigationStart")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "pingVisibleLinks")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "preparePrefetchResponse")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "queueRefresh")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "commitShallowUrlUpdate")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "readVisitedResponseForFullPrefetch")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "claimCurrentHistoryTreeSnapshot")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "commitAppOwnedHistoryStateWrite")) &&

@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import React from "react";
 import ReactDOMServer from "react-dom/server";
-import { createAppFallbackRenderer } from "../packages/vinext/src/server/app-fallback-renderer.js";
+import {
+  createAppFallbackRenderer,
+  GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID,
+} from "../packages/vinext/src/server/app-fallback-renderer.js";
 import type { AppElements } from "../packages/vinext/src/server/app-elements.js";
 import { cookies, headersContextFromRequest } from "../packages/vinext/src/shims/headers.js";
 import {
@@ -927,6 +930,40 @@ describe("app fallback renderer with globalNotFoundModule", () => {
     expect(html).toContain('data-boundary="not-found"');
     expect(html).toContain('lang="en"');
   });
+
+  // Regression: cloudflare/vinext#4233 (vercel/next.js 4007b6bce). The
+  // global-not-found document shares no root layout with app routes, so its
+  // payload must name a root boundary of its own. A null one reads as
+  // "unknown" in the browser, and a <Link> to / soft-committed the root
+  // layout's payload inside global-not-found's <html>.
+  it.each([
+    ["a user global-not-found", globalNotFoundModule],
+    ["the built-in global-not-found", null],
+  ] as const)(
+    "gives the route-miss payload of %s its own root boundary",
+    async (_label, moduleOverride) => {
+      const { renderer } = createRenderer({
+        globalNotFoundEnabled: true,
+        globalNotFoundModule: moduleOverride,
+        rootLayoutModules: [rootLayoutModule],
+        rscRenderer(element) {
+          return createStreamFromMarkup(JSON.stringify(element));
+        },
+      });
+
+      const response = await renderer.renderNotFound(
+        null,
+        true,
+        new Request("https://example.com/does-not-exist"),
+        undefined,
+        undefined,
+        { headers: null, status: null },
+      );
+
+      const payload = JSON.parse((await response?.text()) ?? "{}") as Record<string, unknown>;
+      expect(payload.__rootLayout).toBe(GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID);
+    },
+  );
 
   it("does not use global-not-found for non-404 access fallbacks (403, 401)", async () => {
     // global-not-found only applies to 404. Other HTTP access fallbacks

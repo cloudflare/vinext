@@ -194,6 +194,10 @@ export type ClientNavigationState = {
   hasPendingNavigationUpdate: boolean;
   suppressUrlNotifyCount: number;
   navigationSnapshotActiveCount: number;
+  /** The last shallow URL snapshot created; see createShallowUrlSnapshot(). */
+  shallowUrlSeq: number;
+  /** The last shallow URL snapshot the store caught up with. */
+  publishedShallowUrlSeq: number;
 };
 
 /** @internal */
@@ -262,6 +266,8 @@ export function getClientNavigationState(): ClientNavigationState | null {
     hasPendingNavigationUpdate: false,
     suppressUrlNotifyCount: 0,
     navigationSnapshotActiveCount: 0,
+    shallowUrlSeq: 0,
+    publishedShallowUrlSeq: 0,
   };
 
   return globalState[_CLIENT_NAV_STATE_KEY]!;
@@ -505,6 +511,90 @@ export function getClientNavigationRenderContext(): React.Context<ClientNavigati
   return globalState[_CLIENT_NAV_RENDER_CTX_KEY] ?? null;
 }
 
+/**
+ * The URL a raw `history.pushState`/`replaceState` wrote (shallow routing),
+ * held in React state at the App Router root until the store catches up.
+ *
+ * The hooks read the URL through `useSyncExternalStore`, whose updates React
+ * always renders synchronously, so a component suspending on the new query
+ * fell back to its nearest Suspense fallback and lost its DOM state (focus,
+ * typed input). Next.js applies the shallow URL through ACTION_RESTORE into
+ * router state that React renders as a transition, which keeps the current UI
+ * while the new one suspends (app-router.tsx, the patched pushState and
+ * replaceState). Here the root renders this snapshot in a transition, and only
+ * once that commits does the store sync and notify its subscribers.
+ */
+export type ShallowUrlSnapshot = {
+  pathname: string;
+  search: string;
+  searchParams: ReadonlyURLSearchParams;
+  seq: number;
+};
+
+const _SHALLOW_URL_CTX_KEY = Symbol.for("vinext.appRouterShallowUrlContext");
+type _ShallowUrlCtxGlobal = typeof globalThis & {
+  [_SHALLOW_URL_CTX_KEY]?: React.Context<ShallowUrlSnapshot | null> | null;
+};
+
+/** @internal Provided by the App Router browser root. */
+export function getShallowUrlContext(): React.Context<ShallowUrlSnapshot | null> | null {
+  if (typeof React.createContext !== "function") return null;
+
+  const globalState = globalThis as _ShallowUrlCtxGlobal;
+  if (!globalState[_SHALLOW_URL_CTX_KEY]) {
+    globalState[_SHALLOW_URL_CTX_KEY] = React.createContext<ShallowUrlSnapshot | null>(null);
+  }
+
+  return globalState[_SHALLOW_URL_CTX_KEY] ?? null;
+}
+
+/** @internal Reads the URL a shallow history write just put in the address bar. */
+export function createShallowUrlSnapshot(): ShallowUrlSnapshot {
+  const state = getClientNavigationState();
+  const seq = state ? ++state.shallowUrlSeq : 0;
+  const search = window.location.search;
+  return {
+    pathname: stripBasePath(window.location.pathname, __basePath),
+    search,
+    searchParams:
+      state && state.cachedSearch === search
+        ? state.cachedReadonlySearchParams
+        : new ReadonlyURLSearchParams(search),
+    seq,
+  };
+}
+
+/**
+ * @internal Called once the root committed `snapshot`: syncs the store to the
+ * URL and notifies its subscribers, which now read what the transition showed.
+ */
+export function publishShallowUrlSnapshot(snapshot: ShallowUrlSnapshot): void {
+  const state = getClientNavigationState();
+  if (!state) return;
+  // A later write's transition is still rendering: syncing the store now
+  // would publish that write's URL synchronously. Its own commit publishes it.
+  if (snapshot.seq !== state.shallowUrlSeq) return;
+  state.publishedShallowUrlSeq = snapshot.seq;
+  commitClientNavigationState();
+}
+
+/* oxlint-disable eslint-plugin-react-hooks/rules-of-hooks */
+/** The shallow URL the store hasn't caught up with yet, if any. */
+function usePendingShallowUrlSnapshot(): ShallowUrlSnapshot | null {
+  const ctx = getShallowUrlContext();
+  if (!ctx || typeof React.useContext !== "function") return null;
+  let snapshot: ShallowUrlSnapshot | null;
+  try {
+    snapshot = React.useContext(ctx);
+  } catch {
+    return null;
+  }
+  if (snapshot === null) return null;
+  const state = getClientNavigationState();
+  return state && snapshot.seq > state.publishedShallowUrlSeq ? snapshot : null;
+}
+/* oxlint-enable eslint-plugin-react-hooks/rules-of-hooks */
+
 /* oxlint-disable eslint-plugin-react-hooks/rules-of-hooks */
 /** @internal */
 export function useClientNavigationRenderSnapshot(): ClientNavigationRenderSnapshot | null {
@@ -668,6 +758,7 @@ export function usePathname(): string {
     return pagesCtx ? (pagesCtx.pathname as string) : "/";
   }
   const renderSnapshot = useClientNavigationRenderSnapshot();
+  const shallowUrl = usePendingShallowUrlSnapshot();
   // Client-side: use the hook system for reactivity
   const pathname = React.useSyncExternalStore(subscribeToNavigation, getPathnameSnapshot, () => {
     const ctx = getNavigationContext();
@@ -682,6 +773,7 @@ export function usePathname(): string {
   if (renderSnapshot && (getClientNavigationState()?.navigationSnapshotActiveCount ?? 0) > 0) {
     return renderSnapshot.pathname as string;
   }
+  if (shallowUrl) return shallowUrl.pathname;
   return pathname as string;
 }
 /* oxlint-enable eslint-plugin-react-hooks/rules-of-hooks */
@@ -726,6 +818,7 @@ export function useSearchParams(): ReadonlyURLSearchParams {
     return getServerSearchParamsSnapshot();
   }
   const renderSnapshot = useClientNavigationRenderSnapshot();
+  const shallowUrl = usePendingShallowUrlSnapshot();
   const searchParams = React.useSyncExternalStore(
     subscribeToNavigation,
     getSearchParamsSnapshot,
@@ -734,6 +827,7 @@ export function useSearchParams(): ReadonlyURLSearchParams {
   if (renderSnapshot && (getClientNavigationState()?.navigationSnapshotActiveCount ?? 0) > 0) {
     return renderSnapshot.searchParams;
   }
+  if (shallowUrl) return shallowUrl.searchParams;
   return searchParams;
 }
 /* oxlint-enable eslint-plugin-react-hooks/rules-of-hooks */
