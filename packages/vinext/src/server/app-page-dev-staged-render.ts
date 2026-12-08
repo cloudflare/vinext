@@ -35,7 +35,16 @@ import {
   workUnitAsyncStorage,
   type RequestStore,
 } from "vinext/shims/internal/work-unit-async-storage";
+import {
+  runInWorkStoreScope,
+  runWithWorkStoreRoute,
+} from "vinext/shims/internal/work-store-scope";
 import { runStagesSettlingOutput, type StageStep } from "./app-runtime-prerender-stages.js";
+import type { AppSsrRenderResult } from "./app-page-stream.js";
+import type {
+  DevShellValidationRender,
+  DevShellValidationStage,
+} from "./app-page-dev-shell-validation.js";
 
 export type DevStagedDocumentRender = {
   /**
@@ -156,6 +165,62 @@ export function createDevStagedDocumentRender(
       return Promise.race([responseStream, stages.then(() => responseStream)]);
     },
   };
+}
+
+/**
+ * Prerender a stage's shell from the request's Flight chunks, as Next.js's
+ * `validateStaticShellAtStage`: the HTML render runs as the prerender of a
+ * fallback shell under a `prerender` work unit, so its Client Components
+ * render under `prerender-client` (an `io()` there hangs, sync IO aborts it),
+ * and it stops at the end of the stage's chunks, leaving holes where later
+ * stages wrote. No Server Component runs again.
+ */
+export async function renderDevShellStage(options: {
+  stage: DevShellValidationStage;
+  chunks: AccumulatedStreamChunks;
+  route: string;
+  /**
+   * Render the document from `rscStream` as a fallback shell's prerender.
+   * `isServerPartial` tells it the payload holds holes of its own.
+   */
+  renderHtml: (
+    rscStream: ReadableStream<Uint8Array>,
+    isServerPartial: boolean,
+  ) => Promise<AppSsrRenderResult>;
+}): Promise<DevShellValidationRender> {
+  const stageChunks = options.chunks[options.stage];
+  const allChunks = options.chunks[RenderStage.Dynamic];
+  const isServerPartial = stageChunks.length < allChunks.length;
+  const replay = createStageReplayStream(stageChunks, allChunks);
+  const renderController = new AbortController();
+  try {
+    const result = await runInWorkStoreScope(() =>
+      runWithWorkStoreRoute(options.route, () =>
+        workUnitAsyncStorage.run(
+          { type: "prerender", renderSignal: renderController.signal, route: options.route },
+          () => options.renderHtml(replay.stream, isServerPartial),
+        ),
+      ),
+    );
+    const html = await new Response(result.htmlStream).text();
+    // Loaded here, as app-page-render.ts loads it, to keep it out of the
+    // request path.
+    const { hasAppPprFallbackShellPrelude } = await import("./app-ppr-fallback-shell.js");
+    const prelude = result.pprShellPrelude;
+    return {
+      prelude: hasAppPprFallbackShellPrelude(html) ? "full" : "empty",
+      holes: prelude?.holes ?? [],
+      syncIOError: prelude?.syncIOError ?? null,
+      isServerPartial,
+    };
+  } catch {
+    // Like Next.js's catch around the client prerender: a root that threw
+    // still reports what the holes showed, which here is nothing more.
+    return { prelude: "errored", holes: [], syncIOError: null, isServerPartial };
+  } finally {
+    renderController.abort();
+    replay.release();
+  }
 }
 
 /**

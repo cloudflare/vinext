@@ -27,6 +27,11 @@ export function runWithClientSyncIOTracking<T>(
   controller: AbortController,
   signal: AbortSignal | undefined,
   render: (signal: AbortSignal | undefined) => T,
+  /**
+   * Gets the error of the sync IO that aborted the render, which dev's shell
+   * validation reports as Next.js's `syncDynamicErrorWithStack`.
+   */
+  onSyncIO?: (error: Error) => void,
 ): T {
   const outerStore = workUnitAsyncStorage.getStore();
   if (outerStore?.type !== "prerender") return render(signal);
@@ -38,6 +43,7 @@ export function runWithClientSyncIOTracking<T>(
       renderSignal,
       route: outerStore.route,
       controller,
+      ...(onSyncIO ? { onSyncIO } : {}),
     },
     () => render(renderSignal),
   );

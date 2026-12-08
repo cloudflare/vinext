@@ -18,8 +18,10 @@
  * The patch is installed on first use (Next.js installs it when its server
  * starts), through `process.getBuiltinModule`, so nothing is imported where
  * the runtime isn't Node.js. Next.js's debug logging and its
- * `ImmediateTracker` (used by its dev validation, which vinext doesn't port)
- * are left out.
+ * `ImmediateTracker` are left out: the tracker only feeds
+ * `CacheSignal.cacheReady()` in Next.js's restart-on-cache-miss renders,
+ * and vinext's stage runner waits on its cache tasks instead
+ * (runStagesSettlingOutput).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 

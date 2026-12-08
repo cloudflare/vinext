@@ -1,8 +1,11 @@
-// What Next.js's build reads off the loaded `_app` and `_error` modules
-// (build/utils.ts:1211-1242 `hasCustomGetInitialProps`, called from
-// build/index.ts:2377-2387, 2422-2429 and 2922-2924), read the same way from
-// the modules the built Pages server loaded.
+// What Next.js's build reads off the loaded page, `_app` and `_error` modules
+// (build/utils.ts:1039-1104 `isPageStatic` and 1211-1242
+// `hasCustomGetInitialProps`, called from build/index.ts:2377-2387, 2422-2429
+// and 2922-2924), read the same way from the modules the built Pages server
+// loaded, and the prerender and report that classify pages by it.
 import fs from "node:fs";
+import { createServer, type Server } from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 import App from "../packages/vinext/src/shims/app.js";
@@ -14,7 +17,14 @@ import {
   type PagesPageExports,
 } from "../packages/vinext/src/server/pages-build-info.js";
 import { handleAppPrerenderEndpoint } from "../packages/vinext/src/server/app-prerender-endpoints.js";
-import { VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
+  VINEXT_PRERENDER_REWRITTEN_HEADER,
+} from "../packages/vinext/src/server/headers.js";
+import { prerenderPages } from "../packages/vinext/src/build/prerender.js";
+import { pagesRouter } from "../packages/vinext/src/routing/pages-router.js";
+import { resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
 import { readBuiltPagesBuildInfo } from "../packages/vinext/src/build/run-prerender.js";
 import {
   classifyPagesRoute,
@@ -368,5 +378,158 @@ describe("classifyPagesRouteFromBuild", () => {
     expect(
       classifyPagesRouteFromBuild("/project/pages/api/items.ts", exportsOf({ getStaticProps: true })),
     ).toEqual({ type: "api" });
+  });
+});
+
+// `next build` prerenders only static pages and pages with getStaticProps
+// (build/utils.ts:1092-1095, build/index.ts:2838-2844 and 3079-3082); its
+// static export renders every page (build/index.ts writeFullyStaticExport).
+describe("prerenderPages and getInitialProps", () => {
+  const none: PagesPageExports = {
+    getInitialProps: false,
+    getStaticProps: false,
+    getStaticPaths: false,
+    getServerSideProps: false,
+  };
+
+  async function prerenderWith(options: {
+    files: Record<string, string>;
+    /** The Pages server's answer; `null` refuses, so the source is read. */
+    buildInfo: {
+      customAppGetInitialProps: boolean;
+      nonStaticErrorPage: boolean;
+      pages: Record<string, PagesPageExports>;
+    } | null;
+    mode: "default" | "export";
+  }) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-prerender-gip-"));
+    const pagesDir = path.join(root, "pages");
+    for (const [name, code] of Object.entries(options.files)) {
+      fs.mkdirSync(path.dirname(path.join(pagesDir, name)), { recursive: true });
+      fs.writeFileSync(path.join(pagesDir, name), code);
+    }
+    const requested: string[] = [];
+    const server: Server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (url.pathname === VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH) {
+        if (options.buildInfo === null) {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(options.buildInfo));
+        return;
+      }
+      requested.push(url.pathname);
+      res.setHeader(VINEXT_PRERENDER_REWRITTEN_HEADER, "0");
+      res.setHeader("Content-Type", "text/html");
+      if (url.pathname === VINEXT_PRERENDER_NOT_FOUND_PATH) res.statusCode = 404;
+      res.end(`<html>${url.pathname}</html>`);
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        if (address && typeof address === "object") resolve(address.port);
+      });
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await prerenderPages({
+        mode: options.mode,
+        routes: await pagesRouter(pagesDir),
+        apiRoutes: [],
+        pagesDir,
+        outDir: path.join(root, "out"),
+        config: await resolveNextConfig(options.mode === "export" ? { output: "export" } : {}),
+        _prodServer: { port },
+        _prerenderSecret: "test-secret",
+      });
+      const statusOf = (route: string) => result.routes.find((entry) => entry.route === route);
+      return { requested: requested.sort(), statusOf };
+    } finally {
+      warn.mockRestore();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  const PAGE = "export default function Page() { return null; }\n";
+  const SSG = `${PAGE}export function getStaticProps() { return { props: {} }; }\n`;
+
+  it("leaves a page whose built component has getInitialProps out of the prerender", async () => {
+    // The source shows no getInitialProps: only the built module has it.
+    const { requested, statusOf } = await prerenderWith({
+      files: { "index.tsx": PAGE, "gip.tsx": PAGE, "ssg.tsx": SSG },
+      buildInfo: {
+        customAppGetInitialProps: false,
+        nonStaticErrorPage: false,
+        pages: {
+          "/": none,
+          "/gip": { ...none, getInitialProps: true },
+          "/ssg": { ...none, getStaticProps: true },
+        },
+      },
+      mode: "default",
+    });
+    expect(statusOf("/gip")).toMatchObject({ status: "skipped", reason: "ssr" });
+    expect(statusOf("/")).toMatchObject({ status: "rendered" });
+    expect(statusOf("/ssg")).toMatchObject({ status: "rendered" });
+    expect(requested).toEqual(["/", "/ssg"]);
+  });
+
+  it("leaves every page without getStaticProps, and the 404 page, out under an _app with getInitialProps", async () => {
+    const { requested, statusOf } = await prerenderWith({
+      files: { "_app.tsx": PAGE, "404.tsx": PAGE, "index.tsx": PAGE, "ssg.tsx": SSG },
+      buildInfo: {
+        customAppGetInitialProps: true,
+        nonStaticErrorPage: false,
+        pages: { "/": none, "/404": none, "/ssg": { ...none, getStaticProps: true } },
+      },
+      mode: "default",
+    });
+    expect(statusOf("/")).toMatchObject({ status: "skipped", reason: "ssr" });
+    expect(statusOf("/ssg")).toMatchObject({ status: "rendered" });
+    expect(statusOf("/404")).toBeUndefined();
+    expect(requested).toEqual(["/ssg"]);
+  });
+
+  it("leaves the 404 page out when a non-static _error renders it", async () => {
+    const { requested } = await prerenderWith({
+      files: { "_error.tsx": PAGE, "index.tsx": PAGE },
+      buildInfo: { customAppGetInitialProps: false, nonStaticErrorPage: true, pages: { "/": none } },
+      mode: "default",
+    });
+    expect(requested).toEqual(["/"]);
+  });
+
+  it("renders getInitialProps pages and the 404 page in a static export", async () => {
+    const { requested, statusOf } = await prerenderWith({
+      files: { "_app.tsx": PAGE, "404.tsx": PAGE, "index.tsx": PAGE, "gip.tsx": PAGE },
+      buildInfo: {
+        customAppGetInitialProps: true,
+        nonStaticErrorPage: false,
+        pages: { "/": none, "/404": none, "/gip": { ...none, getInitialProps: true } },
+      },
+      mode: "export",
+    });
+    expect(statusOf("/")).toMatchObject({ status: "rendered" });
+    expect(statusOf("/gip")).toMatchObject({ status: "rendered" });
+    expect(requested).toEqual(["/", VINEXT_PRERENDER_NOT_FOUND_PATH, "/gip"].sort());
+  });
+
+  it("reads getInitialProps from the source when the server can't answer", async () => {
+    const { requested, statusOf } = await prerenderWith({
+      files: {
+        "index.tsx": PAGE,
+        "gip.tsx":
+          "function Page() { return null; }\nPage.getInitialProps = async () => ({});\nexport default Page;\n",
+      },
+      buildInfo: null,
+      mode: "default",
+    });
+    expect(statusOf("/gip")).toMatchObject({ status: "skipped", reason: "ssr" });
+    expect(requested).toEqual(["/"]);
   });
 });

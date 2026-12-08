@@ -295,6 +295,15 @@ type RenderAppPageLifecycleOptionsBase = {
    */
   stagesNavigation?: boolean;
   /**
+   * `next dev`'s static shell validation of this document: it renders in
+   * stages, and `onReplay` gets what replays its Flight output into a stage's
+   * shell (server/app-page-dev-staged-render.ts), once the response started.
+   */
+  devShellValidation?: {
+    partialPrefetching: boolean;
+    onReplay: (replay: AppPageDevShellReplay) => void;
+  };
+  /**
    * The params of a staged navigation that resolve after its static stage:
    * those the build left to the route's fallback shell for this path.
    */
