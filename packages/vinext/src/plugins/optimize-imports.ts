@@ -19,8 +19,22 @@ import MagicString from "magic-string";
 import type { ResolvedNextConfig } from "../config/next-config.js";
 import { collectBindingNames, getAstName, parseProgram } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
+import { hasNextJsCondition } from "../utils/next-js-condition.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { VIRTUAL_MODULE_ID_RE } from "../utils/virtual-module.js";
+
+/**
+ * Prefix of the private ids the transform emits for bare sub-package sources
+ * (`import * as Slot from "@radix-ui/react-slot"` reached through "radix-ui").
+ * Each id carries its barrel entry and original source, so resolveId resolves
+ * it from the barrel (pnpm only links sub-packages next to the barrel) without
+ * redirecting the plain specifier for every importer. A global redirect also
+ * captured plugin-rsc's bare-package probes of the same specifier, which then
+ * re-entered plugin-rsc and never converged (cloudflare/vinext#3483). The
+ * leading NUL keeps these ids out of those probes and out of dep scanning.
+ */
+const OPTIMIZED_IMPORT_PREFIX = "\0vinext:optimized-import:";
+const OPTIMIZED_IMPORT_RE = /^\0vinext:optimized-import:/;
 
 /**
  * Read a file's contents, returning null on any error.
@@ -64,24 +78,11 @@ type BarrelExportEntry = {
 
 type BarrelExportMap = Map<string, BarrelExportEntry>;
 
-/** Caches used by the optimize-imports plugin, scoped to a plugin instance. */
-type BarrelCaches = {
-  /** Barrel export maps keyed by resolved entry file path. */
-  exportMapCache: Map<string, BarrelExportMap>;
-  /**
-   * Maps sub-package specifiers to the barrel entry path they were derived from,
-   * keyed by environment name ("rsc" | "ssr") so that divergent RSC/SSR barrel
-   * entries don't cross-contaminate each other's sub-package origin mappings.
-   * Using a per-environment map is consistent with entryPathCache, which is
-   * already environment-keyed via the "rsc:"/"ssr:" prefix on its cache keys.
-   */
-  subpkgOrigin: Map<string, Map<string, string>>;
-};
-
 // Vite doesn't publicly type `this.environment` on plugin hooks yet.
-// This cast type is used consistently across resolveId and transform handlers
-// so that when Vite adds proper typing it can be removed in one place.
-type PluginCtx = { environment?: { name?: string } };
+// This cast type is used in the transform handler so that when Vite adds proper typing it can be removed in one place.
+type PluginCtx = {
+  environment?: { name?: string; config?: { resolve: { conditions?: readonly string[] } } };
+};
 
 /**
  * Packages whose barrel imports are automatically optimized.
@@ -273,6 +274,11 @@ function resolveExportsValue(value: ExportsValue, preferReactServer: boolean): s
   return null;
 }
 
+/** The root export of a package.json `exports` field, which may omit the "." key. */
+export function getRootExport(exports: Record<string, ExportsValue>): ExportsValue | undefined {
+  return Object.keys(exports).some((key) => key.startsWith(".")) ? exports["."] : exports;
+}
+
 /**
  * Result of resolving a package, including the directory and parsed package.json.
  * Used internally by resolvePackageInfo.
@@ -335,12 +341,14 @@ async function resolvePackageInfo(
  * Resolve a package name to its ESM entry file path.
  * Checks `exports["."]` → `module` → `main`, then falls back to require.resolve.
  * Pass `preferReactServer: true` in the RSC environment to make the "react-server"
- * export condition active when resolving the barrel entry.
+ * export condition active when resolving the barrel entry. With `skipNextJs`,
+ * packages with a "next-js" export condition resolve to null.
  */
 async function resolvePackageEntry(
   packageName: string,
   projectRoot: string,
   preferReactServer: boolean,
+  skipNextJs: boolean,
 ): Promise<string | null> {
   try {
     const info = await resolvePackageInfo(packageName, projectRoot);
@@ -352,6 +360,8 @@ async function resolvePackageEntry(
       // "./Button" or "./*" are intentionally ignored — this function resolves
       // the barrel entry point, not individual sub-module paths.
       const dotExport = pkgJson.exports["."];
+      // Vite resolves their imports with the environment's own conditions.
+      if (skipNextJs && hasNextJsCondition(getRootExport(pkgJson.exports))) return null;
       if (dotExport) {
         const entryPath = resolveExportsValue(dotExport, preferReactServer);
         if (entryPath) {
@@ -724,10 +734,8 @@ export function createOptimizeImportsPlugin(
   getNextConfig: () => ResolvedNextConfig | undefined,
   getRoot: () => string,
 ): Plugin {
-  const barrelCaches: BarrelCaches = {
-    exportMapCache: new Map<string, BarrelExportMap>(),
-    subpkgOrigin: new Map<string, Map<string, string>>(),
-  };
+  /** Barrel export maps keyed by resolved entry file path. */
+  const exportMapCache = new Map<string, BarrelExportMap>();
   // Cache resolved entry paths — resolvePackageEntry does require.resolve, file I/O,
   // and dir-walking on every call; caching avoids repeating that work for each
   // file that imports from the same barrel package.
@@ -735,13 +743,6 @@ export function createOptimizeImportsPlugin(
   let optimizedPackages: Set<string> = new Set();
   let hasOptimizedImportSource: (code: string) => boolean = () => false;
   let hasOptimizedRscImportSource: (code: string) => boolean = () => false;
-  // Tracks barrel entries whose sub-package origins have already been registered,
-  // so repeated imports of the same barrel (across many files) don't redundantly
-  // iterate the full export map. Keys are `${envKey}:${barrelEntry}` so that RSC
-  // and SSR each maintain their own registration — if both environments share the
-  // same barrel entry path, RSC registering first must not prevent SSR from
-  // running its own inner loop and populating its own subpkgOrigin map.
-  const registeredBarrels = new Set<string>();
 
   // `satisfies Plugin` gives a structural type-check at the object literal in addition
   // to the `: Plugin` return type annotation on the function, catching hook name typos
@@ -765,31 +766,28 @@ export function createOptimizeImportsPlugin(
         SUBPATH_OPTIMIZE_PACKAGES,
       );
       // Clear all caches across rebuilds so stale data doesn't linger.
-      // exportMapCache and subpkgOrigin hold barrel AST analysis and sub-package
-      // origin mappings which may change if a dependency is updated mid-dev.
+      // exportMapCache holds barrel AST analysis, which may change if a
+      // dependency is updated mid-dev.
       entryPathCache.clear();
-      barrelCaches.exportMapCache.clear();
-      barrelCaches.subpkgOrigin.clear();
-      registeredBarrels.clear();
+      exportMapCache.clear();
     },
 
-    async resolveId(source) {
-      // Only apply on server environments (RSC/SSR). The client uses Vite's
-      // dep optimizer which handles barrel CJS→ESM conversion correctly.
-      if ((this as PluginCtx).environment?.name === "client") return;
-      // Resolve sub-package specifiers that were introduced by barrel optimization.
-      // In pnpm strict mode, sub-packages like @radix-ui/react-slot are only
-      // resolvable from the barrel package's location, not from user code.
-      // Use Vite's own resolver (not createRequire) so it picks the ESM entry.
-      // subpkgOrigin is keyed like the transform below, which registers every
-      // specifier it emits in its own environment's map. The other environment's
-      // map may hold specifiers this one never emits, such as packages behind a
-      // "use client" boundary in RSC.
-      const envKey = (this as PluginCtx).environment?.name === "rsc" ? "rsc" : "ssr";
-      const barrelEntry = barrelCaches.subpkgOrigin.get(envKey)?.get(source);
-      if (!barrelEntry) return;
-      const resolved = await this.resolve(source, barrelEntry, { skipSelf: true });
-      return resolved ?? undefined;
+    resolveId: {
+      // Only the private ids emitted by the transform below. Plain specifiers
+      // are never redirected: the app's own direct import of a sub-package must
+      // resolve from the app, and other plugins' probes from their importer.
+      filter: { id: OPTIMIZED_IMPORT_RE },
+      async handler(id, _importer, options) {
+        const [barrelEntry, source] = JSON.parse(id.slice(OPTIMIZED_IMPORT_PREFIX.length)) as [
+          string,
+          string,
+        ];
+        // In pnpm strict mode, sub-packages like @radix-ui/react-slot are only
+        // resolvable from the barrel package's location, not from user code.
+        // Vite's resolver applies this environment's conditions. The whole
+        // result (virtual ids, externals, meta) is returned as-is.
+        return this.resolve(source, barrelEntry, { ...options, skipSelf: true });
+      },
     },
 
     transform: {
@@ -859,18 +857,25 @@ export function createOptimizeImportsPlugin(
             barrelEntry = await resolveFileId(this, importSource, id);
             if (barrelEntry) barrelEntry = barrelEntry.replace(/\?.*$/, "");
           } else {
-            const cacheKey = `${preferReactServer ? "rsc" : "ssr"}:${importSource}`;
+            // With Cache Components, environments that resolve "next-js" leave
+            // imports of packages that use it to Vite, which picks the build
+            // (cloudflare/vinext#4302).
+            const skipNextJs =
+              getNextConfig()?.cacheComponents === true &&
+              env?.config?.resolve.conditions?.includes("next-js") === true;
+            const cacheKey = `${preferReactServer ? "rsc" : "ssr"}:${skipNextJs ? "next-js:" : ""}${importSource}`;
             barrelEntry = entryPathCache.get(cacheKey);
             if (barrelEntry === undefined) {
-              barrelEntry = await resolvePackageEntry(importSource, root, preferReactServer);
+              barrelEntry = await resolvePackageEntry(
+                importSource,
+                root,
+                preferReactServer,
+                skipNextJs,
+              );
               entryPathCache.set(cacheKey, barrelEntry ?? null);
             }
           }
-          const exportMap = await buildBarrelExportMap(
-            barrelEntry,
-            readFileSafe,
-            barrelCaches.exportMapCache,
-          );
+          const exportMap = await buildBarrelExportMap(barrelEntry, readFileSafe, exportMapCache);
           if (!exportMap || !barrelEntry) continue;
           // The module to import a name from in this environment, stopping at
           // the module that this environment replaces with references.
@@ -879,42 +884,6 @@ export function createOptimizeImportsPlugin(
             const boundary = preferReactServer ? entry?.rscBoundary : entry?.ssrBoundary;
             return boundary ? { source: boundary, isNamespace: false, originalName: name } : entry;
           };
-
-          // Register sub-package sources so resolveId can find them from
-          // the barrel's context (needed for pnpm strict hoisting).
-          // Only bare specifiers (npm packages) need this — absolute paths are
-          // already fully resolved and don't require context-aware resolution.
-          // Gate with registeredBarrels so files that all import from the same
-          // barrel don't each re-iterate the full export map.
-          // subpkgOrigin is keyed by environment ("rsc"/"ssr") so that divergent
-          // barrel entries (e.g. react-server vs import condition) stay isolated.
-          // registeredBarrels is likewise keyed by `${envKey}:${barrelEntry}` so
-          // that RSC and SSR each get their own registration — if both environments
-          // share the same barrel entry path (common when the package has no
-          // react-server export condition), RSC registers first, but SSR must still
-          // run the inner loop so it populates its own subpkgOrigin map.
-          const envKey = preferReactServer ? "rsc" : "ssr";
-          const registeredKey = `${envKey}:${barrelEntry}`;
-          // Subpath imports emit already-resolved ids for package sources below.
-          if (!isSubpath && !registeredBarrels.has(registeredKey)) {
-            registeredBarrels.add(registeredKey);
-            let envOriginMap = barrelCaches.subpkgOrigin.get(envKey);
-            if (!envOriginMap) {
-              envOriginMap = new Map<string, string>();
-              barrelCaches.subpkgOrigin.set(envKey, envOriginMap);
-            }
-            for (const name of exportMap.keys()) {
-              // Only the sources this environment can emit, so a package behind
-              // a boundary isn't registered.
-              const source = getEntry(name)!.source;
-              if (!source.startsWith("/") && !source.startsWith(".") && !envOriginMap.has(source)) {
-                // First barrel to register this specifier (within this environment) wins.
-                // Sub-package specifiers are keyed per environment so that RSC and SSR
-                // barrel entries don't cross-contaminate each other's resolution context.
-                envOriginMap.set(source, barrelEntry);
-              }
-            }
-          }
 
           // Check if ALL specifiers can be resolved. If any can't, leave the import unchanged.
           const specifiers: Array<{ local: string; imported: string }> = [];
@@ -1013,14 +982,16 @@ export function createOptimizeImportsPlugin(
           for (const { local, imported } of specifiers) {
             const entry = getEntry(imported);
             if (!entry) continue;
-            // Sources in the export map are already absolute paths (for file references)
-            // or bare package specifiers — no further resolution needed.
-            // TODO: barrel sources without extensions (e.g. `"./chunk"`) produce
-            // extensionless absolute paths (e.g. `/node_modules/lodash-es/chunk`).
-            // Vite's resolver handles extension resolution on these paths, so this
-            // works in practice, but a future improvement would be to resolve the
-            // extension here (or verify via the barrel AST that the file exists).
-            const resolvedSource = resolvedPackageSources.get(entry.source) ?? entry.source;
+            // Sources in the export map are absolute paths (for file references)
+            // or bare package specifiers. Extensionless absolute paths (e.g.
+            // `/node_modules/lodash-es/chunk`) are left to Vite's resolver.
+            // Bare specifiers of a root barrel become private ids bound to the
+            // barrel; subpath barrels already resolved theirs above.
+            let resolvedSource = resolvedPackageSources.get(entry.source) ?? entry.source;
+            if (!path.isAbsolute(resolvedSource) && !resolvedSource.startsWith(".")) {
+              resolvedSource =
+                OPTIMIZED_IMPORT_PREFIX + JSON.stringify([barrelEntry, resolvedSource]);
+            }
             // Key on both resolved source and isNamespace: a named import and a
             // namespace import from the same sub-module must produce separate
             // import statements.

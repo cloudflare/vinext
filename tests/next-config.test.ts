@@ -2953,6 +2953,8 @@ describe("detectNextIntlConfig", () => {
       allowedRevalidateHeaderKeys: [],
       optimizePackageImports: [],
       transpilePackages: [],
+      externalDir: false,
+      forceSwcTransforms: false,
       turbopackTranspilePackages: ["geist"],
       inlineCss: false,
       nextScriptWorkers: false,

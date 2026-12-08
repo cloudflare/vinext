@@ -497,7 +497,12 @@ const LIBRARY_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "@clerk/nextjs": {
     status: "supported",
     detail:
-      "clerkMiddleware, auth()/auth.protect in Server Components, ClerkProvider and client hooks work",
+      // cloudflare/vinext#4221: @vitejs/plugin-rsc keeps Clerk out of the server
+      // dep optimizer and doesn't lower the bare require() calls in its ESM
+      // build, so they reach the dev module runner. Fixed upstream in
+      // vitejs/vite-plugin-react#1591; drop this note once vinext's
+      // @vitejs/plugin-rsc includes it.
+      "clerkMiddleware, auth()/auth.protect in Server Components, ClerkProvider and client hooks work; in `vite dev` the server fails with `require is not defined` until @vitejs/plugin-rsc lowers require() in ESM dependencies (vitejs/vite-plugin-react#1591), builds are unaffected",
   },
   "@auth/nextjs": {
     status: "unsupported",

@@ -16,7 +16,9 @@ import type {
 import {
   createIdResolver,
   createLogger,
+  defaultClientConditions,
   defaultExternalConditions,
+  defaultServerConditions,
   esmExternalRequirePlugin,
   isRunnableDevEnvironment,
   transformWithOxc,
@@ -334,6 +336,7 @@ import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
+import { createServerUrlAssetsPlugin } from "./plugins/server-url-assets.js";
 import { createOgHarfbuzzPlugin } from "./plugins/og-harfbuzz.js";
 import { createUseCacheCallablePlugin } from "./plugins/use-cache-callable.js";
 import { generateRouteTypes } from "./typegen.js";
@@ -460,6 +463,8 @@ import {
 } from "./plugins/require-condition-resolution.js";
 import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-dynamic-import.js";
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
+import { createJsonImportAttributesPlugin } from "./plugins/json-import-attributes.js";
+import { createBabelConfigPlugin } from "./plugins/babel-config.js";
 import {
   consumerEnvironmentConditionFilter,
   getTypeofWindowReplacement,
@@ -3492,6 +3497,19 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // Compile MDX to JSX before @vitejs/plugin-react handles the generated
     // component and injects Fast Refresh registration in dev.
     mdxProxyPlugin,
+    // Next.js compiles project files with the project's Babel config when
+    // one exists. This runs before vinext:jsx-in-js and vite:oxc, which can't
+    // parse syntax such as Flow (cloudflare/vinext#1506).
+    createBabelConfigPlugin(() => ({
+      forceSwcTransforms: nextConfig?.forceSwcTransforms ?? false,
+      includeExternalDirs:
+        (nextConfig?.externalDir ?? false) || (nextConfig?.transpilePackages.length ?? 0) > 0,
+      serverTarget: hasCloudflarePlugin ? "webworker" : "node",
+      transpilePackages: [
+        ...(nextConfig?.turbopackTranspilePackages ?? []),
+        ...(nextConfig?.optimizePackageImports ?? []),
+      ],
+    })),
     // React Fast Refresh + JSX transform for client components.
     reactPluginPromise,
     // Next.js inlines `process.env.NEXT_RUNTIME` with webpack's DefinePlugin,
@@ -3687,6 +3705,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // Workers and Nitro need a self-contained server bundle. Their runtime
       // builds intentionally keep package code inside the graph.
       isEnabled: () => !hasCloudflarePlugin && !hasNitroPlugin,
+      isCacheComponents: () => nextConfig?.cacheComponents === true,
     }),
     // Resolve `data:text/css[+module],...` imports into virtual CSS files so
     // Vite's CSS pipeline (LightningCSS, CSS modules) processes them instead
@@ -7293,6 +7312,69 @@ export const loadServerActionClient = ${
       },
     },
     {
+      // cloudflare/vinext#4302. With Cache Components, Next.js resolves the
+      // `next-js` export condition in its server and browser bundles
+      // (webpack-config.ts `conditionNames`; next-core next_server/context.rs
+      // and next_client/context.rs `custom_conditions`), so packages such as
+      // next-sanity ship builds that call Next.js APIs like `cacheTag()`.
+      name: "vinext:next-js-condition",
+      enforce: "post",
+
+      // Runs after every other plugin's environment config, so it extends the
+      // conditions they set and only seeds Vite's defaults when none are set.
+      configEnvironment: {
+        order: "post",
+        handler(name, config, env) {
+          if (
+            !nextConfig?.cacheComponents ||
+            (name !== "rsc" && name !== "ssr" && name !== "client")
+          ) {
+            return null;
+          }
+          const optimizerResolve = config.optimizeDeps?.rolldownOptions?.resolve;
+          const consumer = config.consumer ?? (name === "client" ? "client" : "server");
+          const conditions =
+            config.resolve?.conditions ??
+            (consumer === "client" || env.isSsrTargetWebworker
+              ? defaultClientConditions
+              : defaultServerConditions);
+          config.resolve ??= {};
+          config.resolve.conditions = conditions.includes("next-js")
+            ? [...conditions]
+            : [...conditions, "next-js"];
+          // The dependency optimizer resolves package-internal imports such as
+          // `#imports` with Rolldown's own conditions, so a pre-bundled package
+          // would otherwise mix its `next-js` entry with generic internals.
+          if (optimizerResolve?.conditionNames) {
+            if (!optimizerResolve.conditionNames.includes("next-js")) {
+              optimizerResolve.conditionNames = [...optimizerResolve.conditionNames, "next-js"];
+            }
+          } else {
+            // Without a list, Rolldown also matches `module`, except on the
+            // `neutral` platform. A list keeps only the platform's condition and
+            // `import`, `require` and `default`, so seed it with `module`. Vite
+            // copies the deprecated `esbuildOptions` conditions and platform here
+            // only while they are unset, so keep them when an app sets them.
+            const platform =
+              config.optimizeDeps?.rolldownOptions?.platform ??
+              config.optimizeDeps?.esbuildOptions?.platform;
+            const conditionNames =
+              config.optimizeDeps?.esbuildOptions?.conditions ??
+              (platform === "neutral" ? [] : ["module"]);
+            config.optimizeDeps ??= {};
+            config.optimizeDeps.rolldownOptions ??= {};
+            config.optimizeDeps.rolldownOptions.resolve ??= {};
+            config.optimizeDeps.rolldownOptions.resolve.conditionNames = conditionNames.includes(
+              "next-js",
+            )
+              ? [...conditionNames]
+              : [...conditionNames, "next-js"];
+          }
+          return null;
+        },
+      },
+    },
+    {
       // Strict App Router route matching fails the build on an invalid route
       // structure, as Next.js's entry discovery does (build/entries.ts), with
       // the opt-out warning while strict matching is the default.
@@ -10135,6 +10217,18 @@ export const loadServerActionClient = ${
     createOgInlineFetchAssetsPlugin(),
     // Dedupe/copy @vercel/og binary WASM assets in the RSC output — see src/plugins/og-assets.ts
     createOgAssetsPlugin(),
+    // Register server-side `new URL("./asset", import.meta.url)` files so `fetch()`
+    // can load them on Node and Workers — see src/plugins/server-url-assets.ts
+    // (cloudflare/vinext#1824). Runs after the `pre` OG inliner, which keeps
+    // inlining the exact `fetch(...).then((r) => r.arrayBuffer())` /
+    // `readFileSync(...)` shapes.
+    createServerUrlAssetsPlugin({
+      isAppRouterOnly: () => hasAppDir && !hasPagesDir,
+      async getRscManager(config) {
+        const rscPluginModule = await rscPluginModulePromise;
+        return rscPluginModule?.getPluginApi(config)?.manager;
+      },
+    }),
     // Collect SSR/RSC bundle externals and write dist/server/vinext-externals.json.
     // Used by emitStandaloneOutput to determine which packages to copy into
     // standalone/node_modules/ — uses the bundler's own import graph instead of
@@ -10888,6 +10982,9 @@ export const loadServerActionClient = ${
     // Handle `import x from '*.wasm?module'` — see
     // src/plugins/wasm-module-import.ts. Fixes #1351.
     createWasmModuleImportPlugin(),
+    // `with { type: "json" }` on extensionless targets — see
+    // src/plugins/json-import-attributes.ts (cloudflare/vinext#3757).
+    createJsonImportAttributesPlugin(),
     createOgHarfbuzzPlugin(),
     {
       // @vercel/og WASM patch — universal (workerd + Node.js)

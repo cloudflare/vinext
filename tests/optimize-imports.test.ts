@@ -13,10 +13,12 @@ import {
   createOptimizedImportSourceMatcher,
   createOptimizeImportsPlugin,
   DEFAULT_OPTIMIZE_PACKAGES,
+  getRootExport,
   SUBPATH_OPTIMIZE_PACKAGES,
 } from "../packages/vinext/src/plugins/optimize-imports.js";
-import type { Plugin } from "vite-plus";
+import { parseAst, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
+import { hasNextJsCondition } from "../packages/vinext/src/utils/next-js-condition.js";
 import { toSlash } from "pathslash";
 
 // ── Helpers ───────────────────────────────────────────────────
@@ -25,6 +27,14 @@ import { toSlash } from "pathslash";
 
 function unwrapHook(hook: any): ((...args: any[]) => any) | undefined {
   return typeof hook === "function" ? hook : hook?.handler;
+}
+
+/**
+ * The source literal the transform emits for a bare sub-package reached
+ * through `barrel`: a private id bound to the barrel (cloudflare/vinext#3483).
+ */
+function optimizedImportId(barrel: string, source: string): string {
+  return JSON.stringify("\0vinext:optimized-import:" + JSON.stringify([barrel, source]));
 }
 
 let testId = 0;
@@ -703,8 +713,13 @@ describe("vinext:optimize-imports transform", () => {
     const code = `import { Slot, Dialog } from "lucide-react";\nconst x = Slot;`;
     const result = await call(code, "/app/component.tsx");
     expect(result).not.toBeNull();
-    expect(result!.code).toContain(`import * as Slot from "@radix-ui/react-slot"`);
-    expect(result!.code).toContain(`import * as Dialog from "@radix-ui/react-dialog"`);
+    const barrel = path.posix.join(tmpDir, "node_modules", "lucide-react", "index.js");
+    expect(result!.code).toContain(
+      `import * as Slot from ${optimizedImportId(barrel, "@radix-ui/react-slot")}`,
+    );
+    expect(result!.code).toContain(
+      `import * as Dialog from ${optimizedImportId(barrel, "@radix-ui/react-dialog")}`,
+    );
     expect(result!.code).not.toContain(`from "lucide-react"`);
   });
 
@@ -843,7 +858,7 @@ describe("vinext:optimize-imports transform", () => {
     );
   });
 
-  it("only registers the packages this environment imports for resolveId", async () => {
+  it("emits only the sub-packages this environment imports", async () => {
     tmpDir = toSlash(
       fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
     );
@@ -869,18 +884,96 @@ describe("vinext:optimize-imports transform", () => {
     const buildStartHook = unwrapHook((plugin as any).buildStart);
     if (buildStartHook) await buildStartHook.call(plugin);
     const transform = unwrapHook(plugin.transform)!;
-    const resolveId = unwrapHook(plugin.resolveId)!;
-    const rsc = { ...plugin, environment: { name: "rsc" }, resolve: vi.fn() };
-    const ssr = { ...plugin, environment: { name: "ssr" }, resolve: vi.fn() };
+    const barrel = path.posix.join(tmpDir, "node_modules", "antd", "index.js");
 
-    // SSR imports Slot from @radix-ui/react-slot, but RSC imports it from the
-    // "use client" entry, whichever environment transforms first.
-    for (const context of [ssr, rsc]) {
-      await (transform as any).call(context, `import { Slot } from "antd";`, "/app/page.tsx");
-      await (resolveId as any).call(context, "@radix-ui/react-slot", "/app/other.tsx");
+    // SSR imports Slot from @radix-ui/react-slot through the barrel, but RSC
+    // imports it from the "use client" entry.
+    const ssr = await (transform as any).call(
+      { ...plugin, environment: { name: "ssr" } },
+      `import { Slot } from "antd";`,
+      "/app/page.tsx",
+    );
+    expect(ssr.code).toContain(
+      `import { Slot } from ${optimizedImportId(barrel, "@radix-ui/react-slot")}`,
+    );
+    const rsc = await (transform as any).call(
+      { ...plugin, environment: { name: "rsc" } },
+      `import { Slot } from "antd";`,
+      "/app/page.tsx",
+    );
+    expect(rsc.code).toContain(`import { Slot } from ${JSON.stringify(barrel)}`);
+  });
+
+  // cloudflare/vinext#3483: resolveId used to redirect every resolution of a
+  // sub-package specifier the transform had emitted, whatever the importer.
+  // plugin-rsc's own probes of that specifier then re-entered plugin-rsc and
+  // the production client-reference scan never converged, and the app's own
+  // direct import of the sub-package resolved the barrel's copy.
+  it("never intercepts plain sub-package specifiers", async () => {
+    await setupTransform("radix-ui", `export * as Slot from "@radix-ui/react-slot";`);
+    const plugin = createOptimizeImportsPlugin(
+      () => undefined,
+      () => tmpDir,
+    ) as Plugin;
+    await unwrapHook((plugin as any).buildStart)!.call(plugin);
+    const transform = unwrapHook(plugin.transform)!;
+    const resolveId = plugin.resolveId as { filter: { id: RegExp }; handler: unknown };
+    for (const name of ["rsc", "ssr"]) {
+      await (transform as any).call(
+        { environment: { name } },
+        `import { Slot } from "radix-ui";`,
+        "/app/page.tsx",
+      );
     }
-    expect(ssr.resolve).toHaveBeenCalledOnce();
-    expect(rsc.resolve).not.toHaveBeenCalled();
+    expect(resolveId.filter.id.test("@radix-ui/react-slot")).toBe(false);
+    expect(resolveId.filter.id.test("radix-ui")).toBe(false);
+  });
+
+  it.each([
+    {
+      id: "/resolved/slot.js",
+      meta: { owner: "custom-plugin" },
+      moduleSideEffects: "no-treeshake",
+    },
+    { id: "\0virtual-slot" },
+    { id: "@radix-ui/react-slot", external: true },
+  ])("resolves the private id from its barrel and keeps the result (%j)", async (resolved) => {
+    await setupTransform("radix-ui", `export * as Slot from "@radix-ui/react-slot";`);
+    const plugin = createOptimizeImportsPlugin(
+      () => undefined,
+      () => tmpDir,
+    ) as Plugin;
+    await unwrapHook((plugin as any).buildStart)!.call(plugin);
+    const transform = unwrapHook(plugin.transform)!;
+    const resolveId = unwrapHook(plugin.resolveId)!;
+    const barrel = path.posix.join(tmpDir, "node_modules", "radix-ui", "index.js");
+    for (const name of ["rsc", "ssr"]) {
+      const result = await (transform as any).call(
+        { environment: { name } },
+        `import { Slot } from "radix-ui";\nimport { Direct } from "@radix-ui/react-slot";`,
+        "/app/page.tsx",
+      );
+      const declaration = parseAst(result.code).body[0];
+      if (declaration.type !== "ImportDeclaration") throw new Error("Expected import");
+      const source = declaration.source.value as string;
+      expect(source).toMatch(/^\0vinext:optimized-import:/);
+      // The app's own import of the sub-package is left to resolve from the app.
+      expect(result.code).toContain(`import { Direct } from "@radix-ui/react-slot"`);
+      const resolve = vi.fn(async () => resolved);
+      const options = { custom: { otherPlugin: true }, isEntry: false };
+      expect(
+        await (resolveId as any).call(
+          { environment: { name }, resolve },
+          source,
+          "/app/page.tsx",
+          options,
+        ),
+      ).toBe(resolved);
+      expect(resolve).toHaveBeenCalledWith("@radix-ui/react-slot", barrel, {
+        ...options,
+        skipSelf: true,
+      });
+    }
   });
 
   it('stops at "use server" modules in SSR', async () => {
@@ -1063,61 +1156,6 @@ describe("vinext:optimize-imports transform", () => {
     expect(result!.code).not.toContain(`from "./`);
   });
 
-  it("populates subpkgOrigin independently for RSC and SSR when they share the same barrel entry", async () => {
-    // Regression test: registeredBarrels used to be keyed only by barrelEntry (not envKey:barrelEntry).
-    // When RSC and SSR share the same barrel entry path (common — most packages have no react-server
-    // export condition), RSC would register the barrel first, and SSR would skip the inner loop
-    // entirely, leaving the SSR subpkgOrigin map empty. Subsequent resolveId calls from SSR would
-    // fall through to the cross-env fallback instead of hitting SSR's own map.
-    // After the fix, each environment maintains its own registeredBarrels key so both RSC and SSR
-    // independently populate their own subpkgOrigin maps.
-    tmpDir = toSlash(
-      fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-test-"))),
-    );
-    fs.writeFileSync(
-      path.join(tmpDir, "package.json"),
-      JSON.stringify({ name: "test-app", type: "module" }),
-    );
-    // Use a package with no react-server condition so RSC and SSR resolve the same entry.
-    const pkgDir = path.join(tmpDir, "node_modules", "lucide-react");
-    fs.mkdirSync(pkgDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(pkgDir, "package.json"),
-      JSON.stringify({
-        name: "lucide-react",
-        type: "module",
-        main: "./index.js",
-      }),
-    );
-    // Barrel exports a named re-export from a scoped sub-package.
-    fs.writeFileSync(path.join(pkgDir, "index.js"), `export { Slot } from "@radix-ui/react-slot";`);
-
-    const plugin = createOptimizeImportsPlugin(
-      () => undefined,
-      () => tmpDir,
-    ) as Plugin;
-    const buildStartHook = unwrapHook((plugin as any).buildStart);
-    if (buildStartHook) await buildStartHook.call(plugin);
-    const transform = unwrapHook(plugin.transform)!;
-
-    const rscCall = async (code: string, id: string) =>
-      await (transform as any).call({ ...plugin, environment: { name: "rsc" } }, code, id);
-    const ssrCall = async (code: string, id: string) =>
-      await (transform as any).call({ ...plugin, environment: { name: "ssr" } }, code, id);
-
-    // RSC processes the barrel first — this registers `rsc:<barrelEntry>`.
-    const rscResult = await rscCall(`import { Slot } from "lucide-react";`, "/app/page.tsx");
-    expect(rscResult).not.toBeNull();
-    expect(rscResult!.code).toContain(`from "@radix-ui/react-slot"`);
-
-    // SSR processes the same barrel next — with the bug it would skip the inner loop
-    // (barrelEntry already in registeredBarrels) and leave its subpkgOrigin map empty.
-    // With the fix it registers `ssr:<barrelEntry>` and populates its own map.
-    const ssrResult = await ssrCall(`import { Slot } from "lucide-react";`, "/app/layout.tsx");
-    expect(ssrResult).not.toBeNull();
-    expect(ssrResult!.code).toContain(`from "@radix-ui/react-slot"`);
-  });
-
   it("prefers react-server export condition in RSC but not in SSR", async () => {
     // Simulates a package (like react-dom) that exposes different barrel entries
     // under "react-server" vs "import" export conditions.
@@ -1184,6 +1222,26 @@ describe("vinext:optimize-imports transform", () => {
     expect(ssrResultKnown).not.toBeNull();
     expect(ssrResultKnown!.code).not.toContain(`from "antd"`);
     expect(ssrResultKnown!.code).toContain("btn");
+  });
+});
+
+describe("hasNextJsCondition", () => {
+  it.each<{ exports: Parameters<typeof hasNextJsCondition>[0]; expected: boolean }>([
+    { exports: "./index.js", expected: false },
+    { exports: { import: "./index.mjs", default: "./index.js" }, expected: false },
+    { exports: { "next-js": "./next.js", default: "./index.js" }, expected: true },
+    { exports: { node: { "next-js": "./node-next.js", default: "./node.js" } }, expected: true },
+  ])("detects next-js in $exports", ({ exports, expected }) => {
+    expect(hasNextJsCondition(exports)).toBe(expected);
+  });
+});
+
+describe("getRootExport", () => {
+  it("reads the root export with or without the . key", () => {
+    expect(getRootExport({ ".": "./index.js", "./a": "./a.js" })).toBe("./index.js");
+    expect(getRootExport({ "./a": "./a.js" })).toBeUndefined();
+    const conditions = { "next-js": "./next.js", default: "./index.js" };
+    expect(getRootExport(conditions)).toBe(conditions);
   });
 });
 

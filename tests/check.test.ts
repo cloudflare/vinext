@@ -1105,6 +1105,8 @@ describe("checkLibraries", () => {
     expect(items).toHaveLength(1);
     expect(items[0].status).toBe("supported");
     expect(items[0].detail).toContain("clerkMiddleware");
+    // cloudflare/vinext#4221: dev needs the plugin-rsc require() lowering.
+    expect(items[0].detail).toContain("vitejs/vite-plugin-react#1591");
   });
 
   it("reports next-intl as supported and names the experimental option that doesn't work", () => {
