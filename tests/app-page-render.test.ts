@@ -842,7 +842,9 @@ describe("app page render lifecycle", () => {
     // Next.js's countShellAndStaticStageBytes (app-render.tsx:1101-1106): the
     // shell is what ShellStatic wrote, the static stage what Static closed on.
     // Sync IO in a static stage ends it, so what follows is dynamic
-    // (sync-io.ts, getSyncIOMode app-render.tsx:5472-5479).
+    // (sync-io.ts, getSyncIOMode app-render.tsx:5472-5479). A stage's bytes
+    // flushed a task later still count in it, as Next.js's Node Flight flushes
+    // them inside the stage's task (app-render.tsx:1997-2000).
     const renderStaged = async (withSyncIO: boolean) => {
       const common = createCommonOptions();
       const { element, gate } = createGatedElements(["layout:/"]);
@@ -876,6 +878,9 @@ describe("app page render lifecycle", () => {
               controller.enqueue(encode("shell"));
               await stages.waitForStage(RenderStage.Static);
               if (withSyncIO) Date.now();
+              // vinext's Flight (its edge build) flushes on setTimeout(0),
+              // after the stage's task: the stage waits for it to go quiet.
+              await new Promise((resolve) => setTimeout(resolve, 0));
               controller.enqueue(encode(cachedFill ? "static" : "miss"));
               await stages.waitForStage(RenderStage.Dynamic);
               controller.enqueue(encode("dynamic"));

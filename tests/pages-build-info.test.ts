@@ -4,7 +4,7 @@
 // the modules the built Pages server loaded.
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 import App from "../packages/vinext/src/shims/app.js";
 import ErrorComponent from "../packages/vinext/src/shims/error.js";
 import {
@@ -19,6 +19,18 @@ import { definesOwnGetInitialProps, printBuildReport } from "../packages/vinext/
 import { buildPagesFixture } from "./helpers.js";
 
 const ALIAS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-app-gip-alias");
+
+// The report's lines are compared without ANSI colors (utils/picocolors.ts
+// reads NO_COLOR when report.ts loads).
+const previousNoColor = vi.hoisted(() => {
+  const previous = process.env.NO_COLOR;
+  process.env.NO_COLOR = "1";
+  return previous;
+});
+afterAll(() => {
+  if (previousNoColor === undefined) delete process.env.NO_COLOR;
+  else process.env.NO_COLOR = previousNoColor;
+});
 
 describe("hasCustomGetInitialProps", () => {
   it("is false for next/app and next/error themselves", () => {

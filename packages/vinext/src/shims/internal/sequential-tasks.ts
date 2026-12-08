@@ -116,7 +116,7 @@ function createSingleTaskTimerGroup(delayMs: number): (callback: () => void) => 
 
 /**
  * Schedules timers (`setTimeout(cb, delayMs)`) that run in the same timers
- * phase of the event loop.
+ * phase of the event loop, or, outside Node, in one task (see above).
  */
 export function createAtomicTimerGroup(
   delayMs = 0,

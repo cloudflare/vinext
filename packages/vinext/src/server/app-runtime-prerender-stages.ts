@@ -173,7 +173,7 @@ export function runStagesAfterCacheFills(
   });
 }
 
-type StageStep = {
+export type StageStep = {
   run: () => void;
   /**
    * Whether the step runs after an unexpected abort. Next.js skips every step
@@ -214,7 +214,7 @@ function nextTask(): Promise<void> {
  * Once `signal` aborts, only `runsAfterAbort` steps run and nothing waits;
  * once `waitSignal` does, nothing waits. A step that throws rejects the run.
  */
-async function runStagesSettlingOutput(
+export async function runStagesSettlingOutput(
   steps: StageStep[],
   options: {
     cacheTasks: RuntimePrerenderCacheTasks | null;

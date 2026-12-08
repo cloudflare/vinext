@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 import { Suspense, createElement } from "react";
-import { runInSequentialTasks } from "../packages/vinext/src/shims/internal/sequential-tasks.js";
+import {
+  runInSequentialTasks,
+  runInSequentialTasksWithMode,
+} from "../packages/vinext/src/shims/internal/sequential-tasks.js";
 import { makeHangingPromise } from "../packages/vinext/src/shims/internal/make-hanging-promise.js";
 import {
   installAbortedPrerenderRejectionFilter,
@@ -75,6 +78,49 @@ describe("runInSequentialTasks", () => {
   it("rejects and skips the remaining tasks when one throws", async () => {
     const ran: string[] = [];
     const result = runInSequentialTasks(
+      () => ran.push("first"),
+      () => {
+        throw new Error("stage failed");
+      },
+      () => ran.push("third"),
+    );
+    await expect(result).rejects.toThrow("stage failed");
+    await nextTask();
+    expect(ran).toEqual(["first"]);
+  });
+
+  // workerd fires one timer per event-loop turn (timer-queue.c++
+  // armNextTimeout), so I/O could land between two stage timers. The
+  // single-task group used outside Node runs every stage in one task.
+  it("runs a single-task group's stages in one task, with I/O landing after the group", async () => {
+    const order: string[] = [];
+    const result = runInSequentialTasksWithMode(
+      "single-task",
+      () => {
+        order.push("first");
+        // Stands in for an I/O completion: a macrotask queued by a stage.
+        setTimeout(() => order.push("io"), 0);
+        setImmediate(() => order.push("immediate"));
+        // A cascade of promise hops a stage releases settles before the next.
+        let chain = Promise.resolve();
+        for (let hop = 0; hop < 50; hop++) chain = chain.then(() => {});
+        void chain.then(() => order.push("first cascade"));
+        return "value";
+      },
+      () => order.push("second"),
+      () => order.push("third"),
+    );
+    await expect(result).resolves.toBe("value");
+    expect(order).toEqual(["first", "first cascade", "second", "third"]);
+    await nextTask();
+    await nextTask();
+    expect(order.slice(4).sort()).toEqual(["immediate", "io"]);
+  });
+
+  it("stops a single-task group's remaining stages when one throws", async () => {
+    const ran: string[] = [];
+    const result = runInSequentialTasksWithMode(
+      "single-task",
       () => ran.push("first"),
       () => {
         throw new Error("stage failed");

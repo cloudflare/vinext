@@ -49,7 +49,7 @@ import { resolveStaticStaleTimeSeconds } from "./app-page-cache.js";
 import {
   createRuntimePrerenderStages,
   getRuntimePrerenderMode,
-  runStagesAfterCacheFills,
+  runStagesSettlingOutput,
 } from "./app-runtime-prerender-stages.js";
 import { getAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { hasDigest } from "./app-rsc-errors.js";
@@ -835,7 +835,7 @@ function createStagedNavigationRender(
     : null;
   // The render's cache fills. Next.js's request render reads its caches from
   // the resume data cache within a stage's task; vinext's can take tasks, so a
-  // stage waits for them, as the staged prerenders do (runStagesAfterCacheFills),
+  // stage waits for them, as the runtime prefetch does (runStagesSettlingOutput),
   // and a fill counts in the stage that started it. The embedded runtime
   // prefetch also starts once they settled, as Next.js's cacheSignal
   // (app-render.tsx:1028-1055).
@@ -866,41 +866,61 @@ function createStagedNavigationRender(
       const responseStream = new Promise<ReadableStream<Uint8Array>>((resolve) => {
         resolveResponseStream = resolve;
       });
-      const stages = workUnitAsyncStorage.run(store, () => {
-        return runStagesAfterCacheFills(
+      // Flight's bytes as they come out, so a stage ends once Flight went
+      // quiet: vinext's Flight (its edge build) pings and flushes on
+      // setTimeout(0), after the stage's task, where Next.js's Node Flight
+      // flushes on setImmediate drained inside it (app-render.tsx:1997-2000).
+      let bytesWritten = 0;
+      const neverAborted = new AbortController().signal;
+      const stages = workUnitAsyncStorage.run(store, () =>
+        runStagesSettlingOutput(
           [
-          () => {
-            controller.advanceStage(RenderStage.ShellStatic);
-            const [forResponse, countedStream] = renderFlight().tee();
-            resolveResponseStream(forResponse);
-            void countShellAndStaticStageBytes(countedStream, controller).then(
-              (byteLengths) => {
-                resolveStaticStage(byteLengths[RenderStage.Static]);
-                resolveShell(byteLengths[RenderStage.ShellStatic]);
+            {
+              run: () => {
+                controller.advanceStage(RenderStage.ShellStatic);
+                const counted = renderFlight().pipeThrough(
+                  new TransformStream<Uint8Array, Uint8Array>({
+                    transform(chunk, streamController) {
+                      bytesWritten += chunk.byteLength;
+                      streamController.enqueue(chunk);
+                    },
+                  }),
+                );
+                const [forResponse, countedStream] = counted.tee();
+                resolveResponseStream(forResponse);
+                void countShellAndStaticStageBytes(countedStream, controller).then(
+                  (byteLengths) => {
+                    resolveStaticStage(byteLengths[RenderStage.Static]);
+                    resolveShell(byteLengths[RenderStage.ShellStatic]);
+                  },
+                  () => {
+                    // Nothing is known to be static, so nothing is cached.
+                    resolveStaticStage(0);
+                    resolveShell(null);
+                  },
+                );
               },
-              () => {
-                // Nothing is known to be static, so nothing is cached.
-                resolveStaticStage(0);
-                resolveShell(null);
-              },
-            );
-          },
-          () => controller.advanceStage(RenderStage.PrefetchStatic),
-          () => controller.advanceStage(RenderStage.NavigationStatic),
-          () => controller.advanceStage(RenderStage.Static),
-          // A task that advances nothing, as Next.js's flush before Dynamic
-          // (app-render.tsx:1115-1123), so what the static stage scheduled
-          // runs before the dynamic stage starts.
-          () => {},
-          () => controller.advanceStage(RenderStage.Dynamic),
+            },
+            { run: () => controller.advanceStage(RenderStage.PrefetchStatic) },
+            { run: () => controller.advanceStage(RenderStage.NavigationStatic) },
+            { run: () => controller.advanceStage(RenderStage.Static) },
+            // A task that advances nothing, as Next.js's flush before Dynamic
+            // (app-render.tsx:1115-1123), so what the static stage scheduled
+            // runs before the dynamic stage starts.
+            { run: () => {} },
+            { run: () => controller.advanceStage(RenderStage.Dynamic) },
           ],
           {
-            hasPending: () => cacheTasks.pending > 0,
-            waitForSettled: () => waitForStagedPrerenderCacheTasks(cacheTasks),
+            cacheTasks: {
+              hasPending: () => cacheTasks.pending > 0,
+              waitForSettled: () => waitForStagedPrerenderCacheTasks(cacheTasks),
+            },
+            signal: neverAborted,
+            waitSignal: neverAborted,
+            bytesWritten: () => bytesWritten,
           },
-          null,
-        );
-      });
+        ),
+      );
       if (runtimePrefetch && renderEmbeddedRuntimePrefetch) {
         // As Next.js's startRuntimePrefetchRender (app-render.tsx:1045-1054,
         // 1127): once the stages ran, at cacheReady. Its own render runs in its
