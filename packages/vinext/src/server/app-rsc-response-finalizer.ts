@@ -5,6 +5,7 @@ import { isStaticFileSignal } from "./static-file-signal.js";
 import {
   applyCdnResponseHeaders,
   captureCdnResponsePolicyHeaders,
+  DEV_PAGE_CACHE_CONTROL,
   hasExplicitNonCacheableResponsePolicy,
   isCdnResponsePolicyHeader,
   isNonCacheableCacheControl,
@@ -58,6 +59,7 @@ type FinalizeAppRscResponseOptions = {
 const HAS_CONFIG_HEADERS = process.env.__VINEXT_HAS_CONFIG_HEADERS !== "false";
 const configHeadersAlreadyApplied = new WeakSet<Response>();
 const applicationResponses = new WeakSet<Response>();
+const developmentPageResponses = new WeakSet<Response>();
 const routeHandlerResponses = new WeakMap<Response, RouteHandlerRuntime>();
 
 function normalizeExplicitNonCacheablePolicy(headers: Headers): void {
@@ -96,8 +98,12 @@ export function isStreamedActionRedirectResponse(response: Response): boolean {
  * so the redirects these return carry them. Redirects that routing answers
  * itself (next.config redirects, trailing slash, middleware) go out without.
  */
-export function markAppRscApplicationResponse(response: Response): Response {
+export function markAppRscApplicationResponse(
+  response: Response,
+  { developmentPage = false }: { developmentPage?: boolean } = {},
+): Response {
   applicationResponses.add(response);
+  if (developmentPage) developmentPageResponses.add(response);
   return response;
 }
 
@@ -195,6 +201,7 @@ export async function finalizeAppRscResponse(
   // A Route Handler's WebSocket upgrade can carry a fetch() response's
   // immutable headers, and no response header policy applies to it.
   if (isWebSocketUpgradeResponse(response)) return response;
+  const isDevelopmentPage = developmentPageResponses.has(response);
   const routeHandlerRuntime = routeHandlerResponses.get(response);
   if (response.status >= 300 && response.status < 400) {
     if (!applicationResponses.has(response) || configHeadersAlreadyApplied.has(response)) {
@@ -231,12 +238,17 @@ export async function finalizeAppRscResponse(
     if (isStaticFileSignal(response)) response.headers.delete("Cache-Control");
   }
 
-  if (configHeadersAlreadyApplied.has(response)) {
-    normalizeExplicitNonCacheablePolicy(response.headers);
-    return response;
+  const configAlreadyApplied = configHeadersAlreadyApplied.has(response);
+  if (!configAlreadyApplied) {
+    await applyAppRscConfigHeaders(response.headers, request, { ...options, routeHandlerRuntime });
   }
-  await applyAppRscConfigHeaders(response.headers, request, { ...options, routeHandlerRuntime });
-  normalizeExplicitNonCacheablePolicy(response.headers);
+  if (isDevelopmentPage) {
+    // In development, the page policy also takes precedence over next.config headers.
+    applyCdnResponseHeaders(response.headers, { cacheControl: DEV_PAGE_CACHE_CONTROL });
+  } else {
+    normalizeExplicitNonCacheablePolicy(response.headers);
+  }
+  if (configAlreadyApplied) return response;
 
   // Static-file 405 responses are synthesized before config headers run.
   // Reassert their body metadata afterward so a matching headers() rule cannot
