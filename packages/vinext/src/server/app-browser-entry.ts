@@ -229,10 +229,12 @@ import { writeCommittedRouteTreeToHistory } from "vinext/shims/internal/app-hist
 import {
   assembleSegmentCacheNavigation,
   createSegmentCacheSnapshotFields,
+  writeCommittedNavigationIntoSegmentCache,
   writeCommittedPayloadIntoSegmentCache,
 } from "vinext/shims/internal/app-segment-navigation";
 import { toAppPathname } from "vinext/shims/internal/app-segment-fetch";
 import {
+  skippedLayouts,
   writeRuntimePrefetchStreamIntoSegmentCache,
   writeStaticStageIntoSegmentCache,
 } from "vinext/shims/internal/app-segment-staged";
@@ -3855,7 +3857,7 @@ function bootstrapHydration(
         let responseSkippedLayouts = false;
         if (sentHeldSegments) {
           const response = await rscPayload;
-          responseSkippedLayouts = AppElementsWire.readMetadata(response).skippedLayoutIds.length > 0;
+          responseSkippedLayouts = skippedLayouts(response);
           const elements = fillSkippedLayoutsFromSegmentCache(
             response,
             currentHref,
@@ -4038,17 +4040,16 @@ function bootstrapHydration(
             metadata.interceptionContext,
           );
           // Every payload the router commits feeds the segment cache through
-          // its one writer (design §4.3). A payload assembled from that cache
-          // is already in it.
-          if (consumedPrefetchSnapshot?.layoutsFromShell !== true && !responseSkippedLayouts) {
-            writeCommittedPayloadIntoSegmentCache(
-              renderedElements,
-              currentHref,
-              navParams,
-              DYNAMIC_NAVIGATION_CACHE_TTL,
-              interceptionContext,
-            );
-          }
+          // its one writer (design §4.3), when it came whole from this
+          // response.
+          writeCommittedNavigationIntoSegmentCache(renderedElements, {
+            assembledFromSegmentCache: consumedPrefetchSnapshot?.layoutsFromShell === true,
+            dynamicStaleTimeMs: DYNAMIC_NAVIGATION_CACHE_TTL,
+            href: currentHref,
+            interceptionContext,
+            params: navParams,
+            responseSkippedLayouts,
+          });
           if (cacheRestorable) {
             if (navigationCacheGeneration !== clientNavigationCacheGeneration) return;
             storeVisitedResponseSnapshot(

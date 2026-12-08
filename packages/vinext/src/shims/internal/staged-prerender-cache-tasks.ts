@@ -9,8 +9,8 @@
  *
  * The fallback shell counts its own (ppr-fallback-shell.ts,
  * `pendingCacheTasks`); this counts them for a prerender outside one, and for
- * a staged navigation that embeds a runtime prefetch, which starts that
- * prefetch once the fills settled (`waitForStagedCacheReady`).
+ * a staged navigation, whose stages wait for them the same way and whose
+ * embedded runtime prefetch starts once they settled (`waitForStagedCacheReady`).
  */
 import { workUnitAsyncStorage } from "./work-unit-async-storage.js";
 

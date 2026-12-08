@@ -263,7 +263,7 @@ function parsePrerenderEndpointError(text: string): string {
  * The Pages server's answer at VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH, or
  * undefined when it has none, so the build report reads the source instead.
  */
-async function fetchPagesBuildInfo(
+export async function fetchPagesBuildInfo(
   baseUrl: string,
   secretHeaders: Record<string, string>,
 ): Promise<PagesBuildInfo | undefined> {
@@ -2458,6 +2458,13 @@ export async function prerenderApp({
           const detail = config.enablePrerenderSourceMaps
             ? getErrorMessageWithStack(err)
             : err.message;
+          if (e instanceof PrerenderUserFunctionError) {
+            // Next.js prints the generator's error, then fails collecting the
+            // page's data (build/utils.ts:1117-1123).
+            console.error(
+              `${detail}\nFailed to collect page data for ${patternToNextRoute(route.pattern)}`,
+            );
+          }
           results.push({
             route: route.pattern,
             status: "error",

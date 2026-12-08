@@ -1100,6 +1100,11 @@ async function renderAppPageLifecycleImpl(
             waitForSettled: () => waitForPprFallbackShellCacheTasks(runtimeShellState),
           },
           runtimePayloadMetadata?.finish ?? null,
+          // Next.js's `onUnexpectedAbort` marks the result partial
+          // (app-render.tsx:1888-1903): the shell aborts its holes now.
+          () => {
+            runtimeShellState.hasDynamicBoundary = true;
+          },
         )
       : null;
   if (runtimeShellState && runtimePrerender) {
@@ -1249,10 +1254,12 @@ async function renderAppPageLifecycleImpl(
       if (runtimePrerender) {
         // The runtime prefetch's stages run on their own tasks; the shell
         // aborts its holes once the last one ran (ppr-fallback-shell.ts).
-        const stream = runtimePrerender.render(() =>
+        // Its signal is the shell's, plus sync IO's and a failed stage's,
+        // whose abort is the render's own and reported once.
+        const stream = runtimePrerender.render((signal) =>
           options.renderToReadableStream(outgoingElement, {
-            onError: rscErrorTracker.onRenderError,
-            signal: reactSignal,
+            onError: onStagedRenderError,
+            signal,
           }),
         );
         if (options.abortPprFallbackShell) {

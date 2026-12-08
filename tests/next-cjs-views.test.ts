@@ -111,6 +111,21 @@ describe("next/* CommonJS views", () => {
     expect(nextCjsViewShape("link", true)).toBe("interop");
   });
 
+  it("picks the react-server view by the layer's condition, not the environment name", () => {
+    const plugin = createNextCjsViewsPlugin() as Plugin & {
+      load: (this: { environment: object }, id: string) => string | undefined;
+    };
+    const load = (conditions: string[]) =>
+      plugin.load.call(
+        { environment: { name: "rsc", config: { resolve: { conditions } } } },
+        "\0virtual:next-cjs-view:script",
+      );
+    // @vitejs/plugin-rsc's App Router RSC environment.
+    expect(load(["react-server", "node"])).toContain('const shape = "exports";');
+    // A Pages-only Workers build names its server environment "rsc" too.
+    expect(load(["workerd", "worker"])).toContain('const shape = "interop";');
+  });
+
   it("names only Next's CommonJS entries, with or without .js", () => {
     expect(nextCjsEntryName("next/link")).toBe("link");
     expect(nextCjsEntryName("next/link.js")).toBe("link");

@@ -12,6 +12,10 @@ import createResponseStoreDataCacheAdapter, {
 } from "../packages/cloudflare/src/cache/response-store-data.runtime.js";
 import createResponseStoreCdnCacheAdapter from "../packages/cloudflare/src/cache/response-store-cdn.runtime.js";
 import { encodeCloudflareCacheTag } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
+import {
+  encodeResponseStoreSeedEntries,
+  RESPONSE_STORE_SEED_PATH,
+} from "../packages/cloudflare/src/cache/response-store-seed.js";
 import { createCanonicalRscRequestHeaders } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import {
   VINEXT_RSC_VARY_HEADER,
@@ -23,6 +27,7 @@ const stages = vi.hoisted(() => ({ request: vi.fn(), response: vi.fn() }));
 
 vi.mock("virtual:vinext-request-stage", () => ({
   handleRequestStage: stages.request,
+  requestStagePrerenderSecret: "seed-secret",
 }));
 
 vi.mock("virtual:vinext-response-stage", () => ({
@@ -38,6 +43,116 @@ describe("Cloudflare Response Store Worker", () => {
     stages.request.mockImplementation((request, _env, _context, dispatchResponseStage) =>
       dispatchResponseStage(request, { kind: "app-page" }, { cache: "shared" }),
     );
+  });
+
+  // `vinext deploy` seeds the build's fallback shells through the uploaded
+  // version's gateway, which stores them as the data adapter's set() does.
+  describe("prerender seed endpoint", () => {
+    const shellKey = "app:build-a:/blog/[slug]:fallback-shell:html";
+    const seedRequest = (secret: string | null, method = "POST") =>
+      new Request(`https://example.com${RESPONSE_STORE_SEED_PATH}`, {
+        method,
+        headers: secret === null ? {} : { "x-vinext-prerender-secret": secret },
+        ...(method === "POST"
+          ? {
+              body: encodeResponseStoreSeedEntries([
+                {
+                  key: shellKey,
+                  value: {
+                    kind: "APP_PAGE",
+                    html: "<html>shell</html>",
+                    rscData: new TextEncoder().encode("shell-rsc").buffer,
+                    headers: undefined,
+                    postponed: undefined,
+                    status: undefined,
+                  },
+                  context: { revalidate: 60, tags: ["_N_T_/blog/[slug]"] },
+                },
+              ]),
+            }
+          : {}),
+      });
+    const createStore = () => {
+      const puts: { body: string; headers: Headers; url: string }[] = [];
+      const store = {
+        fetch: vi.fn(),
+        getTagExpiration: vi.fn(),
+        purge: vi.fn(),
+        put: vi.fn(async (request: Request, response: Response) => {
+          puts.push({ body: await response.text(), headers: response.headers, url: request.url });
+          return { backingStoreUpdated: true, edgePurgeAccepted: true };
+        }),
+        invalidate: vi.fn(),
+        refresh: vi.fn(),
+      };
+      return { puts, store };
+    };
+    const context = () => ({ passThroughOnException: vi.fn(), waitUntil: vi.fn() });
+
+    it("stores the entries the build's secret sends as data cache entries", async () => {
+      const { puts, store } = createStore();
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        seedRequest("seed-secret"),
+        {} as never,
+        context(),
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ written: 1 });
+      expect(stages.request).not.toHaveBeenCalled();
+      expect(puts).toHaveLength(1);
+      expect(new URL(puts[0]!.url).pathname).toMatch(/^\/__vinext_data\//);
+      expect(puts[0]!.headers.get("Cache-Control")).toBe(
+        "public, max-age=60, stale-while-revalidate=315360000",
+      );
+      expect(puts[0]!.headers.get("Cache-Tag")).toBe(encodeCloudflareCacheTag("_N_T_/blog/[slug]"));
+
+      // The data adapter reads the seeded shell back as its own.
+      store.fetch.mockImplementation(
+        async () =>
+          new Response(puts[0]!.body, {
+            headers: { "X-Workers-Response-Store": "BLOB-FRESH" },
+          }),
+      );
+      const entry = await createResponseStoreDataCacheAdapter().get(shellKey);
+      expect(entry?.value).toMatchObject({ kind: "APP_PAGE", html: "<html>shell</html>" });
+      expect(
+        new TextDecoder().decode((entry?.value as { rscData: ArrayBuffer }).rscData),
+      ).toBe("shell-rsc");
+    });
+
+    it.each([
+      ["a wrong secret", seedRequest("other-build")],
+      ["no secret", seedRequest(null)],
+      ["a GET", seedRequest("seed-secret", "GET")],
+    ])("answers %s with a 404 and stores nothing", async (_name, request) => {
+      const { store } = createStore();
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        request,
+        {} as never,
+        context(),
+      );
+
+      expect(response.status).toBe(404);
+      expect(store.put).not.toHaveBeenCalled();
+      expect(stages.request).not.toHaveBeenCalled();
+    });
+
+    it("rejects a body that isn't a seed", async () => {
+      const { store } = createStore();
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        new Request(`https://example.com${RESPONSE_STORE_SEED_PATH}`, {
+          method: "POST",
+          headers: { "x-vinext-prerender-secret": "seed-secret" },
+          body: JSON.stringify({ entries: [{ key: 1 }] }),
+        }),
+        {} as never,
+        context(),
+      );
+
+      expect(response.status).toBe(400);
+      expect(store.put).not.toHaveBeenCalled();
+    });
   });
 
   it("hands the render the path's own shell its page read finds", () => {

@@ -713,7 +713,10 @@ function _decorateRejectedRequestApiPromise<T extends object>(error: unknown): P
  * stage, after the static stage the client may cache, as Next.js's
  * `requestStore.asyncApiPromises` resolve cookies() and headers()
  * (createAsyncApiPromises, app-render.tsx:6493-6512, v16.4.6). Null outside
- * one. Synchronous property access still reads the value at once.
+ * one. Synchronous property access still reads the value at once, except in a
+ * runtime prerender: there Next.js returns the bare delayed promise, so a
+ * synchronous read before the session stage would put session data in a
+ * static stage and mislabel the shell (`w`). It suspends until the stage.
  */
 function _delayForStagedRender<T extends object>(
   target: T,
@@ -728,10 +731,18 @@ function _delayForStagedRender<T extends object>(
       ? store.stagedRendering
       : null;
   if (!stagedRendering) return null;
-  return _decorateRequestApiPromise(
-    stagedRendering.delayUntilStage(RENDER_STAGES_BY_DATA_KIND.sessionData, displayName, target),
+  const delayed = stagedRendering.delayUntilStage(
+    RENDER_STAGES_BY_DATA_KIND.sessionData,
+    displayName,
     target,
   );
+  if (
+    store?.type === "prerender-runtime" &&
+    stagedRendering.currentStage < RENDER_STAGES_BY_DATA_KIND.sessionData
+  ) {
+    return _decorateSuspendingRequestApiPromise(delayed);
+  }
+  return _decorateRequestApiPromise(delayed, target);
 }
 
 function _decorateSuspendingRequestApiPromise<T extends object>(
@@ -1266,6 +1277,13 @@ export async function draftMode(): Promise<DraftModeResult> {
   // must be tracked as dynamic, mirroring Next.js's `trackDynamicDraftMode`
   // (see .nextjs-ref/packages/next/src/server/request/draft-mode.ts:152-165).
   const secret = ensureContextDraftModeSecret(context);
+  // A runtime prerender delays it to the session stage, as cookies() and
+  // headers() (server/request/draft-mode.ts:41-48, v16.4.6). A cache scope
+  // reads it at once, as Next.js's `cache` stores do.
+  const store = workUnitAsyncStorage.getStore();
+  if (store?.type === "prerender-runtime" && store.stagedRendering && !isInsideAnyCacheScope()) {
+    await store.stagedRendering.waitForStage(RENDER_STAGES_BY_DATA_KIND.sessionData);
+  }
 
   return {
     get isEnabled(): boolean {

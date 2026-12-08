@@ -203,6 +203,11 @@ const staticExportRouteResolutions = new WeakMap<
   Map<string, StaticExportRouteResolution>
 >();
 
+/** Testing only: the hrefs whose HEAD answer the cache keeps, in insertion order. */
+export function _getStaticExportRouteResolutionHrefsForTests(cache: SegmentCache): string[] {
+  return [...(staticExportRouteResolutions.get(cache)?.keys() ?? [])];
+}
+
 async function headStaticExportRoute(href: string): Promise<string | null> {
   const url = new URL(href, window.location.href);
   let head: Response;

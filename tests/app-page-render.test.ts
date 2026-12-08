@@ -20,6 +20,9 @@ import {
   renderAppPageLifecycle,
 } from "../packages/vinext/src/server/app-page-render.js";
 import { trackStagedPrerenderCacheTask } from "../packages/vinext/src/shims/internal/staged-prerender-cache-tasks.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
+import { RenderStage } from "../packages/vinext/src/shims/internal/staged-rendering.js";
+import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
 import {
   APP_RUNTIME_PREFETCH_KEY,
   APP_SHELL_BYTE_LENGTH_KEY,
@@ -833,6 +836,65 @@ describe("app page render lifecycle", () => {
     const unstaged = await renderStaged(false);
     expect(unstaged).not.toBeNull();
     expect(unstaged && Object.hasOwn(unstaged, APP_STATIC_STAGE_BYTE_LENGTH_KEY)).toBe(false);
+  });
+
+  it("counts only what a staged navigation wrote in its static stages, like Next.js", async () => {
+    // Next.js's countShellAndStaticStageBytes (app-render.tsx:1101-1106): the
+    // shell is what ShellStatic wrote, the static stage what Static closed on.
+    // Sync IO in a static stage ends it, so what follows is dynamic
+    // (sync-io.ts, getSyncIOMode app-render.tsx:5472-5479).
+    const renderStaged = async (withSyncIO: boolean) => {
+      const common = createCommonOptions();
+      const { element, gate } = createGatedElements(["layout:/"]);
+      let sent: Record<string, unknown> | null = null;
+      let cachedFill = false;
+      // Sync IO is tracked inside a work store, as the dispatch runs the render.
+      const response = await runInWorkStoreScope(() => renderAppPageLifecycle({
+        ...common.options,
+        element,
+        isRscRequest: true,
+        stagesNavigation: true,
+        renderToReadableStream(outgoing) {
+          sent = outgoing as Record<string, unknown>;
+          gate.settle("layout:/");
+          const store = workUnitAsyncStorage.getStore();
+          const stages = store?.type === "request" ? store.stagedRendering : null;
+          if (!stages) throw new Error("not a staged render");
+          const encode = (text: string) => new TextEncoder().encode(text);
+          // A cache fill slower than a task still lands in its stage.
+          void trackStagedPrerenderCacheTask(
+            () =>
+              new Promise<void>((resolve) => {
+                setTimeout(() => {
+                  cachedFill = true;
+                  resolve();
+                }, 30);
+              }),
+          );
+          return new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encode("shell"));
+              await stages.waitForStage(RenderStage.Static);
+              if (withSyncIO) Date.now();
+              controller.enqueue(encode(cachedFill ? "static" : "miss"));
+              await stages.waitForStage(RenderStage.Dynamic);
+              controller.enqueue(encode("dynamic"));
+              controller.close();
+            },
+          });
+        },
+      }));
+      expect(await response.text()).toContain("dynamic");
+      return sent as Record<string, unknown> | null;
+    };
+
+    const staged = await renderStaged(false);
+    await expect(staged?.[APP_SHELL_BYTE_LENGTH_KEY]).resolves.toBe(5);
+    await expect(staged?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(11);
+
+    const interrupted = await renderStaged(true);
+    await expect(interrupted?.[APP_SHELL_BYTE_LENGTH_KEY]).resolves.toBe(5);
+    await expect(interrupted?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(5);
   });
 
   it("embeds a Partial Prefetching route's runtime prefetch in its staged navigation, like Next.js", async () => {

@@ -72,3 +72,45 @@ describe("collectPrerenderAfterTasks", () => {
     ).toContain('My cool error thrown inside after on route "/promise"');
   });
 });
+
+// Ported from Next.js: test/e2e/app-dir/next-after-app-static/
+// generate-static-params-error. Like Next's AfterRunner around
+// generateStaticParams (build/static-paths/app.ts), the prerender endpoint
+// waits for the generator's after() work and fails on its error.
+describe("runWithStaticParamsAfterTasks", () => {
+  it("fails a page's generateStaticParams whose after() task throws", async () => {
+    const { runWithStaticParamsAfterTasks } =
+      await import("../packages/vinext/src/server/static-params-generation.js");
+    const requestContext = createRequestContext({});
+    const generation = runWithRequestContext(requestContext, () =>
+      runWithStaticParamsAfterTasks(async () => {
+        after(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          throw new Error('My cool error thrown inside after on route "/callback/[myParam]"');
+        });
+        return [{ myParam: "a" }];
+      }),
+    );
+    await expect(generation).rejects.toThrow(
+      'My cool error thrown inside after on route "/callback/[myParam]"',
+    );
+  });
+
+  it("returns the params once a generator's after() work succeeds", async () => {
+    const { runWithStaticParamsAfterTasks } =
+      await import("../packages/vinext/src/server/static-params-generation.js");
+    let ran = false;
+    const requestContext = createRequestContext({});
+    const params = await runWithRequestContext(requestContext, () =>
+      runWithStaticParamsAfterTasks(async () => {
+        after(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          ran = true;
+        });
+        return [{ myParam: "a" }];
+      }),
+    );
+    expect(ran).toBe(true);
+    expect(params).toEqual([{ myParam: "a" }]);
+  });
+});

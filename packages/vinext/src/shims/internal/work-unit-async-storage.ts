@@ -33,10 +33,10 @@ export type RequestStore = {
    */
   readonly stagedFallbackParams?: ReadonlySet<string> | null;
   /**
-   * The "use cache" and cached fetch fills a staged navigation counts, so its
-   * embedded runtime prefetch starts once they settled (Next.js's
-   * `requestStore.cacheSignal` under Partial Prefetching, app-render.tsx:1028-1055,
-   * v16.4.6). Absent when the navigation embeds no runtime prefetch.
+   * The "use cache" and cached fetch fills a staged navigation counts: a
+   * stage waits for them, and its embedded runtime prefetch starts once they
+   * settled (Next.js's `requestStore.cacheSignal`, app-render.tsx:1028-1055,
+   * v16.4.6). Absent outside a staged navigation.
    */
   readonly cacheTasks?: StagedPrerenderCacheTasks;
 };

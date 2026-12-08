@@ -6,6 +6,7 @@ import {
 } from "../packages/vinext/src/shims/internal/app-segment-cache.js";
 import {
   readStageBytes,
+  skippedLayouts,
   writeRuntimePrefetchStreamIntoSegmentCache,
   writeStaticStageIntoSegmentCache,
 } from "../packages/vinext/src/shims/internal/app-segment-staged.js";
@@ -255,5 +256,13 @@ describe("writeRuntimePrefetchStreamIntoSegmentCache", () => {
       ),
     ).toBe(false);
     expect(cache.segments.valuesByRecency()).toEqual([]);
+  });
+});
+
+describe("skippedLayouts", () => {
+  it("tells a render that left held layouts out from one rendered whole", () => {
+    expect(skippedLayouts({ __skippedLayoutIds: ["layout:/"] })).toBe(true);
+    expect(skippedLayouts({ __skippedLayoutIds: [] })).toBe(false);
+    expect(skippedLayouts({})).toBe(false);
   });
 });

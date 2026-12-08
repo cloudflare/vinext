@@ -6509,12 +6509,12 @@ describe("next/server shim", () => {
     }
   });
 
-  it("cookies() and headers() resolve at ShellRuntime in a runtime prerender, like Next.js", async () => {
+  it("cookies(), headers() and draftMode() resolve at ShellRuntime in a runtime prerender, like Next.js", async () => {
     // Next.js: the `prerender-runtime` case of cookies() and headers()
     // delays them to `sessionData` (server/request/cookies.ts:91-102,
     // headers.ts:116-127, v16.4.6), so a runtime prefetch's shell measures
     // what they unblock (`w`).
-    const { cookies, headers, setHeadersContext } = await import(
+    const { cookies, draftMode, headers, setHeadersContext } = await import(
       "../packages/vinext/src/shims/headers.js"
     );
     const { RenderStage, StagedRenderingController, SyncIOMode } = await import(
@@ -6543,10 +6543,18 @@ describe("next/server shim", () => {
         },
         () => {
           const h = headers();
-          // Synchronous access isn't staged.
-          expect(h.get("x-custom")).toBe("v");
+          // Next.js returns the bare delayed promise: a synchronous read
+          // suspends until the session stage instead of reading at once.
+          let thrown: unknown;
+          try {
+            h.get("x-custom");
+          } catch (error) {
+            thrown = error;
+          }
+          expect(typeof (thrown as Promise<unknown> | undefined)?.then).toBe("function");
           void h.then(() => settled.push("headers"));
           void cookies().then(() => settled.push("cookies"));
+          void draftMode().then(() => settled.push("draftMode"));
         },
       );
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -6558,7 +6566,7 @@ describe("next/server shim", () => {
 
       controller.advanceStage(RenderStage.ShellRuntime);
       await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(settled.sort()).toEqual(["cookies", "headers"]);
+      expect(settled.sort()).toEqual(["cookies", "draftMode", "headers"]);
     } finally {
       setHeadersContext(null);
     }
@@ -35820,6 +35828,18 @@ async function viteResolve(id: string) {
   return { id: `${id}?v=hash` };
 }
 
+// The react-server layer is the "react-server" resolve condition that
+// @vitejs/plugin-rsc sets on the App Router's RSC environment; a Pages-only
+// Workers build names its server environment "rsc" without it.
+const REACT_SERVER_ENVIRONMENT = {
+  name: "rsc",
+  config: { resolve: { conditions: ["react-server", "node"] } },
+};
+const PAGES_WORKER_ENVIRONMENT = {
+  name: "rsc",
+  config: { resolve: { conditions: ["workerd", "worker"] } },
+};
+
 describe("shim alias map .js variants", () => {
   it("every top-level next/* alias has a corresponding .js variant", async () => {
     const plugins = vinext() as Plugin[];
@@ -35880,14 +35900,19 @@ describe("shim alias map .js variants", () => {
     );
 
     await expect(
-      hook.handler.call({ environment: { name: "rsc" }, resolve }, "next/error"),
+      hook.handler.call({ environment: REACT_SERVER_ENVIRONMENT, resolve }, "next/error"),
     ).resolves.toEqual({ id: `${reactServerShim}?v=hash` });
     await expect(
       hook.handler.call({ environment: { name: "ssr" }, resolve }, "next/error"),
     ).resolves.toEqual({ id: `${clientShim}?v=hash` });
     await expect(
-      hook.handler.call({ environment: { name: "rsc" }, resolve }, "next/error.js"),
+      hook.handler.call({ environment: REACT_SERVER_ENVIRONMENT, resolve }, "next/error.js"),
     ).resolves.toEqual({ id: `${reactServerShim}?v=hash` });
+    // A Pages-only Workers build names its server environment "rsc" without
+    // the react-server layer: Pages there get the normal next/error.
+    await expect(
+      hook.handler.call({ environment: PAGES_WORKER_ENVIRONMENT, resolve }, "next/error"),
+    ).resolves.toEqual({ id: `${clientShim}?v=hash` });
   });
 
   it("resolves the next/image alias target to the RSC entry only in the RSC environment", () => {
@@ -35908,9 +35933,12 @@ describe("shim alias map .js variants", () => {
 
     expect(hook.filter.id.test(aliasTarget)).toBe(true);
     expect(hook.filter.id.test(aliasTarget.replaceAll("/", "\\"))).toBe(true);
-    expect(hook.handler.call({ environment: { name: "rsc" } }, aliasTarget)).toBe(
+    expect(hook.handler.call({ environment: REACT_SERVER_ENVIRONMENT }, aliasTarget)).toBe(
       "\0virtual:vinext-next-image-rsc",
     );
+    expect(
+      hook.handler.call({ environment: PAGES_WORKER_ENVIRONMENT }, aliasTarget),
+    ).toBeUndefined();
     expect(hook.handler.call({ environment: { name: "ssr" } }, aliasTarget)).toBeUndefined();
   });
 
@@ -35946,7 +35974,7 @@ describe("shim alias map .js variants", () => {
       path.resolve(import.meta.dirname, "../packages/vinext/src/shims/image.tsx"),
     );
     await hook.handler.call(
-      { environment: { name: "rsc" }, resolve },
+      { environment: REACT_SERVER_ENVIRONMENT, resolve },
       "vinext/shims/image",
       "/x.js",
     );
@@ -36091,7 +36119,7 @@ describe("vinext shim package-subpath resolution", () => {
       hook.handler.call({ resolve }, "\0vinext/shims/navigation.js?v=123"),
     ).resolves.toEqual({ id: `${expectedShim}?v=hash` });
     await expect(
-      hook.handler.call({ environment: { name: "rsc" }, resolve }, "\0next/navigation"),
+      hook.handler.call({ environment: REACT_SERVER_ENVIRONMENT, resolve }, "\0next/navigation"),
     ).resolves.toEqual({ id: `${expectedReactServerShim}?v=hash` });
     expect(
       hook.handler.call({}, "\0@vercel/og", path.join(FIXTURE_DIR, "app/opengraph-image.tsx")),

@@ -21,7 +21,10 @@
 import path from "pathslash";
 import fs from "node:fs";
 import type { PrerenderResult, PrerenderRouteResult } from "./prerender.js";
+import type { PagesBuildInfo } from "../server/pages-build-info.js";
+import { VINEXT_PRERENDER_SECRET_HEADER } from "../server/headers.js";
 import {
+  fetchPagesBuildInfo,
   prerenderApp,
   prerenderPages,
   writePrerenderIndex,
@@ -223,6 +226,63 @@ export function copyStaticExportToDistDir(options: {
   } catch {}
 }
 
+type PrerenderBundles = {
+  buildOutDir: string;
+  manifestDir: string;
+  configuredRscServerDir: string;
+  rscBundlePath: string;
+  pagesBundlePath: string;
+  clientDir: string;
+  serverDir: string;
+};
+
+/** Where the built bundles the local prerender server loads live. */
+function resolvePrerenderBundles(
+  options: Pick<RunPrerenderOptions, "root" | "pagesBundlePath" | "rscBundlePath" | "routeRootConfig">,
+): PrerenderBundles {
+  const { root } = options;
+  // Framework manifests and prerendered routes have one canonical location,
+  // independent of where an adapter asks Vite to emit the executable RSC
+  // graph: <outDir>/server, where outDir is Vite's `build.outDir` ("dist" by
+  // default). Consumers such as cache prewarming read them from there.
+  const buildOutDir = path.resolve(root, options.routeRootConfig?.outDir ?? "dist");
+  const manifestDir = path.join(buildOutDir, "server");
+  const configuredRscServerDir = path.resolve(
+    root,
+    options.routeRootConfig?.rscOutDir ?? manifestDir,
+  );
+  const rscBundlePath = options.rscBundlePath ?? resolveBuiltRscEntryPath(configuredRscServerDir);
+  const pagesBundlePath =
+    options.pagesBundlePath ??
+    resolveBuiltPagesEntryPath(
+      path.resolve(root, options.routeRootConfig?.ssrOutDir ?? manifestDir),
+    );
+  // The emitted entry may live below its server root (for example
+  // entries/app.js). Keep adjacent build metadata rooted at the configured
+  // RSC output while resolving an explicit external entry from its own folder.
+  // The client build the local prerender server reads client manifests and
+  // stylesheets from. A host can move it out of <outDir>/client: Nitro writes
+  // it to its public directory (.output/public).
+  const clientDir = path.resolve(
+    root,
+    options.routeRootConfig?.clientOutDir ?? path.join(buildOutDir, "client"),
+  );
+  const relativeEntryPath = path.relative(configuredRscServerDir, rscBundlePath);
+  const serverDir =
+    !relativeEntryPath.startsWith("../") && !path.isAbsolute(relativeEntryPath)
+      ? configuredRscServerDir
+      : path.dirname(rscBundlePath);
+  return {
+    buildOutDir,
+    manifestDir,
+    configuredRscServerDir,
+    rscBundlePath,
+    pagesBundlePath,
+    clientDir,
+    serverDir,
+  };
+}
+
 /**
  * Statically generate routes and return the prerender result.
  */
@@ -259,37 +319,15 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // prerender phase must not try to load its workerd-native module.
   registerPrerenderCloudflareLoader();
 
-  // Framework manifests and prerendered routes have one canonical location,
-  // independent of where an adapter asks Vite to emit the executable RSC
-  // graph: <outDir>/server, where outDir is Vite's `build.outDir` ("dist" by
-  // default). Consumers such as cache prewarming read them from there.
-  const buildOutDir = path.resolve(root, options.routeRootConfig?.outDir ?? "dist");
-  const manifestDir = path.join(buildOutDir, "server");
-  const configuredRscServerDir = path.resolve(
-    root,
-    options.routeRootConfig?.rscOutDir ?? manifestDir,
-  );
-  const rscBundlePath = options.rscBundlePath ?? resolveBuiltRscEntryPath(configuredRscServerDir);
-  const pagesBundlePath =
-    options.pagesBundlePath ??
-    resolveBuiltPagesEntryPath(
-      path.resolve(root, options.routeRootConfig?.ssrOutDir ?? manifestDir),
-    );
-  // The emitted entry may live below its server root (for example
-  // entries/app.js). Keep adjacent build metadata rooted at the configured
-  // RSC output while resolving an explicit external entry from its own folder.
-  // The client build the local prerender server reads client manifests and
-  // stylesheets from. A host can move it out of <outDir>/client: Nitro writes
-  // it to its public directory (.output/public).
-  const clientDir = path.resolve(
-    root,
-    options.routeRootConfig?.clientOutDir ?? path.join(buildOutDir, "client"),
-  );
-  const relativeEntryPath = path.relative(configuredRscServerDir, rscBundlePath);
-  const serverDir =
-    !relativeEntryPath.startsWith("../") && !path.isAbsolute(relativeEntryPath)
-      ? configuredRscServerDir
-      : path.dirname(rscBundlePath);
+  const {
+    buildOutDir,
+    manifestDir,
+    configuredRscServerDir,
+    rscBundlePath,
+    pagesBundlePath,
+    clientDir,
+    serverDir,
+  } = resolvePrerenderBundles(options);
 
   const config = options.nextConfig
     ? { ...options.nextConfig }
@@ -539,4 +577,77 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     ...(allOutputFiles.length > 0 ? { outputFiles: allOutputFiles } : {}),
     ...(pagesBuildInfo ? { pagesBuildInfo } : {}),
   };
+}
+
+/**
+ * What the built `_app` and `_error` define, for a build whose prerender
+ * phase didn't run. Next.js loads both modules in every build
+ * (build/index.ts:2377-2387, 2422-2429), so this starts the same local server
+ * the prerender phase uses, asks it, and closes it. Without a custom `_app`
+ * or `_error` the answer is known and no server starts.
+ *
+ * Undefined when the server can't load the bundle or answer; the build report
+ * then reads the source, since a report alone shouldn't fail a build the
+ * bundle of which already exists.
+ */
+export async function readBuiltPagesBuildInfo(
+  options: Pick<
+    RunPrerenderOptions,
+    "root" | "nextConfig" | "pagesBundlePath" | "rscBundlePath" | "routeRootConfig"
+  >,
+): Promise<PagesBuildInfo | undefined> {
+  const { root } = options;
+  const pagesDir = findDir(root, "pages", "src/pages");
+  if (!pagesDir) return undefined;
+  const appDir = findDir(root, "app", "src/app");
+  const config =
+    options.nextConfig ??
+    (await resolveNextConfig(await loadNextConfig(root, PHASE_PRODUCTION_BUILD), root));
+  const hasSpecialPage = (name: string): boolean =>
+    config.pageExtensions.some((extension) =>
+      fs.existsSync(path.join(pagesDir, `${name}.${extension}`)),
+    );
+  if (!hasSpecialPage("_app") && !hasSpecialPage("_error")) {
+    return { customAppGetInitialProps: false, nonStaticErrorPage: false };
+  }
+
+  const { buildOutDir, rscBundlePath, pagesBundlePath, clientDir, serverDir } =
+    resolvePrerenderBundles(options);
+  // The same environment the prerender phase loads the bundle in: a Worker
+  // graph may import cloudflare:workers, and app code reads NEXT_PHASE.
+  registerPrerenderCloudflareLoader();
+  const restorePrerenderPhase = enterPrerenderPhase();
+  let server: PrerenderProdServer | null = null;
+  try {
+    // A hybrid build serves the Pages Router from the App Router bundle.
+    server = appDir
+      ? await startPrerenderProdServer(buildOutDir, {
+          rscEntryPath: rscBundlePath,
+          serverDir,
+          clientDir,
+        })
+      : await startPrerenderProdServer(path.dirname(path.dirname(pagesBundlePath)), {
+          serverDir: path.dirname(pagesBundlePath),
+          serverEntryPath: pagesBundlePath,
+          clientDir,
+        });
+    const secret = readPrerenderSecret(appDir ? serverDir : path.dirname(pagesBundlePath));
+    return await fetchPagesBuildInfo(
+      `http://127.0.0.1:${server.port}`,
+      secret ? { [VINEXT_PRERENDER_SECRET_HEADER]: secret } : {},
+    );
+  } catch (error) {
+    console.warn(
+      `[vinext] Warning: couldn't load the built _app and _error for the build report (${
+        error instanceof Error ? error.message : String(error)
+      }). Reading getInitialProps from their source instead.`,
+    );
+    return undefined;
+  } finally {
+    try {
+      await server?.close();
+    } finally {
+      restorePrerenderPhase();
+    }
+  }
 }

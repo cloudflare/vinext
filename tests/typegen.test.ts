@@ -143,17 +143,17 @@ void [metadata, config, image, link, font];
       root,
       "app/error-boundary.ts",
       `
-import ErrorPage, { catchError, unstable_catchError, type ErrorInfo, type ErrorProps } from "next/error";
+import ErrorPage, { catchError, type ErrorInfo, type ErrorProps } from "next/error";
+import * as errorModule from "next/error";
 interface Props { title: string }
 const Boundary = catchError((props: Props, info: ErrorInfo) => {
   info.retry();
   info.reset();
   return props.title;
 });
-const LegacyBoundary = unstable_catchError((props: Props, info) => {
-  info.unstable_retry();
-  return props.title;
-});
+// Next.js 16.4.6's next/error has no unstable_catchError (packages/next/error.d.ts).
+// @ts-expect-error unstable_catchError is not a public next/error export.
+const legacyCatchError = errorModule.unstable_catchError;
 const InferredBoundary = catchError((props: Props, info) => {
   info.retry();
   // @ts-expect-error retry does not accept arguments.
@@ -173,7 +173,7 @@ type UpstreamCatchError = <P extends Record<string, any>>(
 type ErrorInfoContract = Assert<Equal<ErrorInfo, UpstreamErrorInfo>>;
 type CatchErrorContract = Assert<Equal<typeof catchError, UpstreamCatchError>>;
 const errorProps: ErrorProps = { statusCode: 500 };
-void [Boundary, LegacyBoundary, InferredBoundary, ErrorPage, errorProps, info];
+void [Boundary, legacyCatchError, InferredBoundary, ErrorPage, errorProps, info];
 `,
     );
   }

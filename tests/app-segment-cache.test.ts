@@ -32,6 +32,7 @@ import {
   createSegmentRequestUrl,
   createStaticExportSegmentUrl,
   fetchRouteSegments,
+  _getStaticExportRouteResolutionHrefsForTests,
   resolveStaticExportRouteHref,
   sliceRouteTreeSkeletonStream,
   decodeRouteTreeBody,
@@ -44,6 +45,7 @@ import { getStaticExportSegmentOutputPath } from "../packages/vinext/src/utils/p
 import {
   predictRouteEntry,
   prefetchRouteSegmentsAfterTree,
+  writeCommittedNavigationIntoSegmentCache,
 } from "../packages/vinext/src/shims/internal/app-segment-navigation.js";
 import { APP_ROUTE_HEAD_ID_PREFIX } from "../packages/vinext/src/server/app-elements.js";
 import {
@@ -680,6 +682,59 @@ describe("segment requests", () => {
     }
   });
 
+  // The HEAD answers are kept only while Next.js would reuse them: a refusal
+  // for REJECTION_BACKOFF_MS (cache.ts:121, 1896), a success while its route
+  // entry is fresh (the HEAD is sent on a route cache miss), and neither
+  // past a clear.
+  it("drops the export HEAD answers that can't be reused anymore", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
+    vi.stubGlobal("window", { location: { href: "https://app.test/" } });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const fetchMock = vi.fn(async (url: URL) =>
+      new Response(null, { status: url.pathname === "/refused" ? 403 : 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const shared = createSegmentCache();
+    const hrefs = () => _getStaticExportRouteResolutionHrefsForTests(shared);
+    try {
+      expect(await resolveStaticExportRouteHref("/refused", shared)).toBeNull();
+      expect(await resolveStaticExportRouteHref("/cached", shared)).toBe("/cached");
+      upsertRouteEntry(
+        routeEntry({ key: { nextUrl: null, pathname: "/cached", search: "" } }),
+        shared,
+      );
+      expect(await resolveStaticExportRouteHref("/uncached", shared)).toBe("/uncached");
+      expect(hrefs()).toEqual(["/refused", "/cached", "/uncached"]);
+
+      // A success whose route entry the cache doesn't hold goes.
+      await resolveStaticExportRouteHref("/next", shared);
+      expect(hrefs()).toEqual(["/refused", "/cached", "/next"]);
+
+      // So does a refusal once its back-off expired.
+      vi.setSystemTime(Date.now() + 10_001);
+      await resolveStaticExportRouteHref("/later", shared);
+      expect(hrefs()).toEqual(["/cached", "/later"]);
+
+      // A clear voids every answer, the fresh route's too.
+      upsertRouteEntry(
+        routeEntry({ key: { nextUrl: null, pathname: "/later", search: "" } }),
+        shared,
+      );
+      clearSegmentCache(shared);
+      upsertRouteEntry(
+        routeEntry({ key: { nextUrl: null, pathname: "/cached", search: "" } }),
+        shared,
+      );
+      await resolveStaticExportRouteHref("/after-clear", shared);
+      expect(hrefs()).toEqual(["/after-clear"]);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("stores every segment the per-segment cache served, and skips cached ones", async () => {
     const segments = createSegmentCache();
     const send = vi.fn(async () => segmentResponse(true));
@@ -1091,5 +1146,45 @@ describe("predicted route entries (optimistic routing)", () => {
         target,
       ),
     ).toBeNull();
+  });
+});
+
+// Next.js caches only a navigation response rendered whole
+// (fetch-server-response.ts:403-412): one that left held layouts out carries
+// layouts filled from the cache, which keep their own entries and lifetimes,
+// and one assembled from the cache is already in it.
+describe("writeCommittedNavigationIntoSegmentCache", () => {
+  const payload = {
+    __route: ROUTE_ID,
+    "layout:/": "root",
+    "layout:/$d$teamSlug": "team",
+    "page:/acme/dashboard": "page",
+  };
+  const write = (flags: { assembledFromSegmentCache: boolean; responseSkippedLayouts: boolean }) =>
+    writeCommittedNavigationIntoSegmentCache(payload, {
+      dynamicStaleTimeMs: 30_000,
+      href: "/acme/dashboard",
+      interceptionContext: null,
+      params: { project: "dashboard", teamSlug: "acme" },
+      ...flags,
+    });
+
+  beforeEach(() => {
+    clearSegmentCache(getSegmentCache());
+  });
+
+  it("writes a payload that came whole from the response", () => {
+    expect(write({ assembledFromSegmentCache: false, responseSkippedLayouts: false })).toBe(true);
+    expect(getSegmentCache().segments.valuesByRecency().length).toBeGreaterThan(0);
+  });
+
+  it("writes nothing when the response left layouts out", () => {
+    expect(write({ assembledFromSegmentCache: false, responseSkippedLayouts: true })).toBe(false);
+    expect(getSegmentCache().segments.valuesByRecency()).toEqual([]);
+  });
+
+  it("writes nothing for a payload assembled from the segment cache", () => {
+    expect(write({ assembledFromSegmentCache: true, responseSkippedLayouts: false })).toBe(false);
+    expect(getSegmentCache().segments.valuesByRecency()).toEqual([]);
   });
 });

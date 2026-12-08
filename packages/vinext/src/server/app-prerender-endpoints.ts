@@ -1,4 +1,5 @@
 import { callAppPrerenderStaticParams } from "./app-prerender-static-params.js";
+import { runWithStaticParamsAfterTasks } from "./static-params-generation.js";
 import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
   VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
@@ -247,17 +248,20 @@ async function handleStaticParamsEndpoint(
 
   try {
     const params = parseParentParams(url.searchParams.get("parentParams"));
-    // Next.js calls generateStaticParams with a work store, getStaticPaths without.
+    // Next.js calls generateStaticParams with a work store, getStaticPaths
+    // without, and awaits its after() work, whose failure fails the build.
     const result = await runInWorkStoreScope(() =>
-      callAppPrerenderStaticParams({
-        fn: generateStaticParams,
-        params,
-        pattern,
-        rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
-        route: url.searchParams.get("route") ?? undefined,
-        rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
-        throwOnEmptyResults: url.searchParams.get("throwOnEmptyResults") === "1",
-      }),
+      runWithStaticParamsAfterTasks(() =>
+        callAppPrerenderStaticParams({
+          fn: generateStaticParams,
+          params,
+          pattern,
+          rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
+          route: url.searchParams.get("route") ?? undefined,
+          rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
+          throwOnEmptyResults: url.searchParams.get("throwOnEmptyResults") === "1",
+        }),
+      ),
     );
     if (result === null) return jsonNullResponse();
     return jsonResponse(staticParamsToJson(result));

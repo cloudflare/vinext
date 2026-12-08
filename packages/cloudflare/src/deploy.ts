@@ -3057,6 +3057,15 @@ export async function deploy(options: DeployOptions): Promise<void> {
 
   // Step 7: Deploy the entry Worker via the selected CLI.
   let url: string | undefined;
+  // A Response Store data cache's prerendered fallback shells, seeded into
+  // the version this deploy uploads.
+  const seedUploadedVersion =
+    shouldPrerenderLocally && prerenderDecision && nextConfig.output !== "export"
+      ? createResponseStoreSeeder(
+          root,
+          path.join(path.resolve(info.root, prerenderOutputDirs?.outDir ?? "dist"), "server"),
+        )
+      : undefined;
 
   if (shouldWarmCdnCache) {
     try {
@@ -3109,6 +3118,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
                 tprMetadataCandidates,
               )
           : undefined,
+        seedUploadedVersion,
         statusSource: warmupStatusSource,
         warmCdnConcurrency: options.warmCdnConcurrency,
         warmCdnTarget: warmCdnTarget ?? tpr?.targetUrl,
@@ -3155,6 +3165,23 @@ export async function deploy(options: DeployOptions): Promise<void> {
         ...wranglerOptions,
         promote: options.warmCdnPromote,
       });
+    }
+    if (seedUploadedVersion) {
+      // Without a staged version, the seed reaches the new version once it
+      // serves the production URL. A version uploaded without traffic, or a
+      // preview, has no URL that reaches it: seed it with --warm-cache, which
+      // stages it.
+      const seedTargetUrl = warmCdnTarget ?? (/^https:\/\//.test(url) ? url : undefined);
+      if (isPreview || options.warmCdnPromote === false || !seedTargetUrl) {
+        console.log(
+          "\n  Skipping the Response Store fallback shell seed: no production URL reaches the uploaded version. They render on their first request; deploy with --warm-cache to seed the staged version.",
+        );
+      } else {
+        await seedUploadedVersion({
+          targetUrl: seedTargetUrl,
+          headers: withWarmCacheRequestHeaders(warmCdnHeaders),
+        });
+      }
     }
   }
 

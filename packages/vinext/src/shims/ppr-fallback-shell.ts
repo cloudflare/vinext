@@ -198,7 +198,11 @@ function scheduleAbortIfReady(state: PprFallbackShellState): void {
         scheduleAbortIfReady(state);
       },
       () => {
+        // The render aborted before its last stage (sync IO, a failed stage):
+        // no stage is coming, so the shell ends now.
         state.isAbortScheduled = false;
+        if (state.stagedRendering === stages) state.stagedRendering = null;
+        scheduleAbortIfReady(state);
       },
     );
     return;
@@ -551,6 +555,16 @@ export function waitForPprFallbackShellCacheTasks(state: PprFallbackShellState):
     state.cacheReadyResolvers.push(resolve);
     scheduleCacheReadyIfSettled(state);
   });
+}
+
+/**
+ * A runtime prefetch's render ended before its stages did (sync IO, a failed
+ * stage): its result is partial, as Next.js's `onUnexpectedAbort` marks it
+ * (app-render.tsx:1888-1903), and the shell ends its holes.
+ */
+export function markPprFallbackShellUnexpectedAbort(state: PprFallbackShellState): void {
+  state.hasDynamicBoundary = true;
+  scheduleAbortIfReady(state);
 }
 
 export function preparePprFallbackShellFinalRender(state: PprFallbackShellState): void {

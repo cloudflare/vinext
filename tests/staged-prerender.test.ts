@@ -364,6 +364,48 @@ describe("runStagedPrerender", () => {
 });
 
 // Ported from Next.js: dynamic-rendering.ts (createHangingInputAbortSignal).
+// Next.js runs "use cache: private" in a runtime prerender only once the
+// session stage is released (use-cache-wrapper.ts:2202-2214, v16.4.6), so a
+// runtime prefetch's shell counts what it renders as session data.
+describe('"use cache: private" in a runtime prerender', () => {
+  it("waits for the session data stage before running", async () => {
+    const { registerCachedFunction } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.PrefetchRuntime,
+    });
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        runs++;
+        return "session";
+      },
+      "test:staged-private",
+      "private",
+    );
+    const result = workUnitAsyncStorage.run(
+      {
+        type: "prerender-runtime",
+        renderSignal: new AbortController().signal,
+        stagedRendering: controller,
+      },
+      () => cached(),
+    );
+    await nextTask();
+    expect(runs).toBe(0);
+
+    controller.advanceStage(RenderStage.Static);
+    await nextTask();
+    expect(runs).toBe(0);
+
+    controller.advanceStage(RenderStage.ShellRuntime);
+    await expect(result).resolves.toBe("session");
+    expect(runs).toBe(1);
+  });
+});
+
 describe("createHangingInputAbortSignal", () => {
   it("aborts a tick after a staged final prerender reaches its final stage", async () => {
     const stagedRendering = new StagedRenderingController({

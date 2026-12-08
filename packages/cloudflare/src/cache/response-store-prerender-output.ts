@@ -134,8 +134,10 @@ export type ResponseStoreSeedTarget = {
   fetchImpl?: typeof fetch;
 };
 
-const DEFAULT_SEED_RETRIES = 5;
-const DEFAULT_SEED_RETRY_DELAY_MS = 2_000;
+// A version override or a fresh deployment can take a while to reach every
+// colo, and until it does the previous version answers the seed with a 404.
+const DEFAULT_SEED_RETRIES = 10;
+const DEFAULT_SEED_RETRY_DELAY_MS = 3_000;
 const DEFAULT_SEED_TIMEOUT_MS = 30_000;
 
 function isRetryableSeedStatus(status: number): boolean {

@@ -266,6 +266,37 @@ export function createSegmentCacheSnapshotFields(
  * kind of data, written with the `full` strategy as Next.js's
  * `writeDynamicRenderResponseIntoCache` does for `FetchStrategy.Full`.
  */
+/**
+ * Write a navigation's committed payload into the segment cache, unless it
+ * didn't come whole from this response. One assembled from the segment cache
+ * (`assembledFromSegmentCache`) is already in it. One whose response left
+ * held layouts out (`responseSkippedLayouts`) holds layouts filled from the
+ * cache, which keep their own entries and lifetimes; Next.js caches only a
+ * navigation response rendered whole (fetch-server-response.ts:403-412).
+ * Returns whether it wrote.
+ */
+export function writeCommittedNavigationIntoSegmentCache(
+  elements: Readonly<Record<string, unknown>>,
+  options: {
+    href: string;
+    params: Readonly<Record<string, string | string[]>>;
+    dynamicStaleTimeMs: number;
+    interceptionContext: string | null;
+    assembledFromSegmentCache: boolean;
+    responseSkippedLayouts: boolean;
+  },
+): boolean {
+  if (options.assembledFromSegmentCache || options.responseSkippedLayouts) return false;
+  writeCommittedPayloadIntoSegmentCache(
+    elements,
+    options.href,
+    options.params,
+    options.dynamicStaleTimeMs,
+    options.interceptionContext,
+  );
+  return true;
+}
+
 export function writeCommittedPayloadIntoSegmentCache(
   elements: Readonly<Record<string, unknown>>,
   href: string,
