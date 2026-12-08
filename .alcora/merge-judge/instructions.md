@@ -166,8 +166,9 @@ comment you can point to, isn't one: say so in the report instead.
 ## 5. Confidence
 
 Confidence is how well you could read the change, not how well it is
-proved. A gap in its proof, such as a path its tests don't reach, is
-`tested` or `parity_gap_left`, which the workflow asks about on their own.
+proved. A gap in its proof, such as a path its tests don't reach, is a
+question for `tested`, which the workflow asks about on its own. Only a
+path you know the fix leaves broken is `parity_gap_left`.
 
 - `high`: you read the whole change and everything it touches that matters,
   and each answer above has evidence.
