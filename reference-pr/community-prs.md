@@ -126,3 +126,11 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Kept from the PR: an assets-only Wrangler config for `output: "export"`, no Cloudflare Vite plugin required. The bot review's two findings on the PR (the deploy-time plugin guard, and `getMissingDeps` still asking for the plugin) are both handled.
 - Different: the config is derived from the project's own Wrangler config (name, account, routes, environments, asset serving) instead of generated from scratch, so custom domains and `--env` keep working.
 - Follow-up (3e836c76f): TOML configs (through the project's Wrangler parser) and cf projects (Build Output default Worker in assets-only mode) deploy assets-only too.
+
+### #665, fixes #585: evaluate CommonJS node_modules in the Pages Router dev runner
+
+- Decision: `adapted` (author southpolesteve kept as the commit author).
+- Commit: af40618db, "This is #665 rebased on current main, with its review fixes".
+- Kept from the PR: a CommonJS-aware evaluator in the Pages Router direct module runner for node_modules and `.cjs` files with CommonJS markers.
+- Different: `/node_modules/` matched literally (Vite ids use forward slashes on Windows too), `createRequire` documented as loading sub-modules natively, and modules whose ssrTransform output has ESM import/export keys skip the CJS wrapper (an ESM dependency declaring its own `__filename` threw "Identifier '__filename' has already been declared" on the App Router node_modules CSS fixture).
+- Test: `tests/cjs.test.ts`.
