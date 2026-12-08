@@ -12,6 +12,7 @@ import {
 } from "../packages/vinext/src/server/pages-api-route.js";
 import { isVinextStreamedApiResponse } from "../packages/vinext/src/server/pages-node-compat.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type {
   FrameworkTracingBackendSpan,
@@ -62,6 +63,25 @@ function createMatch(
 }
 
 describe("pages api route", () => {
+  it("scopes cacheForRequest to the API request, like a page render", async () => {
+    // A database client must not outlive its request on Workers (#537):
+    // cacheForRequest gives one per request, shared by every call in it.
+    let created = 0;
+    const getClient = cacheForRequest(() => ({ id: ++created }));
+    const handler = createMatch((_req, res) => {
+      res.json({ same: getClient() === getClient(), id: getClient().id });
+    });
+    const request = () =>
+      handlePagesApiRoute({
+        match: handler,
+        request: new Request("https://example.com/api/db"),
+        url: "/api/db",
+      }).then((response) => response.json());
+
+    await expect(request()).resolves.toEqual({ same: true, id: 1 });
+    await expect(request()).resolves.toEqual({ same: true, id: 2 });
+  });
+
   it("lets a handler override response headers installed before user code", async () => {
     const response = await handlePagesApiRoute({
       initialResponseHeaders: new Headers({

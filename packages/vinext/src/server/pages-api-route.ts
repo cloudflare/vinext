@@ -28,6 +28,11 @@ import {
   runWithExecutionContext,
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
+import {
+  createRequestContext,
+  isInsideUnifiedScope,
+  runWithRequestContext,
+} from "vinext/shims/unified-request-context";
 import { NextRequest } from "vinext/shims/server";
 import { markRouteCacheabilityExplicitResponsePolicy } from "vinext/shims/cacheability-classification";
 import { hasCdnResponsePolicy } from "./cache-control.js";
@@ -176,6 +181,15 @@ export async function handlePagesApiRoute(options: HandlePagesApiRouteOptions): 
     if (hasCdnResponsePolicy(response.headers)) markRouteCacheabilityExplicitResponsePolicy();
     return response;
   };
+  // API routes get the same per-request scope as page renders, so
+  // request-scoped state (cacheForRequest, the execution context) lasts the
+  // whole request instead of falling back to per-call behavior.
+  if (!isInsideUnifiedScope()) {
+    return runWithRequestContext(
+      createRequestContext({ executionContext: options.ctx ?? getRequestExecutionContext() }),
+      run,
+    );
+  }
   return options.ctx ? runWithExecutionContext(options.ctx, run) : run();
 }
 
