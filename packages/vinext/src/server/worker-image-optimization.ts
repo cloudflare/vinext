@@ -21,6 +21,7 @@ import { VINEXT_PRERENDER_SPECIAL_ERROR_HEADER } from "./headers.js";
 import type { VinextAssetFetcher } from "./multi-stage.js";
 import { attachRequestCfMetadata, cloneRequestWithUrl } from "./request-pipeline.js";
 import { readStaticFileSignal, readStaticFileSignalRequestHeaders } from "./static-file-signal.js";
+import { fetchWorkerRemoteImage } from "./worker-remote-image.js";
 import { createStaticAssetRequest, mergeHeaders } from "./worker-utils.js";
 
 export type WorkerImageSourceOptions = {
@@ -174,6 +175,34 @@ export function fetchSignalledPublicFile(
 }
 
 /**
+ * Handle a Worker image request with the configured optimizer. A remote
+ * source images.remotePatterns (or images.domains) allows is fetched with
+ * {@link fetchWorkerRemoteImage}, as Next.js' default loader sends it through
+ * the endpoint; any other source with `fetchLocalSource`.
+ */
+export function handleWorkerImageOptimization(
+  request: Request,
+  fetchLocalSource: (sourceUrl: string, request: Request) => Promise<Response>,
+  allowedWidths: number[] | undefined,
+  imageConfig: ImageConfig | undefined,
+): Promise<Response> {
+  return handleConfiguredImageOptimization(
+    request,
+    (sourceUrl, sourceRequest) =>
+      /^https?:\/\//i.test(sourceUrl)
+        ? fetchWorkerRemoteImage(sourceUrl, {
+            dangerouslyAllowLocalIP: imageConfig?.dangerouslyAllowLocalIP === true,
+            maximumResponseBody: imageConfig?.maximumResponseBody ?? 50_000_000,
+            maximumRedirects: imageConfig?.maximumRedirects ?? 3,
+          })
+        : fetchLocalSource(sourceUrl, sourceRequest),
+    allowedWidths,
+    imageConfig,
+    { allowRemote: true },
+  );
+}
+
+/**
  * Serve the App Router image endpoint once the request handler admitted it
  * through middleware and rewrites. Config and middleware response headers are
  * sent with the image, as Next.js does.
@@ -189,7 +218,7 @@ export async function serveWorkerImageOptimization(
   const imageUrl = new URL(request.url);
   imageUrl.search = signal.search;
   const imageRequest = cloneRequestWithUrl(request, imageUrl.href);
-  const response = await handleConfiguredImageOptimization(
+  const response = await handleWorkerImageOptimization(
     // Format negotiation reads the request headers after middleware's overrides.
     signal.requestHeaders
       ? new Request(imageRequest, { headers: signal.requestHeaders })

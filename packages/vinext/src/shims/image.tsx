@@ -48,6 +48,7 @@ import {
   withConfiguredLoader,
   validateRemoteUrl,
 } from "./image-props.js";
+import { warnLoadedImageSize } from "./image-load-warnings.js";
 import { useMergedRef } from "./use-merged-ref.js";
 
 export type { ImageLoader, StaticImageData, StaticRequire };
@@ -100,36 +101,6 @@ function createSyntheticLoadEvent(img: HTMLImageElement): React.SyntheticEvent<H
       nativeEvent.stopPropagation();
     },
   };
-}
-
-const warnedMessages = new Set<string>();
-
-function warnOnce(message: string): void {
-  if (warnedMessages.has(message)) return;
-  warnedMessages.add(message);
-  console.warn(message);
-}
-
-/**
- * Dev-only check that a loaded `fill` image without a narrower `sizes` is
- * actually rendered close to the viewport width.
- * Ported from Next.js `handleLoading` in packages/next/src/client/image-component.tsx.
- */
-function warnFillImageSizes(img: HTMLImageElement, sizesInput: string | undefined): void {
-  if (sizesInput && sizesInput !== "100vw") return;
-  const widthViewportRatio = img.getBoundingClientRect().width / window.innerWidth;
-  if (widthViewportRatio >= 0.6) return;
-  const src = img.src;
-  const origSrc = new URL(src, "http://n").searchParams.get("url") || src;
-  if (sizesInput === "100vw") {
-    warnOnce(
-      `Image with src "${origSrc}" has "fill" prop and "sizes" prop of "100vw", but image is not rendered at full viewport width. Please adjust "sizes" to improve page performance. Read more: https://nextjs.org/docs/api-reference/next/image#sizes`,
-    );
-  } else {
-    warnOnce(
-      `Image with src "${origSrc}" has "fill" but is missing "sizes" prop. Please add it to improve page performance. Read more: https://nextjs.org/docs/api-reference/next/image#sizes`,
-    );
-  }
 }
 
 function preloadImageResource(input: {
@@ -257,10 +228,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     !src ||
     isInlineSrc ||
     (!loader && !__dangerouslyAllowSVG && isSvgUrl(src));
-  const checkFillSizes =
-    __isDev && fill && !isUnoptimized
-      ? (img: HTMLImageElement) => warnFillImageSizes(img, sizes)
-      : undefined;
+  const checkLoadedImageSize = __isDev
+    ? (img: HTMLImageElement) => warnLoadedImageSize(img, fill === true, !isUnoptimized, sizes)
+    : undefined;
 
   const [completedBlurSrc, setCompletedBlurSrc] = useState<string | undefined>(undefined);
   const blurComplete = completedBlurSrc === src;
@@ -319,7 +289,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
             currentOnLoadingComplete?.(img);
           }
         }
-        checkFillSizes?.(img);
+        checkLoadedImageSize?.(img);
       }
       didInsertRef.current = true;
     }
@@ -349,10 +319,10 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
             markBlurComplete();
           }
         : undefined;
-  const handleLoad = checkFillSizes
+  const handleLoad = checkLoadedImageSize
     ? (e: React.SyntheticEvent<HTMLImageElement>) => {
         handleUserLoad?.(e);
-        checkFillSizes(e.currentTarget);
+        checkLoadedImageSize(e.currentTarget);
       }
     : handleUserLoad;
 

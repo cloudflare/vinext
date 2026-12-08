@@ -94,10 +94,9 @@ export type ImageConfig = {
    * Allow image optimization for hostnames that resolve to private IP addresses.
    * Default: false.
    *
-   * Note: This field is currently reserved for future server-side remote-image
-   * fetching. vinext's image optimization endpoint only serves local files, so
-   * there is no active server-side SSRF vector — the flag is consumed client-side
-   * via the image shim instead.
+   * The remote fetch of the Node.js server checks every address a hostname
+   * resolves to; a Worker checks IP literals and `localhost` names, and
+   * leaves resolved addresses to the platform (worker-remote-image.ts).
    */
   dangerouslyAllowLocalIP?: boolean;
   /** Content-Disposition header value. Default: "inline". */
@@ -110,8 +109,9 @@ export type ImageConfig = {
    */
   formats?: string[];
   /**
-   * Remote sources the Node.js server may fetch and optimize, as in Next.js.
-   * Workers serve local sources only.
+   * Remote sources the image endpoint may fetch and optimize, as in Next.js:
+   * on Node.js through node-remote-image.ts, on Workers through
+   * worker-remote-image.ts.
    */
   remotePatterns?: RemotePattern[];
   /** Deprecated Next.js allow-list of remote hostnames. */
@@ -1105,10 +1105,9 @@ const TOO_MANY_INTERNAL_REDIRECTS_MESSAGE =
  *   localPatterns/remotePatterns again (Next.js' `isRedirect`); an invalid
  *   one answers 400.
  * - A relative Location is fetched again through the internal path; an
- *   absolute one goes through the remote fetch, which the Node.js server
- *   guards against SSRF and DNS rebinding. Workers can't pin a fetch to the
- *   address they checked, so they serve local sources only and answer 400
- *   for an absolute redirect target instead of fetching it unguarded.
+ *   absolute one goes through the host's remote fetch (node-remote-image.ts
+ *   on Node.js, worker-remote-image.ts on Workers). A host that fetches no
+ *   remote sources answers 400 for an absolute redirect target.
  */
 export async function fetchImageSourceFollowingRedirects(
   handlers: Pick<ImageHandlers, "allowRemote" | "fetchAsset">,
@@ -1175,7 +1174,8 @@ function sourceTooLargeResponse(): Response {
 export type ImageHandlers = {
   /**
    * Accept absolute sources images.remotePatterns allows, which `fetchAsset`
-   * then fetches. Only for hosts that pin the connection to checked addresses.
+   * then fetches with the host's SSRF guard: node-remote-image.ts on Node.js,
+   * worker-remote-image.ts on Workers.
    */
   allowRemote?: boolean;
   /** Fetch the source image from storage (e.g., Cloudflare ASSETS binding). */
@@ -1468,11 +1468,13 @@ export function handleConfiguredImageOptimization(
   fetchAsset: (path: string, request: Request) => Promise<Response>,
   allowedWidths?: number[],
   imageConfig?: ImageConfig,
+  options: Pick<ImageHandlers, "allowRemote"> = {},
 ): Promise<Response> {
   const optimizer = getImageOptimizer();
   return handleImageOptimization(
     request,
     {
+      allowRemote: options.allowRemote,
       fetchAsset,
       // Wrap rather than detach the method so an optimizer implemented as a
       // class instance keeps its `this` binding.

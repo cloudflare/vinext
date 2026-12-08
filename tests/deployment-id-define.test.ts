@@ -109,14 +109,14 @@ describe("image optimization define", () => {
     }
   }, 15000);
 
-  it("lets next/image send remote sources to the endpoint only on the Node.js server", async () => {
+  it("lets next/image send remote sources to the endpoint on the Node.js server and Workers", async () => {
     const tmpDir = await setupTmpProject(`export default {};`);
     try {
       expect((await runConfig(tmpDir))["process.env.__VINEXT_IMAGE_REMOTE_OPTIMIZATION"]).toBe(
         '"true"',
       );
       const workers = await runConfig(tmpDir, [{ name: "vite-plugin-cloudflare" }]);
-      expect(workers["process.env.__VINEXT_IMAGE_REMOTE_OPTIMIZATION"]).toBe('"false"');
+      expect(workers["process.env.__VINEXT_IMAGE_REMOTE_OPTIMIZATION"]).toBe('"true"');
       const nitro = await runConfig(tmpDir, [{ name: "nitro" }]);
       expect(nitro["process.env.__VINEXT_IMAGE_REMOTE_OPTIMIZATION"]).toBe('"false"');
     } finally {

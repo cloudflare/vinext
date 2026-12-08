@@ -352,6 +352,12 @@ export type NextConfig = {
   headers?: () => Promise<NextHeader[]> | NextHeader[];
   /** Image optimization config */
   images?: {
+    /**
+     * URL prefix next/image's default loader emits. Defaults to `/_next/image`
+     * under basePath; a custom path is emitted as-is, and the server keeps
+     * serving the optimizer at `/_next/image`, as in Next.js.
+     */
+    path?: string;
     /** Image loader. Defaults to "default"; only "default" and "custom" can be combined with `loaderFile`. */
     loader?: "default" | "imgix" | "cloudinary" | "akamai" | "custom";
     /** Path (relative to the project root) to a module whose default export is the image loader. */

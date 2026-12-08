@@ -66,6 +66,8 @@ On Nitro, middleware runs for `public/` files on presets where Nitro's own serve
 
 Only the production image endpoint enforces `images.localPatterns`. The dev server serves any local source, because Vite serves statically imported images from their source paths, which no pattern names.
 
+On Cloudflare Workers, `/_next/image` fetches an allowed remote source with the Worker's `fetch()`, which cannot be pinned to an address checked beforehand as Next.js pins its Node.js request. The Worker rejects a private or loopback IP address and a `localhost` host, at each redirect too, unless `images.dangerouslyAllowLocalIP` is set, and leaves hostnames that resolve to private addresses to Cloudflare's network, which does not route a deployed Worker's subrequests there. A Worker run locally, with `wrangler dev` or the dev server's workerd, has no such protection: an allowed hostname that resolves to a private address is fetched.
+
 `images.localPatterns` and `images.remotePatterns` globs support only `*` and `**`. Next.js matches them with picomatch, which also accepts braces, `?` and character classes. In `remotePatterns` pathnames, `**` matches across segments wherever it appears, where picomatch treats a `**` inside a segment like `*`.
 
 ## Dynamic imports

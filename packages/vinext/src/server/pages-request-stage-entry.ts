@@ -15,7 +15,6 @@ import type { PagesPipelineDeps } from "./pages-request-pipeline.js";
 import {
   DEFAULT_DEVICE_SIZES,
   DEFAULT_IMAGE_SIZES,
-  handleConfiguredImageOptimization,
   imageSourceStatusResponse,
   isImageOptimizationPath,
   isImageSourceBodyStatus,
@@ -808,8 +807,10 @@ async function handleRequestImpl(
             ...(vinextConfig?.images?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
             ...(vinextConfig?.images?.imageSizes ?? DEFAULT_IMAGE_SIZES),
           ];
-          const { fetchWorkerImageSource } = await import("./worker-image-optimization.js");
-          return handleConfiguredImageOptimization(
+          const { fetchWorkerImageSource, handleWorkerImageOptimization } =
+            await import("./worker-image-optimization.js");
+          // A remote source images.remotePatterns allows is fetched too.
+          return handleWorkerImageOptimization(
             imageRequest,
             (sourceUrl, sourceImageRequest) =>
               fetchWorkerImageSource(sourceUrl, sourceImageRequest, {

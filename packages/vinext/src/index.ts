@@ -4229,6 +4229,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__VINEXT_IMAGE_DOMAINS"] = JSON.stringify(
           JSON.stringify(nextConfig.images?.domains ?? []),
         );
+        // `images.path`, the URL prefix next/image emits (shims/image-props.ts).
+        defines["process.env.__VINEXT_IMAGE_PATH"] = JSON.stringify(
+          typeof nextConfig.images?.path === "string" ? nextConfig.images.path : "",
+        );
         // Expose allowed image widths (union of deviceSizes + imageSizes) for
         // server-side validation. Matches Next.js behavior: only configured
         // sizes are accepted by the image optimization endpoint.
@@ -4553,10 +4557,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             typeof p.name === "string" &&
             (p.name === "nitro" || p.name.startsWith("nitro:")),
         );
-        // Only the Node.js server fetches remote image sources (with DNS
-        // pinning); Workers and Nitro keep rendering them as-is.
+        // The Node.js server (with DNS pinning) and Workers
+        // (worker-remote-image.ts) fetch remote image sources; Nitro keeps
+        // rendering them as-is.
         defines["process.env.__VINEXT_IMAGE_REMOTE_OPTIMIZATION"] = JSON.stringify(
-          String(!hasCloudflarePlugin && !hasNitroPlugin),
+          String(!hasNitroPlugin),
         );
 
         // Resolve PostCSS string plugin names that Vite can't handle.

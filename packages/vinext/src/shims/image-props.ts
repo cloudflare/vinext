@@ -167,14 +167,15 @@ function sanitizeCssUrl(url: string): string | undefined {
   return url;
 }
 
-/** Whether the server optimizes remote sources (the Node.js server; not Workers). */
+/** Whether the server optimizes remote sources (the Node.js server and Workers; not Nitro). */
 const __remoteImagesOptimized = process.env.__VINEXT_IMAGE_REMOTE_OPTIMIZATION === "true";
 
 /**
- * Whether `/_next/image` optimizes this remote src: the build serves from the
- * Node.js server, which fetches remote sources safely, and images.remotePatterns
- * (or images.domains) allows it. Next.js' default loader sends such a src
- * through the endpoint; elsewhere vinext keeps rendering it as-is.
+ * Whether `/_next/image` optimizes this remote src: the build serves from a
+ * host that fetches remote sources (the Node.js server or a Worker), and
+ * images.remotePatterns (or images.domains) allows it. Next.js' default loader
+ * sends such a src through the endpoint; elsewhere vinext keeps rendering it
+ * as-is.
  */
 export function isServerOptimizedRemoteUrl(src: string): boolean {
   if (!__remoteImagesOptimized || !/^https?:\/\//i.test(src)) return false;
@@ -412,11 +413,34 @@ function extractLocalDeploymentId(src: string): { src: string; deploymentId?: st
   };
 }
 
-// Next.js defaults `images.path` to `${basePath}/_next/image` and appends a
-// slash when trailingSlash is enabled. The `url` source is never prefixed.
-const __imageEndpoint = `${process.env.__NEXT_ROUTER_BASEPATH ?? ""}/_next/image${
-  process.env.__VINEXT_TRAILING_SLASH === "true" ? "/" : ""
-}`;
+const DEFAULT_IMAGE_PATH = "/_next/image";
+
+/**
+ * The URL prefix next/image's default loader emits: `images.path`, normalized
+ * as Next.js' config does (packages/next/src/server/config.ts): only the
+ * default `/_next/image` gains the basePath, and a slash is appended under
+ * trailingSlash. A custom path is only advertised; the server keeps serving
+ * the optimizer at `/_next/image`, so a proxy or CDN in front of the app maps
+ * the custom path to it. The `url` source is never prefixed.
+ */
+function resolveImageEndpoint(): string {
+  const basePath = process.env.__NEXT_ROUTER_BASEPATH ?? "";
+  let imagePath = process.env.__VINEXT_IMAGE_PATH || DEFAULT_IMAGE_PATH;
+  if (
+    imagePath === DEFAULT_IMAGE_PATH &&
+    basePath &&
+    imagePath !== basePath &&
+    !imagePath.startsWith(`${basePath}/`)
+  ) {
+    imagePath = `${basePath}${imagePath}`;
+  }
+  if (process.env.__VINEXT_TRAILING_SLASH === "true" && !imagePath.endsWith("/")) {
+    imagePath += "/";
+  }
+  return imagePath;
+}
+
+const __imageEndpoint = resolveImageEndpoint();
 
 /**
  * Parse a `quality` prop like Next.js's `getInt` (shared/lib/get-img-props.ts):

@@ -60,9 +60,10 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     );
   });
 
-  async function importWithRouterEnv(basePath: string, trailingSlash: boolean) {
+  async function importWithRouterEnv(basePath: string, trailingSlash: boolean, imagePath = "") {
     vi.stubEnv("__NEXT_ROUTER_BASEPATH", basePath);
     vi.stubEnv("__VINEXT_TRAILING_SLASH", String(trailingSlash));
+    vi.stubEnv("__VINEXT_IMAGE_PATH", imagePath);
     vi.resetModules();
     return import("../packages/vinext/src/shims/image.js");
   }
@@ -98,6 +99,33 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
       vi.resetModules();
     }
   });
+
+  // Next.js normalizes images.path in packages/next/src/server/config.ts:
+  // only the default path gains basePath, and trailingSlash appends one slash.
+  // The optimizer itself stays at /_next/image (cloudflare/vinext#4769).
+  // Based on cloudflare/vinext#4777 by @Duo-ee.
+  it.each([
+    ["/media/image", false, "/media/image?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+    ["/media/image", true, "/media/image/?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+    ["/media/image/", true, "/media/image/?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+    ["https://cdn.example.com/img", false, "https://cdn.example.com/img?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+    ["/_next/image", false, "/docs/_next/image?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+  ] as const)(
+    "emits images.path %s (trailingSlash %s) without basePath unless it is the default",
+    async (imagePath, trailingSlash, expected) => {
+      try {
+        const { imageOptimizationUrl } = await importWithRouterEnv(
+          "/docs",
+          trailingSlash,
+          imagePath,
+        );
+        expect(imageOptimizationUrl("/docs/test.jpg", 828)).toBe(expected);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    },
+  );
 
   it("Image SSR src starts with /_next/image, not /_vinext/image", () => {
     const html = ReactDOMServer.renderToString(
