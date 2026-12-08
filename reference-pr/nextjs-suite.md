@@ -9,8 +9,11 @@ CI (`.github/workflows/nextjs-deploy-suite.yml`).
 | ----------- | ------------------------------------ | ------ | ------ | --------- | ---------------------------- |
 | 46418558307 | up to 8a5657f1f                      | 3516   | 607    | 85.3%     | 3376 / 747, 81.9%            |
 | 46426772451 | 796ae683b (after the upstream merge) | 3565   | 558    | 86.5%     | 3376 / 747, 81.9%            |
+| 48135078493 | 822f88f6a                            | 3557   | 578    | 86.0%     | 3376 / 747, 81.9%            |
 
-The final run, with every test passing, will be added here.
+Run 48135078493: 41 tests fixed and 61 regressed against 46426772451; the regressions (middleware-trailing-slash,
+segment-cache prefetch shells, instrumentation-client-hook, legacy image unicode, loader-config, and five singles) are
+traced to their commits in the regression mission. The final run, with every test passing, will be added here.
 
 ## Branch fixes by suite (30/11/2026)
 
