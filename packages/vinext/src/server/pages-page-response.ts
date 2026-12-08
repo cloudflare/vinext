@@ -37,6 +37,11 @@ import { readStreamAsText } from "../utils/text-stream.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import {
+  createPagesStyledJsxRegistry,
+  insertHtmlAfterPagesRoot,
+  type PagesStyledJsxRuntime,
+} from "./pages-styled-jsx.js";
+import {
   applyDocumentAssetProps,
   extractDocumentAssetProps,
 } from "./pages-document-asset-props.js";
@@ -239,6 +244,11 @@ type RenderPagesPageResponseOptions = {
   crossOrigin?: string;
   disableOptimizedLoading: boolean;
   statusCode?: number;
+  /**
+   * Next's styled-jsx runtime (`virtual:vinext-styled-jsx-runtime`), or null
+   * when the app has none. Each render collects `<style jsx>` rules with it.
+   */
+  styledJsx?: PagesStyledJsxRuntime | null;
   vinext?: VinextNextData["__vinext"];
   nextData?: PagesNextDataExtras;
   /**
@@ -440,6 +450,7 @@ async function buildPagesCompositeStream(
   bodyStream: ReadableStream<Uint8Array>,
   shellPrefix: string,
   shellSuffix: string,
+  getLateBodyHTML: () => string,
 ): Promise<ReadableStream<Uint8Array>> {
   const encoder = new TextEncoder();
 
@@ -458,7 +469,7 @@ async function buildPagesCompositeStream(
       } finally {
         reader.releaseLock();
       }
-      controller.enqueue(encoder.encode(shellSuffix));
+      controller.enqueue(encoder.encode(insertHtmlAfterPagesRoot(shellSuffix, getLateBodyHTML())));
       controller.close();
     },
   });
@@ -494,6 +505,8 @@ async function writePagesIsrCache(options: {
   routePattern: string;
   shellPrefix: string;
   shellSuffix: string;
+  /** HTML known only once the body finished (late styled-jsx rules). */
+  getLateBodyHTML: () => string;
   status: number;
   stream: ReadableStream<Uint8Array>;
   setCache: RenderPagesPageResponseOptions["isrSet"];
@@ -503,7 +516,10 @@ async function writePagesIsrCache(options: {
     options.cacheKey,
     {
       kind: "PAGES",
-      html: options.shellPrefix + bodyHtml + options.shellSuffix,
+      html:
+        options.shellPrefix +
+        bodyHtml +
+        insertHtmlAfterPagesRoot(options.shellSuffix, options.getLateBodyHTML()),
       pageData: options.pageData,
       headers: undefined,
       status: options.status,
@@ -592,10 +608,13 @@ export async function renderPagesPageResponse(
   // user does not define `getInitialProps`. The contract (including
   // `withScriptNonce` and `styles` rendering) lives in the shared helper so
   // prod and dev stay in lockstep.
+  // One styled-jsx registry per render, as Next.js creates in render.tsx.
+  const styledJsx = createPagesStyledJsxRegistry(options.styledJsx);
   const traceDocument = options.traceDocument ?? ((callback) => callback());
   const documentResult = await traceDocument(async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent: options.DocumentComponent,
+      styledJsx,
       enhancePageElement: options.enhancePageElement,
       renderToReadableStream: options.renderToReadableStream,
       // Render the collected `styles` fragment with the plain stream renderer
@@ -636,7 +655,11 @@ export async function renderPagesPageResponse(
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
       const pageElement = withScriptNonce(
-        React.createElement(React.Fragment, null, options.createPageElement(renderProps)),
+        React.createElement(
+          React.Fragment,
+          null,
+          styledJsx.wrap(options.createPageElement(renderProps)),
+        ),
         options.scriptNonce,
         options.initialStylesheetHrefs,
       );
@@ -677,6 +700,21 @@ export async function renderPagesPageResponse(
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += documentRenderPage.stylesHTML;
   }
+  // Without a custom `getInitialProps`, Next.js renders
+  // `jsxStyleRegistry.styles()` as the Document's `styles`, at the end of the
+  // head. The shell has rendered, so its `<style jsx>` rules are registered.
+  // (The renderPage path already flushed the registry into `stylesHTML`.)
+  const shellStyledJsxHTML = styledJsx.takeStylesHTML({ nonce: options.scriptNonce });
+  if (shellStyledJsxHTML) {
+    if (tailHeadHTML) tailHeadHTML += "\n  ";
+    tailHeadHTML += shellStyledJsxHTML;
+  }
+  // Rules registered by Suspense content that streamed after the head was
+  // sent. Taken once, after the body ends; the response and the ISR copy
+  // share the result.
+  let lateStyledJsxHTML: string | undefined;
+  const getLateBodyHTML = (): string =>
+    (lateStyledJsxHTML ??= styledJsx.takeStylesHTML({ nonce: options.scriptNonce }));
   const { prefix: shellPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
     fontHeadHTML,
     nextDataScript,
@@ -731,6 +769,7 @@ export async function renderPagesPageResponse(
       setCache: options.isrSet,
       shellPrefix,
       shellSuffix,
+      getLateBodyHTML,
       // Next.js stores no status for a Pages entry, so one that `_app` or
       // `_document` set on its res never replays from the cache.
       status: options.isStaticPropsRoute ? (options.statusCode ?? 200) : finalStatus,
@@ -765,6 +804,7 @@ export async function renderPagesPageResponse(
     responseBodyStream,
     shellPrefix,
     shellSuffix,
+    getLateBodyHTML,
   );
 
   // Capture user-set Cache-Control (from getServerSideProps's res.setHeader)

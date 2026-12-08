@@ -96,6 +96,12 @@ import {
 } from "./pages-document-initial-props.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
 import {
+  createPagesStyledJsxRegistry,
+  insertHtmlAfterPagesRoot,
+  type PagesStyledJsxRuntime,
+} from "./pages-styled-jsx.js";
+import { STYLED_JSX_RUNTIME_ID } from "../plugins/styled-jsx.js";
+import {
   hasPagesGetInitialProps,
   loadDevAppInitialProps,
   loadPagesGetInitialProps,
@@ -390,9 +396,16 @@ async function streamPageToResponseImpl(
   // streaming path stays as the default for the common case. The contract
   // (including `withScriptNonce` and `styles` rendering) lives in the shared
   // helper so dev and prod stay in lockstep.
+  // One styled-jsx registry per render (Next.js render.tsx). The runtime
+  // loads through the module runner so it is the instance the compiled
+  // `styled-jsx/style` imports of the page use (server/pages-styled-jsx.ts).
+  const styledJsx = createPagesStyledJsxRegistry(
+    (await runner.import(STYLED_JSX_RUNTIME_ID)) as PagesStyledJsxRuntime | undefined,
+  );
   const renderDocument = async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent,
+      styledJsx,
       enhancePageElement,
       renderToReadableStream: ReactDOMServer.renderToReadableStream,
       renderStylesToString: renderToStringAsync,
@@ -413,7 +426,9 @@ async function streamPageToResponseImpl(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
-      bodyStream = await ReactDOMServer.renderToReadableStream(element);
+      bodyStream = await ReactDOMServer.renderToReadableStream(
+        styledJsx.wrap(element) as React.ReactElement,
+      );
     }
 
     if (documentRenderPage.status === "skipped") {
@@ -451,6 +466,13 @@ async function streamPageToResponseImpl(
   if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += documentRenderPage.stylesHTML;
+  }
+  // The shell's `<style jsx>` rules close the head, where Next.js renders the
+  // Document's `styles` (same as pages-page-response.ts).
+  const shellStyledJsxHTML = styledJsx.takeStylesHTML({ nonce: scriptNonce });
+  if (shellStyledJsxHTML) {
+    if (tailHeadHTML) tailHeadHTML += "\n  ";
+    tailHeadHTML += shellStyledJsxHTML;
   }
 
   // Build the document shell with a placeholder for the body
@@ -597,7 +619,10 @@ async function streamPageToResponseImpl(
   res.write(prefix);
 
   if (bufferedBody !== null) {
-    res.end(bufferedBody + suffix);
+    res.end(
+      bufferedBody +
+        insertHtmlAfterPagesRoot(suffix, styledJsx.takeStylesHTML({ nonce: scriptNonce })),
+    );
     return;
   }
 
@@ -613,8 +638,9 @@ async function streamPageToResponseImpl(
     reader.releaseLock();
   }
 
-  // Write the document suffix (closing tags, scripts)
-  res.end(suffix);
+  // Write the document suffix (closing tags, scripts), after the rules that
+  // Suspense content registered once the head was already sent.
+  res.end(insertHtmlAfterPagesRoot(suffix, styledJsx.takeStylesHTML({ nonce: scriptNonce })));
 }
 
 async function streamPageToResponse(
@@ -949,16 +975,18 @@ export function createSSRHandler(
         }
 
         // Match Next.js loadComponents: resolve the page, _app, and _document
-        // beneath one findPageComponents span before data methods run.
+        // beneath one findPageComponents span before data methods run. Next.js
+        // evaluates _document, then _app, then the page
+        // (test/e2e/app-document-import-order).
         const { pageModule, AppComponent, appFilePath, DocumentComponent } =
           await traceFindPageComponents(route.pattern, async () => {
-            const pageModule = await importModule(runner, route.filePath);
-            const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
-            const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
             const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
             const docModule = docFilePath
               ? ((await runner.import(docFilePath)) as Record<string, unknown>)
               : null;
+            const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
+            const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
+            const pageModule = await importModule(runner, route.filePath);
             return {
               pageModule,
               // oxlint-disable-next-line typescript/no-explicit-any
@@ -1536,6 +1564,23 @@ export function createSSRHandler(
           const initialProps = await loadPagesGetInitialProps(PageComponent, {
             req,
             res,
+            // Next.js gives the page's getInitialProps ctx an AppTree
+            // (render.tsx), built from the default App when there is no _app.
+            AppTree: (appTreeProps: Record<string, unknown>) => {
+              const appTree = AppComponent
+                ? React.createElement(AppComponent, {
+                    ...appTreeProps,
+                    Component: PageComponent,
+                    router: routerShim.default,
+                  })
+                : React.createElement(
+                    PageComponent,
+                    (appTreeProps.pageProps as Record<string, unknown> | undefined) ?? {},
+                  );
+              return typeof routerShim.wrapWithRouterContext === "function"
+                ? routerShim.wrapWithRouterContext(appTree)
+                : appTree;
+            },
             pathname: patternToNextFormat(route.pattern),
             query,
             asPath: requestAsPath,
@@ -1984,11 +2029,12 @@ async function renderErrorPage(
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
         await traceFindPageComponents(errorPage, async () => {
-          const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
-          const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
-          const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
+          // _document, then _app, then the page, as Next.js evaluates them.
           const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
           const docModule = docFilePath ? await importModule(runner, docFilePath) : null;
+          const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
+          const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
+          const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
           return {
             errorModule,
             // oxlint-disable-next-line typescript/no-explicit-any
@@ -2100,6 +2146,14 @@ async function renderErrorPage(
             pathname: errorPage,
             query: errorRouter.query,
             asPath: renderUrl,
+            AppTree: (appTreeProps: Record<string, unknown>) => {
+              const appTree = createElement(AppComponent, {
+                ...appTreeProps,
+                Component: ErrorComponent,
+                router: serverRouter,
+              });
+              return wrapFn ? wrapFn(appTree) : appTree;
+            },
           },
         });
         if (res.headersSent || res.writableEnded) return;

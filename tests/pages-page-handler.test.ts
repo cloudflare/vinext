@@ -961,6 +961,33 @@ describe("createPagesPageHandler — _next/data", () => {
     expect(response.headers.getSetCookie()).toEqual(stagedHeaders.getSetCookie());
   });
 
+  it("keeps the getServerSideProps status and every Set-Cookie on Pages data responses (#2779)", async () => {
+    const route = makeRoute(
+      "/about",
+      makePageModule({
+        getServerSideProps: async ({
+          res,
+        }: {
+          res: { statusCode: number; setHeader(name: string, value: string[]): void };
+        }) => {
+          res.statusCode = 401;
+          res.setHeader("Set-Cookie", ["a=1; Path=/", "b=2; Path=/"]);
+          return { props: { denied: true } };
+        },
+      }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+    const dataUrl = "/_next/data/test-build-id/about.json";
+
+    const response = await handler(makeRequest(dataUrl), dataUrl, null, null, null);
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(response.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+    const body = (await response.json()) as { pageProps: Record<string, unknown> };
+    expect(body.pageProps).toEqual(expect.objectContaining({ denied: true }));
+  });
+
   it("returns 404 JSON for _next/data with wrong buildId", async () => {
     const handler = createPagesPageHandler(makeOpts());
     const badUrl = "/_next/data/wrong-build-id/about.json";
@@ -2615,5 +2642,68 @@ describe("createPagesPageHandler — x-nextjs-deployment-id", () => {
         process.env.__VINEXT_DEPLOYMENT_ID = savedId;
       }
     }
+  });
+});
+
+describe("createPagesPageHandler — notFound marker for the App Router", () => {
+  function makeNotFoundHandler(pageModule: Record<string, unknown>) {
+    const pageRoute = makeRoute("/missing", { ...makePageModule(), ...pageModule });
+    return createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [pageRoute, makeRoute("/404")],
+        matchRoute: (url, routes) => {
+          const pathname = url.split("?")[0];
+          const route = routes.find((candidate) => candidate.pattern === pathname);
+          return route ? { route, params: {} } : null;
+        },
+      }),
+    );
+  }
+
+  it("marks a document notFound 404 when the App bridge asks for it", async () => {
+    const handler = makeNotFoundHandler({ getStaticProps: async () => ({ notFound: true }) });
+
+    const response = await handler(makeRequest("/missing"), "/missing", null, null, {
+      markNotFound: true,
+    });
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("x-vinext-pages-not-found")).toBe("1");
+  });
+
+  it("does not mark a notFound 404 when the App bridge did not ask", async () => {
+    const handler = makeNotFoundHandler({ getStaticProps: async () => ({ notFound: true }) });
+
+    const response = await handler(makeRequest("/missing"), "/missing", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("x-vinext-pages-not-found")).toBeNull();
+  });
+
+  it("does not mark a data request's notFound response", async () => {
+    const handler = makeNotFoundHandler({ getStaticProps: async () => ({ notFound: true }) });
+
+    const response = await handler(makeRequest("/missing"), "/missing", null, null, {
+      isDataReq: true,
+      markNotFound: true,
+    });
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("x-vinext-pages-not-found")).toBeNull();
+  });
+
+  it("does not mark a page that renders with its own 404 status", async () => {
+    const handler = makeNotFoundHandler({
+      getServerSideProps: async ({ res }: { res: { statusCode: number } }) => {
+        res.statusCode = 404;
+        return { props: {} };
+      },
+    });
+
+    const response = await handler(makeRequest("/missing"), "/missing", null, null, {
+      markNotFound: true,
+    });
+
+    expect(response.headers.get("x-vinext-pages-not-found")).toBeNull();
   });
 });

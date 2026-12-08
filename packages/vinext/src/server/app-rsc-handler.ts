@@ -55,6 +55,7 @@ import {
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_PAGES_NOT_FOUND_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
@@ -1149,6 +1150,37 @@ function withUnmatchedRouteCacheControl(response: Response): Response {
   const markedResponse = withNeverCacheControl(response);
   unmatchedRouteResponses.add(markedResponse);
   return markedResponse;
+}
+
+function withoutPagesNotFoundMarker(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.delete(VINEXT_PAGES_NOT_FOUND_HEADER);
+  return preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
+}
+
+/** Give an App not-found that replaces a Pages notFound the source route's Cache-Control. */
+function withPagesNotFoundCacheControl(
+  appNotFoundResponse: Response,
+  pagesNotFoundResponse: Response,
+): Response {
+  const cacheControl = pagesNotFoundResponse.headers.get("Cache-Control");
+  const headers = new Headers(appNotFoundResponse.headers);
+  if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
+  return preserveFullyBufferedBodyMetadata(
+    appNotFoundResponse,
+    new Response(appNotFoundResponse.body, {
+      headers,
+      status: appNotFoundResponse.status,
+      statusText: appNotFoundResponse.statusText,
+    }),
+  );
 }
 
 // As in Next.js, every response to a Server Action carries its never-cache
@@ -2793,6 +2825,46 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   // `fallback: false` pages that rejected the path. Next.js skips a route it
   // already invoked for the rest of the request, even after a rewrite.
   const pagesNoFallbackRoutes = new Set<string>();
+  // The App Router not-found render, before any cache policy is applied. `rendered`
+  // is true when it rendered here rather than through a response stage.
+  const renderAppNotFound = async (): Promise<{ response: Response; rendered: boolean } | null> => {
+    setFrameworkRequestRoute("/404", isRscRequest);
+    const notFoundResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
+    if (notFoundResponseStage) {
+      const response = await notFoundResponseStage(responseStageRequest(), {
+        kind: "app-not-found",
+        buildId: options.buildId,
+        cacheability: responseStageCacheability(resolvedUrl),
+        canonicalPathname,
+        cleanPathname,
+        draftModeCookie,
+        isRscRequest,
+        middlewareCookieOverlay,
+        mountedSlotsHeader,
+        // The response stage that renders this 404 hands it back to the last
+        // page that rejected the path, as the single-stage bridge does.
+        ...(pagesNoFallbackRoutes.size > 0
+          ? { noFallbackOwner: [...pagesNoFallbackRoutes].at(-1) }
+          : {}),
+        protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+        requestOrigin: url.origin,
+        renderMode,
+        resolvedUrl,
+        scriptNonce: scriptNonce ?? null,
+      });
+      return { response: await composeResponseStageResponse(response), rendered: false };
+    }
+    const response = await traceAppPageRender("/404", "render", () =>
+      options.renderNotFound({
+        isRscRequest,
+        middlewareContext,
+        request,
+        route: null,
+        scriptNonce,
+      }),
+    );
+    return response ? { response, rendered: true } : null;
+  };
   const renderPagesForMatchKind = async (
     matchKind: "dynamic" | "static",
   ): Promise<Response | null> => {
@@ -2938,6 +3010,19 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             }),
           )) ?? null)
         : null;
+    if (response?.headers.has(VINEXT_PAGES_NOT_FOUND_HEADER)) {
+      // With the app directory enabled, Next.js renders the App Router
+      // not-found for a Pages route's notFound result, and keeps the source
+      // route's Cache-Control (pages-handler.ts render404, base-server.ts
+      // renderErrorToResponseImpl).
+      const appNotFound = await renderAppNotFound();
+      if (appNotFound) {
+        options.clearRequestContext();
+        const notFound = withPagesNotFoundCacheControl(appNotFound.response, response);
+        return appNotFound.rendered ? markAppRscApplicationResponse(notFound) : notFound;
+      }
+      response = withoutPagesNotFoundMarker(response);
+    }
     if (response) preserveRouteCacheabilityResponsePolicy();
     if (!response) return null;
     if (sharedOuterPolicyNeedsReconciliation) {
@@ -3313,48 +3398,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     }
 
     const renderUnmatchedRoute = async (): Promise<Response> => {
-      setFrameworkRequestRoute("/404", isRscRequest);
-      const notFoundResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
-      if (notFoundResponseStage) {
-        const response = await notFoundResponseStage(responseStageRequest(), {
-          kind: "app-not-found",
-          buildId: options.buildId,
-          cacheability: responseStageCacheability(resolvedUrl),
-          canonicalPathname,
-          cleanPathname,
-          draftModeCookie,
-          isRscRequest,
-          middlewareCookieOverlay,
-          mountedSlotsHeader,
-          // The response stage that renders this 404 hands it back to the last
-          // page that rejected the path, as the single-stage bridge does.
-          ...(pagesNoFallbackRoutes.size > 0
-            ? { noFallbackOwner: [...pagesNoFallbackRoutes].at(-1) }
-            : {}),
-          protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
-          requestOrigin: url.origin,
-          renderMode,
-          resolvedUrl,
-          scriptNonce: scriptNonce ?? null,
-        });
+      const appNotFound = await renderAppNotFound();
+      if (appNotFound) {
         // As in Next.js, an unmatched route's 404 is never cached.
-        return withUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
-      }
-
-      const renderedNotFoundResponse = await traceAppPageRender("/404", "render", () =>
-        options.renderNotFound({
-          isRscRequest,
-          middlewareContext,
-          request,
-          route: null,
-          scriptNonce,
-        }),
-      );
-      if (renderedNotFoundResponse) {
-        // The root layout can redirect() during this render.
-        return markAppRscApplicationResponse(
-          withUnmatchedRouteCacheControl(renderedNotFoundResponse),
-        );
+        const response = withUnmatchedRouteCacheControl(appNotFound.response);
+        // The root layout can redirect() during a local render.
+        return appNotFound.rendered ? markAppRscApplicationResponse(response) : response;
       }
 
       options.clearRequestContext();

@@ -44,6 +44,7 @@ import { tracePagesDocumentStream, traceFindPageComponents } from "./pages-execu
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import type { PagesI18nRenderContext } from "./pages-page-response.js";
 import type { RenderPageEnhancers } from "./pages-document-initial-props.js";
+import type { PagesStyledJsxRuntime } from "./pages-styled-jsx.js";
 import {
   BROWSER_REVALIDATE_CACHE_CONTROL,
   NEVER_CACHE_CONTROL,
@@ -97,6 +98,7 @@ import {
   NEXTJS_CACHE_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_CACHE_HEADER,
+  VINEXT_PAGES_NOT_FOUND_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "./headers.js";
@@ -183,6 +185,16 @@ function withPagesCacheState(
   } else {
     setCacheStateHeaders(headers, state);
   }
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
+}
+
+function withPagesNotFoundMarker(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set(VINEXT_PAGES_NOT_FOUND_HEADER, "1");
   return new Response(response.body, {
     headers,
     status: response.status,
@@ -405,11 +417,22 @@ export type CreatePagesPageHandlerOptions = {
   AppComponent: ComponentType | null;
   /** The `_document` page component (or null). */
   DocumentComponent: ComponentType | null;
+  /**
+   * Next's styled-jsx runtime from `virtual:vinext-styled-jsx-runtime`, or
+   * null when the app has no `next` package to provide it.
+   */
+  styledJsx?: PagesStyledJsxRuntime | null;
 };
 
 // Internal render options (mirrors the options shape passed to `renderPage`).
 type RenderPageOptions = {
   isDataReq?: boolean;
+  /**
+   * Set by the App Router's hybrid Pages bridge. A document 404 rendered for
+   * this route's `notFound` result carries VINEXT_PAGES_NOT_FOUND_HEADER so
+   * the App Router can render its not-found instead.
+   */
+  markNotFound?: boolean;
   statusCode?: number;
   asPath?: string;
   originalUrl?: string;
@@ -505,6 +528,7 @@ export function createPagesPageHandler(
     enhancePageElement,
     AppComponent,
     DocumentComponent,
+    styledJsx,
   } = opts;
 
   function renderToStringAsync(element: ReactNode): Promise<string> {
@@ -1131,6 +1155,7 @@ export function createPagesPageHandler(
               return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
             },
             DocumentComponent,
+            styledJsx,
             err: err instanceof Error ? err : undefined,
             flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
             fontLinkHeader,
@@ -1364,6 +1389,9 @@ export function createPagesPageHandler(
           } else if (pageDataResult.cacheState) {
             notFoundResponse = withPagesCacheState(notFoundResponse, pageDataResult.cacheState);
           }
+          if (options?.markNotFound) {
+            notFoundResponse = withPagesNotFoundMarker(notFoundResponse);
+          }
           // Whichever 404 rendered, the build records the source route's lifetime.
           if (pageDataResult.revalidateSeconds !== undefined) {
             applyPagesPrerenderRevalidateHeader(
@@ -1500,9 +1528,20 @@ export function createPagesPageHandler(
               headers.set(NEXTJS_DEPLOYMENT_ID_HEADER, deploymentId);
             }
           }
+          // Next.js runs gSSP on the real `res` and sends the data JSON
+          // through `sendRenderResult` on that same `res`
+          // (route-modules/pages/pages-handler.ts), so a status gSSP set
+          // (`res.statusCode = 401`) reaches `_next/data` exactly as it
+          // reaches the HTML document. The client router hard-navigates on
+          // any non-OK data response, which then renders that HTML status.
+          const dataStatus =
+            gsspRes && typeof gsspRes.statusCode === "number" ? gsspRes.statusCode : 200;
           return finalizePagesPreviewResponse(
             withBrowserPolicy(
-              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, { headers }),
+              buildNextDataPropsJsonResponse(renderProps, safeJsonStringify, {
+                headers,
+                status: dataStatus,
+              }),
             ),
             preview,
           );

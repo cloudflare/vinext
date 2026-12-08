@@ -17,7 +17,15 @@ type StyledJsxPluginOptions = {
   importModule?: (url: string) => Promise<NextSwcModule>;
 };
 
-const STYLED_JSX_IMPORT_RE = /^styled-jsx(?:\/.*)?$/;
+/**
+ * Exports Next's `StyleRegistry`/`createStyleRegistry` for the Pages server
+ * render, or nulls when no `next` package provides styled-jsx.
+ */
+export const STYLED_JSX_RUNTIME_ID = "virtual:vinext-styled-jsx-runtime";
+const RESOLVED_STYLED_JSX_RUNTIME_ID = `\0${STYLED_JSX_RUNTIME_ID}`;
+// `styled-jsx` and its subpaths, plus the Pages runtime virtual module.
+const STYLED_JSX_RESOLVE_RE = /^(?:styled-jsx(?:\/.*)?|virtual:vinext-styled-jsx-runtime)$/;
+const RESOLVED_STYLED_JSX_RUNTIME_RE = /^\0virtual:vinext-styled-jsx-runtime$/;
 // Browser-side entry points: compiled `<style jsx>` imports `styled-jsx/style`,
 // and App Router style registries import `styled-jsx`.
 const STYLED_JSX_RUNTIME_IDS = ["styled-jsx", "styled-jsx/style"];
@@ -150,8 +158,9 @@ export function createStyledJsxPlugin(
       }
     },
     resolveId: {
-      filter: { id: STYLED_JSX_IMPORT_RE },
+      filter: { id: STYLED_JSX_RESOLVE_RE },
       async handler(source, _importer, resolveOptions) {
+        if (source === STYLED_JSX_RUNTIME_ID) return RESOLVED_STYLED_JSX_RUNTIME_ID;
         const packageJson = getNextPackageJson();
         if (development && packageJson && this.environment.name === "client") {
           // An absolute path would bypass the dev dependency optimizer and
@@ -169,6 +178,25 @@ export function createStyledJsxPlugin(
         } catch {
           return null;
         }
+      },
+    },
+    load: {
+      filter: { id: RESOLVED_STYLED_JSX_RUNTIME_RE },
+      handler(id) {
+        if (id !== RESOLVED_STYLED_JSX_RUNTIME_ID) return null;
+        // The Pages server render wraps each page in this registry so
+        // `<style jsx>` rules reach the SSR HTML (server/pages-styled-jsx.ts).
+        // The bare `styled-jsx` import goes through resolveId above, so it is
+        // the same Next-owned instance the compiled `styled-jsx/style` imports
+        // use. Without Next's styled-jsx nothing can compile `<style jsx>`
+        // (the transform below throws), so there is nothing to collect.
+        let hasRuntime = false;
+        try {
+          hasRuntime = Boolean(getNextRequire()?.resolve("styled-jsx"));
+        } catch {}
+        return hasRuntime
+          ? 'export { StyleRegistry, createStyleRegistry } from "styled-jsx";\n'
+          : "export const StyleRegistry = null;\nexport const createStyleRegistry = null;\n";
       },
     },
     transform: {
@@ -194,6 +222,12 @@ export function createStyledJsxPlugin(
           filename: stripViteModuleQuery(id),
           sourceMaps: true,
           module: { type: "es6" },
+          // Next's SWC transform runs its `next_ssg` pass unless this is set,
+          // which deletes `getServerSideProps`/`getStaticProps` from the
+          // module: every styled-jsx page then rendered without its props.
+          // Next.js sets it for server compiles; vinext's own
+          // strip-server-exports plugin already owns client-side stripping.
+          disableNextSsg: true,
           styledJsx: { useLightningcss: false },
           jsc: {
             parser: parserOptions(id),

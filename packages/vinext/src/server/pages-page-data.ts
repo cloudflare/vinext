@@ -722,8 +722,9 @@ async function loadPagesAppInitialRenderProps(
   }
 
   const { req, res, responsePromise } = getSharedReqRes();
+  const AppTree = options.createAppTree ?? options.createPageElement;
   const initialProps = await loadPagesGetInitialProps(options.AppComponent, {
-    AppTree: options.createAppTree ?? options.createPageElement,
+    AppTree,
     Component: options.pageModule.default,
     router:
       options.router ??
@@ -739,6 +740,9 @@ async function loadPagesAppInitialRenderProps(
       pathname: options.routePattern,
       query: options.query,
       asPath: options.asPath ?? options.routeUrl,
+      // Next.js puts AppTree on the nested ctx as well (render.tsx), so an App
+      // that forwards ctx to the page's getInitialProps passes it along.
+      AppTree,
       locale: options.i18n.locale,
       locales: options.i18n.locales,
       defaultLocale: options.i18n.defaultLocale,
@@ -1905,6 +1909,8 @@ export async function resolvePagesPageData(
       pathname: options.routePattern,
       query: options.query,
       asPath: options.asPath ?? options.routeUrl,
+      // The page receives the same ctx as App.getInitialProps (render.tsx).
+      AppTree: options.createAppTree ?? options.createPageElement,
       locale: options.i18n.locale,
       locales: options.i18n.locales,
       defaultLocale: options.i18n.defaultLocale,

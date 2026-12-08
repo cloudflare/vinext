@@ -2287,22 +2287,31 @@ async function loadComponentOnlyProps(
   asPath: string,
 ): Promise<Record<string, unknown>> {
   const query = mergeRouteParamsIntoQuery(parseQueryString(target.search), target.params);
+  // Next.js's client router sets `ctx.AppTree` before calling getInitialProps
+  // (shared/lib/router/router.ts `getInitialProps`), for App and page alike.
+  // Without a custom App the tree is the default App, which renders the page.
+  const AppTree = (appProps: Record<string, unknown>) =>
+    AppComponent
+      ? createElement(AppComponent as ComponentType<Record<string, unknown>>, {
+          ...appProps,
+          Component: PageComponent,
+          router: singletonRouter,
+        })
+      : createElement(
+          PageComponent as ComponentType<Record<string, unknown>>,
+          (appProps.pageProps as Record<string, unknown> | undefined) ?? {},
+        );
   const ctx = {
     pathname: target.pattern,
     query,
     asPath,
+    AppTree,
     locale: target.locale ?? window.__VINEXT_LOCALE__,
     locales: window.__VINEXT_LOCALES__,
     defaultLocale: window.__VINEXT_DEFAULT_LOCALE__,
   };
 
   if (typeof AppComponent?.getInitialProps === "function") {
-    const AppTree = (appProps: Record<string, unknown>) =>
-      createElement(AppComponent as ComponentType<Record<string, unknown>>, {
-        ...appProps,
-        Component: PageComponent,
-        router: singletonRouter,
-      });
     return propsObject(
       await AppComponent.getInitialProps({
         Component: PageComponent,

@@ -340,8 +340,10 @@ function enhanceApiObjects(
     },
 
     json(this: NextApiResponse, data: unknown) {
+      // Next.js's sendJson() goes through send(), so a 204/304 ends without
+      // the body and its framing headers (api-utils/node/api-resolver.ts).
       this.setHeader("Content-Type", "application/json; charset=utf-8");
-      this.end(JSON.stringify(data));
+      this.send(JSON.stringify(data));
     },
 
     send(this: NextApiResponse, data: unknown) {

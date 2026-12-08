@@ -25,6 +25,7 @@ import { cloneRequestWithUrl, hasUrlParserDotSegment } from "./request-pipeline.
 
 const NEXT_DATA_PREFIX = "/_next/data/";
 const NEXT_DATA_SUFFIX = ".json";
+const NULL_BODY_RESPONSE_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
 
 type NextDataMatch = {
   /**
@@ -175,11 +176,22 @@ export function buildNextDataPropsJsonResponse(
   safeJsonStringify: (value: unknown) => string,
   init?: ResponseInit,
 ): Response {
+  // Serialize even when the status sends no body, so props that cannot be
+  // serialized fail the same way whatever status gSSP chose.
   const body = safeJsonStringify(props);
   const headers = new Headers(init?.headers);
+  const status = init?.status ?? 200;
   headers.set("Content-Type", "application/json");
+  // gSSP may set a null-body status (`res.statusCode = 204`), which the data
+  // response keeps (#2779). `new Response(body, { status: 204 })` throws, so
+  // send these bodyless with their headers, as Node does for Next.js's `res`.
+  // A 205 must not announce content either.
+  if (NULL_BODY_RESPONSE_STATUSES.has(status)) {
+    if (status === 205) headers.delete("content-length");
+    return new Response(null, { status, statusText: init?.statusText, headers });
+  }
   return new Response(body, {
-    status: init?.status ?? 200,
+    status,
     statusText: init?.statusText,
     headers,
   });

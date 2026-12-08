@@ -16,6 +16,7 @@ import { collectConfigSources, precompiledConfigSourcesCode } from "../config/co
 import { isProxyFile } from "../server/middleware.js";
 import { findRouteFileWithExts } from "./pages-entry-helpers.js";
 import { hasExportedName } from "../build/report.js";
+import { STYLED_JSX_RUNTIME_ID } from "../plugins/styled-jsx.js";
 import {
   DEV_PAGES_FONT_OWNERS_ID,
   PAGES_FONT_OWNER_MANIFEST_ID,
@@ -503,22 +504,26 @@ import { ensureInstrumentationRegistered as __ensureInstrumentationRegistered } 
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(_isolateSharedPromisePath)};`
     : "";
 
-  const specialModuleInitializers = instrumentationPath
+  // _document and _app evaluate before the pages, as the static imports do.
+  const rootModuleInitializers = instrumentationPath
     ? [
-        appFilePath
-          ? `({ default: AppComponent } = await import(${JSON.stringify(appFilePath)}));`
-          : "",
         docFilePath
           ? `({ default: DocumentComponent } = await import(${JSON.stringify(docFilePath)}));`
           : "",
-        `ErrorPageModule = await import(${JSON.stringify(errorFilePath ?? "next/error")});`,
+        appFilePath
+          ? `({ default: AppComponent } = await import(${JSON.stringify(appFilePath)}));`
+          : "",
       ].filter(Boolean)
+    : [];
+  const specialModuleInitializers = instrumentationPath
+    ? [`ErrorPageModule = await import(${JSON.stringify(errorFilePath ?? "next/error")});`]
     : [];
   const instrumentationInitCode = instrumentationPath
     ? `let __applicationInitialization;
 async function __initializeApplication() {
   await __ensureInstrumentationRegistered(_instrumentation, ${JSON.stringify(instrumentationPath)});
   ${includeMiddlewareRuntime && middlewarePath ? `middlewareModule = await import(${JSON.stringify(middlewarePath)});` : ""}
+  ${rootModuleInitializers.join("\n  ")}
   ${pageImportInitializers.join("\n  ")}
   ${apiImportInitializers.join("\n  ")}
   ${specialModuleInitializers.join("\n  ")}
@@ -592,6 +597,7 @@ ${generateConfigSourceSeedCode(nextConfig)}import React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head";
 import { flushPreloads } from "next/dynamic";
+import * as __styledJsxRuntime from ${JSON.stringify(STYLED_JSX_RUNTIME_ID)};
 import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
@@ -688,11 +694,12 @@ __configureMemoryCacheHandler({ cacheMaxMemorySize: vinextConfig.cacheMaxMemoryS
 // by _app are included in every page's <link rel="stylesheet"> set.
 const _appAssetPath = ${appAssetPathJson};
 
+// Next.js evaluates _document, then _app, then the page
+// (test/e2e/app-document-import-order), so module side effects run in that order.
+${docImportCode}
+${appImportCode}
 ${pageImports.join("\n")}
 ${apiImports.join("\n")}
-
-${appImportCode}
-${docImportCode}
 ${errorImportCode}
 
 export const pageRoutes = [
@@ -863,6 +870,7 @@ function __createRenderPage() {
   },
   AppComponent,
   DocumentComponent,
+  styledJsx: __styledJsxRuntime,
   });
 }
 ${instrumentationPath ? "let _renderPage;" : "const _renderPage = __createRenderPage();"}

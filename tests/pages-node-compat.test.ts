@@ -3,6 +3,7 @@ import { once } from "node:events";
 import {
   createPagesApiReqRes,
   createPagesReqRes,
+  parsePagesApiBody,
 } from "../packages/vinext/src/server/pages-node-compat.js";
 import type { NextApiHandler, NextApiRequest, NextApiResponse, PreviewData } from "next";
 
@@ -415,5 +416,41 @@ describe("Pages Node compat appendHeader", () => {
     res.end();
     const response = await responsePromise;
     expect(response.headers.get("x-count")).toBe("123, later");
+  });
+});
+
+describe("parsePagesApiBody rejections", () => {
+  // Adapted from cloudflare/vinext#4371: answering while the upload is still
+  // unread crashes `wrangler dev` under concurrent load; Node drains it first.
+  function trackedUpload(): { request: Request; drained: () => boolean } {
+    const chunks = [new TextEncoder().encode("a".repeat(16)), new TextEncoder().encode("b")];
+    let done = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks.shift();
+        if (chunk) {
+          controller.enqueue(chunk);
+        } else {
+          done = true;
+          controller.close();
+        }
+      },
+    });
+    return {
+      request: new Request("http://localhost/api/upload", {
+        method: "POST",
+        headers: { "content-type": "text/plain", "content-length": "17" },
+        body,
+        duplex: "half",
+      } as RequestInit),
+      drained: () => done,
+    };
+  }
+
+  it("drains an oversized body before rejecting it with 413", async () => {
+    const { request, drained } = trackedUpload();
+
+    await expect(parsePagesApiBody(request, 4)).rejects.toMatchObject({ statusCode: 413 });
+    expect(drained()).toBe(true);
   });
 });
