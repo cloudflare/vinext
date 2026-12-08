@@ -160,6 +160,7 @@ const routePatternPath = resolveEntryPath("../routing/route-pattern.js", import.
  * Passed from the Vite plugin where the full next.config.js is loaded.
  */
 type AppRouterConfig = {
+  projectRoot?: string;
   /** Register the application's direct OpenTelemetry ESM loader in Node builds. */
   nodeOpenTelemetryLoader?: boolean;
   actionOwners?: Record<string, string[]> | null;
@@ -894,6 +895,7 @@ export function generateRscEntry(
     maximumResponseBody: config?.imageConfig?.maximumResponseBody,
   };
   const manifestCode = buildAppRscManifestCode({
+    projectRoot: config?.projectRoot,
     deferEagerImports: Boolean(instrumentationPath),
     routes,
     metadataRoutes,
