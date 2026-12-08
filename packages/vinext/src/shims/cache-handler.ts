@@ -81,7 +81,8 @@ export type CachedAppPageValue = {
    * Set, in place of `segmentData`, by a read of an adapter that stores each
    * segment response apart from the entry (`getSegment`), so reading the
    * entry doesn't download them: each is read on its own with the key the
-   * entry was read under. Never written: a write carries `segmentData`.
+   * entry was read under. Never stored: a write of a read entry drops it
+   * (`withoutSegmentDataStoredApart`, and KV's `serializeForJSON`).
    */
   segmentDataStoredApart?: true;
   /**
@@ -299,6 +300,19 @@ type TagManifestEntry = {
   stale?: number;
   expired?: number;
 };
+
+/**
+ * The value a store keeps for a write: `segmentDataStoredApart` describes
+ * where a read found an entry's segments, so a store that holds the value
+ * itself drops it, or every segment read of the stored entry would go to a
+ * `getSegment` that store doesn't have. Its segments are then split from the
+ * payload, as for any entry without `segmentData`.
+ */
+export function withoutSegmentDataStoredApart<T extends IncrementalCacheValue | null>(value: T): T {
+  if (value?.kind !== "APP_PAGE" || value.segmentDataStoredApart === undefined) return value;
+  const { segmentDataStoredApart: _storedApart, ...page } = value;
+  return page as T;
+}
 
 export class MemoryCacheHandler implements CacheHandler {
   private store = new Map<string, MemoryEntry>();
@@ -518,7 +532,7 @@ export class MemoryCacheHandler implements CacheHandler {
     if (this.maxMemoryCacheSize === 0) return;
 
     const entry = {
-      value: data,
+      value: withoutSegmentDataStoredApart(data),
       tags,
       lastModified: now,
       revalidateAt,
@@ -830,8 +844,10 @@ export class TieredCacheHandler implements CacheHandler {
     ]);
   }
 
-  // An entry marked `segmentDataStoredApart` came from the backing (the front
-  // keeps the map it was written with), whose store holds its segments.
+  // An entry marked `segmentDataStoredApart` came from the backing, whose
+  // store holds its segments. The front's copy of such an entry has no mark
+  // (MemoryCacheHandler.set drops it), so its segments are split from the
+  // payload and never read here.
   async getSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
     return this.backing.getSegment ? this.backing.getSegment(key, segmentKey) : null;
   }

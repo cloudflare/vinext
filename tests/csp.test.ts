@@ -120,6 +120,39 @@ describe("CSP nonce helpers", () => {
   });
 
   // Ported from Next.js: packages/next/src/server/app-render/get-script-nonce-from-header.test.ts
+  // ("ignores non-string header values")
+  it("ignores array Node header values", () => {
+    expect(
+      getScriptNonceFromNodeHeaderSources({
+        "content-security-policy": [`script-src 'nonce-cmFuZG9tCg=='`],
+      }),
+    ).toBeUndefined();
+    // An array CSP still wins over report-only, as Next's `||` keeps it.
+    expect(
+      getScriptNonceFromNodeHeaderSources({
+        "content-security-policy": [`script-src 'nonce-cmFuZG9tCg=='`],
+        "content-security-policy-report-only": `script-src 'nonce-cmVwb3J0'`,
+      }),
+    ).toBeUndefined();
+    // A later source with a string value still provides the nonce.
+    expect(
+      getScriptNonceFromNodeHeaderSources(
+        { "content-security-policy": [`script-src 'nonce-first'`] },
+        { "content-security-policy": `script-src 'nonce-second'` },
+      ),
+    ).toBe("second");
+  });
+
+  it("falls back to report-only when the Node CSP header is empty", () => {
+    expect(
+      getScriptNonceFromNodeHeaderSources({
+        "content-security-policy": "",
+        "content-security-policy-report-only": `script-src 'nonce-cmVwb3J0'`,
+      }),
+    ).toBe("cmVwb3J0");
+  });
+
+  // Ported from Next.js: packages/next/src/server/app-render/get-script-nonce-from-header.test.ts
   it("ignores malformed nonce values", () => {
     expect(getScriptNonceFromHeader("script-src 'nonce-bad&nonce'")).toBeUndefined();
     expect(getScriptNonceFromHeader(`script-src 'nonce-"><script></script>"'`)).toBeUndefined();

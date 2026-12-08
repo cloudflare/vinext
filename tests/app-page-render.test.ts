@@ -1111,6 +1111,82 @@ describe("app page render lifecycle", () => {
       await Promise.all(dynamicRsc.common.waitUntilPromises.splice(0));
       expect(dynamicRsc.common.isrSet).not.toHaveBeenCalled();
     });
+
+    // Ported from Next.js 16.4.6:
+    // test/e2e/app-dir/on-demand-prerender-error-boundary/on-demand-prerender-error-boundary.test.ts
+    // ("handles $api with Suspense=$withSuspense during on-demand prerendering")
+    // A page the build generated statically fails once its runtime render
+    // turns dynamic, with the route's error boundary, and nothing is stored
+    // (build/templates/app-page-runtime.ts:1142-1163).
+    const STATIC_TO_DYNAMIC = "Page changed from static to dynamic at runtime";
+
+    it("fails the MISS of a listed route that turns dynamic while it streams", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(60, {
+        staticGeneration: "static",
+      });
+
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response.headers.has("ETag")).toBe(false);
+      await expect(response.text()).resolves.toContain(`boundary:${STATIC_TO_DYNAMIC}`);
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    it("fails the MISS of a listed route that turned dynamic before its shell", async () => {
+      const common = createCommonOptions();
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        consumeDynamicUsage: () => true,
+        isProduction: true,
+        revalidateSeconds: 60,
+        staticGeneration: "static",
+      });
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      await expect(response.text()).resolves.toContain(`boundary:${STATIC_TO_DYNAMIC}`);
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    it("answers the RSC MISS of a listed route that turned dynamic with an empty 500", async () => {
+      const common = createCommonOptions();
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        consumeDynamicUsage: () => true,
+        isProduction: true,
+        isRscRequest: true,
+        revalidateSeconds: 60,
+        staticGeneration: "static",
+      });
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      await expect(response.text()).resolves.toBe("");
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    // A PPR route's shell expects its dynamic holes, and an unlisted route
+    // turned dynamic at build, so neither fails.
+    it.each([
+      ["a PPR route", { isRoutePPREnabled: true, staticGeneration: "static" as const }],
+      ["an unlisted route", { staticGeneration: "dynamic" as const }],
+    ])("streams %s that turns dynamic", async (_name, overrides) => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(60, overrides);
+
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+      expect(common.renderErrorBoundaryResponse).not.toHaveBeenCalled();
+    });
   });
 
   // Without a manifest (dev, or a server built without a prerender step), the

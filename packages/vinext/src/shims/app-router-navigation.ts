@@ -42,10 +42,6 @@ import {
 import { INITIAL_BFCACHE_ID } from "../server/app-bfcache-id.js";
 import { AppElementsWire, type AppElements } from "../server/app-elements.js";
 import {
-  createPrefetchShellLayoutsHeader,
-  mergeDynamicPrefetchWithShell,
-} from "../server/app-prefetch-shell-merge.js";
-import {
   ROUTE_MISS_DOCUMENT_NAVIGATION,
   canInterceptNavigationTarget,
   resolveManifestNavigationInterceptionContext,
@@ -150,6 +146,10 @@ import {
   createSegmentRequestUrl,
   resolveStaticExportRouteHref,
 } from "./internal/app-segment-fetch.js";
+import {
+  createNavigationStateTree,
+  fillSkippedLayoutsFromSegmentCache,
+} from "./internal/app-segment-held.js";
 import {
   assembleSegmentCacheNavigation,
   createSegmentCacheSnapshotFields,
@@ -1237,79 +1237,38 @@ function evictStaticShellEntriesCoveredBy(
 }
 
 /**
- * A settled, fresh static shell a navigation to the URL can show while the
- * page renders. It stays cached for later navigations, as it holds no dynamic
- * data.
+ * The `Next-Router-State-Tree` a dynamic-on-hover prefetch of `href` sends,
+ * so its render leaves out the segments the segment cache holds fulfilled
+ * (the viewport's static shell wrote them there), as Next.js's segment cache
+ * asks a dynamic request only for what it misses
+ * (test/e2e/app-dir/segment-cache/dynamic-on-hover). Nothing on screen
+ * counts: a prefetch is consumed by a later navigation, from wherever it
+ * starts. Null when the cache holds none above the page.
  */
-async function readStaticShellPrefetchElements(
-  rscUrl: string,
-  interceptionContext: string | null,
-  mountedSlotsHeader: string | null,
-  additionalRscUrls: readonly string[] = [],
-): Promise<AppElements | null> {
-  // A shell still arriving is waited for: it is the request this one follows.
-  const pending: Promise<unknown>[] = [];
-  forEachStaticShellEntryForUrl(
-    [rscUrl, ...additionalRscUrls],
-    interceptionContext,
-    mountedSlotsHeader,
-    (_cacheKey, entry) => {
-      if (entry.pending !== undefined) pending.push(entry.pending.catch(() => {}));
-    },
-  );
-  await Promise.all(pending);
-  const snapshot = peekStaticShellPrefetchForNavigation(
-    rscUrl,
-    interceptionContext,
-    mountedSlotsHeader,
-    additionalRscUrls,
-  );
-  if (snapshot === null) return null;
-  if (snapshot.preparedElements !== undefined) return snapshot.preparedElements;
-  try {
-    return await prepareNavigationPrefetchSnapshot(snapshot);
-  } catch {
-    return null;
-  }
+export function readHeldSegmentsPrefetchStateTree(href: string): string | null {
+  const stateTree = createNavigationStateTree({ current: null, href });
+  return stateTree.holdsSegments ? stateTree.header : null;
 }
 
 /**
- * The static shell a dynamic-on-hover prefetch of the URL follows, and the
- * header naming the layouts it holds, which the prefetch leaves out and fills
- * in from it (`prepareShellFilledPrefetchSnapshot`). Null without a shell
- * holding a layout.
+ * `prepareSnapshot` for a prefetch sent with `readHeldSegmentsPrefetchStateTree`:
+ * its elements with the layouts it left out filled in from the segment
+ * cache, so it commits whole like any prefetch. Throws when one can't be,
+ * as when the cache evicted it meanwhile: the navigation then fetches.
  */
-export async function readStaticShellPrefetchLayouts(
-  rscUrl: string,
-  interceptionContext: string | null,
-  mountedSlotsHeader: string | null,
-  additionalRscUrls: readonly string[] = [],
-): Promise<{ header: string; shell: AppElements } | null> {
-  const shell = await readStaticShellPrefetchElements(
-    rscUrl,
-    interceptionContext,
-    mountedSlotsHeader,
-    additionalRscUrls,
-  );
-  if (shell === null) return null;
-  const header = createPrefetchShellLayoutsHeader(shell);
-  return header === null ? null : { header, shell };
-}
-
-/**
- * `prepareSnapshot` for a prefetch that left out the layouts `shell` holds:
- * its elements with those layouts filled in. Throws when one can't be.
- */
-export async function prepareShellFilledPrefetchSnapshot(
-  shell: AppElements,
+export async function prepareHeldSegmentsPrefetchSnapshot(
+  href: string,
   snapshot: CachedRscResponse,
 ): Promise<AppElements> {
-  const merged = mergeDynamicPrefetchWithShell(
-    shell,
+  const filled = fillSkippedLayoutsFromSegmentCache(
     await prepareNavigationPrefetchSnapshot(snapshot),
+    href,
+    null,
   );
-  if (merged === null) throw new Error("The prefetch left out a layout its shell doesn't hold");
-  return merged;
+  if (AppElementsWire.readMetadata(filled).skippedLayoutIds.length > 0) {
+    throw new Error("The prefetch left out a layout the segment cache no longer holds");
+  }
+  return filled;
 }
 
 export function peekStaticShellPrefetchForNavigation(

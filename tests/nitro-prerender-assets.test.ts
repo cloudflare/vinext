@@ -159,6 +159,57 @@ describe("createNitroPrerenderAssetsPlugin", () => {
     expect(shells).toEqual([{ "/_tree": "tree", "/_full": "shell payload" }]);
   });
 
+  // A page without Cache Components keeps its segments on its RSC entry, whose
+  // payload is the `.rsc` file: a `/_full` equal to it is left out the same way.
+  it("inlines a page's `/_full` that repeats its `.rsc` once, and seeds it on the RSC entry", async () => {
+    const manifestDir = makeServerDir({
+      "vinext-prerender.json": JSON.stringify({
+        buildId: "build-1",
+        routes: [
+          {
+            route: "/",
+            status: "rendered",
+            router: "app",
+            revalidate: false,
+            segments: { entry: "rsc", keys: ["/_tree", "/_full"] },
+          },
+        ],
+      }),
+      "prerendered-routes/index.html": "<p>home</p>",
+      "prerendered-routes/index.rsc": "page payload",
+      "prerendered-routes/index.segments/_tree.segment.rsc": "tree",
+      "prerendered-routes/index.segments/_full.segment.rsc": "page payload",
+    });
+
+    await runPlugin(createNitroPrerenderAssetsPlugin(manifestDir));
+    const assets = Reflect.get(globalThis, assetsSymbol) as Record<string, string>;
+    expect(Object.keys(assets)).not.toContain("prerendered-routes/index.segments/_full.segment.rsc");
+    expect(Object.keys(assets)).toContain("prerendered-routes/index.segments/_tree.segment.rsc");
+
+    const pages: Array<{ key: string; segments: Record<string, string> | null }> = [];
+    await seedMemoryCacheFromPrerender(decodeNitroPrerenderAssets(assets), {
+      buildAppPageHtmlKey: (pathname) => `html:${pathname}`,
+      buildAppPageRscKey: (pathname) => `rsc:${pathname}`,
+      writeAppPageEntry: async (key, data) => {
+        pages.push({
+          key,
+          segments: data.segmentData
+            ? Object.fromEntries(
+                Object.entries(data.segmentData).map(([segmentKey, bytes]) => [
+                  segmentKey,
+                  new TextDecoder().decode(bytes),
+                ]),
+              )
+            : null,
+        });
+      },
+    });
+    expect(pages).toEqual([
+      { key: "html:/", segments: null },
+      { key: "rsc:/", segments: { "/_tree": "tree", "/_full": "page payload" } },
+    ]);
+  });
+
   it("inlines nothing when the build prerendered nothing", async () => {
     await runPlugin(createNitroPrerenderAssetsPlugin(undefined));
     expect(Reflect.get(globalThis, assetsSymbol)).toEqual({});

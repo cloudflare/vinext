@@ -524,10 +524,10 @@ function prefetchUrl(
           hasSearchAgnosticPrefetchShellForRoute,
           hasPrefetchCacheEntryForNavigation,
           prefetchRscResponse,
+          prepareHeldSegmentsPrefetchSnapshot,
           prepareNavigationPrefetchSnapshot,
-          prepareShellFilledPrefetchSnapshot,
           promotePrefetchCacheEntryForNavigation,
-          readStaticShellPrefetchLayouts,
+          readHeldSegmentsPrefetchStateTree,
           seedFullPrefetchFromVisitedResponse,
           hasCoveringStaticShellPrefetch,
           seedPrefetchFromSegmentCache,
@@ -542,8 +542,8 @@ function prefetchUrl(
         const {
           NEXT_ROUTER_PREFETCH_HEADER,
           NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
+          NEXT_ROUTER_STATE_TREE_HEADER,
           VINEXT_MOUNTED_SLOTS_HEADER,
-          VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
         } = headersModule;
         // Hybrid ownership: skip the App RSC prefetch when Pages owns the
         // URL. The App's `__VINEXT_LINK_PREFETCH_ROUTES__` may include an
@@ -952,33 +952,36 @@ function prefetchUrl(
         const gateViaLoadingShell =
           (mode === "full-after-shell" || gateViaExplicitSearchShell) &&
           autoPrefetch.prefetchShellFirst;
-        // The static shell a hover prefetch follows, which holds the layouts
-        // its request leaves out.
-        let prefetchShell: NonNullable<
-          Awaited<ReturnType<NavigationModule["readStaticShellPrefetchLayouts"]>>
-        >["shell"] | null = null;
+        // Whether a hover prefetch left out the segments the segment cache
+        // holds, which its snapshot then fills in from there.
+        let usesHeldSegments = false;
         const fetchPromise =
           autoPrefetch.cacheForNavigation && (gateViaRouteTree || gateViaLoadingShell)
             ? markGatedAppPrefetchFetch(
                 (async () => {
                   if (gateViaLoadingShell) {
                     // Like Next.js's dynamic-on-hover, a hover after the
-                    // viewport's static shell asks only for what that shell
-                    // misses, and the payload is filled in from it
-                    // (test/e2e/app-dir/segment-cache/dynamic-on-hover).
-                    const shellLayouts =
-                      mode === "full-after-shell"
-                        ? await readStaticShellPrefetchLayouts(
-                            rscUrl,
-                            interceptionContext,
-                            mountedSlotsHeader,
-                            additionalRscUrls,
-                          )
+                    // viewport's static shell asks only for the segments the
+                    // segment cache misses, with Next's navigation request
+                    // tree, and the payload is filled in from the cache
+                    // (test/e2e/app-dir/segment-cache/dynamic-on-hover). The
+                    // tree is in the cache-busting hash, so the request has
+                    // its own URL; the entry stays keyed by the canonical one.
+                    const heldStateTree =
+                      mode === "full-after-shell" && interceptionContext === null
+                        ? readHeldSegmentsPrefetchStateTree(fullHref)
                         : null;
-                    if (shellLayouts !== null) {
-                      prefetchShell = shellLayouts.shell;
-                      headers.set(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER, shellLayouts.header);
-                      return fetchFullRscPayload();
+                    if (heldStateTree !== null) {
+                      const heldHeaders = new Headers(headers);
+                      heldHeaders.set(NEXT_ROUTER_STATE_TREE_HEADER, heldStateTree);
+                      const heldRscUrl = await createRscRequestUrl(fullHref, heldHeaders);
+                      usesHeldSegments = true;
+                      return scheduleOwnedLinkPrefetch(
+                        owned,
+                        (signal) =>
+                          fetchAppPrefetch(heldRscUrl, { headers: heldHeaders, priority, signal }),
+                        priority,
+                      );
                     }
                     await fetchLoadingShellForReuse();
                     return fetchFullRscPayload();
@@ -1065,11 +1068,11 @@ function prefetchUrl(
             prepareSnapshot:
               autoPrefetch.cacheForNavigation || autoPrefetch.staticShell === true
                 ? (snapshot) =>
-                    prefetchShell === null
-                      ? prepareNavigationPrefetchSnapshot(snapshot)
-                      : prepareShellFilledPrefetchSnapshot(prefetchShell, snapshot)
+                    usesHeldSegments
+                      ? prepareHeldSegmentsPrefetchSnapshot(fullHref, snapshot)
+                      : prepareNavigationPrefetchSnapshot(snapshot)
                 : undefined,
-            layoutsFromShell: () => prefetchShell !== null,
+            layoutsFromShell: () => usesHeldSegments,
             searchAgnosticShell: fetchesDynamicShell,
             ...(autoPrefetch.prefetchStage === undefined
               ? {}

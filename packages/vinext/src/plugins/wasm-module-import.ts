@@ -8,9 +8,6 @@ const WASM_INSTANCE_PREFIX = "\0vinext-wasm-instance:";
 // request and the `.wasm` file it resolves from, since the instance module's
 // own id is virtual and has no directory.
 const WASM_IMPORT_PREFIX = "vinext-wasm-import:";
-// The Cloudflare Vite plugin turns a worker's `.wasm` import into an external
-// `CompiledWasm` module (@cloudflare/vite-plugin `additionalModulesPlugin`).
-const CLOUDFLARE_COMPILED_WASM_RE = /^__CLOUDFLARE_MODULE__CompiledWasm__(.+?)__CLOUDFLARE_MODULE__$/;
 const IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const WASM_MODULE_ID_RE = /^\u0000vinext-wasm-(?:module|instance):(.+)$/;
@@ -75,24 +72,19 @@ export function createWasmModuleImportPlugin(): Plugin {
         if (importerPath.includes("@vercel/og")) return null;
 
         if (!source.endsWith("?module")) {
-          // The ES module integration. Another plugin's resolution (a
-          // virtual module, an adapter's external) is kept, except the
-          // Cloudflare plugin's compiled module, which the instance module
-          // instantiates like Turbopack's edge runtime does
-          // (turbopack-wasm/js/src/edge/loadWasm.ts:34).
+          // The ES module integration. Another plugin's resolution is kept:
+          // a virtual module, or an adapter's external, like the Cloudflare
+          // plugin's `CompiledWasm` module for a worker (whose default export
+          // is the compiled module, the Workers convention existing apps rely
+          // on; @cloudflare/vite-plugin `additionalModulesPlugin`).
           const resolved = await this.resolve(source, importer, {
             ...resolveOptions,
             skipSelf: true,
           });
-          if (!resolved) return null;
-          let wasmFile: string | undefined;
-          if (resolved.external) {
-            wasmFile = CLOUDFLARE_COMPILED_WASM_RE.exec(resolved.id)?.[1];
-          } else if (!resolved.id.startsWith("\0")) {
-            const file = stripViteModuleQuery(resolved.id);
-            if (file.endsWith(".wasm") && path.isAbsolute(file)) wasmFile = file;
-          }
-          return wasmFile ? `${WASM_INSTANCE_PREFIX}${wasmFile}` : resolved;
+          if (!resolved || resolved.external || resolved.id.startsWith("\0")) return resolved;
+          const wasmFile = stripViteModuleQuery(resolved.id);
+          if (!wasmFile.endsWith(".wasm") || !path.isAbsolute(wasmFile)) return resolved;
+          return `${WASM_INSTANCE_PREFIX}${wasmFile}`;
         }
 
         // `?module` is a server/edge convention with no meaning in browser
@@ -122,7 +114,7 @@ export function createWasmModuleImportPlugin(): Plugin {
           this.addWatchFile(wasmFile);
           let wasmModule: WebAssembly.Module;
           try {
-            wasmModule = await WebAssembly.compile(fs.readFileSync(wasmFile));
+            wasmModule = await WebAssembly.compile(new Uint8Array(fs.readFileSync(wasmFile)));
           } catch (error) {
             return this.error(
               `[vinext] Could not read WASM file: ${wasmFile}: ${error instanceof Error ? error.message : String(error)}`,
@@ -174,10 +166,10 @@ export function createWasmModuleImportPlugin(): Plugin {
  * missing one fails the build, not the instantiation), instantiates the
  * module with them, and exports the instance's exports under their own names.
  *
- * On the server the compiled module comes from the `?module` import (base64
- * inlined, or the Cloudflare plugin's compiled module); in the browser the
- * file is fetched from its URL, like turbopack-wasm/js/src/browser/loadWasm.ts,
- * with a buffered fallback for a server that sends another content type.
+ * On the server the compiled module comes from the `?module` import above
+ * (base64 inlined); in the browser the file is fetched from its URL, like
+ * turbopack-wasm/js/src/browser/loadWasm.ts, with a buffered fallback for a
+ * server that sends another content type.
  */
 function instanceModuleSource(
   wasmFile: string,
@@ -187,12 +179,11 @@ function instanceModuleSource(
   const lines: string[] = [];
   // Local bindings by import name, by module.
   const importsByModule = new Map<string, Map<string, string>>();
+  let importCount = 0;
   for (const { module, name } of WebAssembly.Module.imports(wasmModule)) {
     let items = importsByModule.get(module);
     if (!items) importsByModule.set(module, (items = new Map()));
-    if (!items.has(name)) {
-      items.set(name, `__vinext_wasm_import_${importsByModule.size - 1}_${items.size}`);
-    }
+    if (!items.has(name)) items.set(name, `__vinext_wasm_import_${importCount++}`);
   }
   const importObject: string[] = [];
   for (const [module, items] of importsByModule) {

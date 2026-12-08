@@ -32,7 +32,11 @@ import {
 } from "../server/prerender-static-params-json.js";
 import { BLOCKED_PAGES } from "vinext/shims/constants";
 import { classifyPagesRoute, classifyAppRoute, getAppRouteRenderEntryPath } from "./report.js";
-import { isAppPageRouteEnsureStaticNavigation } from "./app-page-static-eligibility.js";
+import {
+  isAppPageRouteAllowedToBlock,
+  isAppPageRouteEnsureStaticNavigation,
+} from "./app-page-static-eligibility.js";
+import { createDynamicOrRuntimeBodyError } from "../server/app-blocking-route-errors.js";
 import {
   createEmptyStaticParamsError,
   createIncompleteStaticParamsErrorInStaticRoute,
@@ -55,6 +59,7 @@ import {
   interceptionMarkerPatternParam,
   normalizeStaticPathname,
   normalizeStaticPathsEntry,
+  patternToNextRoute,
   type StaticPathsEntry,
 } from "../routing/route-pattern.js";
 import { extractLocaleFromUrl } from "../server/pages-i18n.js";
@@ -2782,6 +2787,9 @@ export async function prerenderApp({
         // params with an empty `fallbackParamNames`. Its HTML and resume state
         // are written as a fallback shell's are, and seeded under the path's
         // own key, where a request finds and resumes it.
+        // Set by renderPostponedShell when the path's shell came out empty and
+        // the route isn't allowed to block; the path then fails the build.
+        let blockingShellError: string | null = null;
         const renderPostponedShell = async (): Promise<PrerenderManifestPostponedShell | null> => {
           if (
             !isDynamicRender ||
@@ -2825,7 +2833,24 @@ export async function prerenderApp({
             : null;
           // Without a prelude there are no holes to resume: its requests
           // render the page, as they do today.
-          if (state === null) return null;
+          if (state === null) {
+            // Data read outside every <Suspense> left the shell empty, which
+            // fails the build unless `instant = false` lets the route block
+            // (app-render.tsx:8994-8996, dynamic-rendering-validation.ts:840-904
+            // throwIfDisallowedDynamic). vinext doesn't tell which data it
+            // was, so it reports Next.js's message for either kind
+            // (blocking-route-messages.ts `createDynamicOrRuntimeBodyError`).
+            if (
+              !isSpecialError &&
+              !hasAppPprFallbackShellPrelude(shell.html) &&
+              !blockingAllowedPatterns.has(routePattern)
+            ) {
+              blockingShellError = createDynamicOrRuntimeBodyError(
+                patternToNextRoute(routePattern),
+              ).message;
+            }
+            return null;
+          }
           const shellOutputPath = getOutputPath(urlPath, config.trailingSlash, "");
           const shellFullPath = resolvePrerenderOutputFile(outDir, shellOutputPath);
           fs.mkdirSync(path.dirname(shellFullPath), { recursive: true });
@@ -2881,6 +2906,9 @@ export async function prerenderApp({
           // shell, when it has one, is.
           if (htmlRender.html === null || isFallback || htmlRender.isSpecialError) {
             const postponedShell = await renderPostponedShell();
+            if (blockingShellError !== null) {
+              return { route: routePattern, status: "error", error: blockingShellError, fatal: true };
+            }
             return {
               route: routePattern,
               status: "skipped",
@@ -3009,6 +3037,9 @@ export async function prerenderApp({
 
         if (isDynamicRender) {
           const postponedShell = await renderPostponedShell();
+          if (blockingShellError !== null) {
+            return { route: routePattern, status: "error", error: blockingShellError, fatal: true };
+          }
           return {
             route: routePattern,
             status: "skipped",

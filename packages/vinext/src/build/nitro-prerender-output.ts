@@ -4,6 +4,10 @@ import {
   NITRO_PRERENDER_ASSETS_KEY,
   NITRO_PRERENDER_DIR_KEY,
 } from "../server/nitro-prerender-seed.js";
+import {
+  FULL_SEGMENT_REQUEST_KEY,
+  isFullSegmentPayloadCopy,
+} from "../server/app-segment-request-key.js";
 
 /**
  * The directory, inside Nitro's server output, that holds the shipped
@@ -122,7 +126,11 @@ function isPayloadCopy(routesDir: string, file: string): boolean {
     .find((candidate) => fs.existsSync(candidate));
   return (
     payloadFile !== undefined &&
-    fs.readFileSync(path.join(routesDir, file)).equals(fs.readFileSync(payloadFile))
+    isFullSegmentPayloadCopy(
+      FULL_SEGMENT_REQUEST_KEY,
+      fs.readFileSync(path.join(routesDir, file)),
+      fs.readFileSync(payloadFile),
+    )
   );
 }
 

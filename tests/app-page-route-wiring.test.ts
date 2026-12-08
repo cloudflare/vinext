@@ -79,7 +79,10 @@ import {
   type OptimisticRouteTemplate,
 } from "../packages/vinext/src/server/app-optimistic-routing.js";
 import { createNestedBfcacheSlotSegmentId } from "../packages/vinext/src/server/bfcache-identity.js";
-import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
+import {
+  hashMountedLayoutIdentity,
+  resolveHeldLayoutIds,
+} from "../packages/vinext/src/server/app-mounted-layouts.js";
 import type {
   GraphVersion,
   RouteManifest,
@@ -3639,6 +3642,86 @@ describe("app page route wiring helpers", () => {
       // The root layout sits above the param, so it's the one the client holds.
       expect(teamB[APP_SKIPPED_LAYOUT_IDS_KEY]).toEqual(["layout:/"]);
       expect(teamB["layout:/$d$team"]).toBeDefined();
+    });
+
+    // Next.js renders from the first node of the client's router state tree
+    // that changed or carries `refetch`
+    // (walk-tree-with-flight-router-state.tsx:116-157, v16.4.6).
+    describe("from the router state tree", () => {
+      const stateTree = (tree: unknown) => encodeURIComponent(JSON.stringify(tree));
+      const teamRoute = {
+        layoutTreePositions: [0, 1, 2],
+        layouts: [{}, {}, {}],
+        routeSegments: ["(site)", "[team]", "settings"],
+      };
+      const teamTree = (team: string, refetchAt?: "team" | "settings") => [
+        "",
+        {
+          children: [
+            "(site)",
+            {
+              children: [
+                ["team", team, "d", null],
+                {
+                  children: [
+                    "settings",
+                    { children: ["__PAGE__", {}] },
+                    null,
+                    refetchAt === "settings" ? "refetch" : null,
+                  ],
+                },
+                null,
+                refetchAt === "team" ? "refetch" : null,
+              ],
+            },
+          ],
+        },
+      ];
+
+      it("holds the layouts above where the tree diverges", () => {
+        expect(
+          resolveHeldLayoutIds(stateTree(teamTree("a")), teamRoute, { team: "a" }),
+        ).toEqual(new Set(["layout:/", "layout:/!KHNpdGUp", "layout:/!KHNpdGUp/$d$team"]));
+        // Another param value: the root and the group above it are held.
+        expect(
+          resolveHeldLayoutIds(stateTree(teamTree("b")), teamRoute, { team: "a" }),
+        ).toEqual(new Set(["layout:/", "layout:/!KHNpdGUp"]));
+      });
+
+      it("renders from the refetch marker down", () => {
+        expect(
+          resolveHeldLayoutIds(stateTree(teamTree("a", "team")), teamRoute, { team: "a" }),
+        ).toEqual(new Set(["layout:/", "layout:/!KHNpdGUp"]));
+        expect(
+          resolveHeldLayoutIds(stateTree(["", {}, null, "refetch"]), teamRoute, { team: "a" }),
+        ).toBeNull();
+      });
+
+      it("holds nothing for vinext's prefetch state or no tree", () => {
+        expect(
+          resolveHeldLayoutIds(
+            stateTree({ pathAndSearch: "/a/settings", routeId: "route:/a" }),
+            teamRoute,
+            { team: "a" },
+          ),
+        ).toBeNull();
+        expect(resolveHeldLayoutIds(null, teamRoute, { team: "a" })).toBeNull();
+      });
+
+      it("leaves out the layouts it names by id", () => {
+        const elements = buildDashboardSettings({
+          mountedLayouts: resolveHeldLayoutIds(
+            stateTree([
+              "",
+              { children: ["dashboard", { children: ["settings", {}, null, "refetch"] }] },
+            ]),
+            { layoutTreePositions: [0, 1], layouts: [{}, {}], routeSegments: ["dashboard", "settings"] },
+            {},
+          ),
+        });
+
+        expect(elements[APP_SKIPPED_LAYOUT_IDS_KEY]).toEqual(["layout:/", "layout:/dashboard"]);
+      });
     });
 
     it.each<{ name: string; overrides: Partial<Parameters<typeof buildAppPageElements>[0]> }>([

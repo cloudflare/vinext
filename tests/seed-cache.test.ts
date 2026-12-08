@@ -1248,6 +1248,8 @@ describe("seedMemoryCacheFromPrerender", () => {
         files[`${team}/dashboard.rsc`] = `${team} payload`;
         for (const key of keys) files[`${team}/dashboard.segments${key}.segment.rsc`] = `${team} ${key}`;
       }
+      // Each path's `/_full` is its payload, left out as Nitro's output leaves
+      // it (build/nitro-prerender-output.ts): each is restored from its own.
       setupPrerenderFixture(
         serverDir,
         {
@@ -1259,7 +1261,7 @@ describe("seedMemoryCacheFromPrerender", () => {
             revalidate: 60,
             router: "app",
             fallback: false,
-            segments: { entry: "rsc", keys },
+            segments: { entry: "rsc", keys: [...keys, "/_full"] },
           })),
         },
         files,
@@ -1270,9 +1272,10 @@ describe("seedMemoryCacheFromPrerender", () => {
         const rsc = await getCacheHandler().get(
           appIsrCacheKey(`/${team}/dashboard`, "rsc", buildId),
         );
-        expect(segmentText(rsc?.value)).toEqual(
-          Object.fromEntries(keys.map((key) => [key, `${team} ${key}`])),
-        );
+        expect(segmentText(rsc?.value)).toEqual({
+          ...Object.fromEntries(keys.map((key) => [key, `${team} ${key}`])),
+          "/_full": `${team} payload`,
+        });
       }
     });
 

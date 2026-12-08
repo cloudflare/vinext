@@ -231,6 +231,11 @@ import {
   createSegmentCacheSnapshotFields,
   writeCommittedPayloadIntoSegmentCache,
 } from "vinext/shims/internal/app-segment-navigation";
+import { toAppPathname } from "vinext/shims/internal/app-segment-fetch";
+import {
+  createNavigationStateTree,
+  fillSkippedLayoutsFromSegmentCache,
+} from "vinext/shims/internal/app-segment-held";
 import {
   BfcacheIdentityMapContext,
   bindAppElementsRenderedSearch,
@@ -281,13 +286,13 @@ import {
   settleOptimisticRouteRows,
   type LearnedOptimisticRouteTemplate,
 } from "./app-optimistic-routing.js";
-import { createMountedLayoutsHeader, holdsSkippedLayouts } from "./app-mounted-layouts.js";
+import { holdsSkippedLayouts } from "./app-mounted-layouts.js";
+import { NEXT_ROUTER_STATE_TREE_HEADER } from "./app-rsc-vary.js";
 import {
   resolveCommittedInterceptionSource,
   resolveHeldRetainedElementIds,
 } from "./app-retained-elements.js";
 import {
-  VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
@@ -2862,15 +2867,11 @@ function bootstrapHydration(
       // anchored to the same pre-navigation identity base.
       const navigationInitiationState = getBrowserRouterState();
       const mountedSlotsHeader = getMountedSlotIdsHeader(navigationInitiationState.elements);
-      // Only a push or replace names the layouts it holds, as only it keeps
-      // them: a refresh re-renders every layout, as in Next.js.
-      let mountedLayoutsHeader =
-        navigationKind === "navigate"
-          ? createMountedLayoutsHeader(
-              navigationInitiationState.elements,
-              navigationInitiationState.layoutIds,
-            )
-          : null;
+      // Only a push or replace leaves out the segments it holds, as only it
+      // keeps them: a refresh re-renders every layout, as in Next.js. The
+      // pathname the held tree's params are read from is the one shown now.
+      let omitHeldSegments = navigationKind === "navigate";
+      const heldPathname = toAppPathname(window.location.pathname);
 
       while (true) {
         prediction = null;
@@ -3271,16 +3272,29 @@ function bootstrapHydration(
         // templates decodes settled prefetches and loads their chunks, which
         // the request doesn't depend on. A navigation superseded meanwhile
         // aborts it through the abort handle.
-        let sentMountedLayouts = false;
-        const liveNavigationFetch = createLiveNavigationFetch(() => {
+        let sentHeldSegments = false;
+        const liveNavigationFetch = createLiveNavigationFetch(async () => {
           let liveRequestHeaders = requestHeaders;
-          if (mountedLayoutsHeader !== null && requestInterceptionContext === null) {
-            liveRequestHeaders = new Headers(requestHeaders);
-            liveRequestHeaders.set(VINEXT_MOUNTED_LAYOUTS_HEADER, mountedLayoutsHeader);
-            sentMountedLayouts = true;
+          let liveRscUrl = rscUrl;
+          // Next.js's navigation request: the target's tree with "refetch" on
+          // the top-most segment the client doesn't hold, so the render
+          // starts there (render-tree.ts:880-913, v16.4.6). The header is in
+          // the cache-busting hash, so the request gets its own URL; the
+          // response is still committed and stored under the canonical one.
+          if (omitHeldSegments && requestInterceptionContext === null) {
+            const stateTree = createNavigationStateTree({
+              current: { ...navigationInitiationState, pathname: heldPathname },
+              href: currentHref,
+            });
+            if (stateTree.holdsSegments) {
+              liveRequestHeaders = new Headers(requestHeaders);
+              liveRequestHeaders.set(NEXT_ROUTER_STATE_TREE_HEADER, stateTree.header);
+              liveRscUrl = await createRscRequestUrl(targetPathAndSearch, liveRequestHeaders);
+              sentHeldSegments = true;
+            }
           }
           const fetchNavigation = () =>
-            fetch(rscUrl, {
+            fetch(liveRscUrl, {
               headers: liveRequestHeaders,
               credentials: "include",
               priority: "auto",
@@ -3752,16 +3766,21 @@ function bootstrapHydration(
             .then(requireCompleteSupplementalRefresh);
         }
 
-        // A payload that left out a layout this navigation no longer holds, as
-        // when another commit replaced it, is fetched again whole.
-        if (sentMountedLayouts) {
-          const elements = await rscPayload;
+        // The layouts the payload left out come from the segment cache when
+        // the screen doesn't show them; one neither holds, as when another
+        // commit replaced it, is fetched again whole.
+        if (sentHeldSegments) {
+          const elements = fillSkippedLayoutsFromSegmentCache(
+            await rscPayload,
+            currentHref,
+            getBrowserRouterState(),
+          );
           if (!browserNavigationController.isCurrentNavigation(navId)) return;
           if (
             !holdsSkippedLayouts(navigationInitiationState, elements) ||
             !holdsSkippedLayouts(getBrowserRouterState(), elements)
           ) {
-            mountedLayoutsHeader = null;
+            omitHeldSegments = false;
             continue;
           }
           rscPayload = Promise.resolve(elements);

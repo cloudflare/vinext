@@ -410,3 +410,57 @@ describe("computeDevPrivateCacheKeyRequestSuffix (#1937)", () => {
     expect(otherSession).not.toBe(a);
   });
 });
+
+// `segmentDataStoredApart` says where a read found an entry's segments: a
+// store that keeps the value itself has none apart, so a write drops it.
+describe("segmentDataStoredApart on writes", () => {
+  const page = (extra: Record<string, unknown> = {}): IncrementalCacheValue =>
+    ({
+      kind: "APP_PAGE",
+      html: "",
+      rscData: new TextEncoder().encode("payload").buffer as ArrayBuffer,
+      headers: undefined,
+      postponed: undefined,
+      status: undefined,
+      ...extra,
+    }) as IncrementalCacheValue;
+
+  it("isn't stored by the memory handler", async () => {
+    const handler = new MemoryCacheHandler();
+    await handler.set("page", page({ segmentDataStoredApart: true }), { revalidate: 60 });
+    const stored = await handler.get("page");
+    expect(stored?.value).not.toHaveProperty("segmentDataStoredApart");
+    expect(stored?.value).toMatchObject({ kind: "APP_PAGE" });
+  });
+
+  it("isn't kept by a tiered front mirroring a marked backing entry; getSegment reads the backing", async () => {
+    const segments: Record<string, ArrayBuffer> = {
+      "/_tree": new TextEncoder().encode("tree").buffer as ArrayBuffer,
+    };
+    const backing: CacheHandler = {
+      async get() {
+        return { lastModified: Date.now(), value: page({ segmentDataStoredApart: true }) };
+      },
+      async set() {},
+      async revalidateTag() {},
+      async getSegment(_key: string, segmentKey: string) {
+        return segments[segmentKey] ?? null;
+      },
+    };
+    const front = new MemoryCacheHandler();
+    const tiered = new TieredCacheHandler(front, backing);
+    const read = await tiered.get("page");
+    expect(read?.value).toMatchObject({ segmentDataStoredApart: true });
+    await front.set("page", read!.value, { revalidate: 60 });
+    expect((await front.get("page"))?.value).not.toHaveProperty("segmentDataStoredApart");
+    const tree = await tiered.getSegment("page", "/_tree");
+    expect(new TextDecoder().decode(tree!)).toBe("tree");
+  });
+
+  it("leaves other values as they are", async () => {
+    const value = page();
+    const handler = new MemoryCacheHandler();
+    await handler.set("page", value, { revalidate: 60 });
+    expect((await handler.get("page"))?.value).toEqual(value);
+  });
+});

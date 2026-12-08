@@ -22,6 +22,7 @@ import { assembleFromSegmentCache } from "./app-segment-assemble.js";
 import {
   createSegmentLookupPath,
   getSegmentCache,
+  listRouteSegmentRequestKeys,
   placeAppElement,
   readAppElementsRouteTree,
   readRouteEntry,
@@ -114,21 +115,32 @@ export function createNavigationStateTree(options: {
   const chainByKey = new Map<string, readonly RouteParamRef[]>();
   for (const segment of route.segments.segments) chainByKey.set(segment.key, segment.paramChain);
   const keys = route.segments.childrenBranch;
+  // A segment whose data rides with its child has no entry of its own: the
+  // cache holds it when it holds the child that carries it.
+  const requested = new Set(listRouteSegmentRequestKeys(route.segments));
+  const entryKeyAt = (index: number): string | null => {
+    for (let at = index; at < keys.length; at++) if (requested.has(keys[at]!)) return keys[at]!;
+    return route.segments!.page;
+  };
 
   let prefixOnScreen = options.current !== null;
   let marker = targetChain.length - 1;
   for (let index = 0; index < targetChain.length - 1 && index < keys.length; index++) {
     const key = keys[index]!;
-    const entry = readSegmentEntry(
-      createSegmentLookupPath({
-        key,
-        paramChain: chainByKey.get(key) ?? [],
-        params,
-        search: url.search,
-      }),
-      cache,
-      now,
-    );
+    const entryKey = entryKeyAt(index);
+    const entry =
+      entryKey === null
+        ? null
+        : readSegmentEntry(
+            createSegmentLookupPath({
+              key: entryKey,
+              paramChain: chainByKey.get(entryKey) ?? [],
+              params,
+              search: url.search,
+            }),
+            cache,
+            now,
+          );
     const currentNode = currentChain[index];
     prefixOnScreen &&=
       currentNode !== undefined && segmentsMatch(currentNode[0], targetChain[index]![0]);
@@ -150,7 +162,6 @@ export function createNavigationStateTree(options: {
   // The page node carries the rendered search, as Next compares it
   // (walk-tree-with-flight-router-state.tsx:147-151).
   const pageNode = targetChain[targetChain.length - 1]! as unknown[];
-  if (pageNode.length < 5) pageNode[4] = 0;
   pageNode[5] = url.search.startsWith("?") ? url.search.slice(1) : url.search;
   return { header: encodeStateTree(target), holdsSegments: marker > 0 };
 }
@@ -205,12 +216,9 @@ export function fillSkippedLayoutsFromSegmentCache(
       identity !== undefined &&
       heldIdentities[id] === identity;
     const key = placeAppElement(id, routeId, route.segments)?.key;
-    if (
-      onScreen ||
-      key === undefined ||
-      !assembly.cachedKeys.includes(key) ||
-      !Object.hasOwn(assembly.elements, id)
-    ) {
+    // The assembly carries the layout only when its segment (or the child
+    // that inlines it) is a fresh cached entry.
+    if (onScreen || key === undefined || !Object.hasOwn(assembly.elements, id)) {
       stillSkipped.push(id);
       continue;
     }

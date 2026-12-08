@@ -5,6 +5,17 @@ import type { AppPageCacheSetter } from "./isr-cache.js";
 import type { AppPageSegmentData } from "vinext/shims/cache-handler";
 import type { RootParams } from "vinext/shims/root-params";
 import { runWithFetchDedupe } from "vinext/shims/fetch-cache";
+import {
+  countShellAndStaticStageBytes,
+  RenderStage,
+  StagedRenderingController,
+  SyncIOMode,
+  type AdvanceableRenderStage,
+} from "vinext/shims/internal/staged-rendering";
+import {
+  workUnitAsyncStorage,
+  type RequestStore,
+} from "vinext/shims/internal/work-unit-async-storage";
 import { getPprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
 import { _getResumeDataCacheCollector } from "vinext/shims/cache-request-state";
 import { stringifyResumeDataCache } from "vinext/shims/resume-data-cache";
@@ -12,6 +23,10 @@ import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { AppElementsWire, isAppElementsRecord, type AppOutgoingElements } from "./app-elements.js";
+import {
+  APP_SHELL_BYTE_LENGTH_KEY,
+  APP_STATIC_STAGE_BYTE_LENGTH_KEY,
+} from "./app-elements-wire.js";
 import { getAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { hasDigest } from "./app-rsc-errors.js";
 import { internalServerErrorResponse } from "./http-error-responses.js";
@@ -108,7 +123,15 @@ import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js"
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { traceResponseStartWithCompletion } from "./response-start-tracing.js";
-import { sendStoredAppPageDocument, type AppPageConditionalRequest } from "./app-page-etag.js";
+import {
+  failedPrerenderResponse,
+  sendStoredAppPageDocument,
+  type AppPageConditionalRequest,
+} from "./app-page-etag.js";
+import {
+  createAppPageStaticToDynamicError,
+  failsAppPageWhenTurnedDynamic,
+} from "./app-page-static-to-dynamic.js";
 import {
   copyLinkHeaderProvenance,
   getFrameworkLinkHeader,
@@ -232,6 +255,13 @@ type RenderAppPageLifecycleOptionsBase = {
    * PPR (`isDynamicRSCRequest`): it's never stored, and it's sent uncacheable.
    */
   isDynamicRscRequest?: boolean;
+  /**
+   * Render this dynamic navigation in stages, as Next.js does under
+   * `cachedNavigations` (generateStagedDynamicFlightRenderResultNode,
+   * app-render.tsx:953-1131, v16.4.6), telling the client how many bytes the
+   * static stage took so it can cache that stage alone.
+   */
+  stagesNavigation?: boolean;
   /** PPR routes send every RSC response as a 200. */
   isRoutePPREnabled?: boolean;
   isSpeculativePrerender?: boolean;
@@ -636,6 +666,84 @@ function wrapRscResponseForDevErrorReporting(
   });
 }
 
+// The stages a staged navigation advances through after its first byte, one
+// task apart, as Next.js's runInSequentialTasks does (app-render.tsx:1112-1126,
+// v16.4.6, which folds PrefetchStatic_prefetchApi into PrefetchStatic). Its
+// runtime stages pass with Dynamic: a navigation renders everything.
+const STAGED_NAVIGATION_STAGES: readonly AdvanceableRenderStage[] = [
+  RenderStage.PrefetchStatic,
+  RenderStage.NavigationStatic,
+  RenderStage.Static,
+  RenderStage.Dynamic,
+];
+
+/**
+ * A dynamic navigation rendered in stages, as Next.js renders it under
+ * `cachedNavigations` (generateStagedDynamicFlightRenderResultNode,
+ * app-render.tsx:953-1131, v16.4.6). The render runs in a request work unit
+ * holding the stage controller, so request data resolves in its stage
+ * (cookies() and headers() at ShellRuntime, params and searchParams at
+ * PrefetchRuntime, connection() at Dynamic: createAsyncApiPromises,
+ * app-render.tsx:6493-6533), and sync IO in a static stage ends it early
+ * (shims/internal/sync-io.ts). What the render wrote before it left the
+ * Static stage is what the client may cache, so the payload carries its byte
+ * count, counted on the Flight bytes before any response framing.
+ */
+function createStagedNavigationRender(): {
+  render: (renderFlight: () => ReadableStream<Uint8Array>) => ReadableStream<Uint8Array>;
+  shellByteLength: Promise<number | null>;
+  staticStageByteLength: Promise<number>;
+} {
+  const controller = new StagedRenderingController({
+    abortSignal: null,
+    abandonController: null,
+    // Next.js's getSyncIOMode outside Partial Prefetching: sync IO ends a
+    // static stage and is allowed after it.
+    syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+    finalStage: null,
+  });
+  let resolveStaticStage!: (byteLength: number) => void;
+  let resolveShell!: (byteLength: number | null) => void;
+  const staticStageByteLength = new Promise<number>((resolve) => {
+    resolveStaticStage = resolve;
+  });
+  const shellByteLength = new Promise<number | null>((resolve) => {
+    resolveShell = resolve;
+  });
+  return {
+    shellByteLength,
+    staticStageByteLength,
+    render(renderFlight) {
+      const store: RequestStore = { type: "request", stagedRendering: controller };
+      return workUnitAsyncStorage.run(store, () => {
+        controller.advanceStage(RenderStage.ShellStatic);
+        const [responseStream, countedStream] = renderFlight().tee();
+        void countShellAndStaticStageBytes(countedStream, controller).then(
+          (byteLengths) => {
+            resolveStaticStage(byteLengths[RenderStage.Static]);
+            resolveShell(byteLengths[RenderStage.ShellStatic]);
+          },
+          () => {
+            // Nothing is known to be static, so nothing is cached.
+            resolveStaticStage(0);
+            resolveShell(null);
+          },
+        );
+        const advance = (index: number): void => {
+          const stage = STAGED_NAVIGATION_STAGES[index];
+          if (stage === undefined) return;
+          setTimeout(() => {
+            controller.advanceStage(stage);
+            advance(index + 1);
+          }, 0);
+        };
+        advance(0);
+        return responseStream;
+      });
+    },
+  };
+}
+
 export async function renderAppPageLifecycle(
   options: RenderAppPageLifecycleOptions,
 ): Promise<Response> {
@@ -769,7 +877,7 @@ async function renderAppPageLifecycleImpl(
   const shouldBypassRscCache = options.bypassInterceptionContextCache === true || isPartialPayload;
   const dynamicStaleTimeSeconds =
     options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds();
-  const outgoingElement = AppElementsWire.encodeOutgoingPayload({
+  const encodedOutgoingElement = AppElementsWire.encodeOutgoingPayload({
     element: options.element,
     ...(dynamicStaleTimeSeconds !== undefined &&
     options.isPrerender !== true &&
@@ -778,6 +886,19 @@ async function renderAppPageLifecycleImpl(
       : {}),
     ...(artifactCompatibility ? { artifactCompatibility } : {}),
   });
+  const stagedNavigation =
+    options.stagesNavigation === true && isAppElementsRecord(encodedOutgoingElement)
+      ? createStagedNavigationRender()
+      : null;
+  // Next.js's `l` and `a` (app-render.tsx:751-755): Flight sends them once the
+  // render has left the stages they measure.
+  const outgoingElement = stagedNavigation
+    ? ({
+        ...encodedOutgoingElement,
+        [APP_STATIC_STAGE_BYTE_LENGTH_KEY]: stagedNavigation.staticStageByteLength,
+        [APP_SHELL_BYTE_LENGTH_KEY]: stagedNavigation.shellByteLength,
+      } as typeof encodedOutgoingElement)
+    : encodedOutgoingElement;
 
   const compileEnd = options.isProduction ? undefined : performance.now();
   const errorContextOverrides: AppRenderErrorContextOverrides = {
@@ -791,6 +912,21 @@ async function renderAppPageLifecycleImpl(
     options.routePattern,
     errorContextOverrides,
   );
+  // Like Next.js, a production render of a page the build generated
+  // statically fails once it turns dynamic, as an on-demand render of a path
+  // the build didn't prerender can (app-page-static-to-dynamic.ts). Next.js
+  // reports the error and answers 500 with the route's error boundary.
+  const failsWhenTurnedDynamic = failsAppPageWhenTurnedDynamic({
+    isPrerender: options.isPrerender,
+    isProduction: options.isProduction,
+    isRoutePPREnabled: options.isRoutePPREnabled,
+    staticGeneration: options.staticGeneration,
+  });
+  const renderTurnedDynamicDocument = (): Promise<Response | null> => {
+    const error = createAppPageStaticToDynamicError(options.cleanPathname);
+    baseOnError(error, undefined, undefined);
+    return options.renderErrorBoundaryResponse(error, "rsc");
+  };
   // A client navigation's response waits for the layouts above the first
   // loading boundary, as their redirect() answers it through a header.
   const layoutGate =
@@ -867,6 +1003,14 @@ async function renderAppPageLifecycleImpl(
         setTimeout(options.abortPprFallbackShell, 0);
       }
       return (await pendingResult).prelude;
+    }
+
+    if (stagedNavigation) {
+      return stagedNavigation.render(() =>
+        options.renderToReadableStream(outgoingElement, {
+          onError: rscErrorTracker.onRenderError,
+        }),
+      );
     }
 
     return options.renderToReadableStream(outgoingElement, {
@@ -1297,6 +1441,7 @@ async function renderAppPageLifecycleImpl(
         });
       },
       dynamicUsedDuringBuild,
+      failsWhenTurnedDynamic,
       getPageTags() {
         return options.getPageTags();
       },
@@ -1496,6 +1641,7 @@ async function renderAppPageLifecycleImpl(
       renderReportedError: prerenderRenderErrors.reported,
       // A special error's document isn't the page's.
       onDynamicRender: write.status === undefined ? options.onDynamicRender : undefined,
+      failsWhenTurnedDynamic: failsWhenTurnedDynamic && write.status === undefined,
       resolveStoredStatus: write.resolveStoredStatus,
       status: write.status,
       onStoreDecision: stored
@@ -1510,7 +1656,9 @@ async function renderAppPageLifecycleImpl(
     });
     // A response the adapter stores, or one never stored, keeps streaming.
     if (!stored || decided.stored === null) return streamed;
-    return sendStoredAppPageDocument(streamed, stored, options.conditionalRequest);
+    return sendStoredAppPageDocument(streamed, stored, options.conditionalRequest, {
+      renderTurnedDynamicDocument,
+    });
   };
 
   // Whether a special error that escaped the shell may be stored, before its
@@ -2078,6 +2226,25 @@ async function renderAppPageLifecycleImpl(
     return finalizePrerenderRenderError(response, () => dynamicUsedDuringRender);
   }
 
+  if (failsWhenTurnedDynamic && dynamicUsedDuringRender) {
+    // The render turned dynamic before its shell, so it never reaches the
+    // store decision, which fails one that turns dynamic later.
+    options.onDynamicRender?.();
+    const document = await renderTurnedDynamicDocument();
+    await safeHtmlStream.cancel().catch(() => {});
+    return failedPrerenderResponse(
+      document ??
+        buildAppPageHtmlResponse(new ReadableStream<Uint8Array>(), {
+          draftCookie,
+          linkHeader,
+          isEdgeRuntime: options.isEdgeRuntime,
+          middlewareContext: htmlMiddlewareContext,
+          policy: { cacheControl: NEVER_CACHE_CONTROL },
+          timing: htmlResponseTiming,
+        }),
+      document ? await document.arrayBuffer() : null,
+    );
+  }
   if (htmlResponsePolicy.cacheControl === NEVER_CACHE_CONTROL) options.onDynamicRender?.();
   if (shouldWriteHtmlCache) {
     const isrResponse = applyCompletedStaticStatusHeaders(

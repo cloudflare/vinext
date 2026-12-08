@@ -69,12 +69,32 @@ export async function sendStoredAppPageDocument(
   rendered: Response,
   stored: Promise<AppPageStoreDecision>,
   request: PageConditionalRequest | undefined,
-  options: { isRscRequest?: boolean } = {},
+  options: {
+    isRscRequest?: boolean;
+    /**
+     * The document of a render that failed as it turned dynamic: the route's
+     * error boundary for the error, or `null` without one to render.
+     */
+    renderTurnedDynamicDocument?: () => Promise<Response | null>;
+  } = {},
 ): Promise<Response> {
   // The rendered body drains the render, which then ends its request context.
   const [renderedBody, decision] = await Promise.all([rendered.arrayBuffer(), stored]);
   if (decision === "render-error") {
     return failedPrerenderResponse(rendered, options.isRscRequest ? null : renderedBody);
+  }
+  if (decision === "turned-dynamic") {
+    // Like a failed prerender, a 500 that's never stored. The page's own
+    // render isn't sent: it's the dynamic output the static page can't have.
+    // A Flight response is empty, so the router loads the document, which
+    // shows the error boundary.
+    const document = options.isRscRequest
+      ? null
+      : ((await options.renderTurnedDynamicDocument?.()) ?? null);
+    return failedPrerenderResponse(
+      document ?? rendered,
+      document ? await document.arrayBuffer() : null,
+    );
   }
   const headers = new Headers(rendered.headers);
   // The pending policy waits for the render to prove it was not dynamic

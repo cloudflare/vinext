@@ -62,7 +62,6 @@ import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
-import { createInlineScriptTag } from "./html.js";
 import type { AppPageParams } from "./app-page-boundary.js";
 import {
   createAppRenderDependency,
@@ -1142,15 +1141,13 @@ export function createAppPageRouteBodyMetadata(
   return (
     <>
       {keyedElements}
-      {/* The parser runs this before hydration, so streamed icons reach the
-          head as soon as they arrive. It holds no metadata markup, and a script
-          rendered as an element would never run on a client render. */}
-      <div
-        hidden
+      {/* The parser runs this on the server-rendered document, so streamed
+          icons reach the head as soon as they arrive. Its body is JavaScript
+          only, so no metadata markup travels in the payload. */}
+      <script
+        nonce={scriptNonce}
         suppressHydrationWarning
-        dangerouslySetInnerHTML={{
-          __html: createInlineScriptTag(REINSERT_STREAMED_ICONS_SCRIPT, scriptNonce),
-        }}
+        dangerouslySetInnerHTML={{ __html: REINSERT_STREAMED_ICONS_SCRIPT }}
       />
       <StreamedIconsInsertion metadataKey={metadataKey} />
     </>

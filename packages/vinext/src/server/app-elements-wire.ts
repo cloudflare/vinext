@@ -42,6 +42,14 @@ export const APP_CACHE_ENTRY_REUSE_PROOF_KEY = "__cacheEntryReuseProof";
  */
 const APP_CLOSED_PARAM_NAMES_KEY = "__closedParams";
 export const APP_DYNAMIC_STALE_TIME_KEY = "__dynamicStaleTime";
+/**
+ * A staged navigation response's byte counts (Next.js's `l` and `a`,
+ * app-render.tsx:751-755, v16.4.6): promises of how many bytes of the raw
+ * response the render wrote by the end of its Static and ShellStatic stages,
+ * so the client can cache the static stage alone (`cachedNavigations`).
+ */
+export const APP_STATIC_STAGE_BYTE_LENGTH_KEY = "__staticStageByteLength";
+export const APP_SHELL_BYTE_LENGTH_KEY = "__shellByteLength";
 export const APP_INTERCEPTION_KEY = "__interception";
 export const APP_INTERCEPTION_CONTEXT_KEY = "__interceptionContext";
 export const APP_LAYOUT_IDS_KEY = "__layoutIds";

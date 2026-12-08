@@ -4716,6 +4716,105 @@ describe("prerenderApp — a dynamic Cache Components path's own shell", () => {
   });
 });
 
+// Ported from Next.js: test/e2e/app-dir/instant-validation-static-shells
+// (dynamic-rendering-validation.ts throwIfDisallowedDynamic,
+// instant-validation/instant-config.tsx isPageAllowedToBlock).
+describe("prerenderApp — a Cache Components page whose shell came out empty", () => {
+  async function prerenderBlockingPage(files: Record<string, string>) {
+    const root = tmpDir("vinext-prerender-blocking-shell-");
+    const outDir = path.join(root, "out");
+    for (const [file, code] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, "app", file)), { recursive: true });
+      fs.writeFileSync(path.join(root, "app", file), code);
+    }
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === VINEXT_PRERENDER_NOT_FOUND_PATH) {
+        res.statusCode = 404;
+        res.end("<html><body>not found</body></html>");
+        return;
+      }
+      const header = req.headers[VINEXT_PRERENDER_ROUTE_PARAMS_HEADER.toLowerCase()];
+      const payload =
+        typeof header === "string"
+          ? (JSON.parse(decodeURIComponent(header)) as { fallbackParamNames?: string[] })
+          : null;
+      res.setHeader("content-type", "text/html");
+      if (url.pathname === "/blocking" && payload?.fallbackParamNames?.length === 0) {
+        // `connection()` outside every <Suspense>: no document in the shell.
+        res.setHeader("cache-control", "s-maxage=60, stale-while-revalidate");
+        res.end("<script>self.__vinext=1</script>");
+        return;
+      }
+      if (url.pathname === "/blocking") {
+        res.setHeader("cache-control", "private, no-cache, no-store, max-age=0, must-revalidate");
+        res.end("<!DOCTYPE html><html><body>dynamic</body></html>");
+        return;
+      }
+      res.end("<!DOCTYPE html><html><body>static</body></html>");
+    });
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes: await appRouter(path.join(root, "app")),
+        outDir,
+        config: await resolveNextConfig({ cacheComponents: true }),
+        _prodServer: { port },
+      });
+      return findRoute(result.routes, "/blocking");
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  const page = "export default async function Page() { return null; }\n";
+  const layout =
+    "export default function Layout({ children }: { children: React.ReactNode }) { return children; }\n";
+
+  it("fails the build with Next.js's blocking route error", async () => {
+    const route = await prerenderBlockingPage({
+      "layout.tsx": layout,
+      "blocking/page.tsx": page,
+    });
+    expect(route).toMatchObject({ status: "error", fatal: true });
+    expect(route?.error).toContain(
+      'Route "/blocking": Next.js encountered uncached or runtime data during prerendering.',
+    );
+  });
+
+  it("lets a page with `instant = false` block", async () => {
+    const route = await prerenderBlockingPage({
+      "layout.tsx": layout,
+      "blocking/page.tsx": `export const instant = false\n${page}`,
+    });
+    expect(route).toMatchObject({ status: "skipped", reason: "dynamic" });
+  });
+
+  it("lets a layout with `instant = false` block the pages below it", async () => {
+    const route = await prerenderBlockingPage({
+      "layout.tsx": layout,
+      "blocking/layout.tsx": `export const instant = false\n${layout}`,
+      "blocking/page.tsx": page,
+    });
+    expect(route).toMatchObject({ status: "skipped", reason: "dynamic" });
+  });
+
+  it("requires the shell of a blocking page below a layout with `instant = true`", async () => {
+    const route = await prerenderBlockingPage({
+      "layout.tsx": layout,
+      "blocking/layout.tsx": `export const instant = true\n${layout}`,
+      "blocking/page.tsx": `export const instant = false\n${page}`,
+    });
+    expect(route).toMatchObject({ status: "error", fatal: true });
+  });
+});
+
 describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => {
   async function prerenderDynamicRootParamRoute(
     cacheComponents: boolean,

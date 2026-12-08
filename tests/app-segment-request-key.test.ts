@@ -8,6 +8,7 @@ import {
   encodeSegmentKeyValue,
   encodeTreePathAsSegmentRequestKey,
   getSegmentParam,
+  isFullSegmentPayloadCopy,
   parseSegmentPrefetchHeader,
   parseSegmentRequestKeyPart,
   toSegmentPrefetchHeader,
@@ -197,5 +198,26 @@ describe("Next-Router-Segment-Prefetch header", () => {
     expect(parseSegmentPrefetchHeader("$d$x")).toBeNull();
     expect(parseSegmentPrefetchHeader("/[teamSlug]")).toBeNull();
     expect(parseSegmentPrefetchHeader("/%5BteamSlug%5D")).toBeNull();
+  });
+});
+
+describe("isFullSegmentPayloadCopy", () => {
+  const bytes = (text: string) => new TextEncoder().encode(text);
+
+  it("is true only for a `/_full` with the payload's bytes", () => {
+    expect(isFullSegmentPayloadCopy("/_full", bytes("payload"), bytes("payload"))).toBe(true);
+    expect(isFullSegmentPayloadCopy("/_full", bytes("payload"), bytes("payloaD"))).toBe(false);
+    expect(isFullSegmentPayloadCopy("/_full", bytes("pay"), bytes("payload"))).toBe(false);
+    // Another key with the payload's bytes is that segment's own response.
+    expect(isFullSegmentPayloadCopy("/_tree", bytes("payload"), bytes("payload"))).toBe(false);
+    expect(isFullSegmentPayloadCopy("/_full", bytes(""), bytes(""))).toBe(true);
+  });
+
+  it("compares the views' own bytes, whatever buffer they sit in", () => {
+    const shared = bytes("xxpayloadyy");
+    const view = shared.subarray(2, 9);
+    expect(isFullSegmentPayloadCopy("/_full", view, bytes("payload").buffer)).toBe(true);
+    expect(isFullSegmentPayloadCopy("/_full", Buffer.from("payload"), view)).toBe(true);
+    expect(isFullSegmentPayloadCopy("/_full", shared.buffer, bytes("payload"))).toBe(false);
   });
 });

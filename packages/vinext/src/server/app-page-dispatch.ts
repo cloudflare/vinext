@@ -3212,6 +3212,12 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // which Next.js answers from its own prerendered segments. Only a
     // production navigation's dynamic render is never stored.
     isDynamicRscRequest: isStreamedDynamicRscRequest,
+    // Next.js stages that render under Cache Components with
+    // `cachedNavigations` (app-render.tsx:3040, v16.4.6).
+    stagesNavigation:
+      isStreamedDynamicRscRequest &&
+      String(process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS) === "true" &&
+      options.isProgressiveActionRender !== true,
     isRoutePPREnabled: options.pprRuntime !== undefined,
     isSpeculativePrerender,
     // An RSC payload streams either way; only a document waits for SSR.

@@ -631,6 +631,31 @@ describe("KVCacheHandler", () => {
       expect(JSON.parse(other!.value).value).not.toHaveProperty("segmentFullIsRscData");
     });
 
+    // An entry read from an adapter that stores segments apart carries the
+    // mark; written back to KV (a previous entry kept, a mirror), the record
+    // holds no segments of its own to read apart, so the mark is dropped.
+    it("drops the stored-apart mark of a read entry written back", async () => {
+      const write = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new TextEncoder().encode("shell payload").buffer as ArrayBuffer,
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentDataStoredApart: true,
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      expect(JSON.parse(write!.value).value).not.toHaveProperty("segmentDataStoredApart");
+      store.set("cache:segments-apart", write!.value);
+
+      const value = (await handler.get("segments-apart"))!.value as Record<string, unknown>;
+      expect(value).not.toHaveProperty("segmentDataStoredApart");
+      expect(new TextDecoder().decode(value.rscData as ArrayBuffer)).toBe("shell payload");
+    });
+
     // KV caps a value at 25 MiB; segments roughly double an entry, so one they
     // push past it is stored as it was before them.
     it("stores an entry its segments push past KV's value limit without them", () => {

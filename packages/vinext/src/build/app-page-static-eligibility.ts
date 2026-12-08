@@ -377,6 +377,62 @@ function readInstantConfig(
   return config;
 }
 
+/**
+ * A segment's `instant` export: false, another value, or none. An unreadable
+ * source exports none.
+ */
+function readSegmentInstant(filePath: string | null | undefined): "false" | "set" | null {
+  if (!filePath) return null;
+  let code: string;
+  try {
+    code = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  if (!/\binstant\b/.test(code) || !hasRuntimeExportedName(code, "instant")) return null;
+  return extractExportConstBoolean(code, "instant") === false ? "false" : "set";
+}
+
+/**
+ * Whether a Cache Components page may render blocking, without a static
+ * shell, as Next.js's `isPageAllowedToBlock` walks the loader tree
+ * (server/app-render/instant-validation/instant-config.tsx:80-110): from the
+ * root, the first segment with an `instant` export decides, `instant = false`
+ * allowing it and any other value requiring the shell; a segment without one
+ * looks at its children and parallel slots, any of which may allow it. So a
+ * page's `instant = false` under a layout's `instant = true` still requires
+ * the shell (test/e2e/app-dir/instant-validation-static-shells).
+ *
+ * MDX segments are read as exporting no `instant`.
+ */
+export function isAppPageRouteAllowedToBlock(route: AppRoute): boolean {
+  const slotChainAllows = (slot: AppRoute["parallelSlots"][number]): boolean => {
+    for (const filePath of [
+      slot.layoutPath,
+      ...(slot.configLayoutPaths ?? []),
+      slot.pagePath ?? slot.defaultPath,
+    ]) {
+      const instant = readSegmentInstant(filePath);
+      if (instant !== null) return instant === "false";
+    }
+    return false;
+  };
+  const innermost = route.layouts.length - 1;
+  const fromLayout = (index: number): boolean => {
+    if (index > innermost) {
+      const instant = readSegmentInstant(route.pagePath);
+      return instant === "false";
+    }
+    const instant = readSegmentInstant(route.layouts[index]);
+    if (instant !== null) return instant === "false";
+    if (fromLayout(index + 1)) return true;
+    return route.parallelSlots.some(
+      (slot) => (slot.layoutIndex === -1 ? innermost : slot.layoutIndex) === index && slotChainAllows(slot),
+    );
+  };
+  return fromLayout(0);
+}
+
 type AppRouteIntercept = AppRoute["siblingIntercepts"][number];
 
 const INTERCEPTION_MARKER_RE = /^(?:\(\.\.\.\)|\(\.\.\)\(\.\.\)|\(\.\.\)|\(\.\))/;

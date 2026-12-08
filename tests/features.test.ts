@@ -4067,11 +4067,9 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
       "body",
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
-    // Body branch wraps the metadata HTML in a hidden div (htmlLimitedBots
-    // / streamed-body path used when metadata can't be flushed into <head>
-    // before the first shell chunk).
-    expect(html).toContain("<div hidden");
-    expect(html).toContain('href="http://trailingslash.com/a/"');
+    // The body branch returns the tags as elements, which the caller renders
+    // inside its hidden body container, as Next.js's MetadataWrapper does.
+    expect(html).toContain('<link rel="canonical" href="http://trailingslash.com/a/"/>');
   });
 
   it("body placement: no slash inserted before query string", () => {
@@ -4127,26 +4125,26 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
     const html = renderToStaticMarkup(node as React.ReactElement);
 
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="icon" href="\/favicon\.ico">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="icon" href="\/favicon\.ico"\/>/,
     );
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="apple-touch-icon" href="\/apple-touch-icon\.png">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="apple-touch-icon" href="\/apple-touch-icon\.png"\/>/,
     );
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="shortcut icon" href="\/shortcut\.png">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="shortcut icon" href="\/shortcut\.png"\/>/,
     );
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="apple-touch-icon-precomposed" href="\/precomposed\.png">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="apple-touch-icon-precomposed" href="\/precomposed\.png"\/>/,
     );
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="mask-icon" href="\/mask\.svg">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="mask-icon" href="\/mask\.svg"\/>/,
     );
     expect(html).toContain(
       `document.querySelectorAll('body link[rel="icon"], body link[rel="apple-touch-icon"]').forEach(el => document.head.appendChild(el))`,
     );
     expect(html).toContain(`const a='data-vinext-streamed-icon'`);
     expect(html).toContain(`.sort((l,r)=>o(l)-o(r)).forEach(el=>document.head.appendChild(el))`);
-    expect(html).toMatch(/<script>document\.querySelectorAll[\s\S]*<\/script><\/div>$/);
+    expect(html).toMatch(/<script>document\.querySelectorAll[^<]*<\/script>/);
   });
 
   it("body placement: uses opaque icon keys that vary with pathname and metadata", () => {
@@ -4212,7 +4210,8 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
     // type check and once for the value. A second serialization would read it
     // four times.
     expect(titleReads).toBe(2);
-    expect(html).toContain(`<title>${title}</title>`);
+    // The marker-looking title is text, so it keeps the placeholder.
+    expect(html).toContain(`<title>${title.replaceAll('"', "&quot;")}</title>`);
     expect(html).not.toContain(' data-injected="true"');
     expect(html).not.toContain("/icons");
   });
@@ -4233,7 +4232,71 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
 
-    expect(html).toMatch(/<script nonce="test-nonce">[\s\S]*<\/script><\/div>$/);
+    expect(html).toMatch(/<script nonce="test-nonce">document\.querySelectorAll[^<]*<\/script>/);
+  });
+
+  it("body placement: the document holds one <title>, and the inline Flight carries no tag markup", async () => {
+    // metadata-streaming-cache-components-default-bots: dynamic generateMetadata
+    // streams into the hidden body container. The node travels twice: rendered
+    // as HTML, and in the Flight payload inlined into `.rsc.push(...)` scripts,
+    // which escape only `<!--` and `<script` (#4243). An HTML string prop
+    // would put a second literal `<title>` into the document.
+    const { renderToReadableStream } = await import("react-dom/server.edge");
+    const { createRscEmbedTransform } =
+      await import("../packages/vinext/src/server/app-ssr-stream.js");
+    const node = createAppPageRouteBodyMetadata(
+      { title: "Streamed title", description: "Streamed description" },
+      "/fully-dynamic",
+      "body",
+    );
+
+    // Flight encodes an element as ["$", type, key, props], with its props as
+    // JSON; components become references.
+    const toFlightRow = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(toFlightRow);
+      if (_React.isValidElement<Record<string, unknown>>(value)) {
+        const props = Object.fromEntries(
+          Object.entries(value.props).map(([name, prop]) => [name, toFlightRow(prop)]),
+        );
+        if (value.type === _React.Fragment) return props.children ?? null;
+        return ["$", typeof value.type === "string" ? value.type : "$L1", value.key, props];
+      }
+      return value;
+    };
+    const flight = `0:${JSON.stringify(toFlightRow(node))}\n`;
+    const embed = createRscEmbedTransform(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(flight));
+          controller.close();
+        },
+      }),
+    );
+    const embedScripts = new TextDecoder().decode(await embed.finalize());
+
+    const stream = await renderToReadableStream(
+      _React.createElement(
+        "html",
+        null,
+        _React.createElement("head"),
+        _React.createElement(
+          "body",
+          null,
+          _React.createElement(
+            "div",
+            { hidden: true },
+            _React.createElement(_React.Suspense, { fallback: null }, node),
+          ),
+        ),
+      ),
+    );
+    await stream.allReady;
+    const html = (await new Response(stream).text()) + embedScripts;
+
+    expect(html.split("<title>")).toHaveLength(2);
+    expect(html).toContain("<title>Streamed title</title>");
+    expect(embedScripts).toContain(".rsc.push(");
+    expect(embedScripts).not.toMatch(/<(title|meta|link)\b/);
   });
 });
 
