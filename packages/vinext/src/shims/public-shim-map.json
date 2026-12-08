@@ -33,6 +33,10 @@
     "shim": "app",
     "types": "upstream"
   },
+  "next/client": {
+    "shim": "next-client",
+    "types": "upstream"
+  },
   "next/document": {
     "shim": "document",
     "types": "upstream"

@@ -54,7 +54,11 @@ import {
 import { NoOpCacheHandler, setCacheHandler, getCacheHandler } from "vinext/shims/cache-handler";
 import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
 import { runWithHeadersContext, headersContextFromRequest } from "vinext/shims/headers";
-import { createValidFileMatcher, findRouteFileWithExts } from "../routing/file-matcher.js";
+import {
+  createValidFileMatcher,
+  findRouteFileWithExts,
+  type ValidFileMatcher,
+} from "../routing/file-matcher.js";
 import {
   interceptionMarkerPatternParam,
   normalizeStaticPathname,
@@ -259,6 +263,14 @@ function parsePrerenderEndpointError(text: string): string {
   return text || "Unknown prerender endpoint error";
 }
 
+/** The Pages Router has a custom `_app` or `_error` page file. */
+export function hasCustomAppOrErrorPage(pagesDir: string, fileMatcher: ValidFileMatcher): boolean {
+  return (
+    findRouteFileWithExts(pagesDir, "_app", fileMatcher) !== null ||
+    findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null
+  );
+}
+
 /**
  * The Pages server's answer at VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH, or
  * undefined when it has none, so the build report reads the source instead.
@@ -267,24 +279,29 @@ export async function fetchPagesBuildInfo(
   baseUrl: string,
   secretHeaders: Record<string, string>,
 ): Promise<PagesBuildInfo | undefined> {
-  const res = await fetch(`${baseUrl}${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH}`, {
-    headers: secretHeaders,
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    // A 500 is the _app or _error module failing to load; the pages under it
-    // fail to render with that error too, so the report needn't repeat it.
-    console.warn(
-      `[vinext] Warning: ${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH} returned ${res.status}. ` +
-        "The build report reads getInitialProps from the _app and _error source instead.",
-    );
-    return undefined;
-  }
+  const endpoint = VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH;
+  let problem: string;
   try {
-    return parsePagesBuildInfo(JSON.parse(text)) ?? undefined;
-  } catch {
-    return undefined;
+    const res = await fetch(`${baseUrl}${endpoint}`, { headers: secretHeaders });
+    const text = await res.text();
+    if (res.ok) {
+      const info = parsePagesBuildInfo(JSON.parse(text));
+      if (info) return info;
+      problem = "answered with something other than the build info";
+    } else {
+      // A 500 carries the error the _app or _error module threw as it loaded;
+      // a 403 or 404, a stale secret or a server without the endpoint.
+      problem = `returned ${res.status}${res.status === 500 && text ? `: ${text}` : ""}`;
+    }
+  } catch (error) {
+    problem = `failed: ${error instanceof Error ? error.message : String(error)}`;
   }
+  // The report alone depends on it, so it doesn't fail the build.
+  console.warn(
+    `[vinext] Warning: ${endpoint} ${problem}. ` +
+      "The build report reads getInitialProps from the _app and _error source instead.",
+  );
+  return undefined;
 }
 
 // ─── Public Types ─────────────────────────────────────────────────────────────
@@ -1201,8 +1218,11 @@ export async function prerenderPages({
     // Next.js reads getInitialProps off the loaded `_app` and `_error`
     // modules, not their source, so one re-exported through a path alias, a
     // package or a HOC counts. The Pages server loaded the built modules, so
-    // ask it.
-    const pagesBuildInfo = await fetchPagesBuildInfo(baseUrl, secretHeaders);
+    // ask it; without either custom file, next/app and next/error serve them
+    // and the answer is known.
+    const pagesBuildInfo = hasCustomAppOrErrorPage(pagesDir, fileMatcher)
+      ? await fetchPagesBuildInfo(baseUrl, secretHeaders)
+      : { customAppGetInitialProps: false, nonStaticErrorPage: false };
 
     // Next.js allows `paths` to be either a list of strings or a list of
     // { params, locale? } objects. The `StaticPathsEntry` type and the

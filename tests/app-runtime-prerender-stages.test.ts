@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { loadCacheFlightCodec } from "./helpers/cache-flight-codec.js";
 import {
   createRuntimePrerenderStages,
   getRuntimePrerenderMode,
@@ -8,6 +9,8 @@ import {
   type StagedRenderingController,
 } from "../packages/vinext/src/shims/internal/staged-rendering.js";
 import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
+import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
+import { isPrerenderInterruptedError } from "../packages/vinext/src/shims/internal/sync-io.js";
 
 // Next.js 16.4.6 finalRuntimeServerPrerender (app-render.tsx:1913-2043): the
 // render advances a stage per task, and the bytes each stage wrote give `w`
@@ -174,3 +177,117 @@ describe("createRuntimePrerenderStages finishAccumulating", () => {
   });
 });
 
+
+describe("createRuntimePrerenderStages with the real Flight encoder", () => {
+  it("counts each stage's rows in that stage, though Flight flushes on its own tasks", async () => {
+    // Flight's edge build pings and flushes on `setTimeout(0)`, after the
+    // stage's task. Next.js's Node build flushes on a fast immediate drained
+    // in the task (app-render.tsx:1997-2000), so its bytes land in the stage
+    // that released them; the stages wait for Flight to go quiet to match.
+    const { renderToReadableStream } = loadCacheFlightCodec();
+    const stages = createRuntimePrerenderStages("rewindable-session-shell", null);
+    const controller = stages.controller;
+    const stream = stages.render((signal) =>
+      renderToReadableStream(
+        {
+          shell: "static content",
+          // cookies() resolve at ShellRuntime, params at PrefetchRuntime.
+          session: controller.waitForStage(RenderStage.ShellRuntime).then(() => "cookie-data"),
+          link: controller.waitForStage(RenderStage.PrefetchRuntime).then(() => "param-data"),
+        },
+        { signal },
+      ),
+    );
+    const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+    const text = new TextDecoder().decode(bytes);
+    expect(text).toContain("cookie-data");
+    expect(text).toContain("param-data");
+
+    expect(await stages.shellUsedSessionData).toBe(true);
+    const shellByteLength = await stages.shellByteLength;
+    expect(typeof shellByteLength).toBe("number");
+    const shell = new TextDecoder().decode(bytes.subarray(0, shellByteLength as number));
+    expect(shell).toContain("static content");
+    expect(shell).toContain("cookie-data");
+    expect(shell).not.toContain("param-data");
+  });
+});
+
+describe("createRuntimePrerenderStages unexpected aborts", () => {
+  it("aborts on sync IO before Dynamic and leaves w and a unresolved, like Next.js", async () => {
+    // app-render.tsx:1807-1816 and 1874-1903: a runtime prerender tracks sync
+    // IO in every stage before Dynamic; the render aborts, the result is
+    // partial, and the deferreds never resolve.
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const reasons: unknown[] = [];
+      const stages = createRuntimePrerenderStages(
+        "rewindable-session-shell",
+        null,
+        null,
+        null,
+        (reason) => reasons.push(reason),
+      );
+      let renderSignal: AbortSignal | null = null;
+      // What the render wrote is read after the abort, so it is left out,
+      // as Next.js cancels its reader on the abort.
+      await readText(
+        runInWorkStoreScope(() =>
+          stages.render((signal) => {
+            renderSignal = signal;
+            return new ReadableStream<Uint8Array>({
+              start(stream) {
+                stream.enqueue(encoder.encode("static;"));
+                Math.random();
+              },
+            });
+          }),
+        ),
+      );
+      expect(renderSignal!.aborted).toBe(true);
+      expect(isPrerenderInterruptedError(renderSignal!.reason)).toBe(true);
+      expect(reasons).toHaveLength(1);
+      expect(String((reasons[0] as Error).message)).toContain("Math.random()");
+      expect(errorLog).toHaveBeenCalledTimes(1);
+
+      let settled = false;
+      void stages.shellUsedSessionData.then(() => (settled = true));
+      void stages.shellByteLength!.then(() => (settled = true));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(settled).toBe(false);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("errors the response when a stage fails, without reporting a measured shell", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const reasons: unknown[] = [];
+      const stages = createRuntimePrerenderStages(
+        "rewindable-session-shell",
+        null,
+        null,
+        null,
+        (reason) => reasons.push(reason),
+      );
+      const failure = new Error("render failed to start");
+      const stream = stages.render(() => {
+        throw failure;
+      });
+      await expect(stream.getReader().read()).rejects.toBe(failure);
+      expect(reasons).toEqual([failure]);
+      // The render is aborted, so no stage is released after the failure.
+      await expect(
+        stages.controller.waitForStage(RenderStage.PrefetchRuntime),
+      ).rejects.toBe(failure);
+
+      let settled = false;
+      void stages.shellUsedSessionData.then(() => (settled = true));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(settled).toBe(false);
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+});

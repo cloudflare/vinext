@@ -509,10 +509,24 @@ async function finalizeBuild(
   }
 
   const { printBuildReport } = await import("./report.js");
+  // The prerender phase read the built _app and _error; without one, load them
+  // for the report as Next.js's build does.
+  const pagesBuildInfo =
+    prerenderResult?.pagesBuildInfo ??
+    (context.hasPagesDir
+      ? await (
+          await import("./run-prerender.js")
+        ).readBuiltPagesBuildInfo({
+          root: context.root,
+          nextConfig: context.nextConfig,
+          routeRootConfig: buildOutput,
+        })
+      : undefined);
   await printBuildReport({
     root: context.root,
     pageExtensions: context.nextConfig.pageExtensions,
     prerenderResult: prerenderResult ?? undefined,
+    pagesBuildInfo,
     cacheComponents: context.nextConfig.cacheComponents,
     expireTime: context.nextConfig.expireTime,
     hasMiddleware:

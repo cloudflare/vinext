@@ -10,8 +10,12 @@ import {
   type PreinitModuleOptions,
   type PreloadModuleOptions,
 } from "react-dom";
-import { Fragment, createElement as createReactElement, use } from "react";
-import * as ReactModule from "react";
+import {
+  Fragment,
+  captureOwnerStack,
+  createElement as createReactElement,
+  use,
+} from "react";
 import { createFromReadableStream } from "@vitejs/plugin-rsc/ssr";
 // Resolved per environment: React's Node build on Node and the edge build under
 // workerd/edge-light, matching how Next.js loads `react-dom/server`.
@@ -321,12 +325,12 @@ function getErrorMessage(error: unknown): string {
 
 /**
  * React's owner stack, which only its development build has, as Next.js's
- * addErrorContext reads it (dynamic-rendering-validation.ts:794-798). Read
- * through the namespace, since the production build doesn't export it.
+ * addErrorContext reads it (dynamic-rendering-validation.ts:794-798). The
+ * production build doesn't export it, so it's checked, as the dev overlay
+ * checks it (client/dev-error-overlay.tsx).
  */
 function captureReactOwnerStack(): string | null {
-  const capture = (ReactModule as { captureOwnerStack?: () => string | null }).captureOwnerStack;
-  return typeof capture === "function" ? capture() : null;
+  return typeof captureOwnerStack === "function" ? captureOwnerStack() : null;
 }
 
 function renderInsertedHtml(element: unknown): string {

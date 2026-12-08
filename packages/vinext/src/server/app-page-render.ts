@@ -27,6 +27,7 @@ import {
 } from "vinext/shims/internal/work-unit-async-storage";
 import {
   getPprFallbackShellState,
+  markPprFallbackShellUnexpectedAbort,
   waitForPprFallbackShellCacheTasks,
   type PprFallbackShellState,
 } from "vinext/shims/ppr-fallback-shell";
@@ -1102,13 +1103,11 @@ async function renderAppPageLifecycleImpl(
           runtimePayloadMetadata?.finish ?? null,
           // Next.js's `onUnexpectedAbort` marks the result partial
           // (app-render.tsx:1888-1903): the shell aborts its holes now.
-          () => {
-            runtimeShellState.hasDynamicBoundary = true;
-          },
+          () => markPprFallbackShellUnexpectedAbort(runtimeShellState),
         )
       : null;
   if (runtimeShellState && runtimePrerender) {
-    runtimeShellState.stagedRendering = runtimePrerender.controller;
+    runtimeShellState.stagedRenderingDone = runtimePrerender.done;
   }
   // Next.js's `l` and `a` (app-render.tsx:751-755), and a runtime prefetch's
   // `w` and `a` (app-render.tsx:1966-1987): Flight sends them once the render

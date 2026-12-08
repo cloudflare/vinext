@@ -22,7 +22,7 @@ There are two main kinds of cache:
 - **Response / CDN cache:** rendered HTML for both routers, App Router RSC payloads, and Pages Router JSON data used for client-side navigation (`/_next/data/...`).
 - **Data cache:** cached `fetch` calls, `unstable_cache`, and functions marked with `"use cache"`.
 
-App Router uses `revalidatePath()` and `revalidateTag()` to invalidate cached content. Pages Router exposes `res.revalidate()` from API routes for on-demand page revalidation, with a current Response Store limitation described below. See [Which Pages Router pages are cached](#which-pages-router-pages-are-cached) and [Which App Router pages are cached](#which-app-router-pages-are-cached) for each router's cacheability rules.
+App Router uses `revalidatePath()` and `revalidateTag()` to invalidate cached content. Pages Router exposes `res.revalidate()` from API routes for on-demand page revalidation. See [Which Pages Router pages are cached](#which-pages-router-pages-are-cached) and [Which App Router pages are cached](#which-app-router-pages-are-cached) for each router's cacheability rules.
 
 Static files and browser caching are separate from these options. Cloudflare can cache built assets without enabling a vinext cache adapter.
 
@@ -359,6 +359,8 @@ npx @vinext/cloudflare deploy --warm-cache
 
 For an existing deployment serving 100% of traffic from one version, vinext uploads the new Worker, stages it at 0%, discovers routes through the staged Worker with its real bindings, checks readiness, and requests eligible responses to fill the configured cache before promoting the version. Unlike a local prerender and KV bulk upload, rendering happens in the deployed Worker. Static exports (`output: "export"`) still need local prerendered files.
 
+With Workers Response Store and a [prerender config](#static-assets-response-cache) (`prerender: true` or `--prerender-all`), the deploy also prerenders locally and seeds the data cache with the [fallback shells](#partial-prerendering) the build rendered. Warming can't fill those, because a shell is rendered only by the first request for a param that wasn't generated. vinext sends them to the staged version's gateway before it warms the pages. The gateway accepts only that build's prerender secret, which changes on every build, so the shells reach only the version that reads them. Without `--warm-cache`, the deploy seeds them through the production URL once the new version serves it. A preview, or a deploy with `--no-promote` and no `--warm-cache`, has no URL that reaches the new version, so its shells render on their first request. A failed seed is a warning, not a failed deploy. With a prerender config, traffic-aware route selection is skipped, as it is for every cache that uses the local prerender.
+
 The default warmup makes one fill request per admitted cache identity. Add `--warm-cache-certify` to require a second, header-only request that proves warmed entries are reusable before promotion. If staging or required warmup fails, the command stops rather than promoting an unverified version; inspect the deployment state before retrying. A first deployment cannot use this staged flow: deploy normally once, then enable warming on subsequent deploys. The command also needs a reachable production route or custom domain and a Worker name for staged version overrides; use `--warm-cache-target https://example.com` if the target origin cannot be inferred.
 
 Only discoverable, cacheable route identities are warmed; dynamic parameters and query variants are not all enumerated automatically. HTML, RSC, and Pages Router data use separate requests where applicable. For Workers Cache, a warm request does not guarantee a cache hit in every region. See [Cloudflare's Workers Caching documentation](https://developers.cloudflare.com/workers/cache/).
@@ -507,7 +509,9 @@ The interval belongs in the `getStaticProps()` result. Pages Router does not use
 
 For on-demand revalidation, call `await res.revalidate("/")` in a Pages Router API route. With KV or the default in-memory cache, this regenerates the stored page. With Workers Cache, it renders the page and purges the tagged edge responses so subsequent requests refill the cache.
 
-**Current Response Store limitation:** `res.revalidate()` does not invalidate stored Response Store page responses. The call can complete without refreshing the response that visitors receive. Time-based ISR is supported, but on-demand Pages Router invalidation needs additional adapter support.
+With Workers Response Store, the page renders once, as in Next.js, and visitors get that render. vinext stores it under the key of the page's request without cookies, the one every visitor shares. The page's other stored responses can't come from that render: its `/_next/data` JSON, a `HEAD` response, and a copy under another i18n domain. vinext purges those, edge copies included, before it stores the new page, and their next request renders them again. When the revalidated page isn't shared across hosts, vinext purges all of its stored responses instead, and the next request renders the page again.
+
+`unstable_onlyGenerated` doesn't work with Workers Response Store yet. The render can't see the stored responses, so it treats every path as not generated, and the call does nothing.
 
 ## Which App Router pages are cached
 
@@ -593,7 +597,7 @@ vinext follows Next.js-style cache semantics:
 - An **expired** entry is not returned and must be regenerated.
 - `revalidatePath()` invalidates content associated with a path.
 - `revalidateTag()` invalidates content associated with a cache tag.
-- Pages Router's `res.revalidate()` requests on-demand page regeneration from an API route, subject to the [Response Store limitation above](#which-pages-router-pages-are-cached). As in Next.js, that regeneration ignores the stored page or route handler entry and the cached `"use cache"`, `fetch` and `unstable_cache` values. It renders in the foreground, stores the fresh results, and resolves only once the new entry is stored. Concurrent revalidations of the same page, route handler or metadata route share one render.
+- Pages Router's `res.revalidate()` requests on-demand page regeneration from an API route. [Which Pages Router pages are cached](#which-pages-router-pages-are-cached) says what it refreshes on each backend. As in Next.js, that regeneration ignores the stored page or route handler entry and the cached `"use cache"`, `fetch` and `unstable_cache` values. It renders in the foreground, stores the fresh results, and resolves only once the new entry is stored. Concurrent revalidations of the same page, route handler or metadata route share one render.
 
 With the KV or in-memory cache, when a background regeneration of an App Router page fails, the previous entry is kept and regeneration is retried later, as in Next.js.
 

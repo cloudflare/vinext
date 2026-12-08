@@ -1836,7 +1836,7 @@ export function formatBuildReport(
 
 /**
  * `PagesBuildInfo` read from the `_app` and `_error` source, for a build
- * whose prerender phase didn't run, so no server loaded the built modules.
+ * whose built modules no server could load and answer for.
  * build/index.ts:2377-2387 and 2922-2924: an `_error` with its own
  * getInitialProps, or with getServerSideProps, isn't static.
  */
@@ -1862,6 +1862,8 @@ export async function printBuildReport(options: {
   root: string;
   pageExtensions: string[];
   prerenderResult?: PrerenderResult;
+  /** What the built `_app` and `_error` define, when a server loaded them. */
+  pagesBuildInfo?: PagesBuildInfo;
   cacheComponents?: boolean;
   expireTime?: number;
   hasMiddleware?: boolean;
@@ -1901,11 +1903,13 @@ export async function printBuildReport(options: {
         .find((filePath) => fs.existsSync(filePath)) ?? null;
     const customApp = specialPage("_app");
     const customError = specialPage("_error");
-    // Next.js reads these off the built `_app` and `_error` modules, which the
-    // prerender's Pages server loaded and answered with. A build without a
-    // prerender phase starts no server, so the source is read instead.
+    // Next.js reads these off the built `_app` and `_error` modules, which a
+    // local Pages server loaded and answered with. Only when it couldn't is
+    // the source read instead.
     const { customAppGetInitialProps, nonStaticErrorPage } =
-      options.prerenderResult?.pagesBuildInfo ?? readPagesBuildInfoFromSource(customApp, customError);
+      options.pagesBuildInfo ??
+      options.prerenderResult?.pagesBuildInfo ??
+      readPagesBuildInfoFromSource(customApp, customError);
     if (customAppGetInitialProps) {
       // Next.js's warning, as its build prints it (build/index.ts:2942-2951).
       console.warn(

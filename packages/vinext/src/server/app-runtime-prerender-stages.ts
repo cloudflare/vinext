@@ -33,6 +33,7 @@ import {
   increaseChunkByteLengths,
   type AdvanceableRenderStage,
 } from "vinext/shims/internal/staged-rendering";
+import { createAtomicTimerGroup } from "vinext/shims/internal/sequential-tasks";
 import { installSyncIOTracking } from "vinext/shims/internal/sync-io";
 import { anyAbortSignal } from "../utils/any-abort-signal.js";
 import {
@@ -91,6 +92,11 @@ export type RuntimePrerenderStages = {
   /** Next.js's `a`; absent for an App Shell, as Next.js sends none. */
   shellByteLength: Promise<number | null> | undefined;
   /**
+   * Settles once every step ran or the render ended before them. Never
+   * rejects. The shell's abort waits for it (ppr-fallback-shell.ts).
+   */
+  done: Promise<void>;
+  /**
    * Run the Flight render in the stages, in a `prerender-runtime` work unit
    * holding the controller, so request APIs resolve in their stage. The stream
    * holds what the render wrote before `abortSignal` aborted it: the rows React
@@ -110,6 +116,62 @@ export type RuntimePrerenderCacheTasks = {
   hasPending(): boolean;
   waitForSettled(): Promise<void>;
 };
+
+/**
+ * Run `steps` one per task, as `runInSequentialTasks` does, except that a step
+ * found with cache fills pending waits for them, then the rest run as a new
+ * group. Once the render is aborted, nothing waits.
+ */
+export function runStagesAfterCacheFills(
+  steps: Array<() => void>,
+  cacheTasks: RuntimePrerenderCacheTasks | null,
+  abortSignal: AbortSignal | null,
+): Promise<void> {
+  const isAborted = () => abortSignal?.aborted === true;
+  const whenAborted = () =>
+    new Promise<void>((resolve) => {
+      if (!abortSignal) return;
+      if (abortSignal.aborted) resolve();
+      else abortSignal.addEventListener("abort", () => resolve(), { once: true });
+    });
+  return new Promise((resolve, reject) => {
+    let next = 0;
+    const scheduleRest = () => {
+      const schedule = createAtomicTimerGroup();
+      const ids: Array<ReturnType<typeof setTimeout>> = [];
+      let isPaused = false;
+      for (let index = next; index < steps.length; index++) {
+        ids.push(
+          schedule(() => {
+            if (isPaused) return;
+            // The first step starts the render; it has nothing to wait for.
+            if (index > 0 && cacheTasks?.hasPending() && !isAborted()) {
+              isPaused = true;
+              for (const id of ids) clearTimeout(id);
+              next = index;
+              // An abort (the shell gave up on its caches) ends the wait: the
+              // remaining steps then run at once.
+              Promise.race([cacheTasks.waitForSettled(), whenAborted()]).then(scheduleRest, reject);
+              return;
+            }
+            try {
+              steps[index]!();
+            } catch (error) {
+              isPaused = true;
+              for (const id of ids) clearTimeout(id);
+              reject(error);
+              return;
+            }
+            next = index + 1;
+            if (next === steps.length) resolve();
+          }),
+        );
+      }
+    };
+    if (steps.length === 0) resolve();
+    else scheduleRest();
+  });
+}
 
 type StageStep = {
   run: () => void;
@@ -267,12 +329,17 @@ export function createRuntimePrerenderStages(
     if (stage > finalStage) return;
     controller.advanceStage(stage);
   };
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
 
   return {
     controller,
     finalStage,
     shellUsedSessionData,
     shellByteLength,
+    done,
     render(renderFlight) {
       // Like Next.js's Node.js server, which extends the platform at startup.
       installSyncIOTracking();
@@ -358,9 +425,13 @@ export function createRuntimePrerenderStages(
       ];
       runStagesSettlingOutput(steps, {
         cacheTasks,
-        signal: renderSignal,
+        // Only an unexpected abort skips the steps. The shell's own abort
+        // waits for them (`done`), as Next.js's comes in the task after.
+        signal: renderController.signal,
         bytesWritten: () => bytesWritten,
-      }).catch((error: unknown) => {
+      })
+        .finally(resolveDone)
+        .catch((error: unknown) => {
         // A failed stage fails the response: the render is aborted, so its
         // stages and `w`/`a` never resolve and the shell ends, and the stream
         // errors instead of passing for a complete one.

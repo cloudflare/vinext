@@ -25,6 +25,7 @@ import type { PagesBuildInfo } from "../server/pages-build-info.js";
 import { VINEXT_PRERENDER_SECRET_HEADER } from "../server/headers.js";
 import {
   fetchPagesBuildInfo,
+  hasCustomAppOrErrorPage,
   prerenderApp,
   prerenderPages,
   writePrerenderIndex,
@@ -35,6 +36,7 @@ import { pagesRouter, apiRouter } from "../routing/pages-router.js";
 import { appRouter } from "../routing/app-router.js";
 import { scanMetadataFiles } from "../server/metadata-routes.js";
 import { findDir } from "../utils/project.js";
+import { createValidFileMatcher } from "../routing/file-matcher.js";
 import { loadMdxEsmReader, pageExtensionsIncludeMdx } from "../utils/mdx-scan.js";
 import { injectPregeneratedConcretePaths } from "./inject-pregenerated-paths.js";
 import { rememberCurrentServerEntryImportMtime } from "../server/prod-server.js";
@@ -603,11 +605,7 @@ export async function readBuiltPagesBuildInfo(
   const config =
     options.nextConfig ??
     (await resolveNextConfig(await loadNextConfig(root, PHASE_PRODUCTION_BUILD), root));
-  const hasSpecialPage = (name: string): boolean =>
-    config.pageExtensions.some((extension) =>
-      fs.existsSync(path.join(pagesDir, `${name}.${extension}`)),
-    );
-  if (!hasSpecialPage("_app") && !hasSpecialPage("_error")) {
+  if (!hasCustomAppOrErrorPage(pagesDir, createValidFileMatcher(config.pageExtensions))) {
     return { customAppGetInitialProps: false, nonStaticErrorPage: false };
   }
 

@@ -1,7 +1,6 @@
 import { makeHangingPromise } from "./internal/make-hanging-promise.js";
 import { getOrCreateAls } from "./internal/als-registry.js";
 import { trackStagedPrerenderCacheTask } from "./internal/staged-prerender-cache-tasks.js";
-import type { StagedRenderingController } from "./internal/staged-rendering.js";
 
 export type PprFallbackShellState = {
   abortController: AbortController;
@@ -48,12 +47,13 @@ export type PprFallbackShellState = {
   pendingTaskCutoff: (() => boolean) | null;
   phase: "warmup" | "final";
   /**
-   * A runtime prefetch's render stages (app-runtime-prerender-stages.ts).
-   * The abort waits for their final stage, as Next.js aborts a runtime
-   * prerender only once its last stage ran (app-render.tsx:2030-2043, v16.4.6):
-   * what the shell's stages render must not become a hole.
+   * Settles once a runtime prefetch's render stages all ran, or the render
+   * ended before them (app-runtime-prerender-stages.ts). The abort waits for
+   * it, as Next.js aborts a runtime prerender in the task after its last step
+   * (app-render.tsx:2030-2043, v16.4.6): what the stages render, and what
+   * Flight still flushes for them, must not become a hole.
    */
-  stagedRendering: StagedRenderingController | null;
+  stagedRenderingDone: Promise<void> | null;
   /**
    * How far the render goes, as Next.js's render stages: `shell` is an App
    * Shell, which leaves out what follows `prefetch()` and `navigation()` and
@@ -189,22 +189,14 @@ function scheduleAbortIfReady(state: PprFallbackShellState): void {
   ) {
     return;
   }
-  const stages = state.stagedRendering;
-  if (stages?.finalStage != null && stages.currentStage < stages.finalStage) {
+  const stagesDone = state.stagedRenderingDone;
+  if (stagesDone) {
     state.isAbortScheduled = true;
-    stages.waitForStage(stages.finalStage).then(
-      () => {
-        state.isAbortScheduled = false;
-        scheduleAbortIfReady(state);
-      },
-      () => {
-        // The render aborted before its last stage (sync IO, a failed stage):
-        // no stage is coming, so the shell ends now.
-        state.isAbortScheduled = false;
-        if (state.stagedRendering === stages) state.stagedRendering = null;
-        scheduleAbortIfReady(state);
-      },
-    );
+    void stagesDone.then(() => {
+      state.isAbortScheduled = false;
+      if (state.stagedRenderingDone === stagesDone) state.stagedRenderingDone = null;
+      scheduleAbortIfReady(state);
+    });
     return;
   }
 
@@ -268,7 +260,7 @@ export function createPprFallbackShellState(
     pendingCacheTasks: 0,
     pendingTaskCutoff: null,
     phase: "warmup",
-    stagedRendering: null,
+    stagedRenderingDone: null,
     prefetchStage:
       options.prefetchStage ?? (options.isRuntimePrefetch === true ? "prefetch" : "navigation"),
     routePattern: options.routePattern,

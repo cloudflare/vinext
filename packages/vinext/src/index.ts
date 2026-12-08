@@ -2283,6 +2283,11 @@ const _publicNextFacadeShims = new Set([
 
 /** The module a public `next/*` entry resolves to, relative to the shims dir. */
 function publicNextShimModule(shim: string): string {
+  // next/client, the Pages Router's browser bootstrap: its shim is
+  // shims/next-client.ts (shims/client-*.ts are vinext's own modules). Real
+  // Next.js's module reads `process.env.*` at evaluation, which throws in
+  // the browser.
+  if (shim === "next-client") return "next/client";
   return _publicNextFacadeShims.has(shim) ? `next/${shim}` : shim;
 }
 
@@ -5088,10 +5093,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                   path.join(shimsDir, publicNextShimModule(definition.shim)),
                 ]),
             ),
-            // The Pages Router's browser bootstrap. Real Next.js's module reads
-            // `process.env.*` at evaluation, which throws in the browser
-            // (shims/next-client.ts).
-            "next/client": path.join(shimsDir, "next", "client"),
             // Internal next/dist/* paths used by popular libraries
             // (next-intl, @clerk/nextjs, @sentry/nextjs, next-nprogress-bar, etc.)
             "next/dist/shared/lib/app-router-context.shared-runtime": path.join(

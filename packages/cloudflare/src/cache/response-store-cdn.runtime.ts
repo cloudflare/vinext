@@ -74,6 +74,9 @@ class ResponseStoreCdnCacheAdapter implements CdnCacheAdapter {
     // stored page responses would keep serving the page it replaced. Next.js
     // serves the regenerated page from then on
     // (server/api-utils/node/api-resolver.ts:247 revalidate(), v16.4.6).
+    // When the gateway can key the render under the page's cookie-less GET,
+    // it stores it there and drops the tag, so this runs only for the
+    // revalidations it couldn't store.
     await purgeResponseStorePageResponses(tag);
   }
 }
