@@ -180,7 +180,7 @@ describe("runtime roots", () => {
     expect(readDeclaredRuntime(`const runtime = "edge";`, "a.ts", false)).toBeNull();
   });
 
-  it("treats middleware as Edge, proxy as Node.js, and pages under an Edge layout as Edge", () => {
+  it("treats middleware as Edge, proxy as Node.js, pages under an Edge layout as Edge, and route handlers by their own runtime", () => {
     const root = createProject({
       "middleware.ts": "export function middleware() {}",
       "proxy.ts": "export function proxy() {}",
@@ -188,6 +188,8 @@ describe("runtime roots", () => {
       "app/edge/layout.tsx": `export const runtime = "edge"; export default function L() {}`,
       "app/edge/a/page.tsx": "export default function P() {}",
       "app/edge/b/page.tsx": `export const runtime = "nodejs"; export default function P() {}`,
+      // A route handler never inherits a layout's runtime (#4039).
+      "app/edge/c/route.ts": "export function GET() {}",
       "app/node/page.tsx": "export default function P() {}",
       "app/node/helper.tsx": "export const x = 1;",
     });
@@ -208,6 +210,7 @@ describe("runtime roots", () => {
       expect(middleware.middleware).toBe(path.join(root, "middleware.ts"));
       expect(rel(middleware.node)).toEqual([
         "app/edge/b/page.tsx",
+        "app/edge/c/route.ts",
         "app/layout.tsx",
         "app/node/page.tsx",
       ]);

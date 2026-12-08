@@ -18,9 +18,11 @@
  *
  * - The Edge roots are the middleware (`middleware.*` unless its `config`
  *   says `runtime: "nodejs"`; `proxy.*` always runs on Node.js), App Router
- *   pages and route handlers whose own `runtime` or nearest layout's is
- *   `edge`/`experimental-edge`, layouts that set it themselves, and Pages
- *   Router pages and API routes that set it.
+ *   pages whose own `runtime` or nearest layout's is `edge`/`experimental-edge`,
+ *   route handlers and layouts that set it themselves, and Pages Router pages
+ *   and API routes that set it. A route handler reads only its own exports,
+ *   never a layout's (cloudflare/vinext#4039): that is how the request stage
+ *   dispatches it, and how Next.js's webpack build treats it.
  * - A project file is Edge-only when Edge roots import it and no Node root
  *   (any other route-convention file, the instrumentation file, Node
  *   middleware) does. A file both import keeps the environment's conditions:
@@ -238,7 +240,7 @@ export function collectRuntimeRoots(project: EdgeRuntimeProject): {
     for (const file of files) {
       const name = conventionName(file);
       let runtime = declared.get(file) ?? null;
-      if (runtime === null && (name === "page" || name === "route")) {
+      if (runtime === null && name === "page") {
         runtime = layoutRuntime(path.dirname(file));
       }
       (runtime === "edge" ? edge : node).push(file);
