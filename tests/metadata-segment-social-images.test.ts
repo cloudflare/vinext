@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   resolveActiveParallelRouteHeadInputs,
   resolveAppPageHead,
+  resolveSiblingInterceptDirectories,
+  resolveSiblingInterceptSlotSegments,
 } from "../packages/vinext/src/server/app-page-head.js";
 import { resolveHttpAccessFallbackMetadata } from "../packages/vinext/src/server/app-page-http-access-fallback-metadata.js";
 import { applyFileBasedMetadata } from "../packages/vinext/src/server/file-based-metadata.js";
@@ -1313,6 +1315,81 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
     expect(html).not.toContain("beta-og.png");
   });
 
+  // A slot route keeps an `@children` folder as its `(__SLOT__)` segment;
+  // the boundary's directory is the folder, as its file image routes name it.
+  it("keeps a nested @children slot boundary directory's image over a later slot's", async () => {
+    const html = await resolveFallbackHead({
+      boundaryRouteSegments: ["dashboard"],
+      layoutMetadata: { metadataBase: new URL("https://dashboard.example") },
+      layoutTreePosition: 1,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@alpha", "@children"], "/alpha-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png"),
+      ],
+      routeSegments: ["dashboard"],
+      slots: {
+        alpha: {
+          folderSegments: ["@children"],
+          layoutIndex: 0,
+          // app/dashboard/@alpha/@children/not-found.js
+          notFound: { metadata: { title: "Alpha missing" } },
+          notFoundTreePosition: 1,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: ["(__SLOT__)"],
+        },
+        beta: {
+          layoutIndex: 0,
+          page: { metadata: { title: "Beta" } },
+          routeSegments: [],
+        },
+      },
+    });
+
+    expect(html).toContain("<title>Alpha missing</title>");
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("beta-og.png");
+  });
+
+  // A route group literally named `(__SLOT__)` has no `@children` folder to
+  // name, so its boundary's directory keeps the group's own name.
+  it("keeps a literal (__SLOT__) route group boundary directory's image over a later slot's", async () => {
+    const html = await resolveFallbackHead({
+      boundaryRouteSegments: ["dashboard"],
+      layoutMetadata: { metadataBase: new URL("https://dashboard.example") },
+      layoutTreePosition: 1,
+      metadataRoutes: [
+        slotImage("opengraph-image", ["dashboard", "@alpha", "(__SLOT__)"], "/alpha-og.png"),
+        slotImage("opengraph-image", ["dashboard", "@beta"], "/beta-og.png"),
+      ],
+      // The synthetic route of the slot's sub-page keeps its route group.
+      routeSegments: ["dashboard", "(__SLOT__)", "settings"],
+      slots: {
+        alpha: {
+          layoutIndex: 0,
+          // app/dashboard/@alpha/(__SLOT__)/not-found.js beside
+          // app/dashboard/@alpha/(__SLOT__)/settings/page.js
+          notFound: { metadata: { title: "Alpha missing" } },
+          notFoundTreePosition: 1,
+          page: { metadata: { title: "Alpha" } },
+          routeSegments: ["(__SLOT__)", "settings"],
+        },
+        beta: {
+          layoutIndex: 0,
+          page: { metadata: { title: "Beta" } },
+          routeSegments: [],
+        },
+      },
+    });
+
+    expect(html).toContain("<title>Alpha missing</title>");
+    expect(html).toContain(
+      '<meta property="og:image" content="https://dashboard.example/alpha-og.png">',
+    );
+    expect(html).not.toContain("beta-og.png");
+  });
+
   // The same for a not-found inside a slot intercept: its directory keeps the
   // interception marker, as the intercept's file image routes do.
   it("keeps a nested slot intercept boundary directory's image over a later slot's", async () => {
@@ -1603,5 +1680,472 @@ describe("file images in generateMetadata's parent", () => {
     expect(html).toContain(
       '<meta property="og:image" content="https://root.example/x/opengraph-image">',
     );
+  });
+});
+
+// Next.js walks every branch of the loader tree the same way, slots, hidden
+// intercepts and the HTTP-access fallback's tree included: each directory's
+// files merge in its own segment (resolveMetadataItemsImpl and
+// accumulateMetadata in packages/next/src/lib/metadata/resolve-metadata.ts),
+// and an error convention's item merges its own segment's files after it.
+describe("file images in generateMetadata's parent outside the route branch", () => {
+  const site = { metadata: { metadataBase: new URL("https://site.example") } };
+  const imageUrls = (metadata: Record<string, any> | undefined) =>
+    ((metadata?.openGraph?.images ?? []) as { url: string }[]).map((image) => String(image.url));
+  function readParent(seen: Record<string, any>[]) {
+    return {
+      async generateMetadata(_props: unknown, parent: Promise<Record<string, any>>) {
+        seen.push(await parent);
+        return {};
+      },
+    };
+  }
+
+  it("gives a slot's layout and page the slot directories' files", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const routePage: Record<string, any>[] = [];
+    const slotLayout: Record<string, any>[] = [];
+    const slotPage: Record<string, any>[] = [];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: {
+          // app/dashboard/@modal/layout.js and app/dashboard/@modal/photo/page.js
+          layout: readParent(slotLayout),
+          layoutIndex: 1,
+          page: readParent(slotPage),
+          routeSegments: ["photo"],
+        },
+      },
+    }).map((input) => input.head);
+
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [
+        socialFile("opengraph-image", []),
+        socialFile("opengraph-image", ["dashboard", "@modal"]),
+        socialFile("twitter-image", ["dashboard", "@modal"]),
+        socialFile("opengraph-image", ["dashboard", "@modal", "photo"]),
+      ],
+      pageModule: readParent(routePage),
+      parallelRoutes,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    // The slot's files stay out of the route branch.
+    expect(imageUrls(routePage[0])).toEqual(["https://site.example/opengraph-image.png"]);
+    // The slot directory's own files merge after its layout.
+    expect(imageUrls(slotLayout[0])).toEqual(["https://site.example/opengraph-image.png"]);
+    expect(slotPage[0]?.twitter?.images).toEqual([
+      { url: "https://site.example/dashboard/twitter-image.png" },
+    ]);
+    // The page's directory's files merge before it too, the deepest winning.
+    expect(imageUrls(slotPage[0])).toEqual([
+      "https://site.example/dashboard/photo/opengraph-image.png",
+    ]);
+  });
+
+  it("gives a hidden slot intercept's page the intercept directories' files", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const slots = {
+      modal: { layout: {}, layoutIndex: 1, page: {}, routeSegments: [] },
+    };
+    const [source] = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots,
+    });
+    // app/dashboard/@modal/(.)photo/layout.js and its page.
+    const [intercept] = resolveActiveParallelRouteHeadInputs({
+      interceptBranchSegments: ["photo"],
+      interceptLayouts: [{}],
+      interceptLayoutSegments: [["photo"]],
+      interceptPage: readParent(seen),
+      interceptSlotKey: "modal",
+      interceptSourcePageSegments: ["dashboard", "@modal", "(.)photo"],
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots,
+    });
+
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      hiddenParallelRoutes: [
+        { parallelRouteIndex: 0, route: intercept.head, sharedLayoutCount: 1 },
+      ],
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [
+        socialFile("opengraph-image", ["dashboard", "@modal"]),
+        socialFile("opengraph-image", ["dashboard", "@modal", "(.)photo"]),
+      ],
+      pageModule: {},
+      parallelRoutes: [source.head],
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(seen[0])).toEqual([
+      "https://site.example/dashboard/(.)photo/opengraph-image.png",
+    ]);
+  });
+
+  it("gives a sibling intercept's page the marker directory's files", async () => {
+    const sourcePageSegments = ["feed", "(.)photo", "[id]"];
+    const params = { id: "1" };
+    const seen: Record<string, any>[] = [];
+    const directories = resolveSiblingInterceptDirectories({
+      layoutSegments: [["photo"]],
+      sourcePageSegments,
+    });
+
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [site, {}],
+      layoutTreePositions: [0, 1],
+      metadataRoutes: [socialFile("opengraph-image", ["feed", "(.)photo"])],
+      // app/feed/(.)photo/layout.js and app/feed/(.)photo/[id]/page.js
+      parallelRoutes: [
+        {
+          ...directories,
+          layoutModules: [{}],
+          pageModule: readParent(seen),
+          params,
+          routeSegments: sourcePageSegments,
+          slotSegments: resolveSiblingInterceptSlotSegments(sourcePageSegments),
+        },
+      ],
+      params,
+      pathname: "/photo/1",
+      routePath: "/photo/[id]",
+      routeSegments: ["feed"],
+    });
+
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/feed/(.)photo/opengraph-image.png"]);
+  });
+
+  it.each(["not-found", "forbidden", "unauthorized"] as const)(
+    "gives a %s boundary the files of the directories down to the route",
+    async (errorConvention) => {
+      const routeSegments = ["dashboard", "photo"];
+      const seen: Record<string, any>[] = [];
+
+      await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: readParent(seen),
+        boundaryParams: {},
+        boundaryRouteSegments: [],
+        errorConvention,
+        layoutModules: [site, {}],
+        layoutTreePositions: [0, 1],
+        metadataRoutes: [
+          socialFile("opengraph-image", ["dashboard"]),
+          socialFile("twitter-image", ["dashboard", "photo"]),
+        ],
+        params: {},
+        pathname: "/dashboard/photo",
+        routePath: "/dashboard/photo",
+        routeSegments,
+      });
+
+      // The layout's directory, then the page's, which has no layout.
+      expect(imageUrls(seen[0])).toEqual(["https://site.example/dashboard/opengraph-image.png"]);
+      expect(seen[0]?.twitter?.images).toEqual([
+        { url: "https://site.example/dashboard/photo/twitter-image.png" },
+      ]);
+    },
+  );
+
+  it("gives a slot's not-found the slot directories' files at the slot's leaf", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: {
+          layout: {},
+          layoutIndex: 1,
+          // app/dashboard/@modal/not-found.js
+          notFound: readParent(seen),
+          notFoundTreePosition: 0,
+          page: {},
+          routeSegments: ["photo"],
+        },
+      },
+    });
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard", "@modal", "photo"])],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    // Next.js appends the convention at every leaf; the slot's comes last.
+    expect(imageUrls(seen.at(-1))).toEqual([
+      "https://site.example/dashboard/photo/opengraph-image.png",
+    ]);
+  });
+
+  // A slot's own params, such as a mirrored slot's `[member]`, can hold values
+  // the route's don't; Next.js fills each segment's files with the params
+  // known down to it (`currentParams` in resolveMetadataItemsImpl).
+  function memberImage(): MetadataFileRoute {
+    return {
+      type: "opengraph-image",
+      isDynamic: true,
+      filePath: "/app/dashboard/@sidebar/[member]/opengraph-image.tsx",
+      routePrefix: "/dashboard/[member]",
+      routeSegments: ["dashboard", "@sidebar", "[member]"],
+      servedUrl: "/dashboard/[member]/opengraph-image",
+      contentType: "image/png",
+      module: {},
+    };
+  }
+
+  it("fills a slot's file URLs with the slot's own params", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slotParams: { sidebar: { member: "alice" } },
+      slots: {
+        sidebar: { layoutIndex: 1, page: readParent(seen), routeSegments: ["[member]"] },
+      },
+    }).map((input) => input.head);
+
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [memberImage()],
+      pageModule: {},
+      parallelRoutes,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/dashboard/alice/opengraph-image"]);
+  });
+
+  // A not-found in the slot's `[member]` folder is appended at the route's
+  // leaf first, where its own folder's files still take the slot's params.
+  it.each([0, 1])(
+    "fills a slot's file URLs with the slot's own params in a not-found fallback (not-found at %i)",
+    async (notFoundTreePosition) => {
+      const routeSegments = ["dashboard"];
+      const layoutTreePositions = [0, 1];
+      const params = {};
+      const seen: Record<string, any>[] = [];
+      const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+        layoutTreePositions,
+        params,
+        routeSegments,
+        slotParams: { sidebar: { member: "alice" } },
+        slots: {
+          sidebar: {
+            layoutIndex: 1,
+            notFound: readParent(seen),
+            notFoundTreePosition,
+            page: {},
+            routeSegments: ["[member]"],
+          },
+        },
+      });
+
+      await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: null,
+        boundaryParams: params,
+        boundaryRouteSegments: [],
+        errorConvention: "not-found",
+        layoutModules: [site, {}],
+        layoutTreePositions,
+        metadataRoutes: [memberImage()],
+        parallelBranches,
+        params,
+        pathname: "/dashboard",
+        routePath: "/dashboard",
+        routeSegments,
+      });
+
+      expect(imageUrls(seen.at(-1))).toEqual([
+        "https://site.example/dashboard/alice/opengraph-image",
+      ]);
+    },
+  );
+
+  // Next.js's walk pushes every segment's files, with or without a
+  // convention module (collectMetadata), so a later slot reads them.
+  it("gives a later slot the route leaf's files in a fallback with no convention", async () => {
+    const routeSegments = ["dashboard", "photo"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: { layout: readParent(seen), layoutIndex: 1, page: {}, routeSegments: [] },
+      },
+    });
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard", "photo"])],
+      parallelBranches,
+      params,
+      pathname: "/dashboard/photo",
+      routePath: "/dashboard/photo",
+      routeSegments,
+    });
+
+    expect(imageUrls(seen[0])).toEqual([
+      "https://site.example/dashboard/photo/opengraph-image.png",
+    ]);
+  });
+
+  // The leaf is Next.js's `__PAGE__` item, `[null, pageFolderFiles]` under an
+  // error convention, pushed before the `[null, null]` error item. Its file
+  // replaces the same folder's layout images before a later slot reads them.
+  it("gives a later slot the page folder's file over its layout's explicit images in a fallback with no convention", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const seen: Record<string, any>[] = [];
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: { layout: readParent(seen), layoutIndex: 1, page: {}, routeSegments: [] },
+      },
+    });
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, { metadata: { openGraph: { images: "/explicit.png" } } }],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard"])],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/dashboard/opengraph-image.png"]);
+  });
+
+  // That leaf still closes its branch in the final head, so an active slot
+  // with no layout keeps its folder's files there.
+  it("keeps an active layout-less slot's files in a fallback head with no convention", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const parallelBranches = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: { modal: { layoutIndex: 1, page: {}, routeSegments: [] } },
+    });
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard", "@modal"])],
+      parallelBranches,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(metadata as Record<string, any>)).toEqual([
+      "https://site.example/dashboard/opengraph-image.png",
+    ]);
+  });
+
+  // That leaf is Next.js's `__PAGE__` item: under an error convention
+  // collectMetadata reads only its layout, none, so it is `[null, files]`
+  // with the page folder's files (next-app-loader attaches them to the page
+  // segment too). mergeStaticMetadata merges them with no `images` of the
+  // item's own, so the file replaces the same folder's layout images, as it
+  // does with a convention or on the page itself.
+  it("lets the page folder's file replace its layout's explicit images in a fallback head with no convention", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const dashboardLayout = { metadata: { openGraph: { images: "/explicit.png" } } };
+
+    const metadata = await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: null,
+      boundaryParams: params,
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, dashboardLayout],
+      layoutTreePositions,
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard"])],
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(metadata as Record<string, any>)).toEqual([
+      "https://site.example/dashboard/opengraph-image.png",
+    ]);
   });
 });
