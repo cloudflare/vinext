@@ -134,9 +134,7 @@ export function resolveHeldLayoutIds(
     const treePosition = route.layoutTreePositions?.[index] ?? 0;
     // A layout at tree position p is the node at depth p.
     if (treePosition < heldDepth) {
-      held.add(
-        AppElementsWire.encodeLayoutId(createTreePath(route.routeSegments, treePosition)),
-      );
+      held.add(AppElementsWire.encodeLayoutId(createTreePath(route.routeSegments, treePosition)));
     }
   });
   return held.size === 0 ? null : held;

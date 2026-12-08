@@ -381,11 +381,9 @@ test.describe("App Router segment-cache prefetch inlining", () => {
       prefetchInliningApp.buildId,
     );
     expect(renderInliningTree(data.tree)).toBe(
-      [
-        "dynamic root",
-        'dynamic `-- "test-instant-false-root"',
-        'dynamic     `-- "__PAGE__"',
-      ].join("\n"),
+      ["dynamic root", 'dynamic `-- "test-instant-false-root"', 'dynamic     `-- "__PAGE__"'].join(
+        "\n",
+      ),
     );
   });
 });

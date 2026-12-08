@@ -227,20 +227,27 @@ async function invokeRequestStage(
     VinextResponseStoreEnv,
     StageContext
   >();
-  return handleRequestStage(request, env, stageContext(ctx, env), async (request, props, options) => {
-    const identity = options.revalidatedCacheIdentity;
-    if (identity && request.headers.has(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER)) {
-      const generated = await isPageGenerated(identity);
-      if (generated !== true) return notGeneratedResponse(generated);
-      // A generated page revalidates as any other: the render's own check
-      // reads the data cache, which doesn't hold the gateway's pages.
-      const headers = new Headers(request.headers);
-      headers.delete(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER);
-      request = new Request(request, { headers });
-    }
-    const response = await invokeResponseStage(request, props, env, ctx, { cache: options.cache });
-    return identity ? storeRevalidatedPage(response, request, props, identity) : response;
-  });
+  return handleRequestStage(
+    request,
+    env,
+    stageContext(ctx, env),
+    async (request, props, options) => {
+      const identity = options.revalidatedCacheIdentity;
+      if (identity && request.headers.has(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER)) {
+        const generated = await isPageGenerated(identity);
+        if (generated !== true) return notGeneratedResponse(generated);
+        // A generated page revalidates as any other: the render's own check
+        // reads the data cache, which doesn't hold the gateway's pages.
+        const headers = new Headers(request.headers);
+        headers.delete(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER);
+        request = new Request(request, { headers });
+      }
+      const response = await invokeResponseStage(request, props, env, ctx, {
+        cache: options.cache,
+      });
+      return identity ? storeRevalidatedPage(response, request, props, identity) : response;
+    },
+  );
 }
 
 /**
@@ -1064,9 +1071,7 @@ async function seedDataCache(request: Request): Promise<Response> {
   if (!entries) return new Response(null, { status: 400 });
   const dataCache = new WorkersResponseStoreCacheHandler(responseStore);
   try {
-    await Promise.all(
-      entries.map((entry) => dataCache.set(entry.key, entry.value, entry.context)),
-    );
+    await Promise.all(entries.map((entry) => dataCache.set(entry.key, entry.value, entry.context)));
   } catch (error) {
     console.error(
       JSON.stringify({

@@ -1318,8 +1318,8 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
     try {
       drained = await this.drainPendingTombstones(1, keyHash);
     } catch (error) {
-      await this.scheduleCleanupAlarm(Date.now() + ORPHAN_CLEANUP_RETRY_MS).catch(
-        (alarmError) => this.logCleanupFailure(alarmError),
+      await this.scheduleCleanupAlarm(Date.now() + ORPHAN_CLEANUP_RETRY_MS).catch((alarmError) =>
+        this.logCleanupFailure(alarmError),
       );
       throw error;
     }

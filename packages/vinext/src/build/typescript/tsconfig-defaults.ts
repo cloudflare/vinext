@@ -277,7 +277,10 @@ export function writeConfigurationDefaults(
     ];
     const hasNextPlugin = pluginEntries.some(
       (plugin) =>
-        typeof plugin === "object" && plugin !== null && !Array.isArray(plugin) && plugin.name === "next",
+        typeof plugin === "object" &&
+        plugin !== null &&
+        !Array.isArray(plugin) &&
+        plugin.name === "next",
     );
     if (!hasNextPlugin) {
       const plugins = Array.isArray(compilerOptions.plugins) ? compilerOptions.plugins : [];
@@ -299,7 +302,10 @@ export function writeConfigurationDefaults(
 
   if (suggestedActions.length < 1 && requiredActions.length < 1) return;
 
-  fs.writeFileSync(tsConfigPath, updateJsonc(userTsConfigContent, userTsConfig as unknown as JsoncValue));
+  fs.writeFileSync(
+    tsConfigPath,
+    updateJsonc(userTsConfigContent, userTsConfig as unknown as JsoncValue),
+  );
 
   log.info("");
   if (isFirstTimeSetup) {

@@ -2232,12 +2232,7 @@ describe("createAppRscHandler", () => {
       return new Request(new URL(url, "https://example.test"), { headers });
     };
 
-    await handler(
-      await shellRequest({}),
-      null,
-      false,
-      dispatchResponseStage,
-    );
+    await handler(await shellRequest({}), null, false, dispatchResponseStage);
 
     const [shell, shellProps] = dispatchResponseStage.mock.calls[0]!;
     expect([...new URL(shell.url).searchParams]).toEqual([["_rsc", ""]]);
@@ -6901,9 +6896,7 @@ describe("createAppRscHandler", () => {
   // v16.4.6). A cold `/_tree` under Cache Components renders the page's static
   // shell in that same request, so its middleware never runs a second time.
   it("runs middleware once for a cold route-tree prefetch that renders the static shell", async () => {
-    const middleware = vi.fn(
-      () => new Response(null, { headers: { "x-middleware-next": "1" } }),
-    );
+    const middleware = vi.fn(() => new Response(null, { headers: { "x-middleware-next": "1" } }));
     const skeleton = new TextEncoder().encode("SKELETON").buffer as ArrayBuffer;
     let stored: ArrayBuffer | null = null;
     const readRouteTreeSkeleton = vi.fn(async () => stored);

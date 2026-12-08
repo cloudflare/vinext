@@ -35,10 +35,7 @@ export const esm = {
 };
 `,
     );
-    fs.writeFileSync(
-      path.join(tmpDir, "cjs.js"),
-      `export const required = require("some-lib");\n`,
-    );
+    fs.writeFileSync(path.join(tmpDir, "cjs.js"), `export const required = require("some-lib");\n`);
     fs.writeFileSync(
       path.join(tmpDir, "entry.js"),
       `export { esm } from "./esm.js";

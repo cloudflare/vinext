@@ -693,7 +693,11 @@ async function loadProjectWranglerApi(root: string): Promise<ProjectWranglerApi>
 async function readWranglerSkewProtectionTarget(
   root: string,
   options: Pick<DeployOptions, "config" | "env" | "name" | "preview">,
-): Promise<{ accountId: string | undefined; previewUrls: boolean; workerName: string | undefined }> {
+): Promise<{
+  accountId: string | undefined;
+  previewUrls: boolean;
+  workerName: string | undefined;
+}> {
   const env = options.env || (options.preview ? "preview" : undefined);
   const wrangler = await loadProjectWranglerApi(root);
   const previousCwd = process.cwd();
@@ -733,7 +737,10 @@ async function prepareSkewProtection(
 ): Promise<string> {
   const target =
     deploymentTool === "cf"
-      ? { ...readBuildOutputSkewProtectionTarget(root), workerName: readBuildOutputWorkerName(root) }
+      ? {
+          ...readBuildOutputSkewProtectionTarget(root),
+          workerName: readBuildOutputWorkerName(root),
+        }
       : await readWranglerSkewProtectionTarget(root, options);
   const requirements = {
     deploymentId,
@@ -928,7 +935,10 @@ export function localPrerenderHoldsPages(options: {
 }
 
 /** Seeds one uploaded version, reached at `targetUrl` with `headers`. */
-type UploadedVersionSeeder = (target: { targetUrl: string; headers?: HeadersInit }) => Promise<void>;
+type UploadedVersionSeeder = (target: {
+  targetUrl: string;
+  headers?: HeadersInit;
+}) => Promise<void>;
 
 /**
  * The seeder for the fallback shells a Response Store data cache's prerender
@@ -955,7 +965,9 @@ export function createResponseStoreSeeder(
         headers,
         secret: readPrerenderSecret(root, serverDir),
       });
-      console.log(`  Seeded ${written} entr${written === 1 ? "y" : "ies"} into the Response Store.`);
+      console.log(
+        `  Seeded ${written} entr${written === 1 ? "y" : "ies"} into the Response Store.`,
+      );
     } catch (error) {
       console.warn(
         `\n  Warning: could not seed the prerendered fallback shells into the Response Store (${formatUnknownError(error)}).` +
@@ -3195,7 +3207,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
       // serves the production URL. A version uploaded without traffic, or a
       // preview, has no URL that reaches it: seed it with --warm-cache, which
       // stages it.
-      const seedTargetUrl = warmCdnTarget ?? (/^https:\/\//.test(url) ? url : undefined);
+      const seedTargetUrl = warmCdnTarget ?? (url.startsWith('https://') ? url : undefined);
       if (isPreview || options.warmCdnPromote === false || !seedTargetUrl) {
         console.log(
           "\n  Skipping the Response Store fallback shell seed: no production URL reaches the uploaded version. They render on their first request; deploy with --warm-cache to seed the staged version.",

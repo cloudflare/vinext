@@ -168,10 +168,9 @@ describe("handleWorkerImageOptimization", () => {
       remotePatterns: [{ protocol: "https" as const, hostname: "cdn.example.com" }],
     };
     const request = (source: string) =>
-      new Request(
-        `https://example.com/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`,
-        { headers: { Accept: "image/webp" } },
-      );
+      new Request(`https://example.com/_next/image?url=${encodeURIComponent(source)}&w=64&q=75`, {
+        headers: { Accept: "image/webp" },
+      });
 
     const allowed = await handleWorkerImageOptimization(
       request("https://cdn.example.com/a.png"),

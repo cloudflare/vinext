@@ -34,7 +34,8 @@ class JsoncParser {
   parseDocument(): JsoncNode {
     const node = this.parseValue();
     this.skipTrivia();
-    if (this.pos < this.text.length) this.fail("Unexpected content after the end of the JSON value");
+    if (this.pos < this.text.length)
+      this.fail("Unexpected content after the end of the JSON value");
     return node;
   }
 
@@ -89,7 +90,8 @@ class JsoncParser {
     if (!match) this.fail("Unexpected token");
     this.pos += match[0].length;
     const raw = match[0];
-    const value = raw === "true" ? true : raw === "false" ? false : raw === "null" ? null : Number(raw);
+    const value =
+      raw === "true" ? true : raw === "false" ? false : raw === "null" ? null : Number(raw);
     return { kind: "value", start, end: this.pos, value };
   }
 
@@ -223,7 +225,10 @@ export function updateJsonc(text: string, next: JsoncValue): string {
           start: last.value.end,
           end: last.value.end,
           text: added
-            .map((key) => `,${newline}${indent}${JSON.stringify(key)}: ${serialize(value[key], indent)}`)
+            .map(
+              (key) =>
+                `,${newline}${indent}${JSON.stringify(key)}: ${serialize(value[key], indent)}`,
+            )
             .join(""),
         });
       } else {
@@ -234,7 +239,10 @@ export function updateJsonc(text: string, next: JsoncValue): string {
           end: node.end - 1,
           text:
             added
-              .map((key) => `${newline}${indent}${JSON.stringify(key)}: ${serialize(value[key], indent)}`)
+              .map(
+                (key) =>
+                  `${newline}${indent}${JSON.stringify(key)}: ${serialize(value[key], indent)}`,
+              )
               .join(",") +
             newline +
             outer,
@@ -258,7 +266,9 @@ export function updateJsonc(text: string, next: JsoncValue): string {
           text: value
             .slice(current.length)
             .map((item) =>
-              multiline ? `,${newline}${indent}${serialize(item, indent)}` : `, ${serialize(item, indent)}`,
+              multiline
+                ? `,${newline}${indent}${serialize(item, indent)}`
+                : `, ${serialize(item, indent)}`,
             )
             .join(""),
         });
@@ -266,7 +276,11 @@ export function updateJsonc(text: string, next: JsoncValue): string {
       }
     }
 
-    edits.push({ start: node.start, end: node.end, text: serialize(value, lineIndentAt(text, node.start)) });
+    edits.push({
+      start: node.start,
+      end: node.end,
+      text: serialize(value, lineIndentAt(text, node.start)),
+    });
   };
 
   visit(root, next);

@@ -75,8 +75,10 @@ export function createSwcPluginsPlugin(options: SwcPluginsPluginOptions): Plugin
   let development = false;
   let root = "";
   // Resolved once per configured list: resolution reads the file system.
-  let resolved: { source: ReadonlyArray<[string, unknown]>; plugins: Array<[string, unknown]> } | null =
-    null;
+  let resolved: {
+    source: ReadonlyArray<[string, unknown]>;
+    plugins: Array<[string, unknown]>;
+  } | null = null;
   const vinextRoot = options.vinextPackageRoot ? `${toSlash(options.vinextPackageRoot)}/` : null;
 
   function resolvedPlugins(): Array<[string, unknown]> {

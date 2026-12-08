@@ -120,7 +120,11 @@ function readServerMessage(data: unknown): DevShellValidationServerMessage | nul
   if (message.type === "begin" && typeof message.pathname === "string") {
     return { type: "begin", pathname: message.pathname };
   }
-  if (message.type !== "report" || message.payload === null || typeof message.payload !== "object") {
+  if (
+    message.type !== "report" ||
+    message.payload === null ||
+    typeof message.payload !== "object"
+  ) {
     return null;
   }
   const payload = message.payload as Partial<DevShellValidationPayload>;

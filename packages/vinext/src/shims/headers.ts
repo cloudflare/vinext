@@ -727,9 +727,7 @@ function _delayForStagedRender<T extends object>(
   // `prerender-runtime` case delays cookies() and headers() to `sessionData`
   // (server/request/cookies.ts:91-102, headers.ts:116-127, v16.4.6).
   const stagedRendering =
-    store?.type === "request" || store?.type === "prerender-runtime"
-      ? store.stagedRendering
-      : null;
+    store?.type === "request" || store?.type === "prerender-runtime" ? store.stagedRendering : null;
   if (!stagedRendering) return null;
   const delayed = stagedRendering.delayUntilStage(
     RENDER_STAGES_BY_DATA_KIND.sessionData,

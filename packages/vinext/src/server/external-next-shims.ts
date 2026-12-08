@@ -62,7 +62,11 @@ type ExternalNextShimState = {
 };
 
 type ModuleWithLoad = typeof Module & {
-  _load(request: string, parent: { filename?: string | null } | undefined, isMain: boolean): unknown;
+  _load(
+    request: string,
+    parent: { filename?: string | null } | undefined,
+    isMain: boolean,
+  ): unknown;
 };
 
 function getState(): ExternalNextShimState {
@@ -85,8 +89,7 @@ function getState(): ExternalNextShimState {
 export function isNativeExternalImporter(file: string): boolean {
   const normalized = file.replace(/\\/g, "/");
   return (
-    normalized.includes("/node_modules/") &&
-    !/\/node_modules\/(?:next|vinext)\//.test(normalized)
+    normalized.includes("/node_modules/") && !/\/node_modules\/(?:next|vinext)\//.test(normalized)
   );
 }
 
@@ -186,7 +189,9 @@ function installHooks(): void {
     const handle = registerHooks({
       resolve(specifier, context, nextResolve) {
         const url = resolveBridge(specifier, context.parentURL);
-        return url ? { url, format: "module", shortCircuit: true } : nextResolve(specifier, context);
+        return url
+          ? { url, format: "module", shortCircuit: true }
+          : nextResolve(specifier, context);
       },
       load(url, context, nextLoad) {
         if (!url.startsWith(BRIDGE_SCHEME)) return nextLoad(url, context);
@@ -290,9 +295,7 @@ export function provideExternalNextShims(
 export type ExternalNextShimsManifest = Record<string, readonly string[]>;
 
 /** Read the manifests a build wrote in `dirs`, the server environments' output dirs. */
-export function readExternalNextShimsManifests(
-  dirs: readonly string[],
-): ExternalNextShimsManifest {
+export function readExternalNextShimsManifests(dirs: readonly string[]): ExternalNextShimsManifest {
   const merged: Record<string, string[]> = {};
   for (const dir of dirs) {
     const file = path.join(dir, EXTERNAL_NEXT_SHIMS_MANIFEST);

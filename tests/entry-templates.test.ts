@@ -2998,16 +2998,9 @@ describe("App Router entry templates", () => {
   });
 
   it("guards a Node server build against loading in workerd, before any other import (#3185)", async () => {
-    const guarded = generateRscEntry(
-      "/tmp/test/app",
-      minimalAppRoutes,
-      null,
-      [],
-      null,
-      "",
-      false,
-      { nodeServerBuild: true },
-    );
+    const guarded = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      nodeServerBuild: true,
+    });
     const guardImport = guarded.indexOf("/node-build-workerd-guard.js");
     expect(guardImport).toBeGreaterThanOrEqual(0);
     expect(guardImport).toBeLessThan(guarded.indexOf("/server-globals.js"));
@@ -3431,9 +3424,7 @@ describe("App Router entry templates", () => {
   it("generateRscEntry delegates action forwarding to the typed runtime", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
-    expect(code).toContain(
-      "const __loadAppActionForwarding = __memoizeModuleLoader(() => import(",
-    );
+    expect(code).toContain("const __loadAppActionForwarding = __memoizeModuleLoader(() => import(");
     expect(code).toContain("forwardServerActionIfNeeded: __forwardServerActionIfNeeded");
     expect(code).toContain("await __forwardServerActionIfNeeded({");
     expect(code).toContain(

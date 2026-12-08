@@ -72,11 +72,7 @@ const teamTree = node("", {
   children: node(
     "teamSlug",
     {
-      children: node(
-        "project",
-        { children: node("__PAGE__") },
-        { type: "d" },
-      ),
+      children: node("project", { children: node("__PAGE__") }, { type: "d" }),
       modal: node("__DEFAULT__"),
     },
     { type: "d" },
@@ -104,7 +100,9 @@ function routeEntry(
   };
 }
 
-function segment(overrides: Partial<SegmentEntry> & Pick<SegmentEntry, "key" | "varyPath">): SegmentEntry {
+function segment(
+  overrides: Partial<SegmentEntry> & Pick<SegmentEntry, "key" | "varyPath">,
+): SegmentEntry {
   return {
     boundParams: {},
     elements: {},
@@ -221,9 +219,10 @@ describe("segment vary paths", () => {
       "/__PAGE__",
       FALLBACK,
     ]);
-    expect(createSegmentVaryPath({ ...base, search: "?q=1", varyParams: new Set(["?"]) })).toEqual(
-      ["/__PAGE__", "?q=1"],
-    );
+    expect(createSegmentVaryPath({ ...base, search: "?q=1", varyParams: new Set(["?"]) })).toEqual([
+      "/__PAGE__",
+      "?q=1",
+    ]);
     expect(createSegmentVaryPath({ ...base, search: "?q=1", varyParams: null })).toEqual([
       "/__PAGE__",
       "?q=1",
@@ -254,7 +253,13 @@ describe("segment entry upsert", () => {
     expect(isExistingSegmentEntryPreferred(fresher, older, now)).toBe(true);
     expect(isExistingSegmentEntryPreferred(older, fresher, now)).toBe(false);
     const stale = segment({ key: "/k", staleAt: now - 1, varyPath });
-    expect(isExistingSegmentEntryPreferred(stale, segment({ key: "/k", status: "partial", varyPath }), now)).toBe(false);
+    expect(
+      isExistingSegmentEntryPreferred(
+        stale,
+        segment({ key: "/k", status: "partial", varyPath }),
+        now,
+      ),
+    ).toBe(false);
   });
 
   it("keeps the preferred entry on upsert", () => {
@@ -371,7 +376,11 @@ describe("writeElementsIntoSegmentCache", () => {
 describe("assembleFromSegmentCache", () => {
   const params = { project: "dashboard", teamSlug: "globex" };
 
-  function store(key: string, elements: Record<string, unknown>, extra: Partial<SegmentEntry> = {}) {
+  function store(
+    key: string,
+    elements: Record<string, unknown>,
+    extra: Partial<SegmentEntry> = {},
+  ) {
     const described = describeRouteTreeSegments(teamTree);
     const chain =
       key === "/_head"
@@ -493,7 +502,12 @@ describe("assembleFromSegmentCache", () => {
   it("has no payload without a route skeleton", () => {
     storeAll();
     expect(
-      assembleFromSegmentCache({ cache, params, route: routeEntry({ skeleton: null }), search: "" }),
+      assembleFromSegmentCache({
+        cache,
+        params,
+        route: routeEntry({ skeleton: null }),
+        search: "",
+      }),
     ).toBeNull();
   });
 });
@@ -525,9 +539,13 @@ describe("param value rebinding", () => {
   // only the param's position along the tree is rebound.
   it("rebinds a segment map by the param's position, never by a matching string", () => {
     const webTree = node("", {
-      children: node("teamSlug", { children: node("web", { children: node("__PAGE__") }) }, {
-        type: "d",
-      }),
+      children: node(
+        "teamSlug",
+        { children: node("web", { children: node("__PAGE__") }) },
+        {
+          type: "d",
+        },
+      ),
     });
     const rebind = createParamValueRebind({ teamSlug: "web" }, { teamSlug: "acme" }, [
       { name: "teamSlug", type: "d" },
@@ -578,9 +596,9 @@ describe("segment requests", () => {
     expect(headers.get("Next-Router-Segment-Prefetch")).toBe("/_index");
     expect(headers.get("Next-Router-Prefetch")).toBe("1");
     expect(headers.has("X-Vinext-RSC-Render-Mode")).toBe(false);
-    expect(createSegmentRequestHeaders(new Headers(), "/_head").get("Next-Router-Segment-Prefetch")).toBe(
-      "/_head",
-    );
+    expect(
+      createSegmentRequestHeaders(new Headers(), "/_head").get("Next-Router-Segment-Prefetch"),
+    ).toBe("/_head");
   });
 
   // Ported from Next.js: addSegmentPathToUrlInOutputExportMode and
@@ -691,8 +709,8 @@ describe("segment requests", () => {
     vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
     vi.stubGlobal("window", { location: { href: "https://app.test/" } });
     vi.useFakeTimers({ toFake: ["Date"] });
-    const fetchMock = vi.fn(async (url: URL) =>
-      new Response(null, { status: url.pathname === "/refused" ? 403 : 200 }),
+    const fetchMock = vi.fn(
+      async (url: URL) => new Response(null, { status: url.pathname === "/refused" ? 403 : 200 }),
     );
     vi.stubGlobal("fetch", fetchMock);
     const shared = createSegmentCache();
@@ -754,8 +772,8 @@ describe("segment requests", () => {
       send,
     };
     expect(await fetchRouteSegments(options)).toBe(true);
-    const sent = send.mock.calls.map(
-      (call) => (call as unknown as [string, Headers])[1].get("Next-Router-Segment-Prefetch"),
+    const sent = send.mock.calls.map((call) =>
+      (call as unknown as [string, Headers])[1].get("Next-Router-Segment-Prefetch"),
     );
     expect(sent.sort()).toEqual(
       [
@@ -782,7 +800,12 @@ describe("segment requests", () => {
       clearSegmentCache(segments);
       return segmentResponse(true);
     });
-    const decode = vi.fn(async () => ({ isPartial: false, rsc: {}, staleTime: 300, varyParams: [] }));
+    const decode = vi.fn(async () => ({
+      isPartial: false,
+      rsc: {},
+      staleTime: 300,
+      varyParams: [],
+    }));
     expect(
       await fetchRouteSegments({
         baseHeaders: new Headers(),
@@ -1008,11 +1031,15 @@ describe("ShouldAttemptStaticShell from the route tree", () => {
       ],
       location: { href: "http://localhost/", origin: "http://localhost" },
     });
-    const { resolveAutoAppRoutePrefetch } = await import(
-      "../packages/vinext/src/shims/internal/app-route-prefetch-policy.js"
-    );
+    const { resolveAutoAppRoutePrefetch } =
+      await import("../packages/vinext/src/shims/internal/app-route-prefetch-policy.js");
     const tree = (hints: number) =>
-      node("", { children: node("item", { children: node("__PAGE__") }, { type: "d" }) }, null, hints);
+      node(
+        "",
+        { children: node("item", { children: node("__PAGE__") }, { type: "d" }) },
+        null,
+        hints,
+      );
 
     // No tree yet: the static attempt goes first.
     expect(resolveAutoAppRoutePrefetch("/shop/a").prefetchesAtRuntime).toBeUndefined();
@@ -1063,7 +1090,9 @@ describe("predicted route entries (optimistic routing)", () => {
     const rename = createRouteIdRename("route:/a", "route:/b")!;
     expect(rename("route:/a")).toBe("route:/b");
     expect(rename("page:/a")).toBe("page:/b");
-    expect(rename(`${APP_ROUTE_HEAD_ID_PREFIX}route:/a`)).toBe(`${APP_ROUTE_HEAD_ID_PREFIX}route:/b`);
+    expect(rename(`${APP_ROUTE_HEAD_ID_PREFIX}route:/a`)).toBe(
+      `${APP_ROUTE_HEAD_ID_PREFIX}route:/b`,
+    );
     expect(rename("__vinext_route_fallback:404:page:route:/a")).toBe(
       "__vinext_route_fallback:404:page:route:/b",
     );

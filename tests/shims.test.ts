@@ -6463,16 +6463,13 @@ describe("next/server shim", () => {
     // Next.js: createAsyncApiPromises (app-render.tsx:6493-6533) resolves
     // cookies() and headers() at sessionData (ShellRuntime) and connection()
     // at Dynamic, after the static stage the client caches.
-    const { cookies, headers, setHeadersContext } = await import(
-      "../packages/vinext/src/shims/headers.js"
-    );
+    const { cookies, headers, setHeadersContext } =
+      await import("../packages/vinext/src/shims/headers.js");
     const { connection } = await import("../packages/vinext/src/shims/server.js");
-    const { RenderStage, StagedRenderingController, SyncIOMode } = await import(
-      "../packages/vinext/src/shims/internal/staged-rendering.js"
-    );
-    const { workUnitAsyncStorage } = await import(
-      "../packages/vinext/src/shims/internal/work-unit-async-storage.js"
-    );
+    const { RenderStage, StagedRenderingController, SyncIOMode } =
+      await import("../packages/vinext/src/shims/internal/staged-rendering.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
     const controller = new StagedRenderingController({
       abortSignal: null,
       abandonController: null,
@@ -6514,15 +6511,12 @@ describe("next/server shim", () => {
     // delays them to `sessionData` (server/request/cookies.ts:91-102,
     // headers.ts:116-127, v16.4.6), so a runtime prefetch's shell measures
     // what they unblock (`w`).
-    const { cookies, draftMode, headers, setHeadersContext } = await import(
-      "../packages/vinext/src/shims/headers.js"
-    );
-    const { RenderStage, StagedRenderingController, SyncIOMode } = await import(
-      "../packages/vinext/src/shims/internal/staged-rendering.js"
-    );
-    const { workUnitAsyncStorage } = await import(
-      "../packages/vinext/src/shims/internal/work-unit-async-storage.js"
-    );
+    const { cookies, draftMode, headers, setHeadersContext } =
+      await import("../packages/vinext/src/shims/headers.js");
+    const { RenderStage, StagedRenderingController, SyncIOMode } =
+      await import("../packages/vinext/src/shims/internal/staged-rendering.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
     const controller = new StagedRenderingController({
       abortSignal: null,
       abandonController: null,
@@ -28617,7 +28611,7 @@ describe("Pages Router _next/data client navigation", () => {
         "/": vi.fn(async () => makePageModule("home")),
         "/middle": middleLoader,
         "/final": finalLoader,
-    },
+      },
       ssgPatterns: [],
       sspPatterns: [],
     });

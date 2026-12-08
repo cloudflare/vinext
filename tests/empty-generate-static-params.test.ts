@@ -48,7 +48,10 @@ export async function generateStaticParams() {
 `;
 
 /** The 1-based line and column the factory's `new Error` maps to, or null without a factory. */
-function anchorOf(code: string, id = "/app/[slug]/page.tsx"): { line: number; column: number } | null {
+function anchorOf(
+  code: string,
+  id = "/app/[slug]/page.tsx",
+): { line: number; column: number } | null {
   const result = injectEmptyGenerateStaticParamsErrorFactory(code, id);
   if (result === null) return null;
   const lines = result.code.split("\n");
@@ -89,9 +92,9 @@ describe("the empty generateStaticParams factory transform", () => {
   });
 
   it("follows an aliased export to its local declaration", () => {
-    expect(anchorOf("const gsp = async () => []\n\nexport { gsp as generateStaticParams }\n")).toEqual(
-      { line: 1, column: 25 },
-    );
+    expect(
+      anchorOf("const gsp = async () => []\n\nexport { gsp as generateStaticParams }\n"),
+    ).toEqual({ line: 1, column: 25 });
   });
 
   it("anchors a re-export at its specifier", () => {
@@ -114,7 +117,10 @@ export default function Page() {
   });
 
   it("exports a factory named generateStaticParams that builds Next.js's error", () => {
-    const result = injectEmptyGenerateStaticParamsErrorFactory(LITERAL_PAGE, "/app/[slug]/page.tsx");
+    const result = injectEmptyGenerateStaticParamsErrorFactory(
+      LITERAL_PAGE,
+      "/app/[slug]/page.tsx",
+    );
     expect(result?.code.startsWith(LITERAL_PAGE)).toBe(true);
     expect(result?.code).toContain(
       `export const ${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT} = function generateStaticParams() {`,

@@ -1,1 +1,1 @@
-export const label = 'hello from esm'
+export const label = "hello from esm";

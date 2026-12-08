@@ -43,11 +43,9 @@ const catalogTree = node(
   "",
   node(
     "catalog",
-    node(
-      "lang",
-      node("products", node("slug", node("details", node("__PAGE__")), { type: "d" })),
-      { type: "d" },
-    ),
+    node("lang", node("products", node("slug", node("details", node("__PAGE__")), { type: "d" })), {
+      type: "d",
+    }),
   ),
 );
 

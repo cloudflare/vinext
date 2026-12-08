@@ -106,11 +106,7 @@ describe("offloaded transform results in plugins", () => {
 
     // The optimizer shares the build's emitted-identity rewrite, including a
     // still-pending one, instead of parsing the dependency again.
-    const shared = unwrapHook(capability.optimizeDepsPlugin.transform).call(
-      {},
-      code,
-      dependencyId,
-    );
+    const shared = unwrapHook(capability.optimizeDepsPlugin.transform).call({}, code, dependencyId);
     expect(shared).toBeInstanceOf(Promise);
     expect(runPureTransform).toHaveBeenCalledOnce();
 

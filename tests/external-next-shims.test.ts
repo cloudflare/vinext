@@ -182,9 +182,9 @@ describe("registerNitroExternalNextShims", () => {
       virtual?: Record<string, string | (() => string)>;
     } = {};
 
-    expect(registerNitroExternalNextShims(options, "/vinext/external-next-shims.js", buildDir)).toBe(
-      true,
-    );
+    expect(
+      registerNitroExternalNextShims(options, "/vinext/external-next-shims.js", buildDir),
+    ).toBe(true);
     // Nitro builds the plugin source after the services wrote their manifests.
     writeManifest("rsc", { "next/image": ["default", "getImageProps"] });
     writeManifest("ssr", { "next/image": ["default", "imageOptimizationUrl"] });

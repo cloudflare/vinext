@@ -581,7 +581,9 @@ test("a failed regeneration's retry window follows Next.js", () => {
   );
   // vinext stores `revalidate = false` as one year, which Next.js retries after 3 s.
   assert.deepEqual(
-    window({ "Cloudflare-CDN-Cache-Control": "public, max-age=31536000, stale-while-revalidate=60" }),
+    window({
+      "Cloudflare-CDN-Cache-Control": "public, max-age=31536000, stale-while-revalidate=60",
+    }),
     { freshSeconds: 3, expireSeconds: 31_536_060 },
   );
   // vinext's data cache stores `revalidate = false` as ten years.

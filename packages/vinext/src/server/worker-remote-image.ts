@@ -108,7 +108,9 @@ export async function fetchWorkerRemoteImage(
       return imageSourceErrorResponse(response.status || 500, INVALID_UPSTREAM);
     }
 
-    if (Number(response.headers.get("Content-Length") ?? Number.NaN) > options.maximumResponseBody) {
+    if (
+      Number(response.headers.get("Content-Length") ?? Number.NaN) > options.maximumResponseBody
+    ) {
       response.body?.cancel().catch(() => {});
       return imageSourceErrorResponse(413, INVALID_UPSTREAM);
     }

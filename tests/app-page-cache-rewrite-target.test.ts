@@ -54,9 +54,7 @@ function read(
     recordCacheOutcome: (metric) => outcomes.push(metric),
     revalidateSeconds: 60,
     rewriteTargetKey:
-      options.rewritten === false
-        ? undefined
-        : (artifact) => `${artifact}:${DESTINATION}`,
+      options.rewritten === false ? undefined : (artifact) => `${artifact}:${DESTINATION}`,
     renderFreshPageForCache,
     scheduleBackgroundRegeneration: vi.fn(),
   });

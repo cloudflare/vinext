@@ -3205,8 +3205,7 @@ export async function resolveNextConfig(
     instrumentationServerValueInjections: webpackProbe.instrumentationServerValueInjections,
     instrumentationInject: readStringArray(config.instrumentationInject),
     cacheComponents,
-    useCache:
-      typeof experimental?.useCache === "boolean" ? experimental.useCache : cacheComponents,
+    useCache: typeof experimental?.useCache === "boolean" ? experimental.useCache : cacheComponents,
     ...resolveStrictRouteMatching(config, experimental),
     // Next.js copies a moved `experimental.typedRoutes` over the top-level key
     // (warnOptionHasBeenMovedOutOfExperimental).

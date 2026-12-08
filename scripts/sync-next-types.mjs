@@ -160,9 +160,7 @@ const SIDE_EFFECT_IMPORT_RE = /^[ \t]*import\s*(["'])([^"']+)\1[ \t]*;?[ \t]*\r?
 
 function stripUntypedSideEffectImports(source, absolutePath) {
   return source.replace(SIDE_EFFECT_IMPORT_RE, (statement, _quote, specifier) =>
-    specifier.startsWith(".") && !resolveNextDeclaration(absolutePath, specifier)
-      ? ""
-      : statement,
+    specifier.startsWith(".") && !resolveNextDeclaration(absolutePath, specifier) ? "" : statement,
   );
 }
 

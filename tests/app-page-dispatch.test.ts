@@ -1811,7 +1811,10 @@ describe("app page dispatch", () => {
         ...overrides,
         buildPageElement,
         request: new Request("https://example.com/posts/hello", {
-          headers: { [NEXT_ROUTER_STATE_TREE_HEADER]: HELD_TREE, [NEXT_ROUTER_PREFETCH_HEADER]: "1" },
+          headers: {
+            [NEXT_ROUTER_STATE_TREE_HEADER]: HELD_TREE,
+            [NEXT_ROUTER_PREFETCH_HEADER]: "1",
+          },
         }),
         revalidateSeconds: 60,
         route: routeWithRootLayout(),
@@ -1822,9 +1825,7 @@ describe("app page dispatch", () => {
 
       const buildOptions = buildPageElement.mock.calls[0]?.[4];
       const mountedLayouts = buildOptions?.mountedLayouts;
-      expect(mountedLayouts ? [...mountedLayouts] : null).toEqual(
-        expected ? HELD_LAYOUTS : null,
-      );
+      expect(mountedLayouts ? [...mountedLayouts] : null).toEqual(expected ? HELD_LAYOUTS : null);
       // The wiring leaves layouts out only of a render that's never stored.
       if (expected) expect(buildOptions?.isUncacheableRender).toBe(true);
     },
@@ -2634,7 +2635,12 @@ describe("app page dispatch", () => {
       // 401-477): session data counts at every stage, URL data only past the
       // App Shell.
       it.each([
-        ["session data at the prefetch stage", APP_RSC_RENDER_MODE_PREFETCH_PARTIAL, "session", "1"],
+        [
+          "session data at the prefetch stage",
+          APP_RSC_RENDER_MODE_PREFETCH_PARTIAL,
+          "session",
+          "1",
+        ],
         ["URL data at the prefetch stage", APP_RSC_RENDER_MODE_PREFETCH_PARTIAL, "url", "1"],
         ["URL data in the App Shell", APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL, "url", null],
       ] as const)(
@@ -9372,7 +9378,9 @@ describe("app page dispatch", () => {
 
       expect(response.headers.get("x-vinext-cache")).toBe(cacheState);
       if (cacheState === null) {
-        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
       }
       expect(scheduled.map(({ key }) => key)).toEqual(scheduledKeys);
       // Let any write the response scheduled land before reading the calls.
@@ -9429,7 +9437,9 @@ describe("app page dispatch", () => {
         stored,
       );
       if (stored.length === 0) {
-        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
         expect(response.headers.get("x-vinext-cache")).toBeNull();
       }
     },
@@ -13121,7 +13131,9 @@ describe("app page dispatch", () => {
         const { response } = await dispatchAndDrain(options);
 
         expect(response.status).toBe(200);
-        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
         expect(response.headers.get("x-vinext-cache")).toBeNull();
         expect(isrGet).not.toHaveBeenCalled();
         expect(isrSet).not.toHaveBeenCalled();
@@ -13206,7 +13218,9 @@ describe("app page dispatch", () => {
 
         const { response } = await dispatchAndDrain(options);
 
-        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
         expect(isrGet).not.toHaveBeenCalled();
         expect(isrSet).not.toHaveBeenCalled();
       });
@@ -13233,7 +13247,9 @@ describe("app page dispatch", () => {
 
         expect(response.status).toBe(200);
         if (isProduction) {
-          expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+          expect(response.headers.get("cache-control")).toBe(
+            "private, no-cache, no-store, max-age=0, must-revalidate",
+          );
         }
       }
       expect(isrSet).not.toHaveBeenCalled();
@@ -13270,13 +13286,17 @@ describe("app page dispatch", () => {
       ]) {
         const response = await dispatch(overrides);
         expect(response.status).toBe(404);
-        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
       }
       const withMiddlewarePolicy = await dispatch(
         {},
         new Headers({ "cache-control": "public, max-age=5" }),
       );
-      expect(withMiddlewarePolicy.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+      expect(withMiddlewarePolicy.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
     });
 
     it("never caches the missing default export response of a non-static page", async () => {
@@ -13293,14 +13313,18 @@ describe("app page dispatch", () => {
         await dispatch({ route: createDynamicSegmentRoute() }),
       ]) {
         expect(response.status).toBe(500);
-        expect(response.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
       }
 
       // A static page's response isn't known dynamic, but it is never stored,
       // so it is never cached either.
       const staticResponse = await dispatch({});
       expect(staticResponse.status).toBe(500);
-      expect(staticResponse.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
+      expect(staticResponse.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
 
       // Development and the build's prerender build the page instead, whose
       // builder fails with Next.js's error naming the file, as Next.js checks

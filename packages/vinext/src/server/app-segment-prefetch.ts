@@ -38,10 +38,7 @@ import {
   type AppPageSegmentDataSink,
   type AppSegmentFlightPrerender,
 } from "./app-segment-data.js";
-import {
-  FULL_SEGMENT_REQUEST_KEY,
-  parseSegmentPrefetchHeader,
-} from "./app-segment-request-key.js";
+import { FULL_SEGMENT_REQUEST_KEY, parseSegmentPrefetchHeader } from "./app-segment-request-key.js";
 import { applyCdnResponseHeaders, NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
 import { buildMissIsrCacheControl, decideIsr } from "./isr-decision.js";
@@ -99,7 +96,10 @@ function resolveSegmentResponseCache<TRoute extends AppPageDispatchRoute>(
   if (!read.cacheControl) return UNSTORED_SEGMENT_CACHE;
   if (read.cacheState === "MISS") {
     return {
-      cacheControl: buildMissIsrCacheControl(read.cacheControl.revalidate, read.cacheControl.expire),
+      cacheControl: buildMissIsrCacheControl(
+        read.cacheControl.revalidate,
+        read.cacheControl.expire,
+      ),
       cacheState: "MISS",
     };
   }
@@ -348,7 +348,10 @@ export async function serveAppPageSegmentPrefetch<TRoute extends AppPageDispatch
         cachedValue,
         header,
         false,
-        resolveSegmentResponseCache(options, { cacheControl: cached.value.cacheControl, cacheState }),
+        resolveSegmentResponseCache(options, {
+          cacheControl: cached.value.cacheControl,
+          cacheState,
+        }),
         isrGetSegment && ((segmentKey) => isrGetSegment(key, segmentKey)),
       );
       if (response) return response;

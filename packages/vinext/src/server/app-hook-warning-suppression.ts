@@ -1,4 +1,4 @@
-import { getOrCreateAls } from "../shims/internal/als-registry.js";
+import { getOrCreateAls } from "vinext/shims/internal/als-registry";
 
 // Anchored to a global symbol like every request-scoped storage: each copy of
 // this module wraps console.error, and a copy's wrapper reads the store that

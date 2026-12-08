@@ -129,9 +129,9 @@ describe("renderVinextBuiltUrl", () => {
     expect(renderVinextBuiltUrl("_next/static/chunk.js", "", undefined, "js")).toBe(
       "/_next/static/chunk.js",
     );
-    expect(renderVinextBuiltUrl("_next/static/media/font.abcd1234.woff2", "", "dpl_123", "js")).toBe(
-      "/_next/static/media/font.abcd1234.woff2",
-    );
+    expect(
+      renderVinextBuiltUrl("_next/static/media/font.abcd1234.woff2", "", "dpl_123", "js"),
+    ).toBe("/_next/static/media/font.abcd1234.woff2");
   });
 
   it("versions stylesheets JavaScript hosts name, like the links the server renders", () => {
@@ -711,10 +711,14 @@ describe("assetPrefix end-to-end build", () => {
       urlsByChunk.set(url.pathname, urls);
     };
     const origin = "http://vinext.test";
-    const chunkSpecifierRe = /["'`]((?:\.{1,2}\/|\/_next\/static\/)[^"'`\s?]*?\.js)(\?[^"'`\s]*)?["'`]/g;
+    const chunkSpecifierRe =
+      /["'`]((?:\.{1,2}\/|\/_next\/static\/)[^"'`\s?]*?\.js)(\?[^"'`\s]*)?["'`]/g;
     let chunkSpecifiers = 0;
     for (const file of builtFiles.filter((name) => name.endsWith(".js"))) {
-      const fileUrl = new URL("/" + path.relative(clientDir, file).split(path.sep).join("/"), origin);
+      const fileUrl = new URL(
+        "/" + path.relative(clientDir, file).split(path.sep).join("/"),
+        origin,
+      );
       for (const match of fs.readFileSync(file, "utf8").matchAll(chunkSpecifierRe)) {
         const target = new URL(match[1] + (match[2] ?? ""), fileUrl);
         if (!fs.existsSync(path.join(clientDir, target.pathname))) continue;

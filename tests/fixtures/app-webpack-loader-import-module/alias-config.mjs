@@ -1,7 +1,7 @@
-import { label } from 'alias-dep'
+import { label } from "alias-dep";
 
 const config = {
   depLabel: label,
-}
+};
 
-export default config
+export default config;

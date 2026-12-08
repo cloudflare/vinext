@@ -15,7 +15,7 @@ import {
   APP_DYNAMIC_STALE_TIME_KEY,
   APP_ROUTE_HEAD_ID_PREFIX,
 } from "./app-elements.js";
-import { applyClosedParamHints } from "../shims/internal/closed-param-hints.js";
+import { applyClosedParamHints } from "vinext/shims/internal/closed-param-hints";
 import {
   HEAD_SEGMENT_REQUEST_KEY,
   ROOT_SEGMENT_REQUEST_KEY,
@@ -352,9 +352,7 @@ export type AppRouteSegmentKeys = {
   bySlotId: ReadonlyMap<string, string>;
 };
 
-export function describeAppRouteSegmentKeys(
-  route: AppRouteTreePrefetchRoute,
-): AppRouteSegmentKeys {
+export function describeAppRouteSegmentKeys(route: AppRouteTreePrefetchRoute): AppRouteSegmentKeys {
   const headers = new Set<string>();
   const requestKeyByPosition = new Map<number, string>();
   const byTreePosition = new Map<number, string>();

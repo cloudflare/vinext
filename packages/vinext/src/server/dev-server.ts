@@ -38,7 +38,7 @@ import {
   createPagesFontPreloadTag,
   safeJsonStringify,
 } from "./html.js";
-import type { FontPreload } from "vinext/shims/font-utils";
+import type { FontPreload,FontOwners } from "vinext/shims/font-utils";
 import {
   applyDocumentAssetProps,
   extractDocumentAssetProps,
@@ -140,7 +140,6 @@ import {
   traceFindPageComponents,
 } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
-import type { FontOwners } from "vinext/shims/font-utils";
 
 /**
  * Render a React element to a string using renderToReadableStream.

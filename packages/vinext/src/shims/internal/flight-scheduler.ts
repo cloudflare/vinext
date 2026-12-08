@@ -45,9 +45,8 @@ export class FlightWorkQueue {
   add(schedule: Schedule, callback: () => void, args: unknown[]): unknown {
     // The drain runs it outside the context it was scheduled in, so keep
     // that context. Without snapshots, leave it to its own timer.
-    const snapshot = typeof AsyncLocalStorage.snapshot === "function"
-      ? AsyncLocalStorage.snapshot()
-      : null;
+    const snapshot =
+      typeof AsyncLocalStorage.snapshot === "function" ? AsyncLocalStorage.snapshot() : null;
     if (!snapshot) return Reflect.apply(schedule, globalThis, [callback, ...args]);
     const work: QueuedWork = {
       run: () => snapshot(callback),
@@ -100,7 +99,11 @@ export function runWithFlightWorkQueue<T>(queue: FlightWorkQueue, fn: () => T): 
   return flightWorkAls.run(queue, fn);
 }
 
-function flightSchedulerHook(schedule: Schedule, callback: () => void, ...args: unknown[]): unknown {
+function flightSchedulerHook(
+  schedule: Schedule,
+  callback: () => void,
+  ...args: unknown[]
+): unknown {
   const queue = flightWorkAls.getStore();
   if (!queue) return Reflect.apply(schedule, globalThis, [callback, ...args]);
   return queue.add(schedule, callback, args);

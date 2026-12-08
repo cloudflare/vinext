@@ -22,10 +22,7 @@ const NOT_IMPLEMENTED_ERROR =
   "Not implemented: this behavior is not yet supported when " +
   "`experimental.concurrentRouterQueue` is enabled.";
 
-const SHIMS_INTERNAL = path.resolve(
-  import.meta.dirname,
-  "../packages/vinext/src/shims/internal",
-);
+const SHIMS_INTERNAL = path.resolve(import.meta.dirname, "../packages/vinext/src/shims/internal");
 const SEQUENTIAL_ID = path.join(SHIMS_INTERNAL, "app-router-queue.ts");
 const CONCURRENT_ID = path.join(SHIMS_INTERNAL, "app-router-queue-concurrent.ts");
 
@@ -95,7 +92,9 @@ describe("vinext:concurrent-router-queue", () => {
   });
 
   it("leaves the router unchanged when the flag is off, and on the server", async () => {
-    await expect(resolveWith(false, "client", "./internal/app-router-queue.js")).resolves.toBeNull();
+    await expect(
+      resolveWith(false, "client", "./internal/app-router-queue.js"),
+    ).resolves.toBeNull();
     await expect(resolveWith(true, "rsc", "./internal/app-router-queue.js")).resolves.toBeNull();
     await expect(resolveWith(true, "ssr", "./internal/app-router-queue.js")).resolves.toBeNull();
   });
@@ -119,9 +118,8 @@ describe("App Router entry points with the concurrent router queue", () => {
       "../packages/vinext/src/shims/internal/app-router-queue.js",
       () => import("../packages/vinext/src/shims/internal/app-router-queue-concurrent.js"),
     );
-    const { appRouterInstance } = await import(
-      "../packages/vinext/src/shims/app-router-navigation.js"
-    );
+    const { appRouterInstance } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
     expect(() => appRouterInstance.push("/target-page")).toThrow(NOT_IMPLEMENTED_ERROR);
     expect(() => appRouterInstance.replace("/target-page")).toThrow(NOT_IMPLEMENTED_ERROR);
     // The stub throws before the dangerous-URL check, like Next.js's push.
@@ -130,9 +128,8 @@ describe("App Router entry points with the concurrent router queue", () => {
 
   it("keeps the sequential router when the flag is off", async () => {
     vi.resetModules();
-    const { appRouterInstance } = await import(
-      "../packages/vinext/src/shims/app-router-navigation.js"
-    );
+    const { appRouterInstance } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
     // On the server (no window) push returns without navigating.
     expect(() => appRouterInstance.push("/target-page")).not.toThrow();
   });

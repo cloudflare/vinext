@@ -13,9 +13,11 @@ test("a fire-and-forget Server Action reaches the server when the page reloads r
 }) => {
   const key = `click-reload-${Date.now()}`;
   const readCalls = async () =>
-    ((await (await request.get(`/action-click-reload/count?key=${key}`)).json()) as {
-      calls: number;
-    }).calls;
+    (
+      (await (await request.get(`/action-click-reload/count?key=${key}`)).json()) as {
+        calls: number;
+      }
+    ).calls;
 
   await page.goto(`/action-click-reload?key=${key}`);
   await waitForAppRouterHydration(page);

@@ -8,8 +8,8 @@ export default async function RootLayout({ children }) {
     <html>
       <body>
         <p>
-          This is a blocking root layout. It is configured with <code>instant = false</code>, so
-          it should not be required to produce a static shell.
+          This is a blocking root layout. It is configured with <code>instant = false</code>, so it
+          should not be required to produce a static shell.
         </p>
         <hr />
         {children}

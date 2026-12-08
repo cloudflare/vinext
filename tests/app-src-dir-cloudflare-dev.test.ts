@@ -83,7 +83,7 @@ function createProject(): string {
 }
 
 describe.each([
-  ["vinext({ appDir: \"src\" })", "src"],
+  ['vinext({ appDir: "src" })', "src"],
   ["detected src/app", undefined],
 ] as const)("App Router under src/ in Cloudflare dev with %s (#3184)", (_label, appDir) => {
   let root: string;

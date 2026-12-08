@@ -1,12 +1,12 @@
-import type { NextRequest } from 'next/server'
+import type { NextRequest } from "next/server";
 
-import { getSentinelValue } from '../../getSentinelValue'
+import { getSentinelValue } from "../../getSentinelValue";
 
 export async function GET(request: NextRequest) {
-  await Promise.resolve()
+  await Promise.resolve();
   const response = JSON.stringify({
     value: getSentinelValue(),
-    message: 'microtask',
-  })
-  return new Response(response)
+    message: "microtask",
+  });
+  return new Response(response);
 }

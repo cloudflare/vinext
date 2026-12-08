@@ -1,8 +1,8 @@
-import { label } from './esm-dep.mjs'
+import { label } from "./esm-dep.mjs";
 
 const config = {
-  mjsTitle: 'ESM Config Works',
+  mjsTitle: "ESM Config Works",
   esmLabel: label,
-}
+};
 
-export default config
+export default config;

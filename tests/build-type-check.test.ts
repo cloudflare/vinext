@@ -75,7 +75,11 @@ function makeTypeScriptProject(tscScript: string): string {
   const root = makeTmpDir();
   writeFile(root, "package.json", "{}\n");
   writeFile(root, "next.config.ts", NEXT_CONFIG_WITH_TYPE_ERROR);
-  writeFile(root, "app/page.tsx", "export default function Page() {\n  return <p>{process.env.foo}</p>\n}\n");
+  writeFile(
+    root,
+    "app/page.tsx",
+    "export default function Page() {\n  return <p>{process.env.foo}</p>\n}\n",
+  );
   writeFile(
     root,
     "node_modules/typescript/package.json",
@@ -414,7 +418,16 @@ describe("tsconfig defaults", () => {
 `,
     );
 
-    writeConfigurationDefaults("6.0.3", tsconfigPath, false, false, ".next", true, false, captureLog());
+    writeConfigurationDefaults(
+      "6.0.3",
+      tsconfigPath,
+      false,
+      false,
+      ".next",
+      true,
+      false,
+      captureLog(),
+    );
 
     const content = fs.readFileSync(tsconfigPath, "utf8");
     expect(content).toContain("// project settings");
@@ -438,7 +451,16 @@ describe("tsconfig defaults", () => {
     const content = '{ "extends": "./base.json" }\n';
     fs.writeFileSync(tsconfigPath, content);
 
-    writeConfigurationDefaults("6.0.3", tsconfigPath, false, true, ".next", false, false, captureLog());
+    writeConfigurationDefaults(
+      "6.0.3",
+      tsconfigPath,
+      false,
+      true,
+      ".next",
+      false,
+      false,
+      captureLog(),
+    );
 
     expect(fs.readFileSync(tsconfigPath, "utf8")).toBe(content);
   });
@@ -453,6 +475,8 @@ describe("JSONC editing", () => {
   });
 
   it("adds properties to an empty object", () => {
-    expect(updateJsonc("{}\n", { a: 1, b: [true] })).toBe('{\n  "a": 1,\n  "b": [\n    true\n  ]\n}\n');
+    expect(updateJsonc("{}\n", { a: 1, b: [true] })).toBe(
+      '{\n  "a": 1,\n  "b": [\n    true\n  ]\n}\n',
+    );
   });
 });

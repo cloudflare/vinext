@@ -7,11 +7,7 @@
     "strict": true,
     "skipLibCheck": true,
     "types": ["vite/client"],
-    "lib": [
-      "dom",
-      "dom.iterable",
-      "esnext"
-    ],
+    "lib": ["dom", "dom.iterable", "esnext"],
     "allowJs": true,
     "noEmit": true,
     "incremental": true,
@@ -24,8 +20,12 @@
       }
     ]
   },
-  "include": ["app", "proxy.ts", "next.config.ts", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"],
-  "exclude": [
-    "node_modules"
-  ]
+  "include": [
+    "app",
+    "proxy.ts",
+    "next.config.ts",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts"
+  ],
+  "exclude": ["node_modules"]
 }

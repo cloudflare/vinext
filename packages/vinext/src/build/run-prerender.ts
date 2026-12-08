@@ -238,7 +238,10 @@ type PrerenderBundles = {
 
 /** Where the built bundles the local prerender server loads live. */
 function resolvePrerenderBundles(
-  options: Pick<RunPrerenderOptions, "root" | "pagesBundlePath" | "rscBundlePath" | "routeRootConfig">,
+  options: Pick<
+    RunPrerenderOptions,
+    "root" | "pagesBundlePath" | "rscBundlePath" | "routeRootConfig"
+  >,
 ): PrerenderBundles {
   const { root } = options;
   // Framework manifests and prerendered routes have one canonical location,

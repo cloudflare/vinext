@@ -35,9 +35,8 @@ import type {
   CachedAppPageValue,
   CachedPagesValue,
   CachedRedirectValue,
-  CachedRouteValue,
+  CachedRouteValue,AppPageSegmentData
 } from "vinext/shims/cache-handler";
-import type { AppPageSegmentData } from "vinext/shims/cache-handler";
 import {
   appIsrCacheKey,
   appIsrFallbackShellKey,
@@ -416,7 +415,10 @@ async function seedHtml(
   tags: string[] | undefined,
   isFallbackShell: boolean,
 ): Promise<boolean> {
-  const html = readPrerenderText(files, path.join(prerenderDir, getOutputPath(pathname, trailingSlash)));
+  const html = readPrerenderText(
+    files,
+    path.join(prerenderDir, getOutputPath(pathname, trailingSlash)),
+  );
   if (html === null) return false;
 
   // A fallback shell's resume data cache, which a request resuming it reads.

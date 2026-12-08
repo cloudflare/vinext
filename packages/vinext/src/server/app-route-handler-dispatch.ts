@@ -8,10 +8,7 @@ import {
   setCurrentForceDynamicFetchDefault,
   type FetchCacheMode,
 } from "vinext/shims/fetch-cache";
-import {
-  runInWorkStoreScope,
-  runWithWorkStoreRoute,
-} from "vinext/shims/internal/work-store-scope";
+import { runInWorkStoreScope, runWithWorkStoreRoute } from "vinext/shims/internal/work-store-scope";
 import { patternToNextRoute } from "../routing/route-pattern.js";
 import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
 import {
@@ -237,25 +234,27 @@ async function runInRouteHandlerRevalidationContext(
   // The regeneration runs outside dispatch, so it names its route itself.
   const route = patternToNextRoute(options.routePattern);
   const revalidation = runWithRequestContext(requestContext, () =>
-    runInWorkStoreScope(() => runWithWorkStoreRoute(route, async () => {
-      ensureFetchPatch();
-      setCurrentFetchSoftTags(
-        buildRouteHandlerPageCacheTags(options.cleanPathname, [], options.routeSegments),
-      );
-      // The revalidation render runs in a fresh request context, so the fetch
-      // defaults applied by `dispatchAppRouteHandler` must be re-applied here.
-      setCurrentFetchCacheMode(options.fetchCacheMode);
-      setCurrentFetchRevalidate(options.revalidateSeconds);
-      setCurrentForceDynamicFetchDefault(options.dynamicConfig === "force-dynamic");
-      try {
-        await renderFn();
-      } finally {
-        // Stale ISR regeneration invokes the route handler directly instead of
-        // going through executeAppRouteHandler(), so its fresh request context
-        // owns and drains any synchronous next/cache invalidations here.
-        await _drainPendingRevalidations();
-      }
-    })),
+    runInWorkStoreScope(() =>
+      runWithWorkStoreRoute(route, async () => {
+        ensureFetchPatch();
+        setCurrentFetchSoftTags(
+          buildRouteHandlerPageCacheTags(options.cleanPathname, [], options.routeSegments),
+        );
+        // The revalidation render runs in a fresh request context, so the fetch
+        // defaults applied by `dispatchAppRouteHandler` must be re-applied here.
+        setCurrentFetchCacheMode(options.fetchCacheMode);
+        setCurrentFetchRevalidate(options.revalidateSeconds);
+        setCurrentForceDynamicFetchDefault(options.dynamicConfig === "force-dynamic");
+        try {
+          await renderFn();
+        } finally {
+          // Stale ISR regeneration invokes the route handler directly instead of
+          // going through executeAppRouteHandler(), so its fresh request context
+          // owns and drains any synchronous next/cache invalidations here.
+          await _drainPendingRevalidations();
+        }
+      }),
+    ),
   );
   try {
     await revalidation;
@@ -476,9 +475,7 @@ async function dispatchAppRouteHandlerImpl(
     getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(
       normalizePregeneratedPathname(options.cleanPathname),
     ) === true;
-  const storedRevalidateSeconds = isPrerenderedCacheComponentsRoute
-    ? Infinity
-    : revalidateSeconds;
+  const storedRevalidateSeconds = isPrerenderedCacheComponentsRoute ? Infinity : revalidateSeconds;
   const isOnDemandRevalidate = isOnDemandRevalidateRequest(
     options.request.headers.get(PRERENDER_REVALIDATE_HEADER),
   );

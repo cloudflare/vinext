@@ -326,7 +326,10 @@ export const results = { add: add(1, 2), quad: quad(3), timesFour: timesFour(5) 
           const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
           if (!resolved) return null;
           const file = resolved.id.replace(/\?.*$/, "");
-          return { id: `__CLOUDFLARE_MODULE__CompiledWasm__${file}__CLOUDFLARE_MODULE__`, external: true };
+          return {
+            id: `__CLOUDFLARE_MODULE__CompiledWasm__${file}__CLOUDFLARE_MODULE__`,
+            external: true,
+          };
         },
       },
     };

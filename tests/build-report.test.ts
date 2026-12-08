@@ -769,9 +769,7 @@ describe("formatBuildReport", () => {
       ],
     });
     expect(out.split("\n").slice(1, 4)).toEqual(["┌ ○ /", "├ ○ /about", "└ ○ /contact"]);
-    expect(formatBuildReport({ pages: [reportRow("/", { isStatic: true })] })).toContain(
-      "─ ○ /",
-    );
+    expect(formatBuildReport({ pages: [reportRow("/", { isStatic: true })] })).toContain("─ ○ /");
   });
 
   it("prints Next.js's symbols: edge and dynamic ƒ, ISR ○, and the Cache Components ones", () => {
@@ -910,7 +908,11 @@ describe("formatBuildReport", () => {
         ],
       ]),
     };
-    expect(formatBuildReport({ app: [row] }).split("\n").slice(0, 4)).toEqual([
+    expect(
+      formatBuildReport({ app: [row] })
+        .split("\n")
+        .slice(0, 4),
+    ).toEqual([
       "Route (app)       Revalidate  Expire",
       "─   /blog/[slug]          1m      1y",
       "  ├ ● /blog/a             1m      1y",

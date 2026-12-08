@@ -101,9 +101,13 @@ describe("unstable_cache with an invalid revalidate", () => {
 
   it("throws naming the callback", () => {
     expect(() =>
-      unstable_cache(async function readNow() {
-        return Date.now();
-      }, [], { revalidate: "1" as unknown as number }),
+      unstable_cache(
+        async function readNow() {
+          return Date.now();
+        },
+        [],
+        { revalidate: "1" as unknown as number },
+      ),
     ).toThrow(/Invalid revalidate value "1" on "unstable_cache readNow"/);
   });
 });

@@ -801,7 +801,11 @@ export class WorkersResponseStoreCacheHandler implements CacheHandler {
                 value?.kind === "APP_PAGE" || pageParts || shellPart
                   ? [
                       key,
-                      serializeReplay(value?.kind === "APP_PAGE", pageParts, shellPart !== undefined),
+                      serializeReplay(
+                        value?.kind === "APP_PAGE",
+                        pageParts,
+                        shellPart !== undefined,
+                      ),
                       invocation.serialized,
                     ]
                   : [key, invocation.serialized],

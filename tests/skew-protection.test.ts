@@ -22,7 +22,11 @@ import {
   type SkewProtectionApi,
   type SkewProtectionRequirements,
 } from "../packages/cloudflare/src/skew-protection.js";
-import { buildWranglerDeployArgs, deploy, parseDeployArgs } from "../packages/cloudflare/src/deploy.js";
+import {
+  buildWranglerDeployArgs,
+  deploy,
+  parseDeployArgs,
+} from "../packages/cloudflare/src/deploy.js";
 import { buildWranglerVersionUploadArgs } from "../packages/cloudflare/src/version-deploy.js";
 
 // Aligned with OpenNext's skew protection (@opennextjs/cloudflare,
@@ -435,7 +439,9 @@ describe("skew protection requirements", () => {
     }
     expect(message).toContain("--skew-protection is missing what it needs");
     expect(message).toContain("Set `deploymentId` in your Next.js config");
-    expect(message).toContain('Turn on Preview URLs (`"preview_urls": true` in your Wrangler config)');
+    expect(message).toContain(
+      'Turn on Preview URLs (`"preview_urls": true` in your Wrangler config)',
+    );
     expect(message).toContain("Set CLOUDFLARE_API_TOKEN");
     expect(message).toContain("Set CLOUDFLARE_ACCOUNT_ID");
   });

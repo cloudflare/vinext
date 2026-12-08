@@ -355,14 +355,20 @@ export function describeRouteTreeSegments(tree: PrefetchedRouteTree): RouteTreeS
     const ownChain =
       node.param === null ? chain : [{ name: node.name, type: node.param.type }, ...chain];
     if (node.param !== null) params.set(node.name, { name: node.name, type: node.param.type });
-    const leaf = node.name === PAGE_SEGMENT ? "page" : node.name === DEFAULT_SEGMENT ? "default" : null;
+    const leaf =
+      node.name === PAGE_SEGMENT ? "page" : node.name === DEFAULT_SEGMENT ? "default" : null;
     segments.push({ hints: node.prefetchHints, key, leaf, paramChain: ownChain });
     if (leaf === "page" && onChildrenBranch && page === null) page = key;
     if (leaf === null && onChildrenBranch) childrenBranch.push(key);
     let branchLeaf: string | null = leaf === null ? null : key;
     for (const [slotName, child] of Object.entries(node.slots ?? {})) {
       const childKey = appendSegmentRequestKeyPart(key, slotName, nodeKeyPart(child));
-      const childLeaf = visit(child, childKey, ownChain, onChildrenBranch && slotName === "children");
+      const childLeaf = visit(
+        child,
+        childKey,
+        ownChain,
+        onChildrenBranch && slotName === "children",
+      );
       if (slotName === "children") {
         branchLeaf ??= childLeaf;
       } else if (childLeaf !== null) {
@@ -378,7 +384,9 @@ export function describeRouteTreeSegments(tree: PrefetchedRouteTree): RouteTreeS
 }
 
 /** Every node of the tree by its request key, as `describeRouteTreeSegments` keys them. */
-export function listRouteTreeNodesByKey(tree: PrefetchedRouteTree): Map<string, PrefetchedRouteTree> {
+export function listRouteTreeNodesByKey(
+  tree: PrefetchedRouteTree,
+): Map<string, PrefetchedRouteTree> {
   const nodes = new Map<string, PrefetchedRouteTree>();
   const visit = (node: PrefetchedRouteTree, key: string, depth: number) => {
     if (depth > 256) return;
@@ -439,7 +447,9 @@ function formatParamValue(value: string | string[] | undefined): string {
 }
 
 function isSearchSegment(key: string): boolean {
-  return key === HEAD_SEGMENT_REQUEST_KEY || key.endsWith(`/${PAGE_SEGMENT}`) || key === PAGE_SEGMENT;
+  return (
+    key === HEAD_SEGMENT_REQUEST_KEY || key.endsWith(`/${PAGE_SEGMENT}`) || key === PAGE_SEGMENT
+  );
 }
 
 /**
@@ -627,7 +637,8 @@ export function placeAppElement(
       if (parsed.interceptionContext !== null || `route:${parsed.path}` !== routeId) return null;
       return described?.page ? { key: described.page, role: SEGMENT_PAGE_ROLE } : null;
     case "slot": {
-      const leaf = described?.bySlotId.get(id) ?? (parsed.name === "children" ? described?.page : undefined);
+      const leaf =
+        described?.bySlotId.get(id) ?? (parsed.name === "children" ? described?.page : undefined);
       return leaf === undefined || leaf === null ? null : { key: leaf, role: id };
     }
     case "route":
@@ -661,7 +672,9 @@ export type WriteElementsOptions = {
   cache?: SegmentCache;
 };
 
-function readPayloadRouteTree(payload: Readonly<Record<string, unknown>>): PrefetchedRouteTree | null {
+function readPayloadRouteTree(
+  payload: Readonly<Record<string, unknown>>,
+): PrefetchedRouteTree | null {
   const value = payload[APP_ROUTE_TREE_KEY];
   return typeof value === "object" && value !== null && "name" in value
     ? (value as PrefetchedRouteTree)

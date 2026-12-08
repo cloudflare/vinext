@@ -14,9 +14,7 @@ export const EMPTY_GENERATE_STATIC_PARAMS_MESSAGE =
   "Learn more: https://nextjs.org/docs/messages/empty-generate-static-params";
 
 /** The factory a page, layout or default module exports, when it has one. */
-export function readEmptyGenerateStaticParamsErrorFactory(
-  mod: unknown,
-): (() => Error) | undefined {
+export function readEmptyGenerateStaticParamsErrorFactory(mod: unknown): (() => Error) | undefined {
   if (!mod || typeof mod !== "object") return undefined;
   const factory = (mod as Record<string, unknown>)[EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT];
   return typeof factory === "function" ? (factory as () => Error) : undefined;

@@ -124,7 +124,9 @@ export function createExternalNextShimsRegistrySource(
       (specifier, index) => `import * as __vinext_shim_${index} from ${JSON.stringify(specifier)};`,
     ),
     `provideExternalNextShims(${JSON.stringify(environmentName)}, {`,
-    ...specifiers.map((specifier, index) => `  ${JSON.stringify(specifier)}: __vinext_shim_${index},`),
+    ...specifiers.map(
+      (specifier, index) => `  ${JSON.stringify(specifier)}: __vinext_shim_${index},`,
+    ),
     `});`,
     "",
   ].join("\n");

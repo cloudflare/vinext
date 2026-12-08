@@ -8,8 +8,8 @@ export default async function Page() {
     <main>
       <p>
         This is a blocking page. It is configured with <code>instant = false</code>, but it's
-        located under a layout with <code>{`instant = { prefetch: 'static' }`}</code>. Ideally,
-        we'd honor the static assertion and require that a static shell is produced.
+        located under a layout with <code>{`instant = { prefetch: 'static' }`}</code>. Ideally, we'd
+        honor the static assertion and require that a static shell is produced.
       </p>
     </main>
   );

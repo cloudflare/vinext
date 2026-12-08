@@ -898,7 +898,9 @@ describe("Script late App Router beforeInteractive records (#2566)", () => {
         "data-nscript": "beforeInteractive",
       },
     ]);
-    expect(html).toMatch(/<script\b[^>]*\bnonce="request-nonce"[^>]*data-vinext-before-interactive/);
+    expect(html).toMatch(
+      /<script\b[^>]*\bnonce="request-nonce"[^>]*data-vinext-before-interactive/,
+    );
     // Only the record renders: no parser-run `<script src>` tag in the body.
     expect(html).not.toMatch(/<script\b[^>]*\bsrc=/);
   });
@@ -1434,6 +1436,8 @@ describe("Pages Router script loader", () => {
         scriptNonce: "document-nonce",
         disableOptimizedLoading: false,
       }).head,
-    ).toBe('<script id="inline" nonce="document-nonce" data-nscript="beforeInteractive">a()</script>');
+    ).toBe(
+      '<script id="inline" nonce="document-nonce" data-nscript="beforeInteractive">a()</script>',
+    );
   });
 });

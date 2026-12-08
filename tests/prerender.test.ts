@@ -10,12 +10,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import fs from "node:fs";
-import {
-  createServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createBuilder } from "vite";
@@ -3046,9 +3041,8 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
   });
 
   it("names every missing root param", async () => {
-    const { createMissingRootParamsError } = await import(
-      "../packages/vinext/src/build/prerender.js"
-    );
+    const { createMissingRootParamsError } =
+      await import("../packages/vinext/src/build/prerender.js");
     expect(
       createMissingRootParamsError("/[lang]/[region]", ["lang", "region"], [{ lang: "en" }])
         ?.message,
@@ -3056,9 +3050,11 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
       "Required root params (lang, region) were not provided in generateStaticParams for /[lang]/[region], please provide at least one value for each.",
     );
     expect(
-      createMissingRootParamsError("/[lang]/[region]", ["lang", "region"], [
-        { lang: "en", region: "us" },
-      ]),
+      createMissingRootParamsError(
+        "/[lang]/[region]",
+        ["lang", "region"],
+        [{ lang: "en", region: "us" }],
+      ),
     ).toBeNull();
   });
 
@@ -4371,7 +4367,10 @@ describe("prerenderApp — per-segment prefetch output", () => {
     const result = await prerenderWithSegments({
       cacheComponents: false,
       segmentStatus: 200,
-      segmentBody: { entry: "rsc", segmentData: { "/_tree": b64("tree"), [PAGE_KEY]: b64("page") } },
+      segmentBody: {
+        entry: "rsc",
+        segmentData: { "/_tree": b64("tree"), [PAGE_KEY]: b64("page") },
+      },
     });
     try {
       expect(result.segmentRequests[0]!.body).toContain('"children":"home"');
@@ -4525,9 +4524,7 @@ describe("prerenderApp — per-segment prefetch output", () => {
 
   it("names segment files after the route's own output path", () => {
     expect(getSegmentOutputPath("/", "/_tree")).toBe("index.segments/_tree.segment.rsc");
-    expect(getSegmentOutputPath("/index", "/_tree")).toBe(
-      "index/index.segments/_tree.segment.rsc",
-    );
+    expect(getSegmentOutputPath("/index", "/_tree")).toBe("index/index.segments/_tree.segment.rsc");
     expect(getSegmentOutputPath("/acme/dashboard", "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__")).toBe(
       "acme/dashboard.segments/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__.segment.rsc",
     );
@@ -4570,7 +4567,10 @@ describe("prerenderApp — per-segment prefetch output", () => {
       cacheComponents: false,
       mode: "export",
       segmentStatus: 200,
-      segmentBody: { entry: "rsc", segmentData: { "/_tree": b64("tree"), [PAGE_KEY]: b64("page") } },
+      segmentBody: {
+        entry: "rsc",
+        segmentData: { "/_tree": b64("tree"), [PAGE_KEY]: b64("page") },
+      },
     });
     try {
       expect(result.read("__next._tree.txt")).toBe("tree");

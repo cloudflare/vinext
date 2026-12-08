@@ -35,10 +35,7 @@ import {
   workUnitAsyncStorage,
   type RequestStore,
 } from "vinext/shims/internal/work-unit-async-storage";
-import {
-  runInWorkStoreScope,
-  runWithWorkStoreRoute,
-} from "vinext/shims/internal/work-store-scope";
+import { runInWorkStoreScope, runWithWorkStoreRoute } from "vinext/shims/internal/work-store-scope";
 import { runStagesSettlingOutput, type StageStep } from "./app-runtime-prerender-stages.js";
 import type { AppSsrRenderResult } from "./app-page-stream.js";
 import type {
@@ -89,9 +86,7 @@ export function createDevStagedDocumentRender(
     abandonController: null,
     // Next.js's getSyncIOMode (app-render.tsx:5472-5479): sync IO ends a
     // static stage, so what it renders is a hole of the static shell.
-    syncIO: partialPrefetching
-      ? SyncIOMode.AllowedInDynamic
-      : SyncIOMode.AllowedInRuntimeOrDynamic,
+    syncIO: partialPrefetching ? SyncIOMode.AllowedInDynamic : SyncIOMode.AllowedInRuntimeOrDynamic,
     finalStage: null,
   });
   const cacheTasks = createStagedPrerenderCacheTasks();

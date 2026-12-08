@@ -139,7 +139,9 @@ describe("createNitroPrerenderAssetsPlugin", () => {
 
     await runPlugin(createNitroPrerenderAssetsPlugin(manifestDir));
     const assets = Reflect.get(globalThis, assetsSymbol) as Record<string, string>;
-    expect(Object.keys(assets)).not.toContain("prerendered-routes/index.segments/_full.segment.rsc");
+    expect(Object.keys(assets)).not.toContain(
+      "prerendered-routes/index.segments/_full.segment.rsc",
+    );
     expect(Object.keys(assets)).toContain("prerendered-routes/other.segments/_full.segment.rsc");
 
     const shells: Array<Record<string, string>> = [];
@@ -183,7 +185,9 @@ describe("createNitroPrerenderAssetsPlugin", () => {
 
     await runPlugin(createNitroPrerenderAssetsPlugin(manifestDir));
     const assets = Reflect.get(globalThis, assetsSymbol) as Record<string, string>;
-    expect(Object.keys(assets)).not.toContain("prerendered-routes/index.segments/_full.segment.rsc");
+    expect(Object.keys(assets)).not.toContain(
+      "prerendered-routes/index.segments/_full.segment.rsc",
+    );
     expect(Object.keys(assets)).toContain("prerendered-routes/index.segments/_tree.segment.rsc");
 
     const pages: Array<{ key: string; segments: Record<string, string> | null }> = [];
@@ -222,13 +226,10 @@ describe("seeding from the inlined output", () => {
       "vinext-prerender.json": Buffer.from("{}").toString("base64"),
     });
     const sources: Array<string | PrerenderFiles> = [];
-    const entry = withNitroPrerenderSeed(
-      { fetch: () => new Response("ok") },
-      async (source) => {
-        sources.push(source);
-        return 0;
-      },
-    );
+    const entry = withNitroPrerenderSeed({ fetch: () => new Response("ok") }, async (source) => {
+      sources.push(source);
+      return 0;
+    });
 
     await entry.fetch(new Request("https://example.com/"));
     await entry.fetch(new Request("https://example.com/"));

@@ -134,7 +134,10 @@ describe("Pages Router on Nitro: build-time prerender", () => {
   let app: BuiltApp | undefined;
 
   beforeAll(async () => {
-    const page = (file: string, revalidate?: number) => `export async function getStaticProps({ revalidateReason }) {
+    const page = (
+      file: string,
+      revalidate?: number,
+    ) => `export async function getStaticProps({ revalidateReason }) {
   console.log("revalidate-reason/pages/${file} revalidateReason:", revalidateReason);
   return { props: { reason: revalidateReason }${revalidate ? `, revalidate: ${revalidate}` : ""} };
 }

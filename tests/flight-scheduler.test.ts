@@ -9,11 +9,10 @@ import {
 import {
   FLIGHT_SCHEDULER_PATCHED_BUILDS_KEY,
   FlightWorkQueue,
-  runWithFlightWorkQueue,
+  runWithFlightWorkQueue,isFlightSchedulerPatched
 } from "../packages/vinext/src/shims/internal/flight-scheduler.js";
 import { runStagesSettlingOutput } from "../packages/vinext/src/server/app-runtime-prerender-stages.js";
 import { createStagedNavigationRender } from "../packages/vinext/src/server/app-page-render.js";
-import { isFlightSchedulerPatched } from "../packages/vinext/src/shims/internal/flight-scheduler.js";
 import { RenderStage } from "../packages/vinext/src/shims/internal/staged-rendering.js";
 import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
@@ -32,7 +31,8 @@ const FAKE_FLIGHT_BUILD = [
   "exports.pingTask = pingTask; exports.enqueueFlush = enqueueFlush; exports.userTimer = userTimer;",
 ].join("\n");
 
-const FAKE_ID = "/x/node_modules/react-server-dom-webpack/cjs/react-server-dom-webpack-server.edge.production.js";
+const FAKE_ID =
+  "/x/node_modules/react-server-dom-webpack/cjs/react-server-dom-webpack-server.edge.production.js";
 
 const vinextRequire = createRequire(path.resolve("packages/vinext/package.json"));
 
@@ -45,7 +45,10 @@ function vendoredFlightBuildPath(runtime: "edge" | "node", flavor: "production" 
   return path.join(vendor, `react-server-dom-webpack-server.${runtime}.${flavor}.js`);
 }
 
-function evaluateCommonJs(code: string, requireMap: Record<string, unknown>): Record<string, unknown> {
+function evaluateCommonJs(
+  code: string,
+  requireMap: Record<string, unknown>,
+): Record<string, unknown> {
   const module = { exports: {} as Record<string, unknown> };
   const require = (id: string) => {
     if (!(id in requireMap)) throw new Error(`Unexpected require("${id}")`);
@@ -64,8 +67,7 @@ type FlightEdgeBuild = {
  * on React's react-server builds, as the RSC environment loads it.
  */
 function loadRewrittenFlightEdgeBuild(): FlightEdgeBuild {
-  const packageDir = (name: string) =>
-    path.dirname(vinextRequire.resolve(`${name}/package.json`));
+  const packageDir = (name: string) => path.dirname(vinextRequire.resolve(`${name}/package.json`));
   const load = (file: string, requireMap: Record<string, unknown>) =>
     evaluateCommonJs(readFileSync(file, "utf8"), requireMap);
   const react = load(path.join(packageDir("react"), "cjs/react.react-server.production.js"), {});
@@ -118,13 +120,18 @@ describe("rewriteFlightServerScheduling", () => {
   });
 
   it("fails loudly when a scheduling site isn't found", () => {
-    const withoutFlush = FAKE_FLIGHT_BUILD.replace("function enqueueFlush(", "function enqueueFlushX(");
+    const withoutFlush = FAKE_FLIGHT_BUILD.replace(
+      "function enqueueFlush(",
+      "function enqueueFlushX(",
+    );
     expect(() => rewriteFlightServerScheduling(withoutFlush, FAKE_ID)).toThrow(/enqueueFlush/);
     const twoTimers = FAKE_FLIGHT_BUILD.replace(
       "flushCompletedChunks(e)},0))}",
       "flushCompletedChunks(e)},0),setTimeout(function(){},0))}",
     );
-    expect(() => rewriteFlightServerScheduling(twoTimers, FAKE_ID)).toThrow(/vinext:flight-scheduler/);
+    expect(() => rewriteFlightServerScheduling(twoTimers, FAKE_ID)).toThrow(
+      /vinext:flight-scheduler/,
+    );
   });
 
   it("rewrites every published Flight server build once per site", () => {
@@ -132,7 +139,9 @@ describe("rewriteFlightServerScheduling", () => {
       for (const flavor of ["production", "development"] as const) {
         const id = vendoredFlightBuildPath(runtime, flavor);
         const code = rewriteFlightServerScheduling(readFileSync(id, "utf8"), id)!;
-        expect(code.match(/__vinext_scheduleFlightWork\((?:setTimeout|setImmediate),/g)).toHaveLength(2);
+        expect(
+          code.match(/__vinext_scheduleFlightWork\((?:setTimeout|setImmediate),/g),
+        ).toHaveLength(2);
         // Still valid JavaScript.
         expect(() => new Function("exports", "require", "module", code)).not.toThrow();
       }
@@ -143,7 +152,13 @@ describe("rewriteFlightServerScheduling", () => {
     const log: string[] = [];
     const flight = evaluate(rewriteFlightServerScheduling(FAKE_FLIGHT_BUILD, FAKE_ID)!, log);
     expect(typeof g[PATCHED_KEY]).toBe("number");
-    const request = () => ({ pingedTasks: [], type: 20, status: 0, destination: {}, flushScheduled: false });
+    const request = () => ({
+      pingedTasks: [],
+      type: 20,
+      status: 0,
+      destination: {},
+      flushScheduled: false,
+    });
 
     flight.pingTask(request(), {});
     expect(log).toEqual([]);
@@ -195,7 +210,11 @@ describe("FlightWorkQueue", () => {
     const queue = new FlightWorkQueue();
     let seen: string | undefined;
     als.run("render", () =>
-      queue.add((cb: () => void) => setTimeout(cb, 0), () => (seen = als.getStore()), []),
+      queue.add(
+        (cb: () => void) => setTimeout(cb, 0),
+        () => (seen = als.getStore()),
+        [],
+      ),
     );
     await queue.drain();
     expect(seen).toBe("render");
@@ -217,15 +236,23 @@ describe("runStagesSettlingOutput with a rewritten Flight build", () => {
         {
           run: () => {
             // A render whose work pings again, then flushes; and a user timer.
-            hook(setTimeout, () => {
-              log.push("work 1");
-              void Promise.resolve().then(() =>
-                hook(setTimeout, () => {
-                  log.push("work 2");
-                  hook(setTimeout, () => log.push("flush"), 0);
-                }, 0),
-              );
-            }, 0);
+            hook(
+              setTimeout,
+              () => {
+                log.push("work 1");
+                void Promise.resolve().then(() =>
+                  hook(
+                    setTimeout,
+                    () => {
+                      log.push("work 2");
+                      hook(setTimeout, () => log.push("flush"), 0);
+                    },
+                    0,
+                  ),
+                );
+              },
+              0,
+            );
             setTimeout(() => log.push("user"), 0);
           },
         },

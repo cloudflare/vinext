@@ -96,7 +96,12 @@ export function createNavigationStateTree(options: {
     cache,
     now,
   );
-  if (route === null || route.status !== "fulfilled" || route.tree === null || route.segments === null) {
+  if (
+    route === null ||
+    route.status !== "fulfilled" ||
+    route.tree === null ||
+    route.segments === null
+  ) {
     return { header: encodeStateTree(UNKNOWN_TARGET_STATE_TREE), holdsSegments: false };
   }
   const params = resolveRouteTreeParams(route.tree, url.pathname);

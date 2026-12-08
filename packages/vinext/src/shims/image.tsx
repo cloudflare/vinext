@@ -492,13 +492,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   // Each entry points to /_next/image with the appropriate width.
   const optimizedAttributes =
     (fill || imgWidth) && !skipOptimization
-      ? generateImageAttributes(
-          defaultLoader,
-          src,
-          fill ? undefined : imgWidth,
-          imgQuality,
-          sizes,
-        )
+      ? generateImageAttributes(defaultLoader, src, fill ? undefined : imgWidth, imgQuality, sizes)
       : undefined;
   const srcSet = optimizedAttributes
     ? optimizedAttributes.srcSet

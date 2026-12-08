@@ -35,7 +35,9 @@ describe("console.error in the dev overlay (#2705)", () => {
     expect(message).toContain("didn't match the client properties");
     expect(message).toContain('+   aria-label="light"');
     expect(message).toContain('-   aria-label="auto"');
-    expect(formatConsoleArgs(["%c styled", "color: red", 1, { a: "b" }])).toBe('[ styled 1 {a: "b"}');
+    expect(formatConsoleArgs(["%c styled", "color: red", 1, { a: "b" }])).toBe(
+      '[ styled 1 {a: "b"}',
+    );
   });
 
   it("separates the entries of a logged object", () => {

@@ -3672,7 +3672,10 @@ function resolveInterceptBranchChildren(
   page: string,
   matcher: ValidFileMatcher,
 ): InterceptBranchChildren[] {
-  const directories = path.relative(slotRootDir, path.dirname(page)).split(path.sep).filter(Boolean);
+  const directories = path
+    .relative(slotRootDir, path.dirname(page))
+    .split(path.sep)
+    .filter(Boolean);
   const branchChildren: InterceptBranchChildren[] = [];
   for (const [depth, directory] of directories.entries()) {
     if (!directory.startsWith("@")) continue;

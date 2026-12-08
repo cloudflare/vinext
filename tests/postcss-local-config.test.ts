@@ -31,7 +31,10 @@ plugin.postcss = true;
 module.exports = plugin;
 `,
     );
-    write("postcss.config.cjs", `module.exports = { plugins: [require("./postcss-plugin.cjs")] };\n`);
+    write(
+      "postcss.config.cjs",
+      `module.exports = { plugins: [require("./postcss-plugin.cjs")] };\n`,
+    );
     write(
       "styles/postcss-plugin.js",
       `const plugin = (opts = {}) => ({
@@ -60,12 +63,22 @@ module.exports = plugin;
     write("styles/plain.css", `.text {\n  color: red;\n}\n`);
 
     const config = await resolveConfig(
-      { root, configFile: false, logLevel: "silent", css: { postcss: createLocalPostcssConfig(root) } },
+      {
+        root,
+        configFile: false,
+        logLevel: "silent",
+        css: { postcss: createLocalPostcssConfig(root) },
+      },
       "build",
     );
     const cssOf = async (file: string) =>
-      (await preprocessCSS(fs.readFileSync(path.join(root, file), "utf8"), path.join(root, file), config))
-        .code;
+      (
+        await preprocessCSS(
+          fs.readFileSync(path.join(root, file), "utf8"),
+          path.join(root, file),
+          config,
+        )
+      ).code;
 
     expect(await cssOf("styles/dir1/style.module.css")).toMatch(/color:\s*blue/);
     expect(await cssOf("styles/dir2/style.module.css")).toMatch(/color:\s*purple/);

@@ -1885,7 +1885,10 @@ export default { plugins: [vinext({ cache: { data: customData() }, prerender: tr
     // fixture installs) and nothing else, so init must reach Wrangler the way
     // it does in a real project: through the plugin.
     const vitePluginDir = fs.realpathSync(
-      path.resolve(import.meta.dirname, "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin"),
+      path.resolve(
+        import.meta.dirname,
+        "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin",
+      ),
     );
     const { experimental_readRawConfig: readRawConfig } = createRequire(
       path.join(vitePluginDir, "package.json"),
@@ -1895,7 +1898,11 @@ export default { plugins: [vinext({ cache: { data: customData() }, prerender: tr
 
     function installWrangler(dir: string): void {
       fs.mkdirSync(path.join(dir, "node_modules", "@cloudflare"), { recursive: true });
-      fs.symlinkSync(vitePluginDir, path.join(dir, "node_modules", "@cloudflare", "vite-plugin"), "dir");
+      fs.symlinkSync(
+        vitePluginDir,
+        path.join(dir, "node_modules", "@cloudflare", "vite-plugin"),
+        "dir",
+      );
     }
 
     const existingToml = `# Deployed by the docs team
@@ -1922,7 +1929,9 @@ name = "existing-staging"
       expect(result.generatedPlatformFiles).toContain("wrangler.toml");
       const toml = readFile(tmpDir, "wrangler.toml");
       // Append-only: the original lines stay verbatim, comment included.
-      expect(toml).toMatch(/^# Deployed by the docs team\nmain = "vinext\/server\/fetch-handler"\n/);
+      expect(toml).toMatch(
+        /^# Deployed by the docs team\nmain = "vinext\/server\/fetch-handler"\n/,
+      );
       expect(toml).toContain(existingToml.slice(existingToml.indexOf("name =")));
       const { rawConfig } = readRawConfig({ config: path.join(tmpDir, "wrangler.toml") });
       expect(JSON.parse(JSON.stringify(rawConfig))).toEqual({

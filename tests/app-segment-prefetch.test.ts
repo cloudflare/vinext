@@ -75,11 +75,10 @@ describe("serveAppPageSegmentPrefetch", () => {
         },
       },
     }));
-    const response = await serveAppPageSegmentPrefetch(
-      pageOptions({ isrGet }),
-      "/blog/$d$slug",
-      { isDraftMode: false, renderPage: vi.fn() },
-    );
+    const response = await serveAppPageSegmentPrefetch(pageOptions({ isrGet }), "/blog/$d$slug", {
+      isDraftMode: false,
+      renderPage: vi.fn(),
+    });
     expect(isrGet).toHaveBeenCalledWith("app:rsc:/blog/hello");
     expect(response?.status).toBe(200);
     expect(response?.headers.get("x-nextjs-postponed")).toBe("2");

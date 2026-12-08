@@ -6,7 +6,10 @@
 import type { ViteBuilder } from "vite";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { BuildLifecycleContext } from "../packages/vinext/src/build/lifecycle.js";
-import type { PagesBuildInfo, PagesPageExports } from "../packages/vinext/src/server/pages-build-info.js";
+import type {
+  PagesBuildInfo,
+  PagesPageExports,
+} from "../packages/vinext/src/server/pages-build-info.js";
 import {
   assertPagesBuildInfoValid,
   SERVER_PROPS_EXPORT_ERROR,
@@ -80,17 +83,14 @@ describe("assertPagesBuildInfoValid", () => {
     [{ getInitialProps: true, getStaticProps: true }, SSG_GET_INITIAL_PROPS_CONFLICT],
     [{ getInitialProps: true, getServerSideProps: true }, SERVER_PROPS_GET_INIT_PROPS_CONFLICT],
     [{ getStaticProps: true, getServerSideProps: true }, SERVER_PROPS_SSG_CONFLICT],
-  ])(
-    "logs the conflict and fails collecting the page's data (%o)",
-    (exports, conflict) => {
-      const error = vi.spyOn(console, "error").mockImplementation(() => {});
-      expect(() => assertPagesBuildInfoValid(info({ "/": {}, "/posts/:id": exports }))).toThrow(
-        new Error("Failed to collect page data for /posts/[id]"),
-      );
-      expect(error).toHaveBeenCalledTimes(1);
-      expect(error.mock.calls[0]?.[0]).toEqual(new Error(conflict));
-    },
-  );
+  ])("logs the conflict and fails collecting the page's data (%o)", (exports, conflict) => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(() => assertPagesBuildInfoValid(info({ "/": {}, "/posts/:id": exports }))).toThrow(
+      new Error("Failed to collect page data for /posts/[id]"),
+    );
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0]?.[0]).toEqual(new Error(conflict));
+  });
 
   it("checks getInitialProps with getStaticProps before the 404 rule", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});

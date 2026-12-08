@@ -188,12 +188,15 @@ describe("attemptsStaticRequestFirst", () => {
   });
 
   it("goes straight to a runtime prefetch when only the shell is static", async () => {
-    const { attemptsStaticRequestFirst, resolveAutoAppRoutePrefetch, resolvePartialAppRoutePrefetch } =
-      await loadFor(SHOULD_ATTEMPT_STATIC_SHELL);
+    const {
+      attemptsStaticRequestFirst,
+      resolveAutoAppRoutePrefetch,
+      resolvePartialAppRoutePrefetch,
+    } = await loadFor(SHOULD_ATTEMPT_STATIC_SHELL);
     expect(attemptsStaticRequestFirst(resolveAutoAppRoutePrefetch("/posts"))).toBe(true);
-    expect(attemptsStaticRequestFirst(resolvePartialAppRoutePrefetch("/posts", null, "prefetch")!)).toBe(
-      false,
-    );
+    expect(
+      attemptsStaticRequestFirst(resolvePartialAppRoutePrefetch("/posts", null, "prefetch")!),
+    ).toBe(false);
   });
 
   it("sends the App Shell of a tree without ShouldAttemptStaticShell at runtime", async () => {

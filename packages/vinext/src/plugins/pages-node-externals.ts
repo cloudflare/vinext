@@ -400,10 +400,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         }
 
         const packageName = packageNameFromSpecifier(id);
-        if (
-          !packageName ||
-          !isPagesExternalCandidate(packageName, options.getBundledPackages())
-        ) {
+        if (!packageName || !isPagesExternalCandidate(packageName, options.getBundledPackages())) {
           return null;
         }
 

@@ -598,7 +598,10 @@ describe("MemoryCacheHandler tag invalidation durability", () => {
     expect((await handler.get(other))?.value).toMatchObject({
       html: markAppPprDynamicFallbackShellHtml("<p>new shell</p>"),
     });
-    await handler.set(other, buildAppPageCacheValue("<p>page</p>"), { revalidate: false, tags: [] });
+    await handler.set(other, buildAppPageCacheValue("<p>page</p>"), {
+      revalidate: false,
+      tags: [],
+    });
     expect((await handler.get(other))?.value).toMatchObject({ html: "<p>page</p>" });
   });
 

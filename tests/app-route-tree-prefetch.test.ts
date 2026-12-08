@@ -505,7 +505,9 @@ describe("route tree prefetch skeleton", () => {
     };
     const text = await (await createRouteTreePrefetchResponse(route, { skeleton })).text();
     const newline = text.indexOf("\n");
-    expect(JSON.parse(text.slice(text.indexOf(":") + 1, newline)).tree.slots).toHaveProperty("children");
+    expect(JSON.parse(text.slice(text.indexOf(":") + 1, newline)).tree.slots).toHaveProperty(
+      "children",
+    );
     expect(text.slice(newline + 1)).toBe('0:{"rsc":{}}\n');
 
     const without = await (await createRouteTreePrefetchResponse(route)).text();
@@ -555,7 +557,10 @@ describe("route tree segment config hints", () => {
     expect(inner.prefetchHints & PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE).toBe(0);
     // `instant = false` alone doesn't disable prefetching.
     const instantOnly = await createRouteTreePrefetch(
-      { ...passthroughRoute, layouts: [smallModule, { default() {}, instant: false }, smallModule] },
+      {
+        ...passthroughRoute,
+        layouts: [smallModule, { default() {}, instant: false }, smallModule],
+      },
       { measuredSizes: measuredSizes([1, 1, 1]) },
     );
     expect(instantOnly.slots!.children.prefetchHints & PREFETCH_HINT_PREFETCH_DISABLED).toBe(0);
@@ -670,11 +675,9 @@ describe("createRouteTreePrefetchFromSegmentSizes", () => {
   });
 
   it("sets no inlining bit with inlining off", async () => {
-    const tree = await createRouteTreePrefetchFromSegmentSizes(
-      route,
-      new Map([["/_index", 1]]),
-      { prefetchInlining: false },
-    );
+    const tree = await createRouteTreePrefetchFromSegmentSizes(route, new Map([["/_index", 1]]), {
+      prefetchInlining: false,
+    });
     expect(tree.prefetchHints).toBe(0);
   });
 });

@@ -32,7 +32,10 @@ describe("resolveProjectWranglerPath", () => {
   });
 
   it("resolves the project's own Wrangler first", () => {
-    writePackage(path.join(root, "node_modules", "wrangler"), { name: "wrangler", main: "index.js" });
+    writePackage(path.join(root, "node_modules", "wrangler"), {
+      name: "wrangler",
+      main: "index.js",
+    });
 
     expect(resolveProjectWranglerPath(root)).toBe(
       path.join(root, "node_modules", "wrangler", "index.js"),
@@ -51,7 +54,11 @@ describe("resolveProjectWranglerPath", () => {
     const pluginDir = path.join(storeModules, "@cloudflare", "vite-plugin");
     writePackage(
       pluginDir,
-      { name: "@cloudflare/vite-plugin", type: "module", exports: { ".": { import: "./index.js" } } },
+      {
+        name: "@cloudflare/vite-plugin",
+        type: "module",
+        exports: { ".": { import: "./index.js" } },
+      },
       "index.js",
     );
     writePackage(path.join(storeModules, "wrangler"), { name: "wrangler", main: "index.js" });

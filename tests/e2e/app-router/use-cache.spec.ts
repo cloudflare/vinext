@@ -480,7 +480,9 @@ test.describe('"use cache: private"', () => {
     request,
   }) => {
     const fetchValue = async () => {
-      const response = await request.get(`${BASE}/use-cache-private-route-handler?id=cross-request`);
+      const response = await request.get(
+        `${BASE}/use-cache-private-route-handler?id=cross-request`,
+      );
       expect(response.status()).toBe(200);
       return (await response.json()).concurrentA as string;
     };

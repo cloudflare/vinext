@@ -1732,8 +1732,7 @@ export async function prerenderPages({
       (!hasCustom404 && !hasErrorPage) ||
       (customAppFile === null && (customErrorFile === null || hasCustom404)) ||
       (await pagesClassificationInfo().then(
-        (info) =>
-          !info.customAppGetInitialProps && (!info.nonStaticErrorPage || hasCustom404),
+        (info) => !info.customAppGetInitialProps && (!info.nonStaticErrorPage || hasCustom404),
       ));
     for (const locale of config.i18n?.locales ?? [undefined]) {
       if (!hasCustom404 && !hasErrorPage) break;
@@ -2669,7 +2668,9 @@ export async function prerenderApp({
             });
           }
           const requestCacheLife = readPrerenderCacheLifeHeader(response.headers);
-          const routeCacheControl = response.headers.get(VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER);
+          const routeCacheControl = response.headers.get(
+            VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,
+          );
           // Without the side channel, the handler's prerender didn't answer
           // (routing or a redirect did), so nothing is stored for the path.
           if (requestCacheLife?.revalidate === 0 || routeCacheControl === null) {
@@ -3051,7 +3052,12 @@ export async function prerenderApp({
           if (htmlRender.html === null || isFallback || htmlRender.isSpecialError) {
             const postponedShell = await renderPostponedShell();
             if (blockingShellError !== null) {
-              return { route: routePattern, status: "error", error: blockingShellError, fatal: true };
+              return {
+                route: routePattern,
+                status: "error",
+                error: blockingShellError,
+                fatal: true,
+              };
             }
             return {
               route: routePattern,
@@ -3449,9 +3455,7 @@ type PrerenderSegmentDataResponse =
   | { entry: "rsc"; segmentData: Record<string, string> };
 
 function isBase64Record(value: unknown): value is Record<string, string> {
-  return (
-    isUnknownRecord(value) && Object.values(value).every((item) => typeof item === "string")
-  );
+  return isUnknownRecord(value) && Object.values(value).every((item) => typeof item === "string");
 }
 
 function parsePrerenderSegmentDataResponse(value: unknown): PrerenderSegmentDataResponse {
@@ -3474,7 +3478,9 @@ function parsePrerenderSegmentDataResponse(value: unknown): PrerenderSegmentData
       value: {
         rscData: value.value.rscData,
         segmentData: value.value.segmentData,
-        ...(isUnknownRecord(headers) ? { headers: headers as Record<string, string | string[]> } : {}),
+        ...(isUnknownRecord(headers)
+          ? { headers: headers as Record<string, string | string[]> }
+          : {}),
       },
       cacheControl: {
         revalidate: value.cacheControl.revalidate,

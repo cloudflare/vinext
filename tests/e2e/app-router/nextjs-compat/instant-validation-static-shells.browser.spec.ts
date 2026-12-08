@@ -43,7 +43,10 @@ test.describe("instant validation - opting out of static shells", () => {
   });
 
   for (const [name, route] of [
-    ["does not require a static shell if a root layouts is configured as blocking", "/blocking-root-layout"],
+    [
+      "does not require a static shell if a root layouts is configured as blocking",
+      "/blocking-root-layout",
+    ],
     ["does not require a static shell if a layout is configured as blocking", "/blocking-layout"],
     ["does not require a static shell if a page is configured as blocking", "/blocking-page"],
   ] as const) {

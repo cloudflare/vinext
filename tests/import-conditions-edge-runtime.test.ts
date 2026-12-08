@@ -255,9 +255,7 @@ export function GET() { return Response.json({ conditions }); }
           timeout: 15_000,
         })
         .toEqual(NODE_SERVER);
-      expect((await (await fetch(`${baseUrl}/edge-route`)).json()).conditions).toEqual(
-        EDGE_SERVER,
-      );
+      expect((await (await fetch(`${baseUrl}/edge-route`)).json()).conditions).toEqual(EDGE_SERVER);
     } finally {
       await server.close();
     }

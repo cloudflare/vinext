@@ -88,8 +88,7 @@ export function writeCommittedRouteTreeToHistory(options: {
   const { closedParamNames } = readCommittedMetadata(options.elements);
   // Without the payload's metadata the tree keeps the bits it was stamped
   // with (the server's `/_tree` applies the same helper).
-  const hinted =
-    closedParamNames === null ? tree : applyClosedParamHints(tree, closedParamNames);
+  const hinted = closedParamNames === null ? tree : applyClosedParamHints(tree, closedParamNames);
   const search = new URL(options.href, window.location.href).search;
   options.replaceState({
     ...base,

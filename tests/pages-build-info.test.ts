@@ -167,8 +167,7 @@ describe("resolvePagesBuildInfo", () => {
         appComponent: null,
         customErrorModule: { default: OwnError },
         pageRoutes: [],
-      })
-        .nonStaticErrorPage,
+      }).nonStaticErrorPage,
     ).toBe(true);
     expect(
       resolvePagesBuildInfo({
@@ -183,16 +182,14 @@ describe("resolvePagesBuildInfo", () => {
         appComponent: null,
         customErrorModule: { default: ErrorComponent },
         pageRoutes: [],
-      })
-        .nonStaticErrorPage,
+      }).nonStaticErrorPage,
     ).toBe(false);
     expect(
       resolvePagesBuildInfo({
         appComponent: null,
         customErrorModule: { default: Page },
         pageRoutes: [],
-      })
-        .nonStaticErrorPage,
+      }).nonStaticErrorPage,
     ).toBe(false);
   });
 });
@@ -205,7 +202,11 @@ describe("parsePagesBuildInfo", () => {
       getStaticPaths: false,
       getServerSideProps: false,
     };
-    const info = { customAppGetInitialProps: true, nonStaticErrorPage: false, pages: { "/": page } };
+    const info = {
+      customAppGetInitialProps: true,
+      nonStaticErrorPage: false,
+      pages: { "/": page },
+    };
     expect(parsePagesBuildInfo(info)).toEqual(info);
     expect(parsePagesBuildInfo({ customAppGetInitialProps: true })).toBeNull();
     expect(parsePagesBuildInfo({ ...info, nonStaticErrorPage: "false" })).toBeNull();
@@ -291,12 +292,14 @@ describe("pages, an _app and an _error imported through a tsconfig path alias", 
         },
       });
       const pages = pagesBuildInfo?.pages ?? {};
-      expect(classifyPagesRouteFromBuild(file("aliased-ssg.tsx"), pages["/aliased-ssg"])).toEqual(
-        { hasStaticProps: true, type: "static" },
-      );
-      expect(classifyPagesRouteFromBuild(file("aliased-ssr.tsx"), pages["/aliased-ssr"])).toEqual(
-        { hasServerSideProps: true, type: "ssr" },
-      );
+      expect(classifyPagesRouteFromBuild(file("aliased-ssg.tsx"), pages["/aliased-ssg"])).toEqual({
+        hasStaticProps: true,
+        type: "static",
+      });
+      expect(classifyPagesRouteFromBuild(file("aliased-ssr.tsx"), pages["/aliased-ssr"])).toEqual({
+        hasServerSideProps: true,
+        type: "ssr",
+      });
 
       // The report then lists every page without getStaticProps dynamic, keeps
       // the aliased getStaticProps page SSG, and prints Next.js's opt-out
@@ -376,7 +379,10 @@ describe("classifyPagesRouteFromBuild", () => {
       type: "static",
     });
     expect(
-      classifyPagesRouteFromBuild("/project/pages/api/items.ts", exportsOf({ getStaticProps: true })),
+      classifyPagesRouteFromBuild(
+        "/project/pages/api/items.ts",
+        exportsOf({ getStaticProps: true }),
+      ),
     ).toEqual({ type: "api" });
   });
 });
@@ -498,7 +504,11 @@ describe("prerenderPages and getInitialProps", () => {
   it("leaves the 404 page out when a non-static _error renders it", async () => {
     const { requested } = await prerenderWith({
       files: { "_error.tsx": PAGE, "index.tsx": PAGE },
-      buildInfo: { customAppGetInitialProps: false, nonStaticErrorPage: true, pages: { "/": none } },
+      buildInfo: {
+        customAppGetInitialProps: false,
+        nonStaticErrorPage: true,
+        pages: { "/": none },
+      },
       mode: "default",
     });
     expect(requested).toEqual(["/"]);

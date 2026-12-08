@@ -16,8 +16,8 @@ import {
   aliasDepLabel,
   customDataValue,
   consumedValue,
-} from './file.test-file'
-import { viaCallback, viaCallbackOptions, assetUrl } from './callback.callback-test'
+} from "./file.test-file";
+import { viaCallback, viaCallbackOptions, assetUrl } from "./callback.callback-test";
 
 export default function Page() {
   return (
@@ -43,5 +43,5 @@ export default function Page() {
       <p id="via-callback-options">{viaCallbackOptions}</p>
       <p id="asset-url">{assetUrl}</p>
     </div>
-  )
+  );
 }

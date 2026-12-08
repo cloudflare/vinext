@@ -14,14 +14,7 @@ export default function Images({ mode }: { mode: string }) {
         : { loading: mode === "eager" ? ("eager" as const) : ("lazy" as const) };
   return (
     <div id="images" data-hydrated={hydrated}>
-      <Image
-        id="hero"
-        src="/lcp-image.jpg"
-        alt="Hero"
-        width={600}
-        height={600}
-        {...heroProps}
-      />
+      <Image id="hero" src="/lcp-image.jpg" alt="Hero" width={600} height={600} {...heroProps} />
       <div style={{ height: "300vh" }} />
       <Image
         id="duplicate"

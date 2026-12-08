@@ -1897,7 +1897,9 @@ describe("Cloudflare CDN warmup", () => {
         strict: true,
         targetUrl: "https://app.example.com",
       }),
-    ).rejects.toThrow(/X-Vinext-Build-Id does not match build build-a \(received missing\)|Vary is missing/);
+    ).rejects.toThrow(
+      /X-Vinext-Build-Id does not match build build-a \(received missing\)|Vary is missing/,
+    );
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 

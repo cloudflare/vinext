@@ -309,7 +309,7 @@ const TURBOPACK_POSTCSS_CONFIG_FILES = [
  * (a `package.json` with a `postcss` key counts too).
  */
 function findPostcssConfig(directory: string): string | null {
-  for (let dir = directory; ; ) {
+  for (let dir = directory; ;) {
     for (const name of TURBOPACK_POSTCSS_CONFIG_FILES) {
       const candidate = path.join(dir, name);
       if (fs.existsSync(candidate)) return candidate;
@@ -373,7 +373,9 @@ async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[]> 
         factory = (factory as { default: unknown }).default;
       }
       if (typeof factory !== "function") {
-        throw new Error(`[vinext] PostCSS plugin ${String(plugin)} in ${configPath} is not a function`);
+        throw new Error(
+          `[vinext] PostCSS plugin ${String(plugin)} in ${configPath} is not a function`,
+        );
       }
       return factory(options);
     }),

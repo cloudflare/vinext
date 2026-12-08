@@ -116,9 +116,9 @@ describe("Cloudflare Response Store Worker", () => {
       );
       const entry = await createResponseStoreDataCacheAdapter().get(shellKey);
       expect(entry?.value).toMatchObject({ kind: "APP_PAGE", html: "<html>shell</html>" });
-      expect(
-        new TextDecoder().decode((entry?.value as { rscData: ArrayBuffer }).rscData),
-      ).toBe("shell-rsc");
+      expect(new TextDecoder().decode((entry?.value as { rscData: ArrayBuffer }).rscData)).toBe(
+        "shell-rsc",
+      );
     });
 
     it.each([
@@ -2578,7 +2578,11 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     const etag = generateETag("page");
 
     const missContext = context();
-    const miss = await handler.fetch(new Request("https://example.com/a"), {} as never, missContext);
+    const miss = await handler.fetch(
+      new Request("https://example.com/a"),
+      {} as never,
+      missContext,
+    );
     expect(miss.headers.get("X-Vinext-Cache")).toBe("MISS");
     expect(miss.headers.get("ETag")).toBe(etag);
     expect(await miss.text()).toBe("page");
@@ -2709,7 +2713,9 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
             await completed.arrayBuffer();
             captureResponseStoreFailedRender();
             return new Response(body || null, {
-              headers: { "Cache-Control": "private, no-cache, no-store, max-age=0, must-revalidate" },
+              headers: {
+                "Cache-Control": "private, no-cache, no-store, max-age=0, must-revalidate",
+              },
               status: 500,
             });
           }) ?? response

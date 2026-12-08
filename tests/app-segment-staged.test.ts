@@ -49,7 +49,7 @@ function stagePayload(): AppElements {
 describe("readStageBytes", () => {
   // Ported from Next.js's bufferPrefetchResponseBody (segment-cache/cache.ts:3732).
   it("returns the first bytes as one chunk, cut inside a chunk", async () => {
-    const bytes = await readStageBytes(streamOf("0:{\"a\"", ":1}\n1:dynamic"), 9);
+    const bytes = await readStageBytes(streamOf('0:{"a"', ":1}\n1:dynamic"), 9);
     expect(new TextDecoder().decode(bytes)).toBe('0:{"a":1}');
   });
 
@@ -126,19 +126,22 @@ describe("writeStaticStageIntoSegmentCache", () => {
         }),
       ),
     ).toBe(false);
-    expect(
-      await writeStaticStageIntoSegmentCache(base({ body: streamOf("0:sta"), cache })),
-    ).toBe(false);
+    expect(await writeStaticStageIntoSegmentCache(base({ body: streamOf("0:sta"), cache }))).toBe(
+      false,
+    );
     expect(cache.segments.valuesByRecency()).toEqual([]);
   });
 
   it("keeps what the response left out or retained out of the route entry", async () => {
     const cache = createSegmentCache();
-    const decodeStage = vi.fn(async () => ({
-      ...stagePayload(),
-      __retainedElementIds: ["layout:/"],
-      __skippedLayoutIds: [],
-    }) as unknown as AppElements);
+    const decodeStage = vi.fn(
+      async () =>
+        ({
+          ...stagePayload(),
+          __retainedElementIds: ["layout:/"],
+          __skippedLayoutIds: [],
+        }) as unknown as AppElements,
+    );
     expect(await writeStaticStageIntoSegmentCache(base({ cache, decodeStage }))).toBe(true);
     const route = readRouteEntry({ nextUrl: null, pathname: "/blog/a", search: "" }, cache);
     expect(Object.hasOwn(route!.skeleton!, "__retainedElementIds")).toBe(false);

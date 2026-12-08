@@ -911,9 +911,7 @@ describe("staticAssetsAdapter", () => {
       // Outside a request (a background regeneration that lost its scope), the
       // reserved host.
       const outside = assetsFrom(clientOutDir);
-      expect((await new StaticAssetsCacheAdapter(outside).get(key))?.value?.kind).toBe(
-        "APP_PAGE",
-      );
+      expect((await new StaticAssetsCacheAdapter(outside).get(key))?.value?.kind).toBe("APP_PAGE");
       expect(outside.urls.map((value) => new URL(value).origin)).toEqual([
         "https://vinext.invalid",
         "https://vinext.invalid",
@@ -1021,7 +1019,9 @@ describe("staticAssetsAdapter", () => {
       expect(await new StaticAssetsCacheAdapter(assetsFrom(clientOutDir)).get(key)).toBeNull();
 
       // A header that isn't JSON.
-      rewritePackedFiles(clientOutDir, () => Buffer.concat([Buffer.from([0, 0, 0, 3]), Buffer.from("{{{payload")]));
+      rewritePackedFiles(clientOutDir, () =>
+        Buffer.concat([Buffer.from([0, 0, 0, 3]), Buffer.from("{{{payload")]),
+      );
       expect(await new StaticAssetsCacheAdapter(assetsFrom(clientOutDir)).get(key)).toBeNull();
     });
 

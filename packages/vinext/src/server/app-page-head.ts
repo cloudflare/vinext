@@ -2148,7 +2148,9 @@ function walkAppPageHeadBranches<TModule extends AppPageHeadModule, TResolved, T
       if (mergeFiles && files.after) {
         const range = files.after;
         resolved = item.resolved.then((value) =>
-          item.result.then((own) => mergeFiles(value, range, own, files.afterParams ?? files.params)),
+          item.result.then((own) =>
+            mergeFiles(value, range, own, files.afterParams ?? files.params),
+          ),
         );
         void resolved.catch(() => null);
       }

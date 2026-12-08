@@ -350,7 +350,9 @@ async function produceStaticShell<TRoute extends AppPageDispatchRoute>(
   isRuntimePrefetch = false,
   prefetchStage?: PprFallbackShellPrefetchStage,
 ): Promise<CachedAppPageValue | null> {
-  return (await produceStaticShellEntry(options, key, isRuntimePrefetch, prefetchStage))?.value ?? null;
+  return (
+    (await produceStaticShellEntry(options, key, isRuntimePrefetch, prefetchStage))?.value ?? null
+  );
 }
 
 /** {@link produceStaticShell}, with the lifetime and tags the shell is stored with. */

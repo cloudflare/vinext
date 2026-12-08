@@ -350,7 +350,9 @@ describe("generateCacheAdaptersModule", () => {
       { cdn: { adapter: "my-cdn-adapter" } },
       { path: "/app/cache-handler.js" },
     );
-    expect(code).toContain(`import * as __vinextNextCacheHandlerModule from "/app/cache-handler.js";`);
+    expect(code).toContain(
+      `import * as __vinextNextCacheHandlerModule from "/app/cache-handler.js";`,
+    );
     expect(code).toContain(`import __vinextCdnAdapterFactory from "my-cdn-adapter";`);
     expect(code).toContain(
       "export function registerConfiguredCacheAdapters(env) {\n  __vinextRegisterNextConfigCacheHandler();",

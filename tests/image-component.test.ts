@@ -154,7 +154,11 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     ["/media/image", false, "/media/image?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
     ["/media/image", true, "/media/image/?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
     ["/media/image/", true, "/media/image/?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
-    ["https://cdn.example.com/img", false, "https://cdn.example.com/img?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+    [
+      "https://cdn.example.com/img",
+      false,
+      "https://cdn.example.com/img?url=%2Fdocs%2Ftest.jpg&w=828&q=75",
+    ],
     ["/_next/image", false, "/docs/_next/image?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
   ] as const)(
     "emits images.path %s (trailingSlash %s) without basePath unless it is the default",

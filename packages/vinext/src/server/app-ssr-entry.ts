@@ -10,12 +10,7 @@ import {
   type PreinitModuleOptions,
   type PreloadModuleOptions,
 } from "react-dom";
-import {
-  Fragment,
-  captureOwnerStack,
-  createElement as createReactElement,
-  use,
-} from "react";
+import { Fragment, captureOwnerStack, createElement as createReactElement, use } from "react";
 import { createFromReadableStream } from "@vitejs/plugin-rsc/ssr";
 // Resolved per environment: React's Node build on Node and the edge build under
 // workerd/edge-light, matching how Next.js loads `react-dom/server`.
@@ -1184,36 +1179,42 @@ export async function handleSsr(
             const recordSyncIO = (error: Error) => {
               pprSyncIOError ??= error;
             };
-            const pendingHtml = runWithClientSyncIOTracking(htmlAbortController, undefined, () =>
-              runWithStreamedClientReferences(streamedReferences, () =>
-              prerender(root, {
-                ...renderOptions,
-                signal: htmlAbortController.signal,
-                // Like Next.js's final HTML prerender (app-render.tsx:9990-10014),
-                // each hole the abort leaves is read for a Suspense above the
-                // body, which lets the route's static shell be empty
-                // (dynamic-rendering-validation.ts:869).
-                onError: (renderError: unknown, errorInfo?: { componentStack?: string | null }) => {
-                  if (
-                    (htmlAbortController.signal.aborted ||
-                      isPprFallbackShellAbortError(renderError)) &&
-                    typeof errorInfo?.componentStack === "string"
-                  ) {
-                    if (isSuspenseAboveBodyHole(errorInfo.componentStack)) {
-                      pprSuspenseAboveBody = true;
-                    }
-                    // Dev's shell validation reads each hole, and reports it
-                    // with its owner stack where React has one, as Next.js's
-                    // addErrorContext (dynamic-rendering-validation.ts:790-809).
-                    pprHoles.push({
-                      componentStack: errorInfo.componentStack,
-                      ownerStack: captureReactOwnerStack(),
-                    });
-                  }
-                  return handleRenderError(renderError);
-                },
-              }),
-              ),
+            const pendingHtml = runWithClientSyncIOTracking(
+              htmlAbortController,
+              undefined,
+              () =>
+                runWithStreamedClientReferences(streamedReferences, () =>
+                  prerender(root, {
+                    ...renderOptions,
+                    signal: htmlAbortController.signal,
+                    // Like Next.js's final HTML prerender (app-render.tsx:9990-10014),
+                    // each hole the abort leaves is read for a Suspense above the
+                    // body, which lets the route's static shell be empty
+                    // (dynamic-rendering-validation.ts:869).
+                    onError: (
+                      renderError: unknown,
+                      errorInfo?: { componentStack?: string | null },
+                    ) => {
+                      if (
+                        (htmlAbortController.signal.aborted ||
+                          isPprFallbackShellAbortError(renderError)) &&
+                        typeof errorInfo?.componentStack === "string"
+                      ) {
+                        if (isSuspenseAboveBodyHole(errorInfo.componentStack)) {
+                          pprSuspenseAboveBody = true;
+                        }
+                        // Dev's shell validation reads each hole, and reports it
+                        // with its owner stack where React has one, as Next.js's
+                        // addErrorContext (dynamic-rendering-validation.ts:790-809).
+                        pprHoles.push({
+                          componentStack: errorInfo.componentStack,
+                          ownerStack: captureReactOwnerStack(),
+                        });
+                      }
+                      return handleRenderError(renderError);
+                    },
+                  }),
+                ),
               recordSyncIO,
             );
             // Known limitation: unlike Next.js, nothing waits for modules that
@@ -1300,13 +1301,11 @@ export async function handleSsr(
               }
               htmlStream = result.prelude;
             } else {
-              streamingHtmlStream = await runWithStreamedClientReferences(
-                streamedReferences,
-                () =>
-                  renderToReadableStream(ssrRoot, {
-                    ...renderOptions,
-                    signal: renderSignal,
-                  }),
+              streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
+                renderToReadableStream(ssrRoot, {
+                  ...renderOptions,
+                  signal: renderSignal,
+                }),
               );
               renderComplete = streamingHtmlStream.allReady;
 

@@ -350,10 +350,10 @@ describe("App prerender endpoint helpers", () => {
   it("keeps the prefetch-hints endpoint closed outside prerendering", async () => {
     const collectPrefetchHints = vi.fn();
     const response = await handleAppPrerenderEndpoint(
-      new Request(
-        "http://localhost/__vinext/prerender/prefetch-hints?pathname=%2F&pattern=%2F",
-        { body: new Uint8Array([1]), method: "POST" },
-      ),
+      new Request("http://localhost/__vinext/prerender/prefetch-hints?pathname=%2F&pattern=%2F", {
+        body: new Uint8Array([1]),
+        method: "POST",
+      }),
       {
         collectPrefetchHints,
         isPrerenderEnabled: () => false,

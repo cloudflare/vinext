@@ -124,7 +124,9 @@ export function rewriteFlightServerScheduling(code: string, id: string): string 
       output.slice(edit.index + edit.length);
   }
   // After a leading "use strict" directive, so it stays one.
-  const directive = /^(\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\n]*\n\s*)*)(["']use strict["'];?)/.exec(output);
+  const directive = /^(\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\n]*\n\s*)*)(["']use strict["'];?)/.exec(
+    output,
+  );
   if (directive) {
     const at = directive[0].length;
     return `${output.slice(0, at)}\n${HOOK_PRELUDE}${output.slice(at)}`;

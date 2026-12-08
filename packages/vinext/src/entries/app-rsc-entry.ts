@@ -1114,15 +1114,15 @@ const __serverActionRuntimeMap = ${JSON.stringify(serverActionRuntimeMap)};
 `
     : ""
 }${
-  config?.nodeOpenTelemetryLoader
-    ? `import { register as __registerOpenTelemetryLoader } from "node:module";
+    config?.nodeOpenTelemetryLoader
+      ? `import { register as __registerOpenTelemetryLoader } from "node:module";
 const __openTelemetryLoaderKey = Symbol.for("vinext.openTelemetryLoader");
 if (process.env.VINEXT_PRERENDER !== "1" && !globalThis[__openTelemetryLoaderKey]) {
   globalThis[__openTelemetryLoaderKey] = true;
   __registerOpenTelemetryLoader("@opentelemetry/instrumentation/hook.mjs", import.meta.url);
 }`
-    : ""
-}
+      : ""
+  }
 ${middlewarePath ? `import { applyAppMiddleware as __applyAppMiddleware } from ${JSON.stringify(appMiddlewarePath)};` : ""}
 ${
   instrumentationPath

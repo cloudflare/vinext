@@ -210,9 +210,7 @@ function takeNextQueuedAppPrefetch(): (() => void) | undefined {
       best === undefined ||
       (order.intent && !best.intent) ||
       (order.intent === best.intent && order.phase > best.phase) ||
-      (order.intent === best.intent &&
-        order.phase === best.phase &&
-        order.sortId > best.sortId)
+      (order.intent === best.intent && order.phase === best.phase && order.sortId > best.sortId)
     ) {
       best = order;
       bestIndex = index;

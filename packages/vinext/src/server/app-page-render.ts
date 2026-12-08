@@ -16,8 +16,7 @@ import {
   waitForStagedCacheReady,
   waitForStagedPrerenderCacheTasks,
 } from "vinext/shims/internal/staged-prerender-cache-tasks";
-import { installSyncIOTracking } from "vinext/shims/internal/sync-io";
-import { isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
+import { installSyncIOTracking,isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
 import { markDynamicUsage } from "vinext/shims/internal/headers-state";
 import { runStagedPrerender, trackStreamCompletion } from "./app-page-staged-prerender.js";
 import { anyAbortSignal } from "../utils/any-abort-signal.js";
@@ -836,9 +835,7 @@ export function createStagedNavigationRender(
     // Next.js's getSyncIOMode (app-render.tsx:5472-5479): outside Partial
     // Prefetching, sync IO ends a static stage and is allowed after it; with
     // it, only the Dynamic stage allows it.
-    syncIO: partialPrefetching
-      ? SyncIOMode.AllowedInDynamic
-      : SyncIOMode.AllowedInRuntimeOrDynamic,
+    syncIO: partialPrefetching ? SyncIOMode.AllowedInDynamic : SyncIOMode.AllowedInRuntimeOrDynamic,
     finalStage: null,
   });
   // Next.js's `p`: Flight sends the stream lazily, so the response stays open
@@ -954,10 +951,7 @@ export function createStagedNavigationRender(
       // The response streams from the first stage on: a stage waiting for a
       // slow fill holds only what is staged after it, not what is written.
       // A step that throws fails the render.
-      return Promise.race([
-        responseStream,
-        stages.then(() => responseStream),
-      ]);
+      return Promise.race([responseStream, stages.then(() => responseStream)]);
     },
   };
 }
@@ -1133,8 +1127,7 @@ async function renderAppPageLifecycleImpl(
       ? createRuntimePayloadMetadata(runtimeShellState, () => options.peekRequestCacheLife?.())
       : null;
   const runtimePrerender =
-    runtimeShellState?.isRuntimePrefetch === true &&
-    isAppElementsRecord(encodedOutgoingElement)
+    runtimeShellState?.isRuntimePrefetch === true && isAppElementsRecord(encodedOutgoingElement)
       ? createRuntimePrerenderStages(
           getRuntimePrerenderMode(runtimeShellState.prefetchStage),
           options.pprFallbackShellReactSignal ?? options.pprFallbackShellSignal ?? null,

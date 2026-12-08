@@ -601,7 +601,10 @@ function prefetchUrl(
                 APP_PREFETCH_PHASE_ROUTE_TREE,
               ),
             fullHref,
-            headers: createAppPrefetchRequestHeaders({ fetchPriority: priority, interceptionContext }),
+            headers: createAppPrefetchRequestHeaders({
+              fetchPriority: priority,
+              interceptionContext,
+            }),
             interceptionContext,
             mountedSlotsHeader,
           });
@@ -971,12 +974,7 @@ function prefetchUrl(
         const canReuseOtherShell =
           autoPrefetch.staticShell === true && rewrittenPrefetchHref === null;
         const seedFromOtherShell = () =>
-          seedPrefetchFromSegmentCache(
-            rscUrl,
-            interceptionContext,
-            mountedSlotsHeader,
-            fullHref,
-          );
+          seedPrefetchFromSegmentCache(rscUrl, interceptionContext, mountedSlotsHeader, fullHref);
         if (canReuseOtherShell && seedFromOtherShell()) return;
         // Another query string's shell still in flight serves this URL once
         // it settles, so links to several query strings shown together share
@@ -2162,7 +2160,10 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
         HAS_PAGES_ROUTER && hasAppNavigationRuntime
           ? (loadedHybridClientRouteOwnerModule ?? (await loadHybridClientRouteOwnerModule()))
           : null;
-      const hybridOwner = hybridOwnerModule?.resolveHybridClientRouteOwner(navigateHref, __basePath);
+      const hybridOwner = hybridOwnerModule?.resolveHybridClientRouteOwner(
+        navigateHref,
+        __basePath,
+      );
       if (
         HAS_PAGES_ROUTER &&
         hasAppNavigationRuntime &&

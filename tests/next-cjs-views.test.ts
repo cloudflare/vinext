@@ -117,7 +117,7 @@ describe("next/* CommonJS views", () => {
     expect(Object.keys(view).sort()).toEqual(["router", "version"]);
   });
 
-  it("treats Next's \"use client\" entries as objects in the react-server layer", () => {
+  it('treats Next\'s "use client" entries as objects in the react-server layer', () => {
     function Form() {}
     const ns = { default: Form };
     expect(typeof requireView("form", ns, true)).toBe("object");

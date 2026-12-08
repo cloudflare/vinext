@@ -437,7 +437,6 @@ const injectedSelfHosted = (_g[_INJECTED_SELF_HOSTED_KEY] ??= new Set<string>())
  * This replaces the CDN <link> tag with inline CSS.
  */
 function injectSelfHostedCSS(css: string): void {
-
   if (typeof document === "undefined") {
     // SSR: add to collected styles
     addOwnedFontEntry(ssrFontStyles, `face:${css}`, css);

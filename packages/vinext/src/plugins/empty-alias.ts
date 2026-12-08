@@ -59,7 +59,9 @@ export function createEmptyAliasPlugin(getKeys: () => readonly string[]): Plugin
     },
     load: {
       filter: {
-        id: new RegExp(`^(?:${escapeRegExp(EMPTY_MODULE_ID)}|${escapeRegExp(EMPTY_COMMONJS_MODULE_ID)})$`),
+        id: new RegExp(
+          `^(?:${escapeRegExp(EMPTY_MODULE_ID)}|${escapeRegExp(EMPTY_COMMONJS_MODULE_ID)})$`,
+        ),
       },
       handler(id) {
         // No import or export at all: importing a name gives `undefined`

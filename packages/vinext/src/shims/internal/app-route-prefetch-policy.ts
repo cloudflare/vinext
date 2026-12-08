@@ -203,7 +203,9 @@ function isStaticPrefetchAttemptHinted(href: string): boolean {
 function readCachedRouteTree(href: string): PrefetchedRouteTree | null {
   if (typeof window === "undefined") return null;
   const url = new URL(href, window.location.href);
-  return readRouteEntry({ nextUrl: null, pathname: url.pathname, search: url.search })?.tree ?? null;
+  return (
+    readRouteEntry({ nextUrl: null, pathname: url.pathname, search: url.search })?.tree ?? null
+  );
 }
 
 export function canAutoPrefetchFullAppRoute(href: string): boolean {
@@ -462,9 +464,7 @@ export function resolvePartialAppRoutePrefetch(
     shouldPrefetch: true,
     staticShell: true,
     prefetchStage: stage,
-    ...(isStaticPrefetchAttemptHinted(href)
-      ? { staticPrefetchAttempt: true as const }
-      : {}),
+    ...(isStaticPrefetchAttemptHinted(href) ? { staticPrefetchAttempt: true as const } : {}),
   };
 }
 

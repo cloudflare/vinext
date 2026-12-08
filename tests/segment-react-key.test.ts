@@ -42,9 +42,7 @@ describe("structural segment keys on the server", () => {
 
     expect(shell).not.toBe(request);
     expect(serverSegmentKey(shell)).toBe(serverSegmentKey(request));
-    expect(serverSegmentKey(request)).toBe(
-      JSON.stringify(["locale|d", "blog", "slug|d"]),
-    );
+    expect(serverSegmentKey(request)).toBe(JSON.stringify(["locale|d", "blog", "slug|d"]));
   });
 
   it("rewrites keys nested in JSON arrays at any depth, nulls included", () => {

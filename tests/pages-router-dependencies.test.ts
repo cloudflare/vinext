@@ -242,7 +242,13 @@ describe("pagesExternalCandidates", () => {
     fs.writeFileSync(
       path.join(root, "package.json"),
       JSON.stringify({
-        dependencies: { "native-addon": "1", next: "16", react: "19", vinext: "1", "@vinext/x": "1" },
+        dependencies: {
+          "native-addon": "1",
+          next: "16",
+          react: "19",
+          vinext: "1",
+          "@vinext/x": "1",
+        },
         optionalDependencies: { "optional-addon": "1" },
         devDependencies: { "dev-tool": "1", "styled-jsx": "5", transpiled: "1" },
       }),
@@ -255,9 +261,9 @@ describe("pagesExternalCandidates", () => {
   });
 
   it("returns nothing without a readable package.json", () => {
-    expect(pagesExternalCandidates(path.join(os.tmpdir(), "vinext-missing-project"), new Set())).toEqual(
-      [],
-    );
+    expect(
+      pagesExternalCandidates(path.join(os.tmpdir(), "vinext-missing-project"), new Set()),
+    ).toEqual([]);
   });
 });
 
@@ -385,7 +391,10 @@ describe("standalone output of Pages Router externals", () => {
     projects.push(root);
     const app = path.join(root, "app");
     const files: Record<string, string> = {
-      "app/package.json": JSON.stringify({ name: "app", dependencies: { "fake-native-addon": "1" } }),
+      "app/package.json": JSON.stringify({
+        name: "app",
+        dependencies: { "fake-native-addon": "1" },
+      }),
       "app/dist/client/_next/static/main.js": "console.log('client');\n",
       "app/dist/server/entry.js": 'import addon from "fake-native-addon";\nconsole.log(addon);\n',
       "app/dist/server/vinext-externals.json": JSON.stringify(["fake-native-addon"]),

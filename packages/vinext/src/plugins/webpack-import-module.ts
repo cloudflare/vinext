@@ -53,10 +53,7 @@ const ENTRY_PREFIX = "virtual:vinext-import-module:";
 const RESOLVED_ENTRY_PREFIX = `\0${ENTRY_PREFIX}`;
 
 function parseEntry(id: string): [request: string, lookupDir: string] {
-  return JSON.parse(decodeURIComponent(id.slice(RESOLVED_ENTRY_PREFIX.length))) as [
-    string,
-    string,
-  ];
+  return JSON.parse(decodeURIComponent(id.slice(RESOLVED_ENTRY_PREFIX.length))) as [string, string];
 }
 
 export type ImportModuleEvaluation = {
@@ -141,7 +138,8 @@ export function createImportModuleEvaluator(options: {
   async function createEnvironment(): Promise<RunnableDevEnvironment> {
     // runnerImport's environment: a server consumer whose dependencies in
     // node_modules stay external, loaded by Node.js.
-    const requireModule = (process.features as unknown as { require_module?: boolean }).require_module;
+    const requireModule = (process.features as unknown as { require_module?: boolean })
+      .require_module;
     const config = await resolveConfig(
       {
         root: options.root,

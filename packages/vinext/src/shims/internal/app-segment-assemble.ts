@@ -441,13 +441,17 @@ export function assembleFromSegmentCache(options: AssembleOptions): SegmentAssem
       elements[id] =
         rebind === null
           ? normalized
-          : rebindParamValues(normalized, {
-              ...rebind,
-              node:
-                nodes === null || segmentNode === undefined
-                  ? undefined
-                  : resolveElementTreeNode(id, segmentNode, nodes),
-            }, new Map());
+          : rebindParamValues(
+              normalized,
+              {
+                ...rebind,
+                node:
+                  nodes === null || segmentNode === undefined
+                    ? undefined
+                    : resolveElementTreeNode(id, segmentNode, nodes),
+              },
+              new Map(),
+            );
     }
   }
   // A segment with prefetching disabled is never requested, so the cache

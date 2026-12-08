@@ -600,7 +600,9 @@ describe("KVCacheHandler", () => {
         86_400,
       );
       const stored = JSON.parse(write!.value);
-      expect(stored.value.segmentData).toEqual({ "/_tree": Buffer.from("tree").toString("base64") });
+      expect(stored.value.segmentData).toEqual({
+        "/_tree": Buffer.from("tree").toString("base64"),
+      });
       expect(stored.value.segmentFullIsRscData).toBe(true);
       store.set("cache:segments-full", write!.value);
 

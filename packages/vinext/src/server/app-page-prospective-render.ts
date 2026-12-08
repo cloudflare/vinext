@@ -1,4 +1,7 @@
-import { isPprFallbackShellAbortError, type PprFallbackShellState } from "vinext/shims/ppr-fallback-shell";
+import {
+  isPprFallbackShellAbortError,
+  type PprFallbackShellState,
+} from "vinext/shims/ppr-fallback-shell";
 import { discardAppPageRenderState } from "./app-page-render-observation.js";
 import type { WarmPprFallbackShellCachesOptions } from "./app-ppr-fallback-shell-render.js";
 import {
@@ -35,30 +38,33 @@ export async function runAppPageProspectiveRender(options: {
   runtime: ProspectiveRenderRuntime;
 }): Promise<void> {
   const printErrors = shouldPrintProspectiveRenderErrors();
-  await options.runtime.run({ fallbackParamNames: [], routePattern: options.routePattern }, async () => {
-    const state = options.runtime.getState();
-    if (state === null) return;
-    const reportError = (error: unknown): void => {
-      if (!printErrors || state.abortController.signal.aborted) return;
-      if (isPprFallbackShellAbortError(error)) return;
-      printDebugThrownValueForProspectiveRender(error, options.routePattern);
-    };
-    try {
-      const element = await options.buildElement();
-      if (element === null) return;
-      await options.runtime.warm({
-        element,
-        onError(error) {
-          reportError(error);
-          return undefined;
-        },
-        renderToReadableStream: options.renderToReadableStream,
-        state,
-      });
-    } catch (error) {
-      reportError(error);
-    }
-  });
+  await options.runtime.run(
+    { fallbackParamNames: [], routePattern: options.routePattern },
+    async () => {
+      const state = options.runtime.getState();
+      if (state === null) return;
+      const reportError = (error: unknown): void => {
+        if (!printErrors || state.abortController.signal.aborted) return;
+        if (isPprFallbackShellAbortError(error)) return;
+        printDebugThrownValueForProspectiveRender(error, options.routePattern);
+      };
+      try {
+        const element = await options.buildElement();
+        if (element === null) return;
+        await options.runtime.warm({
+          element,
+          onError(error) {
+            reportError(error);
+            return undefined;
+          },
+          renderToReadableStream: options.renderToReadableStream,
+          state,
+        });
+      } catch (error) {
+        reportError(error);
+      }
+    },
+  );
   // Nothing the prospective render observed belongs to the final render.
   discardAppPageRenderState();
 }

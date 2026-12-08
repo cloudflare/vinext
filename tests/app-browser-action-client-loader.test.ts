@@ -51,9 +51,12 @@ describe("createServerActionClientLoader", () => {
     const sent: string[] = [];
     // The page reloads in the next task, as Playwright's click-then-reload does.
     const reload = nextTask().then(() => sent.push("reload"));
-    void loader.run(async () => {
-      sent.push("request");
-    }, () => true);
+    void loader.run(
+      async () => {
+        sent.push("request");
+      },
+      () => true,
+    );
     await reload;
 
     expect(sent).toEqual(["request", "reload"]);
@@ -70,7 +73,10 @@ describe("createServerActionClientLoader", () => {
     );
     const loader = createServerActionClientLoader(load);
     const preloaded = loader.preload();
-    const result = loader.run(async (client) => client, () => true);
+    const result = loader.run(
+      async (client) => client,
+      () => true,
+    );
     finishLoad();
     await preloaded;
     await expect(result).resolves.toBe(mod);

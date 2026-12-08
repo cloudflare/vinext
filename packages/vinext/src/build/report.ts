@@ -1473,9 +1473,8 @@ function resolveRelativeModule(fromFile: string, specifier: string): string | nu
     ...MODULE_EXTENSIONS.map((extension) => path.join(base, `index${extension}`)),
   ];
   return (
-    candidates.find((candidate) =>
-      fs.statSync(candidate, { throwIfNoEntry: false })?.isFile(),
-    ) ?? null
+    candidates.find((candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) ??
+    null
   );
 }
 
@@ -1873,7 +1872,11 @@ export function formatBuildReport(
     [
       ["○", "(Static)", "prerendered as static content"],
       ["●", "(SSG)", `prerendered as static HTML (uses ${cyan(staticFunctionInfo)})`],
-      ["◐", "(Partial Prerender)", "prerendered as static HTML with dynamic server-streamed content"],
+      [
+        "◐",
+        "(Partial Prerender)",
+        "prerendered as static HTML with dynamic server-streamed content",
+      ],
       ["ƒ", "(Dynamic)", "server-rendered on demand"],
     ] as const
   ).filter(([symbol]) => usedSymbols.has(symbol));

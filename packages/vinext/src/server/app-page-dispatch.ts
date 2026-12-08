@@ -4,16 +4,10 @@ import type {
 } from "./app-page-route-wiring.js";
 import { type ReactNode } from "react";
 import type { AppPageSegmentData } from "vinext/shims/cache-handler";
-import type {
-  AppPageElementVaryParams,
-  AppPageSegmentDataSink,
-} from "./app-segment-data.js";
+import type { AppPageElementVaryParams, AppPageSegmentDataSink } from "./app-segment-data.js";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
-import {
-  runInWorkStoreScope,
-  runWithWorkStoreRoute,
-} from "vinext/shims/internal/work-store-scope";
+import { runInWorkStoreScope, runWithWorkStoreRoute } from "vinext/shims/internal/work-store-scope";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import {
   _captureRequestScopedCacheLifeAccessors,
@@ -2271,11 +2265,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const answersWithoutPageDefaultExport = !reportsInvalidAppPageDefaultExports(
     options.isProduction,
   );
-  if (
-    answersWithoutPageDefaultExport &&
-    options.hasPageModule &&
-    !options.hasPageDefaultExport
-  ) {
+  if (answersWithoutPageDefaultExport && options.hasPageModule && !options.hasPageDefaultExport) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -3294,11 +3284,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // Like Next.js, the final render reads what the warmup collected instead of
     // running it again.
     _setResumeDataCacheSeed(resumeDataCache);
-  } else if (
-    options.pprRuntime &&
-    process.env.VINEXT_PRERENDER === "1" &&
-    !options.isRscRequest
-  ) {
+  } else if (options.pprRuntime && process.env.VINEXT_PRERENDER === "1" && !options.isRscRequest) {
     // Like Next.js, a Cache Components prerender renders the page once
     // prospectively first, and ignores what that render throws.
     await runAppPageProspectiveRender({

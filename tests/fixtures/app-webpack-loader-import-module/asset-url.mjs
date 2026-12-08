@@ -1,3 +1,3 @@
-import url from './logo.asset.svg'
+import url from "./logo.asset.svg";
 
-export default url
+export default url;

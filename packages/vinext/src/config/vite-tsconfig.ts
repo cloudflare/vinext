@@ -2,11 +2,7 @@ import fs from "node:fs";
 import path, { toSlash } from "pathslash";
 import { parseStaticObjectLiteral } from "../plugins/fonts.js";
 import { isUnknownRecord as isRecord } from "../utils/record.js";
-import {
-  normalizeExtends,
-  resolveTsconfigExtends,
-  type NextTsconfig,
-} from "./tsconfig-paths.js";
+import { normalizeExtends, resolveTsconfigExtends, type NextTsconfig } from "./tsconfig-paths.js";
 
 const CONFIG_DIR_TEMPLATE = "${configDir}";
 

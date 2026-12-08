@@ -79,10 +79,7 @@ export function readPageConditionalRequest(request: Request): PageConditionalReq
  * page no Last-Modified, so a request with If-Modified-Since gets the page, and
  * a request `Cache-Control: no-cache` always does.
  */
-export function isPageNotModified(
-  request: PageConditionalRequest,
-  etag: string,
-): boolean {
+export function isPageNotModified(request: PageConditionalRequest, etag: string): boolean {
   return (
     !request.ifModifiedSince &&
     !/(?:^|,)\s*no-cache\s*(?:,|$)/.test(request.cacheControl ?? "") &&

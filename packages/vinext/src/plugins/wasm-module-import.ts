@@ -8,7 +8,8 @@ const WASM_INSTANCE_PREFIX = "\0vinext-wasm-instance:";
 // module (@cloudflare/vite-plugin `additionalModulesPlugin`): its default
 // export stays that compiled module, and its exports are added.
 const WASM_WORKERS_PREFIX = "\0vinext-wasm-workers:";
-const CLOUDFLARE_COMPILED_WASM_RE = /^__CLOUDFLARE_MODULE__CompiledWasm__(.+)__CLOUDFLARE_MODULE__$/;
+const CLOUDFLARE_COMPILED_WASM_RE =
+  /^__CLOUDFLARE_MODULE__CompiledWasm__(.+)__CLOUDFLARE_MODULE__$/;
 // A WebAssembly import's module, as the instance module imports it: the
 // request and the `.wasm` file it resolves from, since the instance module's
 // own id is virtual and has no directory.

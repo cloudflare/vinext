@@ -1,1 +1,1 @@
-export const aliasValue = 'resolved via alias'
+export const aliasValue = "resolved via alias";

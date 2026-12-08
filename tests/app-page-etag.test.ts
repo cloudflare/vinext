@@ -20,7 +20,10 @@ import type { AppPageStoreDecision } from "../packages/vinext/src/server/app-pag
 import { markClientTraceMetadataBlock } from "../packages/vinext/src/server/client-trace-metadata.js";
 import type { ISRCacheEntry } from "../packages/vinext/src/server/isr-cache.js";
 import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache.js";
-import { DefaultCdnCacheAdapter, setCdnCacheAdapter } from "../packages/vinext/src/shims/cdn-cache.js";
+import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+} from "../packages/vinext/src/shims/cdn-cache.js";
 import { queryInvariantObservationBuilders } from "./render-observation-test-helpers.js";
 
 afterEach(() => {

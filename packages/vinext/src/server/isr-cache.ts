@@ -166,9 +166,7 @@ export async function isrReadRouteTreeSkeleton(
   if (!cached || cached.isExpired === true || value?.kind !== "APP_PAGE") return null;
   if (value.segmentData) return value.segmentData["/_tree"] ?? null;
   if (value.segmentDataStoredApart !== true) return null;
-  return fallbackShell
-    ? isrGetFallbackShellSegment(key, "/_tree")
-    : isrGetSegment(key, "/_tree");
+  return fallbackShell ? isrGetFallbackShellSegment(key, "/_tree") : isrGetSegment(key, "/_tree");
 }
 
 /**

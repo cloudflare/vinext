@@ -140,7 +140,11 @@ import {
   scheduleAppPrefetchFetch,
   waitForAppPrefetchUnlessHeldByRevalidationCooldown,
 } from "./internal/app-prefetch-fetch-queue.js";
-import { clearSegmentCache, getSegmentCache, readRouteEntry } from "./internal/app-segment-cache.js";
+import {
+  clearSegmentCache,
+  getSegmentCache,
+  readRouteEntry,
+} from "./internal/app-segment-cache.js";
 import { enterNavigatorOperation } from "./internal/app-router-queue.js";
 import {
   createSegmentRequestUrl,
@@ -733,9 +737,7 @@ export function resolvePrefetchCacheEntryMountedSlotsHeader(
 }
 
 /** The route params a response named (`X-Vinext-Params`), or null. */
-function readSnapshotParams(
-  snapshot: CachedRscResponse,
-): Record<string, string | string[]> | null {
+function readSnapshotParams(snapshot: CachedRscResponse): Record<string, string | string[]> | null {
   if (!snapshot.paramsHeader) return null;
   try {
     const params: unknown = JSON.parse(decodeURIComponent(snapshot.paramsHeader));
@@ -863,9 +865,7 @@ function findPrefetchCacheEntryForNavigation(
   }
   // Like Next.js, a navigation whose own entry is missing or still in flight
   // doesn't block on a request when the pathname was already prefetched.
-  return (
-    findEmptySearchPrefetchFallback(rscUrl, interceptionContext, mountedSlotsHeader) ?? match
-  );
+  return findEmptySearchPrefetchFallback(rscUrl, interceptionContext, mountedSlotsHeader) ?? match;
 }
 
 /**
@@ -926,7 +926,11 @@ function findEmptySearchPrefetchFallback(
     if (source.interceptionContext !== interceptionContext) continue;
     if (normalizeRscCacheLookupUrl(source.rscUrl) !== target.pathname) continue;
     if (
-      !isPrefetchCacheEntryCompatibleWithMountedSlots(entry, mountedSlotsHeader, interceptionContext)
+      !isPrefetchCacheEntryCompatibleWithMountedSlots(
+        entry,
+        mountedSlotsHeader,
+        interceptionContext,
+      )
     ) {
       continue;
     }

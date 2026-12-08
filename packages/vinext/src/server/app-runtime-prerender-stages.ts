@@ -57,7 +57,9 @@ import type { PprFallbackShellPrefetchStage } from "vinext/shims/ppr-fallback-sh
 export type RuntimePrerenderMode = "session-shell-only" | "rewindable-session-shell" | "navigation";
 
 /** The mode of a runtime prefetch that renders to `stage`. */
-export function getRuntimePrerenderMode(stage: PprFallbackShellPrefetchStage): RuntimePrerenderMode {
+export function getRuntimePrerenderMode(
+  stage: PprFallbackShellPrefetchStage,
+): RuntimePrerenderMode {
   switch (stage) {
     case "shell":
       return "session-shell-only";
@@ -106,7 +108,9 @@ export type RuntimePrerenderStages = {
    * holds what the render wrote before `abortSignal` aborted it: the rows React
    * writes for the aborted holes are left out, so they stay holes.
    */
-  render(renderFlight: (signal: AbortSignal) => ReadableStream<Uint8Array>): ReadableStream<Uint8Array>;
+  render(
+    renderFlight: (signal: AbortSignal) => ReadableStream<Uint8Array>,
+  ): ReadableStream<Uint8Array>;
 };
 
 /**

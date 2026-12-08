@@ -715,8 +715,7 @@ async function handleRequestImpl(
           !isDataReq &&
           revalidatesSharedPagesPage(dispositionOptions);
         const isSharedStaticPage =
-          (cache === "shared" || revalidatesSharedPage) &&
-          matchedPage?.route.dataKind === "static";
+          (cache === "shared" || revalidatesSharedPage) && matchedPage?.route.dataKind === "static";
         // Next.js keys a static page's response cache entry by its path, so
         // one entry answers every host that is not a configured i18n domain.
         // A probe classifies the shared dispatch, so it renders as one.

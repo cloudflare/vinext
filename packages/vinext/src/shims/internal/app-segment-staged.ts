@@ -298,7 +298,8 @@ function varyParamsForEveryKey(
   varyParams: ReadonlySet<string>,
 ): Map<string, ReadonlySet<string>> {
   const byKey = new Map<string, ReadonlySet<string>>();
-  for (const segment of describeRouteTreeSegments(tree).segments) byKey.set(segment.key, varyParams);
+  for (const segment of describeRouteTreeSegments(tree).segments)
+    byKey.set(segment.key, varyParams);
   byKey.set(HEAD_SEGMENT_REQUEST_KEY, varyParams);
   return byKey;
 }

@@ -1373,7 +1373,10 @@ async function readRouteTreeSkeleton<TRoute extends AppRscHandlerRoute>(
     // its skeleton, and the client fetches the root segment instead; Next.js
     // likewise treats a segment it fails to load as one it has no prefetch
     // for (file-system-cache.ts:309-314, v16.4.6).
-    console.error("[vinext] Route tree skeleton unavailable (store read or shell render failed):", error);
+    console.error(
+      "[vinext] Route tree skeleton unavailable (store read or shell render failed):",
+      error,
+    );
     return null;
   }
 }
@@ -1575,9 +1578,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       },
       collectPrefetchHints: options.collectPrefetchHints,
       async collectSegmentData({ pathname: pagePathname, pattern, rscData }) {
-        const { createPrerenderRscSegmentDataResponse } = await import(
-          "./app-segment-prefetch.js"
-        );
+        const { createPrerenderRscSegmentDataResponse } = await import("./app-segment-prefetch.js");
         if (rscData !== null) {
           return createPrerenderRscSegmentDataResponse(
             (await options.collectSegmentData?.({ pathname: pagePathname, pattern, rscData })) ??

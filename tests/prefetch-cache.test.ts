@@ -1627,7 +1627,9 @@ describe("prefetch cache eviction", () => {
 
     it("reuses a static empty-search prefetch for a searched navigation and keeps it", () => {
       seedStaticPrefetch(
-        staticSnapshot({ renderedPathAndSearch: "/search-params-shared-loading-state/target-page" }),
+        staticSnapshot({
+          renderedPathAndSearch: "/search-params-shared-loading-state/target-page",
+        }),
       );
 
       // Only navigations opt in: a Link to the searched URL still prefetches it.

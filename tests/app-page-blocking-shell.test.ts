@@ -137,15 +137,12 @@ describe("a Suspense above the body", () => {
     const { prerender } = await import("react-dom/static");
     const controller = new AbortController();
     const stacks: string[] = [];
-    const pending = prerender(
-      createElement(RootLayoutBoundary, null, root(createElement(Hole))),
-      {
-        signal: controller.signal,
-        onError(_error: unknown, errorInfo?: { componentStack?: string | null }) {
-          if (typeof errorInfo?.componentStack === "string") stacks.push(errorInfo.componentStack);
-        },
+    const pending = prerender(createElement(RootLayoutBoundary, null, root(createElement(Hole))), {
+      signal: controller.signal,
+      onError(_error: unknown, errorInfo?: { componentStack?: string | null }) {
+        if (typeof errorInfo?.componentStack === "string") stacks.push(errorInfo.componentStack);
       },
-    );
+    });
     setTimeout(() => controller.abort(), 0);
     await pending;
     return stacks;
@@ -153,11 +150,7 @@ describe("a Suspense above the body", () => {
 
   it("is read from a hole below a Suspense around <html>", async () => {
     const stacks = await holeStacks((hole) =>
-      createElement(
-        Suspense,
-        null,
-        createElement("html", null, createElement("body", null, hole)),
-      ),
+      createElement(Suspense, null, createElement("html", null, createElement("body", null, hole))),
     );
     expect(stacks.length).toBeGreaterThan(0);
     expect(stacks.some(isSuspenseAboveBodyHole)).toBe(true);
@@ -165,22 +158,14 @@ describe("a Suspense above the body", () => {
 
   it("is read from a hole below a Suspense between <html> and <body>", async () => {
     const stacks = await holeStacks((hole) =>
-      createElement(
-        "html",
-        null,
-        createElement(Suspense, null, createElement("body", null, hole)),
-      ),
+      createElement("html", null, createElement(Suspense, null, createElement("body", null, hole))),
     );
     expect(stacks.some(isSuspenseAboveBodyHole)).toBe(true);
   });
 
   it("isn't read from a hole below a Suspense inside the body", async () => {
     const stacks = await holeStacks((hole) =>
-      createElement(
-        "html",
-        null,
-        createElement("body", null, createElement(Suspense, null, hole)),
-      ),
+      createElement("html", null, createElement("body", null, createElement(Suspense, null, hole))),
     );
     expect(stacks.length).toBeGreaterThan(0);
     expect(stacks.some(isSuspenseAboveBodyHole)).toBe(false);
@@ -198,11 +183,7 @@ describe("a Suspense above the body", () => {
   // (hasSuspenseRegex), which lets a hole with a fallback pass.
   it("tells a hole with a Suspense fallback from one that blocks the shell", async () => {
     const bounded = await holeStacks((hole) =>
-      createElement(
-        "html",
-        null,
-        createElement("body", null, createElement(Suspense, null, hole)),
-      ),
+      createElement("html", null, createElement("body", null, createElement(Suspense, null, hole))),
     );
     expect(bounded.length).toBeGreaterThan(0);
     expect(bounded.every(isSuspenseBoundedHole)).toBe(true);
@@ -223,6 +204,8 @@ describe("createDynamicOrRuntimeBodyError", () => {
     expect(message).toContain(
       "  - [block] Set `export const instant = false` to allow a blocking route",
     );
-    expect(message).toMatch(/Learn more: https:\/\/nextjs\.org\/docs\/messages\/blocking-prerender-dynamic$/);
+    expect(message).toMatch(
+      /Learn more: https:\/\/nextjs\.org\/docs\/messages\/blocking-prerender-dynamic$/,
+    );
   });
 });

@@ -628,8 +628,7 @@ export async function collectAppPageSegmentData(
 
   const headerByTreeId = new Map<string, string>();
   for (const [position, header] of keys.byTreePosition) {
-    const treePath =
-      position === 0 ? "/" : `/${route.routeSegments.slice(0, position).join("/")}`;
+    const treePath = position === 0 ? "/" : `/${route.routeSegments.slice(0, position).join("/")}`;
     headerByTreeId.set(AppElementsWire.encodeLayoutId(treePath), header);
     headerByTreeId.set(AppElementsWire.encodeTemplateId(treePath), header);
   }
@@ -763,11 +762,9 @@ export async function collectAppPageSegmentData(
       });
     });
   }
-  hintTree ??= await createRouteTreePrefetch(route, {
-    ...(options.prefetchInlining === undefined
+  hintTree ??= await createRouteTreePrefetch(route, (options.prefetchInlining === undefined
       ? {}
-      : { prefetchInlining: options.prefetchInlining }),
-  });
+      : { prefetchInlining: options.prefetchInlining }));
   const { bundleOf } = describeAppRouteSegmentBundles(hintTree, {
     prefetchInlining: options.prefetchInlining,
   });

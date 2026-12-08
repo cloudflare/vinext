@@ -22,11 +22,7 @@
       // (see app/tsconfig-exact-path's wildcard export message).
       "fake-tsconfig-types/*": ["./types/*.d.ts"]
     },
-    "lib": [
-      "dom",
-      "dom.iterable",
-      "esnext"
-    ],
+    "lib": ["dom", "dom.iterable", "esnext"],
     "allowJs": true,
     "noEmit": true,
     "incremental": true,
@@ -40,7 +36,5 @@
     ]
   },
   "include": ["next-env.d.ts", "app", "*.ts", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"],
-  "exclude": [
-    "node_modules"
-  ]
+  "exclude": ["node_modules"]
 }

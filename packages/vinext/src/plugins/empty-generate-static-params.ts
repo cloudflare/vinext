@@ -21,7 +21,7 @@ import { parseProgram, scriptParserLanguage, walkAst } from "./ast-utils.js";
 import {
   EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT,
   EMPTY_GENERATE_STATIC_PARAMS_MESSAGE,
-} from "../shims/internal/empty-generate-static-params-error.js";
+} from "vinext/shims/internal/empty-generate-static-params-error";
 
 /** Cheap gate for the transform hook. */
 export const GENERATE_STATIC_PARAMS_CANDIDATE_RE = /\bgenerateStaticParams\b/;
@@ -135,7 +135,7 @@ export function findEmptyGenerateStaticParamsAnchor(program: ESTree.Program): nu
 function lineAndColumnAt(code: string, offset: number): { line: number; column: number } {
   let line = 0;
   let lineStart = 0;
-  for (let index = code.indexOf("\n"); index !== -1 && index < offset; ) {
+  for (let index = code.indexOf("\n"); index !== -1 && index < offset;) {
     line++;
     lineStart = index + 1;
     index = code.indexOf("\n", lineStart);

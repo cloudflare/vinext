@@ -18,13 +18,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import MagicString from "magic-string";
 import path, { toSlash } from "pathslash";
-import {
-  transformWithOxc,
-  type Alias,
-  type Environment,
-  type Plugin,
-  type Rollup,
-} from "vite";
+import { transformWithOxc, type Alias, type Environment, type Plugin, type Rollup } from "vite";
 import type { TurbopackRule } from "../config/next-config.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { escapeRegExp } from "../utils/regex.js";

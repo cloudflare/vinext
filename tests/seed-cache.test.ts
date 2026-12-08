@@ -1233,7 +1233,11 @@ describe("seedMemoryCacheFromPrerender", () => {
       await seedMemoryCacheFromPrerender(serverDir);
 
       const rsc = await getCacheHandler().get(appIsrCacheKey("/acme/dashboard", "rsc", buildId));
-      expect(segmentText(rsc?.value)).toEqual({ "/_tree": "tree", "/_index": "root", [pageKey]: "page" });
+      expect(segmentText(rsc?.value)).toEqual({
+        "/_tree": "tree",
+        "/_index": "root",
+        [pageKey]: "page",
+      });
       const html = await getCacheHandler().get(appIsrCacheKey("/acme/dashboard", "html", buildId));
       expect(html?.value).not.toHaveProperty("segmentData");
     });
@@ -1246,7 +1250,8 @@ describe("seedMemoryCacheFromPrerender", () => {
       for (const team of ["acme", "globex"]) {
         files[`${team}/dashboard.html`] = `<html>${team}</html>`;
         files[`${team}/dashboard.rsc`] = `${team} payload`;
-        for (const key of keys) files[`${team}/dashboard.segments${key}.segment.rsc`] = `${team} ${key}`;
+        for (const key of keys)
+          files[`${team}/dashboard.segments${key}.segment.rsc`] = `${team} ${key}`;
       }
       // Each path's `/_full` is its payload, left out as Nitro's output leaves
       // it (build/nitro-prerender-output.ts): each is restored from its own.
@@ -1310,9 +1315,7 @@ describe("seedMemoryCacheFromPrerender", () => {
       );
       expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(1);
 
-      const shell = await getCacheHandler().get(
-        appIsrStaticShellRscKey("/globex/portal", buildId),
-      );
+      const shell = await getCacheHandler().get(appIsrStaticShellRscKey("/globex/portal", buildId));
       expect(shell?.value).toMatchObject({
         kind: "APP_PAGE",
         html: "",

@@ -28,7 +28,14 @@ describe("fast setImmediate in sequential tasks (Node)", () => {
       },
       () => log.push("stage 2"),
     );
-    expect(log).toEqual(["immediate", "tick", "from microtask", "nested immediate", "stage 2", "user timer"]);
+    expect(log).toEqual([
+      "immediate",
+      "tick",
+      "from microtask",
+      "nested immediate",
+      "stage 2",
+      "user timer",
+    ]);
   });
 
   it("keeps the async context, honours clearImmediate and the promise form", async () => {

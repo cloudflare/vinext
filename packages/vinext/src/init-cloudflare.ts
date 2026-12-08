@@ -371,9 +371,9 @@ export function findConfigKeepingWorkerName(
   cloudflare: CloudflareInitOptions,
 ): string | undefined {
   if (cloudflare.name === undefined) return undefined;
-  return (
-    cloudflare.legacyWrangler ? LEGACY_WRANGLER_CONFIGS : ["cloudflare.config.ts"]
-  ).find((name) => fs.existsSync(path.join(root, name)));
+  return (cloudflare.legacyWrangler ? LEGACY_WRANGLER_CONFIGS : ["cloudflare.config.ts"]).find(
+    (name) => fs.existsSync(path.join(root, name)),
+  );
 }
 
 function detectCloudflareProject(root: string, cloudflare: CloudflareInitOptions) {

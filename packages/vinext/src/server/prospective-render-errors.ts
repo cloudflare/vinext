@@ -29,7 +29,10 @@ export function shouldPrintProspectiveRenderErrors(): boolean {
  * Ported from Next.js 16.4.6:
  * packages/next/src/server/app-render/prospective-render-utils.ts
  */
-export function printDebugThrownValueForProspectiveRender(thrownValue: unknown, route: string): void {
+export function printDebugThrownValueForProspectiveRender(
+  thrownValue: unknown,
+  route: string,
+): void {
   if (
     isBailoutToCSRError(thrownValue) ||
     isNextRouterError(thrownValue) ||
@@ -62,9 +65,7 @@ export function printDebugThrownValueForProspectiveRender(thrownValue: unknown, 
   }
 
   if (message) {
-    console.error(
-      `${prefix} No stack was provided.\n          \nOriginal Message: ${message}`,
-    );
+    console.error(`${prefix} No stack was provided.\n          \nOriginal Message: ${message}`);
     return;
   }
 

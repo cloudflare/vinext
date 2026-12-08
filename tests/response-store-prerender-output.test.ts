@@ -118,7 +118,10 @@ describe("Response Store prerender output", () => {
         },
       ]),
     )!;
-    const value = entry!.value as { rscData: ArrayBuffer; segmentData: Record<string, ArrayBuffer> };
+    const value = entry!.value as {
+      rscData: ArrayBuffer;
+      segmentData: Record<string, ArrayBuffer>;
+    };
     expect(new TextDecoder().decode(value.rscData)).toBe("rsc");
     expect(new TextDecoder().decode(value.segmentData["/_tree"])).toBe("segment");
     expect(decodeResponseStoreSeedEntries("not json")).toBeNull();
@@ -197,10 +200,11 @@ describe("Response Store prerender output", () => {
     // `root` is unused when `serverDir` holds vinext-server.json.
     const seed = createResponseStoreSeeder(serverDir, serverDir, upload)!;
     await seed({ targetUrl: "https://app.example.com", headers: { a: "b" } });
-    expect(upload).toHaveBeenCalledWith(
-      expect.objectContaining({ entries: 1 }),
-      { targetUrl: "https://app.example.com", headers: { a: "b" }, secret: "build-secret" },
-    );
+    expect(upload).toHaveBeenCalledWith(expect.objectContaining({ entries: 1 }), {
+      targetUrl: "https://app.example.com",
+      headers: { a: "b" },
+      secret: "build-secret",
+    });
 
     upload.mockRejectedValueOnce(new Error("HTTP 500"));
     await expect(seed({ targetUrl: "https://app.example.com" })).resolves.toBeUndefined();

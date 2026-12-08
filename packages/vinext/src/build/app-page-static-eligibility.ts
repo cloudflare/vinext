@@ -435,7 +435,8 @@ export function isAppPageRouteAllowedToBlock(
     if (instant !== null) return instant === "false";
     if (fromLayout(index + 1)) return true;
     return route.parallelSlots.some(
-      (slot) => (slot.layoutIndex === -1 ? innermost : slot.layoutIndex) === index && slotChainAllows(slot),
+      (slot) =>
+        (slot.layoutIndex === -1 ? innermost : slot.layoutIndex) === index && slotChainAllows(slot),
     );
   };
   return fromLayout(0);

@@ -216,9 +216,7 @@ describe("sync IO tracking", () => {
       workUnitAsyncStorage.run(store, () => trackSyncIO("`Math.random()`", "random")),
     );
     expect(errors).toHaveLength(1);
-    expect(errors[0].message).toBe(
-      createSyncIOError("/page", "`Math.random()`", "random").message,
-    );
+    expect(errors[0].message).toBe(createSyncIOError("/page", "`Math.random()`", "random").message);
     expect(controller.signal.aborted).toBe(true);
     expect(isPrerenderInterruptedError(controller.signal.reason)).toBe(true);
   });
@@ -236,7 +234,9 @@ describe("sync IO tracking", () => {
     runInWorkStoreScope(() =>
       workUnitAsyncStorage.run(store, () => trackSyncIO("`new Date()`", "time")),
     );
-    expect(errors[0].message).toBe(createSyncIOClientError("/page", "`new Date()`", "time").message);
+    expect(errors[0].message).toBe(
+      createSyncIOClientError("/page", "`new Date()`", "time").message,
+    );
     expect(controller.signal.aborted).toBe(true);
   });
 
@@ -366,7 +366,7 @@ describe("runStagedPrerender", () => {
         waitsForCacheTasks: options.waitsForCacheTasks ?? true,
       });
       expect(staged).not.toBeNull();
-      const result = await (await staged!);
+      const result = await staged!;
       await nextTask();
       return { cutOff, result };
     });
@@ -415,7 +415,8 @@ describe("runStagedPrerender", () => {
 // runtime prefetch's shell counts what it renders as session data.
 describe('"use cache: private" in a runtime prerender', () => {
   it("waits for the session data stage before running", async () => {
-    const { registerCachedFunction } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
     const controller = new StagedRenderingController({
       abortSignal: null,
       abandonController: null,

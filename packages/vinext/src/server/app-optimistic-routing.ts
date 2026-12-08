@@ -824,7 +824,11 @@ function createSegmentValueMap(fromKey: string, toKey: string): Map<string, stri
   const segmentValues = new Map<string, string>();
   // Providers also list the page's own segment, a default's, and a slot's
   // virtual segment, which a param can be spelled like.
-  const unchanged = new Set<string>([APP_PAGE_SEGMENT_KEY, APP_PAGE_DEFAULT_SEGMENT_KEY, "(__SLOT__)"]);
+  const unchanged = new Set<string>([
+    APP_PAGE_SEGMENT_KEY,
+    APP_PAGE_DEFAULT_SEGMENT_KEY,
+    "(__SLOT__)",
+  ]);
   for (let index = 0; index < from.length; index++) {
     const segmentKey: unknown = from[index];
     const targetSegmentKey: unknown = to[index];
@@ -1050,7 +1054,10 @@ export function createOptimisticRouteElements(
       // navigation waits for the real payload instead, unless the target's
       // own shell was prefetched.
       for (const [id, identity] of Object.entries(identities)) {
-        if (AppElementsWire.parseElementKey(id)?.kind === "layout" && reify(identity) !== identity) {
+        if (
+          AppElementsWire.parseElementKey(id)?.kind === "layout" &&
+          reify(identity) !== identity
+        ) {
           return null;
         }
       }
@@ -1585,10 +1592,9 @@ export function createOptimisticRouteTemplateStore() {
      * the one in the cache (the cache may have changed while learning ran),
      * else the route's latest one.
      */
-    lookup(prefetchCache: ReadonlyMap<string, object>): Pick<
-      ReadonlyMap<string, OptimisticRouteTemplate>,
-      "get"
-    > {
+    lookup(
+      prefetchCache: ReadonlyMap<string, object>,
+    ): Pick<ReadonlyMap<string, OptimisticRouteTemplate>, "get"> {
       return {
         get(key) {
           const sourceKey = urlOwners.get(key);

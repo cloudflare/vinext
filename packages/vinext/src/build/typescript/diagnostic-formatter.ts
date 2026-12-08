@@ -93,7 +93,9 @@ function getFormattedLayoutAndPageDiagnosticMessageText(
                 break;
               }
               case 2322: {
-                const types = item.messageText.match(/Type '(.+)' is not assignable to type '(.+)'./);
+                const types = item.messageText.match(
+                  /Type '(.+)' is not assignable to type '(.+)'./,
+                );
                 if (types) {
                   main += newLine(indent);
                   if (types[2] === "PageComponent" || types[2] === "LayoutComponent") {
@@ -121,7 +123,8 @@ function getFormattedLayoutAndPageDiagnosticMessageText(
                 );
                 if (invalidField) {
                   main +=
-                    newLine(indent) + `"${bold(invalidField[1])}" is not a valid ${type} export field.`;
+                    newLine(indent) +
+                    `"${bold(invalidField[1])}" is not a valid ${type} export field.`;
                 }
                 return;
               }
@@ -133,7 +136,8 @@ function getFormattedLayoutAndPageDiagnosticMessageText(
                   invalidProp &&
                   (invalidProp[1] === "LayoutProps" || invalidProp[1] === "PageProps")
                 ) {
-                  main += newLine(indent) + `Prop "${invalidProp[2]}" is incompatible with the ${type}.`;
+                  main +=
+                    newLine(indent) + `Prop "${invalidProp[2]}" is incompatible with the ${type}.`;
                 }
                 break;
               }
@@ -304,7 +308,13 @@ export function getFormattedDiagnostic(
     );
     if (!fileName.startsWith(".")) fileName = "./" + fileName;
     message =
-      cyan(fileName) + ":" + yellow(String(line)) + ":" + yellow(String(character)) + "\n" + message;
+      cyan(fileName) +
+      ":" +
+      yellow(String(line)) +
+      ":" +
+      yellow(String(character)) +
+      "\n" +
+      message;
 
     const codeFrame = codeFrameColumns(
       diagnostic.file.getFullText(),

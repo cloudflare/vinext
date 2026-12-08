@@ -2675,7 +2675,7 @@ Open upstream PRs on 30/11/2026: 448. Entries are added as each one is decided.
 - Commit: 9c08fa3d8 (round-3 commit; the PR's author is a co-author).
 - What it does: CSS shared by server and client components keeps its cascade order on navigation. Tests: `tests/e2e/app-router/nextjs-compat/dynamic-css.browser.spec.ts:259,278,414` ("Adapted from cloudflare/vinext#3419").
 
-### #4998: fix(app-router): start a slot's selected layout segments at its (__SLOT__) segment (@james-elicx)
+### #4998: fix(app-router): start a slot's selected layout segments at its (**SLOT**) segment (@james-elicx)
 
 - Decision: `adapted`.
 - Commit: 9c08fa3d8 and 98566be75 (round commits; the PR's author is a co-author).

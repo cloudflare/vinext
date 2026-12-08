@@ -329,7 +329,9 @@ export async function resolveSkewProtectionVar(options: {
     getWorkersSubdomain(api),
   ]);
   const existing =
-    versions.length === 0 ? {} : await getExistingDeploymentMapping(workerName, versions[0]!.id, api);
+    versions.length === 0
+      ? {}
+      : await getExistingDeploymentMapping(workerName, versions[0]!.id, api);
   if (Object.hasOwn(existing, deploymentId)) {
     throw new Error(
       `[vinext] The deploymentId "${deploymentId}" was already deployed. Skew protection needs a new deploymentId for every deploy: update it in your Next.js config and rebuild.`,
@@ -376,7 +378,8 @@ export function readBuildOutputSkewProtectionTarget(root: string): {
     // A missing Build Output fails the deploy itself with a clearer error.
   }
   return {
-    accountId: typeof config.accountId === "string" && config.accountId ? config.accountId : undefined,
+    accountId:
+      typeof config.accountId === "string" && config.accountId ? config.accountId : undefined,
     previewUrls: config.previewUrls === true,
   };
 }

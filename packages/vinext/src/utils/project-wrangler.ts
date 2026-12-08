@@ -23,9 +23,7 @@ export function resolveProjectWranglerPath(root: string): string | undefined {
     .find((dir) => fs.existsSync(path.join(dir, "package.json")));
   if (!pluginDir) return undefined;
   try {
-    return createRequire(path.join(fs.realpathSync(pluginDir), "package.json")).resolve(
-      "wrangler",
-    );
+    return createRequire(path.join(fs.realpathSync(pluginDir), "package.json")).resolve("wrangler");
   } catch {
     return undefined;
   }

@@ -3,11 +3,7 @@
 // reach the server.
 import { RecordButton } from "./button";
 
-export default async function Page({
-  searchParams,
-}: {
-  searchParams: Promise<{ key?: string }>;
-}) {
+export default async function Page({ searchParams }: { searchParams: Promise<{ key?: string }> }) {
   const { key = "default" } = await searchParams;
   return <RecordButton callKey={key} />;
 }

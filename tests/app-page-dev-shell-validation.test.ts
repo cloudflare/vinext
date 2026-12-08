@@ -40,7 +40,10 @@ import {
 import { RootLayoutBoundary } from "../packages/vinext/src/server/app-root-layout-boundary.js";
 import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 import { getWorkStoreRoute } from "../packages/vinext/src/shims/internal/work-store-scope.js";
-import { dimmedConsoleArgs, runWithDimmedConsole } from "../packages/vinext/src/server/console-dim.js";
+import {
+  dimmedConsoleArgs,
+  runWithDimmedConsole,
+} from "../packages/vinext/src/server/console-dim.js";
 import { dim } from "../packages/vinext/src/utils/picocolors.js";
 import {
   DEV_SHELL_VALIDATION_EVENT,
@@ -55,10 +58,12 @@ import {
 import { acceptDevShellValidationPayload } from "../packages/vinext/src/client/dev-error-overlay.js";
 
 const ROUTE = "/blocking-page-below-static";
-const STACK = "\n    at Page (app/blocking-page-below-static/page.tsx:6:19)\n    at body (<anonymous>)";
+const STACK =
+  "\n    at Page (app/blocking-page-below-static/page.tsx:6:19)\n    at body (<anonymous>)";
 const BODY_HOLE: ShellHole = { componentStack: STACK };
 const SUSPENSE_HOLE: ShellHole = {
-  componentStack: "\n    at Inner (app/page.tsx:3:1)\n    at Suspense (<anonymous>)\n    at body (<anonymous>)",
+  componentStack:
+    "\n    at Inner (app/page.tsx:3:1)\n    at Suspense (<anonymous>)\n    at body (<anonymous>)",
 };
 const METADATA_HOLE: ShellHole = {
   componentStack:
@@ -179,9 +184,9 @@ describe("getDevShellDisallowedReasons", () => {
       );
       // A body hole in a Suspense makes the page partially dynamic, which
       // lets the metadata be dynamic too.
-      expect(
-        reasons(shell({ prelude: "full", holes: [METADATA_HOLE, SUSPENSE_HOLE] })),
-      ).toEqual([]);
+      expect(reasons(shell({ prelude: "full", holes: [METADATA_HOLE, SUSPENSE_HOLE] }))).toEqual(
+        [],
+      );
       // Even a page allowed to block is told: the dynamic metadata is likely
       // a mistake.
       expect(
@@ -202,9 +207,12 @@ describe("getDevShellDisallowedReasons", () => {
     const mustBeStatic = true;
 
     it("reports a hole the server left even inside a Suspense", () => {
-      const [error] = reasons(shell({ prelude: "full", holes: [SUSPENSE_HOLE], isServerPartial: true }), {
-        mustBeStatic,
-      });
+      const [error] = reasons(
+        shell({ prelude: "full", holes: [SUSPENSE_HOLE], isServerPartial: true }),
+        {
+          mustBeStatic,
+        },
+      );
       expect(error.message).toMatch(
         /^Route "\/blocking-page-below-static": Next\.js encountered uncached data on a route that must be fully static\./,
       );
@@ -212,7 +220,9 @@ describe("getDevShellDisallowedReasons", () => {
         shell({ prelude: "full", holes: [SUSPENSE_HOLE], isServerPartial: true }),
         { mustBeStatic, stage: RenderStage.Static },
       );
-      expect(runtime.message).toContain("encountered runtime data on a route that must be fully static");
+      expect(runtime.message).toContain(
+        "encountered runtime data on a route that must be fully static",
+      );
     });
 
     it("allows a client-only hole inside a Suspense", () => {
@@ -278,18 +288,18 @@ describe("the framework boundaries", () => {
       createElement(
         "html",
         null,
-        createElement(
-          "head",
-          null,
-          createElement(ViewportBoundary, null, createElement(Hole)),
-        ),
+        createElement("head", null, createElement(ViewportBoundary, null, createElement(Hole))),
         createElement(
           "body",
           null,
           createElement(
             "div",
             { hidden: true },
-            createElement(MetadataBoundary, null, createElement(Suspense, null, createElement(Hole))),
+            createElement(
+              MetadataBoundary,
+              null,
+              createElement(Suspense, null, createElement(Hole)),
+            ),
           ),
           createElement(OutletBoundary, null, createElement(Suspense, null, createElement(Hole))),
           createElement("main", null, "content"),
@@ -511,10 +521,7 @@ describe("dimmed console output", () => {
       Object.defineProperty(console, "log", descriptor);
       globals[installedKey] = wasInstalled;
     }
-    expect(log.mock.calls).toEqual([
-      dimmedConsoleArgs("inside %s", "validation"),
-      ["outside"],
-    ]);
+    expect(log.mock.calls).toEqual([dimmedConsoleArgs("inside %s", "validation"), ["outside"]]);
   });
 });
 

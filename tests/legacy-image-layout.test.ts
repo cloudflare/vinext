@@ -392,7 +392,10 @@ describe("legacy image configured loaders", () => {
   });
 
   it("builds cloudinary URLs", async () => {
-    const Image = await importWithLoader("cloudinary", "https://res.cloudinary.com/demo/image/upload/");
+    const Image = await importWithLoader(
+      "cloudinary",
+      "https://res.cloudinary.com/demo/image/upload/",
+    );
     expect(src(Image)).toBe(
       "https://res.cloudinary.com/demo/image/upload/f_auto,c_limit,w_128,q_auto/photo.jpg",
     );

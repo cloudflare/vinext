@@ -1055,7 +1055,8 @@ async function collectAppPaths(options: {
         const value = await request;
         // A server that predates `throwOnEmptyResults` answers the empty
         // result instead, so it is rejected here without a user frame.
-        if (rejectEmptyResults && value?.length === 0) throwEmptyGenerateStaticParamsError(undefined);
+        if (rejectEmptyResults && value?.length === 0)
+          throwEmptyGenerateStaticParamsError(undefined);
         return value;
       };
     },

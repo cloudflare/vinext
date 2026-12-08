@@ -42,7 +42,7 @@ import {
   unpatchedSetImmediate,
 } from "./fast-set-immediate.js";
 
-let shouldAttemptPatching = true
+let shouldAttemptPatching = true;
 
 function isNodeTimerRuntime(): boolean {
   return (

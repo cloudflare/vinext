@@ -88,7 +88,6 @@ export function isPagesStreamingBot(userAgent: string): boolean {
   return isBotUserAgent(userAgent);
 }
 
-
 /**
  * Whether a render answers a matching If-None-Match with a 304. Next.js stores
  * the page before it evaluates the ETag, so when the CDN adapter stores the

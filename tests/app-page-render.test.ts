@@ -105,7 +105,6 @@ import {
 } from "../packages/vinext/src/shims/fetch-cache.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 
-
 function captureRecord(value: ReactNode | AppOutgoingElements): Record<string, unknown> {
   if (!isAppElementsRecord(value)) {
     throw new Error("Expected captured element to be a plain record");
@@ -851,44 +850,46 @@ describe("app page render lifecycle", () => {
       let sent: Record<string, unknown> | null = null;
       let cachedFill = false;
       // Sync IO is tracked inside a work store, as the dispatch runs the render.
-      const response = await runInWorkStoreScope(() => renderAppPageLifecycle({
-        ...common.options,
-        element,
-        isRscRequest: true,
-        stagesNavigation: true,
-        renderToReadableStream(outgoing) {
-          sent = outgoing as Record<string, unknown>;
-          gate.settle("layout:/");
-          const store = workUnitAsyncStorage.getStore();
-          const stages = store?.type === "request" ? store.stagedRendering : null;
-          if (!stages) throw new Error("not a staged render");
-          const encode = (text: string) => new TextEncoder().encode(text);
-          // A cache fill slower than a task still lands in its stage.
-          void trackStagedPrerenderCacheTask(
-            () =>
-              new Promise<void>((resolve) => {
-                setTimeout(() => {
-                  cachedFill = true;
-                  resolve();
-                }, 30);
-              }),
-          );
-          return new ReadableStream<Uint8Array>({
-            async start(controller) {
-              controller.enqueue(encode("shell"));
-              await stages.waitForStage(RenderStage.Static);
-              if (withSyncIO) Date.now();
-              // vinext's Flight (its edge build) flushes on setTimeout(0),
-              // after the stage's task: the stage waits for it to go quiet.
-              await new Promise((resolve) => setTimeout(resolve, 0));
-              controller.enqueue(encode(cachedFill ? "static" : "miss"));
-              await stages.waitForStage(RenderStage.Dynamic);
-              controller.enqueue(encode("dynamic"));
-              controller.close();
-            },
-          });
-        },
-      }));
+      const response = await runInWorkStoreScope(() =>
+        renderAppPageLifecycle({
+          ...common.options,
+          element,
+          isRscRequest: true,
+          stagesNavigation: true,
+          renderToReadableStream(outgoing) {
+            sent = outgoing as Record<string, unknown>;
+            gate.settle("layout:/");
+            const store = workUnitAsyncStorage.getStore();
+            const stages = store?.type === "request" ? store.stagedRendering : null;
+            if (!stages) throw new Error("not a staged render");
+            const encode = (text: string) => new TextEncoder().encode(text);
+            // A cache fill slower than a task still lands in its stage.
+            void trackStagedPrerenderCacheTask(
+              () =>
+                new Promise<void>((resolve) => {
+                  setTimeout(() => {
+                    cachedFill = true;
+                    resolve();
+                  }, 30);
+                }),
+            );
+            return new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(encode("shell"));
+                await stages.waitForStage(RenderStage.Static);
+                if (withSyncIO) Date.now();
+                // vinext's Flight (its edge build) flushes on setTimeout(0),
+                // after the stage's task: the stage waits for it to go quiet.
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                controller.enqueue(encode(cachedFill ? "static" : "miss"));
+                await stages.waitForStage(RenderStage.Dynamic);
+                controller.enqueue(encode("dynamic"));
+                controller.close();
+              },
+            });
+          },
+        }),
+      );
       expect(await response.text()).toContain("dynamic");
       return sent as Record<string, unknown> | null;
     };
@@ -929,14 +930,14 @@ describe("app page render lifecycle", () => {
       return new Uint8Array(await new Response(stream as ReadableStream<Uint8Array>).arrayBuffer());
     };
 
-    const complete = await renderEmbedding(async () =>
-      new Response("runtime", { headers: { "X-Vinext-Static-Shell": "complete" } }),
+    const complete = await renderEmbedding(
+      async () => new Response("runtime", { headers: { "X-Vinext-Static-Shell": "complete" } }),
     );
     expect(complete[0]).toBe(0x23);
     expect(new TextDecoder().decode(complete.slice(1))).toBe("runtime");
 
-    const partial = await renderEmbedding(async () =>
-      new Response("runtime", { headers: { "X-Vinext-Static-Shell": "partial" } }),
+    const partial = await renderEmbedding(
+      async () => new Response("runtime", { headers: { "X-Vinext-Static-Shell": "partial" } }),
     );
     expect(partial[0]).toBe(0x7e);
 
@@ -5449,7 +5450,10 @@ describe("createRuntimePayloadMetadata", () => {
   it("resolves a runtime prefetch's sorted vary params and floored stale time on finish, like Next.js", async () => {
     // Next.js's staleTimeIterable.close() and finishAccumulatingVaryParams in
     // the task after the runtime prerender's last stage (app-render.tsx:1997-2003).
-    const state = { abortController: new AbortController(), varyParams: new Set(["slug", "?", "id"]) };
+    const state = {
+      abortController: new AbortController(),
+      varyParams: new Set(["slug", "?", "id"]),
+    };
     let peeks = 0;
     const metadata = createRuntimePayloadMetadata(state, () => {
       peeks++;

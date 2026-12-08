@@ -59,14 +59,13 @@ function isNodeRuntime(): boolean {
 }
 
 // Re-evaluations (dev, several module instances) share the base functions.
-const originals = (g[ORIGINALS_KEY] ??=
-  isNodeRuntime()
-    ? {
-        setImmediate: globalThis.setImmediate,
-        clearImmediate: globalThis.clearImmediate,
-        nextTick: process.nextTick,
-      }
-    : null) as FastSetImmediateOriginals | null;
+const originals = (g[ORIGINALS_KEY] ??= isNodeRuntime()
+  ? {
+      setImmediate: globalThis.setImmediate,
+      clearImmediate: globalThis.clearImmediate,
+      nextTick: process.nextTick,
+    }
+  : null) as FastSetImmediateOriginals | null;
 
 /** `setImmediate` as the platform has it, bypassing the patch. */
 export const unpatchedSetImmediate: typeof globalThis.setImmediate | undefined =
@@ -83,9 +82,8 @@ type TimersModule = {
 type TimersPromisesModule = { setImmediate: unknown };
 
 function getBuiltin<T>(name: string): T | null {
-  const getBuiltinModule = (
-    process as unknown as { getBuiltinModule?: (id: string) => unknown }
-  ).getBuiltinModule;
+  const getBuiltinModule = (process as unknown as { getBuiltinModule?: (id: string) => unknown })
+    .getBuiltinModule;
   return typeof getBuiltinModule === "function" ? (getBuiltinModule(name) as T) : null;
 }
 
@@ -335,7 +333,10 @@ function patchedNextTick(this: unknown, ...callArgs: unknown[]): void {
   if (callArgs.length === 0 || typeof callArgs[0] !== "function") {
     // The original throws Node's own error for invalid arguments.
     Reflect.apply(originals!.nextTick, process, callArgs);
-    bail(currentExecution, new InvariantError("Expected process.nextTick to reject invalid arguments."));
+    bail(
+      currentExecution,
+      new InvariantError("Expected process.nextTick to reject invalid arguments."),
+    );
   }
   const callback = callArgs[0] as Callback;
   const args = callArgs.length > 1 ? callArgs.slice(1) : null;
@@ -362,7 +363,10 @@ function patchedSetImmediate(...callArgs: unknown[]): unknown {
   }
   if (callArgs.length === 0 || typeof callArgs[0] !== "function") {
     Reflect.apply(originals!.setImmediate, globalThis, callArgs);
-    bail(currentExecution, new InvariantError("Expected setImmediate to reject invalid arguments."));
+    bail(
+      currentExecution,
+      new InvariantError("Expected setImmediate to reject invalid arguments."),
+    );
   }
   const callback = callArgs[0] as Callback;
   const args = callArgs.length > 1 ? callArgs.slice(1) : null;

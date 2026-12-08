@@ -181,10 +181,9 @@ export function findMetadataImageProcessingError(
     } catch (error) {
       const reason = error instanceof Error && error.message ? `\n${error.message}` : "";
       const file = path.relative(root, route.filePath);
-      return new Error(
-        `./${file}\nProcessing image failed\nunable to decode image data${reason}`,
-        { cause: error },
-      );
+      return new Error(`./${file}\nProcessing image failed\nunable to decode image data${reason}`, {
+        cause: error,
+      });
     }
   }
   return null;

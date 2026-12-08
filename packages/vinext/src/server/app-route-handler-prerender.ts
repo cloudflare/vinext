@@ -406,7 +406,8 @@ export async function prerenderAppRouteHandler(
 
   // The handler's `revalidate` is the store's starting value, lowered by the
   // cache lives it read (module.ts defaultRevalidate).
-  const configuredRevalidate = typeof handler.revalidate === "number" ? handler.revalidate : Infinity;
+  const configuredRevalidate =
+    typeof handler.revalidate === "number" ? handler.revalidate : Infinity;
   const cacheLife = _consumeRequestScopedCacheLife();
   const revalidate = Math.min(cacheLife?.revalidate ?? Infinity, configuredRevalidate);
   if (revalidate <= 0) return createDynamicRouteHandlerPrerenderResponse();
@@ -415,7 +416,10 @@ export async function prerenderAppRouteHandler(
   // The handler's own Cache-Control is stored with the body. The response
   // pipeline may still set a framework policy on this response, so the build
   // reads the handler's value from this side channel.
-  headers.set(VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER, response.headers.get("cache-control") ?? "");
+  headers.set(
+    VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,
+    response.headers.get("cache-control") ?? "",
+  );
   applyPrerenderCacheLifeHeader(headers, {
     ...(revalidate === Infinity ? {} : { revalidate }),
     ...(typeof cacheLife?.expire === "number" ? { expire: cacheLife.expire } : {}),

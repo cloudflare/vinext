@@ -93,7 +93,9 @@ function unpackSegments(
   let header: unknown;
   try {
     header = JSON.parse(
-      new TextDecoder().decode(new Uint8Array(file, PACKED_SEGMENTS_LENGTH_BYTES, headerByteLength)),
+      new TextDecoder().decode(
+        new Uint8Array(file, PACKED_SEGMENTS_LENGTH_BYTES, headerByteLength),
+      ),
     );
   } catch {
     return null;

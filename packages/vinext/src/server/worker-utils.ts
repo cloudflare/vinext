@@ -68,7 +68,11 @@ function buildHeaderRecord(
   const omitted = new Set(omitNames.map((name) => name.toLowerCase()));
   const headers: Record<string, string | string[]> = {};
   response.headers.forEach((value, key) => {
-    if (omitted.has(key.toLowerCase()) || key === "set-cookie" || isMiddlewareSetCookieHeader(key)) {
+    if (
+      omitted.has(key.toLowerCase()) ||
+      key === "set-cookie" ||
+      isMiddlewareSetCookieHeader(key)
+    ) {
       return;
     }
     headers[key] = value;
@@ -117,7 +121,10 @@ export function mergeHeaders(
     !shouldDropBody &&
     !shouldStripStreamLength
   ) {
-    return preserveFullyBufferedBodyMetadata(response, responseWithoutMiddlewareSetCookie(response));
+    return preserveFullyBufferedBodyMetadata(
+      response,
+      responseWithoutMiddlewareSetCookie(response),
+    );
   }
 
   if (shouldDropBody) {

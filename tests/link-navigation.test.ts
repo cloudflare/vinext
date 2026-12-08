@@ -1103,7 +1103,7 @@ describe("Link onNavigate prop", () => {
   it("throws the router queue gate synchronously from the click handler", async () => {
     const gateError = new Error("concurrent router queue");
     vi.doMock("../packages/vinext/src/shims/internal/app-router-queue.js", () => ({
-      callServerThroughRouterQueue: <T,>(run: () => Promise<T>) => run(),
+      callServerThroughRouterQueue: <T>(run: () => Promise<T>) => run(),
       enterNavigatorOperation: () => {
         throw gateError;
       },
@@ -4394,14 +4394,17 @@ describe("Link prefetch scheduling", () => {
         name: "",
         param: null,
         prefetchHints: 0b1000000,
-        slots: { children: { name: "__PAGE__", param: null, prefetchHints: 0b10100000, slots: null } },
+        slots: {
+          children: { name: "__PAGE__", param: null, prefetchHints: 0b10100000, slots: null },
+        },
       };
       releaseRouteTree?.(createFlightResponse(`0:${JSON.stringify({ tree, staleTime: -1 })}\n`));
       await waitForFetchCalls(result.fetch, 2);
 
       expect(result.fetch).toHaveBeenCalledTimes(2);
-      const shellHeaders = (result.fetch.mock.calls[1]?.[1] as RequestInit | undefined)
-        ?.headers as Headers | undefined;
+      const shellHeaders = (result.fetch.mock.calls[1]?.[1] as RequestInit | undefined)?.headers as
+        | Headers
+        | undefined;
       expect(shellHeaders?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
         APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
       );
@@ -4410,9 +4413,9 @@ describe("Link prefetch scheduling", () => {
       // The tree lives on the segment cache's route entry for the URL.
       const { readRouteEntry } =
         await import("../packages/vinext/src/shims/internal/app-segment-cache.js");
-      expect(readRouteEntry({ nextUrl: null, pathname: "/shared/a/b/c", search: "" })?.tree).toEqual(
-        tree,
-      );
+      expect(
+        readRouteEntry({ nextUrl: null, pathname: "/shared/a/b/c", search: "" })?.tree,
+      ).toEqual(tree);
     } finally {
       await flushPrefetchTasks();
       result.restoreNodeEnv();

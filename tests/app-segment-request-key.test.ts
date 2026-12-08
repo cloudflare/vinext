@@ -36,8 +36,7 @@ describe("segment request key values", () => {
 
   it("encodes the base64url of the exact btoa output, with no padding", () => {
     for (const value of ["a.", "a.b", "a.bc", "a.bcd", "(group)"]) {
-      const expected =
-        "!" + btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      const expected = "!" + btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       expect(encodeSegmentKeyValue(value)).toBe(expected);
     }
   });
@@ -101,9 +100,7 @@ describe("segment request key parts", () => {
   it("appends children without a slot part and other slots as @slot/part", () => {
     expect(appendSegmentRequestKeyPart("", "children", "$d$teamSlug")).toBe("/$d$teamSlug");
     expect(appendSegmentRequestKeyPart("/a", "children", "__PAGE__")).toBe("/a/__PAGE__");
-    expect(appendSegmentRequestKeyPart("/a", "modal", "__DEFAULT__")).toBe(
-      "/a/@modal/__DEFAULT__",
-    );
+    expect(appendSegmentRequestKeyPart("/a", "modal", "__DEFAULT__")).toBe("/a/@modal/__DEFAULT__");
     expect(appendSegmentRequestKeyPart("/a", "my.slot", "__PAGE__")).toBe(
       "/a/@!bXkuc2xvdA/__PAGE__",
     );
@@ -141,10 +138,7 @@ describe("tree paths as segment request keys", () => {
     ["/", ""],
     ["/[teamSlug]", "/$d$teamSlug"],
     ["/[teamSlug]/[project]", "/$d$teamSlug/$d$project"],
-    [
-      "/[teamSlug]/[project]/(domains)/settings",
-      "/$d$teamSlug/$d$project/!KGRvbWFpbnMp/settings",
-    ],
+    ["/[teamSlug]/[project]/(domains)/settings", "/$d$teamSlug/$d$project/!KGRvbWFpbnMp/settings"],
     ["/docs/[[...slug]]", "/docs/$oc$slug"],
     ["/shop/[...slug]", "/shop/$c$slug"],
     ["/feed/@modal/(.)[id]", "/feed/@modal/$di(.)$id"],

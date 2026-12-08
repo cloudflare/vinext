@@ -444,7 +444,6 @@ function reportDevError(
     expand?: boolean;
   },
 ): void {
-
   if (typeof window === "undefined") return;
 
   // A logged error that is thrown afterwards still reaches the window
@@ -516,7 +515,9 @@ export function devOnCaughtError(
   // again as console errors.
   originConsoleError(error);
   if (errorInfo?.componentStack) {
-    originConsoleError("The above error occurred in a React component:\n" + errorInfo.componentStack);
+    originConsoleError(
+      "The above error occurred in a React component:\n" + errorInfo.componentStack,
+    );
   }
   reportDevError(error, { source: "caught", componentStack: errorInfo?.componentStack });
 }
@@ -536,7 +537,9 @@ export function devOnUncaughtError(
   // again as console errors.
   originConsoleError(error);
   if (errorInfo?.componentStack) {
-    originConsoleError("The above error occurred in a React component:\n" + errorInfo.componentStack);
+    originConsoleError(
+      "The above error occurred in a React component:\n" + errorInfo.componentStack,
+    );
   }
   reportDevError(error, { source: "uncaught", componentStack: errorInfo?.componentStack });
 }

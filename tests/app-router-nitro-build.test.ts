@@ -208,7 +208,9 @@ export const esmValue = "from-esm-package";
             code,
             `${path.relative(root, file)} exports ${local} without declaring it`,
           ).toMatch(
-            new RegExp(`(?:\\b(?:const|let|var|function|class)\\s+|import\\s*\\*\\s*as\\s+)${local}\\b`),
+            new RegExp(
+              `(?:\\b(?:const|let|var|function|class)\\s+|import\\s*\\*\\s*as\\s+)${local}\\b`,
+            ),
           );
         }
       }

@@ -64,7 +64,10 @@ describe("createRuntimePrerenderStages", () => {
     const text = await readText(stages.render(flight.renderFlight));
 
     expect(text).toBe("static;cookies;params;");
-    expect(flight.seen()).toEqual({ controller: stages.controller, storeType: "prerender-runtime" });
+    expect(flight.seen()).toEqual({
+      controller: stages.controller,
+      storeType: "prerender-runtime",
+    });
     expect(await stages.shellUsedSessionData).toBe(true);
     expect(await stages.shellByteLength).toBe("static;cookies;".length);
   });
@@ -177,7 +180,6 @@ describe("createRuntimePrerenderStages finishAccumulating", () => {
   });
 });
 
-
 describe("createRuntimePrerenderStages with the real Flight encoder", () => {
   it("counts each stage's rows in that stage, though Flight flushes on its own tasks", async () => {
     // Flight's edge build pings and flushes on `setTimeout(0)`, after the
@@ -278,9 +280,9 @@ describe("createRuntimePrerenderStages unexpected aborts", () => {
       await expect(stream.getReader().read()).rejects.toBe(failure);
       expect(reasons).toEqual([failure]);
       // The render is aborted, so no stage is released after the failure.
-      await expect(
-        stages.controller.waitForStage(RenderStage.PrefetchRuntime),
-      ).rejects.toBe(failure);
+      await expect(stages.controller.waitForStage(RenderStage.PrefetchRuntime)).rejects.toBe(
+        failure,
+      );
 
       let settled = false;
       void stages.shellUsedSessionData.then(() => (settled = true));

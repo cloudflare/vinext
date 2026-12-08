@@ -62,11 +62,7 @@ import {
   unwrapExpression,
 } from "./ast-utils.js";
 import { optimizedDependencySource, type DepsOptimizerLike } from "./cjs-default-import-interop.js";
-import {
-  runtimeFromId,
-  withAppRouteRuntime,
-  withoutAppRouteRuntime,
-} from "./app-route-runtime.js";
+import { runtimeFromId, withAppRouteRuntime, withoutAppRouteRuntime } from "./app-route-runtime.js";
 
 export type EdgeRuntimeProject = {
   root: string;

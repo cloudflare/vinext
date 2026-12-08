@@ -238,7 +238,6 @@ type SyncIOGlobals = {
 };
 const syncIOGlobals = globalThis as unknown as SyncIOGlobals;
 
-
 function isNodeRuntime(): boolean {
   if (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") {
     return false;
@@ -277,19 +276,16 @@ function installDate(): void {
 
     const apply = Reflect.apply;
     const construct = Reflect.construct;
-    const newConstructor = Object.defineProperties(
-      function Date(this: unknown) {
-        if (new.target === undefined) {
-          trackSyncIO("`Date()`", "time");
-          return apply(originalConstructor, undefined, arguments as unknown as []);
-        }
-        if (arguments.length === 0) {
-          trackSyncIO("`new Date()`", "time");
-        }
-        return construct(originalConstructor, arguments as unknown as [], new.target);
-      },
-      properties,
-    );
+    const newConstructor = Object.defineProperties(function Date(this: unknown) {
+      if (new.target === undefined) {
+        trackSyncIO("`Date()`", "time");
+        return apply(originalConstructor, undefined, arguments as unknown as []);
+      }
+      if (arguments.length === 0) {
+        trackSyncIO("`new Date()`", "time");
+      }
+      return construct(originalConstructor, arguments as unknown as [], new.target);
+    }, properties);
     Object.defineProperty(originalConstructor.prototype, "constructor", {
       value: newConstructor,
     });
@@ -333,9 +329,8 @@ function installWebCrypto(): void {
 type NodeCryptoModule = typeof import("node:crypto");
 
 function installNodeCrypto(): void {
-  const getBuiltinModule = (
-    process as unknown as { getBuiltinModule?: (id: string) => unknown }
-  ).getBuiltinModule;
+  const getBuiltinModule = (process as unknown as { getBuiltinModule?: (id: string) => unknown })
+    .getBuiltinModule;
   if (typeof getBuiltinModule !== "function") return;
   const nodeCrypto = getBuiltinModule("node:crypto") as NodeCryptoModule | undefined;
   if (!nodeCrypto) return;

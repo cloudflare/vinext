@@ -27,7 +27,9 @@ import type { AppPageSegmentData, CacheControlMetadata } from "vinext/shims/cach
  * page without Cache Components, whose static or ISR payload Next.js splits
  * as it prerenders it.
  */
-export type CollectAppPageSegmentData = (rscData: ArrayBuffer) => Promise<AppPageSegmentData | null>;
+export type CollectAppPageSegmentData = (
+  rscData: ArrayBuffer,
+) => Promise<AppPageSegmentData | null>;
 
 /** The RSC entry's value with the segments split from its payload, if any. */
 export async function withCollectedSegmentData<T extends { rscData?: ArrayBuffer | undefined }>(
@@ -181,11 +183,7 @@ export type AppPageStoredDocument = {
  * whose render reported an error returns the error instead of an entry
  * (build/templates/app-page-runtime.ts, `'error' in result`).
  */
-export type AppPageStoreDecision =
-  | AppPageStoredDocument
-  | "render-error"
-  | "turned-dynamic"
-  | null;
+export type AppPageStoreDecision = AppPageStoredDocument | "render-error" | "turned-dynamic" | null;
 
 type ScheduleAppPageRscCacheWriteOptions = {
   bypassInterceptionContextCache?: boolean;

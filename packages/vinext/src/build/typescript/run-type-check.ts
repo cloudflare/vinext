@@ -156,7 +156,9 @@ export async function runTypeCheck(options: {
   // Next.js's own test mode prints every error, not just the first.
   if (process.env.__NEXT_TEST_MODE && firstError) {
     const allErrors = allDiagnostics.filter(isError).map((d) => "[Test Mode] " + format(d));
-    log.error("\n\n===== TS errors =====\n\n" + allErrors.join("\n\n") + "\n\n===== TS errors =====\n\n");
+    log.error(
+      "\n\n===== TS errors =====\n\n" + allErrors.join("\n\n") + "\n\n===== TS errors =====\n\n",
+    );
   }
 
   if (firstError) throw new CompileError(format(firstError));

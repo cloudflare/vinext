@@ -233,10 +233,7 @@ describe("revalidatesSharedPagesPage", () => {
   it.each([
     ["an unauthorized header", { authorizeOnDemandRevalidate: () => false }],
     ["a getServerSideProps page", { routeDataKind: "server" as const }],
-    [
-      "a request-aware Document",
-      { hasRequestAwareDocument: true },
-    ],
+    ["a request-aware Document", { hasRequestAwareDocument: true }],
     ["changed request headers", { requestHeadersChanged: true }],
   ])("leaves %s to the purge", (_name, overrides) => {
     expect(

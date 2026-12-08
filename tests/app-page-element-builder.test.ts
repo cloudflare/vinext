@@ -959,9 +959,9 @@ describe("buildPageElements", () => {
         pattern: "/",
       });
 
-      await expect(
-        buildPageElements(createBaseOptions({ route, routePath: "/" })),
-      ).rejects.toThrow('The default export is not a React Component in "/page"');
+      await expect(buildPageElements(createBaseOptions({ route, routePath: "/" }))).rejects.toThrow(
+        'The default export is not a React Component in "/page"',
+      );
     });
 
     it("fails a sibling intercepting page without a default export", async () => {
@@ -2755,7 +2755,13 @@ describe("buildPageElements", () => {
     function TestPage() {
       return React.createElement("div", null, "Page");
     }
-    function RootLayout({ children, modal }: { children?: React.ReactNode; modal?: React.ReactNode }) {
+    function RootLayout({
+      children,
+      modal,
+    }: {
+      children?: React.ReactNode;
+      modal?: React.ReactNode;
+    }) {
       return React.createElement("div", null, children, modal);
     }
     function PhotosLayout({ children }: { children?: React.ReactNode }) {
@@ -2812,7 +2818,13 @@ describe("buildPageElements", () => {
     function TestPage() {
       return React.createElement("div", null, "Page");
     }
-    function TestLayout({ children, modal }: { children?: React.ReactNode; modal?: React.ReactNode }) {
+    function TestLayout({
+      children,
+      modal,
+    }: {
+      children?: React.ReactNode;
+      modal?: React.ReactNode;
+    }) {
       const modalSegments = useSelectedLayoutSegments("modal");
       return React.createElement(
         "div",

@@ -1,3 +1,3 @@
-import value from './values.custom-data'
+import value from "./values.custom-data";
 
-export const consumedValue = value
+export const consumedValue = value;

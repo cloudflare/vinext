@@ -122,8 +122,7 @@ function getOxfordCommaList(items: string[]): string {
   return items
     .map(
       (item, index, { length }) =>
-        (index > 0 ? (index === length - 1 ? (length > 2 ? ", and " : " and ") : ", ") : "") +
-        item,
+        (index > 0 ? (index === length - 1 ? (length > 2 ? ", and " : " and ") : ", ") : "") + item,
     )
     .join("");
 }
@@ -219,7 +218,9 @@ export async function verifyAndRunTypeScript(
     if (missing.length > 0) throw missingDependenciesError(dir, missing, log.color);
 
     const typeScriptPackage = getTypeScriptPackageInfo(dir);
-    const typeScriptPath = useTypeScriptCli ? typeScriptPackage?.tscPath : typeScriptPackage?.apiPath;
+    const typeScriptPath = useTypeScriptCli
+      ? typeScriptPackage?.tscPath
+      : typeScriptPackage?.apiPath;
     if (!typeScriptPackage || !typeScriptPath) {
       throw missingDependenciesError(
         dir,

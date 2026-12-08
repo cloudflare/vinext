@@ -1759,7 +1759,9 @@ describe("app page route wiring helpers", () => {
           outer: {
             configLayoutPageSlots: [],
             configLayoutSlotModules: [null, null, null, null, null, { default: InnerPage }],
-            configLayoutSlots: [{ isDefault: false, layoutIndex: -1, name: "inner", segmentCount: 1 }],
+            configLayoutSlots: [
+              { isDefault: false, layoutIndex: -1, name: "inner", segmentCount: 1 },
+            ],
             configLayoutTreePositions: [],
             configLayouts: [],
             default: null,
@@ -2651,11 +2653,7 @@ describe("app page route wiring helpers", () => {
     const kept = createOptimisticRouteElements(template)!;
     expect(findSlotPath(kept["route:/blog/hello"], "page:/blog/hello")).toEqual(shellPath);
     const otherRouteStateKey = resolveAppPagePatternStateKey(["blog", ":slug"], { slug: "other" });
-    const rekeyed = createOptimisticRouteElements(
-      template,
-      { slug: "other" },
-      otherRouteStateKey,
-    )!;
+    const rekeyed = createOptimisticRouteElements(template, { slug: "other" }, otherRouteStateKey)!;
     const routeBoundary = `Symbol(react.suspense)#${routeStateKey}`;
     expect(shellPath).toContain(routeBoundary);
     expect(shellPath).toContain("Symbol(react.suspense)#blog");
@@ -3686,13 +3684,13 @@ describe("app page route wiring helpers", () => {
       ];
 
       it("holds the layouts above where the tree diverges", () => {
-        expect(
-          resolveHeldLayoutIds(stateTree(teamTree("a")), teamRoute, { team: "a" }),
-        ).toEqual(new Set(["layout:/", "layout:/!KHNpdGUp", "layout:/!KHNpdGUp/$d$team"]));
+        expect(resolveHeldLayoutIds(stateTree(teamTree("a")), teamRoute, { team: "a" })).toEqual(
+          new Set(["layout:/", "layout:/!KHNpdGUp", "layout:/!KHNpdGUp/$d$team"]),
+        );
         // Another param value: the root and the group above it are held.
-        expect(
-          resolveHeldLayoutIds(stateTree(teamTree("b")), teamRoute, { team: "a" }),
-        ).toEqual(new Set(["layout:/", "layout:/!KHNpdGUp"]));
+        expect(resolveHeldLayoutIds(stateTree(teamTree("b")), teamRoute, { team: "a" })).toEqual(
+          new Set(["layout:/", "layout:/!KHNpdGUp"]),
+        );
       });
 
       it("renders from the refetch marker down", () => {
@@ -3722,7 +3720,11 @@ describe("app page route wiring helpers", () => {
               "",
               { children: ["dashboard", { children: ["settings", {}, null, "refetch"] }] },
             ]),
-            { layoutTreePositions: [0, 1], layouts: [{}, {}], routeSegments: ["dashboard", "settings"] },
+            {
+              layoutTreePositions: [0, 1],
+              layouts: [{}, {}],
+              routeSegments: ["dashboard", "settings"],
+            },
             {},
           ),
         });
@@ -7421,7 +7423,9 @@ describe("app page route wiring helpers", () => {
       "SiteNotFound",
     );
     if (!siteBoundary) throw new Error("Expected the site not-found inside the root layout");
-    expect(findSlotById(siteBoundary.props.children, "layout:/!KHNpdGUp/$d$lang/shop")).not.toBeNull();
+    expect(
+      findSlotById(siteBoundary.props.children, "layout:/!KHNpdGUp/$d$lang/shop"),
+    ).not.toBeNull();
     const shopLayoutSlot = findSlotById(routeEntry, "layout:/!KHNpdGUp/$d$lang/shop");
     if (!shopLayoutSlot) throw new Error("Expected the shop layout slot");
     // The page's signal goes up to it, so the shop layout does not render.

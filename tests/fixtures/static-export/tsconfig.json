@@ -7,11 +7,7 @@
     "strict": true,
     "skipLibCheck": true,
     "types": ["vite/client", "@vitejs/plugin-rsc/types"],
-    "lib": [
-      "dom",
-      "dom.iterable",
-      "esnext"
-    ],
+    "lib": ["dom", "dom.iterable", "esnext"],
     "allowJs": true,
     "noEmit": true,
     "incremental": true,
@@ -25,7 +21,5 @@
     ]
   },
   "include": ["app", "pages", "*.ts", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"],
-  "exclude": [
-    "node_modules"
-  ]
+  "exclude": ["node_modules"]
 }

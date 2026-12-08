@@ -27,7 +27,10 @@ const nextConfig: NextConfig = {
       // They run before the filesystem, so featured goes through [teamSlug]
       // even though a static featured page exists.
       beforeFiles: [
-        { source: `${optimisticRewriteRoot}/featured`, destination: `${optimisticRewriteRoot}/some-team` },
+        {
+          source: `${optimisticRewriteRoot}/featured`,
+          destination: `${optimisticRewriteRoot}/some-team`,
+        },
         {
           source: `${optimisticRewriteRoot}/team-shorter`,
           destination: `${optimisticRewriteRoot}/team-shorter/overview`,

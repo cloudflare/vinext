@@ -1,1 +1,1 @@
-export const dynamicValue = 'loaded dynamically'
+export const dynamicValue = "loaded dynamically";

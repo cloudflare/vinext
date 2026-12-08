@@ -923,9 +923,7 @@ describe("App Router optimistic routing", () => {
       "slot:modal:/": modalIdentity("post-3"),
     });
     expect(
-      AppElementsWire.readMetadata(withModal!.elements).bfcacheSegmentIdentities[
-        "slot:modal:/"
-      ],
+      AppElementsWire.readMetadata(withModal!.elements).bfcacheSegmentIdentities["slot:modal:/"],
     ).toBe(modalIdentity("post-4"));
   });
 
@@ -958,9 +956,7 @@ describe("App Router optimistic routing", () => {
     // so the shell keeps its keys.
     const own = commitBlogShell(template, "post-1")!;
     expect(readKeyedSuspense(own[pageId]).segmentKey).toBe(blogRouteStateKey("post-9"));
-    expect(readKeyedSuspense(readChild(own[routeId])).segmentKey).toBe(
-      blogRouteStateKey("post-9"),
-    );
+    expect(readKeyedSuspense(readChild(own[routeId])).segmentKey).toBe(blogRouteStateKey("post-9"));
 
     // Another URL may be rewritten to post-9 too, or not, and so may the URL
     // it was rewritten to, so the shell can't be keyed for its real payload.
@@ -1044,7 +1040,11 @@ describe("App Router optimistic routing", () => {
     const shopKey = (rest: string[]) =>
       resolveAppPageRouteStateKey(["shop", "[[...rest]]"], { rest });
     const toShop = (from: string[], to: string[]) =>
-      createOptimisticRouteElements(learn(shopKey(from), { rest: from }), { rest: to }, shopKey(to));
+      createOptimisticRouteElements(
+        learn(shopKey(from), { rest: from }),
+        { rest: to },
+        shopKey(to),
+      );
     expect(toShop([], ["a"])).toBeNull();
     expect(toShop(["a"], [])).toBeNull();
     expect(toShop(["a"], ["b", "c"])).not.toBeNull();
@@ -1058,7 +1058,7 @@ describe("App Router optimistic routing", () => {
     // Flight decodes a row it hasn't read yet, or a client component type
     // whose module hasn't loaded, as a lazy whose initializer throws.
     let resolved = false;
-    const lazy = <T,>(value: () => T): T =>
+    const lazy = <T>(value: () => T): T =>
       ({
         $$typeof: Symbol.for("react.lazy"),
         _init: () => {
@@ -1437,7 +1437,7 @@ describe("App Router optimistic routing", () => {
     const shell = createBlogMirroredLoadingShellElements("post-3");
     // Flight parses a row when it is first read, and a row that renders a
     // client component then waits for its module.
-    const deferred = <T,>(value: T): T => {
+    const deferred = <T>(value: T): T => {
       let loaded = false;
       let loading: Promise<void> | null = null;
       return {
@@ -1471,9 +1471,7 @@ describe("App Router optimistic routing", () => {
     });
     const elements = {
       ...shell,
-      [pageId]: deferred(
-        keyedSuspense(blogRouteStateKey("post-3"), createElement(Loading)),
-      ),
+      [pageId]: deferred(keyedSuspense(blogRouteStateKey("post-3"), createElement(Loading))),
       // A client component in a layout's output.
       "layout:/": createElement(
         "div",
@@ -1495,9 +1493,7 @@ describe("App Router optimistic routing", () => {
       ),
       // A slot's loading boundary, behind a lazy that waits on another row.
       [APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY]: [slotId],
-      [slotId]: deferred(
-        deferred(keyedSuspense("", createElement("p"))),
-      ),
+      [slotId]: deferred(deferred(keyedSuspense("", createElement("p")))),
     } as AppElements;
     // No response arrives meanwhile, so it waits for every row and module.
     await settleOptimisticRouteRows(elements, new Promise(() => {}));
@@ -3434,11 +3430,7 @@ describe("optimistic route template store", () => {
     prefetchCache.delete("/blog/post-3?a");
     store.prune(prefetchCache);
     expect(read()).toBe(sources[2]!.template);
-    expect(sources.map(({ sourceKey }) => store.hasSource(sourceKey))).toEqual([
-      false,
-      true,
-      true,
-    ]);
+    expect(sources.map(({ sourceKey }) => store.hasSource(sourceKey))).toEqual([false, true, true]);
 
     // Once the owning prefetch goes, the URL's remaining prefetch is learned
     // again rather than left without a template.

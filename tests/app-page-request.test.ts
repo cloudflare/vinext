@@ -1997,9 +1997,9 @@ describe("resolveAppPageClosedParamNames", () => {
   });
 
   it("closes only the params a not-found param matching closes", () => {
-    expect(
-      resolveAppPageClosedParamNames({ ...base, paramMatchingClosedNames: ["slug"] }),
-    ).toEqual(["slug"]);
+    expect(resolveAppPageClosedParamNames({ ...base, paramMatchingClosedNames: ["slug"] })).toEqual(
+      ["slug"],
+    );
   });
 
   it.each([
@@ -2109,8 +2109,7 @@ describe("dev static paths", () => {
   });
 
   it("awaits the first run, then refreshes in the background and only logs a failure", async () => {
-    const { runDevStaticPaths } =
-      await import("../packages/vinext/src/server/app-page-request.js");
+    const { runDevStaticPaths } = await import("../packages/vinext/src/server/app-page-request.js");
     const route = "/posts/:slug/dev-refresh";
     let calls = 0;
     await runDevStaticPaths(route, async () => {
@@ -2131,7 +2130,9 @@ describe("dev static paths", () => {
       await expect(refresh).resolves.toBeUndefined();
       rejectRefresh(new Error("refresh failed"));
       await new Promise((resolve) => setTimeout(resolve, 0));
-      expect(error).toHaveBeenCalledWith("Failed to generate static paths for /posts/[slug]/dev-refresh:");
+      expect(error).toHaveBeenCalledWith(
+        "Failed to generate static paths for /posts/[slug]/dev-refresh:",
+      );
       expect(calls).toBe(2);
       // The failure cleared the generated state: the next run is awaited again.
       await expect(

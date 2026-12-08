@@ -240,7 +240,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function staleAtFor(staleTimeSeconds: unknown, fallbackTtlMs: number, now: number): number {
-  return typeof staleTimeSeconds === "number" && Number.isFinite(staleTimeSeconds) && staleTimeSeconds >= 0
+  return typeof staleTimeSeconds === "number" &&
+    Number.isFinite(staleTimeSeconds) &&
+    staleTimeSeconds >= 0
     ? now + Math.max(staleTimeSeconds, MIN_STALE_TIME_SECONDS) * 1000
     : now + fallbackTtlMs;
 }
@@ -383,11 +385,7 @@ export function resolveRouteTreeParams(
         if (rest.length > 0 || node.param.type === "c") params[node.name] = rest;
         index = parts.length;
       }
-    } else if (
-      node.name !== "" &&
-      !node.name.startsWith("(") &&
-      !node.name.startsWith("__")
-    ) {
+    } else if (node.name !== "" && !node.name.startsWith("(") && !node.name.startsWith("__")) {
       index++;
     }
     node = node.slots?.children;
@@ -414,7 +412,7 @@ export function writeRouteEntryFromTree(
   const now = options.now ?? Date.now();
   const skeleton = decoded.skeleton;
   const rootLayoutTreePath =
-    skeleton === null ? null : safeReadMetadata(skeleton)?.rootLayoutTreePath ?? null;
+    skeleton === null ? null : (safeReadMetadata(skeleton)?.rootLayoutTreePath ?? null);
   const entry: RouteEntry = {
     buildId: decoded.buildId,
     compatibilityId: options.compatibilityId ?? null,

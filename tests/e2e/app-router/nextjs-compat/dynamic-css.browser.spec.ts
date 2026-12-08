@@ -441,9 +441,9 @@ test("preserves CSS order across layouts, client components, and next/dynamic", 
     await page.click("#dynamic-css-to-page");
     const softComponent = page.locator("#dynamic-css-component");
     await expect(softComponent).toHaveText("Hello Component");
-    expect(
-      await page.evaluate(() => (window as SoftNavWindow).__dynamicCssSoftNavMarker),
-    ).toBe(true);
+    expect(await page.evaluate(() => (window as SoftNavWindow).__dynamicCssSoftNavMarker)).toBe(
+      true,
+    );
     await expect(page.locator("#dynamic-css-server")).toHaveCSS(
       "background-color",
       "rgb(0, 128, 0)",

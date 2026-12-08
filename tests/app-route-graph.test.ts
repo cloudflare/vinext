@@ -1369,7 +1369,11 @@ describe("App Router route graph builder", () => {
         rootBoundaryId: "root-boundary:/",
         pageId: "page:/blog/:slug",
         routeHandlerId: null,
-        layoutIds: ["layout:/", "layout:/!KG1hcmtldGluZyk", "layout:/!KG1hcmtldGluZyk/blog/$d$slug"],
+        layoutIds: [
+          "layout:/",
+          "layout:/!KG1hcmtldGluZyk",
+          "layout:/!KG1hcmtldGluZyk/blog/$d$slug",
+        ],
         templateIds: ["template:/!KG1hcmtldGluZyk/blog/$d$slug"],
         slotIds: ["slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug"],
       });
@@ -1426,7 +1430,9 @@ describe("App Router route graph builder", () => {
         hasDefault: true,
         hasPage: false,
       });
-      expect(segmentGraph.defaults.get("default:slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug")).toEqual({
+      expect(
+        segmentGraph.defaults.get("default:slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug"),
+      ).toEqual({
         id: "default:slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug",
         slotId: "slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug",
         ownerLayoutId: "layout:/!KG1hcmtldGluZyk/blog/$d$slug",
@@ -1459,7 +1465,10 @@ describe("App Router route graph builder", () => {
           return 0;
         });
 
-      expect(rootBoundaryIds).toEqual(["root-boundary:/!KG1hcmtldGluZyk", "root-boundary:/!KHNob3Ap"]);
+      expect(rootBoundaryIds).toEqual([
+        "root-boundary:/!KG1hcmtldGluZyk",
+        "root-boundary:/!KHNob3Ap",
+      ]);
       expect(Array.from(graph.routeManifest.segmentGraph.rootBoundaries.keys()).sort()).toEqual([
         "root-boundary:/!KG1hcmtldGluZyk",
         "root-boundary:/!KHNob3Ap",
@@ -1523,7 +1532,9 @@ describe("App Router route graph builder", () => {
         hasDefault: true,
         hasPage: true,
       });
-      expect(segmentGraph.defaults.get("default:slot:analytics:/!KG1hcmtldGluZyk/dashboard")).toEqual({
+      expect(
+        segmentGraph.defaults.get("default:slot:analytics:/!KG1hcmtldGluZyk/dashboard"),
+      ).toEqual({
         id: "default:slot:analytics:/!KG1hcmtldGluZyk/dashboard",
         slotId: "slot:analytics:/!KG1hcmtldGluZyk/dashboard",
         ownerLayoutId: "layout:/!KG1hcmtldGluZyk/dashboard",
@@ -1532,7 +1543,9 @@ describe("App Router route graph builder", () => {
       });
 
       expect(
-        segmentGraph.slotBindings.get("route:/dashboard::slot:analytics:/!KG1hcmtldGluZyk/dashboard"),
+        segmentGraph.slotBindings.get(
+          "route:/dashboard::slot:analytics:/!KG1hcmtldGluZyk/dashboard",
+        ),
       ).toEqual({
         id: "route:/dashboard::slot:analytics:/!KG1hcmtldGluZyk/dashboard",
         routeId: "route:/dashboard",

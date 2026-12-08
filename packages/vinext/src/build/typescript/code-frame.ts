@@ -38,7 +38,9 @@ export function codeFrameColumns(
       const text = content.length > 0 ? ` ${content}` : "";
       if (number !== location.line) return ` ${paint("gray", gutter)}${text}`;
       // Keep tabs so the caret lines up under tab-indented code.
-      const markerSpacing = content.slice(0, Math.max(location.column - 1, 0)).replace(/[^\t]/g, " ");
+      const markerSpacing = content
+        .slice(0, Math.max(location.column - 1, 0))
+        .replace(/[^\t]/g, " ");
       const markerLine = `\n ${paint("gray", gutter.replace(/\d/g, " "))} ${markerSpacing}${paint(["red", "bold"], "^")}`;
       return `${paint(["red", "bold"], ">")}${paint("gray", gutter)}${text}${markerLine}`;
     })
