@@ -21,6 +21,7 @@ import fs from "node:fs";
 import path, { toSlash } from "pathslash";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { TURBOPACK_JSON_POSTCSS_CONFIG_FILE } from "./plugins/postcss.js";
 import {
   detectProject,
   ensureESModule,
@@ -230,7 +231,8 @@ function usesTailwindTurbopackLoader(root: string): boolean {
 }
 
 // postcss-load-config's search order, as Vite uses it; package.json counts
-// only when it has a `postcss` field.
+// only when it has a `postcss` field. Last comes postcss.config.json, which
+// Turbopack reads and vinext loads when Vite finds nothing else.
 const POSTCSS_CONFIG_SEARCH_ORDER = [
   ".postcssrc",
   ".postcssrc.json",
@@ -248,6 +250,7 @@ const POSTCSS_CONFIG_SEARCH_ORDER = [
   "postcss.config.js",
   "postcss.config.cjs",
   "postcss.config.mjs",
+  TURBOPACK_JSON_POSTCSS_CONFIG_FILE,
 ];
 
 /** The source of the PostCSS config Vite would load, which init never replaces. */

@@ -2229,6 +2229,8 @@ export default nextConfig;
     ["postcss.config.mjs", 'export default { plugins: { "@tailwindcss/postcss": {} } };\n'],
     ["postcss.config.js", "module.exports = { plugins: { autoprefixer: {} } };\n"],
     [".postcssrc.json", '{ "plugins": { "autoprefixer": {} } }\n'],
+    // Turbopack reads postcss.config.json, and so does vinext (#1128).
+    ["postcss.config.json", '{ "plugins": { "@tailwindcss/postcss": {} } }\n'],
   ])("leaves an existing %s untouched", async (file, content) => {
     setupTailwindLoaderProject("@tailwindcss/turbopack");
     writeFile(tmpDir, file, content);

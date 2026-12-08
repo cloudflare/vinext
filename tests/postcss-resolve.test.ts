@@ -329,6 +329,114 @@ module.exports = plugin;`,
       await cleanupDir(dir);
     }
   });
+
+  // --- postcss.config.json (#1128) ---
+  // Turbopack, Next.js 16's default bundler, reads postcss.config.json as
+  // JSON5 (turbopack-node/src/transforms/postcss.rs). postcss-load-config,
+  // which Vite uses, does not look for that name, so vinext loads it.
+
+  const RECORDING_PLUGIN = `
+module.exports = function recordingPlugin(opts) {
+  return { postcssPlugin: "mock-postcss-plugin", options: opts, Once() {} };
+};
+module.exports.postcss = true;
+`;
+
+  it("loads plugins from postcss.config.json in object form, passing each its options", async () => {
+    const dir = await createTmpProject(
+      "postcss.config.json",
+      JSON.stringify({ plugins: { "mock-postcss-plugin": { flavor: "json" } } }),
+      { mockPluginContent: RECORDING_PLUGIN },
+    );
+    try {
+      const result = await resolvePostcssStringPlugins(dir);
+      expect(result?.plugins).toHaveLength(1);
+      expect(result!.plugins[0]).toMatchObject({
+        postcssPlugin: "mock-postcss-plugin",
+        options: { flavor: "json" },
+      });
+    } finally {
+      await cleanupDir(dir);
+    }
+  });
+
+  it("reads postcss.config.json as JSON5, like Turbopack", async () => {
+    const dir = await createTmpProject(
+      "postcss.config.json",
+      `{
+  // Tailwind runs through PostCSS
+  plugins: {
+    'mock-postcss-plugin': { flavor: 'json5', },
+  },
+}`,
+      { mockPluginContent: RECORDING_PLUGIN },
+    );
+    try {
+      const result = await resolvePostcssStringPlugins(dir);
+      expect(result?.plugins).toHaveLength(1);
+      expect(result!.plugins[0]).toMatchObject({ options: { flavor: "json5" } });
+    } finally {
+      await cleanupDir(dir);
+    }
+  });
+
+  it("loads array-form plugins from postcss.config.json and skips disabled entries", async () => {
+    const fsp = await import("node:fs/promises");
+    const dir = await createTmpProject(
+      "postcss.config.json",
+      JSON.stringify({ plugins: ["mock-postcss-plugin", ["mock-postcss-plugin", { n: 2 }]] }),
+      { mockPluginContent: RECORDING_PLUGIN },
+    );
+    try {
+      const result = await resolvePostcssStringPlugins(dir);
+      expect(result?.plugins).toHaveLength(2);
+      expect(result!.plugins[1]).toMatchObject({ options: { n: 2 } });
+
+      await fsp.writeFile(
+        path.join(dir, "postcss.config.json"),
+        JSON.stringify({ plugins: { "mock-postcss-plugin": false } }),
+      );
+      const { postcssCache } = await import("../packages/vinext/src/plugins/postcss.js");
+      postcssCache.clear();
+      expect((await resolvePostcssStringPlugins(dir))?.plugins).toEqual([]);
+    } finally {
+      await cleanupDir(dir);
+    }
+  });
+
+  it("leaves postcss.config.json alone when Vite finds another PostCSS config first", async () => {
+    const fsp = await import("node:fs/promises");
+    const dir = await createTmpProject(
+      "postcss.config.json",
+      JSON.stringify({ plugins: { "mock-postcss-plugin": {} } }),
+    );
+    try {
+      await fsp.writeFile(
+        path.join(dir, ".postcssrc.json"),
+        JSON.stringify({ plugins: { autoprefixer: {} } }),
+      );
+      expect(await resolvePostcssStringPlugins(dir)).toBeUndefined();
+    } finally {
+      await cleanupDir(dir);
+    }
+  });
+
+  it("leaves postcss.config.json alone when package.json has a postcss field", async () => {
+    const fsp = await import("node:fs/promises");
+    const dir = await createTmpProject(
+      "postcss.config.json",
+      JSON.stringify({ plugins: { "mock-postcss-plugin": {} } }),
+    );
+    try {
+      await fsp.writeFile(
+        path.join(dir, "package.json"),
+        JSON.stringify({ postcss: { plugins: { autoprefixer: {} } } }),
+      );
+      expect(await resolvePostcssStringPlugins(dir)).toBeUndefined();
+    } finally {
+      await cleanupDir(dir);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -461,6 +569,63 @@ console.log(styles.main, other.other);`,
       expect(css).toContain("color:green");
       expect(css).toMatch(/_main[_-]/);
       expect(css).toMatch(/_other[_-]/);
+      expect(css).not.toContain("color:red");
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 30000);
+
+  it("applies the plugins of a postcss.config.json to built CSS (#1128)", async () => {
+    const fsp = await import("node:fs/promises");
+    const { build } = await import("vite");
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-postcss-config-json-"));
+    const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+    await fsp.symlink(rootNodeModules, path.join(dir, "node_modules"), "junction");
+    await fsp.writeFile(path.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    const pluginPath = path.join(dir, "color-plugin.cjs");
+    await fsp.writeFile(
+      pluginPath,
+      `const plugin = (options) => ({
+  postcssPlugin: "color-change",
+  Declaration: { color(declaration) { declaration.value = options.color; } },
+});
+plugin.postcss = true;
+module.exports = plugin;`,
+    );
+    await fsp.writeFile(
+      path.join(dir, "postcss.config.json"),
+      `{
+  // The plugin's options come from the config, as in Next.js.
+  "plugins": { ${JSON.stringify(pluginPath)}: { "color": "green" } },
+}`,
+    );
+    await fsp.writeFile(path.join(dir, "global.css"), `.title { color: red; }`);
+    await fsp.writeFile(path.join(dir, "entry.js"), `import "./global.css";`);
+
+    try {
+      await build({
+        root: dir,
+        configFile: false,
+        plugins: [vinext({ disableAppRouter: true })],
+        logLevel: "silent",
+        build: {
+          outDir: "dist",
+          rolldownOptions: { input: path.join(dir, "entry.js") },
+        },
+      });
+      const entries = await fsp.readdir(path.join(dir, "dist"), {
+        recursive: true,
+        withFileTypes: true,
+      });
+      const css = (
+        await Promise.all(
+          entries
+            .filter((entry) => entry.isFile() && entry.name.endsWith(".css"))
+            .map((entry) => fsp.readFile(path.join(entry.parentPath, entry.name), "utf8")),
+        )
+      ).join("\n");
+      expect(css).toContain("color:green");
       expect(css).not.toContain("color:red");
     } finally {
       await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});

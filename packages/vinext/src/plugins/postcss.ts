@@ -1,5 +1,6 @@
 import path from "pathslash";
 import fs from "node:fs";
+import vm from "node:vm";
 import { createRequire } from "node:module";
 import { importExportWithCommonJsFallback } from "../utils/commonjs-loader.js";
 
@@ -29,6 +30,31 @@ export const POSTCSS_CONFIG_FILES = [
   ".postcssrc.yaml",
   ".postcssrc.yml",
 ];
+
+/**
+ * Config names postcss-load-config finds that POSTCSS_CONFIG_FILES leaves out,
+ * because vinext never rewrites them. Any of them, like a `postcss` field in
+ * package.json, means Vite loads a config and postcss.config.json is unused.
+ */
+const VITE_ONLY_POSTCSS_CONFIG_FILES = [
+  ".config/postcssrc",
+  ".config/postcssrc.json",
+  ".config/postcssrc.yaml",
+  ".config/postcssrc.yml",
+  ".config/postcssrc.js",
+  ".config/postcssrc.cjs",
+  ".config/postcssrc.mjs",
+  ".config/postcssrc.ts",
+  ".config/postcssrc.cts",
+  ".config/postcssrc.mts",
+];
+
+/**
+ * Turbopack, Next.js 16's default bundler, also reads `postcss.config.json`,
+ * last in its search order (turbopack-node/src/transforms/postcss.rs).
+ * postcss-load-config does not look for it.
+ */
+export const TURBOPACK_JSON_POSTCSS_CONFIG_FILE = "postcss.config.json";
 
 /**
  * Module-level cache for resolvePostcssStringPlugins — avoids re-scanning per Vite environment.
@@ -72,7 +98,7 @@ async function resolvePostcssStringPluginsUncached(
     }
   }
   if (!configPath) {
-    return undefined;
+    return loadTurbopackJsonPostcssConfig(projectRoot);
   }
 
   // Load the config file
@@ -151,4 +177,94 @@ async function resolvePostcssStringPluginsUncached(
     // re-surfaces it with a clearer message than this opaque build abort.
     return undefined;
   }
+}
+
+function hasPackageJsonPostcssConfig(projectRoot: string): boolean {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(projectRoot, "package.json"), "utf-8"));
+    return pkg?.postcss != null && typeof pkg.postcss === "object";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Parse a JSON5 document, as Turbopack's `JsonSource` does for
+ * `postcss.config.json`. Plain JSON takes the fast path. JSON5 (comments,
+ * unquoted keys, single quotes, trailing commas) is a subset of ES5
+ * expression syntax, so the fallback evaluates the document as one
+ * expression in an empty context. It is the project's own config file, which
+ * a `postcss.config.js` would run anyway.
+ */
+function parseJson5(source: string, filename: string): unknown {
+  try {
+    return JSON.parse(source);
+  } catch {
+    return vm.runInNewContext(`(${source}\n)`, Object.create(null), { filename, timeout: 1000 });
+  }
+}
+
+/**
+ * Load `postcss.config.json` the way Turbopack's PostCSS transform does
+ * (turbopack-node/js/src/transforms/postcss.ts), and hand the plugins to Vite
+ * as `css.postcss`. Only when no config Vite would load sits at the root.
+ *
+ * - Object form: each entry whose options are truthy becomes
+ *   `require(name)(options)`.
+ * - Array form: a name is `[name, {}]`, a tuple is `[name, options]`.
+ *
+ * A config that fails to parse or names a plugin that fails to load throws
+ * with the file named, as Next.js fails the CSS build, instead of leaving the
+ * styles unprocessed without a word.
+ */
+async function loadTurbopackJsonPostcssConfig(
+  projectRoot: string,
+): Promise<{ plugins: unknown[] } | undefined> {
+  const configPath = path.join(projectRoot, TURBOPACK_JSON_POSTCSS_CONFIG_FILE);
+  if (!fs.existsSync(configPath)) return undefined;
+  if (hasPackageJsonPostcssConfig(projectRoot)) return undefined;
+  if (VITE_ONLY_POSTCSS_CONFIG_FILES.some((name) => fs.existsSync(path.join(projectRoot, name)))) {
+    return undefined;
+  }
+
+  const source = fs.readFileSync(configPath, "utf-8");
+  let config: unknown;
+  try {
+    config = parseJson5(source, configPath);
+  } catch (error) {
+    throw new Error(`[vinext] Failed to parse ${configPath}: ${(error as Error).message}`, {
+      cause: error,
+    });
+  }
+  const rawPlugins = (config as { plugins?: unknown } | null)?.plugins;
+  let entries: Array<[unknown, unknown]>;
+  if (Array.isArray(rawPlugins)) {
+    entries = rawPlugins.map((plugin): [unknown, unknown] => {
+      if (Array.isArray(plugin)) return [plugin[0], plugin[1]];
+      if (typeof plugin === "string") return [plugin, {}];
+      return [plugin, undefined];
+    });
+  } else if (rawPlugins && typeof rawPlugins === "object") {
+    entries = Object.entries(rawPlugins).filter(([, options]) => options);
+  } else {
+    entries = [];
+  }
+
+  const req = createRequire(path.join(projectRoot, "package.json"));
+  const plugins = await Promise.all(
+    entries.map(async ([plugin, options]) => {
+      if (typeof plugin !== "string") return plugin;
+      let factory: unknown;
+      try {
+        factory = await loadPluginExport(req.resolve(plugin));
+      } catch (error) {
+        throw new Error(
+          `[vinext] Failed to load PostCSS plugin "${plugin}" from ${configPath}: ${(error as Error).message}`,
+          { cause: error },
+        );
+      }
+      return typeof factory === "function" ? factory(options) : factory;
+    }),
+  );
+  return { plugins };
 }
