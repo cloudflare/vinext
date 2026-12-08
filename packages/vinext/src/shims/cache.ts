@@ -379,6 +379,14 @@ export function io(): Promise<void> {
     markRouteCacheabilityDynamic("`io()` requires request-time execution");
   }
 
+  // Next.js only acts with both a work store and a work unit store
+  // (`if (workStore && workUnitStore)` in io.ts). A Pages Router render has no
+  // work store: in a mixed app it runs under `runOutsideWorkStoreScope` while
+  // the App Router's prerender work unit is still the ALS store, and a hanging
+  // promise there never ends because no prerender owns the Pages render. That
+  // hung `getStaticProps` and `React.use(io())` in a Cache Components build.
+  if (!isInsideWorkStoreScope()) return _resolvedIOPromise;
+
   if (workUnitStore) {
     switch (workUnitStore.type) {
       case "request":

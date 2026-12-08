@@ -3333,6 +3333,7 @@ describe("detectNextIntlConfig", () => {
       serverActionsBodySizeLimitLabel: "1 MB",
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      bundlePagesRouterDependencies: false,
       outputFileTracingIncludes: {},
       outputFileTracingExcludes: {},
       cacheHandler: undefined,

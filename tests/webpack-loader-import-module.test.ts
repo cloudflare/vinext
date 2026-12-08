@@ -1,0 +1,298 @@
+/**
+ * A webpack loader's `this.importModule()` and WebAssembly ES module
+ * integration (`import { add } from "./add.wasm"`), like Next.js 16.4.6 with
+ * Turbopack.
+ *
+ * Ported from Next.js:
+ * - test/e2e/app-dir/webpack-loader-import-module/webpack-loader-import-module.test.ts
+ *   (the fixture is tests/fixtures/app-webpack-loader-import-module, with a
+ *   rule added for the callback forms)
+ * https://github.com/vercel/next.js/tree/v16.4.6/test/e2e/app-dir
+ */
+import fs from "node:fs";
+import type { Server } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { build, type Rollup } from "vite";
+import { createWasmModuleImportPlugin } from "../packages/vinext/src/plugins/wasm-module-import.js";
+import { createImportModuleEvaluator } from "../packages/vinext/src/plugins/webpack-import-module.js";
+import { createLoaderRunner } from "../packages/vinext/src/plugins/webpack-loader-runner.js";
+import {
+  buildAppFixture,
+  fetchHtml,
+  startFixtureServer,
+  type TestServerResult,
+} from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-webpack-loader-import-module");
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-import-module-"));
+afterAll(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+// A WebAssembly binary from its sections (every size here fits one LEB128 byte).
+const wasmName = (value: string) => [value.length, ...Buffer.from(value)];
+const section = (id: number, bytes: number[]) => [id, bytes.length, ...bytes];
+const wasmBinary = (sections: number[][]) =>
+  Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...sections.flat()]);
+const I32 = 0x7f;
+/** Exports `add(a, b)`. */
+const ADD_WASM = wasmBinary([
+  section(1, [1, 0x60, 2, I32, I32, 1, I32]),
+  section(3, [1, 0]),
+  section(7, [1, ...wasmName("add"), 0, 0]),
+  section(10, [1, 7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b]),
+]);
+/**
+ * Imports `double` from "./math.mjs" and exports `quad(x)`, which calls it
+ * twice, as `quad` and as `times-four` (not an identifier).
+ */
+const QUAD_WASM = wasmBinary([
+  section(1, [1, 0x60, 1, I32, 1, I32]),
+  section(2, [1, ...wasmName("./math.mjs"), ...wasmName("double"), 0, 0]),
+  section(3, [1, 0]),
+  section(7, [2, ...wasmName("quad"), 0, 1, ...wasmName("times-four"), 0, 1]),
+  section(10, [1, 8, 0, 0x20, 0, 0x10, 0, 0x10, 0, 0x0b]),
+]);
+
+function writeFiles(dir: string, files: Record<string, string | Buffer>) {
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), content);
+  }
+}
+
+describe("this.importModule", () => {
+  it("evaluates the request in the promise and callback forms and tracks its files", async () => {
+    const root = path.join(tmpDir, "loader-runner");
+    writeFiles(root, {
+      "package.json": JSON.stringify({ type: "module" }),
+      "loaders/import-module.cjs": `module.exports = function () {
+  const callback = this.async();
+  const promised = this.importModule("./data.mjs");
+  this.importModule("./data.mjs", (error, viaCallback) => {
+    if (error) return callback(error);
+    this.importModule("./data.mjs", { publicPath: "/" }, (optionsError, viaOptions) => {
+      if (optionsError) return callback(optionsError);
+      promised.then(
+        (viaPromise) =>
+          callback(null, JSON.stringify({
+            viaPromise: viaPromise.default,
+            sum: viaPromise.sum,
+            viaCallback: viaCallback.default,
+            viaOptions: viaOptions.default,
+          })),
+        callback,
+      );
+    });
+  });
+};
+`,
+      "src/data.mjs": `import { add } from "./add.wasm";
+import leaf from "./leaf.ts";
+export default leaf.label;
+export const sum = add(2, 3);
+`,
+      "src/leaf.ts": `const label: string = "from leaf";\nexport default { label };\n`,
+      "src/add.wasm": ADD_WASM,
+      "src/page.js": "",
+    });
+
+    const runner = createLoaderRunner(root, {
+      evaluateModule: createImportModuleEvaluator({
+        root,
+        getAliases: () => [],
+        getPlugins: () => [createWasmModuleImportPlugin()],
+      }),
+    });
+    const watched: string[] = [];
+    const plugin = {
+      addWatchFile: (file: string) => watched.push(file),
+      warn: () => {},
+      resolve: () => null,
+    } as unknown as Rollup.PluginContext;
+    const result = await runner.run(plugin, {
+      items: [{ loader: "./loaders/import-module.cjs", options: {} }],
+      resourcePath: path.join(root, "src/page.js"),
+      resourceDir: path.join(root, "src"),
+      query: "",
+      content: Buffer.from(""),
+      target: "node",
+      mode: "production",
+      sourceMap: false,
+    });
+
+    expect(JSON.parse(result.content.toString("utf8"))).toEqual({
+      viaPromise: "from leaf",
+      sum: 5,
+      viaCallback: "from leaf",
+      viaOptions: "from leaf",
+    });
+    // Every evaluated file is a dependency of the module, the WebAssembly
+    // binary included, so editing one re-runs the loader.
+    const normalized = watched.map((file) => path.normalize(file));
+    for (const file of ["src/data.mjs", "src/leaf.ts", "src/add.wasm"]) {
+      expect(normalized).toContain(path.join(root, file));
+    }
+  }, 60_000);
+});
+
+describe("WebAssembly ES module integration", () => {
+  const root = path.join(tmpDir, "wasm");
+  beforeAll(() => {
+    writeFiles(root, {
+      "package.json": JSON.stringify({ type: "module" }),
+      "add.wasm": ADD_WASM,
+      "quad.wasm": QUAD_WASM,
+      "math.mjs": "export function double(value) {\n  return value * 2;\n}\n",
+      "entry.js": `import { add } from "./add.wasm";
+import { quad, "times-four" as timesFour } from "./quad.wasm";
+export const results = { add: add(1, 2), quad: quad(3), timesFour: timesFour(5) };
+`,
+    });
+  });
+
+  it("instantiates the module with its imports and exports its exports on the server", async () => {
+    const outDir = path.join(root, "dist-server");
+    await build({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      plugins: [createWasmModuleImportPlugin()],
+      build: {
+        outDir,
+        ssr: path.join(root, "entry.js"),
+        rolldownOptions: { output: { entryFileNames: "entry.mjs" } },
+      },
+    });
+    const output = (await import(pathToFileURL(path.join(outDir, "entry.mjs")).href)) as {
+      results: unknown;
+    };
+    expect(output.results).toEqual({ add: 3, quad: 12, timesFour: 20 });
+  }, 60_000);
+
+  it("fetches and instantiates the emitted file in the browser", async () => {
+    const outDir = path.join(root, "dist-client");
+    await build({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      plugins: [createWasmModuleImportPlugin()],
+      build: {
+        outDir,
+        assetsInlineLimit: 0,
+        rolldownOptions: {
+          input: path.join(root, "entry.js"),
+          output: { entryFileNames: "entry.js" },
+        },
+      },
+    });
+    const files = fs.readdirSync(outDir, { recursive: true, encoding: "utf8" });
+    const wasmFiles = files.filter((file) => file.endsWith(".wasm"));
+    expect(wasmFiles).toHaveLength(2);
+
+    // Run the chunk with `fetch` serving the emitted files.
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL) => {
+      const file = path.join(outDir, new URL(String(input), "http://localhost/").pathname);
+      return new Response(fs.readFileSync(file), {
+        headers: { "content-type": "application/wasm" },
+      });
+    }) as typeof fetch;
+    try {
+      const output = (await import(pathToFileURL(path.join(outDir, "entry.js")).href)) as {
+        results: unknown;
+      };
+      expect(output.results).toEqual({ add: 3, quad: 12, timesFour: 20 });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  }, 60_000);
+});
+
+/** The text of the element with `id`. */
+function textOf(html: string, id: string): string | undefined {
+  const match = new RegExp(`<p[^>]*\\bid="${id}"[^>]*>([\\s\\S]*?)</p>`).exec(html);
+  return match?.[1]!.replaceAll("<!-- -->", "");
+}
+
+function expectImportModuleOutput(html: string) {
+  expect(textOf(html, "title")).toBe("Import Module Works");
+  expect(textOf(html, "items")).toBe("apple, banana, cherry");
+  // CJS dependency that itself requires a JSON file
+  expect(textOf(html, "cjs-greeting")).toBe("hello from cjs");
+  expect(textOf(html, "version")).toBe("1.0.0");
+  // ESM dependency imported from config-data.ts
+  expect(textOf(html, "esm-label")).toBe("hello from esm");
+  // ESM .mjs module (config-data.mjs)
+  expect(textOf(html, "mjs-title")).toBe("ESM Config Works");
+  expect(textOf(html, "mjs-esm-label")).toBe("hello from esm");
+  // resolveAlias: importModule with alias as request
+  expect(textOf(html, "alias-value")).toBe("resolved via alias");
+  // resolveAlias: dependency of importModule target uses alias
+  expect(textOf(html, "alias-dep-label")).toBe("hello from esm");
+  // loader rules: importModule on file requiring custom loader
+  expect(textOf(html, "custom-data-value")).toBe("hello from custom loader");
+  // loader rules: dependency of importModule target needs custom loader
+  expect(textOf(html, "consumed-value")).toBe("hello from custom loader");
+  // new URL('./image.png', import.meta.url) in url-wasm-data.ts
+  expect(textOf(html, "image-url")).toContain("image");
+  expect(textOf(html, "image-url")).toMatch(/\.png/);
+  // WebAssembly add(1, 2) from add.wasm in url-wasm-data.ts
+  expect(textOf(html, "wasm-add-result")).toBe("3");
+  // Dynamic import('./module.js') in url-wasm-data.ts
+  expect(textOf(html, "dynamic-value")).toBe("loaded dynamically");
+  // The same from url-wasm-data.mjs
+  expect(textOf(html, "mjs-image-url")).toContain("image");
+  expect(textOf(html, "mjs-image-url")).toMatch(/\.png/);
+  expect(textOf(html, "mjs-wasm-add-result")).toBe("30");
+  expect(textOf(html, "mjs-dynamic-value")).toBe("loaded dynamically");
+  // The callback forms (vinext's addition to the fixture).
+  expect(textOf(html, "via-callback")).toBe("ESM Config Works");
+  expect(textOf(html, "via-callback-options")).toBe("resolved via alias");
+}
+
+describe("webpack-loader-import-module in production", () => {
+  let server: Server | undefined;
+  let outDir = "";
+  let baseUrl = "";
+
+  beforeAll(async () => {
+    const entry = await buildAppFixture(FIXTURE_DIR);
+    outDir = path.dirname(path.dirname(entry));
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    ({ server } = await startProdServer({ port: 0, outDir, noCompression: true }));
+    const address = server.address();
+    baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
+  }, 120_000);
+
+  afterAll(() => {
+    server?.close();
+    if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
+  it("should support this.importModule() in a webpack loader", async () => {
+    const { res, html } = await fetchHtml(baseUrl, "/");
+    expect(res.status).toBe(200);
+    expectImportModuleOutput(html);
+  });
+});
+
+describe("webpack-loader-import-module in development", () => {
+  let dev: TestServerResult;
+
+  beforeAll(async () => {
+    dev = await startFixtureServer(FIXTURE_DIR, { appRouter: true });
+  }, 60_000);
+
+  afterAll(async () => {
+    await dev?.server.close();
+  });
+
+  it("should support this.importModule() in a webpack loader", async () => {
+    const { res, html } = await fetchHtml(dev.baseUrl, "/");
+    expect(res.status).toBe(200);
+    expectImportModuleOutput(html);
+  });
+});

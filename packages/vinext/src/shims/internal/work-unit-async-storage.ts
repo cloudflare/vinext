@@ -11,11 +11,20 @@
  */
 import type { AsyncLocalStorage } from "node:async_hooks";
 import { getOrCreateAls } from "./als-registry.js";
+import type { StagedRenderingController } from "./staged-rendering.js";
 
 // ── WorkUnitStore discriminated union ───────────────────────────────────
 
 export type RequestStore = {
   readonly type: "request";
+  /**
+   * A staged render's stage controller (Next.js's
+   * `requestStore.stagedRendering`): request APIs wait on its stages and sync
+   * IO interrupts the current one.
+   */
+  readonly stagedRendering?: StagedRenderingController | null;
+  /** Aborted on sync IO in an abortable staged render (Next.js's validation render). */
+  readonly controller?: AbortController;
 };
 
 export type PrerenderStore = {
@@ -26,6 +35,22 @@ export type PrerenderStore = {
   readonly route?: string;
   /** Interrupts the owning prerender without exposing a catchable error to user code. */
   readonly signalPrerenderBailout?: (expression: string) => void;
+  /**
+   * The final prerender's stage controller (Next.js's
+   * `prerenderStore.stagedRendering`). Absent in a prospective render.
+   */
+  readonly stagedRendering?: StagedRenderingController | null;
+  /**
+   * The render's React abort controller, which sync IO aborts (Next.js's
+   * `prerenderStore.controller`). Absent where sync IO isn't tracked, like a
+   * prospective render.
+   */
+  readonly controller?: AbortController;
+  /**
+   * Records sync IO that cut the prerender short; the owner fails the route
+   * with it, as Next.js's `throwIfSyncIOUsed`.
+   */
+  readonly onSyncIO?: (error: Error) => void;
 };
 
 export type CacheStore = {

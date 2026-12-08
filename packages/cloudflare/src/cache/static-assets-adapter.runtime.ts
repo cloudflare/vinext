@@ -16,8 +16,8 @@ import { getHeadersContext } from "vinext/shims/headers";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { getRequestContext, isInsideUnifiedScope } from "vinext/shims/unified-request-context";
 import type { StaticAssetsAdapterOptions } from "./static-assets-adapter.js";
+import { FULL_SEGMENT_REQUEST_KEY } from "vinext/internal/server/app-segment-request-key";
 import {
-  FULL_SEGMENT_KEY,
   PACKED_SEGMENTS_LENGTH_BYTES,
   segmentAssetKey,
   STATIC_ASSET_CACHE_PATH,
@@ -116,6 +116,13 @@ function unpackSegments(
   return { rscData: file.slice(bodyStart, bodyStart + rscByteLength!), segmentData };
 }
 
+/** The index answered with a status other than 404: the read failed, nothing is known. */
+class IndexLoadError extends Error {
+  constructor(readonly status: number) {
+    super(`[vinext] Static Assets cache: reading the index returned ${status}`);
+  }
+}
+
 async function readPostponed(response: Response | undefined): Promise<string | undefined> {
   if (!response) return undefined;
   if (response.ok) return response.text();
@@ -156,9 +163,13 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       // The build writes no index when it packages no entries; any other
-      // failure is retried by the next request.
-      if (response.status === 404) this.index = null;
-      return null;
+      // failure is retried by the next request, and the reader decides what
+      // it means (IndexLoadError).
+      if (response.status === 404) {
+        this.index = null;
+        return null;
+      }
+      throw new IndexLoadError(response.status);
     }
     const value: unknown = await response.json();
     return (this.index =
@@ -167,7 +178,16 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
 
   async get(key: string): Promise<CacheHandlerValue | null> {
     const id = await cacheAssetId(key);
-    const metadata: unknown = (await this.loadIndex())?.[id];
+    let index: StaticAssetCacheIndex | null;
+    try {
+      index = await this.loadIndex();
+    } catch (error) {
+      // An entry the index can't be read for is a miss: the page renders, as
+      // it would without this adapter.
+      if (error instanceof IndexLoadError) return null;
+      throw error;
+    }
+    const metadata: unknown = index?.[id];
     if (!isMetadata(metadata)) return null;
 
     const extension = metadata.kind;
@@ -255,7 +275,9 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
   /**
    * One segment response of an `rsc` entry stored with `segmentsApart`: its
    * own asset, or, for a `/_full` that is the payload, the entry's file. Null
-   * for an entry without them or a key it doesn't have (no such asset).
+   * for an entry without them or a key it doesn't have (no such asset). A
+   * failed read, of the index included, throws (`CacheHandler.getSegment`):
+   * a miss would tell the caller the entry has no such segment.
    */
   async getSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
     const id = await cacheAssetId(key);
@@ -264,7 +286,7 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
       return null;
     }
     const assetName =
-      segmentKey === FULL_SEGMENT_KEY && metadata.fullIsPayload === true
+      segmentKey === FULL_SEGMENT_REQUEST_KEY && metadata.fullIsPayload === true
         ? `${id}.rsc`
         : `${await cacheAssetId(segmentAssetKey(key, segmentKey))}.segment`;
     const response = await this.assets.fetch(

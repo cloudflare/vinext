@@ -59,12 +59,14 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
+  NEXT_ROUTER_STATE_TREE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_PAGES_NOT_FOUND_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
   responseWithoutMiddlewareSetCookie,
 } from "./headers.js";
+import { carriesFlightRouterState } from "./app-mounted-layouts.js";
 import type { ReactFormState } from "react-dom/client";
 import {
   getRequestExecutionContext,
@@ -1365,7 +1367,11 @@ async function readRouteTreeSkeleton<TRoute extends AppRscHandlerRoute>(
     }
     return await read(pathnames);
   } catch (error) {
-    console.error("[vinext] Route tree skeleton read error:", error);
+    // The tree row is built from the route, so `/_tree` still answers without
+    // its skeleton, and the client fetches the root segment instead; Next.js
+    // likewise treats a segment it fails to load as one it has no prefetch
+    // for (file-system-cache.ts:309-314, v16.4.6).
+    console.error("[vinext] Route tree skeleton unavailable (store read or shell render failed):", error);
     return null;
   }
 }
@@ -1983,11 +1989,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             props.kind === "app-page" &&
             responseStagePolicy !== null &&
             (dispatchRequest.headers.has(VINEXT_MOUNTED_LAYOUTS_HEADER) ||
-              dispatchRequest.headers.has(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER))
+              dispatchRequest.headers.has(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER) ||
+              carriesFlightRouterState(dispatchRequest.headers.get(NEXT_ROUTER_STATE_TREE_HEADER)))
           ) {
             const headers = new Headers(dispatchRequest.headers);
             headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
             headers.delete(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER);
+            // The router state tree names what the client holds too.
+            if (carriesFlightRouterState(headers.get(NEXT_ROUTER_STATE_TREE_HEADER))) {
+              headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
+            }
             dispatchRequest = cloneRequestWithHeaders(dispatchRequest, headers);
           }
           let dispatchProps = props;

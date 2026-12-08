@@ -239,4 +239,70 @@ describe("serveAppPageSegmentPrefetch", () => {
     });
     expect(miss?.status).toBe(404);
   });
+  function storedApartEntry() {
+    return vi.fn(async () => ({
+      isStale: false,
+      value: {
+        cacheControl: { revalidate: 60, expire: 300 },
+        value: {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new TextEncoder().encode("whole payload").buffer,
+          segmentDataStoredApart: true,
+        },
+      },
+    }));
+  }
+
+  // Next.js treats a segment it fails to load as one it has no prefetch for
+  // (file-system-cache.ts:309-314, then app-page-runtime.ts:2163-2175).
+  it("answers a failed read of a segment stored apart as an uncached miss, without a split", async () => {
+    const isrGetSegment = vi.fn(async () => {
+      throw new Error("asset fetch failed");
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const prerenderToReadableStream = vi.fn();
+    try {
+      const response = await serveAppPageSegmentPrefetch(
+        pageOptions({
+          isrGet: storedApartEntry(),
+          isrGetSegment,
+          prerenderToReadableStream,
+          revalidateSeconds: 60,
+          expireSeconds: 300,
+        }),
+        "/blog/$d$slug",
+        { isDraftMode: false, renderPage: vi.fn() },
+      );
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get("cache-control")).not.toContain("s-maxage");
+      expect(prerenderToReadableStream).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("serves /_full of an entry stored apart from its payload without a segment read", async () => {
+    const isrGetSegment = vi.fn(async () => null);
+    const response = await serveAppPageSegmentPrefetch(
+      pageOptions({ isrGet: storedApartEntry(), isrGetSegment }),
+      "/_full",
+      { isDraftMode: false, renderPage: vi.fn() },
+    );
+    expect(await response?.text()).toBe("whole payload");
+    expect(isrGetSegment).not.toHaveBeenCalled();
+  });
+
+  it("serves an empty segment stored apart as a hit", async () => {
+    const response = await serveAppPageSegmentPrefetch(
+      pageOptions({
+        isrGet: storedApartEntry(),
+        isrGetSegment: vi.fn(async () => new ArrayBuffer(0)),
+      }),
+      "/blog/$d$slug",
+      { isDraftMode: false, renderPage: vi.fn() },
+    );
+    expect(response?.status).toBe(200);
+    expect(await response?.text()).toBe("");
+  });
 });

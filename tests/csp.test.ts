@@ -119,9 +119,16 @@ describe("CSP nonce helpers", () => {
     );
   });
 
-  it("throws on HTML-escape characters using Next.js-compatible messaging", () => {
-    expect(() => getScriptNonceFromHeader("script-src 'nonce-bad&nonce'")).toThrow(
-      "Nonce value from Content-Security-Policy contained HTML escape characters.\nLearn more: https://nextjs.org/docs/messages/nonce-contained-invalid-characters",
-    );
+  // Ported from Next.js: packages/next/src/server/app-render/get-script-nonce-from-header.test.ts
+  it("ignores malformed nonce values", () => {
+    expect(getScriptNonceFromHeader("script-src 'nonce-bad&nonce'")).toBeUndefined();
+    expect(getScriptNonceFromHeader(`script-src 'nonce-"><script></script>"'`)).toBeUndefined();
+    expect(getScriptNonceFromHeader(`script-src 'nonce-" onerror="alert(1)'`)).toBeUndefined();
+  });
+
+  it("skips malformed nonce values and keeps looking for a valid one", () => {
+    expect(
+      getScriptNonceFromHeader(`script-src 'nonce-" onerror="alert(1)' 'nonce-cmFuZG9tCg=='`),
+    ).toBe("cmFuZG9tCg==");
   });
 });

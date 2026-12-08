@@ -2034,6 +2034,11 @@ describe("build-time defines (Pages Router)", () => {
     );
   });
 
+  // packages/next/src/build/define-env.ts:263: the useOffline gate.
+  it("useOffline define defaults to false", () => {
+    expect(server.config.define?.["process.env.__NEXT_USE_OFFLINE"]).toBe(JSON.stringify(false));
+  });
+
   it("Next.js test mode defaults to false", () => {
     expect(server.config.define?.["process.env.__NEXT_TEST_MODE"]).toBe(JSON.stringify(false));
   });

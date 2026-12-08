@@ -7369,6 +7369,8 @@ describe("next/cache shim", () => {
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/io.ts
   it("io returns a hanging promise during prerender", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
 
@@ -7377,7 +7379,7 @@ describe("next/cache shim", () => {
     // run() returns whatever the callback returns — a hanging promise.
     const hanging = workUnitAsyncStorage.run(
       { type: "prerender", renderSignal: controller.signal },
-      io,
+      () => runInWorkStoreScope(io),
     );
 
     // The promise should not be resolved or rejected (it's "hanging")
@@ -7459,6 +7461,8 @@ describe("next/cache shim", () => {
 
   it("io tells a cacheability probe's owner before hanging, and not a build prerender", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { CACHEABILITY_REQUEST_STATE } =
       await import("../packages/vinext/src/shims/cacheability-classification.js");
     const { runWithExecutionContext } =
@@ -7470,7 +7474,7 @@ describe("next/cache shim", () => {
       const controller = new AbortController();
       const promise = workUnitAsyncStorage.run(
         { type: "prerender", renderSignal: controller.signal, signalPrerenderBailout },
-        io,
+        () => runInWorkStoreScope(io),
       );
       controller.abort();
       return promise.catch(() => {});
@@ -7491,6 +7495,8 @@ describe("next/cache shim", () => {
 
   it("io rejects hanging promise on abort when prerendering", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
 
@@ -7498,7 +7504,7 @@ describe("next/cache shim", () => {
 
     const hanging = workUnitAsyncStorage.run(
       { type: "prerender", renderSignal: controller.signal },
-      io,
+      () => runInWorkStoreScope(io),
     );
 
     expect(hanging).toBeInstanceOf(Promise);
@@ -7510,6 +7516,8 @@ describe("next/cache shim", () => {
 
   it("io returns rejected promise when signal already aborted", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
 
@@ -7518,7 +7526,7 @@ describe("next/cache shim", () => {
 
     const promise = workUnitAsyncStorage.run(
       { type: "prerender", renderSignal: controller.signal },
-      io,
+      () => runInWorkStoreScope(io),
     );
 
     await expect(promise).rejects.toThrow(/prerendering/i);
@@ -7526,6 +7534,8 @@ describe("next/cache shim", () => {
 
   it("io does not emit unhandled rejection when signal already aborted", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
 
@@ -7541,7 +7551,7 @@ describe("next/cache shim", () => {
 
       const promise = workUnitAsyncStorage.run(
         { type: "prerender", renderSignal: controller.signal, route: "/test" },
-        io,
+        () => runInWorkStoreScope(io),
       );
 
       // Wait a tick for potential unhandled rejection to be detected
@@ -7557,6 +7567,29 @@ describe("next/cache shim", () => {
       expect(unhandledRejections.length).toBe(0);
     } finally {
       process.off("unhandledRejection", onUnhandledRejection);
+    }
+  });
+
+  // Ported from Next.js test/e2e/app-dir/io (pages-gsp, pages-use with Cache
+  // Components). A mixed app's Pages render runs outside the work store while
+  // the App Router's prerender work unit is still current; Next.js's io()
+  // needs both stores, so it resolves there instead of hanging the build.
+  it("io resolves for a Pages render under the App Router's prerender work unit", async () => {
+    const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope, runOutsideWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+
+    const controller = new AbortController();
+    try {
+      const promise = workUnitAsyncStorage.run(
+        { type: "prerender", renderSignal: controller.signal, route: "/pages-gsp" },
+        () => runInWorkStoreScope(() => runOutsideWorkStoreScope(io)),
+      );
+      await expect(promise).resolves.toBeUndefined();
+    } finally {
+      controller.abort();
     }
   });
 

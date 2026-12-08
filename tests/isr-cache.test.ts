@@ -18,7 +18,9 @@ import {
   appIsrRouteKey,
   isrGet,
   isrGetFallbackShell,
+  isrGetFallbackShellSegment,
   isrGetReadsFallbackShells,
+  isrReadRouteTreeSkeleton,
   isrPageReadsFindOwnShells,
   isrSet,
   buildPagesCacheValue,
@@ -1272,6 +1274,96 @@ describe("Pages cache pathname identity", () => {
       variants.map((variant) => pagesIsrCacheKey(pathname, "build-a", variant)),
     );
     expect(new Set(keys).size).toBe(keys.length);
+  });
+});
+
+// A shell is read from the data cache first, then from the adapter that
+// packages the build's shells, so one of its segments stored apart is asked of
+// them in the same order.
+describe("isrGetFallbackShellSegment", () => {
+  afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
+
+  function packagedAdapter(bytes: ArrayBuffer | null) {
+    const getSegment = vi.fn(async () => bytes);
+    setCdnCacheAdapter({
+      async get() {
+        return null;
+      },
+      getSegment,
+    } as unknown as CdnCacheAdapter);
+    return getSegment;
+  }
+
+  it("reads the data cache's segment without asking the packaged adapter", async () => {
+    const handler = Object.assign(new MemoryCacheHandler(), {
+      getSegment: vi.fn(async () => new TextEncoder().encode("data").buffer),
+    });
+    setCacheHandler(handler);
+    const packaged = packagedAdapter(new TextEncoder().encode("packaged").buffer);
+
+    const bytes = await isrGetFallbackShellSegment("shell-key", "/_index");
+
+    expect(new TextDecoder().decode(bytes!)).toBe("data");
+    expect(handler.getSegment).toHaveBeenCalledWith("shell-key", "/_index");
+    expect(packaged).not.toHaveBeenCalled();
+  });
+
+  it("asks the packaged adapter when the data cache has no such segment", async () => {
+    const handler = Object.assign(new MemoryCacheHandler(), {
+      getSegment: vi.fn(async () => null),
+    });
+    setCacheHandler(handler);
+    const packaged = packagedAdapter(new TextEncoder().encode("packaged").buffer);
+
+    const bytes = await isrGetFallbackShellSegment("shell-key", "/_index");
+
+    expect(new TextDecoder().decode(bytes!)).toBe("packaged");
+    expect(packaged).toHaveBeenCalledWith("shell-key", "/_index");
+  });
+});
+
+// `/_tree` sends the skeleton stored with the page's entry: from its segment
+// map, or read on its own from a store that keeps segments apart.
+describe("isrReadRouteTreeSkeleton", () => {
+  afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
+
+  function entryHandler(value: Record<string, unknown>) {
+    return Object.assign(new MemoryCacheHandler(), {
+      get: vi.fn(async () => ({
+        lastModified: Date.now(),
+        value: { kind: "APP_PAGE", html: "", rscData: new ArrayBuffer(0), ...value },
+      })),
+      getSegment: vi.fn(async (_key: string, segmentKey: string) =>
+        segmentKey === "/_tree" ? new TextEncoder().encode("apart").buffer : null,
+      ),
+    });
+  }
+
+  it("reads the skeleton from the entry's segment map", async () => {
+    const handler = entryHandler({
+      segmentData: { "/_tree": new TextEncoder().encode("map").buffer },
+    });
+    setCacheHandler(handler);
+
+    const skeleton = await isrReadRouteTreeSkeleton("page-key", false);
+
+    expect(new TextDecoder().decode(skeleton!)).toBe("map");
+    expect(handler.getSegment).not.toHaveBeenCalled();
+  });
+
+  it("reads the skeleton of an entry stored apart on its own", async () => {
+    const handler = entryHandler({ segmentDataStoredApart: true });
+    setCacheHandler(handler);
+
+    const skeleton = await isrReadRouteTreeSkeleton("page-key", false);
+
+    expect(new TextDecoder().decode(skeleton!)).toBe("apart");
+    expect(handler.getSegment).toHaveBeenCalledWith("page-key", "/_tree");
+  });
+
+  it("has no skeleton for an entry without segments", async () => {
+    setCacheHandler(entryHandler({}));
+    await expect(isrReadRouteTreeSkeleton("page-key", false)).resolves.toBeNull();
   });
 });
 

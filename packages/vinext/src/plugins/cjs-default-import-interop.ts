@@ -373,6 +373,18 @@ export function createCjsDefaultImportInteropPlugin(): Plugin {
           }
           if (!resolved || resolved.id.startsWith("\0")) continue;
           let file = resolved.id.split("?")[0]!;
+          // A bare external (a Pages Router dependency loaded from
+          // node_modules, or a server external package) is a CommonJS
+          // external in Turbopack, read through the same `interopEsm`, while
+          // Node's `import` hands over `module.exports`. Check the file Node
+          // loads for it.
+          if (resolved.external && !path.isAbsolute(file)) {
+            try {
+              file = createRequire(id.split("?")[0]!).resolve(file);
+            } catch {
+              continue;
+            }
+          }
           // An optimized dependency is ESM now; what matters is its source.
           // Vite 8's own interop for it follows the same Node rule as
           // Rolldown, so it needs the rewrite too.

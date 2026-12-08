@@ -299,7 +299,7 @@ export function writeConfigurationDefaults(
 
   if (suggestedActions.length < 1 && requiredActions.length < 1) return;
 
-  fs.writeFileSync(tsConfigPath, updateJsonc(userTsConfigContent, userTsConfig as JsoncValue));
+  fs.writeFileSync(tsConfigPath, updateJsonc(userTsConfigContent, userTsConfig as unknown as JsoncValue));
 
   log.info("");
   if (isFirstTimeSetup) {

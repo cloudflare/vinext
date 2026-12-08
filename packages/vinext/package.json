@@ -126,6 +126,10 @@
       "types": "./dist/server/app-rsc-vary.d.ts",
       "import": "./dist/server/app-rsc-vary.js"
     },
+    "./internal/server/app-segment-request-key": {
+      "types": "./dist/server/app-segment-request-key.d.ts",
+      "import": "./dist/server/app-segment-request-key.js"
+    },
     "./internal/server/prerender-manifest": {
       "types": "./dist/server/prerender-manifest.d.ts",
       "import": "./dist/server/prerender-manifest.js"

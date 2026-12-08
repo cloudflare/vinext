@@ -73,6 +73,9 @@ import { detectDomainLocale } from "../utils/domain-locale.js";
 import { normalizePathTrailingSlash } from "vinext/shims/url-utils";
 import { buildPagesDataHref } from "vinext/shims/internal/pages-data-url";
 import { resolveBuiltPagesEntryPath, resolveBuiltRscEntryPath } from "./server-entry.js";
+import { reportNextBuildError } from "./build-error-report.js";
+import { formatUserErrorStack } from "./user-error-report.js";
+import { throwEmptyGenerateStaticParamsError } from "vinext/shims/internal/empty-generate-static-params-error";
 import {
   matchesMiddlewarePathname,
   type MatcherConfig,
@@ -172,6 +175,30 @@ function readDiscoveryUserFailure(response: Response, text: string): string | nu
   }
 }
 
+/**
+ * The stack of the user function failure the endpoint reported, which the
+ * build prints the way Next.js prints a generateStaticParams error.
+ */
+function readDiscoveryUserFailureStack(text: string): string | null {
+  try {
+    const value = JSON.parse(text) as { stack?: unknown } | null;
+    return typeof value?.stack === "string" && value.stack.length > 0 ? value.stack : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A user function failure that came with its stack. */
+class DiscoveryUserFunctionError extends Error {
+  constructor(
+    message: string,
+    readonly userMessage: string,
+    readonly userStack: string,
+  ) {
+    super(message);
+  }
+}
+
 /** Framework manifests live in `<outDir>/server`, `dist/server` by default. */
 function resolveManifestDir(
   root: string,
@@ -240,7 +267,26 @@ function addPath(paths: string[], seen: Set<string>, pathname: string): void {
   paths.push(pathname);
 }
 
+function findDiscoveryUserFunctionError(error: unknown): DiscoveryUserFunctionError | null {
+  for (let current = error; current instanceof Error; current = current.cause) {
+    if (current instanceof DiscoveryUserFunctionError) return current;
+  }
+  return null;
+}
+
 function throwDiscoveryFailure(route: string, error: unknown): never {
+  // A user function that threw with its stack fails the build as Next.js
+  // reports it: the source-mapped error with its code frame, then
+  // `> Build error occurred` (build/user-error-report.ts).
+  const userError = findDiscoveryUserFunctionError(error);
+  if (userError) {
+    console.error(formatUserErrorStack(userError.userStack));
+    const [, name = "Error", userMessage = userError.userMessage] =
+      /^([A-Za-z_$][\w$]*): ([\s\S]*)$/.exec(userError.userMessage) ?? [];
+    const reported = new Error(userMessage, { cause: error });
+    reported.name = name;
+    throw reportNextBuildError(reported);
+  }
   const message = error instanceof Error ? error.message : String(error);
   if (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(message)) {
     throw new Error(
@@ -416,11 +462,15 @@ async function fetchDiscoveryEndpoint(
       const detail =
         userFailure ??
         (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(text) ? text.trim() : "");
+      const userStack = userFailure === null ? null : readDiscoveryUserFailureStack(text);
+      const failureMessage = `path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`;
       lastError = redirected
         ? new Error(
             `path discovery returned a redirect (HTTP ${res.status}); refusing to follow it with the prerender secret`,
           )
-        : new Error(`path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+        : userFailure !== null && userStack !== null
+          ? new DiscoveryUserFunctionError(failureMessage, userFailure, userStack)
+          : new Error(failureMessage);
       // A newly applied route can briefly reach the previous Worker (404, or a
       // Pages redirect when its capability doesn't match this build), and
       // version-metadata validation rejects that mismatch with 503. Cloudflare
@@ -916,7 +966,12 @@ async function collectAppPaths(options: {
             // A shared layout's results serve every route under it, so its
             // root param errors name the first route that asks.
             if (route !== undefined) search.set("route", route);
-            if (rejectEmptyResults) search.set("rejectEmptyResults", "1");
+            if (rejectEmptyResults) {
+              search.set("rejectEmptyResults", "1");
+              // The server throws the module's anchored error itself
+              // (shims/internal/empty-generate-static-params-error.ts).
+              search.set("throwOnEmptyResults", "1");
+            }
             const text = await fetchDiscoveryEndpoint(
               `${options.baseUrl}/__vinext/prerender/static-params?${search}`,
               options.secretHeaders,
@@ -945,13 +1000,9 @@ async function collectAppPaths(options: {
           staticParamsCache.set(cacheKey, request);
         }
         const value = await request;
-        if (rejectEmptyResults && value?.length === 0) {
-          throw new Error(
-            "When using Cache Components, all `generateStaticParams` functions must return at least one result. " +
-              "This is to ensure that we can perform build-time validation that there is no other dynamic accesses that would cause a runtime error.\n\n" +
-              "Learn more: https://nextjs.org/docs/messages/empty-generate-static-params",
-          );
-        }
+        // A server that predates `throwOnEmptyResults` answers the empty
+        // result instead, so it is rejected here without a user frame.
+        if (rejectEmptyResults && value?.length === 0) throwEmptyGenerateStaticParamsError(undefined);
         return value;
       };
     },

@@ -21,6 +21,7 @@
 import { runnerImport, type Alias, type Plugin } from "vite";
 import commonjs from "vite-plugin-commonjs";
 import path from "pathslash";
+import { wasmFileOfModuleId } from "./wasm-module-import.js";
 import type { ImportModuleEvaluator } from "./webpack-loader-runner.js";
 
 const ENTRY_ID = "virtual:vinext-import-module";
@@ -65,10 +66,13 @@ export function createImportModuleEvaluator(options: {
     });
     return {
       exports: module.default,
-      // Virtual modules have no file.
-      dependencies: dependencies.filter(
-        (file): file is string => typeof file === "string" && path.isAbsolute(file),
-      ),
+      // Virtual modules have no file, except a WebAssembly module's.
+      dependencies: dependencies.flatMap((file) => {
+        if (typeof file !== "string") return [];
+        if (path.isAbsolute(file)) return [file];
+        const wasmFile = wasmFileOfModuleId(file);
+        return wasmFile ? [wasmFile] : [];
+      }),
     };
   };
 }

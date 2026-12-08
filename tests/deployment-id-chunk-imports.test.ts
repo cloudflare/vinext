@@ -8,7 +8,10 @@
  * server puts on script tags must also be on every import between chunks.
  */
 import { describe, expect, it } from "vite-plus/test";
-import { appendDeploymentIdToChunkImports } from "../packages/vinext/src/plugins/deployment-id-chunk-imports.js";
+import {
+  appendDeploymentIdToChunkImports,
+  createDeploymentIdChunkImportsPlugin,
+} from "../packages/vinext/src/plugins/deployment-id-chunk-imports.js";
 
 const chunk = (
   fileName: string,
@@ -103,6 +106,41 @@ describe("appendDeploymentIdToChunkImports", () => {
   it("returns null for a chunk that imports no other chunk", () => {
     expect(
       appendDeploymentIdToChunkImports("export const a = 1;", chunk("_next/static/a.js"), "dpl_1"),
+    ).toBeNull();
+  });
+});
+
+describe("createDeploymentIdChunkImportsPlugin in web worker bundles", () => {
+  type RenderChunk = (
+    this: { environment?: unknown },
+    code: string,
+    chunk: { fileName: string; imports: string[]; dynamicImports: string[] },
+  ) => { code: string } | null;
+
+  // test/e2e/app-dir/worker "should support web workers with dynamic
+  // imports": the worker's own dynamic import loads a `/_next/static` chunk,
+  // which Next.js requests with `?dpl=`. A worker bundle's plugin context has
+  // no client environment.
+  it("versions a worker chunk's dynamic imports", () => {
+    const plugin = createDeploymentIdChunkImportsPlugin(() => "dpl_1", { worker: true });
+    const renderChunk = plugin.renderChunk as unknown as RenderChunk;
+    const result = renderChunk.call(
+      {},
+      'import("./worker-dep-abc.js");',
+      chunk("_next/static/worker-abc.js", [], ["_next/static/worker-dep-abc.js"]),
+    );
+    expect(result?.code).toBe('import("./worker-dep-abc.js?dpl=dpl_1");');
+  });
+
+  it("still skips server environments outside worker bundles", () => {
+    const plugin = createDeploymentIdChunkImportsPlugin(() => "dpl_1");
+    const renderChunk = plugin.renderChunk as unknown as RenderChunk;
+    expect(
+      renderChunk.call(
+        { environment: { config: { consumer: "server" } } },
+        'import("./a.js");',
+        chunk("a/entry.js", [], ["a/a.js"]),
+      ),
     ).toBeNull();
   });
 });

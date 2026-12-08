@@ -33,6 +33,32 @@ export const HEAD_SEGMENT_REQUEST_KEY = "/_head";
 export const TREE_SEGMENT_REQUEST_KEY = "/_tree";
 /** The whole prerendered page payload. */
 export const FULL_SEGMENT_REQUEST_KEY = "/_full";
+
+function bytesOf(value: ArrayBuffer | ArrayBufferView): Uint8Array {
+  return value instanceof ArrayBuffer
+    ? new Uint8Array(value)
+    : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+}
+
+/**
+ * Whether a stored segment is a `/_full` that holds the page's payload byte
+ * for byte, as Next.js's `/_full` does (collect-segment-data.tsx:327): a store
+ * then keeps the payload once and serves `/_full` from it. Every writer and
+ * reader that dedupes `/_full` (the Static Assets and KV adapters, the Nitro
+ * output, the cache seed) asks this, so they agree on what a copy is.
+ */
+export function isFullSegmentPayloadCopy(
+  segmentKey: string,
+  segment: ArrayBuffer | ArrayBufferView,
+  payload: ArrayBuffer | ArrayBufferView,
+): boolean {
+  if (segmentKey !== FULL_SEGMENT_REQUEST_KEY) return false;
+  const a = bytesOf(segment);
+  const b = bytesOf(payload);
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 /**
  * The root segment on the wire and on disk. Next.js normalizes `''` to
  * `/_index` on both ends (segment-cache/cache.ts and collect-segment-data.tsx).

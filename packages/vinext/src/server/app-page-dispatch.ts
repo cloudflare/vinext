@@ -66,6 +66,7 @@ import type { AppOutgoingElements } from "./app-elements.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
 import type { WarmPprFallbackShellCachesOptions } from "./app-ppr-fallback-shell-render.js";
 import { runAppPageProspectiveRender } from "./app-page-prospective-render.js";
+import { reportsInvalidAppPageDefaultExports } from "./app-page-default-exports.js";
 import {
   resolveAppPageLayoutHttpAccessBoundary,
   resolveAppPageRootHttpAccessBoundaryTreePosition,
@@ -151,7 +152,7 @@ import {
   VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "./headers.js";
-import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
+import { parseMountedLayoutsHeader, resolveHeldLayoutIds } from "./app-mounted-layouts.js";
 import {
   isPrerenderBuildFailingError,
   markPrerenderRenderError,
@@ -1967,7 +1968,16 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       },
     );
   };
-  if (options.hasPageModule && !options.hasPageDefaultExport) {
+  // In development and the build's prerender, the page build fails instead,
+  // with Next.js's error naming the file, through the route's error handling.
+  const answersWithoutPageDefaultExport = !reportsInvalidAppPageDefaultExports(
+    options.isProduction,
+  );
+  if (
+    answersWithoutPageDefaultExport &&
+    options.hasPageModule &&
+    !options.hasPageDefaultExport
+  ) {
     return respondWithoutPageDefaultExport();
   }
 
@@ -2153,11 +2163,22 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             options.request.headers.get(VINEXT_PREFETCH_SHELL_LAYOUTS_HEADER),
           )
         : null;
+    // The client names what it holds in its router state tree, as Next.js's
+    // does: the layouts above the first node that changed or carries the
+    // `refetch` marker (resolveHeldLayoutIds). Next.js applies that walk to
+    // a render, never to a stored entry it serves (app-page-runtime.ts,
+    // v16.4.6, 2283-2294), so a stored payload stays whole. The legacy
+    // `X-Vinext-Mounted-Layouts` list answers a client that sends no tree.
     const mountedLayouts =
       ((isUncacheableRender ||
         (route.childrenSlot?.omitted === true && !usesFullTreeForNavigation)) &&
       rendersForNavigationClient
-        ? parseMountedLayoutsHeader(options.request.headers.get(VINEXT_MOUNTED_LAYOUTS_HEADER))
+        ? (resolveHeldLayoutIds(
+            options.request.headers.get(NEXT_ROUTER_STATE_TREE_HEADER),
+            route,
+            options.params,
+          ) ??
+          parseMountedLayoutsHeader(options.request.headers.get(VINEXT_MOUNTED_LAYOUTS_HEADER)))
         : null) ?? prefetchShellLayouts;
     return {
       isCacheCandidate,
@@ -2867,7 +2888,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   if (interceptResult.response) {
     return interceptResult.response;
   }
-  if (rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)) {
+  if (
+    answersWithoutPageDefaultExport &&
+    rendersInterceptPageWithoutDefaultExport(interceptResult.interceptOpts)
+  ) {
     return respondWithoutPageDefaultExport();
   }
 

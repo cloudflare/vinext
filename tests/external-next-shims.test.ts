@@ -5,14 +5,21 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
+  createNitroExternalNextShimsPluginSource,
+  registerNitroExternalNextShims,
+} from "../packages/vinext/src/build/nitro-external-next-shims.js";
+import {
+  EXTERNAL_NEXT_SHIMS_MANIFEST,
   createExternalNextShimBridgeSource,
   isNativeExternalImporter,
   provideExternalNextShims,
   resetExternalNextShims,
 } from "../packages/vinext/src/server/external-next-shims.js";
 import {
+  collectExportNames,
   createExternalNextShimsRegistrySource,
   findExternalNextSpecifiers,
+  type ExportNamesContext,
 } from "../packages/vinext/src/plugins/external-next-shims.js";
 
 // Next.js keeps one `next` for packages Node loads natively: its bundles leave
@@ -155,6 +162,78 @@ describe("findExternalNextSpecifiers", () => {
         new Set(["next/image", "next/link", "next/head", "next/router"]),
       ),
     ).toEqual(["next/image", "next/link"]);
+  });
+});
+
+describe("registerNitroExternalNextShims", () => {
+  // Nitro imports a service's entry on its first request
+  // (nitro/dist/vite.mjs, prodSetup's lazyService) and runs its runtime
+  // plugins at startup, so the plugin installs the hooks before the entry
+  // links its static externals.
+  it("registers a runtime plugin that installs the hooks for every service's manifest", () => {
+    const buildDir = tempApp();
+    const writeManifest = (service: string, manifest: object) => {
+      const dir = path.join(buildDir, "vite/services", service);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, EXTERNAL_NEXT_SHIMS_MANIFEST), JSON.stringify(manifest));
+    };
+    const options: {
+      plugins?: string[];
+      virtual?: Record<string, string | (() => string)>;
+    } = {};
+
+    expect(registerNitroExternalNextShims(options, "/vinext/external-next-shims.js", buildDir)).toBe(
+      true,
+    );
+    // Nitro builds the plugin source after the services wrote their manifests.
+    writeManifest("rsc", { "next/image": ["default", "getImageProps"] });
+    writeManifest("ssr", { "next/image": ["default", "imageOptimizationUrl"] });
+
+    expect(options.plugins).toEqual(["#vinext/nitro-external-next-shims"]);
+    const source = options.virtual!["#vinext/nitro-external-next-shims"];
+    expect(typeof source === "function" ? source() : source).toBe(
+      createNitroExternalNextShimsPluginSource("/vinext/external-next-shims.js", {
+        "next/image": ["default", "getImageProps", "imageOptimizationUrl"],
+      }),
+    );
+  });
+
+  it("registers nothing in Nitro's dev server", () => {
+    const options: { dev?: boolean; plugins?: string[] } = { dev: true };
+    expect(registerNitroExternalNextShims(options, "/runtime.js", tempApp())).toBe(false);
+    expect(options.plugins).toBeUndefined();
+  });
+});
+
+describe("collectExportNames", () => {
+  // Rolldown's ModuleInfo.exports lists `"*"` for an `export * from`, not the
+  // names behind it (rolldown_common/src/module/normal_module.rs, v1.2.9), as
+  // shims/cache.ts does. A bridge built from that alone would lack them.
+  it("expands star re-exports, which never carry default", async () => {
+    const modules: Record<string, { exports: string[]; code: string }> = {
+      "/shims/cache.js": {
+        exports: ["cacheLife", "*"],
+        code: `export * from "./cache-runtime.js";\nexport * as ns from "./other.js";\nexport function cacheLife() {}\n`,
+      },
+      "/shims/cache-runtime.js": {
+        exports: ["default", "revalidateTag", "*"],
+        code: `export * from "./cache-tags.js";\nexport default 1;\nexport function revalidateTag() {}\n`,
+      },
+      "/shims/cache-tags.js": {
+        exports: ["unstable_cacheTag", "*"],
+        code: `export * from "./cache-runtime.js";\nexport function unstable_cacheTag() {}\n`,
+      },
+    };
+    const context = {
+      getModuleInfo: (id: string) => (modules[id] ? { id, ...modules[id] } : null),
+      resolve: async (source: string) => ({
+        id: `/shims/${source.slice(2)}`,
+        external: false,
+      }),
+    } as unknown as ExportNamesContext;
+
+    const names = await collectExportNames(context, "/shims/cache.js", new Set());
+    expect([...names!].sort()).toEqual(["cacheLife", "revalidateTag", "unstable_cacheTag"]);
   });
 });
 

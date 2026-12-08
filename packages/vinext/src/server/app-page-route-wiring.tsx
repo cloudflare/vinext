@@ -1,4 +1,11 @@
-import { Fragment, Suspense, type ComponentType, type ReactNode } from "react";
+import {
+  cloneElement,
+  Fragment,
+  isValidElement,
+  Suspense,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import {
   AppElementsWire,
   APP_LAYOUT_IDS_KEY,
@@ -39,7 +46,6 @@ import { withUseCacheLayoutMarker } from "vinext/shims/internal/app-page-props-c
 import {
   MetadataHead,
   ViewportHead,
-  renderMetadataToHtml,
   type Metadata,
   type Viewport,
 } from "vinext/shims/metadata";
@@ -56,7 +62,7 @@ import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
-import { createInlineScriptTag, escapeHtmlAttr } from "./html.js";
+import { createInlineScriptTag } from "./html.js";
 import type { AppPageParams } from "./app-page-boundary.js";
 import {
   createAppRenderDependency,
@@ -551,7 +557,8 @@ type BuildAppPageElementsOptions<
    */
   isUncacheableRender?: boolean;
   /**
-   * Hashed segment identities of the layouts the navigating client holds (see
+   * The layouts the navigating client holds: their ids, from its router
+   * state tree, or the legacy hashes of their segment identities (see
    * app-mounted-layouts.ts). A render that can never be stored leaves out the
    * outermost layouts it names, as Next.js renders only below where a
    * navigation diverges from the client's router state.
@@ -1084,9 +1091,18 @@ function hasStreamedIcons(metadata: Metadata): boolean {
   return Boolean(icons.shortcut || icons.icon || icons.apple || icons.other);
 }
 
-function createStreamedIconKey(pathname: string, metadataHtml: string): string {
+function createStreamedIconKey(pathname: string, metadataSignature: string): string {
   // Keep route identity opaque so crawlers cannot mistake the key for a URL.
-  return `vi${fnv1a64(`${pathname}\0${metadataHtml}`)}`;
+  return `vi${fnv1a64(`${pathname}\0${metadataSignature}`)}`;
+}
+
+/** The tags' types and props, which identify the metadata an icon key belongs to. */
+function describeMetadataElements(elements: readonly ReactNode[]): string {
+  return elements
+    .map((element) =>
+      isValidElement(element) ? `${String(element.type)}${JSON.stringify(element.props)}` : "",
+    )
+    .join("\0");
 }
 
 const STREAMED_ICON_KEY_PLACEHOLDER = "vinext-pending-streamed-icon-key";
@@ -1100,25 +1116,40 @@ export function createAppPageRouteBodyMetadata(
   scriptNonce?: string,
 ): ReactNode {
   if (!metadata || metadataPlacement !== "body") return null;
+  // Like Next.js's streamed metadata (createMetadataComponents' MetadataWrapper
+  // in lib/metadata/metadata.tsx), the tags are React elements rendered inside
+  // the hidden body container, not an HTML string. React streams them as
+  // hoistable tags, and the payload carries them as elements, so the document
+  // holds their markup once, where it renders.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/metadata.tsx
   const streamedIconKey = hasStreamedIcons(metadata) ? STREAMED_ICON_KEY_PLACEHOLDER : undefined;
-  const renderedMetadataHtml = renderMetadataToHtml(metadata, { streamedIconKey });
-  const metadataKey = streamedIconKey ? createStreamedIconKey(pathname, renderedMetadataHtml) : "";
-  const metadataHtml = streamedIconKey
-    ? renderedMetadataHtml.replaceAll(
-        `<link data-vinext-streamed-icon="${STREAMED_ICON_KEY_PLACEHOLDER}:`,
-        // A replacer function keeps `$` sequences in the key literal.
-        () => `<link data-vinext-streamed-icon="${escapeHtmlAttr(metadataKey)}:`,
-      )
-    : renderedMetadataHtml;
-  const parserInsertedMetadataHtml =
-    metadataHtml + createInlineScriptTag(REINSERT_STREAMED_ICONS_SCRIPT, scriptNonce);
+  const head = MetadataHead({ metadata, streamedIconKey });
+  const elements = (head.props as { children: ReactNode[] }).children;
+  const metadataKey = streamedIconKey
+    ? createStreamedIconKey(pathname, describeMetadataElements(elements))
+    : "";
+  const keyedElements = streamedIconKey
+    ? elements.map((element) => {
+        if (!isValidElement<Record<string, unknown>>(element)) return element;
+        const marker = element.props["data-vinext-streamed-icon"];
+        return typeof marker === "string" && marker.startsWith(`${STREAMED_ICON_KEY_PLACEHOLDER}:`)
+          ? cloneElement(element, {
+              "data-vinext-streamed-icon": `${metadataKey}${marker.slice(STREAMED_ICON_KEY_PLACEHOLDER.length)}`,
+            })
+          : element;
+      })
+    : elements;
   return (
     <>
+      {keyedElements}
+      {/* The parser runs this before hydration, so streamed icons reach the
+          head as soon as they arrive. It holds no metadata markup, and a script
+          rendered as an element would never run on a client render. */}
       <div
         hidden
         suppressHydrationWarning
         dangerouslySetInnerHTML={{
-          __html: parserInsertedMetadataHtml,
+          __html: createInlineScriptTag(REINSERT_STREAMED_ICONS_SCRIPT, scriptNonce),
         }}
       />
       <StreamedIconsInsertion metadataKey={metadataKey} />
@@ -1579,7 +1610,9 @@ export function buildAppPageElements<
     options.isRscRequest === true &&
     renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
     interception === null &&
-    options.mountedLayouts?.has(hashMountedLayoutIdentity(omittedChildrenOwnerIdentity)) === true;
+    (options.mountedLayouts?.has(omittedChildrenOwnerId!) === true ||
+      options.mountedLayouts?.has(hashMountedLayoutIdentity(omittedChildrenOwnerIdentity)) ===
+        true);
   const skippedLayoutIds = new Set<string>();
   if (
     options.mountedLayouts &&
@@ -1596,7 +1629,14 @@ export function buildAppPageElements<
     for (const layoutEntry of layoutEntries) {
       const identity = segmentPlan.bfcacheSegmentIdentities[layoutEntry.id];
       if (identity === undefined) break;
-      if (!options.mountedLayouts.has(hashMountedLayoutIdentity(identity))) break;
+      // Held by id (the router state tree's walk), or by the legacy
+      // `X-Vinext-Mounted-Layouts` hash of its identity.
+      if (
+        !options.mountedLayouts.has(layoutEntry.id) &&
+        !options.mountedLayouts.has(hashMountedLayoutIdentity(identity))
+      ) {
+        break;
+      }
       skippedLayoutIds.add(layoutEntry.id);
     }
   }

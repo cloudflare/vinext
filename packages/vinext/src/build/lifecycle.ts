@@ -22,6 +22,7 @@ import type { PrerenderResult } from "./prerender.js";
 import { flattenPluginOptions } from "../utils/plugin-options.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
 import { cleanBuildOutput, type ProtectedSourceDirs } from "./clean-output.js";
+import { formatCompileDuration } from "./duration-to-string.js";
 import { PAGES_CLIENT_ASSETS_MODULE } from "./pages-client-assets-module.js";
 import { runWithPreviewBuildCredentials } from "./preview-credentials.js";
 
@@ -401,7 +402,7 @@ async function finalizeBuild(
   builder: ViteBuilder,
   context: BuildLifecycleContext,
   hostPrerender: HostPrerender | null,
-  onCompiled: () => void,
+  afterCompile: (context: BuildLifecycleContext) => Promise<void>,
 ): Promise<void> {
   if (context.hasAppDir && context.hasPagesDir && !context.skipHybridPagesBundle) {
     await withEnvironment(
@@ -419,9 +420,9 @@ async function finalizeBuild(
         ),
     );
   }
-  // Every bundle is written now, the hybrid Pages server included; static
-  // generation comes next, as in `next build`.
-  onCompiled();
+  // Every bundle is written now, the hybrid Pages server included; the App
+  // Router type check and static generation come next, as in `next build`.
+  await afterCompile(context);
 
   if (context.deferPostBuild) {
     return;
@@ -516,17 +517,6 @@ async function finalizeBuild(
   console.log("\n  Build complete.\n");
 }
 
-/**
- * A compile duration in seconds as `next build` prints it, ported from
- * `durationToString` in packages/next/src/build/duration-to-string.ts.
- */
-export function formatCompileDuration(seconds: number): string {
-  if (seconds > 120) return `${(seconds / 60).toFixed(1)}min`;
-  if (seconds > 40) return `${seconds.toFixed(0)}s`;
-  if (seconds > 2) return `${seconds.toFixed(1)}s`;
-  return `${(seconds * 1000).toFixed(0)}ms`;
-}
-
 export function createBuildLifecyclePlugins(options: {
   createContext: () => BuildLifecycleContext;
   isEnabled: (builder: Pick<ViteBuilder, "config">) => boolean;
@@ -562,6 +552,29 @@ export function createBuildLifecyclePlugins(options: {
     compileStartedAt = null;
     console.log(`  ✓ Compiled successfully in ${formatCompileDuration(seconds)}`);
   };
+  // `next build` type checks a Pages Router app before it compiles and an App
+  // Router app after (packages/next/src/build/index.ts, the two
+  // startTypeChecking calls). Set when a build starts; the check runs once.
+  let typeCheckPending = false;
+  const runTypeCheck = async (context: BuildLifecycleContext) => {
+    if (!typeCheckPending) return;
+    typeCheckPending = false;
+    const { startTypeChecking } = await import("./typescript/type-check.js");
+    const sourceDir = (name: "app" | "pages") => {
+      const dir = context.protectedDirs?.[name];
+      return typeof dir === "string" ? dir : null;
+    };
+    await startTypeChecking({
+      root: context.root,
+      typescript: context.nextConfig.typescript,
+      appDir: context.hasAppDir ? sourceDir("app") : null,
+      pagesDir: context.hasPagesDir ? sourceDir("pages") : null,
+    });
+  };
+  const afterCompile = async (context: BuildLifecycleContext) => {
+    logCompiled();
+    if (context.hasAppDir) await runTypeCheck(context);
+  };
   const createContext = (): BuildLifecycleContext => ({
     ...options.createContext(),
     deferPostBuild: options.shouldDeferPostBuild?.(),
@@ -591,7 +604,7 @@ export function createBuildLifecyclePlugins(options: {
         const context = createContext();
         if (context.deferPostBuild) return;
         // The host's own packaging is not compilation of the app.
-        logCompiled();
+        await afterCompile(context);
         const result = await runBuildPrerender(
           context,
           resolveServerBuildOutput(context, (name) => config.environments[name]),
@@ -624,7 +637,7 @@ export function createBuildLifecyclePlugins(options: {
         if (!options.isEnabled(builder)) return;
         const prerendered = hostPrerender;
         hostPrerender = null;
-        await finalizeBuild(builder, createContext(), prerendered, logCompiled);
+        await finalizeBuild(builder, createContext(), prerendered, afterCompile);
         options.onComplete?.();
       },
     },
@@ -656,6 +669,9 @@ export function createBuildLifecyclePlugins(options: {
         async handler(builder) {
           if (!options.isEnabled(builder)) return;
           // Ordered pre, this runs before Vite builds any environment.
+          typeCheckPending = true;
+          const context = createContext();
+          if (!context.hasAppDir) await runTypeCheck(context);
           compileStartedAt = performance.now();
           if (!options.shouldBuildPlainPages()) return;
           for (const name of ["client", "ssr"]) {

@@ -146,7 +146,10 @@ import {
 } from "./internal/app-prefetch-fetch-queue.js";
 import { clearSegmentCache, getSegmentCache } from "./internal/app-segment-cache.js";
 import { enterNavigatorOperation } from "./internal/app-router-queue.js";
-import { createSegmentRequestUrl } from "./internal/app-segment-fetch.js";
+import {
+  createSegmentRequestUrl,
+  resolveStaticExportRouteHref,
+} from "./internal/app-segment-fetch.js";
 import {
   assembleSegmentCacheNavigation,
   createSegmentCacheSnapshotFields,
@@ -2310,11 +2313,15 @@ export async function fetchRouteTreeGatedPrefetch(options: {
     interceptionContext,
     mountedSlotsHeader,
   } = options;
+  // An export first asks where the page lives (a proxy may redirect it) and
+  // whether it answers at all. Nothing to prefetch is a dropped response.
+  const routeHref = await resolveStaticExportRouteHref(fullHref);
+  if (routeHref === null) return new Response(null, { status: SEGMENT_CACHE_SERVED_STATUS });
   const routeTreeHeaders = new Headers(headers);
   routeTreeHeaders.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
   routeTreeHeaders.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
   // An export requests the tree's static file, which a header can't select.
-  const routeTreeRscUrl = await createSegmentRequestUrl(fullHref, routeTreeHeaders, "/_tree");
+  const routeTreeRscUrl = await createSegmentRequestUrl(routeHref, routeTreeHeaders, "/_tree");
   const routeTreeCacheKey = AppElementsWire.encodeCacheKey(routeTreeRscUrl, interceptionContext);
   let routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
   if (routeTreeEntry === undefined) {
@@ -2348,6 +2355,7 @@ export async function fetchRouteTreeGatedPrefetch(options: {
       fallbackTtlMs: PREFETCH_CACHE_TTL,
       href: fullHref,
       interceptionContext,
+      requestHref: routeHref,
       send: fetchRouteTree,
       treeBody: routeTreeEntry.snapshot.buffer,
       treeHeaders: restoreRscResponse(routeTreeEntry.snapshot).headers,

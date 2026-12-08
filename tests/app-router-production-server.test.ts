@@ -34,6 +34,10 @@ import {
 } from "./helpers.js";
 import { rewriteDestinationCases } from "./rewrite-destination-parity.js";
 
+const CACHE_COMPONENTS_REWRITE_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-cache-components-rewrite",
+);
 const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/root-layout-not-found-redirect",
@@ -3700,13 +3704,20 @@ describe("App Router Production server (startProdServer)", () => {
       );
 
       try {
-        fs.cpSync(APP_FIXTURE_DIR, fixtureRoot, {
+        // A dedicated fixture: app-basic's `dynamic` / `revalidate` segment
+        // configs are rejected under `cacheComponents`, as in Next.js. It has
+        // no package.json of its own, so it stays out of the pnpm workspace.
+        fs.cpSync(CACHE_COMPONENTS_REWRITE_FIXTURE_DIR, fixtureRoot, {
           recursive: true,
           filter: (src) => {
-            const rel = path.relative(APP_FIXTURE_DIR, src);
+            const rel = path.relative(CACHE_COMPONENTS_REWRITE_FIXTURE_DIR, src);
             return rel !== "dist" && !rel.startsWith(`dist${path.sep}`);
           },
         });
+        fs.writeFileSync(
+          path.join(fixtureRoot, "package.json"),
+          JSON.stringify({ name: "app-cache-components-rewrite", private: true, type: "module" }),
+        );
         fs.rmSync(ccOutDir, { recursive: true, force: true });
         const fixtureNodeModules = path.join(fixtureRoot, "node_modules");
         if (!fs.existsSync(fixtureNodeModules)) {
@@ -3716,16 +3727,6 @@ describe("App Router Production server (startProdServer)", () => {
             "junction",
           );
         }
-
-        const nextConfigPath = path.join(fixtureRoot, "next.config.ts");
-        const nextConfig = fs.readFileSync(nextConfigPath, "utf-8");
-        fs.writeFileSync(
-          nextConfigPath,
-          nextConfig.replace(
-            "const nextConfig: NextConfig = {",
-            "const nextConfig: NextConfig = {\n  cacheComponents: true,",
-          ),
-        );
 
         // Set the env var so next.config.ts rewrites resolve to the cache-components
         // prefix (the config is evaluated at load time, before the Vite define replaces

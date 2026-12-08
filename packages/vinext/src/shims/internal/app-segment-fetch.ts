@@ -115,6 +115,34 @@ export function createStaticExportSegmentUrl(href: string, key: string): string 
   return formatRscRequestPath(url);
 }
 
+/**
+ * The href an `output: "export"` route's files are requested under, ported
+ * from Next.js's `fetchRouteOnCacheMiss` (segment-cache/cache.ts:1887-1902,
+ * v16.4.6). A proxy in front of a static host may redirect the page without
+ * redirecting its segment files, so a HEAD request finds where the page
+ * really lives, and an error status (a WAF's 403, a backend's 5xx) means
+ * there's nothing to prefetch. Response#ok can't be used: a 3xx isn't ok.
+ *
+ * Null when the page can't be prefetched: an error status, a failed request,
+ * or a redirect to another origin, whose files the app's relative RSC URLs
+ * can't name. Outside export mode, `href` itself.
+ */
+export async function resolveStaticExportRouteHref(href: string): Promise<string | null> {
+  if (typeof window === "undefined" || !isOutputExportMode()) return href;
+  const url = new URL(href, window.location.href);
+  let head: Response;
+  try {
+    head = await fetch(url, { method: "HEAD" });
+  } catch {
+    return null;
+  }
+  if (head.status < 200 || head.status >= 400) return null;
+  if (!head.redirected) return href;
+  const redirected = new URL(head.url);
+  if (redirected.origin !== url.origin) return null;
+  return `${redirected.pathname}${redirected.search}`;
+}
+
 /** The URL of a segment request for `key`, whose headers are `headers`. */
 export async function createSegmentRequestUrl(
   href: string,

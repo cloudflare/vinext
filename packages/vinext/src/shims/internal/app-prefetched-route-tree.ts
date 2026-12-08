@@ -27,7 +27,15 @@ export type PrefetchedRouteTree = {
   slots: Record<string, PrefetchedRouteTree> | null;
 };
 
-type FlightSegment = string | [paramName: string, paramValue: string, paramType: string];
+/**
+ * A segment as Next.js 16.4.6 writes it: a dynamic one is
+ * `[paramName, value, type, staticSiblings]`, the last null when unknown
+ * (shared/lib/app-router-types.ts). Its state tree header validator requires
+ * all four (server/app-router-state-tree-header.ts).
+ */
+type FlightSegment =
+  | string
+  | [paramName: string, paramValue: string, paramType: string, staticSiblings: null];
 
 export type FlightRouterStateLike = [
   segment: FlightSegment,
@@ -123,10 +131,15 @@ export function createFlightRouterStateFromRouteTree(
     let next = index;
     if (node.param !== null) {
       if (node.param.type === "d") {
-        segment = [node.name, decodePathPart(parts[index] ?? ""), "d"];
+        segment = [node.name, decodePathPart(parts[index] ?? ""), "d", null];
         next = index + 1;
       } else {
-        segment = [node.name, parts.slice(index).map(decodePathPart).join("/"), node.param.type];
+        segment = [
+          node.name,
+          parts.slice(index).map(decodePathPart).join("/"),
+          node.param.type,
+          null,
+        ];
         next = parts.length;
       }
     } else if (node.name === PAGE_SEGMENT) {

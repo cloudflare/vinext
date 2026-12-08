@@ -276,7 +276,20 @@ export type NextConfigCacheHandler = {
   path: string;
   /** next.config's `cacheMaxMemorySize`. */
   maxMemoryCacheSize?: number;
+  /**
+   * Load the module with Node's own `require` instead of a module import.
+   * Set in dev for a JavaScript handler: Next.js imports `cacheHandler`
+   * natively (next-server.ts `dynamicImportEsmDefault`), and Vite's module
+   * runner has no `module` / `exports` for a CommonJS file. A build bundles
+   * the module, which handles both formats.
+   */
+  loadNatively?: boolean;
 };
+
+/** JavaScript the running Node.js loads itself; TypeScript stays with Vite. */
+export function canLoadCacheHandlerNatively(filePath: string): boolean {
+  return /\.(?:c|m)?js$/.test(filePath);
+}
 
 /**
  * Registers next.config's `cacheHandler` as the data cache handler. Like
@@ -288,7 +301,13 @@ export type NextConfigCacheHandler = {
 function generateNextConfigCacheHandlerRegistration(handler: NextConfigCacheHandler): string {
   return [
     "// vinext: next.config `cacheHandler`.",
-    `import * as __vinextNextCacheHandlerModule from ${JSON.stringify(handler.path)};`,
+    ...(handler.loadNatively
+      ? [
+          // Node's require loads CommonJS and, since Node 22.12, ES modules too.
+          `import { createRequire as __vinextCreateRequire } from "node:module";`,
+          `const __vinextNextCacheHandlerModule = __vinextCreateRequire(${JSON.stringify(handler.path)})(${JSON.stringify(handler.path)});`,
+        ]
+      : [`import * as __vinextNextCacheHandlerModule from ${JSON.stringify(handler.path)};`]),
     `import { registerDataCacheHandler as __vinextRegisterDataCacheHandler } from "vinext/shims/cache-handler";`,
     "",
     "function __vinextNextCacheHandlerClass() {",

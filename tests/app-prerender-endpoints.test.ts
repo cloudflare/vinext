@@ -778,7 +778,10 @@ describe("App prerender endpoint helpers", () => {
     expect(missingPatternResponse?.headers.get("cache-control")).toBe("no-store");
     await expect(missingPatternResponse?.text()).resolves.toBe("missing pattern");
     expect(thrownResponse?.status).toBe(500);
-    await expect(thrownResponse?.json()).resolves.toEqual({ error: "Error: boom" });
+    await expect(thrownResponse?.json()).resolves.toEqual({
+      error: "Error: boom",
+      stack: expect.stringMatching(/^Error: boom\n\s+at /),
+    });
   });
 
   // Ported from Next.js: test/production/app-dir/param-matching-not-found/param-matching-not-found.test.ts

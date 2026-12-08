@@ -151,6 +151,27 @@ export async function isrGetFallbackShellSegment(
 }
 
 /**
+ * The route skeleton stored with a page's entry, its `/_tree` segment, which
+ * the route tree prefetch sends after the tree: from a static shell under
+ * Cache Components (`fallbackShell`), else from the page's RSC entry. A store
+ * that keeps segments apart is asked for `/_tree` alone, from the source the
+ * entry was read from. Null without a live entry or a stored skeleton.
+ */
+export async function isrReadRouteTreeSkeleton(
+  key: string,
+  fallbackShell: boolean,
+): Promise<ArrayBuffer | null> {
+  const cached = fallbackShell ? await isrGetFallbackShell(key) : await isrGet(key);
+  const value = cached?.value.value;
+  if (!cached || cached.isExpired === true || value?.kind !== "APP_PAGE") return null;
+  if (value.segmentData) return value.segmentData["/_tree"] ?? null;
+  if (value.segmentDataStoredApart !== true) return null;
+  return fallbackShell
+    ? isrGetFallbackShellSegment(key, "/_tree")
+    : isrGetSegment(key, "/_tree");
+}
+
+/**
  * Which of its page's parts a path's own shell is stored under: the document,
  * or the RSC payload, beside which it holds the values the shell was built
  * with. Data cache handlers receive it as the `appPageShellPart` context

@@ -17,6 +17,7 @@ import {
   generateCdnCacheAdapterModule,
   loadVinextCacheConfigFromViteConfig,
   generateCacheAdaptersModule,
+  canLoadCacheHandlerNatively,
   isConfiguredCdnResponsePolicyHeader,
   hasBuildIdentityResponseHeader,
   hasUncachedRequestRouting,
@@ -271,6 +272,64 @@ describe("generateCacheAdaptersModule", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("loads a CommonJS cacheHandler with Node's require inside Vite's module runner", async () => {
+    // Next.js imports `cacheHandler` natively (next-server.ts
+    // `dynamicImportEsmDefault`). Vite's module runner, which evaluates the
+    // dev server's modules, has no `module` for a CommonJS file.
+    const { runnerImport } = await import("vite");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-native-cache-handler-"));
+    const globalKey = "__vinextNativeCacheHandlerLog";
+    try {
+      const stub = path.join(dir, "stub.mjs");
+      fs.writeFileSync(
+        stub,
+        `export function registerDataCacheHandler(create) { (globalThis[${JSON.stringify(globalKey)}] ??= []).push(create()); }`,
+      );
+      const handlerPath = path.join(dir, "cache-handler.js");
+      fs.writeFileSync(
+        handlerPath,
+        `module.exports = class Handler { constructor() { this.label = "cjs"; } async get() { return null; } async set() {} };`,
+      );
+      const writeRegistrar = (name: string, loadNatively: boolean) => {
+        const registrar = path.join(dir, name);
+        fs.writeFileSync(
+          registrar,
+          generateCacheAdaptersModule(undefined, { path: handlerPath, loadNatively }).replace(
+            /"vinext\/shims\/[^"]+"/g,
+            JSON.stringify(stub),
+          ),
+        );
+        return registrar;
+      };
+      const inlineConfig = { configFile: false as const, root: dir, logLevel: "silent" as const };
+
+      const native = await runnerImport<{ registerConfiguredCacheAdapters(): void }>(
+        writeRegistrar("registrar-native.mjs", true),
+        inlineConfig,
+      );
+      native.module.registerConfiguredCacheAdapters();
+      expect(
+        (Reflect.get(globalThis, globalKey) as Array<{ label: string }>).map((h) => h.label),
+      ).toEqual(["cjs"]);
+
+      // The bundled form (`import * as`) is what a build uses; the runner
+      // can't evaluate the CommonJS file that way.
+      await expect(
+        runnerImport(writeRegistrar("registrar-bundled.mjs", false), inlineConfig),
+      ).rejects.toThrow();
+    } finally {
+      Reflect.deleteProperty(globalThis, globalKey);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads only JavaScript cacheHandler files natively", () => {
+    expect(canLoadCacheHandlerNatively("/app/cache-handler.js")).toBe(true);
+    expect(canLoadCacheHandlerNatively("/app/cache-handler.cjs")).toBe(true);
+    expect(canLoadCacheHandlerNatively("/app/cache-handler.mjs")).toBe(true);
+    expect(canLoadCacheHandlerNatively("/app/cache-handler.ts")).toBe(false);
   });
 
   it("lets a cache.data adapter take the slot over next.config's cacheHandler", () => {

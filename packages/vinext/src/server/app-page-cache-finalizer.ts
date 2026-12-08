@@ -146,9 +146,15 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
   /** Called when the render turns out dynamic, so its document isn't stored. */
   onDynamicRender?: () => void;
   /**
+   * The build generated the page statically, so a render that turns dynamic
+   * fails (app-page-static-to-dynamic.ts) instead of streaming unstored.
+   */
+  failsWhenTurnedDynamic?: boolean;
+  /**
    * Called once with the document it stores, `"render-error"` for a render that
-   * reported an error, or `null`: before its writes start, once the render is
-   * complete, or at once when the response is never stored here.
+   * reported an error, `"turned-dynamic"` for one that fails as it turned
+   * dynamic, or `null`: before its writes start, once the render is complete,
+   * or at once when the response is never stored here.
    */
   onStoreDecision?: (decision: AppPageStoreDecision) => void;
   waitUntil?: (promise: Promise<void>) => void;
@@ -174,7 +180,11 @@ export type AppPageStoredDocument = {
  * whose render reported an error returns the error instead of an entry
  * (build/templates/app-page-runtime.ts, `'error' in result`).
  */
-export type AppPageStoreDecision = AppPageStoredDocument | "render-error" | null;
+export type AppPageStoreDecision =
+  | AppPageStoredDocument
+  | "render-error"
+  | "turned-dynamic"
+  | null;
 
 type ScheduleAppPageRscCacheWriteOptions = {
   bypassInterceptionContextCache?: boolean;
@@ -211,6 +221,8 @@ type ScheduleAppPageRscCacheWriteOptions = {
   expireSeconds?: number;
   isStaticEligible: boolean;
   revalidateSeconds: number | null;
+  /** See FinalizeAppPageHtmlCacheResponseOptions. */
+  failsWhenTurnedDynamic?: boolean;
   /** See FinalizeAppPageHtmlCacheResponseOptions. */
   onStoreDecision?: (decision: AppPageStoreDecision) => void;
   waitUntil?: (promise: Promise<void>) => void;
@@ -530,6 +542,7 @@ export function finalizeAppPageHtmlCacheResponse(
       ) {
         options.isrDebug?.("HTML cache write skipped (dynamic usage during render)", htmlKey);
         options.onDynamicRender?.();
+        if (options.failsWhenTurnedDynamic === true) decideStore("turned-dynamic");
         return;
       }
       if (options.renderReportedError?.()) {
@@ -695,7 +708,14 @@ export function scheduleAppPageRscCacheWrite(
     options.mountedSlotsHeader ||
     options.bypassInterceptionContextCache === true
   ) {
-    options.onStoreDecision?.(null);
+    options.onStoreDecision?.(
+      options.failsWhenTurnedDynamic === true &&
+        options.dynamicUsedDuringBuild &&
+        !options.mountedSlotsHeader &&
+        options.bypassInterceptionContextCache !== true
+        ? "turned-dynamic"
+        : null,
+    );
     return false;
   }
   let decided = false;
@@ -718,6 +738,7 @@ export function scheduleAppPageRscCacheWrite(
 
       if (options.consumeDynamicUsage()) {
         options.isrDebug?.("RSC cache write skipped (dynamic usage during render)", rscKey);
+        if (options.failsWhenTurnedDynamic === true) decideStore("turned-dynamic");
         return;
       }
 

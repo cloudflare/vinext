@@ -10,6 +10,10 @@ import {
   readCacheControlNumberField,
   readCacheTimestamp,
 } from "../utils/cache-control-metadata.js";
+import {
+  FULL_SEGMENT_REQUEST_KEY,
+  isFullSegmentPayloadCopy,
+} from "vinext/internal/server/app-segment-request-key";
 import { resolveKvExpirationTtlSeconds } from "./kv-key.js";
 
 /**
@@ -36,15 +40,9 @@ type SerializedCachedAppPageValue = Omit<CachedAppPageValue, "rscData" | "segmen
   segmentFullIsRscData?: true;
 };
 
-/** Next.js's `FULL_SEGMENT_REQUEST_KEY`: the whole page payload as a segment response. */
-export const FULL_SEGMENT_KEY = "/_full";
-
 /** Cloudflare KV caps a value at 25 MiB (https://developers.cloudflare.com/kv/platform/limits/). */
 const KV_VALUE_MAX_BYTES = 25 * 1024 * 1024;
 
-function sameBytes(a: ArrayBuffer, b: ArrayBuffer): boolean {
-  return a.byteLength === b.byteLength && Buffer.from(a).equals(Buffer.from(b));
-}
 type SerializedCachedRouteValue = Omit<CachedRouteValue, "body"> & { body?: string };
 type SerializedCachedImageValue = Omit<CachedImageValue, "buffer"> & { buffer?: string };
 
@@ -243,10 +241,15 @@ export function createKvCacheEntryWrite(
  */
 export function serializeForJSON(value: IncrementalCacheValue): SerializedIncrementalCacheValue {
   if (value.kind === "APP_PAGE") {
-    const { segmentData, ...page } = value;
-    const full = segmentData?.[FULL_SEGMENT_KEY];
+    // `segmentDataStoredApart` describes where a read found the segments
+    // (CachedAppPageValue): this record holds them itself, so it never
+    // carries the flag, or every segment read from it would miss.
+    const { segmentData, segmentDataStoredApart: _storedApart, ...page } = value;
+    const full = segmentData?.[FULL_SEGMENT_REQUEST_KEY];
     const fullIsRscData =
-      full !== undefined && value.rscData !== undefined && sameBytes(full, value.rscData);
+      full !== undefined &&
+      value.rscData !== undefined &&
+      isFullSegmentPayloadCopy(FULL_SEGMENT_REQUEST_KEY, full, value.rscData);
     return {
       ...page,
       rscData: value.rscData ? arrayBufferToBase64(value.rscData) : undefined,
@@ -256,7 +259,7 @@ export function serializeForJSON(value: IncrementalCacheValue): SerializedIncrem
         ? {
             segmentData: Object.fromEntries(
               Object.entries(segmentData)
-                .filter(([key]) => !(fullIsRscData && key === FULL_SEGMENT_KEY))
+                .filter(([key]) => !(fullIsRscData && key === FULL_SEGMENT_REQUEST_KEY))
                 .map(([key, bytes]) => [key, arrayBufferToBase64(bytes)]),
             ),
           }

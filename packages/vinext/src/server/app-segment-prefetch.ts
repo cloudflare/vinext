@@ -220,14 +220,24 @@ async function serveFromEntry<TRoute extends AppPageDispatchRoute>(
 ): Promise<Response | null> {
   let segmentData = value.segmentData;
   // A store that keeps each segment apart reads only the one asked for; one
-  // it doesn't hold is the miss. A failed read is split from the payload.
+  // it doesn't hold is the miss. A failed read is a miss too, as Next.js
+  // treats a segment it fails to load (file-system-cache.ts:309-314, v16.4.6,
+  // then the 404 of app-page-runtime.ts:2163-2175): answered without the
+  // entry's caching, and never split again from the payload, which would
+  // decode the whole page on every prefetch while the store fails.
   if (!segmentData && value.segmentDataStoredApart === true && readSegment) {
+    // An RSC entry stores no `/_full` apart: its payload is that.
+    if (header === FULL_SEGMENT_REQUEST_KEY && !includeFull) {
+      return serveSegment({}, header, cache, { value, options });
+    }
+    let bytes: ArrayBuffer | null;
     try {
-      const bytes = await readSegment(header);
-      return serveSegment(bytes ? { [header]: bytes } : {}, header, cache, { value, options });
+      bytes = await readSegment(header);
     } catch (error) {
       console.error("[vinext] Segment prefetch read error:", error);
+      return createSegmentPrefetchMissResponse();
     }
+    return serveSegment(bytes ? { [header]: bytes } : {}, header, cache, { value, options });
   }
   if (!segmentData) {
     if (!value.rscData || !options.prerenderToReadableStream) return null;

@@ -520,6 +520,12 @@ export type NextConfig = {
    */
   serverExternalPackages?: string[];
   /**
+   * Bundle the Pages Router server's `node_modules` dependencies instead of
+   * loading them from `node_modules` at runtime. Next.js defaults it to
+   * `false` (packages/next/src/server/config-shared.ts:2506).
+   */
+  bundlePagesRouterDependencies?: boolean;
+  /**
    * Extra files to include in (or exclude from) traced server output, keyed by
    * route glob. Values are globs relative to the project root.
    */
@@ -693,7 +699,19 @@ export type ResolvedNextConfig = {
   /** Whether pages and static files get an ETag (`generateEtags`, default true). */
   generateEtags: boolean;
   skipProxyUrlNormalize: boolean;
-  typescript: { tsconfigPath?: string };
+  /**
+   * The build's TypeScript step (build/typescript/type-check.ts). Each flag is
+   * present only when it departs from Next.js's default.
+   */
+  typescript: {
+    tsconfigPath?: string;
+    /** `typescript.ignoreBuildErrors`: skip the type check, still complete the tsconfig. */
+    ignoreBuildErrors?: true;
+    /** `experimental.useTypeScriptCli: false`: check with the compiler API instead of `tsc`. */
+    useTypeScriptApi?: true;
+    /** `experimental.strictRouteTypes`: leave the generated route types out of the default include. */
+    strictRouteTypes?: true;
+  };
   output: "" | "export" | "standalone";
   /** Configured `distDir`, as written by the user (default `.next`). */
   distDir: string;
@@ -874,6 +892,14 @@ export type ResolvedNextConfig = {
    * `experimental.serverComponentsExternalPackages` in next.config.
    */
   serverExternalPackages: string[];
+  /**
+   * `bundlePagesRouterDependencies` (or the deprecated
+   * `experimental.bundlePagesExternals`). When `false`, the default, the
+   * Pages Router server keeps its `node_modules` dependencies external, as
+   * Next.js does (packages/next/src/build/handle-externals.ts:387,
+   * crates/next-core/src/next_server/context.rs:209).
+   */
+  bundlePagesRouterDependencies: boolean;
   /**
    * `outputFileTracingIncludes` / `outputFileTracingExcludes`: route-glob keys
    * mapped to project-root-relative file globs. Malformed values are dropped.
@@ -2654,6 +2680,7 @@ export async function resolveNextConfig(
       reactMaxHeadersLength: DEFAULT_REACT_MAX_HEADERS_LENGTH,
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      bundlePagesRouterDependencies: false,
       outputFileTracingIncludes: {},
       outputFileTracingExcludes: {},
       cacheHandler: undefined,
@@ -2946,6 +2973,15 @@ export async function resolveNextConfig(
     experimental?.serverComponentsExternalPackages,
   );
   const serverExternalPackages = topLevelServerExternalPackages ?? legacyServerComponentsExternal;
+  // Next.js copies the deprecated `experimental.bundlePagesExternals` onto
+  // `bundlePagesRouterDependencies` whenever the old key is present, so it wins
+  // over the new one (packages/next/src/server/config.ts:915 and
+  // warnOptionHasBeenMovedOutOfExperimental at :288). Default `false`
+  // (packages/next/src/server/config-shared.ts:2506).
+  const bundlePagesRouterDependencies =
+    experimental && "bundlePagesExternals" in experimental
+      ? experimental.bundlePagesExternals === true
+      : config.bundlePagesRouterDependencies === true;
   const transpilePackages = readStringArray(config.transpilePackages);
   const externalDir = experimental?.externalDir === true;
   const forceSwcTransforms = experimental?.forceSwcTransforms === true;
@@ -3143,10 +3179,17 @@ export async function resolveNextConfig(
     generateEtags: config.generateEtags !== false,
     skipProxyUrlNormalize:
       config.skipProxyUrlNormalize ?? config.skipMiddlewareUrlNormalize ?? false,
-    typescript:
-      typeof config.typescript?.tsconfigPath === "string"
+    // Next.js reads these as Boolean(config.typescript.ignoreBuildErrors),
+    // experimental.useTypeScriptCli (default true) and
+    // Boolean(experimental.strictRouteTypes) (build/type-check.ts).
+    typescript: {
+      ...(typeof config.typescript?.tsconfigPath === "string"
         ? { tsconfigPath: config.typescript.tsconfigPath }
-        : {},
+        : {}),
+      ...(config.typescript?.ignoreBuildErrors ? { ignoreBuildErrors: true as const } : {}),
+      ...(experimental?.useTypeScriptCli === false ? { useTypeScriptApi: true as const } : {}),
+      ...(experimental?.strictRouteTypes ? { strictRouteTypes: true as const } : {}),
+    },
     output: output === "export" || output === "standalone" ? output : "",
     distDir: typeof config.distDir === "string" && config.distDir.trim() ? config.distDir : ".next",
     outputFileTracingRoot,
@@ -3226,6 +3269,7 @@ export async function resolveNextConfig(
         : DEFAULT_REACT_MAX_HEADERS_LENGTH,
     htmlLimitedBots,
     serverExternalPackages,
+    bundlePagesRouterDependencies,
     outputFileTracingIncludes: readOutputFileTracingMap(
       readMovedExperimentalOption(config, experimental, "outputFileTracingIncludes"),
     ),

@@ -157,7 +157,7 @@ function isMapped(specifier: string): boolean {
  * Install the hooks, once per process. `module.registerHooks` (Node 22.15+)
  * runs in the importing thread, so the bridge's names are read when it
  * loads. On older Node the `module.register` loader thread receives the
- * names known now.
+ * bridges for the names known now.
  */
 function installHooks(): void {
   const state = getState();
@@ -166,7 +166,7 @@ function installHooks(): void {
 
   const moduleWithLoad = Module as ModuleWithLoad;
   const originalLoad = moduleWithLoad._load;
-  moduleWithLoad._load = function load(request, parent, isMain) {
+  moduleWithLoad._load = function load(this: unknown, request, parent, isMain) {
     if (isMapped(request) && parent?.filename && isNativeExternalImporter(parent.filename)) {
       return commonJsView(request);
     }
@@ -181,7 +181,7 @@ function installHooks(): void {
       : null;
 
   let deregister: (() => void) | null = null;
-  const registerHooks = (Module as { registerHooks?: RegisterHooks }).registerHooks;
+  const registerHooks = (Module as unknown as { registerHooks?: RegisterHooks }).registerHooks;
   if (registerHooks) {
     const handle = registerHooks({
       resolve(specifier, context, nextResolve) {
@@ -286,21 +286,40 @@ export function provideExternalNextShims(
   }
 }
 
-/**
- * Install the hooks for the specifiers a build recorded, before its server
- * entry is imported, so an external that entry imports statically already
- * resolves to the shims. `dirs` are the server environments' output dirs.
- */
-export function registerExternalNextShimsFromDirs(dirs: readonly string[]): void {
-  let found = false;
+/** A build's record of the mapped specifiers and their export names. */
+export type ExternalNextShimsManifest = Record<string, readonly string[]>;
+
+/** Read the manifests a build wrote in `dirs`, the server environments' output dirs. */
+export function readExternalNextShimsManifests(
+  dirs: readonly string[],
+): ExternalNextShimsManifest {
+  const merged: Record<string, string[]> = {};
   for (const dir of dirs) {
     const file = path.join(dir, EXTERNAL_NEXT_SHIMS_MANIFEST);
     if (!fs.existsSync(file)) continue;
     const manifest = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, string[]>;
-    for (const [specifier, names] of Object.entries(manifest)) addNames(specifier, names);
-    found = true;
+    for (const [specifier, names] of Object.entries(manifest)) {
+      merged[specifier] = [...new Set([...(merged[specifier] ?? []), ...names])];
+    }
   }
-  if (found) installHooks();
+  return merged;
+}
+
+/**
+ * Install the hooks for the specifiers a build recorded, before its server
+ * entry is linked, so an external that entry imports statically already
+ * resolves to the shims.
+ */
+export function registerExternalNextShims(manifest: ExternalNextShimsManifest): void {
+  const entries = Object.entries(manifest);
+  if (entries.length === 0) return;
+  for (const [specifier, names] of entries) addNames(specifier, names);
+  installHooks();
+}
+
+/** {@link registerExternalNextShims} for the manifests in `dirs`. */
+export function registerExternalNextShimsFromDirs(dirs: readonly string[]): void {
+  registerExternalNextShims(readExternalNextShimsManifests(dirs));
 }
 
 /** Undo the hooks and forget every mapping. For tests. */

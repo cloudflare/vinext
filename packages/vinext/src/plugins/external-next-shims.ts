@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import MagicString from "magic-string";
 import path from "pathslash";
-import type { Plugin } from "vite";
+import { parseAst, type Plugin, type Rollup } from "vite";
 import { EXTERNAL_NEXT_SHIMS_MANIFEST } from "../server/external-next-shims.js";
 import { VIRTUAL_PREFIX } from "../utils/virtual-module.js";
 import { isServerEnvironment } from "./environment.js";
@@ -117,12 +117,44 @@ export function createExternalNextShimsRegistrySource(
   ].join("\n");
 }
 
+export type ExportNamesContext = Pick<Rollup.PluginContext, "getModuleInfo" | "resolve">;
+
+/**
+ * Every name a bundled module exports. Rolldown's `ModuleInfo.exports`, like
+ * Rollup's, lists the module's own names and one `"*"` per `export * from`,
+ * without the names behind it (rolldown_common/src/module/normal_module.rs,
+ * `to_module_info`, v1.2.9). So each star target is resolved and read in
+ * turn; as in ES modules, a star re-export never carries `default`. `null`
+ * when the module isn't in the graph.
+ */
+export async function collectExportNames(
+  context: ExportNamesContext,
+  id: string,
+  seen: Set<string>,
+): Promise<Set<string> | null> {
+  const info = context.getModuleInfo(id);
+  if (!info) return null;
+  seen.add(id);
+  const names = new Set(info.exports.filter((name) => name !== "*"));
+  if (!info.exports.includes("*") || info.code === null) return names;
+  for (const statement of parseAst(info.code, { lang: "js" }).body) {
+    if (statement.type !== "ExportAllDeclaration" || statement.exported !== null) continue;
+    const target = await context.resolve(statement.source.value, id);
+    if (!target || target.external || seen.has(target.id)) continue;
+    for (const name of (await collectExportNames(context, target.id, seen)) ?? []) {
+      if (name !== "default") names.add(name);
+    }
+  }
+  return names;
+}
+
 /**
  * Sends a server external's `next/*` imports to vinext's shims: the build
  * and dev half of server/external-next-shims.ts. Each Node server entry (and
  * in dev each Pages Router module) imports a registry module first, and each
  * server environment's build records the mapped specifiers and their export
- * names, which the prod server registers before it imports the entry.
+ * names, which the prod server (and on Nitro a runtime plugin, see
+ * build/nitro-external-next-shims.ts) registers before the entry links.
  */
 export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOptions): Plugin {
   let specifiers: string[] | undefined;
@@ -170,12 +202,12 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
       output.prepend(`import ${JSON.stringify(VIRTUAL_EXTERNAL_NEXT_SHIMS)};\n`);
       return { code: output.toString(), map: output.generateMap({ hires: "boundary" }) };
     },
-    generateBundle() {
+    async generateBundle() {
       const resolved = resolvedShims.get(this.environment.name);
       if (!resolved || resolved.size === 0) return;
       const manifest: Record<string, string[]> = {};
       for (const [specifier, shimId] of resolved) {
-        const exports = this.getModuleInfo(shimId)?.exports;
+        const exports = await collectExportNames(this, shimId, new Set());
         if (exports) manifest[specifier] = [...exports].sort();
       }
       this.emitFile({

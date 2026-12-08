@@ -7,11 +7,14 @@
  * Ported from Next.js: test/e2e/nullish-config/nullish-config.test.ts
  * https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/nullish-config/nullish-config.test.ts
  */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ViteBuilder } from "vite";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { formatCompileDuration } from "../packages/vinext/src/build/duration-to-string.js";
 import {
   createBuildLifecyclePlugins,
-  formatCompileDuration,
   type BuildLifecycleContext,
 } from "../packages/vinext/src/build/lifecycle.js";
 
@@ -19,11 +22,18 @@ type BuildAppHook = { handler: (builder: ViteBuilder) => Promise<void> };
 
 describe("build compiled log", () => {
   it("logs Compiled successfully after the bundles and before post-build work", async () => {
+    // A JavaScript project: the TypeScript step finds nothing to check.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-compiled-log-"));
     const plugins = createBuildLifecyclePlugins({
-      // A deferred post build stops right after compilation, so no prerender
-      // or report runs in this test.
+      // A deferred post build stops right after compilation and the type
+      // check, so no prerender or report runs in this test.
       createContext: () =>
-        ({ hasAppDir: true, hasPagesDir: false, nextConfig: {} }) as BuildLifecycleContext,
+        ({
+          root,
+          hasAppDir: true,
+          hasPagesDir: false,
+          nextConfig: { typescript: {} },
+        }) as BuildLifecycleContext,
       isEnabled: () => true,
       shouldDeferPostBuild: () => true,
       shouldPrepare: () => false,
@@ -41,10 +51,14 @@ describe("build compiled log", () => {
       expect(log).not.toHaveBeenCalled();
       await finalize.handler(builder);
       const lines = log.mock.calls.map((args) => String(args[0]));
-      expect(lines).toHaveLength(1);
+      // An App Router build type checks after it compiles.
+      expect(lines).toHaveLength(3);
       expect(lines[0]).toMatch(/^ {2}✓ Compiled successfully in \d+ms$/);
+      expect(lines[1]).toBe("  Running TypeScript ...");
+      expect(lines[2]).toMatch(/Finished TypeScript in \d+ms$/);
     } finally {
       log.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 

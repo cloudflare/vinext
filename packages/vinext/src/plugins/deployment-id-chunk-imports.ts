@@ -54,6 +54,17 @@ export function appendDeploymentIdToChunkImports(
 
 export function createDeploymentIdChunkImportsPlugin(
   getDeploymentId: () => string | undefined,
+  options: {
+    /**
+     * For Vite's web worker bundles (`worker.plugins`), whose chunks load in
+     * the browser too. A worker that dynamically imports a module loads it as
+     * a `/_next/static` chunk, which needs the query like any other
+     * (test/e2e/app-dir/worker "should support web workers with dynamic
+     * imports"). A worker bundle's plugin context has no client environment
+     * to check.
+     */
+    worker?: boolean;
+  } = {},
 ): Plugin {
   return {
     name: "vinext:deployment-id-chunk-imports",
@@ -62,7 +73,7 @@ export function createDeploymentIdChunkImportsPlugin(
     // import specifiers are the final ones.
     enforce: "post",
     renderChunk(code, chunk) {
-      if (this.environment?.config.consumer !== "client") return null;
+      if (!options.worker && this.environment?.config.consumer !== "client") return null;
       const deploymentId = getDeploymentId();
       if (!deploymentId) return null;
       const output = appendDeploymentIdToChunkImports(code, chunk, deploymentId);
@@ -70,7 +81,7 @@ export function createDeploymentIdChunkImportsPlugin(
       return {
         code: output.toString(),
         map:
-          this.environment.config.build.sourcemap === false
+          this.environment?.config.build.sourcemap === false
             ? null
             : output.generateMap({ hires: "boundary" }),
       };

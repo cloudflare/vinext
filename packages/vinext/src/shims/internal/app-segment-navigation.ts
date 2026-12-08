@@ -50,6 +50,13 @@ export const SEGMENT_CACHE_SERVED_STATUS = 204;
  */
 export async function prefetchRouteSegmentsAfterTree(options: {
   href: string;
+  /**
+   * Where the route's segments are requested, when not `href`: an export's
+   * page after a proxy redirect (`resolveStaticExportRouteHref`). The route
+   * entry stays keyed by `href`, as Next.js keys it by the URL asked for and
+   * requests segments from its canonical URL.
+   */
+  requestHref?: string;
   interceptionContext: string | null;
   treeBody: ArrayBuffer;
   treeHeaders: Headers;
@@ -82,7 +89,7 @@ export async function prefetchRouteSegmentsAfterTree(options: {
     cache: options.cache,
     decode,
     fallbackTtlMs: options.fallbackTtlMs,
-    href: options.href,
+    href: options.requestHref ?? options.href,
     route,
     send: options.send,
   });

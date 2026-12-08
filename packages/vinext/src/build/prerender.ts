@@ -2037,6 +2037,9 @@ export async function prerenderApp({
     };
 
     const ensureStaticNavigationPatterns = new Set<string>();
+    // The Cache Components page routes whose `instant = false` lets them
+    // render blocking, without a static shell (instant-config.tsx:80-110).
+    const blockingAllowedPatterns = new Set<string>();
     for (const route of routes) {
       const renderEntryPath = getAppRouteRenderEntryPath(route);
 
@@ -2147,6 +2150,14 @@ export async function prerenderApp({
         }
       }
       if (ensureStaticNavigation) ensureStaticNavigationPatterns.add(route.pattern);
+      if (
+        config.cacheComponents === true &&
+        mode !== "export" &&
+        route.pagePath &&
+        isAppPageRouteAllowedToBlock(route)
+      ) {
+        blockingAllowedPatterns.add(route.pattern);
+      }
       const nextPage = patternToNextFormat(route.pattern);
       const ensureStaticParamsError = (error: Error): PrerenderRouteResult => ({
         route: route.pattern,

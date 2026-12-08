@@ -50,6 +50,7 @@ import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { generatesETags } from "./http-conditional.js";
 import { resolveAppPageStaticGeneration } from "./app-page-static-generation.js";
 import { isPrerenderedAppRoutePattern } from "./pregenerated-concrete-paths.js";
+import { createAppPageStaticToDynamicError } from "./app-page-static-to-dynamic.js";
 import {
   failedPrerenderResponse,
   readAppPageConditionalRequest,
@@ -718,13 +719,15 @@ function completedRouteOutcome(
   return outcome && tags && outcome.tags !== tags ? { ...outcome, tags } : outcome;
 }
 
-function staticToDynamicResponse(route: CacheabilityManifestRoute): Response {
+function staticToDynamicResponse(route: CacheabilityManifestRoute, pathname?: string): Response {
   const headers = new Headers({ "Content-Type": "text/plain; charset=utf-8" });
   applyCdnResponseHeaders(headers, { cacheControl: NO_STORE_CACHE_CONTROL });
-  return new Response(
-    `[vinext] Route ${route.pattern} changed from static to dynamic after deployment.`,
-    { headers, status: 500 },
-  );
+  // Next.js's error, which the Node server's renders throw too. The completed
+  // response has no error boundary output to send, since the renderer
+  // rendered the page before the manifest's classification failed it.
+  const error = createAppPageStaticToDynamicError(pathname ?? route.pattern);
+  console.error(error);
+  return new Response(error.message, { headers, status: 500 });
 }
 
 function cacheabilityEvaluationFailureResponse(pattern: string): Response {
@@ -959,7 +962,7 @@ async function finalizeWorkerCacheabilityAdmission(
       // The replacement 500 does not consume the captured replay stream. Its
       // cancellation releases the isolate-wide byte reservation immediately.
       await captured.body?.cancel().catch(() => {});
-      return staticToDynamicResponse(manifestRoute);
+      return staticToDynamicResponse(manifestRoute, admission.routePathname);
     }
     return responseWithCachePolicy(response, captured.body, null, browserCacheControl);
   }

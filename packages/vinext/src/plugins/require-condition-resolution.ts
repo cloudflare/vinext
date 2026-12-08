@@ -27,7 +27,7 @@ import { stripViteModuleQuery } from "../utils/path.js";
 
 const LITERAL_REQUIRE_RE = /\brequire\s*\(/;
 const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i;
-type LiteralRequire = {
+export type LiteralRequire = {
   argument: ESTree.Node;
   specifier: string;
 };
@@ -62,7 +62,7 @@ function isPackageSpecifier(specifier: string): boolean {
   );
 }
 
-function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
+export function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
   let ast: ESTree.Program;
   try {
     ast = parseProgram(code, { lang: scriptParserLanguage(id) ?? "jsx" });

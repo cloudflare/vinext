@@ -24,6 +24,7 @@ type GenerateStaticParams = (args: {
   params: RootParams;
   rejectEmptyResults?: boolean;
   route?: string;
+  throwOnEmptyResults?: boolean;
 }) => unknown;
 
 export type AppPrerenderStaticParamsMap = Record<string, GenerateStaticParams | null | undefined>;
@@ -242,12 +243,20 @@ async function handleStaticParamsEndpoint(
         rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
         route: url.searchParams.get("route") ?? undefined,
         rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
+        throwOnEmptyResults: url.searchParams.get("throwOnEmptyResults") === "1",
       }),
     );
     if (result === null) return jsonNullResponse();
     return jsonResponse(staticParamsToJson(result));
   } catch (error) {
-    return jsonResponse({ error: String(error) }, 500);
+    // The stack comes along so the build can print the user's frame and its
+    // code frame, as Next.js prints a generateStaticParams error.
+    return jsonResponse(
+      error instanceof Error && typeof error.stack === "string"
+        ? { error: String(error), stack: error.stack }
+        : { error: String(error) },
+      500,
+    );
   }
 }
 

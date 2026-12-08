@@ -25,11 +25,11 @@ import {
   getRequestExecutionContext,
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
+import { FULL_SEGMENT_REQUEST_KEY } from "vinext/internal/server/app-segment-request-key";
 import { isUnknownRecord } from "../utils/cache-control-metadata.js";
 import type { KvDataAdapterOptions } from "./kv-data-adapter.js";
 import {
   createKvCacheEntryWrite,
-  FULL_SEGMENT_KEY,
   validateTag,
   type KVCacheEntry,
   type SerializedIncrementalCacheValue,
@@ -701,7 +701,7 @@ function restoreArrayBuffers(value: SerializedIncrementalCacheValue): Incrementa
       // Stored once, as the entry's payload (kv-entry.ts serializeForJSON).
       if (segmentFullIsRscData === true) {
         if (!rscData) return null;
-        segmentData[FULL_SEGMENT_KEY] = rscData.slice(0);
+        segmentData[FULL_SEGMENT_REQUEST_KEY] = rscData.slice(0);
       }
     }
     return { ...page, rscData, ...(segmentData ? { segmentData } : {}) };

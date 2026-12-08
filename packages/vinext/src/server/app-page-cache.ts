@@ -35,6 +35,10 @@ import { buildPageCacheTags } from "./implicit-tags.js";
 import { markFrameworkLinkHeaders } from "./app-response-header-provenance.js";
 import type { AppPagePprShellResume } from "./app-page-stream.js";
 import { sendAppPageDocument, type AppPageConditionalRequest } from "./app-page-etag.js";
+import {
+  appPageRenderTurnedDynamic,
+  createAppPageStaticToDynamicError,
+} from "./app-page-static-to-dynamic.js";
 export {
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
@@ -827,12 +831,12 @@ export async function readAppPageCacheResponse(
         // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
         if (
           options.isRoutePPREnabled !== true &&
-          (revalidatedPage.usedDynamicApi || cacheControl.revalidate === 0)
+          appPageRenderTurnedDynamic({
+            revalidate: cacheControl.revalidate,
+            usedDynamicApi: revalidatedPage.usedDynamicApi,
+          })
         ) {
-          throw new Error(
-            `Page changed from static to dynamic at runtime ${options.cleanPathname}` +
-              "\nsee more here https://nextjs.org/docs/messages/app-static-to-dynamic-error",
-          );
+          throw createAppPageStaticToDynamicError(options.cleanPathname);
         }
         // And, as in `next build`, one whose render reported an error throws it.
         // Ported from Next.js: packages/next/src/server/app-render/app-render.tsx

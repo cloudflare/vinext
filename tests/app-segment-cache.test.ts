@@ -32,6 +32,7 @@ import {
   createSegmentRequestUrl,
   createStaticExportSegmentUrl,
   fetchRouteSegments,
+  resolveStaticExportRouteHref,
   sliceRouteTreeSkeletonStream,
   decodeRouteTreeBody,
   parseRouteTreeRow,
@@ -523,6 +524,44 @@ describe("segment requests", () => {
     }
   });
 
+  // Ported from Next.js: fetchRouteOnCacheMiss's HEAD request in output:
+  // export (segment-cache/cache.ts:1887-1902, v16.4.6).
+  it("asks an export's page where it lives before requesting its tree", async () => {
+    expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBe("/acme/dashboard");
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("__NEXT_CONFIG_OUTPUT", "export");
+    vi.stubGlobal("window", { location: { href: "https://app.test/" } });
+    const head = (init: { status: number; redirected?: boolean; url?: string }) => {
+      const response = new Response(null, { status: init.status });
+      Object.defineProperty(response, "redirected", { value: init.redirected ?? false });
+      Object.defineProperty(response, "url", { value: init.url ?? "" });
+      return response;
+    };
+    const fetchMock = vi.fn(async () => head({ status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBe("/acme/dashboard");
+      expect(fetchMock).toHaveBeenCalledWith(new URL("https://app.test/acme/dashboard"), {
+        method: "HEAD",
+      });
+      fetchMock.mockResolvedValueOnce(
+        head({ status: 200, redirected: true, url: "https://app.test/moved/dashboard?x=1" }),
+      );
+      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBe("/moved/dashboard?x=1");
+      fetchMock.mockResolvedValueOnce(
+        head({ status: 200, redirected: true, url: "https://elsewhere.test/a" }),
+      );
+      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBeNull();
+      fetchMock.mockResolvedValueOnce(head({ status: 403 }));
+      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBeNull();
+      fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+      expect(await resolveStaticExportRouteHref("/acme/dashboard")).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("stores every segment the per-segment cache served, and skips cached ones", async () => {
     const segments = createSegmentCache();
     const send = vi.fn(async () => segmentResponse(true));
@@ -654,7 +693,7 @@ describe("history route tree", () => {
     expect(historyState?.__vinext_historyIndex).toBe(1);
     expect(entry.tree[4] & PREFETCH_HINT_SUBTREE_HAS_CLOSED_PARAMS).not.toBe(0);
     const team = entry.tree[1].children!;
-    expect(team[0]).toEqual(["teamSlug", "acme", "d"]);
+    expect(team[0]).toEqual(["teamSlug", "acme", "d", null]);
     expect(team[4] & PREFETCH_HINT_IS_CLOSED_PARAM).not.toBe(0);
   });
 

@@ -22,7 +22,10 @@ import {
   getStaticShellRscOutputPath,
 } from "vinext/internal/utils/prerender-output-paths";
 import {
-  FULL_SEGMENT_KEY,
+  FULL_SEGMENT_REQUEST_KEY,
+  isFullSegmentPayloadCopy,
+} from "vinext/internal/server/app-segment-request-key";
+import {
   PACKED_SEGMENTS_LENGTH_BYTES,
   segmentAssetKey,
   STATIC_ASSET_CACHE_PATH,
@@ -58,27 +61,47 @@ function countAssetFiles(dir: string, isRoot = true): number {
 }
 
 /**
- * A route's entry file with its segment responses packed after its payload,
- * behind a header saying where each lies ({@link PackedSegmentsHeader}), or
- * why it can't be: a segment file is missing, or the file would pass the
- * asset size limit. The entry is then written without them.
+ * An `rsc` entry's segment files, read once: the ones a store keeps (each
+ * with its bytes), and whether its `/_full` is the payload itself, which is
+ * then served from the entry's own file. Or the key whose file is missing.
  */
-function packSegments(
+type EntrySegments =
+  | {
+      payload: Buffer;
+      kept: Array<[key: string, filePath: string, bytes: Buffer]>;
+      fullIsPayload: boolean;
+    }
+  | { missing: string };
+
+function readEntrySegments(
   payloadPath: string,
   segmentFiles: Array<[key: string, filePath: string]>,
-): { contents: Buffer } | { leftOut: string } {
+): EntrySegments {
   const payload = fs.readFileSync(payloadPath);
+  const kept: Array<[string, string, Buffer]> = [];
+  let fullIsPayload = false;
+  for (const [key, filePath] of segmentFiles) {
+    if (!fs.existsSync(filePath)) return { missing: key };
+    const bytes = fs.readFileSync(filePath);
+    if (isFullSegmentPayloadCopy(key, bytes, payload)) fullIsPayload = true;
+    else kept.push([key, filePath, bytes]);
+  }
+  return { payload, kept, fullIsPayload };
+}
+
+/**
+ * A route's entry file with its segment responses packed after its payload,
+ * behind a header saying where each lies ({@link PackedSegmentsHeader}). Null
+ * when the file would pass the asset size limit.
+ */
+function packSegments(segments: Exclude<EntrySegments, { missing: string }>): Buffer | null {
+  const { payload } = segments;
   const parts: Buffer[] = [payload];
   const ranges: Record<string, [number, number]> = {};
+  // Next.js's `/_full` is the page's whole payload, already in the file.
+  if (segments.fullIsPayload) ranges[FULL_SEGMENT_REQUEST_KEY] = [0, payload.byteLength];
   let offset = payload.byteLength;
-  for (const [key, filePath] of segmentFiles) {
-    if (!fs.existsSync(filePath)) return { leftOut: `its ${key} segment file is missing` };
-    const bytes = fs.readFileSync(filePath);
-    // Next.js's `/_full` is the page's whole payload, already in the file.
-    if (key === FULL_SEGMENT_KEY && bytes.equals(payload)) {
-      ranges[key] = [0, payload.byteLength];
-      continue;
-    }
+  for (const [key, , bytes] of segments.kept) {
     ranges[key] = [offset, offset + bytes.byteLength];
     offset += bytes.byteLength;
     parts.push(bytes);
@@ -88,10 +111,8 @@ function packSegments(
   const length = Buffer.alloc(PACKED_SEGMENTS_LENGTH_BYTES);
   length.writeUInt32BE(headerBytes.byteLength);
   const size = length.byteLength + headerBytes.byteLength + offset;
-  if (size > WORKERS_STATIC_ASSET_MAX_BYTES) {
-    return { leftOut: `packed, its file would pass the 25 MiB asset limit` };
-  }
-  return { contents: Buffer.concat([length, headerBytes, ...parts]) };
+  if (size > WORKERS_STATIC_ASSET_MAX_BYTES) return null;
+  return Buffer.concat([length, headerBytes, ...parts]);
 }
 
 function segmentFilesOf(
@@ -129,23 +150,29 @@ function writeCacheAsset(
     segmentFiles?: Array<[key: string, filePath: string]>;
     /** Headers the entry keeps, for an `rsc` entry that isn't a page's own payload. */
     headers?: Record<string, string | string[]>;
-    /** Collects the entries written packed, which {@link storeSegmentsApart} may unpack. */
-    packedEntries?: PackedEntry[];
+    /**
+     * Collects the entries with segments, which {@link storeSegmentsApart}
+     * stores apart while there is room.
+     */
+    segmentEntries?: SegmentEntry[];
   },
 ): boolean {
   if (!fs.existsSync(sourcePath)) return false;
   // Without its segments the entry still serves its payload, and the segments
   // render on their first request.
-  const packResult =
+  const segments =
     kind === "rsc" && extras?.segmentFiles && extras.segmentFiles.length > 0
-      ? packSegments(sourcePath, extras.segmentFiles)
+      ? readEntrySegments(sourcePath, extras.segmentFiles)
       : null;
-  if (packResult && "leftOut" in packResult) {
+  if (segments && "missing" in segments) {
     console.warn(
-      `[vinext] Static Assets cache: segment prefetch data for ${key} left out (${packResult.leftOut}); its segments render on their first request.`,
+      `[vinext] Static Assets cache: segment prefetch data for ${key} left out (its ${segments.missing} segment file is missing); its segments render on their first request.`,
     );
   }
-  const packed = packResult && "contents" in packResult ? packResult : null;
+  const readSegments = segments && !("missing" in segments) ? segments : null;
+  // Past the asset size limit packed, the entry is written as its payload
+  // alone, and its segments can still be stored apart (storeSegmentsApart).
+  const packed = readSegments ? packSegments(readSegments) : null;
   const hasPostponed = postponedPath !== undefined && fs.existsSync(postponedPath);
   // An oversized sidecar would fail the whole deploy, and its shell can't
   // resume without it, so the route is left to render blocking on a miss.
@@ -177,62 +204,91 @@ function writeCacheAsset(
 
   fs.mkdirSync(outputDir, { recursive: true });
   const outputPath = path.join(outputDir, `${id}.${extension}`);
-  if (packed) fs.writeFileSync(outputPath, packed.contents);
+  if (packed) fs.writeFileSync(outputPath, packed);
   else if (contents === undefined) fs.copyFileSync(sourcePath, outputPath);
   else fs.writeFileSync(outputPath, contents);
   if (hasPostponed) fs.copyFileSync(postponedPath, path.join(outputDir, `${id}.postponed`));
   index[id] = metadata;
-  if (packed && extras?.segmentFiles) {
-    extras.packedEntries?.push({ key, id, sourcePath, segmentFiles: extras.segmentFiles });
+  if (readSegments) {
+    // Only paths and sizes are kept: the bytes are copied file to file.
+    extras?.segmentEntries?.push({
+      key,
+      id,
+      sourcePath,
+      kept: readSegments.kept.map(([segmentKey, filePath, bytes]) => [
+        segmentKey,
+        filePath,
+        bytes.byteLength,
+      ]),
+      fullIsPayload: readSegments.fullIsPayload,
+    });
   }
   return true;
 }
 
-type PackedEntry = {
+type SegmentEntry = {
   key: string;
   id: string;
   sourcePath: string;
-  segmentFiles: Array<[key: string, filePath: string]>;
+  /** The segments a store keeps, with their sizes: a `/_full` copy of the payload isn't one. */
+  kept: Array<[segmentKey: string, filePath: string, byteLength: number]>;
+  fullIsPayload: boolean;
 };
 
 /**
- * Store packed entries' segments as assets of their own, in the order the
- * entries were written, while the deploy's file limit leaves room for all of
- * an entry's: then reading the entry, or one segment, downloads only that.
- * The rest stay packed. Returns how many files it added.
+ * Store entries' segments as assets of their own, in the order the entries
+ * were written, while the deploy's file limit leaves room for all of an
+ * entry's: then reading the entry, or one segment, downloads only that. Past
+ * the room, a packed entry stays packed, and one too large to pack loses its
+ * segments, which render on their first request; one warning counts each.
  */
 function storeSegmentsApart(
   outputDir: string,
   index: StaticAssetCacheIndex,
-  packedEntries: readonly PackedEntry[],
+  entries: readonly SegmentEntry[],
   room: number,
-): number {
+  maxAssetFiles: number,
+): void {
   let added = 0;
-  for (const entry of packedEntries) {
+  let leftPacked = 0;
+  let leftOut = 0;
+  for (const entry of entries) {
     const metadata = index[entry.id];
-    if (!metadata?.packedSegments) continue;
-    const payload = fs.readFileSync(entry.sourcePath);
-    let fullIsPayload = false;
-    const apart: Array<[segmentKey: string, bytes: Buffer]> = [];
-    for (const [segmentKey, filePath] of entry.segmentFiles) {
-      const bytes = fs.readFileSync(filePath);
-      // Next.js's `/_full` is the page's whole payload: the entry file serves it.
-      if (segmentKey === FULL_SEGMENT_KEY && bytes.equals(payload)) fullIsPayload = true;
-      else apart.push([segmentKey, bytes]);
+    if (!metadata) continue;
+    const fits =
+      added + entry.kept.length <= room &&
+      entry.kept.every(([, , byteLength]) => byteLength <= WORKERS_STATIC_ASSET_MAX_BYTES);
+    if (!fits) {
+      if (metadata.packedSegments) leftPacked++;
+      else leftOut++;
+      continue;
     }
-    if (added + apart.length > room) continue;
-    if (apart.some(([, bytes]) => bytes.byteLength > WORKERS_STATIC_ASSET_MAX_BYTES)) continue;
-    fs.writeFileSync(path.join(outputDir, `${entry.id}.${metadata.kind}`), payload);
-    for (const [segmentKey, bytes] of apart) {
+    // A packed file becomes the payload alone; an unpacked one is it already.
+    if (metadata.packedSegments) {
+      fs.copyFileSync(entry.sourcePath, path.join(outputDir, `${entry.id}.${metadata.kind}`));
+    }
+    for (const [segmentKey, filePath] of entry.kept) {
       const segmentId = cacheAssetId(segmentAssetKey(entry.key, segmentKey));
-      fs.writeFileSync(path.join(outputDir, `${segmentId}.segment`), bytes);
+      fs.copyFileSync(filePath, path.join(outputDir, `${segmentId}.segment`));
     }
     delete metadata.packedSegments;
     metadata.segmentsApart = true;
-    if (fullIsPayload) metadata.fullIsPayload = true;
-    added += apart.length;
+    if (entry.fullIsPayload) metadata.fullIsPayload = true;
+    added += entry.kept.length;
   }
-  return added;
+  if (leftPacked > 0) {
+    console.warn(
+      `[vinext] Static Assets cache: ${leftPacked} entr${leftPacked === 1 ? "y keeps its" : "ies keep their"} segment prefetch data packed to stay within ${maxAssetFiles} files per deploy, ` +
+        "so each segment request reads the whole entry. " +
+        "On the Workers Paid plan (100,000 files), raise the limit with staticAssetsAdapter({ maxAssetFiles }).",
+    );
+  }
+  if (leftOut > 0) {
+    console.warn(
+      `[vinext] Static Assets cache: segment prefetch data for ${leftOut} entr${leftOut === 1 ? "y" : "ies"} left out: packed, the file would pass the 25 MiB asset limit, and there is no room within ${maxAssetFiles} files per deploy to store the segments apart. ` +
+        "Their segments render on their first request.",
+    );
+  }
 }
 
 /** Package prerender output from both routers as immutable Workers Static Assets. */
@@ -250,7 +306,7 @@ export function finalizeStaticAssetsPrerenderOutput(
   if (!manifest?.buildId || !manifest.routes || !fs.existsSync(prerenderDir)) return 0;
 
   const index: StaticAssetCacheIndex = {};
-  const packedEntries: PackedEntry[] = [];
+  const segmentEntries: SegmentEntry[] = [];
   let count = 0;
   for (const route of manifest.routes) {
     if (route.status !== "rendered") continue;
@@ -288,7 +344,7 @@ export function finalizeStaticAssetsPrerenderOutput(
           route.segments?.entry === "rsc"
             ? {
                 segmentFiles: segmentFilesOf(prerenderDir, pathname, route.segments.keys),
-                packedEntries,
+                segmentEntries,
               }
             : undefined,
         ),
@@ -362,7 +418,7 @@ export function finalizeStaticAssetsPrerenderOutput(
       {
         segmentFiles: segmentFilesOf(prerenderDir, pathname, segments.keys),
         ...(segments.headers ? { headers: segments.headers } : {}),
-        packedEntries,
+        segmentEntries,
       },
     );
     if (written) {
@@ -417,8 +473,9 @@ export function finalizeStaticAssetsPrerenderOutput(
   storeSegmentsApart(
     outputDir,
     index,
-    packedEntries,
+    segmentEntries,
     Math.max(0, maxAssetFiles - uploadedFiles),
+    maxAssetFiles,
   );
   if (ownShellsLeftOut > 0) {
     console.warn(

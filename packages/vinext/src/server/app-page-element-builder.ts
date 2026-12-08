@@ -95,6 +95,12 @@ import {
 } from "./app-render-dependency.js";
 import { isPromiseLike } from "../utils/promise.js";
 import type { AppRouteFonts } from "vinext/shims/route-fonts";
+import {
+  assertAppPageDefaultExports,
+  reportsInvalidAppPageDefaultExports,
+  type AppPageDefaultExportConvention,
+  type AppPageDefaultExportEntry,
+} from "./app-page-default-exports.js";
 
 // Reads of search params vary a shell on `?`.
 // The page's params and search params are read under its role key, not its
@@ -186,6 +192,126 @@ async function AppPageSlotMetadataOutlet(props: {
   return resolveAppPageRouteHeadRef(props.head).slotOutlets?.[props.index] ?? null;
 }
 AppPageSlotMetadataOutlet.displayName = "Vinext.SlotMetadataOutlet";
+
+// Next.js checks a segment's own component first, then its error, loading,
+// not-found, forbidden and unauthorized files (create-component-tree.tsx:428-461).
+const DEFAULT_EXPORT_CONVENTION_ORDER: Record<AppPageDefaultExportConvention, number> = {
+  layout: 0,
+  page: 0,
+  error: 1,
+  loading: 2,
+  "not-found": 3,
+  forbidden: 4,
+  unauthorized: 5,
+};
+
+/**
+ * Every file the render's tree holds, in the order Next.js's tree walk checks
+ * their default exports: by segment from the root, the page last, then the
+ * slots and the intercepting route beneath their owners. A slot renders its
+ * `default` only without a page, as in Next.js's loader tree.
+ */
+function collectAppPageDefaultExportEntries<
+  TModule extends AppPageModule,
+  TErrorModule extends AppPageErrorModule,
+>(
+  route: AppPageBuildRoute<TModule, TErrorModule>,
+  page: AppPageModule | null | undefined,
+  opts: AppPageInterceptOptions<TModule> | null | undefined,
+  rootBoundaries: {
+    forbidden: unknown;
+    notFound: unknown;
+    unauthorized: unknown;
+  },
+): AppPageDefaultExportEntry[] {
+  const entries: (AppPageDefaultExportEntry & { treePosition: number })[] = [];
+  const add = (
+    convention: AppPageDefaultExportConvention,
+    module: unknown,
+    treePosition: number,
+  ): void => {
+    if (module) entries.push({ convention, module, treePosition });
+  };
+  const addAll = (
+    convention: AppPageDefaultExportConvention,
+    modules: readonly unknown[] | null | undefined,
+    treePositions: readonly number[] | null | undefined,
+    basePosition = 0,
+  ): void => {
+    for (const [index, module] of (modules ?? []).entries()) {
+      // Boundary lists without their own positions line up with the layouts.
+      add(
+        convention,
+        module,
+        basePosition + (treePositions?.[index] ?? route.layoutTreePositions?.[index] ?? index),
+      );
+    }
+  };
+  const leafPosition = route.routeSegments?.length ?? 0;
+
+  addAll("layout", route.layouts, route.layoutTreePositions);
+  // The root segment's boundaries, which the app's root files supply.
+  add("not-found", rootBoundaries.notFound, 0);
+  add("forbidden", rootBoundaries.forbidden, 0);
+  add("unauthorized", rootBoundaries.unauthorized, 0);
+  addAll("error", route.errors, route.errorTreePositions);
+  addAll("loading", route.loadings, route.loadingTreePositions);
+  addAll("not-found", route.notFounds, null);
+  addAll("not-found", route.segmentNotFounds, route.segmentNotFoundTreePositions);
+  addAll("forbidden", route.forbiddens, null);
+  addAll("forbidden", route.segmentForbiddens, route.segmentForbiddenTreePositions);
+  addAll("unauthorized", route.unauthorizeds, null);
+  addAll("unauthorized", route.segmentUnauthorizeds, route.segmentUnauthorizedTreePositions);
+  add("error", route.error, leafPosition);
+  add("loading", route.loading, leafPosition);
+  add("not-found", route.notFound, route.notFoundTreePosition ?? leafPosition);
+  add("forbidden", route.forbidden, route.forbiddenTreePosition ?? leafPosition);
+  add("unauthorized", route.unauthorized, route.unauthorizedTreePosition ?? leafPosition);
+  add("page", page, Number.POSITIVE_INFINITY);
+
+  for (const slot of Object.values(route.slots ?? {})) {
+    // A slot's files sit beneath its owner layout's segment.
+    const slotPosition =
+      (slot.ownerTreePosition ?? route.layoutTreePositions?.[slot.layoutIndex] ?? 0) + 0.5;
+    add("layout", slot.layout, slotPosition);
+    addAll("layout", slot.configLayouts, slot.configLayoutTreePositions, 0.5);
+    add("error", slot.error, slotPosition);
+    addAll("error", slot.errors, slot.errorTreePositions, 0.5);
+    add("loading", slot.loading, slotPosition);
+    addAll("loading", slot.loadings, slot.loadingTreePositions, 0.5);
+    add("not-found", slot.notFound, slot.notFoundTreePosition ?? slotPosition);
+    addAll("not-found", slot.notFounds, slot.notFoundTreePositions, 0.5);
+    add("page", slot.page ?? slot.default, Number.POSITIVE_INFINITY);
+  }
+
+  if (opts) {
+    // The intercepting route renders beneath the route that holds it.
+    const interceptPosition = Number.POSITIVE_INFINITY;
+    for (const module of opts.interceptLayouts ?? []) add("layout", module, interceptPosition);
+    for (const module of opts.interceptErrors ?? []) add("error", module, interceptPosition);
+    for (const module of opts.interceptLoadings ?? []) add("loading", module, interceptPosition);
+    add("not-found", opts.interceptNotFound, interceptPosition);
+    for (const module of opts.interceptNotFounds ?? []) {
+      add("not-found", module, interceptPosition);
+    }
+    for (const module of opts.interceptForbiddens ?? []) {
+      add("forbidden", module, interceptPosition);
+    }
+    for (const module of opts.interceptUnauthorizeds ?? []) {
+      add("unauthorized", module, interceptPosition);
+    }
+    add("page", opts.interceptPage, interceptPosition);
+    add("page", opts.interceptOwnerDefault, interceptPosition);
+  }
+
+  // A stable sort keeps each segment's files in the order added above.
+  return entries.sort(
+    (left, right) =>
+      left.treePosition - right.treePosition ||
+      DEFAULT_EXPORT_CONVENTION_ORDER[left.convention] -
+        DEFAULT_EXPORT_CONVENTION_ORDER[right.convention],
+  );
+}
 
 function resolveInterceptLayoutParams(
   branchSegments: readonly string[],
@@ -516,6 +642,28 @@ export async function buildPageElements<
     interceptSlotId:
       isSiblingIntercept || rendersWholeInterceptingRoute ? null : (opts?.interceptSlotId ?? null),
   });
+
+  // In development and the build's prerender, Next.js fails the render of a
+  // tree with a file whose default export isn't a component, naming the file
+  // (create-component-tree.tsx:428-461). A production request renders the
+  // fallback below instead.
+  if (reportsInvalidAppPageDefaultExports(isProduction)) {
+    assertAppPageDefaultExports(
+      route.pattern,
+      collectAppPageDefaultExportEntries(
+        route,
+        hasPageModule || isSiblingIntercept || rendersWholeInterceptingRoute
+          ? effectivePageModule
+          : null,
+        opts,
+        {
+          forbidden: rootForbiddenModule,
+          notFound: rootNotFoundModule,
+          unauthorized: rootUnauthorizedModule,
+        },
+      ),
+    );
+  }
 
   // Surface a clear "no default export" error for whichever page will render:
   // the source route page on a normal request, the intercepting page for a

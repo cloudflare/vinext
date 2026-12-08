@@ -124,6 +124,7 @@ import {
   VIRTUAL_CACHE_ADAPTERS,
   generateCdnCacheAdapterModule,
   generateCacheAdaptersModule,
+  canLoadCacheHandlerNatively,
   VINEXT_CACHE_CONFIG_PLUGIN_PROPERTY,
   type VinextCacheConfig,
 } from "./cache/cache-adapters-virtual.js";
@@ -361,6 +362,7 @@ import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createWebpackLoadersPlugin } from "./plugins/webpack-loaders.js";
 import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
 import { createSwcPluginsPlugin } from "./plugins/swc-plugins.js";
+import { createNextCjsViewsPlugin } from "./plugins/next-cjs-views.js";
 import { resolveVinextPackageRoot } from "./utils/vinext-root.js";
 import { createEmotionMdxPlugin, createEmotionPlugin } from "./plugins/emotion.js";
 import { createNextSwcLoader } from "./plugins/next-swc.js";
@@ -380,7 +382,10 @@ import {
   createIncompatibleSegmentConfigPlugin,
 } from "./plugins/app-incompatible-segment-config.js";
 import { createMetadataImageDefaultExportPlugin } from "./plugins/metadata-image-default-export.js";
-import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
+import {
+  createPagesNodeExternalsPlugin,
+  pagesExternalCandidates,
+} from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { createDeploymentIdChunkImportsPlugin } from "./plugins/deployment-id-chunk-imports.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
@@ -422,6 +427,7 @@ import { createServerExternalsManifestPlugin } from "./plugins/server-externals-
 import { createNitroRequiredExternalsPlugin } from "./plugins/nitro-required-externals.js";
 import { createTransitiveExternalsPlugin } from "./plugins/transitive-externals.js";
 import { createExternalNextShimsPlugin } from "./plugins/external-next-shims.js";
+import { registerNitroExternalNextShims } from "./build/nitro-external-next-shims.js";
 // Keep this source-relative: resolving through vinext's package export can read
 // a stale built copy while developing or testing the source tree.
 // oxlint-disable-next-line vinext-local/prefer-import-alias
@@ -611,6 +617,10 @@ import {
   type PureTransformOutput,
 } from "./plugins/transform-offload.js";
 import { buildDiscardsSourcemap, omitUnusedBuildSourcemap } from "./plugins/transform-result.js";
+import {
+  GENERATE_STATIC_PARAMS_CANDIDATE_RE,
+  injectEmptyGenerateStaticParamsErrorFactory,
+} from "./plugins/empty-generate-static-params.js";
 import { mapMaybePromise } from "./utils/promise.js";
 import { setStrictRouteMatching } from "./routing/app-route-graph.js";
 import { assertParallelRouteDefaults } from "./routing/missing-parallel-route-default.js";
@@ -2605,6 +2615,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // The options of the Nitro build that bundles the server, not the
   // prerenderer's instance (vinext:nitro-required-externals).
   let nitroTraceOptions: NitroSetupContext["options"] | undefined;
+  // Nitro's own condition for tracing externals instead of bundling them.
+  const nitroTracesExternals = () =>
+    !!nitroTraceOptions?.node && nitroTraceOptions.noExternals !== true;
+  // The project dependencies a Pages Router build may leave external, which
+  // Nitro must trace before the server environments are built, and the ones
+  // of them Nitro does trace (a `!name` traceDeps entry or `noExternals`
+  // match keeps a package bundled). Set in the config hook.
+  let pagesNitroExternalCandidates: string[] = [];
+  let pagesNitroTracedPackages: ReadonlySet<string> | undefined;
   // The dev server's server.fs.deny list, which vinext:dev-deny-build-output
   // sets in its config hook and extends in its configEnvironment hook.
   let devFsDeny: string[] | undefined;
@@ -3109,6 +3128,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // which run outside Vite's worker pipeline.
   const workerBundlePlugins = (mainConfig?: ResolvedConfig): PluginOption[] => [
     createWorkerImageImportsPlugin({ deploymentId: nextConfig.deploymentId }),
+    // Imports between a worker's own chunks carry `?dpl=` too, as Turbopack
+    // requests every `/_next/` file with it.
+    createDeploymentIdChunkImportsPlugin(() => nextConfig?.deploymentId, { worker: true }),
     createWorkerServerOnlyImportsPlugin(),
     createClientGraphServerApisPlugin({
       getAppDir: () => (hasAppDir ? canonicalize(appDir) : null),
@@ -3965,6 +3987,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // `vinext:typeof-window-scan` and `vinext:import-meta-url` may start, at
     // the end of each build and when a dev server closes.
     createTransformOffloadPlugin(),
+    // `require("next/xyz")` reads the CommonJS view Next.js's entry exposes,
+    // not vite-plugin-commonjs's `ns.default || ns` of the ESM shim.
+    createNextCjsViewsPlugin(commonjsTransformFilter),
     // Preserve the `require` package-export condition before the CommonJS
     // transform below turns literal require() calls into static imports.
     createRequireConditionResolutionPlugin(createIdResolver, commonjsTransformFilter),
@@ -4156,10 +4181,23 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       getTsconfigAliases: () => pagesTsconfigAliases,
       getTsconfigExactAliases: () => pagesTsconfigExactAliases,
       getBundledPackages: () => pagesBundledPackages,
-      // Workers and Nitro need a self-contained server bundle. Their runtime
-      // builds intentionally keep package code inside the graph.
-      isEnabled: () => !hasCloudflarePlugin && !hasNitroPlugin,
+      // Same targets as `serverExternalPackages`: external on `vinext start`,
+      // and on Nitro when it traces externals into its output (a Node preset
+      // without `noExternals: true`), where `canExternalize` keeps to the
+      // packages `mergeNitroTraceDeps` named. Workers have no node_modules at
+      // runtime, so the Cloudflare build bundles everything.
+      // `bundlePagesRouterDependencies` bundles them like the App Router.
+      isEnabled: () =>
+        !hasCloudflarePlugin &&
+        nextConfig?.bundlePagesRouterDependencies !== true &&
+        (!hasNitroPlugin || nitroTracesExternals()),
       isCacheComponents: () => nextConfig?.cacheComponents === true,
+      canExternalize: (packageName) =>
+        !hasNitroPlugin ||
+        (pagesNitroTracedPackages ??= nitroTracedExternals(
+          pagesNitroExternalCandidates,
+          nitroTraceOptions,
+        ).packages).has(packageName),
     }),
     // Resolve `data:text/css[+module],...` imports into virtual CSS files so
     // Vite's CSS pipeline (LightningCSS, CSS modules) processes them instead
@@ -4683,6 +4721,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         defines["process.env.__NEXT_PARALLEL_ROUTE_METADATA"] = JSON.stringify(
           nextConfig.parallelRouteMetadata,
         );
+        // `experimental.useOffline`, as Next.js's define-env.ts:263 emits it.
+        // The App Router's OfflineProvider, offline listeners and the
+        // navigation, action and prefetch retries are all gated on it; without
+        // the define they never ran and a navigation that lost the network
+        // fell back to a document load (test/e2e/app-dir/use-offline).
+        defines["process.env.__NEXT_USE_OFFLINE"] = JSON.stringify(nextConfig.useOffline);
         defines["process.env.__NEXT_TEST_MODE"] = JSON.stringify(
           process.env.__NEXT_TEST_MODE ?? false,
         );
@@ -5154,6 +5198,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // external, so their imports can still be rewritten.
         const optimizedPackageNames = getOptimizedPackageNames(nextConfig?.optimizePackageImports);
         pagesBundledPackages = new Set([...serverTranspilePackages, ...optimizedPackageNames]);
+        pagesNitroExternalCandidates =
+          hasNitroPlugin && hasPagesDir && nextConfig?.bundlePagesRouterDependencies !== true
+            ? pagesExternalCandidates(root, pagesBundledPackages)
+            : [];
+        pagesNitroTracedPackages = undefined;
         const openTelemetryPackages = findOpenTelemetryPackages(root);
         registerNodeOpenTelemetryLoader =
           env.command === "build" &&
@@ -6311,7 +6360,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         return viteConfig;
       },
 
-      configEnvironment(name, config) {
+      configEnvironment(name, config, env) {
         if (name === "client" && nextConfig.output === "export" && nextConfig.basePath) {
           // Vite normally copies publicDir into the client output root. Static
           // exports are served verbatim, so files requested below basePath must
@@ -6323,6 +6372,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         }
 
         const isClientConsumer = name === "client" || config.consumer === "client";
+        // With enablePrerenderSourceMaps, Next.js source-maps the errors user
+        // code throws while it prerenders, and prints their code frames
+        // (export/worker.ts:407, server/patch-error-inspect.ts). Its server
+        // chunks carry source maps for that; vinext's server bundles get them
+        // here, so the prerender server's Node.js maps the stacks
+        // (build/lifecycle.ts, build/user-error-report.ts). A sourcemap the
+        // app configures itself wins.
+        if (
+          !isClientConsumer &&
+          env.command === "build" &&
+          nextConfig.enablePrerenderSourceMaps &&
+          config.build?.sourcemap === undefined
+        ) {
+          config.build ??= {};
+          config.build.sourcemap = true;
+        }
         if (isClientConsumer && hasAppDir) {
           // Covers client environments vinext does not create.
           config.optimizeDeps ??= {};
@@ -7380,6 +7445,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 ? {
                     path: toSlash(path.resolve(root, nextConfig.cacheHandler)),
                     maxMemoryCacheSize: nextConfig.cacheMaxMemorySize,
+                    loadNatively:
+                      isServeCommand && canLoadCacheHandlerNatively(nextConfig.cacheHandler),
                   }
                 : undefined,
             );
@@ -10424,6 +10491,37 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // Like Next.js's server compiler (empty_gsp.rs, applied to server modules
+    // in next-core/src/next_server/transforms.rs:164), an app page, layout or
+    // default that exports `generateStaticParams` gets a factory for the empty
+    // result error, anchored at its code. It reads the source before other
+    // transforms, so the anchor's position is the file's own.
+    {
+      name: "vinext:empty-generate-static-params",
+      enforce: "pre",
+      transform: {
+        filter: {
+          id: { exclude: [VIRTUAL_MODULE_ID_RE, MDX_MODULE_ID_RE] },
+          code: GENERATE_STATIC_PARAMS_CANDIDATE_RE,
+        },
+        handler(code, id) {
+          if (!hasAppDir || this.environment.config.consumer === "client") return null;
+          const modulePath = stripViteModuleQuery(id);
+          if (!isPathInside(appDir, modulePath)) return null;
+          if (
+            !fileMatcher.isAppRouterPage(modulePath) &&
+            !fileMatcher.isAppLayoutFile(modulePath) &&
+            !fileMatcher.isAppDefaultFile(modulePath)
+          ) {
+            return null;
+          }
+          return omitUnusedBuildSourcemap(
+            this.environment,
+            injectEmptyGenerateStaticParamsErrorFactory(code, modulePath),
+          );
+        },
+      },
+    },
     // Next.js rejects an invalid segment `revalidate` while collecting page
     // data in `next build` and while rendering in dev. Static values are
     // checked here, so both a build and the dev server report them. Scripts
@@ -11586,6 +11684,18 @@ export const loadServerActionClient = ${
             }
           }
 
+          // A server external's `next/*` resolves to vinext's shims once the
+          // hooks are installed; a runtime plugin installs them before Nitro
+          // links the service that imports the external. Workers have no
+          // native externals.
+          if (nitroHostRuntime === "node" && (nextConfig.serverExternalPackages?.length ?? 0) > 0) {
+            registerNitroExternalNextShims(
+              nitro.options,
+              resolveRuntimeEntryModule("external-next-shims"),
+              nitroBuildDir,
+            );
+          }
+
           // Seeds the prerendered routes on a preset without a filesystem,
           // which gets the prerender phase's output inlined (#3431).
           registerNitroPrerenderAssetsPlugin(nitro.options, () => nitroPrerenderManifestDir);
@@ -11600,16 +11710,22 @@ export const loadServerActionClient = ${
             nitro.options.traceDeps ?? [],
             nextConfig.transpilePackages ?? [],
           );
-          if (resolvedServerExternalPackages.length > 0) {
+          if (
+            resolvedServerExternalPackages.length > 0 ||
+            pagesNitroExternalCandidates.length > 0
+          ) {
             // Nitro reads `traceDeps` right after `build:before`. Merging once
             // every handler of that hook has run (hookable's `afterEach`) sees
             // an `!name` opt-out from any Nitro module, whatever its order.
+            // That happens before any environment is built, so the Pages
+            // Router's dependencies are named up front: as patterns, only the
+            // ones the server output leaves external are copied.
             nitro.hooks.afterEach((event) => {
               if (event.name !== "build:before") return;
-              nitro.options.traceDeps = mergeNitroTraceDeps(
-                nitro.options.traceDeps,
-                resolvedServerExternalPackages,
-              );
+              nitro.options.traceDeps = mergeNitroTraceDeps(nitro.options.traceDeps, [
+                ...resolvedServerExternalPackages,
+                ...pagesNitroExternalCandidates,
+              ]);
             });
           }
 

@@ -1,6 +1,6 @@
 import type { IncomingHttpHeaders, OutgoingHttpHeaders } from "node:http";
 
-const ESCAPE_REGEX = /[&><\u2028\u2029]/;
+const CSP_NONCE_SOURCE_REGEX = /^'nonce-([A-Za-z0-9+/_-]+={0,2})'$/;
 type NodeHeaders = IncomingHttpHeaders | OutgoingHttpHeaders;
 
 function getNodeHeaderValue(
@@ -32,24 +32,15 @@ export function getScriptNonceFromHeader(cspHeaderValue: string): string | undef
     return undefined;
   }
 
-  const nonce = directive
-    .split(" ")
-    .slice(1)
-    .map((source) => source.trim())
-    .find((source) => source.startsWith("'nonce-") && source.length > 8 && source.endsWith("'"))
-    ?.slice(7, -1);
-
-  if (!nonce) {
-    return undefined;
+  // The first well-formed nonce wins. A malformed one (anything outside the
+  // base64/base64url alphabet, such as `"><script>`) is skipped, so the
+  // request renders without it instead of failing, as Next.js does
+  // (server/app-render/get-script-nonce-from-header.tsx, CSP_NONCE_SOURCE_REGEX).
+  for (const source of directive.split(/\s+/).slice(1)) {
+    const match = CSP_NONCE_SOURCE_REGEX.exec(source.trim());
+    if (match) return match[1];
   }
-
-  if (ESCAPE_REGEX.test(nonce)) {
-    throw new Error(
-      "Nonce value from Content-Security-Policy contained HTML escape characters.\nLearn more: https://nextjs.org/docs/messages/nonce-contained-invalid-characters",
-    );
-  }
-
-  return nonce;
+  return undefined;
 }
 
 export function getScriptNonceFromHeaders(headers: Headers | null | undefined): string | undefined {

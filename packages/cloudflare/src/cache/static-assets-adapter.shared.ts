@@ -37,9 +37,6 @@ export type StaticAssetCacheMetadata = {
   fullIsPayload?: true;
 };
 
-/** Next.js's `FULL_SEGMENT_REQUEST_KEY`: the whole page payload as a segment response. */
-export const FULL_SEGMENT_KEY = "/_full";
-
 /**
  * What a segment asset's id is hashed from, like an entry's from its cache
  * key: the two keys, split by a character neither can hold.

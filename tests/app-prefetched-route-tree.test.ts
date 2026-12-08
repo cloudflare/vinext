@@ -109,8 +109,8 @@ describe("prefetched route trees", () => {
     const group = state[1].children;
     const slug = group[1].children;
     expect(group[0]).toBe("(shop)");
-    expect(slug[0]).toEqual(["slug", "hello world", "d"]);
-    expect(slug[1].children[0]).toEqual(["rest", "a/b", "c"]);
+    expect(slug[0]).toEqual(["slug", "hello world", "d", null]);
+    expect(slug[1].children[0]).toEqual(["rest", "a/b", "c", null]);
     expect(slug[1].children[1].children[0]).toBe('__PAGE__?{"x":["1","2"]}');
     expect(slug[1].sidebar[0]).toBe("__DEFAULT__");
   });

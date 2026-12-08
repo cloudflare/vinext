@@ -13207,12 +13207,16 @@ describe("app page dispatch", () => {
       expect(staticResponse.status).toBe(500);
       expect(staticResponse.headers.get("cache-control")).toBe("private, no-cache, no-store, max-age=0, must-revalidate");
 
-      // The build's prerender reads no-store as a dynamic render, so it gets
-      // no pending policy.
+      // Development and the build's prerender build the page instead, whose
+      // builder fails with Next.js's error naming the file, as Next.js checks
+      // only there (create-component-tree.tsx:428-461).
+      const devBuild = vi.fn(async () => React.createElement("main", null, "page"));
+      await dispatch({ buildPageElement: devBuild, isProduction: false });
+      expect(devBuild).toHaveBeenCalled();
       vi.stubEnv("VINEXT_PRERENDER", "1");
-      const prerenderResponse = await dispatch({});
-      expect(prerenderResponse.status).toBe(500);
-      expect(prerenderResponse.headers.get("cache-control")).toBeNull();
+      const prerenderBuild = vi.fn(async () => React.createElement("main", null, "page"));
+      await dispatch({ buildPageElement: prerenderBuild });
+      expect(prerenderBuild).toHaveBeenCalled();
     });
 
     it("renders non-GET requests to a dynamic-segment route without generateStaticParams", async () => {

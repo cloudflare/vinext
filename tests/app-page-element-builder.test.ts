@@ -161,6 +161,7 @@ function createBaseOptions(overrides?: {
   opts?: Record<string, unknown> | null;
   searchParams?: URLSearchParams | null;
   mountedSlotsHeader?: string | null;
+  isProduction?: boolean;
 }) {
   return {
     route:
@@ -173,6 +174,7 @@ function createBaseOptions(overrides?: {
       isRscRequest: false,
       request: new Request("http://localhost/test"),
       mountedSlotsHeader: overrides?.mountedSlotsHeader ?? null,
+      ...(overrides?.isProduction === undefined ? {} : { isProduction: overrides.isProduction }),
     },
     globalErrorModule: null,
     rootNotFoundModule: null,
@@ -443,6 +445,7 @@ describe("buildPageElements", () => {
 
     await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route: createSyntheticRoute({
           page: createSyntheticPageModule(Component),
           layouts: [createSyntheticPageModule(Component), createSyntheticPageModule(Component)],
@@ -535,6 +538,7 @@ describe("buildPageElements", () => {
   it("retains ancestor layout spans when a page has no default export", async () => {
     await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route: createSyntheticRoute({
           layouts: [
             createSyntheticPageModule(() => null),
@@ -848,7 +852,7 @@ describe("buildPageElements", () => {
       pattern: "/test",
     });
 
-    const result = await buildPageElements(createBaseOptions({ route }));
+    const result = await buildPageElements(createBaseOptions({ route, isProduction: true }));
 
     const record = result as Record<string, unknown>;
     // The error payload uses the AppElementsWire route-id encoder for both
@@ -858,6 +862,178 @@ describe("buildPageElements", () => {
     expect(Object.prototype.hasOwnProperty.call(record, APP_ROOT_LAYOUT_KEY)).toBe(true);
     // The element itself is stored under the route ID key.
     expect(record["route:/test"]).toBeDefined();
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+  // Next.js checks every file of the rendered tree in development and while
+  // prerendering, and names the page's path and the file
+  // (packages/next/src/server/app-render/create-component-tree.tsx:113-120, :428-461).
+  describe("files whose default export isn't a component", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    function Layout({ children }: { children?: React.ReactNode }): React.ReactNode {
+      return children;
+    }
+
+    function Page(): React.ReactNode {
+      return React.createElement("div", null, "Hello");
+    }
+
+    const namedExportOnly = (): AppPageModule =>
+      ({ Component: () => React.createElement("div", null, "hello") }) as AppPageModule;
+
+    it("fails a page without a default export, under its route's path without route groups", async () => {
+      const route = createSyntheticRoute({
+        layouts: [createSyntheticPageModule(Layout)],
+        layoutTreePositions: [0],
+        page: namedExportOnly(),
+        pattern: "/specific-path/1",
+        routeSegments: ["(group)", "specific-path", "1"],
+      });
+
+      await expect(buildPageElements(createBaseOptions({ route }))).rejects.toThrow(
+        'The default export is not a React Component in "/specific-path/1/page"',
+      );
+    });
+
+    it("fails a layout without a default export, under the page's path", async () => {
+      const route = createSyntheticRoute({
+        layouts: [createSyntheticPageModule(Layout), { a: 123 } as AppPageModule],
+        layoutTreePositions: [0, 3],
+        page: createSyntheticPageModule(Page),
+        pattern: "/specific-path/2",
+        routeSegments: ["(group)", "specific-path", "2"],
+      });
+
+      await expect(buildPageElements(createBaseOptions({ route }))).rejects.toThrow(
+        'The default export is not a React Component in "/specific-path/2/layout"',
+      );
+    });
+
+    it("fails a not-found file without a default export before the page calls notFound()", async () => {
+      const notFoundModule = { NotFound: () => null } as AppPageModule;
+      const route = createSyntheticRoute({
+        layouts: [createSyntheticPageModule(Layout)],
+        layoutTreePositions: [0],
+        notFound: notFoundModule,
+        notFoundTreePosition: 1,
+        notFounds: [null],
+        page: createSyntheticPageModule(() => notFound()),
+        pattern: "/will-not-found",
+        routeSegments: ["will-not-found"],
+      });
+
+      await expect(buildPageElements(createBaseOptions({ route }))).rejects.toThrow(
+        'The default export is not a React Component in "/will-not-found/not-found"',
+      );
+    });
+
+    it.each([
+      ["error", { errors: [namedExportOnly()], errorTreePositions: [0] }],
+      ["loading", { loadings: [namedExportOnly()], loadingTreePositions: [0] }],
+      ["forbidden", { forbiddens: [namedExportOnly()] }],
+      ["unauthorized", { unauthorizeds: [namedExportOnly()] }],
+    ] as const)("fails a %s file without a default export", async (convention, files) => {
+      const route = createSyntheticRoute({
+        ...(files as Partial<AppPageBuildRoute>),
+        layouts: [createSyntheticPageModule(Layout)],
+        layoutTreePositions: [0],
+        page: createSyntheticPageModule(Page),
+        pattern: "/blog/:slug",
+        routeSegments: ["blog", "[slug]"],
+      });
+
+      await expect(
+        buildPageElements(createBaseOptions({ route, params: { slug: "a" } })),
+      ).rejects.toThrow(
+        `The default export is not a React Component in "/blog/[slug]/${convention}"`,
+      );
+    });
+
+    it("names the root route's files without a leading path", async () => {
+      const route = createSyntheticRoute({
+        page: namedExportOnly(),
+        pattern: "/",
+      });
+
+      await expect(
+        buildPageElements(createBaseOptions({ route, routePath: "/" })),
+      ).rejects.toThrow('The default export is not a React Component in "/page"');
+    });
+
+    it("fails a sibling intercepting page without a default export", async () => {
+      const route = createSyntheticRoute({
+        page: createSyntheticPageModule(Page),
+        pattern: "/photo/:id",
+        routeSegments: ["photo", "[id]"],
+      });
+
+      await expect(
+        buildPageElements(
+          createBaseOptions({
+            route,
+            routePath: "/photo/42",
+            opts: {
+              interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+              interceptPage: createSyntheticPageModuleWithoutDefault(),
+              interceptParams: { id: "42" },
+            } as Record<string, unknown>,
+          }),
+        ),
+      ).rejects.toThrow('The default export is not a React Component in "/photo/[id]/page"');
+    });
+
+    it("fails the build's prerender, which runs in production", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const route = createSyntheticRoute({
+        page: namedExportOnly(),
+        pattern: "/specific-path/1",
+        routeSegments: ["specific-path", "1"],
+      });
+
+      await expect(
+        buildPageElements(createBaseOptions({ route, isProduction: true })),
+      ).rejects.toThrow('The default export is not a React Component in "/specific-path/1/page"');
+    });
+
+    it("leaves a production request to its fallback, as Next.js skips the check there", async () => {
+      const route = createSyntheticRoute({
+        layouts: [{ a: 123 } as AppPageModule],
+        layoutTreePositions: [0],
+        page: namedExportOnly(),
+        pattern: "/specific-path/1",
+      });
+
+      await expect(
+        buildPageElements(createBaseOptions({ route, isProduction: true })),
+      ).resolves.toBeDefined();
+    });
+
+    it("accepts every element type React renders as a component", async () => {
+      class ClassPage extends React.Component {
+        render(): React.ReactNode {
+          return null;
+        }
+      }
+      for (const component of [
+        Page,
+        ClassPage,
+        React.memo(Page),
+        React.forwardRef(() => null),
+        React.lazy(async () => ({ default: Page })),
+        { $$typeof: Symbol.for("react.client.reference"), $$id: "page#default" },
+      ]) {
+        const route = createSyntheticRoute({
+          layouts: [createSyntheticPageModule(Layout)],
+          layoutTreePositions: [0],
+          page: createSyntheticPageModule(component),
+        });
+        await expect(buildPageElements(createBaseOptions({ route }))).resolves.toBeDefined();
+      }
+    });
   });
 
   it("includes active parallel slot params in navigation params", () => {
@@ -1016,6 +1192,7 @@ describe("buildPageElements", () => {
 
     const result = await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route,
         routePath: "/photo/42",
         opts: {
@@ -1724,6 +1901,7 @@ describe("buildPageElements", () => {
 
     const result = await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route,
         routePath: "/intercepted",
         opts: { interceptionContext: "ctx-abc" } as Record<string, unknown>,
@@ -1744,7 +1922,7 @@ describe("buildPageElements", () => {
       pattern: "/dashboard/settings",
     });
 
-    const result = await buildPageElements(createBaseOptions({ route }));
+    const result = await buildPageElements(createBaseOptions({ route, isProduction: true }));
 
     const record = result as Record<string, unknown>;
     expect(record[APP_ROOT_LAYOUT_KEY]).toBe("/");
@@ -3331,14 +3509,20 @@ describe("buildPageElements", () => {
       slots: {
         "@root": {
           name: "root",
-          layout: { metadata: { description: "Root slot description" } } as AppPageModule,
+          layout: {
+            default: ({ children }: { children?: React.ReactNode }) => children,
+            metadata: { description: "Root slot description" },
+          } as AppPageModule,
           page: createSyntheticPageModule(() => React.createElement("aside", null, "root slot")),
           layoutIndex: 0,
           routeSegments: ["[locale]", "posts", "[slug]"],
         },
         "@sidebar": {
           name: "sidebar",
-          layout: { metadata: { description: "Slot description" } } as AppPageModule,
+          layout: {
+            default: ({ children }: { children?: React.ReactNode }) => children,
+            metadata: { description: "Slot description" },
+          } as AppPageModule,
           page: {
             default: () => React.createElement("aside", null, "sidebar"),
             generateMetadata: slotGenerateMetadata,
@@ -5099,6 +5283,7 @@ describe("buildPageElements", () => {
     });
     const elements = await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route,
         params: { slug: "static" },
         routePath: "/club/static/pics/1",
@@ -5149,6 +5334,7 @@ describe("buildPageElements", () => {
     });
     const elements = await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route,
         params: { slug: "static" },
         routePath: "/club/static/pics/1",

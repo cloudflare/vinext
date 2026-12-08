@@ -1244,6 +1244,7 @@ import {
   isrGetFallbackShellSegment as __isrGetFallbackShellSegment,
   isrGetSegment as __isrGetSegment,
   isrGetReadsFallbackShells as __isrGetReadsFallbackShells,
+  isrReadRouteTreeSkeleton as __isrReadRouteTreeSkeleton,
   isrPageReadsFindOwnShells as __isrPageReadsFindOwnShells,
   isrSet as __isrSet,
   isrSetFallbackShell as __isrSetFallbackShell,
@@ -1817,21 +1818,14 @@ async function __collectSegmentData({ pathname, pattern, rscData }) {
     route: match.route,
   });
 }
-// The route skeleton stored with a page's entry (its \`/_tree\` segment data),
-// which the route tree prefetch sends after the tree: the static shell's under
-// Cache Components, else the page's RSC entry's.
-// A store that keeps each segment apart (\`segmentDataStoredApart\`) is asked
-// for \`/_tree\` alone, from the source the entry was read from.
-async function __readRouteTreeSkeleton({ cachePathname, cleanPathname }) {
-  const key = ${
-    cacheComponents ? "__isrStaticShellRscKey(cachePathname)" : "__isrRscKey(cleanPathname)"
-  };
-  const cached = await ${cacheComponents ? "__isrGetFallbackShell" : "__isrGet"}(key);
-  const value = cached?.value?.value;
-  if (!cached || cached.isExpired === true || value?.kind !== "APP_PAGE") return null;
-  if (value.segmentData) return value.segmentData["/_tree"] ?? null;
-  if (value.segmentDataStoredApart !== true) return null;
-  return ${cacheComponents ? "__isrGetFallbackShellSegment" : "__isrGetSegment"}(key, "/_tree");
+// The route skeleton stored with a page's entry (its \`/_tree\` segment data):
+// the static shell's under Cache Components, else the page's RSC entry's.
+function __readRouteTreeSkeleton({ cachePathname, cleanPathname }) {
+  return __isrReadRouteTreeSkeleton(${
+    cacheComponents
+      ? "__isrStaticShellRscKey(cachePathname), true"
+      : "__isrRscKey(cleanPathname), false"
+  });
 }
 __setPagesClientAssets(__pagesClientAssets);
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
