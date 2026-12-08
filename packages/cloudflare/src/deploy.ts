@@ -68,6 +68,7 @@ import {
 } from "./build-output.js";
 import { resolveTPRRoutes, selectRoutes, type TrafficEntry } from "./tpr.js";
 import { parseWranglerConfig } from "./wrangler-config.js";
+import { writeStaticExportWranglerConfig } from "./static-export-deploy.js";
 import { VINEXT_EXPECTED_WORKER_VERSION_HEADER } from "./version-headers.js";
 import {
   parseWarmCacheHeaderFlags,
@@ -2486,6 +2487,14 @@ export async function deploy(options: DeployOptions): Promise<void> {
     throw new Error(`Vite config file not found: ${viteConfigFile}`);
   }
   const hasViteConfig = Boolean(viteConfigFile) || info.hasViteConfig;
+  // A static export ships no Worker script (#566), so the Cloudflare Vite
+  // plugin, the cache adapter and the image optimizer are not needed. The
+  // config file decides this early; an inline `vinext({ nextConfig })` can
+  // only be read once the Vite config is loaded, and is re-checked there.
+  const fileNextConfig = await withBuildContext(() =>
+    loadNextConfig(info.root, PHASE_PRODUCTION_BUILD),
+  );
+  const exportsStatically = fileNextConfig?.output === "export";
   const missingScaffolding = [
     !hasViteConfig && "Vite config",
     !info.hasWranglerConfig && "Wrangler config",
@@ -2495,7 +2504,9 @@ export async function deploy(options: DeployOptions): Promise<void> {
       `Missing Cloudflare deployment setup: ${missingScaffolding.join(", ")}. Run \`vinext init --platform=cloudflare\` first.`,
     );
   }
-  const missingDeps = getMissingDeps(info);
+  const missingDeps = getMissingDeps(info).filter(
+    (dependency) => !(exportsStatically && dependency.name === "@cloudflare/vite-plugin"),
+  );
   if (missingDeps.length > 0) {
     throw new Error(
       `Missing deployment dependencies: ${missingDeps.map((dependency) => dependency.name).join(", ")}. Run \`vinext init --platform=cloudflare\` first.`,
@@ -2510,15 +2521,18 @@ export async function deploy(options: DeployOptions): Promise<void> {
   // Fail if an existing Vite config is missing the Cloudflare plugin.
   // This is the most common cause of "could not resolve virtual:vinext-rsc-entry"
   // errors — `vinext init --platform=cloudflare` adds it via an AST update.
-  if (hasViteConfig && !viteConfigHasCloudflarePlugin(root, viteConfigFile)) {
-    throw new Error(
-      formatMissingCloudflarePluginError({
-        isAppRouter: info.isAppRouter,
-        configFile: viteConfigFile,
-        initUpdatesConfig: !viteConfigFile,
-      }),
-    );
-  }
+  const assertCloudflarePlugin = () => {
+    if (hasViteConfig && !viteConfigHasCloudflarePlugin(root, viteConfigFile)) {
+      throw new Error(
+        formatMissingCloudflarePluginError({
+          isAppRouter: info.isAppRouter,
+          configFile: viteConfigFile,
+          initUpdatesConfig: !viteConfigFile,
+        }),
+      );
+    }
+  };
+  if (!exportsStatically) assertCloudflarePlugin();
 
   // Fail if the app uses ISR/caching but no cache adapter is configured. vinext
   // no longer scaffolds a KV cache handler into the Worker entry — the backend
@@ -2529,6 +2543,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
   // their Worker entry (setCacheHandler / setDataCacheHandler / setCdnCacheAdapter)
   // are still considered configured and must not be blocked.
   if (
+    !exportsStatically &&
     info.hasISR &&
     !viteConfigHasCacheAdapter(root, viteConfigFile) &&
     !workerEntryHasCacheHandler(root)
@@ -2541,7 +2556,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
     );
   }
 
-  if (!viteConfigHasImageAdapter(root, viteConfigFile)) {
+  if (!exportsStatically && !viteConfigHasImageAdapter(root, viteConfigFile)) {
     console.log();
     console.log(formatImageOptimizationHint(deploymentTool === "cf", viteConfigFile));
   }
@@ -2575,6 +2590,9 @@ export async function deploy(options: DeployOptions): Promise<void> {
       : await loadNextConfig(info.root, PHASE_PRODUCTION_BUILD);
     return resolveNextConfig(rawNextConfig, info.root);
   });
+  // An inline nextConfig replaces the file's: if it turns the static export
+  // off, the guards skipped above apply after all.
+  if (exportsStatically && nextConfig.output !== "export") assertCloudflarePlugin();
 
   const shouldLoadVinextPrerenderConfig = !options.prerenderAll && nextConfig.output !== "export";
   const vinextPrerenderConfig = shouldLoadVinextPrerenderConfig
@@ -2772,6 +2790,40 @@ export async function deploy(options: DeployOptions): Promise<void> {
       prerenderResult: prerenderResult ?? undefined,
     });
     console.log("\n  Build complete.\n");
+  }
+
+  // Step 7a: a static export has no Worker to run (#566). Deploy the exported
+  // directory with an assets-only config derived from the project's own.
+  if (nextConfig.output === "export" && deploymentTool === "wrangler") {
+    const staticExportConfig = writeStaticExportWranglerConfig({
+      root,
+      configPath: options.config,
+      exportDir: path.resolve(
+        info.root,
+        prerenderOutputDirs?.clientOutDir ??
+          path.join(prerenderOutputDirs?.outDir ?? "dist", "client"),
+      ),
+    });
+    if (staticExportConfig) {
+      if (options.warmCdnCache) {
+        console.log("  Skipping cache warming: a static export is served as static assets.");
+      }
+      console.log(
+        `\n  Static export: deploying the exported files as static assets (${path.relative(root, staticExportConfig)}).`,
+      );
+      assertWranglerDeployAnnotations(options, readWranglerVersion(root));
+      const url = await runWranglerDeploy(root, {
+        ...wranglerOptions,
+        config: staticExportConfig,
+        promote: options.warmCdnPromote,
+      });
+      printDeployUrl(options.warmCdnPromote === false ? "Version URL" : "Deployed to", url);
+      return;
+    }
+    console.warn(
+      "\n  Warning: static export assets-only deploys read a JSON or JSONC Wrangler config;" +
+        " deploying the project's Wrangler config as it is.",
+    );
   }
 
   // Step 7: Deploy the entry Worker via the selected CLI.

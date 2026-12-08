@@ -66,7 +66,7 @@ export function parseWranglerConfig(root: string, configPath?: string): Wrangler
  * Strip single-line (//), multi-line comments, and trailing commas from JSONC
  * while preserving strings that contain comment-like text or commas.
  */
-function stripJsonCommentsAndTrailingCommas(str: string): string {
+export function stripJsonCommentsAndTrailingCommas(str: string): string {
   let result = "";
   let inString = false;
   let inSingleLine = false;
