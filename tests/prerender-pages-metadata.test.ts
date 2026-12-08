@@ -6,7 +6,10 @@ import { createServer, type RequestListener, type Server } from "node:http";
 import { localizePagesPath, prerenderPages } from "../packages/vinext/src/build/prerender.js";
 import { pagesRouter } from "../packages/vinext/src/routing/pages-router.js";
 import { resolveNextConfig, type NextConfig } from "../packages/vinext/src/config/next-config.js";
-import { VINEXT_PRERENDER_NOT_FOUND_PATH } from "../packages/vinext/src/server/headers.js";
+import {
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
+} from "../packages/vinext/src/server/headers.js";
 
 let root: string;
 let server: Server | undefined;
@@ -312,6 +315,22 @@ describe("Pages prerender locales", () => {
     page("index.tsx");
     page("404.tsx");
     page("posts/[slug].tsx", "export function getStaticProps() { return { props: {} }; }");
+    const noExports = {
+      getInitialProps: false,
+      getStaticProps: false,
+      getStaticPaths: false,
+      getServerSideProps: false,
+    };
+    // The built modules' exports, as the Pages server reads them.
+    const SOURCE_EQUIVALENT_BUILD_INFO = {
+      customAppGetInitialProps: false,
+      nonStaticErrorPage: false,
+      pages: {
+        "/": noExports,
+        "/404": noExports,
+        "/posts/:slug": { ...noExports, getStaticProps: true, getStaticPaths: true },
+      },
+    };
     const requested: string[] = [];
     let staticPathsContext: URLSearchParams | undefined;
     const result = await render(
@@ -331,6 +350,12 @@ describe("Pages prerender locales", () => {
               fallback: false,
             }),
           );
+          return;
+        }
+        // The build reads each page's exports once, before rendering any.
+        if (url.pathname === VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH) {
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify(SOURCE_EQUIVALENT_BUILD_INFO));
           return;
         }
         // The 404 page is asked for at the not-found endpoint, once per locale.

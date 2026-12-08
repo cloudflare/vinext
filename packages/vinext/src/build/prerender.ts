@@ -1214,8 +1214,17 @@ export async function prerenderPages({
     // Next.js classifies pages by the exports of the loaded page, `_app` and
     // `_error` modules, not their source (build/utils.ts isPageStatic), so one
     // re-exported through a path alias, a package or a wrapper counts. The
-    // Pages server loaded the built modules, so ask it, once for every page.
-    const pagesBuildInfo = await fetchPagesBuildInfo(baseUrl, secretHeaders);
+    // Pages server loaded the built modules, so ask it, once for every page,
+    // when the first page needs classifying. An app whose only pages are the
+    // special ones asks nothing, and its report reads `_app` and `_error`
+    // from their source.
+    const pagesBuildInfoRequest: { answer: Promise<PagesBuildInfo | undefined> | null } = {
+      answer: null,
+    };
+    const builtPageExports = async (pattern: string) => {
+      pagesBuildInfoRequest.answer ??= fetchPagesBuildInfo(baseUrl, secretHeaders);
+      return (await pagesBuildInfoRequest.answer)?.pages[pattern];
+    };
 
     // Next.js allows `paths` to be either a list of strings or a list of
     // { params, locale? } objects. The `StaticPathsEntry` type and the
@@ -1330,7 +1339,7 @@ export async function prerenderPages({
         type,
         revalidate: classifiedRevalidate,
         hasStaticProps = false,
-      } = classifyPagesRouteFromBuild(route.filePath, pagesBuildInfo?.pages[route.pattern]);
+      } = classifyPagesRouteFromBuild(route.filePath, await builtPageExports(route.pattern));
       const effectiveType = type;
 
       if (effectiveType === "ssr") {
@@ -1744,6 +1753,7 @@ export async function prerenderPages({
         trailingSlash: config.trailingSlash,
       });
 
+    const pagesBuildInfo = await pagesBuildInfoRequest.answer;
     return pagesBuildInfo ? { routes: results, pagesBuildInfo } : { routes: results };
   } finally {
     try {

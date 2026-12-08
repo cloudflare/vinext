@@ -14,10 +14,10 @@
  * the next loop iteration. Copying the first timer's `_idleStart` onto the
  * rest makes them all expire together.
  *
- * Next.js also flushes its "fast setImmediate" queue at the start of each
- * task. vinext doesn't patch `setImmediate`, so that step is left out: a
- * `setImmediate` callback scheduled from a stage task runs after the group,
- * as it would in plain Node.
+ * On Node, as in Next.js, each task starts capturing `setImmediate` calls
+ * and runs them at the end of that task (fast-set-immediate.ts), so React's
+ * Node work and a user's immediate stay in the stage that scheduled them; the
+ * task after the last checks that none is left.
  *
  * workerd has no equivalent of a timers phase. Its TimerQueue arms only the
  * earliest timer and arms the next once that callback is done
@@ -36,6 +36,11 @@
  * here a cascade longer than MICROTASK_DRAIN_HOPS promise hops carries on into
  * the next stage (JavaScript can't observe an empty microtask queue).
  */
+import {
+  expectNoPendingImmediates,
+  runPendingImmediatesAfterCurrentTask,
+  unpatchedSetImmediate,
+} from "./fast-set-immediate.js";
 
 let shouldAttemptPatching = true
 
@@ -47,6 +52,10 @@ function isNodeTimerRuntime(): boolean {
     typeof process.versions.node === "string" &&
     !(typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers")
   );
+}
+
+function defaultTimerGroupMode(): AtomicTimerGroupMode {
+  return isNodeTimerRuntime() ? "timers-phase" : "single-task";
 }
 
 function warnAboutTimers(): void {
@@ -120,7 +129,7 @@ function createSingleTaskTimerGroup(delayMs: number): (callback: () => void) => 
  */
 export function createAtomicTimerGroup(
   delayMs = 0,
-  mode: AtomicTimerGroupMode = isNodeTimerRuntime() ? "timers-phase" : "single-task",
+  mode: AtomicTimerGroupMode = defaultTimerGroupMode(),
 ): (callback: () => void) => TimerHandle {
   if (mode === "single-task") return createSingleTaskTimerGroup(delayMs);
   let isFirstCallback = true;
@@ -132,8 +141,9 @@ export function createAtomicTimerGroup(
   let didImmediateRun = false;
   function runFirstCallback(callback: () => void): void {
     didFirstTimerRun = true;
-    if (shouldAttemptPatching && typeof setImmediate === "function") {
-      setImmediate(() => {
+    // The native one: a captured immediate runs inside this task.
+    if (shouldAttemptPatching && unpatchedSetImmediate) {
+      unpatchedSetImmediate(() => {
         didImmediateRun = true;
       });
     }
@@ -219,6 +229,9 @@ export function runInSequentialTasksWithMode<R>(
 ): Promise<Awaited<R>> {
   return new Promise((resolve, reject) => {
     const scheduleTimeout = createAtomicTimerGroup(0, mode);
+    // Fast immediates need Node's timers phase: in a single-task group the
+    // stages share one task, so an immediate couldn't run between them.
+    const capturesImmediates = (mode ?? defaultTimerGroupMode()) === "timers-phase";
     const ids: TimerHandle[] = [];
     // A single-task group shares one handle, so a failure stops the rest
     // with this flag as well as clearTimeout.
@@ -228,6 +241,7 @@ export function runInSequentialTasksWithMode<R>(
     ids.push(
       scheduleTimeout(() => {
         try {
+          if (capturesImmediates) runPendingImmediatesAfterCurrentTask();
           result = first();
           // A later task (the abort) may reject this promise; the caller
           // observes it through the returned promise.
@@ -246,6 +260,7 @@ export function runInSequentialTasksWithMode<R>(
         scheduleTimeout(() => {
           if (stopped) return;
           try {
+            if (capturesImmediates) runPendingImmediatesAfterCurrentTask();
             fn();
           } catch (error) {
             stopped = true;
@@ -259,6 +274,14 @@ export function runInSequentialTasksWithMode<R>(
     ids.push(
       scheduleTimeout(() => {
         if (stopped) return;
+        if (capturesImmediates) {
+          try {
+            expectNoPendingImmediates();
+          } catch (error) {
+            reject(error);
+            return;
+          }
+        }
         resolve(result as Awaited<R>);
       }),
     );

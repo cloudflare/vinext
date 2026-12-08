@@ -4853,8 +4853,10 @@ describe("static-shell prefetch", () => {
   // Ported from Next.js's Partial Prefetching (vercel/next.js#94510): an
   // automatic prefetch of a route that opts in gets the App Shell, and a full
   // one is prefetched like the shell, up to its stage, never with the page's
-  // dynamic data. A full one goes in Next's two phases (scheduler.ts:
-  // 2672-2686): the App Shell, then the stage.
+  // dynamic data. The route's tree comes first, as Next's scheduler reads the
+  // route's cache entry before any segment (cache.ts:1887-1902), and a full
+  // one goes in Next's two phases (scheduler.ts:2672-2686): the App Shell,
+  // then the stage.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/segment-cache/scheduler.ts
   it.each([
     [undefined, "prefetch-app-shell"],
@@ -4886,11 +4888,12 @@ describe("static-shell prefetch", () => {
         },
       };
       appRouterInstance.prefetch("/test", kind === undefined ? undefined : ({ kind } as never));
-      const calls = kind === undefined ? 1 : 2;
+      const calls = kind === undefined ? 2 : 3;
       await waitForPrefetchSetup(() => fetch.mock.calls.length === calls);
       const headersAt = (index: number) =>
         fetch.mock.calls[index]?.[1]?.headers as Headers | undefined;
-      expect(headersAt(0)?.get("X-Vinext-Rsc-Render-Mode")).toBe("prefetch-app-shell");
+      expect(headersAt(0)?.get("Next-Router-Segment-Prefetch")).toBe("/_tree");
+      expect(headersAt(1)?.get("X-Vinext-Rsc-Render-Mode")).toBe("prefetch-app-shell");
       expect(headersAt(calls - 1)?.get("X-Vinext-Rsc-Render-Mode")).toBe(renderMode);
       expect(headersAt(calls - 1)?.get("Next-Router-State-Tree")).toBeNull();
     },
@@ -4932,8 +4935,8 @@ describe("static-shell prefetch", () => {
       return fetch;
     }
 
-    // `requests` counts the App Shell a deeper prefetch sends first when the
-    // cache doesn't hold it yet.
+    // `requests` counts the route tree and the App Shell a prefetch sends
+    // first when the cache doesn't hold them yet.
     async function prefetchAndSettle(
       fetch: ReturnType<typeof vi.fn>,
       kind: "navigation" | undefined,
@@ -4956,7 +4959,7 @@ describe("static-shell prefetch", () => {
         body: mode === "prefetch-partial-navigation" ? "0:navigation" : "0:app-shell",
         shell: "partial",
       }));
-      const shellUrl = await prefetchAndSettle(fetch, undefined);
+      const shellUrl = await prefetchAndSettle(fetch, undefined, 2);
       const navigationUrl = await prefetchAndSettle(fetch, "navigation");
 
       expect(getPrefetchCache().has(AppElementsWire.encodeCacheKey(shellUrl, null))).toBe(false);
@@ -4971,22 +4974,22 @@ describe("static-shell prefetch", () => {
         body: "0:navigation",
         shell: "partial",
       }));
-      await prefetchAndSettle(fetch, "navigation", 2);
+      await prefetchAndSettle(fetch, "navigation", 3);
 
       appRouterInstance.prefetch("/test");
       await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenCalledTimes(3);
     });
 
     it("keeps a complete App Shell over a deeper prefetch that would be partial", async () => {
       useCacheComponentsProduction();
       const fetch = mockPartialPrefetchingRoute(() => ({ body: "0:page", shell: "complete" }));
-      const shellUrl = await prefetchAndSettle(fetch, undefined);
+      const shellUrl = await prefetchAndSettle(fetch, undefined, 2);
 
       // The shell had no holes, so it's the page at every stage.
       appRouterInstance.prefetch("/test", { kind: "navigation" } as never);
       await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
       expect(consumePrefetchResponse(shellUrl, null, null)?.staticShell).toBe("complete");
     });
   });
@@ -5207,6 +5210,8 @@ describe("static-shell prefetch", () => {
 
     function findEntry(pathAndSearch: string): PrefetchCacheEntry | undefined {
       for (const [cacheKey, entry] of getPrefetchCache()) {
+        // A Partial Prefetching route's tree, requested first, is its own entry.
+        if (entry.prefetchKind === "route-tree") continue;
         const url = new URL(cacheKey, "http://localhost");
         url.searchParams.delete("_rsc");
         if (`${url.pathname}${url.search}` === pathAndSearch) return entry;
@@ -5312,8 +5317,9 @@ describe("static-shell prefetch", () => {
         return response;
       });
 
-      await prefetch("/shop/electronics/phone", fetch, 2);
-      expect(kinds).toEqual(["1", "3"]);
+      // The route's tree, the static App Shell attempt, then the runtime one.
+      await prefetch("/shop/electronics/phone", fetch, 3);
+      expect(kinds).toEqual(["1", "1", "3"]);
       const entry = findEntry("/shop/electronics/phone");
       expect(entry?.prefetchKind).toBe("static-shell");
       expect(entry?.stage).toBe("shell");
@@ -5324,11 +5330,41 @@ describe("static-shell prefetch", () => {
       (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__[0].partialPrefetching = true;
       const fetch = mockShellFetch();
 
-      await prefetch("/shop/electronics/phone", fetch, 1);
-      await prefetch("/shop/clothing/shirt", fetch, 2);
+      // Each URL's route tree, then its static App Shell.
+      await prefetch("/shop/electronics/phone", fetch, 2);
+      await prefetch("/shop/clothing/shirt", fetch, 4);
       expect(
         fetch.mock.calls.map(([, init]) => new Headers(init?.headers).get("Next-Router-Prefetch")),
-      ).toEqual(["1", "1"]);
+      ).toEqual(["1", "1", "1", "1"]);
+    });
+
+    // Ported from Next.js's scheduler: the route's tree comes first
+    // (fetchRouteOnCacheMiss, cache.ts:1887-1902), and its hints plan the
+    // prefetch. A tree without ShouldAttemptStaticShell sends the App Shell
+    // straight to a runtime request, with no static attempt (prefetch-static-
+    // shell, "uses a runtime shell shell and a runtime prefetch when the page
+    // reads cookies").
+    it("plans a Partial Prefetching route's App Shell from the tree it fetches first", async () => {
+      setUpShopRoute({ isRuntime: false });
+      (globalThis as any).window.__VINEXT_LINK_PREFETCH_ROUTES__[0].partialPrefetching = true;
+      const fetch = mockShellFetch();
+      const respond = fetch.getMockImplementation()!;
+      const requests: string[] = [];
+      fetch.mockImplementation(async (input, init) => {
+        const headers = new Headers(init?.headers);
+        if (headers.get("Next-Router-Segment-Prefetch") === "/_tree") {
+          requests.push("tree");
+          const tree = { name: "", param: null, prefetchHints: 0, slots: null };
+          return new Response(`0:${JSON.stringify({ tree, buildId: null, staleTime: 300 })}\n`, {
+            headers: { "content-type": "text/x-component" },
+          });
+        }
+        requests.push(headers.get("Next-Router-Prefetch") ?? "none");
+        return respond(input, init);
+      });
+
+      await prefetch("/shop/electronics/phone", fetch, 2);
+      expect(requests).toEqual(["tree", "3"]);
     });
   });
 

@@ -59,6 +59,11 @@ import {
   Slot,
 } from "vinext/shims/slot";
 import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
+import {
+  MetadataBoundary,
+  OutletBoundary,
+  ViewportBoundary,
+} from "vinext/shims/framework-boundaries";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
 import { createBfcacheChildSegmentStateKey } from "./bfcache-identity.js";
@@ -1050,7 +1055,21 @@ function createAppPageRouteHead(
     <>
       <meta charSet="utf-8" />
       {head ? (
-        <AppPageHead head={head} metadataPlacement={metadataPlacement} />
+        <>
+          {/* Like Next.js's MetadataBoundary and ViewportBoundary around its
+              MetadataTree and ViewportTree (app-render.tsx), so shell
+              validation tells a hole in generateMetadata() or
+              generateViewport() from one in the page body
+              (dynamic-rendering-validation.ts:185-210, :718-740). */}
+          {metadataPlacement === "head" ? (
+            <MetadataBoundary>
+              <AppPageHeadMetadata head={head} />
+            </MetadataBoundary>
+          ) : null}
+          <ViewportBoundary>
+            <AppPageHeadViewport head={head} />
+          </ViewportBoundary>
+        </>
       ) : (
         <ViewportHead viewport={{}} />
       )}
@@ -1060,24 +1079,23 @@ function createAppPageRouteHead(
 
 // Like Next.js's MetadataTree/ViewportTree, the head resolves while Flight
 // renders it, so generateMetadata() and generateViewport() share React's
-// cache() with the page instead of running before the render.
-async function AppPageHead(props: {
+// cache() with the page instead of running before the render. Each waits for
+// its own, as Next.js's do, so a hole names the one that left it.
+async function AppPageHeadMetadata(props: {
   head: AppPageRouteHeadRef<AppPageRouteHead>;
-  metadataPlacement: "body" | "head";
 }): Promise<ReactNode> {
-  const head = resolveAppPageRouteHeadRef(props.head);
-  const [metadata, viewport] = await Promise.all([
-    props.metadataPlacement === "head" ? head.metadata : null,
-    head.viewport,
-  ]);
-  return (
-    <>
-      {metadata ? <MetadataHead metadata={metadata} /> : null}
-      {viewport ? <ViewportHead viewport={viewport} /> : null}
-    </>
-  );
+  const metadata = await resolveAppPageRouteHeadRef(props.head).metadata;
+  return metadata ? <MetadataHead metadata={metadata} /> : null;
 }
-AppPageHead.displayName = "Vinext.Head";
+AppPageHeadMetadata.displayName = "Vinext.Metadata";
+
+async function AppPageHeadViewport(props: {
+  head: AppPageRouteHeadRef<AppPageRouteHead>;
+}): Promise<ReactNode> {
+  const viewport = await resolveAppPageRouteHeadRef(props.head).viewport;
+  return viewport ? <ViewportHead viewport={viewport} /> : null;
+}
+AppPageHeadViewport.displayName = "Vinext.Viewport";
 
 function hasStreamedIcons(metadata: Metadata): boolean {
   const icons = metadata.icons;
@@ -1182,7 +1200,14 @@ function createAppPageStreamingMetadataOutlet(
 ): ReactNode {
   if (!elementId) return null;
   const outlet = <Slot id={elementId} />;
-  return suspended ? <Suspense fallback={null}>{outlet}</Suspense> : outlet;
+  // Like Next.js's OutletBoundary (lib/metadata/metadata.tsx): the outlet only
+  // waits for the metadata, so shell validation doesn't count its hole as the
+  // body's (dynamic-rendering-validation.ts:172-183).
+  return (
+    <OutletBoundary>
+      {suspended ? <Suspense fallback={null}>{outlet}</Suspense> : outlet}
+    </OutletBoundary>
+  );
 }
 
 function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode {
@@ -1191,10 +1216,15 @@ function createAppPageStreamingMetadataBody(elementId: string | null): ReactNode
     // React treats metadata tags as hoistable and otherwise waits for them
     // before flushing the document. Next.js uses the same persistent hidden
     // host boundary so the shell can flush while this Suspense branch is open.
+    // The MetadataBoundary tells shell validation that a hole here is
+    // generateMetadata()'s, as Next.js's around its streamed metadata
+    // (lib/metadata/metadata.tsx).
     <div hidden>
-      <Suspense fallback={null}>
-        <Slot id={elementId} />
-      </Suspense>
+      <MetadataBoundary>
+        <Suspense fallback={null}>
+          <Slot id={elementId} />
+        </Suspense>
+      </MetadataBoundary>
     </div>
   );
 }

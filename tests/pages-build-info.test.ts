@@ -11,11 +11,17 @@ import {
   hasCustomGetInitialProps,
   parsePagesBuildInfo,
   resolvePagesBuildInfo,
+  type PagesPageExports,
 } from "../packages/vinext/src/server/pages-build-info.js";
 import { handleAppPrerenderEndpoint } from "../packages/vinext/src/server/app-prerender-endpoints.js";
 import { VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH } from "../packages/vinext/src/server/headers.js";
 import { readBuiltPagesBuildInfo } from "../packages/vinext/src/build/run-prerender.js";
-import { definesOwnGetInitialProps, printBuildReport } from "../packages/vinext/src/build/report.js";
+import {
+  classifyPagesRoute,
+  classifyPagesRouteFromBuild,
+  definesOwnGetInitialProps,
+  printBuildReport,
+} from "../packages/vinext/src/build/report.js";
 import { buildPagesFixture } from "./helpers.js";
 
 const ALIAS_FIXTURE = path.resolve(import.meta.dirname, "fixtures/pages-app-gip-alias");
@@ -93,18 +99,52 @@ describe("resolvePagesBuildInfo", () => {
   }
 
   it("finds nothing without a custom _app or _error", () => {
-    expect(resolvePagesBuildInfo({ appComponent: null, customErrorModule: null })).toEqual({
-      customAppGetInitialProps: false,
-      nonStaticErrorPage: false,
-    });
+    expect(
+      resolvePagesBuildInfo({ appComponent: null, customErrorModule: null, pageRoutes: [] }),
+    ).toEqual({ customAppGetInitialProps: false, nonStaticErrorPage: false, pages: {} });
   });
 
   it("reads the custom _app's own getInitialProps", () => {
     const MyApp = () => null;
     MyApp.getInitialProps = async () => ({ pageProps: {} });
-    expect(resolvePagesBuildInfo({ appComponent: MyApp, customErrorModule: null })).toEqual({
-      customAppGetInitialProps: true,
-      nonStaticErrorPage: false,
+    expect(
+      resolvePagesBuildInfo({ appComponent: MyApp, customErrorModule: null, pageRoutes: [] }),
+    ).toEqual({ customAppGetInitialProps: true, nonStaticErrorPage: false, pages: {} });
+  });
+
+  it("reads each page's exports as isPageStatic does, by route pattern", () => {
+    // build/utils.ts:1044-1047 reads truthiness off the loaded module.
+    function WithInitialProps() {
+      return null;
+    }
+    WithInitialProps.getInitialProps = async () => ({});
+    const info = resolvePagesBuildInfo({
+      appComponent: null,
+      customErrorModule: null,
+      pageRoutes: [
+        { pattern: "/", module: { default: Page } },
+        { pattern: "/gip", module: { default: WithInitialProps } },
+        {
+          pattern: "/posts/:slug",
+          module: { default: Page, getStaticProps: async () => ({}), getStaticPaths: () => ({}) },
+        },
+        { pattern: "/ssr", module: { default: Page, getServerSideProps: async () => ({}) } },
+        // A module the server hasn't loaded has nothing to read.
+        { pattern: "/unloaded", module: null },
+      ],
+    });
+    const none = {
+      getInitialProps: false,
+      getStaticProps: false,
+      getStaticPaths: false,
+      getServerSideProps: false,
+    };
+    expect(info.pages).toEqual({
+      "/": none,
+      "/gip": { ...none, getInitialProps: true },
+      "/posts/:slug": { ...none, getStaticProps: true, getStaticPaths: true },
+      "/ssr": { ...none, getServerSideProps: true },
+      "/unloaded": none,
     });
   });
 
@@ -113,22 +153,35 @@ describe("resolvePagesBuildInfo", () => {
     OwnError.getInitialProps = () => ({ statusCode: 404 });
 
     expect(
-      resolvePagesBuildInfo({ appComponent: null, customErrorModule: { default: OwnError } })
+      resolvePagesBuildInfo({
+        appComponent: null,
+        customErrorModule: { default: OwnError },
+        pageRoutes: [],
+      })
         .nonStaticErrorPage,
     ).toBe(true);
     expect(
       resolvePagesBuildInfo({
         appComponent: null,
         customErrorModule: { default: Page, getServerSideProps: async () => ({ props: {} }) },
+        pageRoutes: [],
       }).nonStaticErrorPage,
     ).toBe(true);
     // One that re-exports next/error has none of its own.
     expect(
-      resolvePagesBuildInfo({ appComponent: null, customErrorModule: { default: ErrorComponent } })
+      resolvePagesBuildInfo({
+        appComponent: null,
+        customErrorModule: { default: ErrorComponent },
+        pageRoutes: [],
+      })
         .nonStaticErrorPage,
     ).toBe(false);
     expect(
-      resolvePagesBuildInfo({ appComponent: null, customErrorModule: { default: Page } })
+      resolvePagesBuildInfo({
+        appComponent: null,
+        customErrorModule: { default: Page },
+        pageRoutes: [],
+      })
         .nonStaticErrorPage,
     ).toBe(false);
   });
@@ -136,10 +189,21 @@ describe("resolvePagesBuildInfo", () => {
 
 describe("parsePagesBuildInfo", () => {
   it("accepts the endpoint's answer and nothing else", () => {
-    const info = { customAppGetInitialProps: true, nonStaticErrorPage: false };
+    const page = {
+      getInitialProps: false,
+      getStaticProps: true,
+      getStaticPaths: false,
+      getServerSideProps: false,
+    };
+    const info = { customAppGetInitialProps: true, nonStaticErrorPage: false, pages: { "/": page } };
     expect(parsePagesBuildInfo(info)).toEqual(info);
     expect(parsePagesBuildInfo({ customAppGetInitialProps: true })).toBeNull();
     expect(parsePagesBuildInfo({ ...info, nonStaticErrorPage: "false" })).toBeNull();
+    expect(parsePagesBuildInfo({ ...info, pages: undefined })).toBeNull();
+    expect(parsePagesBuildInfo({ ...info, pages: [page] })).toBeNull();
+    expect(
+      parsePagesBuildInfo({ ...info, pages: { "/": { ...page, getStaticProps: "yes" } } }),
+    ).toBeNull();
     expect(parsePagesBuildInfo({ error: "boom" })).toBeNull();
     expect(parsePagesBuildInfo(null)).toBeNull();
   });
@@ -147,7 +211,7 @@ describe("parsePagesBuildInfo", () => {
 
 describe("the pages-build-info prerender endpoint", () => {
   const request = new Request(`http://localhost${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH}`);
-  const info = { customAppGetInitialProps: true, nonStaticErrorPage: false };
+  const info = { customAppGetInitialProps: true, nonStaticErrorPage: false, pages: {} };
 
   it("answers with the Pages server's build info during the prerender", async () => {
     const response = await handleAppPrerenderEndpoint(request, {
@@ -191,26 +255,42 @@ describe("the pages-build-info prerender endpoint", () => {
   });
 });
 
-describe("an _app and _error imported through a tsconfig path alias", () => {
-  it("are read off the built modules, as Next.js reads them", async () => {
+describe("pages, an _app and an _error imported through a tsconfig path alias", () => {
+  it("are classified off the built modules, as Next.js classifies them", async () => {
     const pagesBundlePath = await buildPagesFixture(ALIAS_FIXTURE);
+    const file = (name: string) => path.join(ALIAS_FIXTURE, "pages", name);
     try {
-      // The source reader follows relative imports only, so it can't see the
-      // getInitialProps the aliased modules define.
-      expect(definesOwnGetInitialProps(path.join(ALIAS_FIXTURE, "pages/_app.tsx"))).toBe(false);
-      expect(definesOwnGetInitialProps(path.join(ALIAS_FIXTURE, "pages/_error.tsx"))).toBe(false);
+      // The source reader follows relative imports and named exports only, so
+      // it can't see what the aliased modules define.
+      expect(definesOwnGetInitialProps(file("_app.tsx"))).toBe(false);
+      expect(definesOwnGetInitialProps(file("_error.tsx"))).toBe(false);
+      expect(classifyPagesRoute(file("aliased-ssg.tsx"))).toEqual({ type: "static" });
+      expect(classifyPagesRoute(file("aliased-ssr.tsx"))).toEqual({ type: "static" });
 
       const pagesBuildInfo = await readBuiltPagesBuildInfo({
         root: ALIAS_FIXTURE,
         pagesBundlePath,
       });
-      expect(pagesBuildInfo).toEqual({
+      expect(pagesBuildInfo).toMatchObject({
         customAppGetInitialProps: true,
         nonStaticErrorPage: true,
+        pages: {
+          "/": { getStaticProps: false, getServerSideProps: false },
+          "/aliased-ssg": { getStaticProps: true, getServerSideProps: false },
+          "/aliased-ssr": { getStaticProps: false, getServerSideProps: true },
+        },
       });
+      const pages = pagesBuildInfo?.pages ?? {};
+      expect(classifyPagesRouteFromBuild(file("aliased-ssg.tsx"), pages["/aliased-ssg"])).toEqual(
+        { hasStaticProps: true, type: "static" },
+      );
+      expect(classifyPagesRouteFromBuild(file("aliased-ssr.tsx"), pages["/aliased-ssr"])).toEqual(
+        { hasServerSideProps: true, type: "ssr" },
+      );
 
-      // The report then lists every page without getStaticProps dynamic and
-      // prints Next.js's opt-out warning.
+      // The report then lists every page without getStaticProps dynamic, keeps
+      // the aliased getStaticProps page SSG, and prints Next.js's opt-out
+      // warning.
       const logs: string[] = [];
       const warnings: string[] = [];
       const log = vi.spyOn(console, "log").mockImplementation((msg: string) => void logs.push(msg));
@@ -229,13 +309,16 @@ describe("an _app and _error imported through a tsconfig path alias", () => {
       }
       const lines = logs.join("\n").split("\n");
       expect(lines).toContain("┌ ƒ /");
-      expect(lines).toContain("└ ƒ /404");
+      expect(lines).toContain("├ ƒ /404");
+      expect(lines).toContain("├ ● /aliased-ssg");
+      expect(lines).toContain("└ ƒ /aliased-ssr");
       expect(warnings[0]).toContain(
         "You have opted-out of Automatic Static Optimization due to `getInitialProps` in `pages/_app`.",
       );
 
-      // Without the build's secret the server refuses, and the report falls
-      // back to the source with a warning rather than failing the build.
+      // Without the build's secret the server refuses, and pages are
+      // classified from their source with a warning rather than failing the
+      // build.
       fs.rmSync(path.join(path.dirname(pagesBundlePath), "vinext-server.json"));
       const refused: string[] = [];
       const refusedWarn = vi
@@ -253,4 +336,37 @@ describe("an _app and _error imported through a tsconfig path alias", () => {
       fs.rmSync(path.dirname(path.dirname(pagesBundlePath)), { recursive: true, force: true });
     }
   }, 120_000);
+});
+
+describe("classifyPagesRouteFromBuild", () => {
+  const exportsOf = (overrides: Partial<PagesPageExports>): PagesPageExports => ({
+    getInitialProps: false,
+    getStaticProps: false,
+    getStaticPaths: false,
+    getServerSideProps: false,
+    ...overrides,
+  });
+
+  it("reads the source when the built module's exports are missing", () => {
+    // A file that doesn't exist reads as unknown, like classifyPagesRoute.
+    expect(classifyPagesRouteFromBuild("/nowhere/pages/missing.tsx", undefined)).toEqual({
+      type: "unknown",
+    });
+  });
+
+  it("classifies by the built exports, and keeps API routes by their path", () => {
+    const file = path.join(ALIAS_FIXTURE, "pages/index.tsx");
+    expect(classifyPagesRouteFromBuild(file, exportsOf({}))).toEqual({ type: "static" });
+    expect(classifyPagesRouteFromBuild(file, exportsOf({ getServerSideProps: true }))).toEqual({
+      hasServerSideProps: true,
+      type: "ssr",
+    });
+    expect(classifyPagesRouteFromBuild(file, exportsOf({ getStaticProps: true }))).toEqual({
+      hasStaticProps: true,
+      type: "static",
+    });
+    expect(
+      classifyPagesRouteFromBuild("/project/pages/api/items.ts", exportsOf({ getStaticProps: true })),
+    ).toEqual({ type: "api" });
+  });
 });

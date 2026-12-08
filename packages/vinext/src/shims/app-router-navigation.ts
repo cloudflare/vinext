@@ -140,11 +140,13 @@ import {
   scheduleAppPrefetchFetch,
   waitForAppPrefetchUnlessHeldByRevalidationCooldown,
 } from "./internal/app-prefetch-fetch-queue.js";
-import { clearSegmentCache, getSegmentCache } from "./internal/app-segment-cache.js";
+import { clearSegmentCache, getSegmentCache, readRouteEntry } from "./internal/app-segment-cache.js";
 import { enterNavigatorOperation } from "./internal/app-router-queue.js";
 import {
   createSegmentRequestUrl,
+  parseRouteTreeRow,
   resolveStaticExportRouteHref,
+  writeRouteEntryFromTree,
 } from "./internal/app-segment-fetch.js";
 import {
   createNavigationStateTree,
@@ -2267,6 +2269,88 @@ export async function prepareNavigationPrefetchSnapshot(
   return (await preparePrefetchResponse(restoreRscResponse(snapshot))) as AppElements;
 }
 
+type RouteTreeRequestOptions = {
+  fetchRouteTree: (rscUrl: string, headers: Headers) => Promise<Response>;
+  fullHref: string;
+  headers: Headers;
+  interceptionContext: string | null;
+  mountedSlotsHeader: string | null;
+};
+
+/**
+ * The route's `/_tree` response, requested once and shared through the
+ * prefetch cache, settled. Null when an export's page can't be prefetched:
+ * it first asks where the page lives (a proxy may redirect it) and whether it
+ * answers at all.
+ */
+async function requestRouteTree(
+  options: RouteTreeRequestOptions,
+): Promise<{ routeHref: string; routeTreeEntry: PrefetchCacheEntry | undefined } | null> {
+  const { fetchRouteTree, fullHref, headers, interceptionContext, mountedSlotsHeader } = options;
+  const routeHref = await resolveStaticExportRouteHref(fullHref);
+  if (routeHref === null) return null;
+  const routeTreeHeaders = new Headers(headers);
+  routeTreeHeaders.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
+  routeTreeHeaders.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
+  // An export requests the tree's static file, which a header can't select.
+  const routeTreeRscUrl = await createSegmentRequestUrl(routeHref, routeTreeHeaders, "/_tree");
+  const routeTreeCacheKey = AppElementsWire.encodeCacheKey(routeTreeRscUrl, interceptionContext);
+  let routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
+  if (routeTreeEntry === undefined) {
+    getPrefetchedUrls().add(routeTreeCacheKey);
+    prefetchRscResponse(
+      routeTreeRscUrl,
+      fetchRouteTree(routeTreeRscUrl, routeTreeHeaders),
+      interceptionContext,
+      mountedSlotsHeader,
+      undefined,
+      {
+        cacheForNavigation: false,
+        optimisticRouteShell: false,
+        prefetchKind: "route-tree",
+      },
+    );
+    routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
+  }
+  await routeTreeEntry?.pending?.catch(() => {});
+  return { routeHref, routeTreeEntry: getFreshPrefetchCacheEntry(routeTreeCacheKey) };
+}
+
+/**
+ * Make sure the segment cache holds the href's route entry before a Partial
+ * Prefetching route's prefetch is planned, as Next.js's scheduler reads a
+ * route's cache entry, fetching its tree on a miss, before it plans any
+ * segment (fetchRouteOnCacheMiss, segment-cache/cache.ts:1887-1902): the
+ * hints that say whether the App Shell and the prefetch stage are worth a
+ * static attempt (`ShouldAttemptStaticShell`, `ShouldAttemptStaticPrefetch`)
+ * live on the tree. Only the tree's first row is stored; the segments follow
+ * the plan.
+ */
+export async function ensureRouteTreeForPrefetch(options: RouteTreeRequestOptions): Promise<void> {
+  if (options.interceptionContext !== null) return;
+  const url = new URL(options.fullHref, "http://n");
+  const key = { nextUrl: null, pathname: url.pathname, search: url.search };
+  if (readRouteEntry(key) !== null) return;
+  const cache = getSegmentCache();
+  const generation = cache.generation;
+  const routeTree = await requestRouteTree(options);
+  const snapshot = routeTree?.routeTreeEntry?.snapshot;
+  if (!snapshot) return;
+  const row = parseRouteTreeRow(new TextDecoder().decode(snapshot.buffer));
+  if (row === null) return;
+  writeRouteEntryFromTree(
+    { ...row, skeleton: null },
+    {
+      cache,
+      compatibilityId: snapshot.compatibilityIdHeader ?? null,
+      couldBeIntercepted: false,
+      fallbackTtlMs: PREFETCH_CACHE_TTL,
+      generation,
+      key,
+    },
+  );
+}
+
 /**
  * Gate a navigation-reusable prefetch behind the route-tree request shared by
  * `<Link>` and `router.prefetch()`. Callers retain control of fetch scheduling
@@ -2292,35 +2376,9 @@ export async function fetchRouteTreeGatedPrefetch(options: {
   // What this prefetch brings belongs to the cache as it is now: a refresh
   // or an action clearing it meanwhile voids the writes.
   const segmentCacheGeneration = getSegmentCache().generation;
-  // An export first asks where the page lives (a proxy may redirect it) and
-  // whether it answers at all. Nothing to prefetch is a dropped response.
-  const routeHref = await resolveStaticExportRouteHref(fullHref);
-  if (routeHref === null) return new Response(null, { status: SEGMENT_CACHE_SERVED_STATUS });
-  const routeTreeHeaders = new Headers(headers);
-  routeTreeHeaders.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
-  routeTreeHeaders.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
-  // An export requests the tree's static file, which a header can't select.
-  const routeTreeRscUrl = await createSegmentRequestUrl(routeHref, routeTreeHeaders, "/_tree");
-  const routeTreeCacheKey = AppElementsWire.encodeCacheKey(routeTreeRscUrl, interceptionContext);
-  let routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
-  if (routeTreeEntry === undefined) {
-    getPrefetchedUrls().add(routeTreeCacheKey);
-    prefetchRscResponse(
-      routeTreeRscUrl,
-      fetchRouteTree(routeTreeRscUrl, routeTreeHeaders),
-      interceptionContext,
-      mountedSlotsHeader,
-      undefined,
-      {
-        cacheForNavigation: false,
-        optimisticRouteShell: false,
-        prefetchKind: "route-tree",
-      },
-    );
-    routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
-  }
-  await routeTreeEntry?.pending?.catch(() => {});
-  routeTreeEntry = getFreshPrefetchCacheEntry(routeTreeCacheKey);
+  const routeTree = await requestRouteTree(options);
+  if (routeTree === null) return new Response(null, { status: SEGMENT_CACHE_SERVED_STATUS });
+  const { routeHref, routeTreeEntry } = routeTree;
   if (routeTreeEntry?.snapshot) {
     // The route entry keeps the tree, which a navigation to the href copies
     // into its history entry, as Next.js's router does from its route cache.
@@ -3626,6 +3684,7 @@ const _appRouter: AppRouterInstance = {
           attemptsStaticRequestFirst,
           hasAppRouteInstantConfig,
           isAppRoutePrefetchDisabled,
+          readAppRoutePartialPrefetching,
           resolveAutoAppRoutePrefetch,
           resolveFullAppRoutePrefetch,
           resolvePartialAppRoutePrefetch,
@@ -3637,6 +3696,37 @@ const _appRouter: AppRouterInstance = {
       // never prefetched, not even by an explicit call.
       if (isAppRoutePrefetchDisabled(rewrittenPrefetchHref ?? fullHref, interceptionContext)) {
         return;
+      }
+      // A Partial Prefetching route's prefetch is planned from its tree's
+      // static-attempt hints, so the tree comes first, as Next.js's scheduler
+      // reads the route's cache entry before any segment.
+      if (
+        interceptionContext === null &&
+        process.env.NODE_ENV === "production" &&
+        String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+        readAppRoutePartialPrefetching(rewrittenPrefetchHref ?? fullHref) === true
+      ) {
+        await ensureRouteTreeForPrefetch({
+          fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
+            scheduleAppPrefetchFetch(
+              (signal) =>
+                fetch(routeTreeRscUrl, {
+                  headers: routeTreeHeaders,
+                  credentials: "include",
+                  priority: "low" as RequestInit["priority"],
+                  signal,
+                }),
+              "low",
+              undefined,
+              undefined,
+              APP_PREFETCH_PHASE_ROUTE_TREE,
+            ),
+          fullHref,
+          headers: new Headers(headers),
+          interceptionContext,
+          mountedSlotsHeader,
+        });
+        if (setup.cancelled) return;
       }
       // Like Next.js, a route with an `unstable_instant` config ignores a full
       // prefetch: it's prefetched as an automatic one.

@@ -176,8 +176,8 @@ const PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_PREFETCH = 0b1000000000000000;
  * `needsRuntimeRequest` still sends the runtime request
  * (`fetchAppShellWithRuntimeFallback`).
  */
-function isAppShellStaticAttemptRuled(routeHref: string): boolean {
-  const tree = readCachedRouteTree(routeHref);
+function isAppShellStaticAttemptRuled(href: string): boolean {
+  const tree = readCachedRouteTree(href);
   return tree !== null && (tree.prefetchHints & PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL) === 0;
 }
 
@@ -190,13 +190,19 @@ function isAppShellStaticAttemptRuled(routeHref: string): boolean {
  * Shell's, an unknown tree doesn't try: without the build's word, the runtime
  * prefetch is the one that's sure to hold the stage's content.
  */
-function isStaticPrefetchAttemptHinted(routeHref: string): boolean {
-  const tree = readCachedRouteTree(routeHref);
+function isStaticPrefetchAttemptHinted(href: string): boolean {
+  const tree = readCachedRouteTree(href);
   return tree !== null && (tree.prefetchHints & PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_PREFETCH) !== 0;
 }
 
-function readCachedRouteTree(routeHref: string): PrefetchedRouteTree | null {
-  const url = new URL(routeHref, "http://vinext.local");
+/**
+ * The href's route tree, if the segment cache holds its route entry. Entries
+ * are keyed by the browser URL, basePath included, as the prefetch that
+ * fetched the tree requested it.
+ */
+function readCachedRouteTree(href: string): PrefetchedRouteTree | null {
+  if (typeof window === "undefined") return null;
+  const url = new URL(href, window.location.href);
   return readRouteEntry({ nextUrl: null, pathname: url.pathname, search: url.search })?.tree ?? null;
 }
 
@@ -419,7 +425,7 @@ export function resolveAutoAppRoutePrefetch(
     // reported a hole for request data.
     ...(staticShell &&
     (route.instant === "runtime" ||
-      (route.partialPrefetching === true && isAppShellStaticAttemptRuled(routeHref)))
+      (route.partialPrefetching === true && isAppShellStaticAttemptRuled(href)))
       ? { prefetchesAtRuntime: true }
       : {}),
   };
@@ -448,7 +454,6 @@ export function resolvePartialAppRoutePrefetch(
     return null;
   }
   if (readAppRoutePartialPrefetching(href) !== true) return null;
-  const routeHref = toSameOriginRouteHref(href);
   return {
     cacheForNavigation: false,
     dynamicStaleTime: "ignore",
@@ -457,7 +462,7 @@ export function resolvePartialAppRoutePrefetch(
     shouldPrefetch: true,
     staticShell: true,
     prefetchStage: stage,
-    ...(routeHref !== null && isStaticPrefetchAttemptHinted(routeHref)
+    ...(isStaticPrefetchAttemptHinted(href)
       ? { staticPrefetchAttempt: true as const }
       : {}),
   };

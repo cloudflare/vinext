@@ -341,6 +341,10 @@ import {
   runtimeFromId,
   withoutAppRouteRuntime,
 } from "./plugins/app-route-runtime.js";
+import {
+  createFlightSchedulerPlugin,
+  flightSchedulerOptimizeDepsPlugin,
+} from "./plugins/flight-scheduler.js";
 import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-optimizer-gate.js";
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
@@ -6519,6 +6523,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             createBuiltinUserlandRequirePlugin(),
             importMetaUrlCapability.optimizeDepsPlugin,
             createShimRequirePlugin(),
+            // The RSC environment pre-bundles the Flight server in dev.
+            flightSchedulerOptimizeDepsPlugin,
           ];
           // Covers server environments vinext does not create, such as other
           // plugins' Worker environments.
@@ -7745,6 +7751,9 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // Flight's pingTask/enqueueFlush scheduling through vinext's hook, so a
+    // stage runner drains it exactly (plugins/flight-scheduler.ts).
+    createFlightSchedulerPlugin(),
     {
       // React's Node development build of the Flight server enables an
       // async_hooks hook when it is evaluated, and every promise and file

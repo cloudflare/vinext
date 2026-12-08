@@ -528,6 +528,7 @@ function prefetchUrl(
           applyPrefetchRequestKindHeaders,
           createAppPrefetchRequestHeaders,
           discardLearningOnlyPrefetchCacheEntry,
+          ensureRouteTreeForPrefetch,
           fetchRouteTreeGatedPrefetch,
           hasFreshLearningOnlyPrefetchCacheEntry,
           hasSearchAgnosticPrefetchShellForRoute,
@@ -576,6 +577,36 @@ function prefetchUrl(
         // never prefetched.
         if (isAppRoutePrefetchDisabled(prefetchPolicyHref, interceptionContext)) return;
         const mountedSlotsHeader = getMountedSlotsHeader();
+        // A Partial Prefetching route's prefetch is planned from its tree's
+        // static-attempt hints, so the tree comes first, as Next.js's
+        // scheduler reads the route's cache entry before any segment.
+        if (
+          interceptionContext === null &&
+          process.env.NODE_ENV === "production" &&
+          String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+          readAppRoutePartialPrefetching(prefetchPolicyHref) === true
+        ) {
+          const treeOwned = createOwnedLinkPrefetch(owner);
+          await ensureRouteTreeForPrefetch({
+            fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
+              scheduleOwnedLinkPrefetch(
+                treeOwned,
+                (signal) =>
+                  fetchAppPrefetch(routeTreeRscUrl, {
+                    headers: routeTreeHeaders,
+                    priority,
+                    signal,
+                  }),
+                priority,
+                APP_PREFETCH_PHASE_ROUTE_TREE,
+              ),
+            fullHref,
+            headers: createAppPrefetchRequestHeaders({ fetchPriority: priority, interceptionContext }),
+            interceptionContext,
+            mountedSlotsHeader,
+          });
+          if (setup?.cancelled) return;
+        }
         // Like Next.js's segment cache scheduler, a route that opts into
         // Partial Prefetching never gets a legacy full prefetch: a link asking
         // for more than the shell is prefetched like the shell, up to the

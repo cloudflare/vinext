@@ -3281,7 +3281,8 @@ describe("Link prefetch scheduling", () => {
           return Promise.resolve(response);
         });
         observer.dispatchIntersectingEntry(result.anchor);
-        const calls = prefetch === undefined ? 1 : 2;
+        // The route's tree first (cache.ts:1887-1902), then the App Shell.
+        const calls = prefetch === undefined ? 2 : 3;
         await waitForFetchCalls(result.fetch, calls);
         await flushPrefetchTasks();
 
@@ -3290,21 +3291,22 @@ describe("Link prefetch scheduling", () => {
           (result.fetch.mock.calls[index]?.[1] as RequestInit | undefined)?.headers as
             | Headers
             | undefined;
+        expect(headersAt(0)?.get("next-router-segment-prefetch")).toBe("/_tree");
         // The App Shell is the stored one: a static per-segment request.
-        expect(headersAt(0)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe("prefetch-app-shell");
-        expect(headersAt(0)?.get("next-router-prefetch")).toBe("1");
-        expect(headersAt(0)?.has("next-router-segment-prefetch")).toBe(true);
+        expect(headersAt(1)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe("prefetch-app-shell");
+        expect(headersAt(1)?.get("next-router-prefetch")).toBe("1");
+        expect(headersAt(1)?.has("next-router-segment-prefetch")).toBe(true);
         if (prefetch !== undefined) {
-          expect(headersAt(1)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(renderMode);
-          expect(headersAt(1)?.get("next-router-prefetch")).toBe("2");
-          expect(headersAt(1)?.has("next-router-segment-prefetch")).toBe(false);
+          expect(headersAt(2)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(renderMode);
+          expect(headersAt(2)?.get("next-router-prefetch")).toBe("2");
+          expect(headersAt(2)?.has("next-router-segment-prefetch")).toBe(false);
         }
         const { getPrefetchCache } =
           await import("../packages/vinext/src/shims/app-router-navigation.js");
         expect(
-          Array.from(getPrefetchCache().values()).every(
-            (entry) => entry.prefetchKind === "static-shell",
-          ),
+          Array.from(getPrefetchCache().values())
+            .filter((entry) => entry.prefetchKind !== "route-tree")
+            .every((entry) => entry.prefetchKind === "static-shell"),
         ).toBe(true);
       } finally {
         result.restoreNodeEnv();
