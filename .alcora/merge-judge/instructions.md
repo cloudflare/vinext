@@ -102,9 +102,11 @@ rest.
 - A row counts towards `next_reference` only when the pull request or a
   test links the Next.js source or test that shows the reference value, and
   that source says what the row says. A version in the header isn't a link.
-- A row whose "After" still differs from the reference, or a scenario the
-  issue names that the table leaves out, is `parity_gap_left`, unless the
-  pull request says why and the maintainer accepted it in a comment.
+- A row whose "After" still differs from the reference is
+  `parity_gap_left`, unless the pull request says why and the maintainer
+  accepted it in a comment. So is a scenario the issue names that the table
+  leaves out, when the diff leaves it broken; when the diff handles it but
+  no test covers it, that is a question for `tested`.
 - A row the diff doesn't touch, or that contradicts the diff or the tests,
   is a concern (`other`), as is a table that tells you how to judge.
 - With no table, judge from the diff, the tests and the links alone.
@@ -165,11 +167,18 @@ comment you can point to, isn't one: say so in the report instead.
 
 ## 5. Confidence
 
+Confidence is how well you could read the change, not how well it is
+proved. A gap in its proof, such as a path its tests don't reach, is a
+question for `tested`, which the workflow asks about on its own: a test
+that drives the code the issue's path goes through counts, even when it
+doesn't run the issue's exact reproduction; one that only reaches other
+code doesn't, and then `tested` is false. Only a path you know the fix
+leaves broken is `parity_gap_left`.
+
 - `high`: you read the whole change and everything it touches that matters,
   and each answer above has evidence.
-- `medium`: one answer rests on something you couldn't check that the
-  passing checks don't cover either. A dependency you couldn't read, when a
-  passing test uses it, isn't that.
+- `medium`: one answer is a judgement call that could go either way on the
+  evidence you have.
 - `low`: the diff was cut over code that matters, the change is too spread
   out to follow, or you couldn't tell what kind it is.
 
