@@ -100,6 +100,23 @@ describe("next/* CommonJS views", () => {
     expect(view.__esModule).toBe(true);
   });
 
+  it("keeps a binding assigned later live (next/client's router)", () => {
+    // Next.js assigns `router` during hydration (packages/next/src/client/index.tsx:953)
+    // and its compiled exports are getters, so require() sees the assignment.
+    let router: object | undefined;
+    const ns = {
+      get router() {
+        return router;
+      },
+      version: "16.4.6",
+    };
+    const view = requireView("client", ns as unknown as Record<string, unknown>);
+    expect(view.router).toBeUndefined();
+    router = {};
+    expect(view.router).toBe(router);
+    expect(Object.keys(view).sort()).toEqual(["router", "version"]);
+  });
+
   it("treats Next's \"use client\" entries as objects in the react-server layer", () => {
     function Form() {}
     const ns = { default: Form };

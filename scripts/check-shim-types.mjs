@@ -105,14 +105,7 @@ function renderContracts(tempDir) {
       lines.push("");
       continue;
     }
-    if (moduleName === "next/client") {
-      // `router` is the Pages Router instance Next.js's `initialize()`
-      // assigns; vinext's client entry bootstraps the router itself, so the
-      // shim's binding stays unassigned (shims/next-client.ts).
-      lines.push(
-        `const contract${index}: Omit<typeof import(${JSON.stringify(expectedModule)}), "router"> = shim${index};`,
-      );
-    } else if (moduleName === "next/constants") {
+    if (moduleName === "next/constants") {
       lines.push(
         `const contract${index}: Omit<typeof import(${JSON.stringify(expectedModule)}), "CLIENT_STATIC_FILES_RUNTIME_POLYFILLS_SYMBOL"> = shim${index};`,
       );

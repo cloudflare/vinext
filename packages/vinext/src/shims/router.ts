@@ -1703,11 +1703,24 @@ function markPagesRouterReady(): boolean {
   return true;
 }
 
+/**
+ * The Pages Router instance `next/client` exports as `router`
+ * (shims/next-client.ts re-exports this binding, so its export is live, like
+ * Next.js's `export let router`). Next.js's `hydrate()` assigns it with
+ * `createRouter()` before the first render
+ * (packages/next/src/client/index.tsx:953). vinext's client entries
+ * (entries/pages-client-entry.ts, server/pages-dev-hydration.ts) hydrate
+ * after initializePagesRouterReadyFromNextData, so it is assigned there. A
+ * Router delegates to the one browser router runtime (see `class Router`).
+ */
+let pagesClientRouter!: Router;
+
 function initializePagesRouterReadyFromNextData(
   nextData: VinextNextData,
   forceReady = false,
 ): void {
   if (typeof window === "undefined") return;
+  pagesClientRouter = new Router();
   stampInitialHistoryState();
   routerRuntimeState.pagesRouterReady =
     forceReady ||
@@ -5248,6 +5261,7 @@ const _PAGES_NAVIGATION_ACCESSOR_KEY = Symbol.for(
 // without relying on React effect timing in a Node test environment.
 export { markPagesRouterReady as _markPagesRouterReady };
 export { initializePagesRouterReadyFromNextData as _initializePagesRouterReadyFromNextData };
+export { pagesClientRouter as _pagesClientRouter };
 
 /**
  * The hooks vinext's Pages client entries (entries/pages-client-entry.ts and

@@ -41,6 +41,12 @@
  * default for an entry without one (Turbopack's `module.exports` for an ESM
  * import) stays out of the view, like the exports object Next.js returns.
  *
+ * The view's keys are getters over the namespace, like the compiled module's
+ * exports (`Object.defineProperty(exports, name, { enumerable: true, get })`),
+ * so a binding assigned later stays live: next/client's `router`, which
+ * Next.js assigns during hydration (packages/next/src/client/index.tsx:953).
+ * The interop copies them onto the default, as Next.js's `Object.assign` does.
+ *
  * In the react-server layer, next/form, next/image, next/legacy/image and
  * next/script are "use client" modules in Next.js, and a react-server
  * `require()` of them gets the client module proxy, an object; vinext's view
@@ -117,7 +123,8 @@ export function nextCjsViewModule(entry: string, shape: NextCjsViewShape): strin
 const shape = ${JSON.stringify(shape)};
 const named = {};
 for (const key of Object.keys(ns)) {
-  if (key !== "default") named[key] = ns[key];
+  if (key === "default") continue;
+  Object.defineProperty(named, key, { enumerable: true, get: () => ns[key] });
 }
 const hasDefault = Object.prototype.hasOwnProperty.call(ns, "default");
 const defaultExport = hasDefault ? Reflect.get(ns, "default") : undefined;

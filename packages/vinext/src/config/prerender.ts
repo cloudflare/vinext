@@ -10,6 +10,7 @@ export {
   supportsCanonicalRscWarmup,
   cacheWarmupStatusSource,
   hasCacheAdapterPrerenderOutput,
+  cacheAdapterPrerenderOutputHoldsPages,
   finalizeCacheAdapterPrerenderOutput,
   requiresRouteCacheabilityProbeManifest,
   loadVinextCacheConfigFromViteConfig,

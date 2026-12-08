@@ -48,6 +48,7 @@ import {
   cacheWarmupStatusSource,
   finalizeCacheAdapterPrerenderOutput,
   hasCacheAdapterPrerenderOutput,
+  cacheAdapterPrerenderOutputHoldsPages,
   formatVinextPrerenderLabel,
   requiresRouteCacheabilityProbeManifest,
   resolveVinextPrerenderDecision,
@@ -906,6 +907,24 @@ async function uploadPrerenderedKvEntries(
         " config has an `id` and that Wrangler is installed.",
     );
   }
+}
+
+/**
+ * Whether the local prerender leaves every page cached, which makes
+ * traffic-aware route selection pointless: a static export, or an adapter
+ * whose prerender output holds the pages (KV alone, Static Assets). A
+ * Response Store, or KV beside Workers Cache, packages only fallback shells,
+ * so its pages still need warming, and TPR still selects them.
+ */
+export function localPrerenderHoldsPages(options: {
+  cacheConfig: VinextCacheConfig | null | undefined;
+  nextOutput: string | undefined;
+  shouldPrerenderLocally: boolean;
+}): boolean {
+  return (
+    options.shouldPrerenderLocally &&
+    (options.nextOutput === "export" || cacheAdapterPrerenderOutputHoldsPages(options.cacheConfig))
+  );
 }
 
 /** Seeds one uploaded version, reached at `targetUrl` with `headers`. */
@@ -2829,8 +2848,13 @@ export async function deploy(options: DeployOptions): Promise<void> {
     viteConfigMetadata.routeRootConfig,
   );
 
-  const canWarmTpr = options.experimentalTPR && !shouldPrerenderLocally && hasBuildIdentityHeader;
-  if (options.experimentalTPR && shouldPrerenderLocally) {
+  const prerenderHoldsPages = localPrerenderHoldsPages({
+    cacheConfig: viteConfigMetadata.cacheConfig,
+    nextOutput: nextConfig.output,
+    shouldPrerenderLocally,
+  });
+  const canWarmTpr = options.experimentalTPR && !prerenderHoldsPages && hasBuildIdentityHeader;
+  if (options.experimentalTPR && prerenderHoldsPages) {
     console.log("  TPR: Skipping route selection (all-route prerendering configured)");
   } else if (options.experimentalTPR && !hasBuildIdentityHeader) {
     console.log(

@@ -22440,6 +22440,42 @@ describe("Pages Router concurrent navigation", () => {
     }
   });
 
+  it("assigns next/client's router when the Pages client entry hydrates", async () => {
+    // Next.js's hydrate() assigns `export let router` with createRouter()
+    // before the first render (packages/next/src/client/index.tsx:953).
+    // vinext's client entries hydrate after
+    // _initializePagesRouterReadyFromNextData, which assigns it.
+    const previousWindow = (globalThis as any).window;
+    const { win } = createNavWindow();
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const client = await import("../packages/vinext/src/shims/next/client.js");
+      const nextRouter = await import("../packages/vinext/src/shims/next/router.js");
+      expect(client.router).toBeUndefined();
+      expect(client.default.router).toBeUndefined();
+
+      const hooks = (nextRouter.default as unknown as Record<symbol, any>)[
+        Symbol.for("vinext.pagesClientEntryHooks")
+      ];
+      hooks._initializePagesRouterReadyFromNextData(win.__NEXT_DATA__);
+
+      // A live binding, through the facade and its default object.
+      expect(client.router).toBeInstanceOf(nextRouter.Router);
+      expect(client.default.router).toBe(client.router);
+      expect(client.router.pathname).toBe("/");
+      expect(client.router.push).toBeTypeOf("function");
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = previousWindow;
+      }
+    }
+  });
+
   it("exposes locale-free asPath for a localized browser URL", async () => {
     // Ported from Next.js: test/e2e/i18n-support-catchall/i18n-support-catchall.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/i18n-support-catchall/i18n-support-catchall.test.ts

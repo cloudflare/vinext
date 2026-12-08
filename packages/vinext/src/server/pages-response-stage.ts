@@ -102,18 +102,18 @@ export function getPagesResponseStageCacheDisposition(
  * GET would dispatch as shared. Its own dispatch is bypassed, like any
  * authenticated revalidation, but it renders the entry that GET reads, so a
  * transport that stores pages can store it under that GET's identity, as
- * Next.js stores the entry its revalidation renders.
+ * Next.js stores the entry its revalidation renders. With
+ * `unstable_onlyGenerated`, that identity is also where the transport finds
+ * whether the page was generated (pages-handler.ts:553, v16.4.6).
  */
 export function revalidatesSharedPagesPage(options: PagesResponseStageDispatchOptions): boolean {
   const revalidateHeader = options.request.headers.get(PRERENDER_REVALIDATE_HEADER);
   if (options.authorizeOnDemandRevalidate?.(revalidateHeader) !== true) return false;
   if (options.routeDataKind !== "static") return false;
-  // `unstable_onlyGenerated` may answer a path it didn't regenerate with a
-  // 404, which is no page to store.
-  if (options.request.headers.has(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER)) return false;
   const headers = new Headers(options.request.headers);
   headers.delete("cookie");
   headers.delete(PRERENDER_REVALIDATE_HEADER);
+  headers.delete(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER);
   return shouldDispatchPagesResponseStage({
     ...options,
     authorizeOnDemandRevalidate: undefined,

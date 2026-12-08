@@ -155,6 +155,21 @@ export function hasCacheAdapterPrerenderOutput(cache?: VinextCacheConfig | null)
   return prerenderOutputFinalizers(cache).length > 0;
 }
 
+/**
+ * Whether the configured adapters' prerender output holds the build's pages,
+ * so a deploy that prerenders locally starts with every page cached. Pages
+ * belong to the CDN adapter when one is configured, and to the data adapter
+ * otherwise: KV alone and Static Assets package them, while a data adapter
+ * beside a CDN adapter (Response Store, KV with Workers Cache) packages only
+ * fallback shells, leaving pages to warming.
+ */
+export function cacheAdapterPrerenderOutputHoldsPages(cache?: VinextCacheConfig | null): boolean {
+  const pagesOutput = cache?.cdn?.adapter ? cache.cdn.output : cache?.data?.output;
+  return Boolean(
+    pagesOutput && "finalizePrerenderOutput" in pagesOutput && pagesOutput.finalizePrerenderOutput,
+  );
+}
+
 /** Let configured adapters package locally prerendered build artifacts. */
 export async function finalizeCacheAdapterPrerenderOutput(
   cache: VinextCacheConfig | null | undefined,

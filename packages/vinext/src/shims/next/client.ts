@@ -14,4 +14,14 @@ import { emitter, hydrate, initialize, router, version } from "../next-client.js
 
 export { emitter, hydrate, initialize, router, version };
 
-export default { emitter, hydrate, initialize, router, version };
+// `router` is a getter, like the compiled module's exports: Next.js assigns
+// it during hydration (shims/next-client.ts).
+export default {
+  emitter,
+  hydrate,
+  initialize,
+  get router() {
+    return router;
+  },
+  version,
+};

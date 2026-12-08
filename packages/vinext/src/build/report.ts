@@ -1252,6 +1252,9 @@ function classifyAppRouteFromSource(
  * that `next/app` and `next/error` define, so a component that only inherits
  * theirs has none of its own).
  *
+ * For `_app` and `_error` the build reads the built modules instead
+ * (`PagesBuildInfo`); this is its fallback when no server could load them.
+ *
  * Read from the source: a static `getInitialProps` on the exported class, an
  * assignment to the exported component's `getInitialProps`, or either in the
  * module a relative import or re-export of it comes from. A higher-order

@@ -767,15 +767,20 @@ async function handleRequestImpl(
                   pagesCacheIdentityOrigin(stageRequest.url, i18nConfig),
                 ),
               }
-            : revalidatesSharedPage && sharedAcrossHosts
+            : revalidatesSharedPage
               ? {
                   cache,
-                  // The identity of the page's cookie-less GET.
-                  revalidatedCacheIdentity: createSharedPagesPageCacheIdentity(
-                    new Request(stageRequest.url, { method: "GET" }),
-                    props,
-                    pagesCacheIdentityOrigin(stageRequest.url, i18nConfig),
-                  ),
+                  // The identity of the page's cookie-less GET: host-free
+                  // when the page shares one entry across hosts, as that
+                  // GET's `cacheIdentity`, and otherwise the GET itself on
+                  // this host, which that GET dispatches with the same props.
+                  revalidatedCacheIdentity: sharedAcrossHosts
+                    ? createSharedPagesPageCacheIdentity(
+                        new Request(stageRequest.url, { method: "GET" }),
+                        props,
+                        pagesCacheIdentityOrigin(stageRequest.url, i18nConfig),
+                      )
+                    : { props, request: new Request(stageRequest.url, { method: "GET" }) },
                 }
               : { cache },
           env,

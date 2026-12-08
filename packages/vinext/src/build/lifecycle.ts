@@ -19,6 +19,7 @@ import {
 } from "../config/prerender.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
 import type { PrerenderResult } from "./prerender.js";
+import type { PagesBuildInfo } from "../server/pages-build-info.js";
 import { flattenPluginOptions } from "../utils/plugin-options.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
 import { cleanBuildOutput, type ProtectedSourceDirs } from "./clean-output.js";
@@ -322,8 +323,36 @@ export function staticExportServerFeaturesWarning(options: {
   );
 }
 
-/** The prerender phase a host ran before it packaged the server build. */
-type HostPrerender = { result: BuildPrerenderResult | undefined };
+/**
+ * The prerender phase a host ran before it packaged the server build, and what
+ * the built `_app` and `_error` define, read while the built bundles were
+ * still where vinext wrote them.
+ */
+type HostPrerender = {
+  result: BuildPrerenderResult | undefined;
+  pagesBuildInfo: PagesBuildInfo | undefined;
+};
+
+/**
+ * What the built `_app` and `_error` define, for the build report. The
+ * prerender phase read them from the server it rendered with; a build without
+ * one loads them now, as Next.js's build loads them in every build. One whose
+ * prerender couldn't read them already warned, so it isn't asked again.
+ */
+async function resolveBuildPagesBuildInfo(
+  context: BuildLifecycleContext,
+  buildOutput: VinextRouteRootConfig,
+  prerenderResult: BuildPrerenderResult | undefined,
+): Promise<PagesBuildInfo | undefined> {
+  if (prerenderResult != null) return prerenderResult.pagesBuildInfo;
+  if (!context.hasPagesDir) return undefined;
+  const { readBuiltPagesBuildInfo } = await import("./run-prerender.js");
+  return readBuiltPagesBuildInfo({
+    root: context.root,
+    nextConfig: context.nextConfig,
+    routeRootConfig: buildOutput,
+  });
+}
 
 type EnvironmentBuildConfig = { build: { outDir: string } } | undefined;
 
@@ -508,19 +537,10 @@ async function finalizeBuild(
     return;
   }
 
+  const pagesBuildInfo = hostPrerender
+    ? hostPrerender.pagesBuildInfo
+    : await resolveBuildPagesBuildInfo(context, buildOutput, prerenderResult);
   const { printBuildReport } = await import("./report.js");
-  // The prerender phase read the built _app and _error; a build without one
-  // loads them for the report, as Next.js's build does. One whose prerender
-  // couldn't read them already warned, so it isn't asked again.
-  let pagesBuildInfo = prerenderResult?.pagesBuildInfo;
-  if (prerenderResult == null && context.hasPagesDir) {
-    const { readBuiltPagesBuildInfo } = await import("./run-prerender.js");
-    pagesBuildInfo = await readBuiltPagesBuildInfo({
-      root: context.root,
-      nextConfig: context.nextConfig,
-      routeRootConfig: buildOutput,
-    });
-  }
   await printBuildReport({
     root: context.root,
     pageExtensions: context.nextConfig.pageExtensions,
@@ -623,12 +643,12 @@ export function createBuildLifecyclePlugins(options: {
         if (context.deferPostBuild) return;
         // The host's own packaging is not compilation of the app.
         await afterCompile(context);
-        const result = await runBuildPrerender(
-          context,
-          resolveServerBuildOutput(context, (name) => config.environments[name]),
-          config.publicDir || null,
-        );
-        hostPrerender = { result };
+        const buildOutput = resolveServerBuildOutput(context, (name) => config.environments[name]);
+        const result = await runBuildPrerender(context, buildOutput, config.publicDir || null);
+        hostPrerender = {
+          result,
+          pagesBuildInfo: await resolveBuildPagesBuildInfo(context, buildOutput, result),
+        };
         if (result && context.nextConfig.output !== "export") {
           options.onHostPrerendered?.(path.join(resolveBuildOutDir(context), "server"));
         }

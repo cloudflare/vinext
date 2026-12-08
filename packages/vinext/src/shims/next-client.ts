@@ -22,8 +22,11 @@
  * what `initialize()` and `hydrate()` do in Next.js, so here they only keep
  * the module's surface: `initialize()` resolves with the page's asset prefix,
  * as Next.js's does, and `hydrate()` resolves once called. `router` is the
- * binding Next.js assigns inside `initialize()`; nothing assigns it here, as
- * on the App Router and on the server in Next.js.
+ * live binding Next.js's `hydrate()` assigns with the Pages Router instance
+ * before the first render (packages/next/src/client/index.tsx:74, :953).
+ * vinext's client entries assign it at the same point, in the router shim
+ * (shims/router.ts, `pagesClientRouter`); it stays unassigned on the server
+ * and in the App Router, as in Next.js.
  */
 
 type EventHandler = (...events: unknown[]) => void;
@@ -56,8 +59,8 @@ export const version: string = process.env.__NEXT_VERSION ?? "vinext";
 
 export const emitter: MittEmitter = mitt();
 
-// Assigned by Next.js's `initialize()`; see the module comment.
-export const router: unknown = undefined;
+// Re-exported, so the binding stays live; see the module comment.
+export { _pagesClientRouter as router } from "./router.js";
 
 export async function initialize(_opts: unknown = {}): Promise<{ assetPrefix: string }> {
   const assetPrefix = typeof window === "undefined" ? "" : window.__NEXT_DATA__?.assetPrefix;

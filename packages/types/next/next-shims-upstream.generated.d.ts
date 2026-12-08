@@ -44,7 +44,7 @@ declare module "next/app" {
 }
 
 declare module "next/client" {
-  export * from "@vinext/types/next/upstream/client";
+  export * from "@vinext/types/next/vinext/client";
 }
 
 declare module "next/document" {

@@ -15,6 +15,7 @@ import type {
 import {
   NEXTJS_CACHE_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
+  PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
   VINEXT_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
@@ -227,11 +228,53 @@ async function invokeRequestStage(
     StageContext
   >();
   return handleRequestStage(request, env, stageContext(ctx, env), async (request, props, options) => {
+    const identity = options.revalidatedCacheIdentity;
+    if (identity && request.headers.has(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER)) {
+      const generated = await isPageGenerated(identity);
+      if (generated !== true) return notGeneratedResponse(generated);
+      // A generated page revalidates as any other: the render's own check
+      // reads the data cache, which doesn't hold the gateway's pages.
+      const headers = new Headers(request.headers);
+      headers.delete(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER);
+      request = new Request(request, { headers });
+    }
     const response = await invokeResponseStage(request, props, env, ctx, { cache: options.cache });
-    return options.revalidatedCacheIdentity
-      ? storeRevalidatedPage(response, request, props, options.revalidatedCacheIdentity)
-      : response;
+    return identity ? storeRevalidatedPage(response, request, props, identity) : response;
   });
+}
+
+/**
+ * Whether the Store holds the page under its cookie-less GET's identity, as
+ * Next.js asks its response cache before an `unstable_onlyGenerated`
+ * revalidation (route-modules/pages/pages-handler.ts:553, v16.4.6). Undefined
+ * when the lookup failed.
+ */
+async function isPageGenerated(identity: {
+  props: unknown;
+  request: Request;
+}): Promise<boolean | undefined> {
+  const stored = await readStoredResponse(
+    await cacheRequest(prepareInvocation(identity.request, identity.props)),
+  );
+  if (stored === undefined) return undefined;
+  if (stored === null) return false;
+  void stored.body?.cancel().catch(() => {});
+  return true;
+}
+
+/**
+ * Next.js's answer to an `unstable_onlyGenerated` revalidation of a page it
+ * hasn't generated, which `res.revalidate()` accepts without regenerating
+ * anything. A failed lookup is a 500 instead, so the call fails rather than
+ * silently skipping a page that may be stored.
+ */
+function notGeneratedResponse(generated: false | undefined): Response {
+  return generated === false
+    ? new Response("This page could not be found", {
+        status: 404,
+        headers: { [NEXTJS_CACHE_HEADER]: "REVALIDATED" },
+      })
+    : new Response(null, { status: 500 });
 }
 
 /**

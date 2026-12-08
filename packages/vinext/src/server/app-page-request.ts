@@ -25,6 +25,7 @@ import {
 } from "vinext/shims/root-params";
 import { isUnknownRecord } from "../utils/record.js";
 import { isRouteSegmentFetchCache } from "./app-segment-config.js";
+import { runWithStaticParamsAfterTasks } from "./static-params-generation.js";
 import { readEmptyGenerateStaticParamsErrorFactory } from "vinext/shims/internal/empty-generate-static-params-error";
 import { createEmptyStaticParamsError } from "./app-ensure-static.js";
 import {
@@ -624,7 +625,13 @@ function callGenerateStaticParams(
   parentParams: Record<string, unknown>,
   rootParams: GenerateStaticParamsRootParams,
 ): Promise<unknown> {
-  const call = async () => runWithFetchDedupe(() => source.generateStaticParams({ params }));
+  // Like Next.js' AfterRunner (build/static-paths/app.ts:959-1086), the
+  // generator's after() work finishes before its params are used, and a task
+  // that throws fails the call: in dev, the error the overlay shows.
+  const call = () =>
+    runWithStaticParamsAfterTasks(async () =>
+      runWithFetchDedupe(() => source.generateStaticParams({ params })),
+    );
   return runWithGenerateStaticParamsRootParams(
     rootParams.route,
     parentParams,
@@ -1429,7 +1436,7 @@ export function checkAppPageRouteDynamicParams(
   setCurrentFetchSoftTags(buildAppStaticParamsTags(options.routeSegments ?? []));
   setCurrentFetchRevalidate(null);
   setCurrentForceDynamicFetchDefault(false);
-  return checkAppPageDynamicParams({
+  const checkOptions: ValidateAppPageDynamicParamsOptions = {
     enforceStaticParamsOnly: enforcesDynamicParams || isExport,
     ...(alwaysBuildsPaths
       ? {}
@@ -1446,7 +1453,58 @@ export function checkAppPageRouteDynamicParams(
     params: options.params,
     rootParamNames: options.rootParamNames,
     routePattern: options.staticParamsRoutePattern ?? options.routePattern,
-  });
+  };
+  // Where this check calls no generator, dev still runs them as Next.js's dev
+  // server does for every dynamic App route (see runDevStaticPaths).
+  if (
+    !options.isProduction &&
+    options.isDynamicRoute &&
+    options.hasGenerateStaticParams &&
+    !checkOptions.enforceStaticParamsOnly &&
+    alwaysBuildsPaths
+  ) {
+    return runDevStaticPaths(checkOptions.routePattern ?? "", () =>
+      checkAppPageDynamicParams({ ...checkOptions, enforceStaticParamsOnly: true }),
+    ).then(() => checkAppPageDynamicParams(checkOptions));
+  }
+  return checkAppPageDynamicParams(checkOptions);
+}
+
+/** Routes whose dev static paths have been generated once. */
+const devStaticPathsGenerated = new Set<string>();
+const devStaticPathsInFlight = new Map<string, Promise<unknown>>();
+
+/**
+ * Next.js's dev server generates a dynamic App route's static paths on each
+ * request (base-server.ts:2796-2813 → next-dev-server.ts:727-930,
+ * `getStaticPaths`), one run at a time per route. The first run is awaited,
+ * so a generator that throws, or whose after() task throws, fails the
+ * request: the dev overlay shows it. Once a run succeeded, later runs refresh
+ * in the background, and a failure is only logged, as Next.js logs it.
+ */
+export function runDevStaticPaths(route: string, generate: () => Promise<unknown>): Promise<void> {
+  let run = devStaticPathsInFlight.get(route);
+  if (!run) {
+    run = generate().finally(() => devStaticPathsInFlight.delete(route));
+    devStaticPathsInFlight.set(route, run);
+  }
+  const wasGenerated = devStaticPathsGenerated.has(route);
+  const settled = run.then(
+    () => {
+      devStaticPathsGenerated.add(route);
+    },
+    (error: unknown) => {
+      if (!wasGenerated) throw error;
+      devStaticPathsGenerated.delete(route);
+      console.error(`Failed to generate static paths for ${patternToNextRoute(route)}:`);
+      console.error(error);
+    },
+  );
+  if (wasGenerated) {
+    void settled;
+    return Promise.resolve();
+  }
+  return settled;
 }
 
 /** The URL params a route's segments name, an interception's included. */

@@ -375,7 +375,7 @@ function renderWrappers() {
 
   for (const [moduleName, source] of PUBLIC_ENTRIES) {
     const target =
-      moduleName === "next/router" || moduleName === "next/error"
+      moduleName === "next/router" || moduleName === "next/error" || moduleName === "next/client"
         ? `@vinext/types/next/vinext/${moduleName.slice("next/".length)}`
         : upstreamSpecifier(source);
     lines.push(`declare module ${JSON.stringify(moduleName)} {`);
