@@ -193,6 +193,7 @@ function pickBrowserRouteManifest(routeManifest: RouteManifest) {
       routes: pickMap(graph.routes, (route) => ({
         id: route.id,
         patternParts: route.patternParts,
+        treeSegments: route.treeSegments,
         isDynamic: route.isDynamic,
         paramNames: route.paramNames,
         rootBoundaryId: route.rootBoundaryId,

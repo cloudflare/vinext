@@ -13,6 +13,7 @@ export type BrowserRouteManifestRoute = Pick<
   RouteManifestRoute,
   | "id"
   | "patternParts"
+  | "treeSegments"
   | "isDynamic"
   | "paramNames"
   | "rootBoundaryId"
@@ -65,12 +66,17 @@ export type BrowserRouteManifest = {
 /**
  * JSON form of `BrowserRouteManifest`. Every map is keyed by its values' `id`,
  * so maps travel as arrays of values in map order. A route omits `id` when it
- * is `route:` plus its pattern, and `interceptionsBySlotId` lists interception
- * ids instead of repeating the interceptions.
+ * is `route:` plus its pattern, and `treeSegments` when they are the folders
+ * its pattern parts name, with no route group in between.
+ * `interceptionsBySlotId` lists interception ids instead of repeating the
+ * interceptions.
  */
 export type BrowserRouteManifestWire = {
   graphVersion: string;
-  routes: (Omit<BrowserRouteManifestRoute, "id"> & { id?: string })[];
+  routes: (Omit<BrowserRouteManifestRoute, "id" | "treeSegments"> & {
+    id?: string;
+    treeSegments?: readonly string[];
+  })[];
   layouts: BrowserRouteManifestLayout[];
   slotBindings: BrowserRouteManifestSlotBinding[];
   interceptions: BrowserRouteManifestInterception[];
@@ -80,6 +86,24 @@ export type BrowserRouteManifestWire = {
 
 function createRouteIdFromPatternParts(patternParts: readonly string[]): string {
   return `route:/${patternParts.join("/")}`;
+}
+
+/** The folders a route's pattern parts name, the inverse of routePatternPart. */
+function createTreeSegmentsFromPatternParts(patternParts: readonly string[]): string[] {
+  return patternParts.map((part) => {
+    if (!part.startsWith(":")) return part;
+    if (part.endsWith("*")) return `[[...${part.slice(1, -1)}]]`;
+    if (part.endsWith("+")) return `[...${part.slice(1, -1)}]`;
+    return `[${part.slice(1)}]`;
+  });
+}
+
+function hasDerivableTreeSegments(route: BrowserRouteManifestRoute): boolean {
+  const derived = createTreeSegmentsFromPatternParts(route.patternParts);
+  return (
+    derived.length === route.treeSegments.length &&
+    derived.every((segment, index) => segment === route.treeSegments[index])
+  );
 }
 
 /**
@@ -193,14 +217,20 @@ function selectBrowserRoutes(routes: Iterable<RouteManifestRoute>): RouteManifes
  * routes' slot bindings, and the layouts and root boundaries those and the
  * interceptions reach. A shipped route handler only stops an optimistic
  * match, and its non-Flight response never renders a tree, so it ships as a
- * bare pattern; its layouts, slots and root boundary would only name its
- * directories.
+ * bare pattern; its layouts, slots, root boundary and route groups would only
+ * name its directories.
  */
 function selectBrowserGraph(graph: RouteManifest["segmentGraph"]) {
   const routes = selectBrowserRoutes(graph.routes.values()).map((route) =>
     route.routeHandlerId === null
       ? route
-      : { ...route, layoutIds: [], rootBoundaryId: null, slotIds: [] },
+      : {
+          ...route,
+          layoutIds: [],
+          rootBoundaryId: null,
+          slotIds: [],
+          treeSegments: createTreeSegmentsFromPatternParts(route.patternParts),
+        },
   );
   const renderedRouteIds = new Set(
     routes.filter((route) => route.routeHandlerId === null).map((route) => route.id),
@@ -234,6 +264,7 @@ export function toBrowserRouteManifestWire(routeManifest: RouteManifest): Browse
     routes: browserGraph.routes.map((route) => ({
       ...(route.id === createRouteIdFromPatternParts(route.patternParts) ? {} : { id: route.id }),
       patternParts: route.patternParts,
+      ...(hasDerivableTreeSegments(route) ? {} : { treeSegments: route.treeSegments }),
       isDynamic: route.isDynamic,
       paramNames: route.paramNames,
       rootBoundaryId: route.rootBoundaryId,
@@ -288,6 +319,8 @@ export function decodeBrowserRouteManifest(wire: BrowserRouteManifestWire): Brow
         wire.routes.map((route) => ({
           ...route,
           id: route.id ?? createRouteIdFromPatternParts(route.patternParts),
+          treeSegments:
+            route.treeSegments ?? createTreeSegmentsFromPatternParts(route.patternParts),
         })),
       ),
       layouts: mapById(wire.layouts),

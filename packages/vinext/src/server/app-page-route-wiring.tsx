@@ -3,6 +3,7 @@ import {
   AppElementsWire,
   APP_LAYOUT_IDS_KEY,
   APP_PREFETCH_LOADING_SHELL_MARKER_KEY,
+  APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY,
   APP_RETAINED_ELEMENT_IDS_KEY,
   APP_ROOT_LAYOUT_KEY,
   APP_ROUTE_HEAD_ID_PREFIX,
@@ -82,6 +83,7 @@ import {
 } from "./app-rsc-render-mode.js";
 import {
   APP_PAGE_SEGMENT_KEY,
+  createAppPageSourcePage,
   resolveAppPageChildSegments,
   resolveAppPageSegmentStateKey,
   resolveAppPageTemplateStateKey,
@@ -100,7 +102,7 @@ import {
   traceGetLayoutOrPageModule,
 } from "./app-page-tracing.js";
 
-export { resolveAppPageChildSegments } from "./app-page-segment-state.js";
+export { createAppPageSourcePage, resolveAppPageChildSegments } from "./app-page-segment-state.js";
 
 type AppPageComponentProps = {
   children?: ReactNode;
@@ -673,12 +675,6 @@ function createAppPageTemplateEntries<TModule extends AppPageModule>(
       treePosition,
     };
   });
-}
-
-export function createAppPageSourcePage(
-  routeSegments: readonly string[] | null | undefined,
-): string {
-  return `/${[...(routeSegments ?? []), "page"].join("/")}`;
 }
 
 function resolveAppPageLayoutSegmentProviderSegments(
@@ -2806,6 +2802,9 @@ export function buildAppPageElements<
           // diagnostics can recognize this as a loading-boundary response without
           // requiring source text to appear in client component references.
           [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
+          ...(prefetchLoadingEntry
+            ? { [APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]: prefetchLoadingEntry.treePosition }
+            : {}),
         }
       : {},
     skippedLayoutIds.size > 0 ? { [APP_SKIPPED_LAYOUT_IDS_KEY]: [...skippedLayoutIds] } : {},

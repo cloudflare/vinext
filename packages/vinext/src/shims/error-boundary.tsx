@@ -12,6 +12,7 @@ import { handleAppNavigationFailure } from "../client/app-nav-failure-handler.js
 import { VINEXT_DEV_ERROR_RECOVERY_EVENT } from "../utils/dev-error-recovery-event.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { SegmentActivityContext } from "./internal/segment-activity-context.js";
+import { trackSegmentFallback } from "./internal/shown-segment-fallbacks.js";
 import { forbidden, notFound, unauthorized } from "./navigation-errors.js";
 import {
   consumeCaughtNotFoundBoundary,
@@ -333,10 +334,16 @@ export class ErrorBoundaryInner extends React.Component<
 
   componentDidMount(): void {
     addDevErrorRecoveryListener(this.handleDevErrorRecovery);
+    trackSegmentFallback(this, this.state.error !== null);
+  }
+
+  componentDidUpdate(): void {
+    trackSegmentFallback(this, this.state.error !== null);
   }
 
   componentWillUnmount(): void {
     removeDevErrorRecoveryListener(this.handleDevErrorRecovery);
+    trackSegmentFallback(this, false);
   }
 
   reset = () => {
@@ -452,6 +459,15 @@ export class NotFoundBoundaryInner extends React.Component<
 
   componentDidMount(): void {
     if (this.props.initiallyNotFound === true) consumeCaughtNotFoundBoundary(this.props.caughtId);
+    trackSegmentFallback(this, this.state.notFound);
+  }
+
+  componentDidUpdate(): void {
+    trackSegmentFallback(this, this.state.notFound);
+  }
+
+  componentWillUnmount(): void {
+    trackSegmentFallback(this, false);
   }
 
   static getDerivedStateFromProps(
@@ -563,6 +579,15 @@ export class ForbiddenBoundaryInner extends React.Component<
 
   componentDidMount(): void {
     if (this.props.initiallyForbidden === true) consumeCaughtNotFoundBoundary(this.props.caughtId);
+    trackSegmentFallback(this, this.state.forbidden);
+  }
+
+  componentDidUpdate(): void {
+    trackSegmentFallback(this, this.state.forbidden);
+  }
+
+  componentWillUnmount(): void {
+    trackSegmentFallback(this, false);
   }
 
   static getDerivedStateFromProps(
@@ -658,6 +683,15 @@ export class UnauthorizedBoundaryInner extends React.Component<
   componentDidMount(): void {
     if (this.props.initiallyUnauthorized === true)
       consumeCaughtNotFoundBoundary(this.props.caughtId);
+    trackSegmentFallback(this, this.state.unauthorized);
+  }
+
+  componentDidUpdate(): void {
+    trackSegmentFallback(this, this.state.unauthorized);
+  }
+
+  componentWillUnmount(): void {
+    trackSegmentFallback(this, false);
   }
 
   static getDerivedStateFromProps(

@@ -204,6 +204,7 @@ import {
 } from "vinext/shims/error-boundary";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import { AppRouterContext } from "vinext/shims/internal/app-router-context";
+import { isSegmentFallbackShown } from "vinext/shims/internal/shown-segment-fallbacks";
 import { createVaryingStaticShellResolver } from "vinext/shims/internal/app-static-shell-vary-params";
 import { addNavigationTransitionTypes } from "vinext/shims/internal/navigation-transition-types";
 import {
@@ -3104,6 +3105,7 @@ function bootstrapHydration(
                 currentParams: navigationInitiationState.navigationSnapshot.params,
                 isBfcacheIdentityRetained,
                 routeManifest,
+                segmentFallbackShown: isSegmentFallbackShown(),
                 shownElements: getBrowserRouterState().elements,
                 targetElements: optimisticPayload.elements,
                 targetRouteParams: optimisticPayload.routeParams,

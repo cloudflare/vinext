@@ -37,6 +37,7 @@ function createRoute(patternParts: string[], isHandler: boolean): TestRoute {
     id: `route:${pattern}`,
     pattern,
     patternParts,
+    treeSegments: patternParts.map((part) => (part.startsWith(":") ? `[${part.slice(1)}]` : part)),
     isDynamic: patternParts.some((part) => part.startsWith(":")),
     paramNames: patternParts.filter((part) => part.startsWith(":")),
     rootBoundaryId: null,
@@ -150,5 +151,47 @@ describe("browser route manifest route handler selection (issue #3624)", () => {
         ).toBe(needed);
       }
     }
+  });
+});
+
+describe("browser route manifest tree segments", () => {
+  // The client compares a loading boundary's key along the route's folders
+  // (app-optimistic-routing.ts), so route groups must survive the wire.
+  it("ships only the tree segments its pattern parts cannot name", () => {
+    const page = (patternParts: string[], treeSegments: string[]): TestRoute => ({
+      ...createRoute(patternParts, false),
+      treeSegments,
+    });
+    const routes = [
+      page(["s", "one"], ["s", "(g)", "one"]),
+      page(["s", ":id"], ["s", "[id]"]),
+      page(["docs", ":path+"], ["docs", "[...path]"]),
+      page(["shop", ":rest*"], ["shop", "[[...rest]]"]),
+    ];
+    const wire = toBrowserRouteManifestWire(toRouteManifest(routes));
+    expect(wire.routes.map((route) => route.treeSegments)).toEqual([
+      ["s", "(g)", "one"],
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    const decoded = decodeBrowserRouteManifest(wire).segmentGraph.routes;
+    for (const route of routes) {
+      expect(decoded.get(route.id)?.treeSegments).toEqual(route.treeSegments);
+    }
+  });
+
+  it("ships a route handler without its route groups", () => {
+    const handler = {
+      ...createRoute(["s", "one"], true),
+      treeSegments: ["(ops)", "s", "one"],
+    };
+    // A page the handler outranks, so the handler ships.
+    const routes = [handler, createRoute(["s", ":id"], false)];
+    const wire = toBrowserRouteManifestWire(toRouteManifest(routes));
+    expect(JSON.stringify(wire)).not.toContain("(ops)");
+    expect(decodeBrowserRouteManifest(wire).segmentGraph.routes.get(handler.id)).toMatchObject({
+      treeSegments: ["s", "one"],
+    });
   });
 });
