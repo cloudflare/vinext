@@ -2078,3 +2078,69 @@ describe("assertAppPageStaticParamsNotEmpty", () => {
     ).resolves.toBeUndefined();
   });
 });
+
+// Ported from Next.js: test/e2e/app-dir/next-after-app-static/
+// generate-static-params-error (dev). Next.js's dev server generates a
+// dynamic App route's static paths on each request (next-dev-server.ts
+// getStaticPaths), so an after() that throws in generateStaticParams fails
+// the first request, which the overlay shows.
+describe("dev static paths", () => {
+  it("fails a dev request whose generateStaticParams after() task throws", async () => {
+    const { after } = await import("../packages/vinext/src/shims/server.js");
+    const message = 'My cool error thrown inside after on route "/callback/[myParam]"';
+    const check = runWithRequestContext(createRequestContext({}), () =>
+      checkAppPageRouteDynamicParams({
+        hasGenerateStaticParams: true,
+        generateStaticParams() {
+          after(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            throw new Error(message);
+          });
+          return [{ myParam: "a" }, { myParam: "b" }];
+        },
+        isDynamicRoute: true,
+        isProduction: false,
+        params: { myParam: "1" },
+        pathname: "/callback/1",
+        routePattern: "/callback/:myParam/dev-after-error",
+      }),
+    );
+    await expect(check).rejects.toThrow(message);
+  });
+
+  it("awaits the first run, then refreshes in the background and only logs a failure", async () => {
+    const { runDevStaticPaths } =
+      await import("../packages/vinext/src/server/app-page-request.js");
+    const route = "/posts/:slug/dev-refresh";
+    let calls = 0;
+    await runDevStaticPaths(route, async () => {
+      calls += 1;
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let rejectRefresh!: (error: Error) => void;
+      const refresh = runDevStaticPaths(
+        route,
+        () =>
+          new Promise((_resolve, reject) => {
+            calls += 1;
+            rejectRefresh = reject;
+          }),
+      );
+      // A run already succeeded, so the request doesn't wait for this one.
+      await expect(refresh).resolves.toBeUndefined();
+      rejectRefresh(new Error("refresh failed"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(error).toHaveBeenCalledWith("Failed to generate static paths for /posts/[slug]/dev-refresh:");
+      expect(calls).toBe(2);
+      // The failure cleared the generated state: the next run is awaited again.
+      await expect(
+        runDevStaticPaths(route, async () => {
+          throw new Error("first again");
+        }),
+      ).rejects.toThrow("first again");
+    } finally {
+      error.mockRestore();
+    }
+  });
+});
