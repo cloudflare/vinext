@@ -54,14 +54,14 @@ class PrerenderProgress {
   private isTTY = process.stderr.isTTY;
   private lastLineLen = 0;
 
-  update(completed: number, total: number, route: string): void {
+  update(completed: number, total: number, route: string, router: "app" | "pages"): void {
     if (!this.isTTY) return;
     const pct = total > 0 ? Math.floor((completed / total) * 100) : 0;
     const bar = `[${"█".repeat(Math.floor(pct / 5))}${" ".repeat(20 - Math.floor(pct / 5))}]`;
     // Truncate long route names to keep the line under ~80 chars
     const maxRoute = 40;
     const routeLabel = route.length > maxRoute ? "…" + route.slice(-(maxRoute - 1)) : route;
-    const line = `Prerendering routes... ${bar} ${String(completed).padStart(String(total).length)}/${total} ${routeLabel}`;
+    const line = `Prerendering ${router} routes... ${bar} ${String(completed).padStart(String(total).length)}/${total} ${routeLabel}`;
     // Pad to overwrite previous line, then carriage-return (no newline)
     const padded = line.padEnd(this.lastLineLen);
     this.lastLineLen = line.length;
@@ -92,7 +92,7 @@ function readBuiltBuildId(serverDir: string): string | null {
 
 // ─── Shared runner ────────────────────────────────────────────────────────────
 
-type RunPrerenderOptions = {
+export type RunPrerenderOptions = {
   /** Project root directory. */
   root: string;
   /** Fully resolved Next.js config. Loaded from disk when omitted. */
@@ -124,25 +124,6 @@ type RunPrerenderOptions = {
   publicDir?: string | null;
 };
 
-/**
- * Run the prerender phase using pre-built production bundles.
- *
- * Scans routes, starts a local production server, renders every static/ISR
- * route via HTTP, writes output files to `dist/server/prerendered-routes/`
- * (non-export) or `dist/client/` (export), and prints a progress bar + summary
- * to stderr/stdout. Returns the full PrerenderResult so callers can pass it to
- * printBuildReport.
- *
- * Works for both plain Node and hosted builds by resolving the generated App
- * handler independently of any deployment facade that owns `index.js`.
- *
- * Hybrid projects (both `app/` and `pages/` present) run both prerender
- * phases sharing a single prod server instance. The merged results are written
- * to a single `dist/server/vinext-prerender.json`.
- *
- * If a required production bundle does not exist, an error is thrown directing
- * the user to run `vite build` first.
- */
 /**
  * Throw if any route is a `fatal` error (a thrown generateStaticParams /
  * getStaticPaths). These fail the build in ALL modes — default included —
@@ -242,6 +223,25 @@ export function copyStaticExportToDistDir(options: {
 /**
  * Statically generate routes and return the prerender result.
  */
+/**
+ * Run the prerender phase using pre-built production bundles.
+ *
+ * Scans routes, starts a local production server, renders every static/ISR
+ * route via HTTP, writes output files to `dist/server/prerendered-routes/`
+ * (non-export) or `dist/client/` (export), and prints a progress bar + summary
+ * to stderr/stdout. Returns the full PrerenderResult so callers can pass it to
+ * printBuildReport.
+ *
+ * Works for both plain Node and hosted builds by resolving the generated App
+ * handler independently of any deployment facade that owns `index.js`.
+ *
+ * Hybrid projects (both `app/` and `pages/` present) run both prerender
+ * phases sharing a single prod server instance. The merged results are written
+ * to a single `dist/server/vinext-prerender.json`.
+ *
+ * If a required production bundle does not exist, an error is thrown directing
+ * the user to run `vite build` first.
+ */
 export async function runPrerender(options: RunPrerenderOptions): Promise<PrerenderResult | null> {
   const { root } = options;
 
@@ -307,11 +307,10 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   const allRoutes: PrerenderRouteResult[] = [];
   const allOutputFiles: string[] = [];
 
-  // Count total renderable URLs across both phases upfront so we can show a
-  // single combined progress bar. We track completed ourselves and pass an
-  // offset into each phase's onProgress callback.
-  let totalUrls = 0;
-  let completedUrls = 0;
+  // One progress bar per phase. Each phase only learns its URL count once
+  // it has resolved its static params, so a combined bar would jump back from
+  // 100% to ~50% when the Pages phase of a hybrid build starts; a labelled bar
+  // per phase only ever moves forward.
   const progress = new PrerenderProgress();
 
   // Non-export builds write to dist/server/prerendered-routes/ so they are
@@ -362,10 +361,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
       const routes = await appRouter(appDir, config.pageExtensions);
       const metadataRoutes = scanMetadataFiles(appDir, config.pageExtensions);
 
-      // We don't know the exact render-queue size until prerenderApp starts, so
-      // use the progress callback's `total` to update our combined total on the
-      // first tick from each phase.
-      let appTotal = 0;
+      let appCompleted = 0;
       const result = await prerenderApp({
         mode,
         routes,
@@ -381,12 +377,8 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         // prerenderApp will use it instead of starting its own.
         ...(sharedProdServer ? { _prodServer: sharedProdServer } : {}),
         onProgress: ({ total, route }) => {
-          if (appTotal === 0) {
-            appTotal = total;
-            totalUrls += total;
-          }
-          completedUrls += 1;
-          progress.update(completedUrls, totalUrls, route);
+          appCompleted += 1;
+          progress.update(appCompleted, total, route, "app");
         },
       });
 
@@ -401,7 +393,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         apiRouter(pagesDir, config.pageExtensions),
       ]);
 
-      let pagesTotal = 0;
+      let pagesCompleted = 0;
       const result = await prerenderPages({
         mode,
         routes: pageRoutes,
@@ -419,12 +411,8 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
               pagesBundlePath,
             }),
         onProgress: ({ total, route }) => {
-          if (pagesTotal === 0) {
-            pagesTotal = total;
-            totalUrls += total;
-          }
-          completedUrls += 1;
-          progress.update(completedUrls, totalUrls, route);
+          pagesCompleted += 1;
+          progress.update(pagesCompleted, total, route, "pages");
         },
       });
 

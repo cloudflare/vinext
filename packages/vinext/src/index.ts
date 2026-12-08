@@ -10945,6 +10945,13 @@ export type {
   AppStaticExportOptions,
 } from "./build/static-export.js";
 
+// Public exports for driving the prerender phase from a custom build script:
+// run it against an existing `vite build` output and read the per-route result
+// (what rendered, what was skipped and why, the files written).
+export { runPrerender } from "./build/run-prerender.js";
+export type { RunPrerenderOptions } from "./build/run-prerender.js";
+export type { PrerenderResult, PrerenderRouteResult } from "./build/prerender.js";
+
 // Export NextConfig type so next.config.ts files can import it from "vinext"
 // instead of "next".
 export type { NextConfig } from "./config/next-config.js";

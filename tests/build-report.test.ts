@@ -20,6 +20,7 @@ import {
   classifyAppRoute,
   classifyAppRouteHandler,
   buildReportRows,
+  detectRequestTimeApiUsage,
   formatBuildReport,
   printBuildReport,
 } from "../packages/vinext/src/build/report.js";
@@ -928,5 +929,158 @@ describe("printBuildReport respects pageExtensions", () => {
 
     const output = lines.join("\n");
     expect(output).toContain("/about");
+  });
+});
+
+// ─── Prerender details in the report (cloudflare/vinext#565) ────────────────
+
+describe("detectRequestTimeApiUsage", () => {
+  let tmpRoot: string;
+
+  afterEach(async () => {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  async function moduleUses(code: string): Promise<boolean> {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-request-api-"));
+    const filePath = path.join(tmpRoot, "page.tsx");
+    await fs.writeFile(filePath, code);
+    return detectRequestTimeApiUsage(filePath);
+  }
+
+  it("sees request APIs imported from next/headers, next/server and next/cache", async () => {
+    expect(await moduleUses(`import { cookies } from "next/headers";`)).toBe(true);
+    expect(await moduleUses(`import { headers as h } from "next/headers";`)).toBe(true);
+    expect(await moduleUses(`import { draftMode } from "next/headers";`)).toBe(true);
+    expect(await moduleUses(`import { connection } from "next/server";`)).toBe(true);
+    expect(await moduleUses(`import { unstable_noStore } from "next/cache";`)).toBe(true);
+  });
+
+  it("ignores type-only imports and unrelated exports of the same modules", async () => {
+    expect(await moduleUses(`import type { cookies } from "next/headers";`)).toBe(false);
+    expect(await moduleUses(`import { type cookies } from "next/headers";`)).toBe(false);
+    expect(await moduleUses(`import { NextResponse } from "next/server";`)).toBe(false);
+    expect(await moduleUses(`import { revalidatePath } from "next/cache";`)).toBe(false);
+  });
+
+  it("sees a default export that destructures searchParams", async () => {
+    expect(
+      await moduleUses(`export default async function Page({ searchParams }) { return null; }`),
+    ).toBe(true);
+    expect(
+      await moduleUses(
+        `const Page = ({ params, searchParams } = {}) => null;\nexport default Page;`,
+      ),
+    ).toBe(true);
+    expect(
+      await moduleUses(
+        `function Page({ searchParams }) { return null; }\nexport { Page as default };`,
+      ),
+    ).toBe(true);
+    expect(await moduleUses(`export default function Page({ params }) { return null; }`)).toBe(
+      false,
+    );
+  });
+});
+
+describe("buildReportRows with prerender details", () => {
+  let tmpRoot: string;
+
+  afterEach(async () => {
+    invalidateAppRouteCache();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  async function appRoutesFor(files: Record<string, string>) {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-prerender-"));
+    const appDir = path.join(tmpRoot, "app");
+    for (const [file, code] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(appDir, file)), { recursive: true });
+      await fs.writeFile(path.join(appDir, file), code);
+    }
+    invalidateAppRouteCache();
+    return appRouter(appDir);
+  }
+
+  it("reports an unclassified route as dynamic when its page or layout reads request data", async () => {
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": "export default function Root({ children }) { return children; }",
+      "page.tsx": "export default function Home() { return null; }",
+      "account/page.tsx": `import { cookies } from "next/headers";\nexport default async function Account() { await cookies(); return null; }`,
+      "search/page.tsx": "export default function Search({ searchParams }) { return null; }",
+      "admin/layout.tsx": `import { headers } from "next/headers";\nexport default function Admin({ children }) { return children; }`,
+      "admin/page.tsx": "export default function AdminHome() { return null; }",
+    });
+    const rows = buildReportRows({ appRoutes });
+    const typeOf = (pattern: string) => rows.find((row) => row.pattern === pattern)?.type;
+
+    expect(typeOf("/")).toBe("unknown");
+    expect(typeOf("/account")).toBe("ssr");
+    expect(typeOf("/search")).toBe("ssr");
+    expect(typeOf("/admin")).toBe("ssr");
+  });
+
+  it("lists the paths the prerender generated for a dynamic route", async () => {
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": "export default function Root({ children }) { return children; }",
+      "blog/[slug]/page.tsx":
+        "export function generateStaticParams() { return []; }\nexport default function Post() { return null; }",
+    });
+    const rendered = (route: string, extra: object = {}) => ({
+      route,
+      status: "rendered" as const,
+      outputFiles: [],
+      revalidate: false as const,
+      router: "app" as const,
+      ...extra,
+    });
+    const rows = buildReportRows({
+      appRoutes,
+      prerenderResult: {
+        routes: [
+          rendered("/blog/:slug", { path: "/blog/a" }),
+          rendered("/blog/:slug", { path: "/blog/b" }),
+          rendered("/blog/:slug", { path: "/blog/[slug]", fallback: true }),
+        ],
+      },
+    });
+
+    expect(rows.find((row) => row.pattern === "/blog/:slug")).toEqual({
+      pattern: "/blog/:slug",
+      type: "static",
+      revalidate: undefined,
+      prerenderedPaths: ["/blog/a", "/blog/b"],
+    });
+  });
+});
+
+describe("formatBuildReport with generated paths", () => {
+  it("prints a static route with generated paths as SSG with a Next.js-style preview", () => {
+    const out = formatBuildReport([
+      { pattern: "/", type: "static" },
+      {
+        pattern: "/blog/:slug",
+        type: "static",
+        prerenderedPaths: ["/blog/a", "/blog/b", "/blog/c", "/blog/d", "/blog/e"],
+      },
+      { pattern: "/docs/:slug", type: "static", prerenderedPaths: ["/a", "/b", "/c", "/d"] },
+    ]);
+
+    expect(out.split("\n").map((line) => line.trimEnd())).toEqual([
+      "  Route (app)",
+      "  ┌ ○ /",
+      "  ├ ● /blog/:slug",
+      "  │ ├ /blog/a",
+      "  │ ├ /blog/b",
+      "  │ ├ /blog/c",
+      "  │ └ [+2 more paths]",
+      "  └ ● /docs/:slug",
+      "    ├ /a",
+      "    ├ /b",
+      "    ├ /c",
+      "    └ /d",
+      "",
+      "  ● SSG  ○ Static",
+    ]);
   });
 });
