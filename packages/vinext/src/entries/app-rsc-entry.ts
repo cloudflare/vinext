@@ -180,6 +180,10 @@ const memoizeModuleLoaderPath = resolveEntryPath(
   "../utils/memoize-module-loader.js",
   import.meta.url,
 );
+const devShellValidationChannelPath = resolveEntryPath(
+  "../server/dev-shell-validation-channel.js",
+  import.meta.url,
+);
 
 /**
  * Resolved config options relevant to App Router request handling.
@@ -2712,6 +2716,12 @@ export default __appRscHandler;`
 
 if (import.meta.hot) {
   import.meta.hot.accept();
+  // Where this environment runs apart from the dev server (workerd), dev's
+  // shell validation sends its results over this module's HMR channel.
+  const __hot = import.meta.hot;
+  void import(${JSON.stringify(devShellValidationChannelPath)}).then((channel) =>
+    channel.setDevShellValidationTransport(__hot),
+  );
 }
 `;
 }

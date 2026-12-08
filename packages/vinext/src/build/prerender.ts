@@ -110,6 +110,7 @@ import {
 } from "./prerender-server-pool.js";
 import { readPrerenderSecret } from "./server-manifest.js";
 import { parsePagesBuildInfo, type PagesBuildInfo } from "../server/pages-build-info.js";
+import { assertPagesBuildInfoValid, SERVER_PROPS_EXPORT_ERROR } from "./pages-build-validation.js";
 import {
   assertNormalizedPagePath,
   getAppRouteOutputPath,
@@ -1338,6 +1339,15 @@ export async function prerenderPages({
     };
     const pagesToRender: PageToRender[] = [];
 
+    // `next build` collects every page's data before it renders any, and a
+    // page that asks for its data two ways, or a `pages/404` or `pages/500`
+    // that depends on the request, fails the build there. The loop below
+    // asks for the build info for every page but `/404`, so asking first
+    // costs nothing more and covers an app whose only page is `/404`.
+    if (bundlePageRoutes.some((route) => !BLOCKED_PAGES.includes(route.pattern))) {
+      assertPagesBuildInfoValid(await pagesClassificationInfo());
+    }
+
     for (const route of bundlePageRoutes) {
       // Skip Next.js special pages (_app, _document, _error)
       if (BLOCKED_PAGES.includes(route.pattern)) continue;
@@ -1360,7 +1370,8 @@ export async function prerenderPages({
           results.push({
             route: route.pattern,
             status: "error",
-            error: `Page uses getServerSideProps which is not supported with output: 'export'. Use getStaticProps instead.`,
+            // export/routes/pages.ts:50-52
+            error: `Error for page ${patternToNextFormat(route.pattern)}: ${SERVER_PROPS_EXPORT_ERROR}`,
           });
         } else {
           results.push({ route: route.pattern, status: "skipped", reason: "ssr" });

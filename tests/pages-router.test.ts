@@ -8969,8 +8969,6 @@ describe("Production server middleware (Pages Router)", () => {
   it.each([
     { pathname: "/gssp-set-cookie?dup&mwd", status: 200 },
     { pathname: "/gip-set-cookie?mwd", status: 200 },
-    { pathname: "/missing-set-cookie?mwd", status: 404 },
-    { pathname: "/encoded-isr/not-found-set-cookie?mwd", status: 404 },
   ])(
     "dedupes a request-time page's Set-Cookie against middleware's in production ($pathname)",
     async ({ pathname, status }) => {
@@ -8980,11 +8978,22 @@ describe("Production server middleware (Pages Router)", () => {
     },
   );
 
-  it("keeps middleware's cookie first on a getStaticProps notFound page that appends it in production", async () => {
-    const res = await fetch(`${prodUrl}/encoded-isr/not-found-append-cookie?mwd`);
-    expect(res.status).toBe(404);
-    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/", "h=1; Path=/", "d=1; Path=/"]);
-  });
+  // `pages/404` is static in Next.js (it fails the build with getInitialProps
+  // or getServerSideProps), so a missing page and a getStaticProps notFound
+  // answer with middleware's cookie and nothing of the 404 page's own.
+  it.each([
+    "/missing-set-cookie?mwd",
+    "/encoded-isr/not-found-set-cookie?mwd",
+    "/encoded-isr/not-found-append-cookie?mwd",
+  ])(
+    "sends middleware's cookie alone on the static custom 404 in production (%s)",
+    async (pathname) => {
+      const res = await fetch(`${prodUrl}${pathname}`);
+      expect(res.status).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+      expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+    },
+  );
 
   it("rejects res.appendHeader after the API route wrote its headers in production", async () => {
     const res = await fetch(`${prodUrl}/api/append-header-after-write`);

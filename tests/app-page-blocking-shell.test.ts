@@ -212,18 +212,6 @@ describe("a Suspense above the body", () => {
     expect(blocking.length).toBeGreaterThan(0);
     expect(blocking.some(isSuspenseBoundedHole)).toBe(false);
   });
-
-  it("carries the blocking holes' stacks with the shell's state", () => {
-    const base = { prelude: false, postponed: null, resumeDataCache: null, generated: null };
-    const stacks = ["\n    at Page (app/page.tsx:6:19)\n    at body (<anonymous>)"];
-    expect(
-      parseAppPprShellState(formatAppPprShellState({ ...base, blockingHoleStacks: stacks })),
-    ).toEqual({ ...base, blockingHoleStacks: stacks });
-    // An empty list isn't written.
-    expect(
-      parseAppPprShellState(formatAppPprShellState({ ...base, blockingHoleStacks: [] })),
-    ).toEqual(base);
-  });
 });
 
 describe("createDynamicOrRuntimeBodyError", () => {

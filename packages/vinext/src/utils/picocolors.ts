@@ -52,6 +52,7 @@ const formatter = (open: string, close: string, replace = open): ((input: string
 };
 
 export const bold = formatter("\x1b[1m", "\x1b[22m", "\x1b[22m\x1b[1m");
+export const dim = formatter("\x1b[2m", "\x1b[22m", "\x1b[22m\x1b[2m");
 export const underline = formatter("\x1b[4m", "\x1b[24m");
 export const red = formatter("\x1b[31m", "\x1b[39m");
 export const green = formatter("\x1b[32m", "\x1b[39m");

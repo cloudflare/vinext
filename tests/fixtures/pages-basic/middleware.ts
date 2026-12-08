@@ -51,6 +51,8 @@ export function middleware(request: NextRequest) {
     return res;
   }
   // Middleware sets the same cookie the route sets; Next.js sends it once.
+  // The static custom 404 that answers the missing and notFound paths sets
+  // none, so they carry middleware's cookie alone.
   // Coverage: tests/pages-router.test.ts
   if (
     (url.pathname === "/api/set-cookie-dedupe" ||

@@ -532,4 +532,75 @@ describe("prerenderPages and getInitialProps", () => {
     expect(statusOf("/gip")).toMatchObject({ status: "skipped", reason: "ssr" });
     expect(requested).toEqual(["/"]);
   });
+
+  // `next build` collects every page's data before it renders any
+  // (build/utils.ts:1049-1061 and 1117-1123), so the build fails first.
+  it.each(["default", "export"] as const)(
+    "fails the %s build on a page whose built component has getInitialProps beside getStaticProps",
+    async (mode) => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await expect(
+          prerenderWith({
+            files: { "index.tsx": PAGE, "posts/[id].tsx": SSG },
+            buildInfo: {
+              customAppGetInitialProps: false,
+              nonStaticErrorPage: false,
+              pages: {
+                "/": none,
+                "/posts/:id": { ...none, getInitialProps: true, getStaticProps: true },
+              },
+            },
+            mode,
+          }),
+        ).rejects.toThrow(new Error("Failed to collect page data for /posts/[id]"));
+        expect(error).toHaveBeenCalledWith(
+          new Error(
+            "You can not use getInitialProps with getStaticProps. To use SSG, please remove your getInitialProps",
+          ),
+        );
+      } finally {
+        error.mockRestore();
+      }
+    },
+  );
+
+  // build/index.ts:2852-2861. An app whose only page is `/404` asks too.
+  it("fails the build on a pages/404 whose built component has getInitialProps", async () => {
+    await expect(
+      prerenderWith({
+        files: { "404.tsx": PAGE },
+        buildInfo: {
+          customAppGetInitialProps: false,
+          nonStaticErrorPage: false,
+          pages: { "/404": { ...none, getInitialProps: true } },
+        },
+        mode: "default",
+      }),
+    ).rejects.toThrow(
+      new Error(
+        "`pages/404` can not have getInitialProps/getServerSideProps, https://nextjs.org/docs/messages/404-get-initial-props",
+      ),
+    );
+  });
+
+  // export/routes/pages.ts:50-52, with the page as Next.js names it.
+  it("fails a getServerSideProps page in a static export with Next.js's message", async () => {
+    const { requested, statusOf } = await prerenderWith({
+      files: { "index.tsx": PAGE, "posts/[id].tsx": PAGE },
+      buildInfo: {
+        customAppGetInitialProps: false,
+        nonStaticErrorPage: false,
+        pages: { "/": none, "/posts/:id": { ...none, getServerSideProps: true } },
+      },
+      mode: "export",
+    });
+    expect(statusOf("/posts/:id")).toEqual({
+      route: "/posts/:id",
+      status: "error",
+      error:
+        "Error for page /posts/[id]: pages with `getServerSideProps` can not be exported. See more info here: https://nextjs.org/docs/messages/gssp-export",
+    });
+    expect(requested).toEqual(["/"]);
+  });
 });

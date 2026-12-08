@@ -24,6 +24,7 @@ import { flattenPluginOptions } from "../utils/plugin-options.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
 import { cleanBuildOutput, type ProtectedSourceDirs } from "./clean-output.js";
 import { formatCompileDuration } from "./duration-to-string.js";
+import { assertPagesBuildInfoValid } from "./pages-build-validation.js";
 import { PAGES_CLIENT_ASSETS_MODULE } from "./pages-client-assets-module.js";
 import { runWithPreviewBuildCredentials } from "./preview-credentials.js";
 
@@ -339,6 +340,10 @@ type HostPrerender = {
  * build without one loads them now, as Next.js's build loads them in every
  * build. One whose prerender couldn't read them already warned, so it isn't
  * asked again.
+ *
+ * The prerender checked what it read before rendering; what is read here is
+ * checked here, so a build without a prerender fails on the same page errors
+ * `next build` stops on.
  */
 async function resolveBuildPagesBuildInfo(
   context: BuildLifecycleContext,
@@ -348,7 +353,12 @@ async function resolveBuildPagesBuildInfo(
   if (prerenderResult != null) return prerenderResult.pagesBuildInfo;
   if (!context.hasPagesDir) return undefined;
   const { readBuiltPagesBuildInfo } = await import("./run-prerender.js");
-  return readBuiltPagesBuildInfo({ root: context.root, routeRootConfig: buildOutput });
+  const info = await readBuiltPagesBuildInfo({
+    root: context.root,
+    routeRootConfig: buildOutput,
+  });
+  if (info) assertPagesBuildInfoValid(info);
+  return info;
 }
 
 type EnvironmentBuildConfig = { build: { outDir: string } } | undefined;

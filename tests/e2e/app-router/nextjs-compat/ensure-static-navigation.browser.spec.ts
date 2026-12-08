@@ -21,7 +21,8 @@ import {
 // data that made a page partial: vinext only tells that the prerender left
 // part of the page for request time, so every such page gets the generic
 // "uncached or runtime data" error, in the body's wording, without a location.
-// Dev checks generateStaticParams but doesn't validate the shell yet.
+// Dev validates the shell as Next.js does (server/app-page-dev-shell-validation.ts)
+// and shows the error in vinext's overlay, as a server error.
 
 const UNCACHED_OR_RUNTIME = (route: string) =>
   `Route "${route}": Next.js encountered uncached or runtime data on a route that must be fully static.`;
@@ -183,7 +184,11 @@ test.describe('ensureStatic = "navigation"', () => {
     });
 
     // A client hole without Suspense isn't specific to ensureStatic in
-    // Next.js, which reports it as a blocking prerender.
+    // Next.js, which reports it as a blocking prerender: its build reads the
+    // holes of the page's final client prerender (app-render.tsx:9952-10090,
+    // trackDynamicAccessInStaticRoute with a complete server payload). The
+    // page isn't dynamic there, and vinext's build reads holes only from the
+    // shell of a page that is. Dev reports it (below).
     test.fixme("does not allow `use(io())` without suspense", () => {
       expect(buildError).toMatch(reportLine("/default/blocking-use-io"));
     });
@@ -254,6 +259,49 @@ test.describe('ensureStatic = "navigation"', () => {
         expect(response.status()).toBe(200);
       });
     }
+
+    // The static shell validation after the render, with Next.js's dev
+    // messages: a route that must be static gets the static route's message
+    // for a hole the server left, and a client-only hole outside every
+    // Suspense gets the blocking route's.
+    const shellErrors: Array<[name: string, route: string, message: string]> = [
+      [
+        "does not allow using uncached data despite suspense",
+        "/default/uncached-data",
+        'Route "/default/uncached-data": Next.js encountered uncached data on a route that must be fully static.',
+      ],
+      [
+        "does not allow `use(io())` without suspense",
+        "/default/blocking-use-io",
+        'Route "/default/blocking-use-io": Next.js encountered uncached data during prerendering.',
+      ],
+    ];
+
+    for (const [name, route, message] of shellErrors) {
+      test(`${name} (shell validation)`, async ({ page }) => {
+        await page.goto(`${app.baseUrl}${route}`);
+        const surface = page
+          .getByTestId("vinext-dev-error-overlay")
+          .or(page.getByTestId("vinext-dev-error-indicator"));
+        await expect(surface.first()).toBeVisible({ timeout: 30_000 });
+        if ((await page.getByTestId("vinext-dev-error-overlay").count()) === 0) {
+          await page.getByTestId("vinext-dev-error-indicator").click();
+        }
+        await expect(page.getByTestId("vinext-dev-error-message")).toContainText(message);
+      });
+    }
+
+    test("allows `use(io())` with suspense (shell validation)", async ({ page }) => {
+      await page.goto(`${app.baseUrl}/default/use-io`);
+      await expect(page.locator("main")).toBeVisible();
+      // The validation ends after the response; give an error time to arrive.
+      await page.waitForTimeout(3_000);
+      await expect(
+        page
+          .getByTestId("vinext-dev-error-overlay")
+          .or(page.getByTestId("vinext-dev-error-indicator")),
+      ).toHaveCount(0);
+    });
   });
 });
 

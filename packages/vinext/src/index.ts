@@ -8714,8 +8714,15 @@ export const loadServerActionClient = ${
         // and keeps serving. See socket-error-backstop.ts.
         installSocketErrorBackstop({ runningServer: true });
         // Dev validates a Cache Components page's shell after it renders, as
-        // `next dev` does, and the overlay shows what it finds.
-        installDevShellValidationChannel(server.ws);
+        // `next dev` does, and the overlay shows what it finds. A server
+        // environment that runs apart from this process (workerd) sends its
+        // results over its own HMR channel.
+        installDevShellValidationChannel(
+          server.ws,
+          Object.values(server.environments)
+            .filter((environment) => environment.config.consumer === "server")
+            .map((environment) => environment.hot),
+        );
         // Dependency lists from a previous server may have been resolved with
         // other config, such as next.config aliases.
         devPagesModuleDependencyStores.clear();
