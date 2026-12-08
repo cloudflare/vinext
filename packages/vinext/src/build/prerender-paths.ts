@@ -23,11 +23,17 @@ import {
   getAppRouteRenderEntryPath,
   classifyAppRoute,
   classifyAppRouteHandler,
-  classifyPagesRoute,
+  classifyPagesRouteFromBuild,
   extractExportConstString,
+  type PagesRouteClassification,
   extractMiddlewareMatcherConfig,
 } from "./report.js";
 import { classifyAppPageRouteStaticEligibility } from "./app-page-static-eligibility.js";
+import {
+  parsePagesBuildInfo,
+  type PagesBuildInfo,
+  type PagesPageExports,
+} from "../server/pages-build-info.js";
 import {
   buildUrlFromParams,
   localizePagesPath,
@@ -45,6 +51,7 @@ import { findDir } from "../utils/project.js";
 import { BLOCKED_PAGES, PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_SECRET_HEADER,
 } from "../server/headers.js";
 import { metadataRouteLinkSearch, scanMetadataFiles } from "../server/metadata-routes.js";
@@ -226,6 +233,12 @@ type PrerenderPathDiscoveryOptions = {
   isResponsePolicyHeader?: CdnCacheAdapterCapabilities["isResponsePolicyHeader"];
   /** Include canonical RSC identities without claiming support for arbitrary Vary fields. */
   includeCanonicalRsc?: boolean;
+  /**
+   * The built page modules' exports the prerender phase read, which classify
+   * pages as Next.js's `isPageStatic` does. Without it, they are read from the
+   * discovery server, or each page's source when there is none.
+   */
+  pagesBuildInfo?: PagesBuildInfo;
   /** Execute dynamic path hooks against an already-uploaded Worker. */
   pathDiscoveryTarget?: {
     baseUrl: string;
@@ -544,6 +557,36 @@ function resolveConfiguredRouteDirs(
   };
 }
 
+/**
+ * The built page modules' exports from the discovery server, retried like
+ * every discovery request while a staged Worker version propagates. Undefined
+ * when it can't answer, so pages are classified from their source.
+ */
+async function fetchDiscoveryPagesBuildInfo(
+  baseUrl: string,
+  secretHeaders: Record<string, string>,
+  retryOptions: PathDiscoveryRetryOptions | undefined,
+): Promise<PagesBuildInfo | undefined> {
+  let problem: string;
+  try {
+    const text = await fetchDiscoveryEndpoint(
+      `${baseUrl}${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH}`,
+      secretHeaders,
+      retryOptions,
+    );
+    const info = text === null ? null : parsePagesBuildInfo(JSON.parse(text));
+    if (info) return info;
+    problem = "answered with something other than the build info";
+  } catch (error) {
+    problem = `failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  console.warn(
+    `[vinext] Warning: ${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH} ${problem}. ` +
+      "Pages are classified from their source instead.",
+  );
+  return undefined;
+}
+
 async function shouldStartPathDiscoveryServer(options: {
   appDir: string | null;
   pagesDir: string | null;
@@ -583,6 +626,8 @@ async function withPrerenderEndpoints<T>(fn: () => Promise<T>): Promise<T> {
 
 async function collectPagesPaths(options: {
   baseUrl: string | null;
+  /** Each page's built exports by route pattern; a missing page reads its source. */
+  builtPages: Readonly<Record<string, PagesPageExports>> | undefined;
   enumerateDynamicPaths: boolean;
   i18n: ResolvedNextConfig["i18n"];
   pagesDir: string;
@@ -618,7 +663,10 @@ async function collectPagesPaths(options: {
       continue;
     }
 
-    const { hasServerSideProps, hasStaticProps, type } = classifyPagesRoute(route.filePath);
+    const { hasServerSideProps, hasStaticProps, type } = classifyPagesRouteFromBuild(
+      route.filePath,
+      options.builtPages?.[route.pattern],
+    );
     if (type === "api") continue;
 
     if (!route.isDynamic) {
@@ -787,6 +835,8 @@ function resolvePagesNoFallbackOwner(options: {
 
 /** @internal */
 export async function resolvePagesWarmRouteMetadata(options: {
+  /** Each page's built exports by route pattern; a missing page reads its source. */
+  builtPages?: Readonly<Record<string, PagesPageExports>>;
   i18n: ResolvedNextConfig["i18n"];
   /** Host warm-up requests go to, whose i18n domain sets the default locale. */
   requestHostname?: string;
@@ -817,7 +867,7 @@ export async function resolvePagesWarmRouteMetadata(options: {
   const pageRoutes = await pagesRouter(options.pagesDir, options.pageExtensions);
   const exhaustedPaths = new Set<string>();
   const localeDependentPaths = new Set<string>();
-  const classifications = new Map<string, ReturnType<typeof classifyPagesRoute>>();
+  const classifications = new Map<string, PagesRouteClassification>();
   const dataPaths: string[] = [];
   const routePatterns: Record<string, PrerenderRoutePattern> = {};
   const dataRoutePatterns: Record<string, PrerenderRoutePattern> = {};
@@ -859,7 +909,10 @@ export async function resolvePagesWarmRouteMetadata(options: {
     }
     let classification = classifications.get(data.match.route.filePath);
     if (!classification) {
-      classification = classifyPagesRoute(data.match.route.filePath);
+      classification = classifyPagesRouteFromBuild(
+        data.match.route.filePath,
+        options.builtPages?.[data.match.route.pattern],
+      );
       classifications.set(data.match.route.filePath, classification);
     }
     const { hasServerSideProps, hasStaticProps } = classification;
@@ -1811,6 +1864,8 @@ export async function discoverPrerenderPathManifest(
   const candidateOnlyPathSet = new Set<string>();
   // Paths each Pages `fallback: false` route lists, from path discovery.
   let pagesNoFallbackListings: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+  let builtPages: Readonly<Record<string, PagesPageExports>> | undefined =
+    options.pagesBuildInfo?.pages;
   const fallbackRoutePatterns: PrerenderRoutePattern[] = [];
   let metadataRoutes = new Map<string, MetadataWarmRoute>();
   await withPrerenderEndpoints(async () => {
@@ -1908,8 +1963,14 @@ export async function discoverPrerenderPathManifest(
       }
 
       if (pagesDir) {
+        if (!builtPages && baseUrl) {
+          builtPages = (
+            await fetchDiscoveryPagesBuildInfo(baseUrl, secretHeaders, pathDiscoveryRetryOptions)
+          )?.pages;
+        }
         const pagesPathResult = await collectPagesPaths({
           baseUrl,
+          builtPages,
           enumerateDynamicPaths: options.candidatePathsOnly !== true,
           i18n: config.i18n,
           pagesDir,
@@ -2005,6 +2066,7 @@ export async function discoverPrerenderPathManifest(
   );
   const pagesWarmMetadata = pagesDir
     ? await resolvePagesWarmRouteMetadata({
+        builtPages,
         i18n: config.i18n,
         pagesDir,
         pageExtensions: config.pageExtensions,

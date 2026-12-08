@@ -441,6 +441,38 @@ describe("makeThenableParams", () => {
     expect(typeof (thrown as Promise<unknown>).then).toBe("function");
   });
 
+  it("records URL data left to a hole, as Next.js's UrlData, only once read", () => {
+    // dynamic-rendering-utils.ts:463-477 (v16.4.6): search params and
+    // fallback params the shell leaves to a hole deopt the static prefetch.
+    const state = createPprFallbackShellState({
+      fallbackParamNames: ["slug"],
+      routePattern: "/:locale/blog/:slug",
+    });
+    runWithPprFallbackShellState(state, () => {
+      const params = makeThenableParams({ locale: "en", slug: "[slug]" });
+      expect(params.locale).toBe("en");
+      expect(state.hasUrlDataAccess).toBe(false);
+      try {
+        Reflect.get(params, "slug");
+      } catch {
+        // The read suspends.
+      }
+    });
+    expect(state.hasUrlDataAccess).toBe(true);
+
+    const searchState = createPprFallbackShellState({
+      fallbackParamNames: [],
+      routePattern: "/search",
+    });
+    runWithPprFallbackShellState(searchState, () => {
+      const searchParams = makeThenableParams({}, undefined, { isSearchParams: true });
+      void searchParams.then(() => {});
+    });
+    expect(searchState.hasUrlDataAccess).toBe(true);
+    state.abortController.abort();
+    searchState.abortController.abort();
+  });
+
   it("never resolves awaited params that hold a fallback param, like Next.js", async () => {
     const observedKeys: string[][] = [];
     const state = createPprFallbackShellState({

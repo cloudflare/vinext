@@ -334,10 +334,11 @@ type HostPrerender = {
 };
 
 /**
- * What the built `_app` and `_error` define, for the build report. The
- * prerender phase read them from the server it rendered with; a build without
- * one loads them now, as Next.js's build loads them in every build. One whose
- * prerender couldn't read them already warned, so it isn't asked again.
+ * What the built page, `_app` and `_error` modules export, for classifying
+ * pages. The prerender phase read them from the server it rendered with; a
+ * build without one loads them now, as Next.js's build loads them in every
+ * build. One whose prerender couldn't read them already warned, so it isn't
+ * asked again.
  */
 async function resolveBuildPagesBuildInfo(
   context: BuildLifecycleContext,
@@ -347,11 +348,7 @@ async function resolveBuildPagesBuildInfo(
   if (prerenderResult != null) return prerenderResult.pagesBuildInfo;
   if (!context.hasPagesDir) return undefined;
   const { readBuiltPagesBuildInfo } = await import("./run-prerender.js");
-  return readBuiltPagesBuildInfo({
-    root: context.root,
-    nextConfig: context.nextConfig,
-    routeRootConfig: buildOutput,
-  });
+  return readBuiltPagesBuildInfo({ root: context.root, routeRootConfig: buildOutput });
 }
 
 type EnvironmentBuildConfig = { build: { outDir: string } } | undefined;
@@ -415,6 +412,7 @@ async function runBuildPrerender(
   await emitPrerenderPathManifest({
     root: context.root,
     nextConfig: context.nextConfig,
+    pagesBuildInfo: prerenderResult?.pagesBuildInfo,
     buildIdentity: hasBuildIdentityResponseHeader(context.cacheConfig)
       ? "response-header"
       : undefined,
@@ -493,10 +491,19 @@ async function finalizeBuild(
     );
   }
 
+  // Pages are classified from their built modules before the standalone
+  // output copies them, so every output reports the same classification.
+  const pagesBuildInfo = hostPrerender
+    ? hostPrerender.pagesBuildInfo
+    : await resolveBuildPagesBuildInfo(context, buildOutput, prerenderResult);
+
   // Next.js runs writeStandaloneDirectory after static generation and passes it
   // the collected staticPages, so the standalone tree contains the prerendered
   // output. Emit standalone after the prerender phase so dist/standalone ships
-  // the same artifacts instead of silently dropping them.
+  // the same artifacts instead of silently dropping them. Next.js prints its
+  // route tree after writing it (build/index.ts:4786-4830), so the report
+  // follows here too, and the command that starts the server comes last.
+  let standaloneMessage: string[] | null = null;
   if (context.nextConfig.output === "standalone") {
     const { emitStandaloneOutput } = await import("./standalone.js");
     const { outputFileTracingIncludes, outputFileTracingExcludes } = context.nextConfig;
@@ -525,7 +532,6 @@ async function finalizeBuild(
       outputFileTracing,
     });
     const standaloneDir = path.relative(context.root, standalone.standaloneDir);
-    console.log(`  Generated standalone output in ${standaloneDir}/`);
     const scriptPath = path.join(standaloneDir, "server.js");
     // node would read a leading "-" as an option.
     const serverScript = scriptPath.startsWith("-") ? `./${scriptPath}` : scriptPath;
@@ -533,13 +539,12 @@ async function finalizeBuild(
     const serverArg = /^[\w@%+=:,./-]+$/.test(serverScript)
       ? serverScript
       : `'${serverScript.replaceAll("'", "'\\''")}'`;
-    console.log(`  Start it with: node ${serverArg}\n`);
-    return;
+    standaloneMessage = [
+      `  Generated standalone output in ${standaloneDir}/`,
+      `  Start it with: node ${serverArg}\n`,
+    ];
   }
 
-  const pagesBuildInfo = hostPrerender
-    ? hostPrerender.pagesBuildInfo
-    : await resolveBuildPagesBuildInfo(context, buildOutput, prerenderResult);
   const { printBuildReport } = await import("./report.js");
   await printBuildReport({
     root: context.root,
@@ -552,7 +557,12 @@ async function finalizeBuild(
       context.traceRootEntries?.some((entry) => entry === "middleware" || entry === "proxy") ??
       false,
   });
-  console.log("\n  Build complete.\n");
+  if (standaloneMessage === null) {
+    console.log("\n  Build complete.\n");
+    return;
+  }
+  console.log();
+  for (const line of standaloneMessage) console.log(line);
 }
 
 export function createBuildLifecyclePlugins(options: {

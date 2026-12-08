@@ -25,7 +25,6 @@ import type { PagesBuildInfo } from "../server/pages-build-info.js";
 import { VINEXT_PRERENDER_SECRET_HEADER } from "../server/headers.js";
 import {
   fetchPagesBuildInfo,
-  hasCustomAppOrErrorPage,
   prerenderApp,
   prerenderPages,
   writePrerenderIndex,
@@ -36,7 +35,6 @@ import { pagesRouter, apiRouter } from "../routing/pages-router.js";
 import { appRouter } from "../routing/app-router.js";
 import { scanMetadataFiles } from "../server/metadata-routes.js";
 import { findDir } from "../utils/project.js";
-import { createValidFileMatcher } from "../routing/file-matcher.js";
 import { loadMdxEsmReader, pageExtensionsIncludeMdx } from "../utils/mdx-scan.js";
 import { injectPregeneratedConcretePaths } from "./inject-pregenerated-paths.js";
 import { rememberCurrentServerEntryImportMtime } from "../server/prod-server.js";
@@ -582,32 +580,26 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
 }
 
 /**
- * What the built `_app` and `_error` define, for a build whose prerender
- * phase didn't run. Next.js loads both modules in every build
- * (build/index.ts:2377-2387, 2422-2429), so this starts the same local server
- * the prerender phase uses, asks it, and closes it. Without a custom `_app`
- * or `_error` the answer is known and no server starts.
+ * What the built page, `_app` and `_error` modules export, for a build whose
+ * prerender phase didn't run. Next.js loads every page in every build to
+ * classify it (build/utils.ts:1039-1104 `isPageStatic`; build/index.ts:
+ * 2377-2387, 2422-2429 for `_app` and `_error`), so this starts the same local
+ * server the prerender phase uses, asks it once, and closes it.
  *
- * Undefined when the server can't load the bundle or answer; the build report
- * then reads the source, since a report alone shouldn't fail a build the
- * bundle of which already exists.
+ * Undefined when the server can't load the bundle or answer; the build then
+ * classifies pages from their source, since classifying them alone shouldn't
+ * fail a build whose bundle already exists.
  */
 export async function readBuiltPagesBuildInfo(
   options: Pick<
     RunPrerenderOptions,
-    "root" | "nextConfig" | "pagesBundlePath" | "rscBundlePath" | "routeRootConfig"
+    "root" | "pagesBundlePath" | "rscBundlePath" | "routeRootConfig"
   >,
 ): Promise<PagesBuildInfo | undefined> {
   const { root } = options;
   const pagesDir = findDir(root, "pages", "src/pages");
   if (!pagesDir) return undefined;
   const appDir = findDir(root, "app", "src/app");
-  const config =
-    options.nextConfig ??
-    (await resolveNextConfig(await loadNextConfig(root, PHASE_PRODUCTION_BUILD), root));
-  if (!hasCustomAppOrErrorPage(pagesDir, createValidFileMatcher(config.pageExtensions))) {
-    return { customAppGetInitialProps: false, nonStaticErrorPage: false };
-  }
 
   const { buildOutDir, rscBundlePath, pagesBundlePath, clientDir, serverDir } =
     resolvePrerenderBundles(options);
@@ -636,9 +628,9 @@ export async function readBuiltPagesBuildInfo(
     );
   } catch (error) {
     console.warn(
-      `[vinext] Warning: couldn't load the built _app and _error for the build report (${
+      `[vinext] Warning: couldn't load the built Pages Router modules to classify pages (${
         error instanceof Error ? error.message : String(error)
-      }). Reading getInitialProps from their source instead.`,
+      }). Classifying them from their source instead.`,
     );
     return undefined;
   } finally {

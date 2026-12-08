@@ -741,6 +741,19 @@ export function appIsrAppShellRscKey(
   return buildCacheKey(prefix, pathname, "rsc");
 }
 
+/**
+ * A Partial Prefetching page's static prefetch (through its `prefetch` stage),
+ * stored beside its static shell for the static attempt of a prefetch past the
+ * App Shell (Next.js's `ShouldAttemptStaticPrefetch`).
+ */
+export function appIsrPrefetchShellRscKey(
+  pathname: string,
+  buildId = process.env.__VINEXT_BUILD_ID,
+): string {
+  const prefix = buildId ? `app-prefetch-shell:v1:${buildId}` : "app-prefetch-shell:v1";
+  return buildCacheKey(prefix, pathname, "rsc");
+}
+
 export function appIsrHtmlKey(pathname: string): string {
   return appIsrCacheKey(pathname, "html");
 }

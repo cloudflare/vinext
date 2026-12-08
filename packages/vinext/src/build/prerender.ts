@@ -31,7 +31,11 @@ import {
   staticPathsFromJson,
 } from "../server/prerender-static-params-json.js";
 import { BLOCKED_PAGES } from "vinext/shims/constants";
-import { classifyPagesRoute, classifyAppRoute, getAppRouteRenderEntryPath } from "./report.js";
+import {
+  classifyAppRoute,
+  classifyPagesRouteFromBuild,
+  getAppRouteRenderEntryPath,
+} from "./report.js";
 import {
   isAppPageRouteAllowedToBlock,
   isAppPageRouteEnsureStaticNavigation,
@@ -54,11 +58,7 @@ import {
 import { NoOpCacheHandler, setCacheHandler, getCacheHandler } from "vinext/shims/cache-handler";
 import { _consumeRequestScopedCacheLife } from "vinext/shims/cache-request-state";
 import { runWithHeadersContext, headersContextFromRequest } from "vinext/shims/headers";
-import {
-  createValidFileMatcher,
-  findRouteFileWithExts,
-  type ValidFileMatcher,
-} from "../routing/file-matcher.js";
+import { createValidFileMatcher, findRouteFileWithExts } from "../routing/file-matcher.js";
 import {
   interceptionMarkerPatternParam,
   normalizeStaticPathname,
@@ -88,6 +88,7 @@ import {
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
 } from "../server/headers.js";
 import {
+  PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_PREFETCH,
   PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL,
   withUniformPrefetchHints,
   type TreePrefetch,
@@ -263,17 +264,9 @@ function parsePrerenderEndpointError(text: string): string {
   return text || "Unknown prerender endpoint error";
 }
 
-/** The Pages Router has a custom `_app` or `_error` page file. */
-export function hasCustomAppOrErrorPage(pagesDir: string, fileMatcher: ValidFileMatcher): boolean {
-  return (
-    findRouteFileWithExts(pagesDir, "_app", fileMatcher) !== null ||
-    findRouteFileWithExts(pagesDir, "_error", fileMatcher) !== null
-  );
-}
-
 /**
  * The Pages server's answer at VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH, or
- * undefined when it has none, so the build report reads the source instead.
+ * undefined when it has none, so pages are classified from their source.
  */
 export async function fetchPagesBuildInfo(
   baseUrl: string,
@@ -289,17 +282,19 @@ export async function fetchPagesBuildInfo(
       if (info) return info;
       problem = "answered with something other than the build info";
     } else {
-      // A 500 carries the error the _app or _error module threw as it loaded;
-      // a 403 or 404, a stale secret or a server without the endpoint.
+      // A 500 carries the error a page, _app or _error module threw as it
+      // loaded; a 403 or 404, a stale secret or a server without the endpoint.
       problem = `returned ${res.status}${res.status === 500 && text ? `: ${text}` : ""}`;
     }
   } catch (error) {
     problem = `failed: ${error instanceof Error ? error.message : String(error)}`;
   }
-  // The report alone depends on it, so it doesn't fail the build.
+  // A module that fails to load fails its page's render too, with its own
+  // error; the source still classifies the rest, so this alone doesn't fail
+  // the build.
   console.warn(
     `[vinext] Warning: ${endpoint} ${problem}. ` +
-      "The build report reads getInitialProps from the _app and _error source instead.",
+      "Pages are classified from their source instead.",
   );
   return undefined;
 }
@@ -312,8 +307,8 @@ export type PrerenderResult = {
   /** Additional generated files that are not represented as route entries. */
   outputFiles?: string[];
   /**
-   * What the built `_app` and `_error` define, read by the Pages server from
-   * the modules it loaded. Absent when the Pages server couldn't answer.
+   * What the built page, `_app` and `_error` modules export, read by the
+   * Pages server from the modules it loaded. Absent when it couldn't answer.
    */
   pagesBuildInfo?: PagesBuildInfo;
 };
@@ -1118,7 +1113,8 @@ export function localizePagesPath(
  *
  * Rendering is done via HTTP through a locally-spawned production server.
  * Works for both plain Node and Cloudflare Workers builds.
- * Route classification uses static file analysis (classifyPagesRoute);
+ * Routes are classified by the exports of the modules that server loaded
+ * (classifyPagesRouteFromBuild), or their source when it can't answer;
  * getStaticPaths is fetched via a dedicated
  * `/__vinext/prerender/pages-static-paths?pattern=…` endpoint on the server.
  *
@@ -1215,14 +1211,11 @@ export async function prerenderPages({
       ? { [VINEXT_PRERENDER_SECRET_HEADER]: prerenderSecret }
       : {};
 
-    // Next.js reads getInitialProps off the loaded `_app` and `_error`
-    // modules, not their source, so one re-exported through a path alias, a
-    // package or a HOC counts. The Pages server loaded the built modules, so
-    // ask it; without either custom file, next/app and next/error serve them
-    // and the answer is known.
-    const pagesBuildInfo = hasCustomAppOrErrorPage(pagesDir, fileMatcher)
-      ? await fetchPagesBuildInfo(baseUrl, secretHeaders)
-      : { customAppGetInitialProps: false, nonStaticErrorPage: false };
+    // Next.js classifies pages by the exports of the loaded page, `_app` and
+    // `_error` modules, not their source (build/utils.ts isPageStatic), so one
+    // re-exported through a path alias, a package or a wrapper counts. The
+    // Pages server loaded the built modules, so ask it, once for every page.
+    const pagesBuildInfo = await fetchPagesBuildInfo(baseUrl, secretHeaders);
 
     // Next.js allows `paths` to be either a list of strings or a list of
     // { params, locale? } objects. The `StaticPathsEntry` type and the
@@ -1337,11 +1330,7 @@ export async function prerenderPages({
         type,
         revalidate: classifiedRevalidate,
         hasStaticProps = false,
-      } = classifyPagesRoute(route.filePath);
-
-      // Route type detection uses static file analysis (classifyPagesRoute).
-      // Rendering is always done via HTTP through a local prod server, so we
-      // don't have direct access to module exports at prerender time.
+      } = classifyPagesRouteFromBuild(route.filePath, pagesBuildInfo?.pages[route.pattern]);
       const effectiveType = type;
 
       if (effectiveType === "ssr") {
@@ -3131,6 +3120,13 @@ export async function prerenderApp({
             PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL,
           );
         }
+        // And ShouldAttemptStaticPrefetch, which only a static shell has.
+        if (prefetchHints && segmentResult?.shouldAttemptStaticPrefetch) {
+          prefetchHints = withUniformPrefetchHints(
+            prefetchHints,
+            PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_PREFETCH,
+          );
+        }
 
         if (isDynamicRender) {
           const postponedShell = await renderPostponedShell();
@@ -3381,6 +3377,7 @@ type PrerenderSegmentDataResponse =
       cacheControl: { revalidate: number | false; expire?: number; stale?: number };
       tags?: string[];
       shouldAttemptStaticShell: boolean;
+      shouldAttemptStaticPrefetch: boolean;
     }
   | { entry: "rsc"; segmentData: Record<string, string> };
 
@@ -3421,6 +3418,7 @@ function parsePrerenderSegmentDataResponse(value: unknown): PrerenderSegmentData
         ? { tags: value.tags.filter((tag): tag is string => typeof tag === "string") }
         : {}),
       shouldAttemptStaticShell: value.shouldAttemptStaticShell === true,
+      shouldAttemptStaticPrefetch: value.shouldAttemptStaticPrefetch === true,
     };
   }
   throw new Error("unexpected segment data response");
@@ -3453,7 +3451,11 @@ async function writePrerenderSegmentData(options: {
   outDir: string;
   /** Export output is served as files under the basePath, and has no static shell entry. */
   exportBasePath: string | null;
-}): Promise<{ segments?: PrerenderManifestSegments; shouldAttemptStaticShell: boolean }> {
+}): Promise<{
+  segments?: PrerenderManifestSegments;
+  shouldAttemptStaticShell: boolean;
+  shouldAttemptStaticPrefetch?: boolean;
+}> {
   if (!options.cacheComponents && options.rscData === null) {
     return { shouldAttemptStaticShell: false };
   }
@@ -3502,6 +3504,10 @@ async function writePrerenderSegmentData(options: {
     }
   }
   const shouldAttemptStaticShell = data.entry === "static-shell" && data.shouldAttemptStaticShell;
+  // Like Next.js, a static prefetch needs a static shell: session data that
+  // deopts the shell deopts the prefetch (collect-segment-data.tsx:413-424).
+  const shouldAttemptStaticPrefetch =
+    shouldAttemptStaticShell && data.entry === "static-shell" && data.shouldAttemptStaticPrefetch;
   const isExport = options.exportBasePath !== null;
   const basePath = options.exportBasePath?.replace(/^\/+|\/+$/g, "") ?? "";
   const prefix = basePath === "" ? "" : `${basePath}/`;
@@ -3527,7 +3533,7 @@ async function writePrerenderSegmentData(options: {
     console.warn(
       `[vinext] prerenderApp: segment prefetch data for ${options.urlPath} left out: ${JSON.stringify(tooLong[0])} has a part longer than ${MAX_FILE_NAME_BYTES} bytes.`,
     );
-    return { shouldAttemptStaticShell };
+    return { shouldAttemptStaticShell, shouldAttemptStaticPrefetch };
   }
   for (const [relativePath, base64] of files) {
     const fullPath = resolvePrerenderOutputFile(options.outDir, relativePath);
@@ -3535,7 +3541,7 @@ async function writePrerenderSegmentData(options: {
     fs.writeFileSync(fullPath, Buffer.from(base64, "base64"));
   }
   // Nothing seeds an export, so it lists no segments.
-  if (isExport) return { shouldAttemptStaticShell };
+  if (isExport) return { shouldAttemptStaticShell, shouldAttemptStaticPrefetch };
   if (data.entry === "rsc") {
     return { segments: { entry: "rsc", keys }, shouldAttemptStaticShell: false };
   }
@@ -3550,6 +3556,7 @@ async function writePrerenderSegmentData(options: {
       ...(data.value.headers ? { headers: data.value.headers } : {}),
     },
     shouldAttemptStaticShell,
+    shouldAttemptStaticPrefetch,
   };
 }
 

@@ -49,6 +49,14 @@ export const PREFETCH_HINT_SUBTREE_HAS_INSTANT_FALSE = 0b10000000000000;
  * client's App Shell prefetch tries the static request first.
  */
 export const PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL = 0b100000000000000;
+/**
+ * Next.js's `PrefetchHint.ShouldAttemptStaticPrefetch`
+ * (shared/lib/app-router-types.ts:295): the build's prerender of a Partial
+ * Prefetching route read no session data and left no URL data to a hole
+ * through its prefetch stage, so a prefetch past the App Shell tries the
+ * static request first. Set only with ShouldAttemptStaticShell.
+ */
+export const PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_PREFETCH = 0b1000000000000000;
 
 const PAGE_SEGMENT = "__PAGE__";
 const SLOT_SEGMENT = "(__SLOT__)";

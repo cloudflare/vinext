@@ -2603,6 +2603,66 @@ describe("app page dispatch", () => {
         expect(seen.sort()).toEqual(["navigation", "prefetch"]);
         expect(isrSetFallbackShell).not.toHaveBeenCalled();
       });
+
+      // Next.js's speculative static attempt (segment-cache/scheduler.ts:
+      // 2300-2334): a prefetch past the App Shell sent as a static request
+      // (`Next-Router-Prefetch: 1`) gets the static prefetch of its stage.
+      it("answers a static attempt at the prefetch stage with its stored static prefetch", async () => {
+        const seen: string[] = [];
+        const request = new Request("https://example.test/posts", {
+          headers: { "next-router-prefetch": "1", "next-router-segment-prefetch": "1" },
+        });
+        const { options, isrSetFallbackShell, stored } = createStaticShellOptions({
+          buildPageElement: stagedPage(seen),
+          renderMode: APP_RSC_RENDER_MODE_PREFETCH_PARTIAL,
+          request,
+        });
+
+        const response = await runWithRequestContext(createRequestContext(), () =>
+          dispatchAppPage(options),
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers.get("x-vinext-static-shell")).not.toBeNull();
+        expect(response.headers.get("x-vinext-needs-runtime-request")).toBeNull();
+        // It stops before navigation(), and is stored for the next attempt.
+        expect(seen).toEqual(["prefetch"]);
+        expect(isrSetFallbackShell.mock.calls[0]?.[0]).toContain("app-prefetch-shell");
+        expect(stored.size).toBe(1);
+      });
+
+      // Like Next.js's `needsRuntimeRequest` (dynamic-rendering-utils.ts:
+      // 401-477): session data counts at every stage, URL data only past the
+      // App Shell.
+      it.each([
+        ["session data at the prefetch stage", APP_RSC_RENDER_MODE_PREFETCH_PARTIAL, "session", "1"],
+        ["URL data at the prefetch stage", APP_RSC_RENDER_MODE_PREFETCH_PARTIAL, "url", "1"],
+        ["URL data in the App Shell", APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL, "url", null],
+      ] as const)(
+        "reports whether a static response with %s needs a runtime request",
+        async (_name, renderMode, kind, expected) => {
+          const request = new Request("https://example.test/posts", {
+            headers: { "next-router-prefetch": "1", "next-router-segment-prefetch": "1" },
+          });
+          const { options } = createStaticShellOptions({
+            async buildPageElement() {
+              if (kind === "session") {
+                void createPprFallbackShellRequestDataSuspensePromise("`cookies()`");
+              } else {
+                getPprFallbackShellState()!.hasUrlDataAccess = true;
+                void createPprFallbackShellSuspensePromise("`searchParams`");
+              }
+              return React.createElement("main", null, "page");
+            },
+            renderMode,
+            request,
+          });
+
+          const response = await runWithRequestContext(createRequestContext(), () =>
+            dispatchAppPage(options),
+          );
+          expect(response.headers.get("x-vinext-needs-runtime-request")).toBe(expected);
+        },
+      );
     });
   });
 

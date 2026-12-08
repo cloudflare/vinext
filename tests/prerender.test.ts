@@ -4442,6 +4442,47 @@ describe("prerenderApp — per-segment prefetch output", () => {
         result.cleanup();
       }
     });
+
+    // collect-segment-data.tsx:413-424: ShouldAttemptStaticPrefetch is stamped
+    // the same way, and only with a static shell.
+    it("adds ShouldAttemptStaticPrefetch on every node when the answer reports both", async () => {
+      const result = await prerenderWithSegments({
+        cacheComponents: true,
+        segmentStatus: 200,
+        segmentBody: { ...shellAnswer(true), shouldAttemptStaticPrefetch: true },
+        hintTree: HINT_TREE,
+      });
+      try {
+        const {
+          PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_PREFETCH: prefetchBit,
+          PREFETCH_HINT_SHOULD_ATTEMPT_STATIC_SHELL: shellBit,
+        } = await import("../packages/vinext/src/server/app-route-tree-prefetch.js");
+        expect(prefetchBit).toBe(0b1000000000000000);
+        expect(result.route).toMatchObject({
+          status: "rendered",
+          prefetchHints: {
+            prefetchHints: 64 | shellBit | prefetchBit,
+            slots: { children: { prefetchHints: shellBit | prefetchBit, slots: null } },
+          },
+        });
+      } finally {
+        result.cleanup();
+      }
+    });
+
+    it("leaves ShouldAttemptStaticPrefetch off without a static shell", async () => {
+      const result = await prerenderWithSegments({
+        cacheComponents: true,
+        segmentStatus: 200,
+        segmentBody: { ...shellAnswer(false), shouldAttemptStaticPrefetch: true },
+        hintTree: HINT_TREE,
+      });
+      try {
+        expect(result.route).toMatchObject({ status: "rendered", prefetchHints: HINT_TREE });
+      } finally {
+        result.cleanup();
+      }
+    });
   });
 
   // A server that answers the endpoint with anything but its JSON is broken,

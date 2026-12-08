@@ -11,9 +11,14 @@
  * generateStaticParams, and request-time API use visible in the page or its
  * layouts (see `classifyAppRouteFromSource`).
  *
- * The source classifiers here (`classifyAppRoute`, `classifyPagesRoute`) also
- * decide what the prerender attempts; their `unknown` type is that decision's,
- * never a symbol in the report.
+ * Pages Router pages are classified from the exports of their built modules
+ * (`classifyPagesRouteFromBuild`), as Next.js's `isPageStatic` reads them,
+ * with or without a prerender; their source only when no server could load
+ * them.
+ *
+ * The classifiers here (`classifyAppRoute`, `classifyPagesRouteFromBuild`)
+ * also decide what the prerender attempts; their `unknown` type is that
+ * decision's, never a symbol in the report.
  */
 
 import fs from "node:fs";
@@ -28,7 +33,7 @@ import { patternToNextFormat } from "../routing/route-validation.js";
 import { findDir } from "../utils/project.js";
 import { bold, cyan, green, red, underline, yellow } from "../utils/picocolors.js";
 import type { PrerenderResult, PrerenderRouteResult } from "./prerender.js";
-import type { PagesBuildInfo } from "../server/pages-build-info.js";
+import type { PagesBuildInfo, PagesPageExports } from "../server/pages-build-info.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -737,6 +742,38 @@ export function classifyPagesRoute(filePath: string): {
   return { type: "static" };
 }
 
+export type PagesRouteClassification = ReturnType<typeof classifyPagesRoute>;
+
+/**
+ * Classifies a Pages Router page from the exports its built module has, as
+ * Next.js's `isPageStatic` reads them off the loaded module (build/utils.ts:
+ * 1039-1104), so a page re-exported through a path alias, a package or a
+ * wrapper is classified by what it really exports. Without the built module's
+ * exports (`built` undefined), the source is read instead.
+ *
+ * getStaticProps's revalidate is what it returns, which only a render
+ * learns; the literal its source shows is the estimate a build without a
+ * prerender reports. A page whose getStaticProps returns `revalidate: 0`
+ * stays static here and fails its render, as Next.js's build fails it
+ * (server/render.tsx:998-1003).
+ */
+export function classifyPagesRouteFromBuild(
+  filePath: string,
+  built: PagesPageExports | undefined,
+): PagesRouteClassification {
+  if (!built || toSlash(filePath).includes("/pages/api/")) return classifyPagesRoute(filePath);
+  if (built.getServerSideProps) return { hasServerSideProps: true, type: "ssr" };
+  if (built.getStaticProps) {
+    const code = readSource(filePath);
+    const revalidate = code === null ? null : extractGetStaticPropsRevalidate(code);
+    if (typeof revalidate === "number" && revalidate > 0 && revalidate !== Infinity) {
+      return { hasStaticProps: true, type: "isr", revalidate };
+    }
+    return { hasStaticProps: true, type: "static" };
+  }
+  return { type: "static" };
+}
+
 /**
  * Classifies an App Router route.
  *
@@ -1252,7 +1289,7 @@ function classifyAppRouteFromSource(
  * that `next/app` and `next/error` define, so a component that only inherits
  * theirs has none of its own).
  *
- * For `_app` and `_error` the build reads the built modules instead
+ * The build reads the built page, `_app` and `_error` modules instead
  * (`PagesBuildInfo`); this is its fallback when no server could load them.
  *
  * Read from the source: a static `getInitialProps` on the exported class, an
@@ -1447,15 +1484,18 @@ function classifyPagesReportRoute(
   results: RouteResults | undefined,
   expireTime: number,
   customAppGetInitialProps: boolean,
+  built: PagesPageExports | undefined,
 ): Omit<RouteRow, "page"> {
   const info = emptyPageInfo(false);
   const code = readSource(route.filePath);
-  const classification = classifyPagesRoute(route.filePath);
+  const classification = classifyPagesRouteFromBuild(route.filePath, built);
+  // Next.js reads the runtime from the page's source config, statically
+  // (build/analysis/get-page-static-info.ts), unlike its data exports.
   if (
     classification.type === "api" ||
     classification.type === "ssr" ||
     isEdgeRuntimeSource(code) ||
-    definesOwnGetInitialProps(route.filePath) ||
+    (built ? built.getInitialProps : definesOwnGetInitialProps(route.filePath)) ||
     results?.errored === true
   ) {
     return { info };
@@ -1534,6 +1574,11 @@ export function buildReportRows(options: {
   customAppGetInitialProps?: boolean;
   /** A custom `_error` with its own getInitialProps or getServerSideProps. */
   nonStaticErrorPage?: boolean;
+  /**
+   * Each page's exports read off its built module (`PagesBuildInfo.pages`);
+   * a page missing here is classified from its source.
+   */
+  builtPages?: Readonly<Record<string, PagesPageExports>>;
 }): RouteRow[] {
   const expireTime = options.expireTime ?? DEFAULT_EXPIRE_TIME;
   const grouped = groupPrerenderResults(options.prerenderResult);
@@ -1548,6 +1593,7 @@ export function buildReportRows(options: {
         grouped.get(`pages\0${route.pattern}`),
         expireTime,
         options.customAppGetInitialProps === true,
+        options.builtPages?.[route.pattern],
       ),
     });
   }
@@ -1850,6 +1896,8 @@ function readPagesBuildInfoFromSource(
   const customErrorCode = readSource(customError);
   return {
     customAppGetInitialProps: customApp !== null && definesOwnGetInitialProps(customApp),
+    // No page's exports: each page is classified from its source.
+    pages: {},
     nonStaticErrorPage:
       customError !== null &&
       (definesOwnGetInitialProps(customError) ||
@@ -1906,10 +1954,10 @@ export async function printBuildReport(options: {
         .find((filePath) => fs.existsSync(filePath)) ?? null;
     const customApp = specialPage("_app");
     const customError = specialPage("_error");
-    // Next.js reads these off the built `_app` and `_error` modules, which a
-    // local Pages server loaded and answered with. Only when it couldn't is
-    // the source read instead.
-    const { customAppGetInitialProps, nonStaticErrorPage } =
+    // Next.js reads these off the built page, `_app` and `_error` modules,
+    // which a local Pages server loaded and answered with. Only when it
+    // couldn't is the source read instead.
+    const { customAppGetInitialProps, nonStaticErrorPage, pages } =
       options.pagesBuildInfo ??
       options.prerenderResult?.pagesBuildInfo ??
       readPagesBuildInfoFromSource(customApp, customError);
@@ -1934,6 +1982,7 @@ export async function printBuildReport(options: {
       listsPages404: !appDir,
       customAppGetInitialProps,
       nonStaticErrorPage,
+      builtPages: pages,
     });
   }
 

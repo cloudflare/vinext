@@ -754,13 +754,15 @@ export function getRuntimePageDataKind(url, request, excludedPatterns) {
   return __getRuntimePagesDataKind(match.route.module, AppComponent);
 }
 
-// What Next.js's build reads off the loaded _app and _error modules
-// (build/utils.ts hasCustomGetInitialProps), for the build report.
+// What Next.js's build reads off the loaded page, _app and _error modules
+// (build/utils.ts isPageStatic and hasCustomGetInitialProps), so the build
+// classifies pages from these modules rather than their source.
 export async function __pagesBuildInfo() {
   await __ensureInstrumentation();
   return __resolvePagesBuildInfo({
     appComponent: AppComponent ?? null,
     customErrorModule: ${errorFilePath !== null ? "ErrorPageModule" : "null"},
+    pageRoutes,
   });
 }
 

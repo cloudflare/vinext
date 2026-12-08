@@ -340,6 +340,8 @@ function createThenableParams<T extends Record<string, unknown>>(
       return fallbackShellPromise;
     }
     fallbackShellPromiseController = fallbackShellState.abortController;
+    // URL data the shell leaves to a hole (Next.js's `UrlData`).
+    fallbackShellState.hasUrlDataAccess = true;
     fallbackShellPromise = createPprFallbackShellSuspensePromiseForState<T>(
       fallbackShellState,
       isShellSearchParams ? "`searchParams`" : "`params`",

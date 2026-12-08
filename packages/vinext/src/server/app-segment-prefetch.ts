@@ -17,6 +17,7 @@ import type { AppPageDispatchRoute, DispatchAppPageOptions } from "./app-page-di
 import {
   readAppPageStaticShellForSegments,
   renderAppPageStaticShellEntry,
+  shouldAttemptAppPageStaticPrefetch,
   shouldAttemptAppPageStaticShell,
 } from "./app-page-static-shell-prefetch.js";
 import { bytesToBase64 } from "./app-rsc-embedded-chunks.js";
@@ -406,9 +407,10 @@ const PRERENDER_JSON_HEADERS = {
  * the page. A 404 when the page has no shell, or a shell that couldn't be
  * split, which the first request then produces.
  *
- * `shouldAttemptStaticShell` is the route's `ShouldAttemptStaticShell` prefetch
- * hint (server/app-route-tree-prefetch.ts), which the build sets on every node
- * of the route's precomputed tree, as Next.js's collectPrefetchHints does.
+ * `shouldAttemptStaticShell` and `shouldAttemptStaticPrefetch` are the route's
+ * `ShouldAttemptStaticShell` and `ShouldAttemptStaticPrefetch` prefetch hints
+ * (server/app-route-tree-prefetch.ts), which the build sets on every node of
+ * the route's precomputed tree, as Next.js's collectPrefetchHints does.
  */
 export async function servePrerenderStaticShellSegmentData<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
@@ -437,6 +439,13 @@ export async function servePrerenderStaticShellSegmentData<TRoute extends AppPag
         console.error("[vinext] App Shell attempt render error:", error);
         return false;
       }),
+      shouldAttemptStaticPrefetch: await shouldAttemptAppPageStaticPrefetch(options).catch(
+        (error) => {
+          // The hint is left off: the client then prefetches at runtime.
+          console.error("[vinext] static prefetch attempt render error:", error);
+          return false;
+        },
+      ),
     }),
     { headers: PRERENDER_JSON_HEADERS },
   );

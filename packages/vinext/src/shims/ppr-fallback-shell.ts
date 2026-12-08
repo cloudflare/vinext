@@ -28,6 +28,14 @@ export type PprFallbackShellState = {
    * this render did.
    */
   hasRuntimeDataAccess: boolean;
+  /**
+   * Whether the render left a hole for URL data (`searchParams`, a fallback
+   * param), as Next.js's `PrerenderDataKind.UrlData`
+   * (dynamic-rendering-utils.ts:463-477, v16.4.6). It deopts a static prefetch
+   * past the shell (`ShouldAttemptStaticPrefetch`) and makes its static
+   * response ask for a runtime request; the App Shell never reads URL data.
+   */
+  hasUrlDataAccess: boolean;
   isFinalRenderStarted: boolean;
   isAbortScheduled: boolean;
   /**
@@ -252,6 +260,7 @@ export function createPprFallbackShellState(
     hasDynamicBoundary: false,
     hasPlaceholderParamCache: false,
     hasRuntimeDataAccess: false,
+    hasUrlDataAccess: false,
     isFinalRenderStarted: false,
     isAbortScheduled: false,
     isRuntimePrefetch: options.isRuntimePrefetch === true,
@@ -574,6 +583,7 @@ export function preparePprFallbackShellFinalRender(state: PprFallbackShellState)
   state.hasDynamicBoundary = false;
   state.hasPlaceholderParamCache = false;
   state.hasRuntimeDataAccess = false;
+  state.hasUrlDataAccess = false;
   state.isFinalRenderStarted = false;
   state.isAbortScheduled = false;
   state.pendingCacheTasks = 0;

@@ -26,6 +26,7 @@ import type { AppRouteTreePrefetchRoute } from "./app-route-tree-prefetch.js";
 import { isUnknownRecord } from "../utils/record.js";
 import {
   appIsrAppShellRscKey,
+  appIsrPrefetchShellRscKey,
   appIsrStaticShellRscKey,
   coalesceFallbackShellProduction,
   isrCacheControl,
@@ -320,6 +321,26 @@ export async function shouldAttemptAppPageStaticShell<TRoute extends AppPageDisp
 }
 
 /**
+ * Whether a static attempt of the page's prefetch stage holds without a
+ * runtime request, Next.js's `PrefetchHint.ShouldAttemptStaticPrefetch`
+ * (collect-segment-data.tsx:418-424, v16.4.6): its prerender read no session
+ * data and left no URL data (search params, a fallback param) to a hole
+ * through the `prefetch` stage (dynamic-rendering-utils.ts:401-477). vinext
+ * renders that stage on its own for it.
+ */
+export async function shouldAttemptAppPageStaticPrefetch<TRoute extends AppPageDispatchRoute>(
+  options: DispatchAppPageOptions<TRoute>,
+): Promise<boolean> {
+  const { hasRuntimeDataAccess, hasUrlDataAccess, response } = await renderAppPageStaticShell(
+    options,
+    false,
+    "prefetch",
+  );
+  await response.body?.cancel();
+  return response.status === 200 && !hasRuntimeDataAccess && !hasUrlDataAccess;
+}
+
+/**
  * Render a page's static shell and, with a key, store it, as the build would
  * have. Returns the shell, or null when the page has none.
  */
@@ -368,7 +389,8 @@ async function produceStaticShellEntry<TRoute extends AppPageDispatchRoute>(
 export async function serveAppPageStaticShellPrefetch<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   isDraftMode: boolean,
-  prefetchStage?: "shell",
+  /** The App Shell, or a static prefetch through the `prefetch` stage. */
+  prefetchStage?: "shell" | "prefetch",
 ): Promise<Response | null> {
   if (!canServeStaticShell(options, isDraftMode)) return null;
   if (options.mountedSlotsHeader || options.regeneratesDataEntry === true) {
@@ -400,7 +422,7 @@ export async function serveAppPageStaticShellPrefetch<TRoute extends AppPageDisp
  */
 async function readOrProduceStaticShell<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
-  prefetchStage?: "shell",
+  prefetchStage?: "shell" | "prefetch",
 ): Promise<CachedAppPageValue | null> {
   return (await readOrProduceStaticShellEntry(options, prefetchStage))?.value ?? null;
 }
@@ -424,11 +446,15 @@ export type AppPageStaticShellRead = {
 
 async function readOrProduceStaticShellEntry<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
-  prefetchStage?: "shell",
+  prefetchStage?: "shell" | "prefetch",
 ): Promise<AppPageStaticShellRead | null> {
   const pathname = options.cachePathname ?? options.cleanPathname;
   const key =
-    prefetchStage === "shell" ? appIsrAppShellRscKey(pathname) : appIsrStaticShellRscKey(pathname);
+    prefetchStage === "shell"
+      ? appIsrAppShellRscKey(pathname)
+      : prefetchStage === "prefetch"
+        ? appIsrPrefetchShellRscKey(pathname)
+        : appIsrStaticShellRscKey(pathname);
   const produce = () => produceStaticShellEntry(options, key, false, prefetchStage);
   const produced = (entry: AppPageStaticShellEntry | null): AppPageStaticShellRead | null =>
     entry && { cacheControl: entry.cacheControl, cacheState: "MISS", value: entry.value };

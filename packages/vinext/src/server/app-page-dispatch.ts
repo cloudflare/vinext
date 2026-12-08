@@ -1297,6 +1297,24 @@ async function dispatchMatchedAppPage<TRoute extends AppPageDispatchRoute>(
       serveAppPageStaticShellPrefetch,
     } = await loadAppPageStaticShellPrefetch();
     const isDraftMode = isDraftModeRequest(options.request, options.draftModeSecret);
+    // A static attempt at a stage past the shell (`Next-Router-Prefetch: 1`,
+    // sent when the route tree's ShouldAttemptStaticPrefetch is set) gets the
+    // build's static prefetch of that stage, as Next.js answers a static
+    // request from its prerender (segment-cache/scheduler.ts:2300-2334). Its
+    // `X-Vinext-Needs-Runtime-Request` tells the client when a runtime request
+    // returns more. A route that prefetches at runtime has no static one.
+    if (
+      (prefetchStage === "prefetch" || prefetchStage === "navigation") &&
+      options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&
+      !prefetchesAtRuntime(options.route)
+    ) {
+      const staticPrefetchResponse = await serveAppPageStaticShellPrefetch(
+        options,
+        isDraftMode,
+        prefetchStage === "prefetch" ? "prefetch" : undefined,
+      );
+      if (staticPrefetchResponse) return staticPrefetchResponse;
+    }
     // Like Next.js with Partial Prefetching, a prefetch past the shell stage
     // renders for the request: it holds the page's cached content, private
     // caches included, and leaves its dynamic data out.
@@ -1874,6 +1892,12 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
    * leaves a hole in an App Shell: Next.js's `runtimeDataAccessed`.
    */
   hasRuntimeDataAccess: boolean;
+  /**
+   * The render left URL data (search params, a fallback param) to a hole,
+   * Next.js's `PrerenderDataKind.UrlData`, which deopts a static prefetch
+   * past the shell.
+   */
+  hasUrlDataAccess: boolean;
   isPartial: boolean;
   response: Response;
   /** The params each element read (server/app-segment-data.ts). */
@@ -1952,6 +1976,7 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
   };
   let isPartial = false;
   let hasRuntimeDataAccess = false;
+  let hasUrlDataAccess = false;
   let elementVaryParams: AppPageElementVaryParams | null = null;
   const response = await runAppPageRevalidationContext(
     {
@@ -1981,6 +2006,7 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
             const shellState = pprRuntime.getState();
             isPartial = shellState?.hasDynamicBoundary === true;
             hasRuntimeDataAccess = shellState?.hasRuntimeDataAccess === true;
+            hasUrlDataAccess = shellState?.hasUrlDataAccess === true;
             if (shellState?.varyParamsByElement && shellState.unattributedVaryParams) {
               // Closed params decide whether the route exists, so every
               // segment varies on them, as the whole shell does.
@@ -1992,14 +2018,16 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
               };
             }
             const headers = new Headers(response.headers);
-            // Like Next.js's `needsRuntimeRequest`, an App Shell that left a
-            // hole for request data tells the client a runtime shell request
-            // returns more. Other stages of a Partial Prefetching route
-            // already render for the request.
+            // Like Next.js's `needsRuntimeRequest`, a static response that
+            // left a hole for data a runtime request renders tells the client
+            // to send one. Session data (cookies, headers, a private cache)
+            // counts at every stage; URL data (search params, a fallback
+            // param) only past the App Shell, which never reads it
+            // (dynamic-rendering-utils.ts:401-477, v16.4.6).
             if (
-              prefetchStage === "shell" &&
               !isRuntimePrefetch &&
-              pprRuntime.getState()?.hasRuntimeDataAccess === true
+              (shellState?.hasRuntimeDataAccess === true ||
+                (prefetchStage !== "shell" && shellState?.hasUrlDataAccess === true))
             ) {
               headers.set(VINEXT_NEEDS_RUNTIME_REQUEST_HEADER, "1");
             }
@@ -2028,7 +2056,13 @@ export async function renderAppPageStaticShell<TRoute extends AppPageDispatchRou
         },
       ),
   );
-  return { hasRuntimeDataAccess, isPartial, response, varyParams: elementVaryParams };
+  return {
+    hasRuntimeDataAccess,
+    hasUrlDataAccess,
+    isPartial,
+    response,
+    varyParams: elementVaryParams,
+  };
 }
 
 /**
