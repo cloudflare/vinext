@@ -43,6 +43,7 @@ import {
   toAppPrefetchDestination,
 } from "./internal/app-prefetch-setup.js";
 import {
+  canonicalizeHrefPathname,
   isAbsoluteOrProtocolRelativeUrl,
   normalizePathTrailingSlash,
   toCanonicalBrowserNavigationHref,
@@ -1355,6 +1356,9 @@ function applyLocaleToHref(href: string, locale: string | false | undefined): st
   if (isAbsoluteOrProtocolRelativeUrl(href)) {
     return href;
   }
+  // Detect an existing locale prefix on the pathname navigation will use, so
+  // `/%66r/about` is already under `fr`.
+  href = canonicalizeHrefPathname(href);
 
   const domainLocaleHref = getDomainLocaleHref(href, resolvedLocale);
   if (domainLocaleHref) {

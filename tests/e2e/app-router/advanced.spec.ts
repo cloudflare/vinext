@@ -3,6 +3,7 @@ import {
   isAppRouterRscRequestForPath,
   isAppRouterServerActionRequestForPath,
   waitForAppRouterHydration,
+  waitForResponseEnd,
 } from "../helpers";
 
 const BASE = "http://localhost:4174";
@@ -76,7 +77,7 @@ test.describe("Parallel Routes", () => {
         }
         router.refresh();
       });
-      await (await refresh).finished();
+      await waitForResponseEnd(page, await refresh);
       await page.waitForTimeout(500);
       await expect(page.locator("h1")).toHaveText("Settings");
       await expect(page.locator('[data-testid="team-default"]')).toBeVisible();
@@ -234,30 +235,30 @@ test.describe("Intercepting Routes", () => {
 
     // A refresh asks for it from the same source again, as Next.js re-sends
     // its previousNextUrl, and keeps it.
-    const refresh = page.waitForRequest(
-      (request) =>
-        request.url().includes("/intercept-source-group/club/static/pics/1") &&
-        request.headers()["rsc"] === "1",
+    const refresh = page.waitForResponse(
+      (response) =>
+        response.url().includes("/intercept-source-group/club/static/pics/1") &&
+        response.request().headers()["rsc"] === "1",
     );
     await refreshRouter(page);
-    const refreshRequest = await refresh;
-    expect(refreshRequest.headers()["x-vinext-interception-context"]).toBe(
+    const refreshResponse = await refresh;
+    expect(refreshResponse.request().headers()["x-vinext-interception-context"]).toBe(
       "/nextjs-compat/intercept-source-group/club/static",
     );
     await expectInterceptingRoute(/\/intercept-source-group\/club\/static\/pics\/1$/);
     // The slots showing their defaults keep them, refresh after refresh, as
     // Next.js keeps a default segment's content. The response commits after
     // its body is read.
-    await (await refreshRequest.response())?.finished();
+    await waitForResponseEnd(page, refreshResponse);
     await page.waitForTimeout(500);
     await expectOtherSlotsInDefault(page);
-    const secondRefresh = page.waitForRequest(
-      (request) =>
-        request.url().includes("/intercept-source-group/club/static/pics/1") &&
-        request.headers()["rsc"] === "1",
+    const secondRefresh = page.waitForResponse(
+      (response) =>
+        response.url().includes("/intercept-source-group/club/static/pics/1") &&
+        response.request().headers()["rsc"] === "1",
     );
     await refreshRouter(page);
-    await (await (await secondRefresh).response())?.finished();
+    await waitForResponseEnd(page, await secondRefresh);
     await page.waitForTimeout(500);
     await expectInterceptingRoute(/\/intercept-source-group\/club\/static\/pics\/1$/);
     await expectOtherSlotsInDefault(page);

@@ -2793,6 +2793,74 @@ describe("app page dispatch", () => {
     }
   });
 
+  // A Workers Cache path its manifest gives no state is never stored, so, like
+  // Next.js, a navigation to it renders only below the layouts the client
+  // already holds. A certified path, and every path without a manifest, keeps
+  // its payload whole.
+  it("skips mounted layouts for a path its Workers Cache manifest gives no state", async () => {
+    const manifest = createPostsCacheabilityManifest();
+    const MOUNTED = "0123456789abcdef,fedcba9876543210";
+    const cases: [RouteCacheabilityState["admission"], string, string[] | null][] = [
+      [
+        {
+          manifest,
+          policy: "manifest",
+          representation: "rsc-full",
+          routePathname: "/posts/hello",
+        },
+        "/posts/hello",
+        MOUNTED.split(","),
+      ],
+      [
+        {
+          manifest,
+          policy: "manifest",
+          representation: "rsc-full",
+          routePathname: "/posts/listed",
+        },
+        "/posts/listed",
+        null,
+      ],
+      [
+        { policy: "runtime", representation: "rsc-full", routePathname: "/posts/hello" },
+        "/posts/hello",
+        null,
+      ],
+    ];
+    for (const [admission, cleanPathname, expected] of cases) {
+      const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+        React.createElement("main", null, "page"),
+      );
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const context: ExecutionContextLike = { waitUntil() {} };
+      const state: RouteCacheabilityState = {
+        admission,
+        captureDeadlineAt: Date.now() + 10_000,
+        mode: "admit",
+      };
+      Reflect.set(context, CACHEABILITY_REQUEST_STATE, state);
+      const { options } = createDispatchOptions({
+        buildPageElement,
+        cleanPathname,
+        isProduction: true,
+        isRscRequest: true,
+        isrSet,
+        request: new Request(`https://example.com${cleanPathname}`, {
+          headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED },
+        }),
+        revalidateSeconds: 60,
+      });
+
+      const response = await runWithExecutionContext(context, () => dispatchAppPage(options));
+      await response.text();
+
+      const mountedLayouts = buildPageElement.mock.calls[0]?.[4]?.mountedLayouts;
+      expect(mountedLayouts ? [...mountedLayouts] : null, JSON.stringify(admission)).toEqual(
+        expected,
+      );
+    }
+  });
+
   // Next.js never stores a path its build didn't certify, so a Workers Cache
   // path its manifest gives no state never reads, serves or regenerates a core
   // ISR entry. A certified path, and every path without a manifest, keeps the

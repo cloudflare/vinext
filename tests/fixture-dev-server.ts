@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { killProcessTree } from "./process-tree.js";
 
 export const FIXTURE_STARTUP_TIMEOUT_MS = process.env.CI ? 90_000 : 30_000;
 export const FIXTURE_HOOK_TIMEOUT_MS = FIXTURE_STARTUP_TIMEOUT_MS + 15_000;
@@ -71,7 +72,7 @@ export async function startFixtureDevServer({
       readyRequestTimeoutMs,
     });
   } catch (error) {
-    stopFixtureDevServer(proc);
+    await stopFixtureDevServer(proc);
     throw error;
   }
 
@@ -88,34 +89,8 @@ export async function startFixtureDevServer({
   return { process: proc, baseUrl, fetchPage };
 }
 
-export function stopFixtureDevServer(proc: ChildProcess | null | undefined) {
-  if (!proc || proc.killed) {
-    return;
-  }
-
-  if (process.platform === "win32") {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      return;
-    }
-    return;
-  }
-
-  const pid = proc.pid;
-  if (pid == null) {
-    return;
-  }
-
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
-  }
+export function stopFixtureDevServer(proc: ChildProcess | null | undefined): Promise<void> {
+  return killProcessTree(proc);
 }
 
 async function waitForFixtureReady({

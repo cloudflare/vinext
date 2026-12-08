@@ -6,8 +6,9 @@ import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { observeStreamConsumption } from "./defer-until-stream-consumed.js";
 import { frameworkTracer } from "./tracer.js";
 
-// Adapters that rebuild a replayed response keep its marker with this.
-export { preserveFullyBufferedBodyMetadata };
+// Adapters that rebuild a replayed response keep its marker with this, and
+// mark a body another invocation produced with `markFullyBufferedBody`.
+export { markFullyBufferedBody, preserveFullyBufferedBodyMetadata };
 
 const tracedResponses = new WeakMap<Response, Promise<void>>();
 

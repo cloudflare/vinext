@@ -81,6 +81,11 @@ describe("App request-stage dispatch", () => {
       name: "internal path below the base path",
       request: new Request("https://example.test/docs/__vinext/revalidate"),
     },
+    {
+      // Routing canonicalizes `%69` to `i`, so this is the reserved namespace.
+      name: "unreserved-escaped internal path",
+      request: new Request("https://example.test/%64ocs/__v%69next/revalidate"),
+    },
   ])("uses the complete graph for a $name", ({ request }) => {
     expect(appRequestUsesFullResponseGraph(request, createOptions())).toBe(true);
   });
@@ -103,6 +108,22 @@ describe("App request-stage dispatch", () => {
         createOptions({
           trustedPrerenderState: { routeParams: null, speculative: true },
         }),
+      ),
+    ).toBe(true);
+  });
+
+  it("uses the complete graph for authenticated prerender discovery", () => {
+    // Readiness is answered by the response stage it verifies, in any spelling.
+    expect(
+      appRequestUsesFullResponseGraph(
+        new Request("https://example.test/docs/__v%69next/prerender/readiness"),
+        createOptions({ prerenderDiscovery: true }),
+      ),
+    ).toBe(true);
+    expect(
+      appRequestUsesFullResponseGraph(
+        new Request("https://example.test/docs/page"),
+        createOptions({ prerenderDiscovery: true }),
       ),
     ).toBe(true);
   });
@@ -172,6 +193,27 @@ describe("App request-stage dispatch", () => {
     expect(dispatchResponseStage).not.toHaveBeenCalled();
   });
 
+  it("sends an encoded authenticated readiness request to the response stage", async () => {
+    const request = new Request("https://example.test/docs/__v%69next/prerender/readiness");
+    const handleRequest = vi.fn<AppRscRequestHandler>();
+    const dispatchResponseStage = vi.fn(async () => new Response(null, { status: 204 }));
+
+    const response = await dispatchAppRequestStage(request, null, dispatchResponseStage, {
+      ...createOptions(),
+      handleRequest,
+      prerenderDiscovery: true,
+    });
+
+    expect(response.status).toBe(204);
+    expect(dispatchResponseStage).toHaveBeenCalledOnce();
+    expect(dispatchResponseStage).toHaveBeenCalledWith(
+      request,
+      expect.objectContaining({ kind: "app-full-request", prerenderDiscovery: true }),
+      { cache: "bypass" },
+    );
+    expect(handleRequest).not.toHaveBeenCalled();
+  });
+
   it("builds a bypass envelope for full requests and restores static-file signals", async () => {
     const request = new Request("https://example.test/docs/upload?view=1", { method: "POST" });
     const handleRequest = vi.fn<AppRscRequestHandler>();
@@ -222,7 +264,7 @@ describe("App request-stage dispatch", () => {
     );
     expect(handleRequest).not.toHaveBeenCalled();
     expect(isStaticFileSignal(response)).toBe(true);
-    expect(readStaticFileSignal(response)).toBe(encodeURIComponent("/public/logo.svg"));
+    expect(readStaticFileSignal(response)).toBe("/public/logo.svg");
     expect(response.headers.has("x-vinext-stage-static-file")).toBe(false);
   });
 
@@ -258,7 +300,7 @@ describe("App request-stage dispatch", () => {
     expect(Reflect.get(stageRequest, "cf")).toBe(cf);
     expect(stageRequest.headers.get("cookie")).toBe("__prerender_bypass=draft-secret");
     expect(props).toMatchObject({ headRequest: true, kind: "app-full-request" });
-    expect(readStaticFileSignal(response)).toBe(encodeURIComponent("/logo.svg"));
+    expect(readStaticFileSignal(response)).toBe("/logo.svg");
     expect(readStaticFileSignalRequestHeaders(response)?.get("if-none-match")).toBe('"v1"');
   });
 

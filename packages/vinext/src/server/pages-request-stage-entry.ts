@@ -27,6 +27,8 @@ import {
   filterInternalHeaders,
   guardProtocolRelativeUrl,
   haveSameHeaders,
+  canonicalizeRequestPathname,
+  canonicalizeRequestUrl,
   stripRequestUrlFragment,
   withRequestHeaders,
 } from "./request-pipeline.js";
@@ -318,7 +320,7 @@ function handleRequest(
       getStatus: (response) => response?.status,
       headers: request.headers,
       method: request.method,
-      target: url.pathname + url.search,
+      target: canonicalizeRequestPathname(url.pathname) + url.search,
     });
   };
   return platformCtx &&
@@ -419,6 +421,9 @@ async function handleRequestImpl(
       const cdnValidationResponse = await validateCdnRequest(request);
       if (cdnValidationResponse) return cdnValidationResponse;
     }
+    // CDN validation receives the request as sent, while middleware, config
+    // rules, and routing see `/%61dmin` as `/admin`.
+    request = canonicalizeRequestUrl(request);
 
     // Strip internal headers from inbound requests so callers cannot forge
     // framework state. Request.headers is immutable in Workers.
@@ -839,6 +844,9 @@ async function handleRequestImpl(
     ): Promise<Response | null> => {
       const sourceUrl = new URL(sourceRequest.url);
       if (guardProtocolRelativeUrl(sourceUrl.pathname, sourceUrl.search)) return null;
+      // Canonicalized like a direct request, so the pipeline's middleware and
+      // config rules see `/%61dmin.png` as the `/admin.png` it resolves.
+      sourceUrl.pathname = canonicalizeRequestPathname(sourceUrl.pathname);
       const sourceHadBasePath = !basePath || hasBasePath(sourceUrl.pathname, basePath);
       const sourcePathname = stripBasePath(sourceUrl.pathname, basePath);
       if (isNextDataPathname(sourcePathname)) return null;

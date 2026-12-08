@@ -342,7 +342,6 @@ type BuildAppPageRouteElementOptions<
   routeFonts?: AppRouteFonts | null;
   scriptNonce?: string;
   streamingMetadataOutletSuspended?: boolean;
-  trailingSlash?: boolean;
   rootForbiddenModule?: TModule | null;
   rootNotFoundModule?: TModule | null;
   rootUnauthorizedModule?: TModule | null;
@@ -943,20 +942,13 @@ function createAppPageSlotBindings<
 
 function createAppPageRouteHead(
   head: AppPageRouteHeadRef<AppPageRouteHead> | null,
-  pathname: string,
   metadataPlacement: "body" | "head",
-  trailingSlash?: boolean,
 ): ReactNode {
   return (
     <>
       <meta charSet="utf-8" />
       {head ? (
-        <AppPageHead
-          head={head}
-          metadataPlacement={metadataPlacement}
-          pathname={pathname}
-          trailingSlash={trailingSlash}
-        />
+        <AppPageHead head={head} metadataPlacement={metadataPlacement} />
       ) : (
         <ViewportHead viewport={{}} />
       )}
@@ -970,8 +962,6 @@ function createAppPageRouteHead(
 async function AppPageHead(props: {
   head: AppPageRouteHeadRef<AppPageRouteHead>;
   metadataPlacement: "body" | "head";
-  pathname: string;
-  trailingSlash?: boolean;
 }): Promise<ReactNode> {
   const head = resolveAppPageRouteHeadRef(props.head);
   const [metadata, viewport] = await Promise.all([
@@ -980,13 +970,7 @@ async function AppPageHead(props: {
   ]);
   return (
     <>
-      {metadata ? (
-        <MetadataHead
-          metadata={metadata}
-          pathname={props.pathname}
-          trailingSlash={props.trailingSlash}
-        />
-      ) : null}
+      {metadata ? <MetadataHead metadata={metadata} /> : null}
       {viewport ? <ViewportHead viewport={viewport} /> : null}
     </>
   );
@@ -1016,15 +1000,11 @@ export function createAppPageRouteBodyMetadata(
   metadata: Metadata | null,
   pathname: string,
   metadataPlacement: "body" | "head",
-  trailingSlash?: boolean,
   scriptNonce?: string,
 ): ReactNode {
   if (!metadata || metadataPlacement !== "body") return null;
   const streamedIconKey = hasStreamedIcons(metadata) ? STREAMED_ICON_KEY_PLACEHOLDER : undefined;
-  const renderedMetadataHtml = renderMetadataToHtml(metadata, pathname, {
-    trailingSlash,
-    streamedIconKey,
-  });
+  const renderedMetadataHtml = renderMetadataToHtml(metadata, { streamedIconKey });
   const metadataKey = streamedIconKey ? createStreamedIconKey(pathname, renderedMetadataHtml) : "";
   const metadataHtml = streamedIconKey
     ? renderedMetadataHtml.replaceAll(
@@ -1053,17 +1033,10 @@ async function AppPageStreamingMetadata(props: {
   head: AppPageRouteHeadRef<AppPageRouteHead>;
   pathname: string;
   scriptNonce?: string;
-  trailingSlash?: boolean;
 }): Promise<ReactNode> {
   try {
     const metadata = await resolveAppPageRouteHeadRef(props.head).metadata;
-    return createAppPageRouteBodyMetadata(
-      metadata,
-      props.pathname,
-      "body",
-      props.trailingSlash,
-      props.scriptNonce,
-    );
+    return createAppPageRouteBodyMetadata(metadata, props.pathname, "body", props.scriptNonce);
   } catch {
     // The matching outlet below rethrows inside the route's error boundaries.
     // Keeping the tag outlet successful lets already-flushed HTML remain valid.
@@ -1595,7 +1568,6 @@ export function buildAppPageElements<
         head={headRef}
         pathname={options.resolvedMetadataPathname ?? options.routePath}
         scriptNonce={options.scriptNonce}
-        trailingSlash={options.trailingSlash}
       />
     );
   }
@@ -2776,12 +2748,7 @@ export function buildAppPageElements<
   // The head is its own entry, so a payload can leave it out for the client to
   // keep the one it holds while the layout tree beside it re-renders.
   if (!retainedElementIds.has(routeHeadId)) {
-    const routeHead = createAppPageRouteHead(
-      headRef,
-      options.resolvedMetadataPathname ?? options.routePath,
-      metadataPlacement,
-      options.trailingSlash,
-    );
+    const routeHead = createAppPageRouteHead(headRef, metadataPlacement);
     elements[routeHeadId] = pageRenderDependency
       ? renderAfterAppDependencies(routeHead, [pageRenderDependency])
       : routeHead;

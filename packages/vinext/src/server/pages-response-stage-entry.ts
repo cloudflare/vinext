@@ -5,6 +5,7 @@ import { createWorkerRevalidationContext } from "./worker-revalidation-context.j
 import {
   isPagesResponseStageProps,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
+  PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
   type WorkerResponseStageProps,
 } from "./worker-stages.js";
 import type {
@@ -83,11 +84,21 @@ export async function renderPagesResponse(
   dispatchRequestStage?: VinextRequestStageTransport,
   dispatchOptions: VinextResponseStageDispatchOptions = { cache: "bypass" },
 ): Promise<Response> {
+  // Props from another build or protocol, such as a stored replay that
+  // outlived its deploy, are incompatible rather than invalid: check them
+  // before this protocol's shape.
+  const stage: unknown = props;
+  if (
+    stage &&
+    typeof stage === "object" &&
+    typeof Reflect.get(stage, "protocolVersion") === "number" &&
+    (Reflect.get(stage, "protocolVersion") !== PAGES_RESPONSE_STAGE_PROTOCOL_VERSION ||
+      Reflect.get(stage, "buildId") !== pagesEntry.buildId)
+  ) {
+    return new Response("Vinext Pages response stage deployment mismatch", { status: 409 });
+  }
   if (!isPagesResponseStageProps(props)) {
     return new Response("Invalid vinext Pages response stage", { status: 400 });
-  }
-  if (props.buildId !== pagesEntry.buildId) {
-    return new Response("Vinext Pages response stage deployment mismatch", { status: 409 });
   }
   if (props.requestHost !== new URL(request.url).host) {
     return new Response("Invalid vinext Pages response stage", { status: 400 });

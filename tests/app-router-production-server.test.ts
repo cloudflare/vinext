@@ -23,6 +23,7 @@ import {
   createIsolatedFixture,
   EXTERNAL_REWRITE_HEADER_CASES,
   EXTERNAL_REWRITE_PATHS,
+  requestExternalRewriteWithMethod,
   expectRepeatedSlashRedirects,
   fetchRsc,
   requestExternalRewriteHeaders,
@@ -2852,6 +2853,69 @@ describe("App Router Production server (startProdServer)", () => {
     expect(res.headers.get("content-type")).toContain("image/svg+xml");
     expect(await res.text()).toContain("vinext");
   });
+
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/pull/102709
+  // fetch() forbids TRACE, so the request goes through node:http.
+  it("responds with 405 for TRACE to a route handler before constructing a Fetch request", async () => {
+    const res = await rawHttpRequest(new URL("/nextjs-compat/api/methods", baseUrl), {
+      method: "TRACE",
+    });
+    expect(res.status).toBe(405);
+    expect(res.body.toString()).toBe("");
+
+    // A method that isn't a valid HTTP method still gets its 400.
+    const invalid = await rawHttpRequest(new URL("/nextjs-compat/api/methods", baseUrl), {
+      method: "PROPFIND",
+    });
+    expect(invalid.status).toBe(400);
+
+    // Only route handlers answer the forbidden method with 405: other requests
+    // still go through middleware and routing.
+    const middleware = await rawHttpRequest(new URL("/middleware-redirect", baseUrl), {
+      method: "TRACE",
+    });
+    expect(middleware.status).toBe(307);
+
+    // A Pages API route sees the real method.
+    const pagesApi = await rawHttpRequest(new URL("/api/pages-method", baseUrl), {
+      method: "TRACE",
+    });
+    expect(pagesApi.status).toBe(200);
+    expect(JSON.parse(pagesApi.body.toString())).toEqual({ method: "TRACE" });
+
+    // onRequestError() is told the same method when that handler throws.
+    const thrown = await rawHttpRequest(new URL("/api/pages-method?throw", baseUrl), {
+      method: "TRACE",
+    });
+    expect(thrown.status).toBe(500);
+    await expect
+      .poll(async () => {
+        const state = await (await fetch(`${baseUrl}/api/instrumentation-test`)).json();
+        return state.errors
+          .filter((error: { message: string }) => error.message === "pages-method TRACE error")
+          .map((error: { method: string }) => error.method);
+      })
+      .toEqual(["TRACE"]);
+
+    // An edge API route gets a Fetch Request, which can't carry TRACE on Node.
+    const edgeApi = await rawHttpRequest(new URL("/api/pages-edge-method", baseUrl), {
+      method: "TRACE",
+    });
+    expect(edgeApi.status).toBe(405);
+    expect(edgeApi.body.toString()).toBe("");
+  });
+
+  // fetch() can't send TRACE on Node, so the stand-in method isn't forwarded.
+  it.each(EXTERNAL_REWRITE_PATHS)(
+    "answers TRACE to the external rewrite %s with 405",
+    async (requestPath) => {
+      expect(await requestExternalRewriteWithMethod(baseUrl, requestPath, "TRACE")).toEqual({
+        status: 405,
+        upstreamMethods: [],
+      });
+    },
+  );
 
   it("returns 405 for unsupported methods on existing public files", async () => {
     const res = await fetch(`${baseUrl}/logo/logo.svg`, { method: "POST" });

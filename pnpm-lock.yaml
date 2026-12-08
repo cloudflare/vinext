@@ -1641,6 +1641,8 @@ importers:
 
   tests/fixtures/app-ssr-collection: {}
 
+  tests/fixtures/app-strict-execution-order: {}
+
   tests/fixtures/app-trailing-slash-isr: {}
 
   tests/fixtures/app-type-only-imports:
@@ -1886,9 +1888,13 @@ importers:
 
   tests/fixtures/cf-static-export-trailing-slash: {}
 
+  tests/fixtures/cjs-config-require-expression: {}
+
   tests/fixtures/css-url-assets-app: {}
 
   tests/fixtures/css-url-assets-pages: {}
+
+  tests/fixtures/dotenv-dev-restart: {}
 
   tests/fixtures/ecosystem/better-auth:
     dependencies:
@@ -2283,6 +2289,8 @@ importers:
 
   tests/fixtures/interception-source-authz: {}
 
+  tests/fixtures/jsconfig-base-url: {}
+
   tests/fixtures/linked-cjs-package: {}
 
   tests/fixtures/middleware-matcher-auth: {}
@@ -2350,6 +2358,8 @@ importers:
 
   tests/fixtures/og-font-package: {}
 
+  tests/fixtures/optimize-imports-node-cjs: {}
+
   tests/fixtures/pages-app-props: {}
 
   tests/fixtures/pages-basepath-trailing-slash:
@@ -2397,6 +2407,8 @@ importers:
   tests/fixtures/pages-declaration-special-files: {}
 
   tests/fixtures/pages-isr-query-context: {}
+
+  tests/fixtures/pages-route-url-query: {}
 
   tests/fixtures/pages-router-nitro:
     dependencies:

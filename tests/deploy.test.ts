@@ -85,7 +85,10 @@ import {
   mergeHeaders,
   resolveStaticAssetSignal,
 } from "../packages/vinext/src/server/worker-utils.js";
-import { createStaticFileSignal } from "../packages/vinext/src/server/request-pipeline.js";
+import {
+  createStaticFileSignal,
+  resolvePublicFileRoute,
+} from "../packages/vinext/src/server/request-pipeline.js";
 import { domainCandidates, parseWranglerConfig } from "../packages/cloudflare/src/tpr.js";
 import {
   parseCdnWarmupDeploymentUrl,
@@ -2712,11 +2715,41 @@ describe("readPagesRouterEntrySource", () => {
     expect(Object.fromEntries(assetRequest.headers)).toEqual(Object.fromEntries(source.headers));
   });
 
-  it("keeps a ? or # in a public file's name in the asset path", () => {
-    const source = new Request("https://example.com/a%23b.txt?x=1");
+  // Verified against Next.js 16.2.7 `next start` (webpack and Turbopack): the
+  // request pathname decoded once names the file, so /a%2520b.txt serves
+  // public/a%20b.txt, never public/a b.txt.
+  it("fetches the public file a request pathname decodes to once", async () => {
+    const files = ["/a b.txt", "/a%20b.txt", "/a#b.txt", "/a%23b.txt", "/a?b.txt", "/100%.txt"];
+    const publicFiles = new Set(files.map(publicFileRouteKey));
+    const assetUrlFor = async (pathname: string) => {
+      const request = new Request(`https://example.com${pathname}?x=1`);
+      const signal = resolvePublicFileRoute({
+        pathname: new URL(request.url).pathname,
+        middlewareContext: { headers: null, status: null },
+        publicFiles,
+        request,
+      });
+      let assetUrl: string | null = null;
+      await resolveStaticAssetSignal(signal!, {
+        async fetchAsset(assetPath) {
+          assetUrl = createStaticAssetRequest(assetPath, request).url;
+          return new Response("asset");
+        },
+      });
+      return assetUrl;
+    };
 
-    expect(createStaticAssetRequest("/a#b.txt", source).url).toBe("https://example.com/a%23b.txt");
-    expect(createStaticAssetRequest("/a?b.txt", source).url).toBe("https://example.com/a%3Fb.txt");
+    // An asset binding decodes the URL pathname once to the file's name.
+    expect(await assetUrlFor("/a%20b.txt")).toBe("https://example.com/a%20b.txt");
+    expect(await assetUrlFor("/a%2520b.txt")).toBe("https://example.com/a%2520b.txt");
+    expect(await assetUrlFor("/a%23b.txt")).toBe("https://example.com/a%23b.txt");
+    expect(await assetUrlFor("/a%2523b.txt")).toBe("https://example.com/a%2523b.txt");
+    // public/a%23b.txt shares its route key with a missing public/a%2523b.txt,
+    // so this alias asks for that missing file, never for public/a%23b.txt.
+    expect(await assetUrlFor("/a%252523b.txt")).toBe("https://example.com/a%252523b.txt");
+    expect(await assetUrlFor("/x/..//a%20b.txt")).toBe("https://example.com/a%20b.txt");
+    expect(await assetUrlFor("/a%3Fb.txt")).toBe("https://example.com/a%3Fb.txt");
+    expect(await assetUrlFor("/100%25.txt")).toBe("https://example.com/100%25.txt");
   });
 
   it("retargets Worker assets with middleware's request header overrides", () => {

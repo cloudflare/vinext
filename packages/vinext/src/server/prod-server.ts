@@ -35,6 +35,7 @@ import {
 } from "./static-file-cache.js";
 import { signalFromNodeResponse } from "./node-response-signal.js";
 import { fetchRemoteImage, RemoteImageError } from "./node-remote-image.js";
+import { toFetchRequestMethod } from "./fetch-forbidden-method.js";
 import {
   NodeImageCache,
   optimizeNodeImage,
@@ -1518,7 +1519,9 @@ function nodeToWebRequest(
     headers.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
   }
 
-  const method = req.method ?? "GET";
+  // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in that
+  // route handler dispatch answers with 405.
+  const method = toFetchRequestMethod(req.method) ?? "GET";
   const hasBody = method !== "GET" && method !== "HEAD";
 
   const init: RequestInit & { duplex?: string } = {
@@ -2368,18 +2371,13 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
       if (request.signal.aborted) return;
       sourceStatus = sourceResponse.status;
       if (sourceSignal !== null) {
-        let sourcePath = sourceSignal;
-        try {
-          sourcePath = decodeURIComponent(sourceSignal);
-        } catch {
-          // Serve the encoded form, as the static-file signal branch does.
-        }
         // Middleware can rewrite the source to a file of another type.
-        if (!isSafeSourcePath(sourcePath)) {
+        if (!isSafeSourcePath(staticCacheLookupPath(sourceSignal) ?? sourceSignal)) {
           sendUnsafeContentType();
           return;
         }
-        if (await serveSource(sourcePath, sourceResponse.headers.get("Cache-Control"))) return;
+        // The signal is the file's URL pathname, which tryServeStatic decodes.
+        if (await serveSource(sourceSignal, sourceResponse.headers.get("Cache-Control"))) return;
       }
     }
     sendImageSourceError(sourceStatus, sendImageError);
@@ -2524,13 +2522,6 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
       const staticFileSignal = readStaticFileSignal(response);
       if (staticFileSignal) {
-        let staticFilePath = "/";
-        try {
-          staticFilePath = decodeURIComponent(staticFileSignal);
-        } catch {
-          staticFilePath = staticFileSignal;
-        }
-
         const staticResponseHeaders = omitHeadersCaseInsensitive(
           mergeResponseHeaders({}, response),
           OMIT_STATIC_RESPONSE_HEADERS,
@@ -2540,7 +2531,8 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
           req,
           res,
           clientDir,
-          staticFilePath,
+          // The signal is the file's URL pathname, which tryServeStatic decodes.
+          staticFileSignal,
           compress,
           staticCache,
           staticResponseHeaders,
@@ -3096,7 +3088,9 @@ async function createPagesRouterRequestHandler(
         ) {
           return null;
         }
-        const sourceRequestPathname = normalizePath(rawSourcePathname);
+        // Canonicalized like a direct request, so the pipeline's middleware and
+        // config rules see `/%61dmin.png` as the `/admin.png` it resolves.
+        const sourceRequestPathname = normalizePath(canonicalizeRequestPathname(rawSourcePathname));
         const sourceHadBasePath = !basePath || hasBasePath(sourceRequestPathname, basePath);
         const strippedSourcePathname = stripBasePath(sourceRequestPathname, basePath);
         if (isNextDataPathname(strippedSourcePathname)) return null;

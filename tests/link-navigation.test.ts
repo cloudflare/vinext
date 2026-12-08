@@ -446,6 +446,15 @@ describe("Link prefetch pure decisions", () => {
         expected: "/path",
       },
       {
+        name: "same-origin URL with an escaped basePath",
+        input: {
+          href: "https://example.com/%64ocs/about?tab=1",
+          basePath: "/docs",
+          currentOrigin: "https://example.com",
+        },
+        expected: "/about?tab=1",
+      },
+      {
         name: "same-origin without required basePath",
         input: {
           href: "https://example.com/path",

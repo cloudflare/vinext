@@ -53,6 +53,7 @@ describe("HTTP-access fallback metadata planning", () => {
           head: {
             layoutModules: [rootSlotLayout],
             layoutParams: [{}],
+            pageModule: {},
             routeSegments: ["[locale]", "posts", "[slug]"],
           },
           ownerTreePosition: 0,
@@ -61,6 +62,7 @@ describe("HTTP-access fallback metadata planning", () => {
           head: {
             layoutModules: [nestedSlotLayout],
             layoutParams: [{ locale: "en" }],
+            pageModule: {},
             routeSegments: ["[locale]", "posts", "[slug]"],
           },
           notFoundModule: slotBoundary,
@@ -156,6 +158,7 @@ describe("HTTP-access fallback metadata planning", () => {
         {
           head: {
             layoutModules: [slotLayout],
+            pageModule: {},
             routeSegments: ["feed"],
           },
           ownerTreePosition: 0,
@@ -165,6 +168,7 @@ describe("HTTP-access fallback metadata planning", () => {
       primaryParallelBranch: {
         head: {
           layoutModules: [interceptLayout],
+          pageModule: {},
           routeSegments: ["feed", "(..)photo", "[id]"],
         },
         ownerTreePosition: 1,

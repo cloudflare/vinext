@@ -1900,6 +1900,50 @@ describe("App Router integration", () => {
     expect(html).toContain('<meta property="fb:admins" content="100"');
   });
 
+  // Next.js resolves alternates, openGraph.url and images, twitter.images,
+  // pagination and itunes per segment, against that segment's own
+  // metadataBase (mergeMetadata in
+  // packages/next/src/lib/metadata/resolve-metadata.ts), so the page's
+  // metadataBase never moves the layout's URLs.
+  it("resolves a layout's metadata URLs against its own metadataBase", async () => {
+    const res = await fetch(`${baseUrl}/metadata-segment-base`);
+    expect(res.status).toBe(200);
+
+    const html = await res.text();
+    for (const tag of [
+      '<link rel="canonical" href="https://parent.example/metadata-segment-base"/>',
+      '<link rel="alternate" hrefLang="de-DE" href="https://parent.example/de/metadata-segment-base"/>',
+      '<meta property="og:url" content="https://parent.example/og"/>',
+      '<meta property="og:image" content="https://parent.example/og.png"/>',
+      '<meta name="twitter:image" content="https://parent.example/tw.png"/>',
+      '<link rel="prev" href="https://parent.example/metadata-segment-base?page=1"/>',
+      '<meta name="apple-itunes-app" content="app-id=123456789, app-argument=https://parent.example/app"/>',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+    expect(html).not.toMatch(/(?:href|content)="[^"]*https:\/\/child\.example/);
+  });
+
+  it("passes a layout's resolved metadata URLs to generateMetadata's parent", async () => {
+    const res = await fetch(`${baseUrl}/metadata-segment-base/parent`);
+    expect(res.status).toBe(200);
+
+    // generateMetadata's tags may stream into the body as plain HTML, so
+    // match them without their closing characters.
+    const html = await res.text();
+    for (const tag of [
+      '<meta name="parent-canonical" content="https://parent.example/metadata-segment-base/parent"',
+      '<meta name="parent-og-url" content="https://parent.example/og"',
+      '<meta name="parent-previous" content="https://parent.example/metadata-segment-base?page=1"',
+      '<meta name="parent-app-argument" content="https://parent.example/app"',
+      '<meta name="parent-og-image" content="https://parent.example/og.png"',
+      '<meta name="parent-twitter-image" content="https://parent.example/tw.png"',
+      '<link rel="canonical" href="https://parent.example/metadata-segment-base/parent"',
+    ]) {
+      expect(html, `missing ${tag}`).toContain(tag);
+    }
+  });
+
   it("renders viewport metadata (export const viewport) as head elements", async () => {
     const res = await fetch(`${baseUrl}/metadata-test`);
     expect(res.status).toBe(200);
@@ -3058,7 +3102,7 @@ describe("App Router public files whose route starts with basePath in dev", () =
   });
 
   // Next.js routes `_next/data` by the raw page path, like the page request:
-  // an encoded locale names no locale and dynamic params decode once.
+  // a reserved-escaped spelling stays raw and dynamic params decode once.
   it("routes Pages data requests by the raw page path behind basePath and i18n", async () => {
     const html = await (await fetch(`${baseUrl}/docs/pages-to-app/x`)).text();
     const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
@@ -3071,18 +3115,20 @@ describe("App Router public files whose route starts with basePath in dev", () =
       expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a%61" } });
     }
 
+    // Unreserved escapes are canonicalized at the request boundary, so
+    // `%66r` is the `fr` locale, `%70ages` the `pages` segment, and
+    // `_next/%64ata` the `_next/data` prefix, for middleware and routing alike.
     for (const page of ["%66r/pages-to-app/a", "%70ages-to-app/a"]) {
       const res = await fetch(dataUrl(page));
-      expect(res.status, page).toBeLessThan(500);
-      expect(await res.text(), page).not.toContain("pageProps");
+      expect(res.status, page).toBe(200);
+      expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a" } });
     }
 
-    // An encoded `_next/data` prefix is an ordinary page path, as in production.
     const encodedPrefix = await fetch(
       `${baseUrl}/docs/_next/%64ata/${buildId}/pages-to-app/a.json`,
     );
-    expect(encodedPrefix.status).toBe(404);
-    expect(await encodedPrefix.text()).not.toContain("pageProps");
+    expect(encodedPrefix.status).toBe(200);
+    expect((await encodedPrefix.json()).pageProps).toEqual({ params: { slug: "a" } });
   });
 
   // Next.js parses every rewrite destination as a URL, so the static

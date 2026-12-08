@@ -156,14 +156,8 @@ export function fetchSignalledPublicFile(
   const stagedCacheControl = response.headers.get("Cache-Control");
   cancelResponseBody(response);
   if (signal === null) return Promise.resolve(imageSourceStatusResponse(response.status));
-  let assetPath = signal;
-  try {
-    assetPath = decodeURIComponent(signal);
-  } catch {
-    // Fetch the encoded form, as resolveStaticAssetSignal does.
-  }
   return Promise.resolve(
-    assets.fetch(createStaticAssetRequest(assetPath, sourceRequest, requestHeaders)),
+    assets.fetch(createStaticAssetRequest(signal, sourceRequest, requestHeaders)),
   ).then((asset) => withStagedCacheControl(asset, stagedCacheControl));
 }
 

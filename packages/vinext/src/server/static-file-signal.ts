@@ -17,25 +17,17 @@ export type StaticFileSignalContext = {
 /**
  * Mark a response created by vinext's public-file router.
  *
- * The symbol carries the encoded pathname across the built RSC module boundary
- * before the host runtime can fetch the asset. Application response headers
- * remain ordinary metadata and cannot alter framework control flow.
+ * The symbol carries the file's URL pathname across the built RSC module
+ * boundary before the host runtime can fetch the asset. Application response
+ * headers remain ordinary metadata and cannot alter framework control flow.
  */
 function markStaticFileSignal(
   response: Response,
-  pathname: string,
-  requestHeaders: Headers | null,
-): Response {
-  return markEncodedStaticFileSignal(response, encodeURIComponent(pathname), requestHeaders);
-}
-
-function markEncodedStaticFileSignal(
-  response: Response,
-  encodedPathname: string,
+  urlPathname: string,
   requestHeaders: Headers | null,
 ): Response {
   Object.defineProperty(response, STATIC_FILE_SIGNAL, {
-    value: encodedPathname,
+    value: urlPathname,
   });
   if (requestHeaders) {
     Object.defineProperty(response, STATIC_FILE_REQUEST_HEADERS, { value: requestHeaders });
@@ -72,11 +64,13 @@ function withoutTransportHeader(response: Response): Response {
 
 /**
  * Create the only response shape that host runtimes may resolve as an asset.
- * `requestHeaders` are the request headers after middleware's overrides, which
- * the asset fetch uses in place of the original request's headers.
+ * `urlPathname` is the file's URL pathname, which hosts fetch or decode once
+ * as they would a request for the file. `requestHeaders` are the request
+ * headers after middleware's overrides, which the asset fetch uses in place
+ * of the original request's headers.
  */
 export function createStaticFileSignal(
-  pathname: string,
+  urlPathname: string,
   context: StaticFileSignalContext,
   requestHeaders: Headers | null = null,
 ): Response {
@@ -91,7 +85,7 @@ export function createStaticFileSignal(
       status: context.status ?? 200,
       headers,
     }),
-    pathname,
+    urlPathname,
     requestHeaders,
   );
 }
@@ -101,7 +95,7 @@ export function isStaticFileSignal(response: Response): boolean {
   return typeof Reflect.get(response, STATIC_FILE_SIGNAL) === "string";
 }
 
-/** Return the encoded asset pathname only for a framework-created signal. */
+/** Return the asset's URL pathname only for a framework-created signal. */
 export function readStaticFileSignal(response: Response): string | null {
   const signal = Reflect.get(response, STATIC_FILE_SIGNAL);
   return typeof signal === "string" ? signal : null;
@@ -163,14 +157,14 @@ export async function restoreStaticFileSignalFromTransport(
   const cleaned = withoutTransportHeader(response);
   const prefix = `${token}:`;
   if (transported === null || !transported.startsWith(prefix)) return cleaned;
-  const encodedPathname = transported.slice(prefix.length);
+  const urlPathname = transported.slice(prefix.length);
   try {
-    if (!decodeURIComponent(encodedPathname).startsWith("/")) return cleaned;
+    if (!decodeURIComponent(urlPathname).startsWith("/")) return cleaned;
   } catch {
     return cleaned;
   }
   if (requestHeadersMarker === null) {
-    return markEncodedStaticFileSignal(cleaned, encodedPathname, null);
+    return markStaticFileSignal(cleaned, urlPathname, null);
   }
   const status = Number(
     requestHeadersMarker.startsWith(prefix) ? requestHeadersMarker.slice(prefix.length) : NaN,
@@ -181,9 +175,9 @@ export async function restoreStaticFileSignalFromTransport(
   if (!isHeaderEntries(entries)) {
     throw new Error("Invalid static-file request headers from the response stage");
   }
-  return markEncodedStaticFileSignal(
+  return markStaticFileSignal(
     new Response(null, { headers: cleaned.headers, status }),
-    encodedPathname,
+    urlPathname,
     new Headers(entries),
   );
 }

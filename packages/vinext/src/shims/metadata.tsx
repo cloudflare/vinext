@@ -11,7 +11,6 @@ import type {
   Viewport as NextViewport,
 } from "@vinext/types/next/upstream/dist/lib/metadata/types/metadata-interface";
 import { makeThenableParams, type ThenableParamsObserver } from "./thenable-params.js";
-import { isAbsoluteOrProtocolRelativeUrl } from "./url-utils.js";
 import {
   withUseCachePageMarker,
   withUseCacheLayoutMarker,
@@ -240,7 +239,7 @@ export type Metadata = {
   openGraph?: {
     title?: MetadataTitle;
     description?: string;
-    url?: string | URL;
+    url?: string | URL | null;
     siteName?: string;
     images?: string | URL | SocialImageDescriptor | Array<string | URL | SocialImageDescriptor>;
     videos?: OGVideo | OGVideo[];
@@ -270,11 +269,11 @@ export type Metadata = {
   icons?: IconsMetadata;
   manifest?: string | URL;
   alternates?: {
-    canonical?: string | URL;
-    languages?: Record<string, string | URL>;
-    media?: Record<string, string | URL>;
-    types?: Record<string, string | URL>;
-  };
+    canonical?: string | URL | AlternateLinkDescriptor | null;
+    languages?: AlternateUrls | null;
+    media?: AlternateUrls | null;
+    types?: AlternateUrls | null;
+  } | null;
   verification?: {
     google?: string;
     yahoo?: string;
@@ -315,7 +314,7 @@ export type Metadata = {
   itunes?: {
     appId: string;
     appArgument?: string;
-  };
+  } | null;
   appLinks?: {
     ios?: AppLinksApple | AppLinksApple[];
     iphone?: AppLinksApple | AppLinksApple[];
@@ -329,6 +328,11 @@ export type Metadata = {
   other?: Record<string, string | string[]>;
   [key: string]: unknown;
 };
+
+// Merged metadata holds Next.js's resolved alternates: `canonical` as
+// `{ url }` and every other entry as a descriptor list.
+type AlternateLinkDescriptor = { url: string | URL; title?: string };
+type AlternateUrls = Record<string, string | URL | AlternateLinkDescriptor[] | null>;
 
 type AppLinksApple = {
   url: string | URL;
@@ -395,6 +399,7 @@ type OGAudio = string | URL | OGAudioDescriptor;
 
 type SocialImageDescriptor = {
   url: string | URL;
+  secureUrl?: string | URL;
   alt?: string;
   width?: number;
   height?: number;
@@ -429,6 +434,19 @@ export type MetadataMergeEntry = {
   /** Passes on the title template it received rather than its own. */
   isPage?: boolean;
   metadata: Metadata;
+  /**
+   * The result of an earlier merge, whose URL fields are already resolved
+   * against their own segments' metadataBase, so they are kept as they are.
+   */
+  resolved?: boolean;
+};
+
+/** What a merge resolves relative metadata URLs with, as Next.js's resolvers do. */
+export type MetadataUrlOptions = {
+  /** The route's pathname, which `./` URLs and URL-object alternates resolve against. */
+  pathname?: string;
+  /** Configured next.config `trailingSlash`. */
+  trailingSlash?: boolean;
 };
 
 /**
@@ -439,12 +457,13 @@ export type MetadataMergeEntry = {
  *
  * Shallow merge: later entries override earlier ones (per Next.js docs).
  */
-export function mergeMetadata(metadataList: Metadata[]): Metadata {
+export function mergeMetadata(metadataList: Metadata[], urlOptions?: MetadataUrlOptions): Metadata {
   const merged = mergeMetadataEntries(
     metadataList.map((metadata, index) => ({
       isPage: index === metadataList.length - 1,
       metadata,
     })),
+    urlOptions,
   );
   return postProcessMetadata(merged);
 }
@@ -506,6 +525,19 @@ function resolveTitle(title: Metadata["title"], stashedTemplate: string | undefi
   }
 
   return undefined;
+}
+
+/**
+ * Like Next.js's resolveTwitter (resolvers/resolve-opengraph.ts), a twitter
+ * object without a card gets `summary_large_image` when it has images, else
+ * `summary`. Next.js picks it as each segment's `twitter` resolves, before
+ * postProcessMetadata copies openGraph images in.
+ */
+export function withTwitterCard<T extends NonNullable<Metadata["twitter"]>>(twitter: T): T {
+  if (twitter.card) return twitter;
+  const images = twitter.images;
+  const hasImages = Array.isArray(images) ? images.length > 0 : Boolean(images);
+  return { ...twitter, card: hasImages ? "summary_large_image" : "summary" };
 }
 
 /**
@@ -571,9 +603,13 @@ export function postProcessMetadata(merged: Metadata): Metadata {
 
     if (Object.keys(autoFill).length > 0) {
       if (existingTwitter) {
+        // Like Next.js's Object.assign of title, description and images only:
+        // the card the segment picked stays.
         result.twitter = { ...existingTwitter, ...autoFill };
       } else {
-        result.twitter = autoFill;
+        // Next.js resolves the auto-filled object with resolveTwitter, so it
+        // picks its card from the copied images.
+        result.twitter = withTwitterCard(autoFill);
       }
     }
   }
@@ -585,18 +621,6 @@ export function postProcessMetadata(merged: Metadata): Metadata {
     }
     if (!tw.description && result.description) {
       tw.description = result.description;
-    }
-    result.twitter = tw;
-  }
-
-  // If twitter exists (either originally or via auto-fill), ensure card type is set.
-  // Next.js resolveTwitter defaults: summary_large_image when images present, else summary.
-  if (result.twitter) {
-    const tw = { ...result.twitter };
-    if (!tw.card) {
-      const images = tw.images;
-      const hasImages = Array.isArray(images) ? images.length > 0 : Boolean(images);
-      tw.card = hasImages ? "summary_large_image" : "summary";
     }
     result.twitter = tw;
   }
@@ -616,11 +640,28 @@ export function postProcessMetadata(merged: Metadata): Metadata {
  *
  * For top-level keys, later entries override earlier ones. `other` custom meta
  * tags are the exception: Next.js merges those across segments.
+ *
+ * Like Next.js's mergeMetadata, an entry's `alternates`, `openGraph.url`,
+ * `pagination` and `itunes.appArgument` resolve as it merges, against its own
+ * effective metadataBase (its own, else the one before it) and the route's
+ * pathname, so a later segment's metadataBase never moves them.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts (accumulateMetadata)
  */
-export function mergeMetadataEntries(entries: readonly MetadataMergeEntry[]): Metadata {
-  return mergeEntries(entries, false);
+export function mergeMetadataEntries(
+  entries: readonly MetadataMergeEntry[],
+  urlOptions?: MetadataUrlOptions,
+  onMergeKey?: MetadataMergeKeyCallback,
+): Metadata {
+  return mergeEntries(entries, false, urlOptions, onMergeKey);
 }
+
+/**
+ * Called with each key and value of an entry that isn't `resolved`, as the
+ * merge reads it, so a caller can inspect the user's metadata without
+ * reading its properties again (like the warnings Next.js's mergeMetadata
+ * collects).
+ */
+export type MetadataMergeKeyCallback = (key: string, value: unknown) => void;
 
 /**
  * Merge metadata into the `parent` a later segment's resolver receives. Like
@@ -631,8 +672,12 @@ export function mergeMetadataEntries(entries: readonly MetadataMergeEntry[]): Me
  * the full merge does.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolvers/resolve-title.ts
  */
-export function mergeParentMetadataEntries(entries: readonly MetadataMergeEntry[]): Metadata {
-  return mergeEntries(entries, true);
+export function mergeParentMetadataEntries(
+  entries: readonly MetadataMergeEntry[],
+  urlOptions?: MetadataUrlOptions,
+  onMergeKey?: MetadataMergeKeyCallback,
+): Metadata {
+  return mergeEntries(entries, true, urlOptions, onMergeKey);
 }
 
 // The other keys whose `title` takes its own template, like `title`'s.
@@ -644,10 +689,29 @@ function titleTemplateOf(title: MetadataTitle | undefined): string | null {
   return typeof title === "object" && title ? (title.template ?? null) : null;
 }
 
-function mergeEntries(entries: readonly MetadataMergeEntry[], resolvedTitle: boolean): Metadata {
+// Next.js's normalizeMetadataBase (resolve-metadata.ts): a string metadataBase
+// becomes a URL before a segment's URLs resolve against it.
+function normalizeMetadataBase(
+  metadataBase: string | URL | null | undefined,
+): URL | null | undefined {
+  if (typeof metadataBase !== "string") return metadataBase;
+  try {
+    return new URL(metadataBase);
+  } catch {
+    throw new Error(`metadataBase is not a valid URL: ${metadataBase}`);
+  }
+}
+
+function mergeEntries(
+  entries: readonly MetadataMergeEntry[],
+  resolvedTitle: boolean,
+  urlOptions: MetadataUrlOptions = {},
+  onMergeKey?: MetadataMergeKeyCallback,
+): Metadata {
   if (entries.length === 0) return {};
 
   const merged: Metadata = {};
+  const pathname = urlOptions.pathname ?? "/";
 
   // The resolved titles' own templates, as Next.js's resolveTitle returns
   // them, and the ones the next titles get (Next.js's `titleTemplates`). An
@@ -658,6 +722,17 @@ function mergeEntries(entries: readonly MetadataMergeEntry[], resolvedTitle: boo
 
   for (const entry of entries) {
     const meta = entry.metadata;
+    // Next.js's mergeMetadata resolves an entry's URLs against its own
+    // metadataBase, else the one it inherits. A resolved entry's are final.
+    const url: MetadataUrlContext | null = entry.resolved
+      ? null
+      : {
+          metadataBase: normalizeMetadataBase(
+            meta.metadataBase !== undefined ? meta.metadataBase : merged.metadataBase,
+          ),
+          pathname,
+          trailingSlash: urlOptions.trailingSlash,
+        };
 
     // Merge non-title keys
     for (const key of Object.keys(meta)) {
@@ -665,9 +740,16 @@ function mergeEntries(entries: readonly MetadataMergeEntry[], resolvedTitle: boo
 
       const incoming = meta[key];
       const existing = merged[key];
+      if (onMergeKey && !entry.resolved) onMergeKey(key, incoming);
 
       if (key === "other" && isOtherMetadata(existing) && isOtherMetadata(incoming)) {
         merged.other = { ...existing, ...incoming };
+      } else if (url && key === "alternates") {
+        merged.alternates = resolveAlternates(meta.alternates, url);
+      } else if (url && key === "pagination") {
+        merged.pagination = resolvePagination(meta.pagination, url);
+      } else if (url && key === "itunes") {
+        merged.itunes = resolveItunes(meta.itunes, url);
       } else if (key === "archives" || key === "assets" || key === "bookmarks") {
         // Next.js resolves these to arrays as it accumulates, so a later
         // segment's `parent` always sees arrays.
@@ -698,6 +780,25 @@ function mergeEntries(entries: readonly MetadataMergeEntry[], resolvedTitle: boo
       merged[key] = social
         ? { ...social, title: resolveTitle(social.title, stashedTemplates[key] ?? undefined) }
         : null;
+    }
+    // The URL of Next.js's resolveOpenGraph.
+    const openGraph = merged.openGraph;
+    if (url && openGraph && Object.hasOwn(meta, "openGraph")) {
+      merged.openGraph = {
+        ...openGraph,
+        url: openGraph.url ? resolveCanonicalUrl(openGraph.url, url) : null,
+      };
+    }
+    // The images of Next.js's resolveOpenGraph and resolveTwitter.
+    for (const key of SOCIAL_TITLE_KEYS) {
+      const social = merged[key];
+      if (url && social && Object.hasOwn(meta, key) && Object.hasOwn(social, "images")) {
+        merged[key] = { ...social, images: resolveSocialImages(social.images, url.metadataBase) };
+      }
+    }
+    // The card of Next.js's resolveTwitter, from this segment's own images.
+    if (merged.twitter && Object.hasOwn(meta, "twitter")) {
+      merged.twitter = withTwitterCard(merged.twitter);
     }
     if (!entry.isPage) stashedTemplates = { ...titleTemplates };
   }
@@ -857,30 +958,36 @@ function getSocialImageMetadataBaseFallback(metadataBase: URL | null | undefined
   return metadataBase || productionDeploymentUrl || defaultMetadataBase;
 }
 
-function trimSlashes(value: string): string {
-  return value.replace(/^\/+|\/+$/g, "");
+// An absolute path with empty, `.` and `..` segments collapsed, as Node's
+// `path.posix` normalizes it.
+function collapsePathSegments(path: string): string {
+  const segments: string[] = [];
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") segments.pop();
+    else segments.push(segment);
+  }
+  return `/${segments.join("/")}`;
 }
 
+// Next.js's resolveUrl joins with `path.posix.join(metadataBase.pathname, url)`:
+// separators and `.`/`..` segments collapse, and a terminal slash stays.
 function joinMetadataPath(basePathname: string, pathname: string): string {
-  if (!basePathname || basePathname === "/") {
-    return pathname;
-  }
-
-  const base = trimSlashes(basePathname);
-  const path = trimSlashes(pathname);
-  return path ? `/${base}/${path}` : `/${base}`;
+  const joined = pathname ? `${basePathname || "/"}/${pathname}` : basePathname || "/";
+  const collapsed = collapsePathSegments(joined);
+  return joined.endsWith("/") && collapsed !== "/" ? `${collapsed}/` : collapsed;
 }
 
+// Next.js's resolveRelativeUrl (resolvers/resolve-url.ts) resolves `./` URLs
+// with `path.posix.resolve(pathname, url)`: `.` and `..` segments collapse and
+// a trailing slash drops. Any other URL, a bare `.` included, is left to the
+// metadataBase join.
 function resolveRelativeMetadataUrl(url: string, pathname: string): string {
-  if (url === "." || url === "./") {
-    return pathname || "/";
-  }
   if (!url.startsWith("./")) {
     return url;
   }
 
-  const base = pathname === "/" ? "" : pathname.replace(/\/+$/g, "");
-  return `${base}/${url.slice(2)}`;
+  return collapsePathSegments(`${pathname}/${url}`);
 }
 
 function formatResolvedMetadataUrl(url: URL): string {
@@ -895,18 +1002,11 @@ function formatResolvedMetadataUrl(url: URL): string {
 const TRAILING_SLASH_FILE_REGEX =
   /^(?:\/((?!\.well-known(?:\/.*)?)((?:[^/]+\/)*)([^/]+\.\w+)))(\/?|$)/i;
 
-/**
- * Next.js passes every absolute metadata URL through `new URL()`
- * (resolvers/resolve-url.ts `resolveUrl`), so a space or other unsafe
- * character in an og:image or twitter:image is percent-encoded (#3066).
- * Relative and unparseable values are returned unchanged.
- */
-function encodeAbsoluteMetadataUrl(value: string): string {
-  if (!/^[a-z][a-z\d+.-]*:/i.test(value)) return value;
+function parseAbsoluteUrl(value: string): URL | null {
   try {
-    return new URL(value).href;
+    return new URL(value);
   } catch {
-    return value;
+    return null;
   }
 }
 
@@ -916,66 +1016,133 @@ function resolveMetadataUrl(
   trailingSlash?: boolean,
 ): string {
   const value = stringifyUrl(url);
-  if (!metadataBase) {
-    return encodeAbsoluteMetadataUrl(value);
+  // Like Next.js's resolveUrl, a value is absolute only when it parses
+  // without a base: a protocol-relative `//host/path` joins the base path.
+  const absolute = parseAbsoluteUrl(value);
+  // resolveUrl returns that URL object, which renders serialized, so a space
+  // or other unsafe character in it is percent-encoded (#3066).
+  let result = absolute ? formatResolvedMetadataUrl(absolute) : value;
+  let composed = absolute;
+  if (metadataBase) {
+    try {
+      composed = absolute ?? new URL(joinMetadataPath(metadataBase.pathname, value), metadataBase);
+    } catch {
+      return value;
+    }
+    if (absolute && composed.origin !== metadataBase.origin) {
+      return formatResolvedMetadataUrl(absolute);
+    }
+    result = formatResolvedMetadataUrl(composed);
   }
-
-  try {
-    const isAbsolute = isAbsoluteOrProtocolRelativeUrl(value);
-    const composed = isAbsolute
-      ? new URL(value, metadataBase)
-      : new URL(joinMetadataPath(metadataBase.pathname, value), metadataBase);
-    if (isAbsolute && composed.origin !== metadataBase.origin) {
-      return encodeAbsoluteMetadataUrl(value);
-    }
-    // Match Next.js's resolveAbsoluteUrlWithPathname: only ADD a trailing slash
-    // when trailingSlash is true; never strip when false. See
-    // packages/next/src/lib/metadata/resolvers/resolve-url.ts.
-    if (trailingSlash === true && composed.search === "") {
-      if (
-        composed.pathname !== "/" &&
-        !composed.pathname.endsWith("/") &&
-        !TRAILING_SLASH_FILE_REGEX.test(composed.pathname)
-      ) {
-        composed.pathname += "/";
-      }
-    }
-    const result = formatResolvedMetadataUrl(composed);
-    // formatResolvedMetadataUrl collapses pathname '/' with no query to bare
-    // origin (no trailing slash). For trailingSlash:true restore the slash.
-    if (trailingSlash === true && result === metadataBase.origin) {
-      return `${metadataBase.origin}/`;
-    }
-    return result;
-  } catch {
-    return value;
+  // Next.js's resolveAbsoluteUrlWithPathname (resolvers/resolve-url.ts) only
+  // ADDS a trailing slash, to the end of the resolved string, unless it
+  // already ends in one, contains a `?` anywhere or is a file URL. Without a
+  // metadataBase the value stays as written, and only an absolute one gets it.
+  if (
+    trailingSlash === true &&
+    composed &&
+    !result.endsWith("/") &&
+    !result.includes("?") &&
+    !TRAILING_SLASH_FILE_REGEX.test(composed.pathname)
+  ) {
+    return `${result}/`;
   }
+  return result;
 }
 
-function resolveCanonicalUrl(
-  url: string | URL,
-  metadataBase: URL | null | undefined,
-  pathname: string,
-  trailingSlash?: boolean,
-): string {
+/** A segment's effective metadataBase, with the route's pathname and trailingSlash. */
+type MetadataUrlContext = {
+  metadataBase: URL | null | undefined;
+  pathname: string;
+  trailingSlash?: boolean;
+};
+
+function resolveCanonicalUrl(url: string | URL, context: MetadataUrlContext): string {
+  const { metadataBase, pathname, trailingSlash } = context;
   if (url instanceof URL) {
     return resolveMetadataUrl(url, metadataBase, trailingSlash);
   }
   return resolveMetadataUrl(resolveRelativeMetadataUrl(url, pathname), metadataBase, trailingSlash);
 }
 
-function resolveAlternateUrl(
-  url: string | URL,
-  metadataBase: URL | null | undefined,
-  pathname: string,
-  trailingSlash?: boolean,
-): string {
+function resolveAlternateUrl(url: string | URL, context: MetadataUrlContext): string {
   if (url instanceof URL) {
-    const resolvedUrl = new URL(pathname, url);
+    const resolvedUrl = new URL(context.pathname, url);
     url.searchParams.forEach((value, key) => resolvedUrl.searchParams.set(key, value));
-    return resolveMetadataUrl(resolvedUrl, metadataBase, trailingSlash);
+    return resolveMetadataUrl(resolvedUrl, context.metadataBase, context.trailingSlash);
   }
-  return resolveCanonicalUrl(url, metadataBase, pathname, trailingSlash);
+  return resolveCanonicalUrl(url, context);
+}
+
+function isUrlValue(value: unknown): value is string | URL {
+  return typeof value === "string" || value instanceof URL;
+}
+
+// Next.js's resolveUrlValuesOfObject (resolvers/resolve-basics.ts).
+function resolveAlternateUrls(
+  urls: AlternateUrls | null | undefined,
+  context: MetadataUrlContext,
+): Record<string, AlternateLinkDescriptor[]> | null {
+  if (!urls) return null;
+  const result: Record<string, AlternateLinkDescriptor[]> = {};
+  for (const [key, value] of Object.entries(urls)) {
+    if (isUrlValue(value)) {
+      result[key] = [{ url: resolveAlternateUrl(value, context) }];
+    } else if (value && value.length) {
+      result[key] = value.map((item) => ({
+        url: resolveAlternateUrl(item.url, context),
+        title: item.title,
+      }));
+    }
+  }
+  return result;
+}
+
+// Next.js's resolveAlternates and resolveCanonicalUrl (resolvers/resolve-basics.ts).
+function resolveAlternates(
+  alternates: Metadata["alternates"],
+  context: MetadataUrlContext,
+): Metadata["alternates"] {
+  if (!alternates) return null;
+  const { canonical } = alternates;
+  const canonicalUrl = canonical && (isUrlValue(canonical) ? canonical : canonical.url);
+  return {
+    canonical: canonicalUrl ? { url: resolveAlternateUrl(canonicalUrl, context) } : null,
+    languages: resolveAlternateUrls(alternates.languages, context),
+    media: resolveAlternateUrls(alternates.media, context),
+    types: resolveAlternateUrls(alternates.types, context),
+  };
+}
+
+// Next.js's resolvePagination (resolvers/resolve-basics.ts).
+function resolvePagination(
+  pagination: Metadata["pagination"],
+  context: MetadataUrlContext,
+): NonNullable<Metadata["pagination"]> {
+  return {
+    previous: pagination?.previous ? resolveAlternateUrl(pagination.previous, context) : null,
+    next: pagination?.next ? resolveAlternateUrl(pagination.next, context) : null,
+  };
+}
+
+// Next.js's resolveItunes (resolvers/resolve-basics.ts).
+function resolveItunes(
+  itunes: Metadata["itunes"],
+  context: MetadataUrlContext,
+): Metadata["itunes"] {
+  if (!itunes) return null;
+  return {
+    appId: itunes.appId,
+    appArgument: itunes.appArgument ? resolveAlternateUrl(itunes.appArgument, context) : undefined,
+  };
+}
+
+/** The links an alternates entry renders, merged or as written. */
+function alternateLinkDescriptors(
+  value: string | URL | AlternateLinkDescriptor[] | null | undefined,
+): AlternateLinkDescriptor[] {
+  if (!value) return [];
+  return isUrlValue(value) ? [{ url: value }] : value;
 }
 
 function isSocialImageDescriptor(
@@ -984,30 +1151,76 @@ function isSocialImageDescriptor(
   return typeof value === "object" && !(value instanceof URL);
 }
 
-function isMetadataRouteSocialImage(value: SocialImageDescriptor): boolean {
-  return Reflect.get(value, "metadataRoute") === true;
+type SocialImages = NonNullable<Metadata["openGraph"]>["images"];
+
+// Next.js's isFullStringUrl (lib/url.ts).
+const FULL_STRING_URL_REGEX = /https?:\/\//;
+
+// Next.js's resolveUrl (resolvers/resolve-url.ts), stringified like
+// convertUrlsToStrings does: an absolute URL is parsed as it is, whatever its
+// origin, and the result is always URL#toString, so an origin root keeps its
+// trailing slash.
+function resolveSocialImageUrl(url: string | URL, metadataBase: URL): string {
+  if (url instanceof URL) return url.href;
+  const absolute = parseAbsoluteUrl(url);
+  if (absolute) return absolute.href;
+  return new URL(joinMetadataPath(metadataBase.pathname, url), metadataBase).href;
 }
 
-function resolveSocialImageUrl(
-  image: string | URL | SocialImageDescriptor,
-  metadataBase: URL | null | undefined,
-): string {
-  const imageUrl = isSocialImageDescriptor(image) ? image.url : image;
-  const metadataRoute = isSocialImageDescriptor(image) && isMetadataRouteSocialImage(image);
-  if (
-    typeof imageUrl === "string" &&
-    !isAbsoluteOrProtocolRelativeUrl(imageUrl) &&
-    (!metadataBase || metadataRoute)
-  ) {
-    return resolveMetadataUrl(imageUrl, getSocialImageMetadataBaseFallback(metadataBase));
+/**
+ * Next.js's resolveImages (resolvers/resolve-opengraph.ts): every image as a
+ * descriptor whose URL is resolved against `metadataBase`. A relative URL
+ * uses the social-image fallback base when there is no metadataBase, or when
+ * it is a file-based `opengraph-image`/`twitter-image`
+ * (`isStaticMetadataRouteFile`).
+ */
+export function resolveSocialImages(
+  images: SocialImages | null,
+  metadataBase: string | URL | null | undefined,
+  isStaticMetadataRouteFile = false,
+): SocialImageDescriptor[] | undefined {
+  const items = resolveAsArrayOrUndefined(images);
+  if (!items) return undefined;
+  const base = normalizeMetadataBase(metadataBase);
+  const resolved: SocialImageDescriptor[] = [];
+  for (const item of items) {
+    if (!item) continue;
+    const descriptor = isSocialImageDescriptor(item) ? item : { url: item };
+    if (!descriptor.url) continue;
+    // Like Next.js's isFullStringUrl, only an http(s) URL is absolute, so a
+    // protocol-relative `//host/path` is relative. Without a base, its
+    // resolveUrl falls back to the local server.
+    const isRelativeUrl =
+      typeof descriptor.url === "string" && !FULL_STRING_URL_REGEX.test(descriptor.url);
+    const imageBase =
+      isRelativeUrl && (!base || isStaticMetadataRouteFile)
+        ? getSocialImageMetadataBaseFallback(base)
+        : (base ?? createLocalMetadataBase());
+    // Like convertUrlsToStrings, every other URL field, such as `secureUrl`,
+    // is stringified as it is, without the metadataBase.
+    const fields = Object.fromEntries(
+      Object.entries(descriptor).map(([key, value]) => [
+        key,
+        value instanceof URL ? value.href : value,
+      ]),
+    );
+    resolved.push({ ...fields, url: resolveSocialImageUrl(descriptor.url, imageBase) });
   }
-  return resolveMetadataUrl(imageUrl, metadataBase);
+  return resolved;
+}
+
+/** The URL a social image renders, resolved as it merged. */
+function socialImageUrl(image: string | URL | SocialImageDescriptor): string {
+  return stringifyUrl(isSocialImageDescriptor(image) ? image.url : image);
 }
 
 type MetadataHeadProps = {
+  /**
+   * Merged metadata. Like Next.js's, its alternates, `openGraph.url`,
+   * `openGraph.images`, `twitter.images`, pagination and `itunes.appArgument`
+   * are already resolved per segment, and render as they are.
+   */
   metadata: Metadata;
-  pathname?: string;
-  trailingSlash?: boolean;
   streamedIconKey?: string;
 };
 
@@ -1066,6 +1279,7 @@ function renderMetadataElementToHtml(node: unknown): string {
         "color",
         "media",
         "fetchPriority",
+        "title",
       ])}>`;
     default:
       return "";
@@ -1074,25 +1288,14 @@ function renderMetadataElementToHtml(node: unknown): string {
 
 export function renderMetadataToHtml(
   metadata: Metadata,
-  pathname = "/",
-  options?: { trailingSlash?: boolean; streamedIconKey?: string },
+  options?: { streamedIconKey?: string },
 ): string {
   return renderMetadataElementToHtml(
-    MetadataHead({
-      metadata,
-      pathname,
-      trailingSlash: options?.trailingSlash,
-      streamedIconKey: options?.streamedIconKey,
-    }),
+    MetadataHead({ metadata, streamedIconKey: options?.streamedIconKey }),
   );
 }
 
-export function MetadataHead({
-  metadata,
-  pathname = "/",
-  trailingSlash,
-  streamedIconKey,
-}: MetadataHeadProps) {
+export function MetadataHead({ metadata, streamedIconKey }: MetadataHeadProps) {
   const elements: React.ReactElement[] = [];
   let key = 0;
 
@@ -1240,26 +1443,14 @@ export function MetadataHead({
     }
   }
 
-  // Pagination resolves like an alternate URL (Next.js's resolvePagination).
+  // Pagination, resolved as it merged (Next.js's resolvePagination).
   if (metadata.pagination) {
     const { previous, next } = metadata.pagination;
     if (previous) {
-      elements.push(
-        <link
-          key={key++}
-          rel="prev"
-          href={resolveAlternateUrl(previous, base, pathname, trailingSlash)}
-        />,
-      );
+      elements.push(<link key={key++} rel="prev" href={stringifyUrl(previous)} />);
     }
     if (next) {
-      elements.push(
-        <link
-          key={key++}
-          rel="next"
-          href={resolveAlternateUrl(next, base, pathname, trailingSlash)}
-        />,
-      );
+      elements.push(<link key={key++} rel="next" href={stringifyUrl(next)} />);
     }
   }
 
@@ -1271,13 +1462,7 @@ export function MetadataHead({
     if (og.description)
       elements.push(<meta key={key++} property="og:description" content={og.description} />);
     if (og.url) {
-      elements.push(
-        <meta
-          key={key++}
-          property="og:url"
-          content={resolveCanonicalUrl(og.url, base, pathname, trailingSlash)}
-        />,
-      );
+      elements.push(<meta key={key++} property="og:url" content={stringifyUrl(og.url)} />);
     }
     if (og.siteName)
       elements.push(<meta key={key++} property="og:site_name" content={og.siteName} />);
@@ -1304,10 +1489,19 @@ export function MetadataHead({
             ? og.images
             : [og.images];
       for (const img of imgList) {
-        elements.push(
-          <meta key={key++} property="og:image" content={resolveSocialImageUrl(img, base)} />,
-        );
+        elements.push(<meta key={key++} property="og:image" content={socialImageUrl(img)} />);
+        // Next.js's per-image order: url, secure_url, type, width, height, alt.
         if (typeof img !== "string" && !(img instanceof URL)) {
+          if (img.secureUrl)
+            elements.push(
+              <meta
+                key={key++}
+                property="og:image:secure_url"
+                content={stringifyUrl(img.secureUrl)}
+              />,
+            );
+          if (img.type)
+            elements.push(<meta key={key++} property="og:image:type" content={img.type} />);
           if (img.width)
             elements.push(
               <meta key={key++} property="og:image:width" content={String(img.width)} />,
@@ -1316,8 +1510,6 @@ export function MetadataHead({
             elements.push(
               <meta key={key++} property="og:image:height" content={String(img.height)} />,
             );
-          if (img.type)
-            elements.push(<meta key={key++} property="og:image:type" content={img.type} />);
           if (img.alt)
             elements.push(<meta key={key++} property="og:image:alt" content={img.alt} />);
         }
@@ -1405,10 +1597,21 @@ export function MetadataHead({
             ? tw.images
             : [tw.images];
       for (const img of imgList) {
-        elements.push(
-          <meta key={key++} name="twitter:image" content={resolveSocialImageUrl(img, base)} />,
-        );
+        elements.push(<meta key={key++} name="twitter:image" content={socialImageUrl(img)} />);
+        // Next.js's per-image order: url, alt, secure_url, type, width, height.
         if (typeof img !== "string" && !(img instanceof URL)) {
+          if (img.alt) {
+            elements.push(<meta key={key++} name="twitter:image:alt" content={img.alt} />);
+          }
+          if (img.secureUrl) {
+            elements.push(
+              <meta
+                key={key++}
+                name="twitter:image:secure_url"
+                content={stringifyUrl(img.secureUrl)}
+              />,
+            );
+          }
           if (img.type) {
             elements.push(<meta key={key++} name="twitter:image:type" content={img.type} />);
           }
@@ -1421,9 +1624,6 @@ export function MetadataHead({
             elements.push(
               <meta key={key++} name="twitter:image:height" content={String(img.height)} />,
             );
-          }
-          if (img.alt) {
-            elements.push(<meta key={key++} name="twitter:image:alt" content={img.alt} />);
           }
         }
       }
@@ -1534,52 +1734,33 @@ export function MetadataHead({
     elements.push(<link key={key++} rel="manifest" href={stringifyUrl(metadata.manifest)} />);
   }
 
-  // Alternates
+  // Alternates, resolved as they merged (Next.js's resolveAlternates).
   if (metadata.alternates) {
     const alt = metadata.alternates;
-    if (alt.canonical) {
-      elements.push(
-        <link
-          key={key++}
-          rel="canonical"
-          href={resolveCanonicalUrl(alt.canonical, base, pathname, trailingSlash)}
-        />,
-      );
+    const canonical =
+      alt.canonical && (isUrlValue(alt.canonical) ? alt.canonical : alt.canonical.url);
+    if (canonical) {
+      elements.push(<link key={key++} rel="canonical" href={stringifyUrl(canonical)} />);
     }
-    if (alt.languages) {
-      for (const [lang, href] of Object.entries(alt.languages)) {
-        elements.push(
-          <link
-            key={key++}
-            rel="alternate"
-            hrefLang={lang}
-            href={resolveAlternateUrl(href, base, pathname, trailingSlash)}
-          />,
-        );
-      }
-    }
-    if (alt.media) {
-      for (const [media, href] of Object.entries(alt.media)) {
-        elements.push(
-          <link
-            key={key++}
-            rel="alternate"
-            media={media}
-            href={resolveAlternateUrl(href, base, pathname, trailingSlash)}
-          />,
-        );
-      }
-    }
-    if (alt.types) {
-      for (const [type, href] of Object.entries(alt.types)) {
-        elements.push(
-          <link
-            key={key++}
-            rel="alternate"
-            type={type}
-            href={resolveAlternateUrl(href, base, pathname, trailingSlash)}
-          />,
-        );
+    const alternateLinks = [
+      ["hrefLang", alt.languages],
+      ["media", alt.media],
+      ["type", alt.types],
+    ] as const;
+    for (const [attribute, urls] of alternateLinks) {
+      for (const [name, value] of Object.entries(urls ?? {})) {
+        for (const descriptor of alternateLinkDescriptors(value)) {
+          if (!descriptor.url) continue;
+          elements.push(
+            <link
+              key={key++}
+              rel="alternate"
+              {...{ [attribute]: name }}
+              href={stringifyUrl(descriptor.url)}
+              {...(descriptor.title ? { title: descriptor.title } : undefined)}
+            />,
+          );
+        }
       }
     }
   }

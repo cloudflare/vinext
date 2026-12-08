@@ -9,6 +9,7 @@ import {
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 
 const PRERENDER_DISCOVERY_PATHS = new Set([
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
@@ -33,6 +34,11 @@ export function workerCapabilityMatches(provided: string, expected: string): boo
   return mismatch === 0;
 }
 
+/** The pathname routing sees for `request`, with unreserved escapes decoded. */
+function canonicalPathname(request: Request): string {
+  return decodePercentEncodedUnreserved(new URL(request.url).pathname);
+}
+
 /**
  * Respond to an authenticated staged-version readiness request without
  * invoking middleware, routing, or rendering. The CDN adapter validates the
@@ -43,9 +49,12 @@ export function createWorkerPrerenderReadinessResponse(
   request: Request,
 ): Response | null {
   // Keep the ordinary request path to one cheap string scan. Only parse the
-  // URL when it could be the reserved readiness endpoint.
-  if (!request.url.includes(VINEXT_PRERENDER_READINESS_PATH)) return null;
-  if (new URL(request.url).pathname !== VINEXT_PRERENDER_READINESS_PATH) return null;
+  // URL when it could be the reserved readiness endpoint, in any spelling
+  // that routing canonicalizes to it (`/__v%69next/...`).
+  if (!request.url.includes(VINEXT_PRERENDER_READINESS_PATH) && !request.url.includes("%")) {
+    return null;
+  }
+  if (canonicalPathname(request) !== VINEXT_PRERENDER_READINESS_PATH) return null;
 
   if (
     ctx.isPrerenderPathDiscovery !== true ||
@@ -90,8 +99,7 @@ export function createWorkerPrerenderDiscoveryContext(
     return base;
   }
 
-  const pathname = new URL(request.url).pathname;
-  if (!isWorkerPrerenderDiscoveryPath(pathname)) return base;
+  if (!isWorkerPrerenderDiscoveryPath(canonicalPathname(request))) return base;
 
   return { ...base, isPrerenderPathDiscovery: true };
 }

@@ -16183,14 +16183,14 @@ describe("checkHasConditions", () => {
     ).toBe(false);
   });
 
-  // Ported from Next.js matchHas, which uses `value.slice(-1)[0]` when the
-  // parsed query contains duplicate keys.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/router/utils/prepare-destination.ts
-  it("uses the last duplicate query value for has and missing", async () => {
-    const { checkHasConditions } = await import("../packages/vinext/src/config/config-matchers.js");
+  // Middleware and handlers read a duplicate query key's first value with
+  // `URLSearchParams.get()`, so has/missing value conditions test that value.
+  it("uses the first duplicate query value for has and missing", async () => {
+    const { checkHasConditions, matchHeaders, matchRedirect, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
     const ctx = {
       ...makeCtx(),
-      query: new URLSearchParams("role=guest&role=admin&blocked=1&blocked=0"),
+      query: new URLSearchParams("role=admin&role=guest&blocked=0&blocked=1"),
     };
 
     expect(
@@ -16205,6 +16205,30 @@ describe("checkHasConditions", () => {
     expect(
       checkHasConditions(undefined, [{ type: "query", key: "blocked", value: "0" }], ctx),
     ).toBe(false);
+    // An empty first value is still the value the request carries.
+    expect(
+      checkHasConditions([{ type: "query", key: "role", value: "admin" }], undefined, {
+        ...ctx,
+        query: new URLSearchParams("role=&role=admin"),
+      }),
+    ).toBe(false);
+
+    // Config rules capture named groups from the same value.
+    const has = [{ type: "query" as const, key: "role", value: "(?<role>.+)" }];
+    expect(matchRewrite("/a", [{ source: "/a", destination: "/b/:role", has }], ctx)).toBe(
+      "/b/admin",
+    );
+    expect(
+      matchRedirect("/a", [{ source: "/a", destination: "/b/:role", permanent: false, has }], ctx)
+        ?.destination,
+    ).toBe("/b/admin");
+    expect(
+      matchHeaders(
+        "/a",
+        [{ source: "/a", has, headers: [{ key: "x-role", value: ":role" }] }],
+        ctx,
+      ),
+    ).toEqual([{ key: "x-role", value: "admin" }]);
   });
 
   it('treats value: "" as presence-only for every condition type', async () => {

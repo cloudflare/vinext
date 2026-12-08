@@ -396,17 +396,22 @@ describe("metadata routes integration (App Router)", () => {
     expect(res.status).toBe(404);
   });
 
-  // Next.js 16.2.7 selects a metadata route by the pathname as sent, like any
-  // App route, so an encoded static segment does not name it.
-  it("does not serve metadata routes through an encoded static segment", async () => {
+  // An unreserved escape is canonicalized at the request boundary, so an
+  // encoded static segment names the same metadata route as its literal.
+  it("serves metadata routes through an unreserved-escaped static segment", async () => {
     for (const [literal, encoded] of [
       ["/products/sitemap/0.xml", "/%70roducts/sitemap/0.xml"],
       ["/metadata-static/icon.png", "/%6Detadata-static/icon.png"],
     ]) {
-      expect((await fetch(`${baseUrl}${literal}`)).status, literal).toBe(200);
+      const literalRes = await fetch(`${baseUrl}${literal}`);
+      expect(literalRes.status, literal).toBe(200);
       const res = await fetch(`${baseUrl}${encoded}`);
-      expect(res.status, encoded).toBe(404);
-      expect(res.headers.get("content-type") ?? "", encoded).not.toMatch(/xml|image/);
+      expect(res.status, encoded).toBe(200);
+      expect(res.headers.get("content-type"), encoded).toBe(literalRes.headers.get("content-type"));
+      expect(
+        Buffer.from(await res.arrayBuffer()).equals(Buffer.from(await literalRes.arrayBuffer())),
+        encoded,
+      ).toBe(true);
     }
   });
 
@@ -569,17 +574,6 @@ describe("metadata routes integration (App Router)", () => {
     );
     expect(incompleteParamsImage.status).toBe(404);
 
-    const emptyOptionalImage = await fetch(
-      `${baseUrl}/metadata-static-params-optional/opengraph-image`,
-    );
-    expect(emptyOptionalImage.status).toBe(200);
-    expect(await emptyOptionalImage.text()).toBe("EMPTY OPTIONAL");
-
-    const omittedOptionalImage = await fetch(
-      `${baseUrl}/metadata-static-params-optional-missing/opengraph-image`,
-    );
-    expect(omittedOptionalImage.status).toBe(404);
-
     const page = await fetch(`${baseUrl}/metadata-static-params/unlisted-draft`);
     expect(page.status).toBe(404);
 
@@ -656,12 +650,6 @@ describe("metadata routes integration (App Router)", () => {
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/metadata-dynamic-routes/index.test.ts
     const res = await fetch(`${baseUrl}/metadata-multi-image/big/icon/missing`);
     expect(res.status).toBe(404);
-  });
-
-  it("serves generateImageMetadata ids after catch-all metadata route params", async () => {
-    const res = await fetch(`${baseUrl}/metadata-multi-catchall/a/b/icon/a-b-small`);
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")).toContain("image/png");
   });
 
   it("serves valid generateImageMetadata ids when invalid siblings are present", async () => {

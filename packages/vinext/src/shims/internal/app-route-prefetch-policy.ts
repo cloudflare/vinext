@@ -19,7 +19,7 @@ import {
   matchRouteWithTrieRawPathname,
 } from "../../routing/route-matching.js";
 import { matchRoutePatternPrefix, matchRoutePatternRaw } from "../../routing/route-pattern.js";
-import { splitPathSegments } from "../../routing/utils.js";
+import { decodePercentEncodedUnreserved, splitPathSegments } from "../../routing/utils.js";
 import { stripBasePath } from "../../utils/base-path.js";
 
 declare global {
@@ -89,7 +89,9 @@ function toSameOriginRouteHref(href: string): string | null {
 
   if (url.origin !== window.location.origin) return null;
 
-  return `${stripBasePath(url.pathname, __basePath)}${url.search}`;
+  // The canonical pathname, as the server routes it: `/%70hotos/1` is `/photos/1`.
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
+  return `${stripBasePath(pathname, __basePath)}${url.search}`;
 }
 
 /** Href that cannot be prefetched: no request, nothing reusable. */
@@ -229,7 +231,8 @@ export function resolveAutoAppRoutePrefetch(
   const rendersDynamically = resolveRendersDynamically(
     routes,
     route,
-    interceptionContext,
+    // The server canonicalizes the interception-context header the same way.
+    interceptionContext === null ? null : decodePercentEncodedUnreserved(interceptionContext),
     routeUrl.pathname,
   );
   const isReusablePage =

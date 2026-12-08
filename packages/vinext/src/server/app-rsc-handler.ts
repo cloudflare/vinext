@@ -183,7 +183,7 @@ import {
   normalizeTrailingSlash,
   normalizeTrailingSlashPathname,
   resolvePublicFileRoute,
-  stripRequestUrlFragment,
+  canonicalizeRequestUrl,
 } from "./request-pipeline.js";
 import {
   matchPrerenderRouteParamsPayload,
@@ -2037,11 +2037,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   const servePublicFileIfMatched = (): Response | null => {
     if (!filesystemRouteEligible) return null;
     const publicFileResponse = resolvePublicFileRoute({
-      // A direct request pathname is already normalized; a rewrite
-      // destination is still URL-encoded.
-      cleanPathname: cleanPathnameIsRequestPathname
-        ? cleanPathname
-        : normalizePathnameForRouteMatch(cleanPathname),
+      // A rewrite destination is still URL-encoded, like the request pathname.
+      pathname: cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
       middlewareContext,
       publicFiles: options.publicFiles,
       request,
@@ -3831,8 +3828,9 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     // connection signal only until a clone materializes its native Request,
     // whose signal merely follows it.
     const rawRequestSignal = hostRequest.signal;
-    // srvx (Nitro, `vite preview`) keeps a `#fragment` sent on the request line.
-    const rawRequest = stripRequestUrlFragment(hostRequest);
+    // srvx (Nitro, `vite preview`) keeps a `#fragment` sent on the request line,
+    // and `/%61dmin` must reach middleware and config rules as `/admin`.
+    const rawRequest = canonicalizeRequestUrl(hostRequest);
     // Strip forged internal headers at the App Router request boundary.
     // Must happen BEFORE headersContextFromRequest() and
     // requestContextFromRequest() so the captured context never contains
