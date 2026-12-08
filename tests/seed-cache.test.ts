@@ -18,7 +18,11 @@ import {
   type CacheHandlerValue,
   type IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache.js";
-import { appIsrCacheKey, appIsrFallbackShellKey } from "../packages/vinext/src/server/isr-cache.js";
+import {
+  appIsrCacheKey,
+  appIsrFallbackShellKey,
+  pagesIsrCacheKey,
+} from "../packages/vinext/src/server/isr-cache.js";
 import { getRenderedConcreteUrlPathsForRoute } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { seedMemoryCacheFromPrerender } from "../packages/vinext/src/server/seed-cache.js";
 
@@ -1093,5 +1097,86 @@ describe("seedMemoryCacheFromPrerender", () => {
     await seedMemoryCacheFromPrerender(serverDir);
 
     expect(getRenderedConcreteUrlPathsForRoute("/en/blog/:slug")).toBeUndefined();
+  });
+  // ── Pages Router routes (#4389) ───────────────────────────────────────────
+
+  // The Node production server served every prerendered Pages route by
+  // rendering it again, as only App Router entries were seeded. They are
+  // seeded under the Pages handler's own keys and values now.
+  it("seeds prerendered Pages Router pages, redirects and notFound results", async () => {
+    const buildId = "test-build-pages";
+    const props = { pageProps: { slug: "first" }, __N_SSG: true };
+    const nextData = JSON.stringify({ props, gsp: true });
+    const html = `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`;
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        routes: [
+          {
+            route: "/posts/:slug",
+            path: "/posts/first",
+            status: "rendered",
+            revalidate: 30,
+            router: "pages",
+          },
+          {
+            route: "/posts/:slug",
+            path: "/posts/gone",
+            status: "rendered",
+            revalidate: 30,
+            router: "pages",
+            notFound: true,
+          },
+          {
+            route: "/posts/:slug",
+            path: "/posts/moved",
+            status: "rendered",
+            revalidate: false,
+            router: "pages",
+            redirectProps: { __N_REDIRECT: "/posts/first", __N_REDIRECT_STATUS: 307 },
+          },
+        ],
+      },
+      {
+        "posts/first.html": html,
+        "posts/gone.html": "<html>404</html>",
+        "posts/moved.html": "<html></html>",
+      },
+    );
+
+    expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(3);
+
+    const page = await getCacheHandler().get(pagesIsrCacheKey("/posts/first", buildId));
+    expect(page?.value).toMatchObject({ kind: "PAGES", html, pageData: props, status: 200 });
+    expect(page?.cacheControl).toMatchObject({ revalidate: 30 });
+
+    const redirect = await getCacheHandler().get(pagesIsrCacheKey("/posts/moved", buildId));
+    expect(redirect?.value).toEqual({
+      kind: "REDIRECT",
+      props: { __N_REDIRECT: "/posts/first", __N_REDIRECT_STATUS: 307 },
+    });
+
+    const notFound = await getCacheHandler().get(pagesIsrCacheKey("/posts/gone", buildId));
+    expect(notFound).not.toBeNull();
+    expect(notFound?.value).toBeNull();
+  });
+
+  it("leaves Pages routes that getServerSideProps renders out of the cache", async () => {
+    const buildId = "test-build-gssp";
+    const nextData = JSON.stringify({ props: { pageProps: {} }, gssp: true });
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        routes: [{ route: "/dashboard", status: "rendered", router: "pages" }],
+      },
+      {
+        "dashboard.html": `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`,
+      },
+    );
+
+    expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(0);
+    expect(await getCacheHandler().get(pagesIsrCacheKey("/dashboard", buildId))).toBeNull();
   });
 });

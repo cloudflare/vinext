@@ -1,12 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import {
-  appIsrCacheKey,
-  appIsrFallbackShellKey,
-  pagesIsrCacheKey,
-} from "vinext/internal/server/isr-cache";
-import { extractVinextNextDataJson } from "vinext/internal/client/vinext-next-data";
+import { appIsrCacheKey, appIsrFallbackShellKey } from "vinext/internal/server/isr-cache";
+import { collectPrerenderedPagesEntries } from "vinext/internal/server/prerendered-pages-entries";
 import {
   isFallbackShellArtifactPath,
   readPrerenderManifest,
@@ -30,18 +26,6 @@ const WORKERS_STATIC_ASSET_MAX_BYTES = 25 * 1024 * 1024;
 
 function cacheAssetId(key: string): string {
   return createHash("sha256").update(key).digest("hex");
-}
-
-function pagesCacheKey(pathname: string, locale: string | undefined, buildId: string): string {
-  // Strip the explicit prerender locale, just as the request handler does.
-  let pagesPathname = new URL(`https://vinext.invalid${pathname}`).pathname;
-  if (locale) {
-    const prefix = `/${locale}`;
-    if (pagesPathname === prefix) pagesPathname = "/";
-    else if (pagesPathname.startsWith(`${prefix}/`))
-      pagesPathname = pagesPathname.slice(prefix.length);
-  }
-  return pagesIsrCacheKey(pagesPathname, buildId, locale ? `locale:${locale}` : undefined);
 }
 
 function cacheControl(route: PrerenderManifestRoute) {
@@ -151,69 +135,6 @@ export function finalizeStaticAssetsPrerenderOutput(
           route,
         ),
       );
-    } else if (route.router === "pages") {
-      const sourcePath = path.join(
-        prerenderDir,
-        getOutputPath(pathname, manifest.trailingSlash ?? false),
-      );
-      if (!fs.existsSync(sourcePath)) continue;
-      const html = fs.readFileSync(sourcePath, "utf8");
-      const key = pagesCacheKey(pathname, route.locale, manifest.buildId);
-      if (route.notFound) {
-        count += Number(
-          writeCacheAsset(outputDir, index, key, "not-found", sourcePath, route, "null"),
-        );
-        continue;
-      }
-      if (route.redirectProps) {
-        count += Number(
-          writeCacheAsset(
-            outputDir,
-            index,
-            key,
-            "redirect",
-            sourcePath,
-            route,
-            JSON.stringify(route.redirectProps),
-          ),
-        );
-        continue;
-      }
-      const json = extractVinextNextDataJson(html);
-      // Only GSP terminal results receive manifest metadata above. Redirects
-      // produced before page rendering must keep running at request time.
-      if (json === null) continue;
-      const nextData = JSON.parse(json) as {
-        props?: object;
-        gsp?: boolean;
-        autoExport?: boolean;
-        locale?: string;
-      };
-      // Do not freeze getInitialProps/SSR pages that a source-only prerender
-      // classification may have admitted (for example, custom _app props).
-      if (nextData.gsp !== true && nextData.autoExport !== true) continue;
-      if (!nextData.props || typeof nextData.props !== "object") {
-        throw new Error(`[vinext] Missing prerendered Pages props for ${pathname}`);
-      }
-      count += Number(
-        writeCacheAsset(
-          outputDir,
-          index,
-          pagesCacheKey(pathname, nextData.locale ?? route.locale, manifest.buildId),
-          "pages",
-          sourcePath,
-          {
-            ...route,
-            responseStatus:
-              route.route === "/404"
-                ? 404
-                : route.route === "/500"
-                  ? 500
-                  : (route.responseStatus ?? 200),
-          },
-          JSON.stringify({ html, pageData: nextData.props }),
-        ),
-      );
     } else if (route.router === "metadata") {
       count += Number(
         writeCacheAsset(
@@ -226,6 +147,23 @@ export function finalizeStaticAssetsPrerenderOutput(
         ),
       );
     }
+  }
+  for (const entry of collectPrerenderedPagesEntries(manifest, prerenderDir)) {
+    count += Number(
+      writeCacheAsset(
+        outputDir,
+        index,
+        entry.key,
+        entry.kind,
+        entry.sourcePath,
+        entry.kind === "pages" ? { ...entry.route, responseStatus: entry.status } : entry.route,
+        entry.kind === "pages"
+          ? JSON.stringify({ html: entry.html, pageData: entry.pageData })
+          : entry.kind === "redirect"
+            ? JSON.stringify(entry.props)
+            : "null",
+      ),
+    );
   }
   if (count > 0) fs.writeFileSync(path.join(outputDir, "index.json"), JSON.stringify(index));
   return count;

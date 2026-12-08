@@ -31,10 +31,16 @@
 
 import fs from "node:fs";
 import path from "pathslash";
-import type { CachedAppPageValue, CachedRouteValue } from "vinext/shims/cache-handler";
+import type {
+  CachedAppPageValue,
+  CachedPagesValue,
+  CachedRedirectValue,
+  CachedRouteValue,
+} from "vinext/shims/cache-handler";
 import {
   appIsrCacheKey,
   appIsrFallbackShellKey,
+  isrCacheControl,
   isrSet,
   isrSetPrerenderedAppPage,
   isrSetPrerenderedFallbackShell,
@@ -59,6 +65,7 @@ import {
   getRenderedMetadataRoutes,
   isFallbackShellArtifactPath,
 } from "./prerender-manifest.js";
+import { collectPrerenderedPagesEntries } from "./prerendered-pages-entries.js";
 
 type PrerenderCacheSeedMetadata = {
   expireSeconds?: number;
@@ -91,6 +98,16 @@ type PrerenderCacheSeedOptions = {
   writeAppRouteEntry?: (
     key: string,
     data: CachedRouteValue,
+    policy: IsrWritePolicy,
+  ) => Promise<void>;
+  /**
+   * A Pages Router entry, written where the Pages handler's `isrSet` writes:
+   * a page, a getStaticProps redirect, or `null` for a getStaticProps
+   * `notFound`.
+   */
+  writePagesEntry?: (
+    key: string,
+    data: CachedPagesValue | CachedRedirectValue | null,
     policy: IsrWritePolicy,
   ) => Promise<void>;
 };
@@ -129,6 +146,7 @@ export async function seedMemoryCacheFromPrerender(
   const writeAppPageFallbackShellEntry =
     options?.writeAppPageFallbackShellEntry ?? isrSetPrerenderedFallbackShell;
   const writeAppRouteEntry = options?.writeAppRouteEntry ?? isrSet;
+  const writePagesEntry = options?.writePagesEntry ?? isrSet;
   let seeded = 0;
 
   for (const route of routes) {
@@ -236,6 +254,30 @@ export async function seedMemoryCacheFromPrerender(
           : {}),
       },
       tags: buildAppRouteCacheTags(cachePathname, route.tags ?? [], route.routeSegments ?? []),
+    });
+    seeded++;
+  }
+
+  // Pages Router routes, keyed and shaped as the Pages handler stores them
+  // after a render, so their first request is a HIT too (#4389). Like that
+  // handler's writes, they carry the route's lifetime and no tags.
+  for (const entry of collectPrerenderedPagesEntries(manifest, prerenderDir)) {
+    const data: CachedPagesValue | CachedRedirectValue | null =
+      entry.kind === "pages"
+        ? {
+            kind: "PAGES",
+            html: entry.html,
+            pageData: entry.pageData,
+            headers: entry.route.headers,
+            status: entry.status,
+          }
+        : entry.kind === "redirect"
+          ? { kind: "REDIRECT", props: entry.props }
+          : null;
+    await writePagesEntry(entry.key, data, {
+      cacheControl: isrCacheControl(entry.route.revalidate ?? false, {
+        expireSeconds: typeof entry.route.expire === "number" ? entry.route.expire : undefined,
+      }),
     });
     seeded++;
   }

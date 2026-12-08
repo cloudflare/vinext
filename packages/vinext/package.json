@@ -106,6 +106,10 @@
       "types": "./dist/server/isr-cache.d.ts",
       "import": "./dist/server/isr-cache.js"
     },
+    "./internal/server/prerendered-pages-entries": {
+      "types": "./dist/server/prerendered-pages-entries.d.ts",
+      "import": "./dist/server/prerendered-pages-entries.js"
+    },
     "./internal/server/app-page-cache": {
       "types": "./dist/server/app-page-cache.d.ts",
       "import": "./dist/server/app-page-cache.js"

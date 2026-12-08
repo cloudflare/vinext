@@ -2728,6 +2728,16 @@ async function createPagesRouterRequestHandler(
     vinextConfig,
     buildId: pagesBuildId,
   } = serverEntry;
+  // Like the App Router server, answer the first request for a prerendered
+  // route from the build's output instead of rendering it again (#4389).
+  const seededRoutes = await runWithServerEntryRequire(serverEntryRequire, () =>
+    seedMemoryCacheFromPrerenderFallback(serverDir),
+  );
+  if (seededRoutes > 0) {
+    console.log(
+      `[vinext] Seeded ${seededRoutes} pre-rendered route${seededRoutes !== 1 ? "s" : ""} into memory cache`,
+    );
+  }
   const matchPageRoute =
     typeof serverEntry.matchPageRoute === "function" ? serverEntry.matchPageRoute : undefined;
   const matchApiRoute =
