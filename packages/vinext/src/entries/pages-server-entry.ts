@@ -12,6 +12,7 @@ import { resolveEntryPath } from "./runtime-entry-module.js";
 import { pagesRouter, apiRouter, type Route } from "../routing/pages-router.js";
 import { createValidFileMatcher } from "../routing/file-matcher.js";
 import { type ResolvedNextConfig } from "../config/next-config.js";
+import { collectConfigSources, precompiledConfigSourcesCode } from "../config/config-source.js";
 import { isProxyFile } from "../server/middleware.js";
 import { findRouteFileWithExts } from "./pages-entry-helpers.js";
 import { hasExportedName } from "../build/report.js";
@@ -29,6 +30,7 @@ const _pagesDefault404Path = resolveEntryPath("../server/pages-default-404.js", 
 const _pagesApiRoutePath = resolveEntryPath("../server/pages-api-route.js", import.meta.url);
 const _requestErrorLogPath = resolveEntryPath("../server/request-error-log.js", import.meta.url);
 const _serverGlobalsPath = resolveEntryPath("../server/server-globals.js", import.meta.url);
+const _configSourcePath = resolveEntryPath("../config/config-source.js", import.meta.url);
 const _queryUtilsPath = resolveEntryPath("../utils/query.js", import.meta.url);
 const _pagesPageHandlerPath = resolveEntryPath("../server/pages-page-handler.js", import.meta.url);
 const _pagesRouteDataKindPath = resolveEntryPath(
@@ -48,6 +50,21 @@ const _isolateSharedPromisePath = resolveEntryPath(
   "../server/isolate-shared-promise.js",
   import.meta.url,
 );
+
+/**
+ * Seeds the config source cache with the redirect, rewrite and header sources
+ * compiled at build time, so a cold isolate does not compile them on its
+ * first request (#389). The array is also exported for the Node prod server,
+ * which matches with its own copy of the matchers.
+ */
+function generateConfigSourceSeedCode(nextConfig: ResolvedNextConfig | null | undefined): string {
+  const sources = collectConfigSources(nextConfig);
+  if (sources.length === 0) return "export const __precompiledConfigSources = [];\n";
+  return `import { seedCompiledConfigSources as __seedCompiledConfigSources } from ${JSON.stringify(_configSourcePath)};
+export const __precompiledConfigSources = ${precompiledConfigSourcesCode(sources)};
+__seedCompiledConfigSources(__precompiledConfigSources);
+`;
+}
 
 type PagesRouteData = { dataKind: "static" | "server" | "none"; runsInitialProps: boolean };
 
@@ -219,7 +236,7 @@ export function __ensureInstrumentation(ctx) {
 
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
-import { runGeneratedMiddleware as __runGeneratedMiddleware } from ${JSON.stringify(_middlewareRuntimePath)};
+${generateConfigSourceSeedCode(nextConfig)}import { runGeneratedMiddleware as __runGeneratedMiddleware } from ${JSON.stringify(_middlewareRuntimePath)};
 import { buildRouteTrie as _buildRouteTrie, buildRouteTrieExcluding as _buildRouteTrieExcluding, trieMatch as _trieMatch } from ${JSON.stringify(_routeTriePath)};
 import { resolvePagesI18nRequest } from ${JSON.stringify(_pagesI18nPath)};
 import { normalizePagesDataRequest as __normalizePagesDataRequest, shouldAddTrailingSlashToPagesDataPath as __shouldAddTrailingSlashToPagesDataPath } from ${JSON.stringify(_pagesDataRoutePath)};
@@ -571,7 +588,7 @@ export async function runMiddleware(request, ctx) {
   // (Request/Response, renderToReadableStream) so it runs on Cloudflare Workers.
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
-import React from "react";
+${generateConfigSourceSeedCode(nextConfig)}import React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head";
 import { flushPreloads } from "next/dynamic";

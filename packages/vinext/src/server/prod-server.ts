@@ -144,6 +144,7 @@ import { ifRangeAllowsRange, parseByteRange, type ByteRange } from "./http-range
 import { evaluateStaticPreconditions } from "./http-conditional.js";
 import { parseHttpDate } from "./http-date.js";
 import type { NextI18nConfig } from "../config/next-config.js";
+import { seedCompiledConfigSources } from "../config/config-source.js";
 import { readTrustedRevalidationHostname } from "./revalidation-host.js";
 import { readStaticFileSignal } from "./static-file-signal.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
@@ -2720,6 +2721,13 @@ async function createPagesRouterRequestHandler(
     vinextConfig,
     buildId: pagesBuildId,
   } = serverEntry;
+  // The entry compiled the config sources at build time; this server matches
+  // with its own copy of the matchers, so seed that cache too (#389).
+  seedCompiledConfigSources(
+    Array.isArray(serverEntry.__precompiledConfigSources)
+      ? serverEntry.__precompiledConfigSources
+      : null,
+  );
   // Like the App Router server, answer the first request for a prerendered
   // route from the build's output instead of rendering it again (#4389).
   const seededRoutes = await runWithServerEntryRequire(serverEntryRequire, () =>

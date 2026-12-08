@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { collectConfigSources, precompiledConfigSourcesCode } from "../config/config-source.js";
 import { toSlash } from "pathslash";
 import { classifyAppPageRouteStaticEligibility } from "../build/app-page-static-eligibility.js";
 import { extractExportConstString, getAppRouteRenderEntryPath } from "../build/report.js";
@@ -153,6 +154,7 @@ const appHookWarningSuppressionPath = resolveEntryPath(
   import.meta.url,
 );
 const serverGlobalsPath = resolveEntryPath("../server/server-globals.js", import.meta.url);
+const configSourcePath = resolveEntryPath("../config/config-source.js", import.meta.url);
 const appPagesBridgePath = resolveEntryPath("../server/app-pages-bridge.js", import.meta.url);
 const routePatternPath = resolveEntryPath("../routing/route-pattern.js", import.meta.url);
 
@@ -552,6 +554,19 @@ __registerCdnPurgeRoutes(${JSON.stringify(purgeRoutes)});`;
 }
 
 /** Generate the module-free App request stage used by multi-stage Worker outputs. */
+/**
+ * Seeds the config source cache with the redirect, rewrite and header sources
+ * compiled at build time, so a cold isolate does not compile them on its
+ * first request (#389). Empty when the config has no rules.
+ */
+function generateConfigSourceSeedCode(config: AppRouterConfig | undefined): string {
+  const sources = collectConfigSources(config);
+  if (sources.length === 0) return "";
+  return `import { seedCompiledConfigSources as __seedCompiledConfigSources } from ${JSON.stringify(configSourcePath)};
+__seedCompiledConfigSources(${precompiledConfigSourcesCode(sources)});
+`;
+}
+
 export function generateAppRequestRscEntry(
   appDir: string,
   routes: AppRoute[],
@@ -579,7 +594,7 @@ export function generateAppRequestRscEntry(
 
   return `
 import ${JSON.stringify(serverGlobalsPath)};
-import { createAppRscRequestHandler } from "vinext/server/app-rsc-handler";
+${generateConfigSourceSeedCode(config)}import { createAppRscRequestHandler } from "vinext/server/app-rsc-handler";
 import __cacheabilityRequestProjection from "virtual:vinext-cacheability-request-projection";
 import { createAppRscRouteMatcher as __createAppRscRouteMatcher } from ${JSON.stringify(appRscRouteMatchingPath)};
 import { dispatchAppRequestStage as __dispatchAppRequestStage } from ${JSON.stringify(appRequestStageDispatchPath)};
@@ -976,7 +991,7 @@ import ${JSON.stringify(appRouteRequestBuiltInsPath)};`
     : ""
 }
 import ${JSON.stringify(serverGlobalsPath)};
-import __cacheabilityManifest from "virtual:vinext-cacheability-manifest";
+${generateConfigSourceSeedCode(config)}import __cacheabilityManifest from "virtual:vinext-cacheability-manifest";
 export { __cacheabilityManifest };
 ${
   hasServerActions
