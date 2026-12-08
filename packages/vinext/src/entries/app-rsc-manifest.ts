@@ -6,7 +6,10 @@ import {
   convertSegmentsToRouteParts,
   type AppRoute,
 } from "../routing/app-router.js";
-import { findSlotPageTreePosition } from "../routing/app-route-graph.js";
+import {
+  findSlotPageDirectorySegments,
+  findSlotPageTreePosition,
+} from "../routing/app-route-graph.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
 
@@ -449,6 +452,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
         __loadConfigLayouts: ${lazyLoaderArray(slot.configLayoutPaths ?? [], imports)},
         configLayoutTreePositions: ${JSON.stringify(slot.configLayoutTreePositions ?? [])},
         pageTreePosition: ${findSlotPageTreePosition(slot) ?? "null"},
+        pageDirectorySegments: ${JSON.stringify(findSlotPageDirectorySegments(slot))},
         loading: null,
         __loadLoading: ${slot.loadingPath ? imports.getLazyLoaderVar(slot.loadingPath) : "null"},
         loadings: ${moduleArray(slot.loadingPaths?.length ?? 0)},
