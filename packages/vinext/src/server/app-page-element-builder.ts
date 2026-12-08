@@ -45,6 +45,7 @@ import {
   type AppPageSlotOverride,
 } from "./app-page-route-wiring.js";
 import {
+  APP_PAGE_DEFAULT_SEGMENT_KEY,
   APP_PAGE_SEGMENT_KEY,
   isAppPageRouteGroupSegment,
   resolveAppPagePatternStateKey,
@@ -1392,6 +1393,11 @@ function buildSlotOverrides<TModule extends AppPageModule, TErrorModule extends 
     opts.interceptPage &&
     opts.interceptSlotKey !== SIBLING_PAGE_INTERCEPT_SLOT_KEY
   ) {
+    const interceptLayouts: InterceptedSlotLayouts = {
+      layoutPageSlots: opts.interceptLayoutPageSlots,
+      layoutSegments: opts.interceptLayoutSegments,
+      layoutSlots: opts.interceptLayoutSlots,
+    };
     overrides[opts.interceptSlotKey] = {
       branchSegments: opts.interceptBranchSegments ?? null,
       identitySegments: resolveInterceptedSlotIdentitySegments(
@@ -1415,6 +1421,16 @@ function buildSlotOverrides<TModule extends AppPageModule, TErrorModule extends 
       routeSegments: resolveInterceptedSlotSegments(
         opts.interceptSourcePageSegments,
         opts.interceptSlotKey,
+      ),
+      selectedSegments: resolveInterceptedSlotSelectedSegments(
+        opts.interceptSourcePageSegments,
+        opts.interceptSlotKey,
+        interceptLayouts,
+      ),
+      layoutSegmentMaps: resolveInterceptedSlotLayoutSegmentMaps(
+        opts.interceptSourcePageSegments,
+        opts.interceptSlotKey,
+        interceptLayouts,
       ),
       unauthorizedModules: opts.interceptUnauthorizeds ?? null,
       unauthorizedTreePositions: opts.interceptUnauthorizedTreePositions ?? null,
@@ -1637,6 +1653,128 @@ export function resolveInterceptedSlotSegments(
   );
 
   return routeSegments;
+}
+
+/** Next.js's loader-tree segment for a slot directory. */
+const APP_PAGE_SLOT_SEGMENT = "(__SLOT__)";
+
+/** The intercepting route's layouts, as the route graph describes them. */
+export type InterceptedSlotLayouts = Readonly<{
+  /** Each layout's directory below the slot root (its tree position is the length). */
+  layoutSegments?: readonly (readonly string[])[] | null;
+  /** For each layout, the prop the page's branch goes in. */
+  layoutPageSlots?: readonly string[] | null;
+  /** The layouts' other slots, `children` included when the layout declares it. */
+  layoutSlots?: readonly AppPageInterceptLayoutSlot[] | null;
+}>;
+
+/**
+ * The intercepted slot's loader tree as Next.js names it, walked the way
+ * `getSelectedLayoutSegmentPath` (shared/lib/segment.ts) walks it.
+ *
+ * Next.js keeps the intercepting route's directories as they are
+ * (next-app-loader/index.ts, crates/next-core/src/app_structure.rs): a route
+ * group stays, `(..)` climbs no levels, and a static segment keeps its
+ * interception marker, `(.)target`. A dynamic one reads its param's value,
+ * as `getSegmentParam` (shared/lib/router/utils/get-segment-param.tsx) drops
+ * the marker from the param segment. A slot directory is a `(__SLOT__)`
+ * segment, and a rendered default.tsx a `__DEFAULT__` one.
+ *
+ * Below the first level the walk takes a node's `children` when it has one,
+ * else its first parallel route. A directory declares `children` only with
+ * ordinary route content (`hasDeclaredChildrenSlot` in next-app-loader), as
+ * the route graph's intercept layout slots record it. Without `children`,
+ * the first parallel route is the slot of the page being rendered:
+ * `resolveParallelSegments` matches the page's app path before the loader
+ * fills the other slots with their defaults.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/shared/lib/segment.ts
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+ */
+function createInterceptedSlotTree(
+  sourcePageSegments: readonly string[] | null | undefined,
+  slotKey: string,
+  layouts: InterceptedSlotLayouts | null | undefined,
+) {
+  const source = resolveInterceptedSlotSource(sourcePageSegments, slotKey);
+  if (!source || !sourcePageSegments) return null;
+  // The page's directories below the slot root.
+  const directories = sourcePageSegments.slice(source.segmentStart);
+  const markerOffset = source.markerIndex - source.segmentStart;
+  const segmentAt = (depth: number): string => {
+    const directory = directories[depth];
+    if (directory.startsWith("@")) return APP_PAGE_SLOT_SEGMENT;
+    if (depth !== markerOffset) return directory;
+    const target = directory.slice(source.marker.prefix.length);
+    return target.startsWith("[") ? target : directory;
+  };
+  const segmentsFrom = (depth: number): string[] =>
+    directories.slice(depth).map((_, offset) => segmentAt(depth + offset));
+  const layoutIndexAt = (depth: number): number =>
+    (layouts?.layoutSegments ?? []).findIndex((segments) => segments.length === depth);
+  const otherSlotsOf = (layoutIndex: number) =>
+    (layouts?.layoutSlots ?? []).filter((slot) => slot.layoutIndex === layoutIndex);
+  // The other slots' pages render at the path below the page's own slot.
+  const otherSlotPath = (slot: AppPageInterceptLayoutSlot, pageSlotDepth: number): string[] =>
+    slot.isDefault ? [APP_PAGE_DEFAULT_SEGMENT_KEY] : segmentsFrom(pageSlotDepth + 1);
+  // The path below the node for the directory at `depth`, preferring children.
+  const pathBelow = (depth: number): string[] => {
+    if (depth >= directories.length) return [];
+    if (!directories[depth].startsWith("@")) return [segmentAt(depth), ...pathBelow(depth + 1)];
+    const children = otherSlotsOf(layoutIndexAt(depth)).find((slot) => slot.name === "children");
+    if (children) return otherSlotPath(children, depth);
+    return [APP_PAGE_SLOT_SEGMENT, ...pathBelow(depth + 1)];
+  };
+  return { directories, otherSlotPath, otherSlotsOf, pathBelow };
+}
+
+/**
+ * The intercepted slot's segments as useSelectedLayoutSegments(slot) reads
+ * them in the layout rendering the slot, below its `(__SLOT__)` segment.
+ */
+export function resolveInterceptedSlotSelectedSegments(
+  sourcePageSegments: readonly string[] | null | undefined,
+  slotKey: string,
+  layouts?: InterceptedSlotLayouts | null,
+): readonly string[] | null {
+  return createInterceptedSlotTree(sourcePageSegments, slotKey, layouts)?.pathBelow(0) ?? null;
+}
+
+/**
+ * Each intercepting-route layout's segment map, aligned with its layouts:
+ * the segments below it for each prop it renders, as Next.js's layout-router
+ * gives every layout the tree below its own segment. The page's branch and
+ * `children` start below the layout's directory; a named slot starts with its
+ * `(__SLOT__)` segment, or is `__DEFAULT__` when it renders its default.tsx.
+ * Null for a layout outside the page's directories.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/client/components/layout-router.tsx
+ */
+export function resolveInterceptedSlotLayoutSegmentMaps(
+  sourcePageSegments: readonly string[] | null | undefined,
+  slotKey: string,
+  layouts: InterceptedSlotLayouts | null | undefined,
+): readonly (Readonly<Record<string, readonly string[]>> | null)[] | null {
+  const tree = createInterceptedSlotTree(sourcePageSegments, slotKey, layouts);
+  if (!tree || !layouts?.layoutSegments) return null;
+  return layouts.layoutSegments.map((segments, layoutIndex) => {
+    const depth = segments.length;
+    if (depth > tree.directories.length) return null;
+    const pageSlot = layouts.layoutPageSlots?.[layoutIndex] ?? "children";
+    const segmentMap: Record<string, readonly string[]> = {};
+    if (pageSlot === "children") {
+      segmentMap.children = tree.pathBelow(depth);
+    } else {
+      if (tree.directories[depth] !== `@${pageSlot}`) return null;
+      segmentMap[pageSlot] = [APP_PAGE_SLOT_SEGMENT, ...tree.pathBelow(depth + 1)];
+      // A layout without ordinary route content has no children segments.
+      segmentMap.children = [];
+    }
+    for (const slot of tree.otherSlotsOf(layoutIndex)) {
+      const path = tree.otherSlotPath(slot, pageSlot === "children" ? depth - 1 : depth);
+      segmentMap[slot.name] =
+        slot.name === "children" || slot.isDefault ? path : [APP_PAGE_SLOT_SEGMENT, ...path];
+    }
+    return segmentMap;
+  });
 }
 
 /**

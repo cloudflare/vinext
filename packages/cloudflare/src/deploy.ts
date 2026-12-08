@@ -62,6 +62,7 @@ import {
   getMissingDeps,
   type ProjectInfo,
 } from "vinext/internal/utils/project";
+import { resolveProjectWranglerPath } from "vinext/internal/utils/project-wrangler";
 import {
   resolveBuildOutputDefaultWorkerConfigPath,
   resolveBuildOutputDefaultWorkerDir,
@@ -631,13 +632,14 @@ async function loadProjectViteApi(root: string): Promise<ProjectViteApi> {
 }
 
 async function loadProjectWranglerApi(root: string): Promise<ProjectWranglerApi> {
-  const req = createRequire(path.join(root, "package.json"));
-  let wranglerPath: string;
-  try {
-    wranglerPath = req.resolve("wrangler");
-  } catch {
-    const cloudflarePluginPath = req.resolve("@cloudflare/vite-plugin");
-    wranglerPath = createRequire(cloudflarePluginPath).resolve("wrangler");
+  // Shared with `vinext init`: the plugin's import-only `exports` makes
+  // `require.resolve("@cloudflare/vite-plugin")` throw, so the fallback to the
+  // plugin's Wrangler goes through its directory.
+  const wranglerPath = resolveProjectWranglerPath(root);
+  if (!wranglerPath) {
+    throw new Error(
+      "Could not find Wrangler in this project. Install it with `npm install -D wrangler`, or install @cloudflare/vite-plugin, which brings it.",
+    );
   }
   return (await import(/* @vite-ignore */ pathToFileURL(wranglerPath).href)) as ProjectWranglerApi;
 }

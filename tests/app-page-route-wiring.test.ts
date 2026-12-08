@@ -38,7 +38,7 @@ import {
   type AppPageModule,
   type AppPageRouteHead,
   type AppPageSlotOverride,
-  buildAppPageElements as buildRawAppPageElements,
+  buildAppPageElements,
   createAppPageLayoutEntries,
   createInterceptLayoutSlotProps,
   probeAppPageLayout,
@@ -145,6 +145,7 @@ function containsElementType(node: unknown, type: unknown): boolean {
   if (Array.isArray(node)) {
     return node.some((child) => containsElementType(child, type));
   }
+  node = foldSegmentKeyBoundary(node);
 
   if (!isValidElement<{ children?: unknown; fallback?: unknown }>(node)) {
     return false;
@@ -178,44 +179,28 @@ type InspectableElementProps = Record<string, unknown> & {
 // The server keys a segment's boundaries through SegmentKeyBoundary, a client
 // component that keys its children structurally while the server renders and
 // by its concrete `segmentKey` in the browser, so a fallback shell resumes
-// with the request's params (#3341, vercel/next.js#98944). These tests read
-// the keys the browser renders: each boundary is folded into the element it
-// keys, the tree React reconciles there.
-function foldSegmentKeyBoundaries(node: unknown): unknown {
-  if (Array.isArray(node)) {
-    let changed = false;
-    const folded = node.map((child) => {
-      const next = foldSegmentKeyBoundaries(child);
-      if (next !== child) changed = true;
-      return next;
-    });
-    return changed ? folded : node;
+// with the request's params (#3341, vercel/next.js#98944). These helpers read
+// the keys the browser renders: a boundary reads as the element it keys,
+// keyed by its segment key, the tree React reconciles there. Folds are cached
+// so a boundary folds to the same element every time it's read.
+const foldedSegmentKeyBoundaries = new WeakMap<object, unknown>();
+function foldSegmentKeyBoundary(node: unknown): unknown {
+  if (
+    !isValidElement<InspectableElementProps>(node) ||
+    getElementTypeName(node.type) !== "SegmentKeyBoundary"
+  ) {
+    return node;
   }
-  if (!isValidElement<InspectableElementProps>(node)) return node;
-
-  let changed = false;
-  const props: Record<string, unknown> = {};
-  for (const [name, value] of Object.entries(node.props)) {
-    const next = foldSegmentKeyBoundaries(value);
-    if (next !== value) changed = true;
-    props[name] = next;
-  }
-  if (getElementTypeName(node.type) === "SegmentKeyBoundary") {
-    const key = String(node.props.segmentKey);
-    const children = props.children;
-    return isValidElement(children) && children.key === null
+  if (foldedSegmentKeyBoundaries.has(node)) return foldedSegmentKeyBoundaries.get(node);
+  const key = String(node.props.segmentKey);
+  const children = node.props.children;
+  const folded =
+    isValidElement(children) && children.key === null
       ? cloneElement(children, { key })
       : createElement(Fragment, { key }, children as ReactNode);
-  }
-  return changed ? cloneElement(node, props) : node;
+  foldedSegmentKeyBoundaries.set(node, folded);
+  return folded;
 }
-
-const buildAppPageElements: typeof buildRawAppPageElements = (options) => {
-  const elements = buildRawAppPageElements(options);
-  return Object.fromEntries(
-    Object.entries(elements).map(([id, value]) => [id, foldSegmentKeyBoundaries(value)]),
-  ) as AppElements;
-};
 
 function findElement(
   node: unknown,
@@ -228,6 +213,7 @@ function findElement(
     }
     return null;
   }
+  node = foldSegmentKeyBoundary(node);
 
   if (!isValidElement<InspectableElementProps>(node)) {
     return null;
@@ -272,6 +258,7 @@ function findSlotPath(node: unknown, id: string): string[] | null {
     }
     return null;
   }
+  node = foldSegmentKeyBoundary(node);
   if (!isValidElement<InspectableElementProps>(node)) return null;
 
   const signature = `${getElementTypeName(node.type)}#${node.key ?? ""}`;
@@ -286,6 +273,7 @@ function findSlotPath(node: unknown, id: string): string[] | null {
 // Keyed elements in a tree, in order, as `type#key`.
 function collectElementKeys(node: unknown): string[] {
   if (Array.isArray(node)) return node.flatMap((child) => collectElementKeys(child));
+  node = foldSegmentKeyBoundary(node);
   if (!isValidElement<InspectableElementProps>(node)) return [];
   const own = node.key === null ? [] : [`${getElementTypeName(node.type)}#${node.key}`];
   return [...own, ...Object.values(node.props).flatMap((value) => collectElementKeys(value))];
@@ -354,6 +342,7 @@ function countSuspenseWithFallback(node: unknown, fallbackTypeName: string): num
       0,
     );
   }
+  node = foldSegmentKeyBoundary(node);
 
   if (!isValidElement<InspectableElementProps>(node)) {
     return 0;
@@ -2576,8 +2565,8 @@ describe("app page route wiring helpers", () => {
     expect(shellPath).toEqual(findSlotPath(fullRoute, "page:/blog/hello"));
     expect(shellPath?.join(" ")).toContain("AppRouterScrollTarget");
 
-    const shellPage = shell["page:/blog/hello"];
-    const fullPage = full["page:/blog/hello"];
+    const shellPage = foldSegmentKeyBoundary(shell["page:/blog/hello"]);
+    const fullPage = foldSegmentKeyBoundary(full["page:/blog/hello"]);
     if (!isValidElement<InspectableElementProps>(shellPage)) {
       throw new Error("Expected the shell to carry the page loading boundary");
     }
@@ -2618,7 +2607,7 @@ describe("app page route wiring helpers", () => {
         entry === routeBoundary ? `Symbol(react.suspense)#${otherRouteStateKey}` : entry,
       ),
     );
-    const rekeyedPage = rekeyed["page:/blog/hello"];
+    const rekeyedPage = foldSegmentKeyBoundary(rekeyed["page:/blog/hello"]);
     expect(isValidElement(rekeyedPage) && rekeyedPage.key).toBe(otherRouteStateKey);
 
     // Without a render dependency (client and class pages) neither render
@@ -2699,8 +2688,8 @@ describe("app page route wiring helpers", () => {
       const shell = build(APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL);
       const full = build(undefined);
       const slotId = AppElementsWire.encodeSlotId("sidebar", "/blog/[slug]");
-      const shellSlot = shell[slotId];
-      const fullSlot = full[slotId];
+      const shellSlot = foldSegmentKeyBoundary(shell[slotId]);
+      const fullSlot = foldSegmentKeyBoundary(full[slotId]);
       if (!isValidElement<InspectableElementProps>(shellSlot)) {
         throw new Error("Expected the shell to carry the slot's loading boundary");
       }
@@ -2724,7 +2713,7 @@ describe("app page route wiring helpers", () => {
         createShellTemplate(
           // As Flight decodes it: the barrier, a keyless server component, puts
           // its keyed result in an array.
-          { ...shell, [slotId]: [shellSlot] },
+          { ...shell, [slotId]: [shell[slotId]] },
           {
             pageElementIds: ["page:/blog/hello"],
             params: { slug: "hello" },
@@ -2736,7 +2725,7 @@ describe("app page route wiring helpers", () => {
       if (!Array.isArray(committedEntry) || committedEntry.length !== 1) {
         throw new Error("Expected the committed slot entry in an array");
       }
-      const committedSlot: unknown = committedEntry[0];
+      const committedSlot: unknown = foldSegmentKeyBoundary(committedEntry[0]);
       if (!isValidElement<InspectableElementProps>(committedSlot)) {
         throw new Error("Expected the committed slot boundary");
       }
@@ -7523,7 +7512,7 @@ describe("app page route wiring helpers", () => {
     function LeafTemplate(props: { children?: ReactNode }) {
       return createElement("section", null, readChildren(props.children));
     }
-    const elements = buildRawAppPageElements({
+    const elements = buildAppPageElements({
       element: createElement(PageProbe),
       makeThenableParams(params) {
         return Promise.resolve(params);
@@ -7555,27 +7544,34 @@ describe("app page route wiring helpers", () => {
       rootNotFoundModule: null,
     });
     const routeStateKey = resolveAppPagePatternStateKey(["docs", ":slug"], { slug: "launch" });
+    // The tree as the server builds it, without the helpers' fold.
     const segmentKeys: string[] = [];
-    for (const value of Object.values(elements)) {
-      findElement(value, (element) => {
-        if (getElementTypeName(element.type) === "SegmentKeyBoundary") {
-          segmentKeys.push(String(element.props.segmentKey));
-        }
-        return false;
-      });
-    }
+    const elementKeys: string[] = [];
+    const keyedChildren: string[] = [];
+    const walk = (node: unknown): void => {
+      if (Array.isArray(node)) {
+        for (const child of node) walk(child);
+        return;
+      }
+      if (!isValidElement<InspectableElementProps>(node)) return;
+      if (node.key !== null) elementKeys.push(node.key);
+      if (getElementTypeName(node.type) === "SegmentKeyBoundary") {
+        segmentKeys.push(String(node.props.segmentKey));
+        const child = node.props.children;
+        if (isValidElement(child)) keyedChildren.push(getElementTypeName(child.type));
+      }
+      for (const value of Object.values(node.props)) walk(value);
+    };
+    walk(Object.values(elements));
 
-    // The loading boundary and the template slot are keyed by the boundary.
+    // The page's loading boundary and the template slot are keyed by
+    // SegmentKeyBoundary, with the concrete keys the browser reconciles by.
     expect(segmentKeys).toContain(routeStateKey);
     expect(segmentKeys).toContain(JSON.stringify(["docs", "slug|launch|d"]));
-    const loading = findSuspenseWithFallback(Object.values(elements), "RouteLoadingProbe");
-    expect(loading).not.toBeNull();
-    expect(loading?.key).toBeNull();
-    expect(findSlotById(elements["route:/docs/launch"], "template:/docs")?.key).toBeNull();
+    expect(keyedChildren).toContain("Symbol(react.suspense)");
+    expect(keyedChildren).toContain("Slot");
     // No server element carries the param's value in its own key.
-    for (const value of Object.values(elements)) {
-      expect(collectElementKeys(value).filter((key) => key.includes("slug|launch|"))).toEqual([]);
-    }
+    expect(elementKeys.filter((key) => key.includes("slug|launch|"))).toEqual([]);
   });
 
   it("nests per-segment loading boundaries around slow child layouts without duplicating the leaf", () => {

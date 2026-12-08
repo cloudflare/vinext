@@ -1194,6 +1194,7 @@ import {
 import { buildPageElements as __buildPageElements } from ${JSON.stringify(appPageElementBuilderPath)};
 import {
   dispatchAppPage as __dispatchAppPage,
+  resolveRouteParamMatchingAdmission as __resolveRouteParamMatchingAdmission,
 } from ${JSON.stringify(appPageDispatchPath)};
 ${
   cacheComponents
@@ -1791,6 +1792,23 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     if (!route.isDynamic) return false;
     const __segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);
     const __segmentConfig = __resolveRouteSegmentConfig(route, __segmentConfigBranches);
+    ${
+      cacheComponents
+        ? `// A route's param matching policy decides as the dispatch does for its
+    // page (dynamicParams = false only gives its default mode): a not-found
+    // mode rejects the URL at routing. The handler runs this detached, as it
+    // runs the dynamicParams check, so the generators see no request.
+    const __paramMatchingAdmission = await __resolveRouteParamMatchingAdmission({
+      cacheComponents: true,
+      dynamicParamsConfig: __segmentConfig.dynamicParamsConfig,
+      generateStaticParams: __resolveRouteGenerateStaticParams(route),
+      params,
+      route,
+      run: (work) => work(),
+    });
+    if (__paramMatchingAdmission) return __paramMatchingAdmission.fallbackMode === "not-found";`
+        : ""
+    }
     if (!__isAppPageStaticParamsOnly(__segmentConfig.dynamicParamsConfig, process.env.NODE_ENV === "production")) {
       return false;
     }

@@ -12,6 +12,7 @@ import {
   type ParamMatching,
   type ParamMatchingRoute,
 } from "../packages/vinext/src/server/app-param-matching.js";
+import { resolveRouteParamMatchingAdmission } from "../packages/vinext/src/server/app-page-dispatch.js";
 
 type Mod = Record<string, unknown>;
 
@@ -599,5 +600,38 @@ describe("resolveRouteParamMatching", () => {
     target.page = { ...target.page };
     await resolveRouteParamMatching(target, { cacheComponents: true });
     expect(calls).toBe(2);
+  });
+});
+
+// The admission the dispatch gives a page request, shared with the RSC
+// handler's route-tree prefetch: Next.js 404s a not-found value's tree too, so
+// client route discovery never learns the route for it. Ported from
+// test/e2e/app-dir/segment-cache-closed-params ("rejects unlisted params at
+// the routing level"), v16.4.6.
+describe("resolveRouteParamMatchingAdmission", () => {
+  function admit(target: ParamMatchingRoute, slug: string) {
+    return resolveRouteParamMatchingAdmission({
+      cacheComponents: true,
+      dynamicParamsConfig: undefined,
+      generateStaticParams: async () => [{ slug: "allowed" }],
+      params: { slug },
+      route: target,
+      run: (work) => work(),
+    });
+  }
+
+  it("rejects a value generateStaticParams left out in not-found mode", async () => {
+    const target = route({
+      pattern: "/products/:slug",
+      routeSegments: ["products", "[slug]"],
+      page: { unstable_paramMatching: { slug: "not-found" } },
+    });
+    expect((await admit(target, "allowed"))?.fallbackMode).toBeUndefined();
+    expect((await admit(target, "rejected"))?.fallbackMode).toBe("not-found");
+  });
+
+  it("has no admission for a route without a policy", async () => {
+    const target = route({ pattern: "/open/:slug", routeSegments: ["open", "[slug]"] });
+    expect(await admit(target, "rejected")).toBeNull();
   });
 });

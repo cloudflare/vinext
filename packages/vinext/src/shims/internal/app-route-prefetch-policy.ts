@@ -213,7 +213,21 @@ export function resolveAutoAppRoutePrefetch(
     process.env.NODE_ENV === "production" && process.env.__NEXT_CONFIG_OUTPUT === "export";
   // An export build has no server to run a rewrite, so an unmatched href
   // has no artifact to fetch.
-  if (!match) return isExport ? NO_APP_ROUTE_PREFETCH : UNMATCHED_APP_ROUTE_PREFETCH;
+  if (!match) {
+    if (isExport) return NO_APP_ROUTE_PREFETCH;
+    // With Cache Components, Next.js prefetches the static shell of whatever
+    // page the rewrite renders, so the prefetch holds that page's Suspense
+    // fallbacks. A loading shell stops at a loading.tsx and carries no page
+    // without one. The shell stays keyed to this URL: it never seeds another
+    // URL's prefetch or a route prediction, as the client can't tell which
+    // route rendered it (test/e2e/app-dir/segment-cache/
+    // optimistic-routing-rewrite-detection-regression).
+    return interceptionContext === null &&
+      process.env.NODE_ENV === "production" &&
+      String(process.env.__NEXT_CACHE_COMPONENTS) === "true"
+      ? { ...UNMATCHED_APP_ROUTE_PREFETCH, staticShell: true }
+      : UNMATCHED_APP_ROUTE_PREFETCH;
+  }
   // Document-only entries are route handlers: an RSC prefetch would run the
   // handler and download its body, which a navigation can never reuse.
   if (match.route.documentOnly === true) return NO_APP_ROUTE_PREFETCH;

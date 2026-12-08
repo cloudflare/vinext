@@ -7,6 +7,7 @@ import MagicString from "magic-string";
 import type { ESTree } from "vite";
 import { validateWorkerName, type CloudflareInitOptions } from "./init-platform.js";
 import { detectProject } from "./utils/project.js";
+import { resolveProjectWranglerPath } from "./utils/project-wrangler.js";
 import { isUnknownRecord } from "./utils/record.js";
 import { escapeRegExp } from "./utils/regex.js";
 
@@ -89,9 +90,17 @@ export function validateCloudflarePlatformSetup(
       : ["wrangler.toml", "wrangler.json", "wrangler.jsonc", RESPONSE_STORE_WRANGLER_CONFIG].find(
           (name) => fs.existsSync(path.join(context.root, name)),
         );
+    // The cf toolchain reads only cloudflare.config.ts: the cf Vite plugin
+    // builds the Worker from it (or from defaults) and never opens a Wrangler
+    // config, so settings merged into one would be silently ignored. cf's own
+    // `cf migrate` converts JSON, JSONC and TOML Wrangler configs.
     if (existingWrangler) {
+      const migrate =
+        existingWrangler === RESPONSE_STORE_WRANGLER_CONFIG
+          ? "Migrate it to cloudflare.config.ts first"
+          : `Convert it to cloudflare.config.ts first with \`npx cf migrate ${existingWrangler}\` (or move its bindings by hand)`;
       throw new Error(
-        `Cloudflare init cannot replace an existing Wrangler config (${existingWrangler}). Migrate its bindings to cloudflare.config.ts first, use --ignore-wrangler-config if it belongs to another Worker, or use --legacy-wrangler-cloudflare-init to keep the Wrangler setup.`,
+        `Cloudflare init cannot replace an existing Wrangler config (${existingWrangler}). ${migrate}, use --ignore-wrangler-config if it belongs to another Worker, or use --legacy-wrangler-cloudflare-init to keep the Wrangler setup.`,
       );
     }
     const typedConfigPath = path.join(context.root, "cloudflare.config.ts");
@@ -402,19 +411,9 @@ type LegacyWranglerConfig = {
  * app's own dependency, or the one the Cloudflare Vite plugin brings.
  */
 function loadProjectWranglerConfigApi(root: string): ProjectWranglerConfigApi | undefined {
+  const wranglerPath = resolveProjectWranglerPath(root);
+  if (!wranglerPath) return undefined;
   const projectRequire = createRequire(path.join(root, "package.json"));
-  let wranglerPath: string;
-  try {
-    wranglerPath = projectRequire.resolve("wrangler");
-  } catch {
-    try {
-      wranglerPath = createRequire(projectRequire.resolve("@cloudflare/vite-plugin")).resolve(
-        "wrangler",
-      );
-    } catch {
-      return undefined;
-    }
-  }
   const wrangler = projectRequire(wranglerPath) as Partial<ProjectWranglerConfigApi>;
   return typeof wrangler.experimental_readRawConfig === "function"
     ? (wrangler as ProjectWranglerConfigApi)

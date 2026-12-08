@@ -69,14 +69,23 @@ test.describe("interception-dynamic-segment", () => {
 
     await page.click("#link-test-nested");
 
-    // Modal slot shows intercepted sidebar content
-    await expect(page.locator("#modal")).toContainText("Intercepted test-nested sidebar");
-    // Next.js 16.4.6 keeps the static interception marker and adds the nested
-    // @sidebar slot's segment: "(__SLOT__)|(.)test-nested|(__SLOT__)". vinext
-    // drops the marker and doesn't render a slot nested inside a slot.
-    await expect(page.locator("#modal-segment")).toHaveText("modal segment: test-nested");
+    // Modal slot shows intercepted sidebar content, rendered in the
+    // intercepting route's layout as its @sidebar slot, a slot nested inside
+    // the @modal slot. The layout has no ordinary children route.
+    await expect(page.locator("#nested-sidebar-slot")).toContainText(
+      "Intercepted test-nested sidebar",
+    );
+    await expect(page.locator("#unexpected-children-slot")).toHaveCount(0);
+    // The intercepting layout sees only the segments below it, as Next.js's
+    // layout-router gives it: its page's slot, and no children route.
+    await expect(page.locator("#nested-layout-segments")).toHaveText(
+      /^\s*sidebar: \(__SLOT__\); children:\s*$/,
+    );
+    // As in Next.js 16.4.6, the static segment keeps its interception marker
+    // and the nested @sidebar slot adds its own `(__SLOT__)` segment.
+    await expect(page.locator("#modal-segment")).toHaveText("modal segment: (__SLOT__)");
     await expect(page.locator("#modal-segments")).toHaveText(
-      "modal segments: (__SLOT__)|test-nested",
+      "modal segments: (__SLOT__)|(.)test-nested|(__SLOT__)",
     );
     // Children slot should still contain the home page content
     await expect(page.locator("#children")).toContainText("CHILDREN SLOT");
@@ -90,10 +99,9 @@ test.describe("interception-dynamic-segment", () => {
 
     await expect(page.locator("#modal")).toContainText("Intercepted sub target 42");
     await expect(page.locator("#modal-segment")).toHaveText("modal segment: 42");
-    // Next.js 16.4.6 keeps the static interception marker:
-    // "(__SLOT__)|sub|(.)target|42". vinext drops it.
+    // As in Next.js 16.4.6, the static segment keeps its interception marker.
     await expect(page.locator("#modal-segments")).toHaveText(
-      "modal segments: (__SLOT__)|sub|target|42",
+      "modal segments: (__SLOT__)|sub|(.)target|42",
     );
     await expect(page.locator("#children")).toContainText("/sub/target/42");
   });

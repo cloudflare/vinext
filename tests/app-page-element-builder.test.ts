@@ -42,6 +42,8 @@ import {
   buildPageElements,
   resolveInterceptedSlotIdentitySegments,
   resolveInterceptedSlotSegments,
+  resolveInterceptedSlotLayoutSegmentMaps,
+  resolveInterceptedSlotSelectedSegments,
   resolveSiblingInterceptSegmentKeys,
   type AppPageBuildRoute,
 } from "../packages/vinext/src/server/app-page-element-builder.js";
@@ -2368,7 +2370,12 @@ describe("buildPageElements", () => {
       "modal@(shell)/@outer/sub/@modal",
     );
     const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
-    expect(html).toContain('data-modal-segments="(__SLOT__)|before|foo|1"');
+    // As Next.js 16.4.6's loader tree names the slot's directories: the
+    // groups stay, the dynamic marker segment reads its value, and the nested
+    // @nested slot is a `(__SLOT__)` segment of its own (shared/lib/segment.ts).
+    expect(html).toContain(
+      'data-modal-segments="(__SLOT__)|before|(group)|foo|(__SLOT__)|(nested)|1"',
+    );
     expect(interceptedSegments).toEqual(["before", "[username]", "[id]"]);
     expect(
       resolveInterceptedSlotIdentitySegments(
@@ -2407,6 +2414,237 @@ describe("buildPageElements", () => {
       { marker: null, paramSource: "slot", segment: "[id]" },
     ]);
     expect(resolveInterceptedSlotSegments(sourceSegments, slotKey)).toEqual(["comments", "[id]"]);
+  });
+
+  // Next.js 16.4.6's useSelectedLayoutSegments(slot) reads the slot's loader
+  // tree, which names the intercepting route's directories as they are
+  // (probed with `next build` + `next start`, webpack and Turbopack, in
+  // cloudflare/vinext#4998).
+  it.each([
+    {
+      name: "a static segment keeps its interception marker",
+      sourceSegments: ["@modal", "sub", "(.)target", "[id]"],
+      expected: ["sub", "(.)target", "[id]"],
+    },
+    {
+      name: "a dynamic marker segment reads its param",
+      sourceSegments: ["@modal", "(.)[username]", "[id]"],
+      expected: ["[username]", "[id]"],
+    },
+    {
+      name: "a slot nested inside the slot is its own (__SLOT__) segment",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar"],
+      expected: ["(.)test-nested", "(__SLOT__)"],
+    },
+    {
+      name: "(..) climbs no levels and a route group stays",
+      sourceSegments: ["feed", "@modal", "(g)", "(..)photos", "[id]"],
+      expected: ["(g)", "(..)photos", "[id]"],
+      slotKey: "modal@feed/@modal",
+    },
+  ])("resolves an intercepted slot's selected segments: $name", (testCase) => {
+    expect(
+      resolveInterceptedSlotSelectedSegments(
+        testCase.sourceSegments,
+        testCase.slotKey ?? "modal@@modal",
+      ),
+    ).toEqual(testCase.expected);
+  });
+
+  // A layout of the intercepting route renders its page in @sidebar. Below
+  // it, Next.js's getSelectedLayoutSegmentPath takes the node's `children`
+  // when the layout declares ordinary route content, else its first parallel
+  // route, which is the slot of the page being rendered
+  // (shared/lib/segment.ts, next-app-loader's resolveParallelSegments).
+  const sidebarLayout = (otherSlots: { isDefault: boolean; name: string }[]) => ({
+    layoutPageSlots: ["sidebar"],
+    layoutSegments: [["test-nested"]],
+    layoutSlots: otherSlots.map((slot) => ({ ...slot, layoutIndex: 0, segmentCount: 0 })),
+  });
+  it.each([
+    {
+      name: "children declared with a page goes into children",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar"],
+      otherSlots: [{ isDefault: false, name: "children" }],
+      expected: ["(.)test-nested"],
+    },
+    {
+      name: "children declared with a page below goes into its segments",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      otherSlots: [{ isDefault: false, name: "children" }],
+      expected: ["(.)test-nested", "deeper"],
+    },
+    {
+      name: "children rendering their default is __DEFAULT__",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar"],
+      otherSlots: [{ isDefault: true, name: "children" }],
+      expected: ["(.)test-nested", "__DEFAULT__"],
+    },
+    {
+      name: "without children it follows the page's slot, not another one",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      otherSlots: [{ isDefault: true, name: "panel" }],
+      expected: ["(.)test-nested", "(__SLOT__)", "deeper"],
+    },
+  ])("walks an intercepting layout's branch like Next.js: $name", (testCase) => {
+    expect(
+      resolveInterceptedSlotSelectedSegments(
+        testCase.sourceSegments,
+        "modal@@modal",
+        sidebarLayout(testCase.otherSlots),
+      ),
+    ).toEqual(testCase.expected);
+  });
+
+  // Next.js's layout-router gives each layout the tree below its segment.
+  it.each([
+    {
+      name: "the page's slot, a missing children and a default slot",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar"],
+      otherSlots: [{ isDefault: true, name: "panel" }],
+      expected: { sidebar: ["(__SLOT__)"], children: [], panel: ["__DEFAULT__"] },
+    },
+    {
+      name: "a slot with its own page at the path below",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      otherSlots: [{ isDefault: false, name: "panel" }],
+      expected: {
+        sidebar: ["(__SLOT__)", "deeper"],
+        children: [],
+        panel: ["(__SLOT__)", "deeper"],
+      },
+    },
+    {
+      name: "declared children beside the page's slot",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      otherSlots: [{ isDefault: false, name: "children" }],
+      expected: { sidebar: ["(__SLOT__)", "deeper"], children: ["deeper"] },
+    },
+  ])("gives an intercepting layout the segments below it: $name", (testCase) => {
+    expect(
+      resolveInterceptedSlotLayoutSegmentMaps(
+        testCase.sourceSegments,
+        "modal@@modal",
+        sidebarLayout(testCase.otherSlots),
+      ),
+    ).toEqual([testCase.expected]);
+  });
+
+  it("gives an intercepting layout rendering its page in children the segments below it", () => {
+    expect(
+      resolveInterceptedSlotLayoutSegmentMaps(["@modal", "(.)photos", "[id]"], "modal@@modal", {
+        layoutPageSlots: ["children"],
+        layoutSegments: [["photos"]],
+        layoutSlots: [],
+      }),
+    ).toEqual([{ children: ["[id]"] }]);
+  });
+
+  it("renders an intercepting layout's own segments", async () => {
+    function TestPage() {
+      return React.createElement("div", null, "Page");
+    }
+    function RootLayout({ children, modal }: { children?: React.ReactNode; modal?: React.ReactNode }) {
+      return React.createElement("div", null, children, modal);
+    }
+    function PhotosLayout({ children }: { children?: React.ReactNode }) {
+      const segments = useSelectedLayoutSegments();
+      return React.createElement(
+        "section",
+        { "data-photos-layout-segments": segments.join("|") },
+        children,
+      );
+    }
+    const route = createSyntheticRoute({
+      page: createSyntheticPageModule(TestPage),
+      layouts: [createSyntheticPageModule(RootLayout)],
+      layoutTreePositions: [0],
+      routeSegments: [],
+      pattern: "/",
+      slots: {
+        "modal@@modal": {
+          id: "slot:modal:/",
+          name: "modal",
+          default: createSyntheticPageModule(() => null),
+          layoutIndex: 0,
+          routeSegments: null,
+        },
+      },
+    });
+
+    const result = await buildPageElements(
+      createBaseOptions({
+        route,
+        routePath: "/photos/7",
+        opts: {
+          interceptionContext: "/",
+          interceptSlotKey: "modal@@modal",
+          interceptPage: createSyntheticPageModule(() =>
+            React.createElement("div", null, "Intercepted photo"),
+          ),
+          interceptParams: { id: "7" },
+          interceptSourcePageSegments: ["@modal", "(.)photos", "[id]"],
+          interceptBranchSegments: ["photos", "[id]"],
+          interceptLayouts: [createSyntheticPageModule(PhotosLayout)],
+          interceptLayoutSegments: [["photos"]],
+          interceptLayoutPageSlots: ["children"],
+          interceptLayoutSlots: [],
+        } as Record<string, unknown>,
+      }),
+    );
+
+    const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
+    expect(html).toContain('data-photos-layout-segments="7"');
+  });
+
+  it("renders an intercepted static segment's marker in the slot's selected segments", async () => {
+    function TestPage() {
+      return React.createElement("div", null, "Page");
+    }
+    function TestLayout({ children, modal }: { children?: React.ReactNode; modal?: React.ReactNode }) {
+      const modalSegments = useSelectedLayoutSegments("modal");
+      return React.createElement(
+        "div",
+        { "data-modal-segments": modalSegments.join("|") },
+        children,
+        modal,
+      );
+    }
+    const route = createSyntheticRoute({
+      page: createSyntheticPageModule(TestPage),
+      layouts: [createSyntheticPageModule(TestLayout)],
+      layoutTreePositions: [0],
+      routeSegments: ["sub"],
+      pattern: "/sub",
+      slots: {
+        "modal@@modal": {
+          id: "slot:modal:/",
+          name: "modal",
+          default: createSyntheticPageModule(() => null),
+          layoutIndex: 0,
+          routeSegments: null,
+        },
+      },
+    });
+
+    const result = await buildPageElements(
+      createBaseOptions({
+        route,
+        routePath: "/sub/target/42",
+        opts: {
+          interceptionContext: "/sub",
+          interceptSlotKey: "modal@@modal",
+          interceptPage: createSyntheticPageModule(() =>
+            React.createElement("div", null, "Intercepted sub target"),
+          ),
+          interceptParams: { id: "42" },
+          interceptSourcePageSegments: ["@modal", "sub", "(.)target", "[id]"],
+        } as Record<string, unknown>,
+      }),
+    );
+
+    const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
+    expect(html).toContain('data-modal-segments="(__SLOT__)|sub|(.)target|42"');
   });
 
   it.each([

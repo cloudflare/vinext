@@ -201,6 +201,14 @@ describe("App Router on Nitro: build-time prerender", () => {
   return <p id="phase">rendered in {process.env.NEXT_PHASE}</p>;
 }
 `,
+      // `next build` stores a force-static Route Handler's response
+      // (export/routes/app-route.ts), and `next start` serves it from there.
+      "app/api/static/route.js": `export const dynamic = "force-static";
+
+export function GET() {
+  return Response.json({ phase: process.env.NEXT_PHASE });
+}
+`,
     });
   }, 240_000);
 
@@ -211,6 +219,19 @@ describe("App Router on Nitro: build-time prerender", () => {
   it("ships the prerendered routes with the server output", async () => {
     const manifest = await readShippedManifest(app!.root);
     expect(manifest.routes.map((route) => route.route)).toContain("/");
+    expect(manifest.routes.map((route) => route.route)).toContain("/api/static");
+    await expect(
+      fs.access(
+        path.join(app!.root, ".output/server/vinext-prerender/prerendered-routes/api/static.route"),
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it("serves the build's response of a static Route Handler as a cache HIT", async () => {
+    const response = await fetch(`${app!.baseUrl}/api/static`);
+    expect(response.status, app!.serverOutput()).toBe(200);
+    expect(response.headers.get("x-nextjs-cache")).toBe("HIT");
+    expect(await response.json()).toEqual({ phase: "phase-production-build" });
   });
 
   it("serves the build's render of a static page", async () => {

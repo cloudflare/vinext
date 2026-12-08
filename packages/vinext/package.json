@@ -226,6 +226,10 @@
       "types": "./dist/utils/project.d.ts",
       "import": "./dist/utils/project.js"
     },
+    "./internal/utils/project-wrangler": {
+      "types": "./dist/utils/project-wrangler.d.ts",
+      "import": "./dist/utils/project-wrangler.js"
+    },
     "./internal/utils/prerender-output-paths": {
       "types": "./dist/utils/prerender-output-paths.d.ts",
       "import": "./dist/utils/prerender-output-paths.js"

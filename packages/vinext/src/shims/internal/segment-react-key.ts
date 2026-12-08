@@ -27,6 +27,8 @@
 // token, so the value between them may hold anything.
 const DYNAMIC_SEGMENT_STATE_TOKEN_RE = /^([^|"[\]]+)\|.*\|(d|c|oc)$/s;
 
+// A segment state key with every dynamic segment's value left out, at any
+// depth of the JSON arrays it may be nested in.
 function toStructuralToken(token: string): string {
   const match = DYNAMIC_SEGMENT_STATE_TOKEN_RE.exec(token);
   if (match) return `${match[1]}|${match[2]}`;
@@ -46,14 +48,6 @@ function toStructuralToken(token: string): string {
     return next;
   });
   return changed ? JSON.stringify(structural) : token;
-}
-
-/**
- * A segment state key with every dynamic segment's value left out, at any
- * depth of the JSON arrays it may be nested in.
- */
-export function toStructuralSegmentStateKey(stateKey: string): string {
-  return toStructuralToken(stateKey);
 }
 
 /**

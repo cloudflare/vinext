@@ -1737,6 +1737,21 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
     expect(snapshotProject(tmpDir)).toBe(before);
   });
 
+  // The cf toolchain never reads a Wrangler config, so init points a TOML
+  // project to cf's own migration rather than to the legacy Wrangler setup.
+  it("points a cf project with wrangler.toml to cf migrate", async () => {
+    setupProject(tmpDir);
+    writeFile(tmpDir, "wrangler.toml", 'name = "existing"\n');
+    const before = snapshotProject(tmpDir);
+    const error = await runInit(tmpDir, {
+      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+    }).catch((caught: unknown) => caught);
+    expect((error as Error).message).toContain(
+      "Convert it to cloudflare.config.ts first with `npx cf migrate wrangler.toml`",
+    );
+    expect(snapshotProject(tmpDir)).toBe(before);
+  });
+
   it("rejects ignoreWranglerConfig with the legacy setup before mutating the project", async () => {
     setupProject(tmpDir);
     writeFile(tmpDir, "wrangler.jsonc", '{ "name": "other-worker", "main": "src/other.ts" }\n');
@@ -1865,20 +1880,22 @@ export default { plugins: [vinext({ cache: { data: customData() }, prerender: tr
   // #2541: the legacy setup reads wrangler.toml through the project's Wrangler
   // (as the static-export deploy does) and adds what it needs to the TOML file.
   describe("Wrangler TOML", () => {
-    const wranglerPackageDir = path.dirname(
-      createRequire(
-        path.resolve(import.meta.dirname, "../packages/workers-response-store/package.json"),
-      ).resolve("wrangler/package.json"),
+    // The legacy setup installs @cloudflare/vite-plugin@1, whose peer is
+    // Wrangler. The test project gets that plugin (the one the cf-app-basic
+    // fixture installs) and nothing else, so init must reach Wrangler the way
+    // it does in a real project: through the plugin.
+    const vitePluginDir = fs.realpathSync(
+      path.resolve(import.meta.dirname, "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin"),
     );
     const { experimental_readRawConfig: readRawConfig } = createRequire(
-      path.join(wranglerPackageDir, "package.json"),
-    )(wranglerPackageDir) as {
+      path.join(vitePluginDir, "package.json"),
+    )("wrangler") as {
       experimental_readRawConfig: (args: { config: string }) => { rawConfig: unknown };
     };
 
     function installWrangler(dir: string): void {
-      fs.mkdirSync(path.join(dir, "node_modules"), { recursive: true });
-      fs.symlinkSync(wranglerPackageDir, path.join(dir, "node_modules", "wrangler"), "dir");
+      fs.mkdirSync(path.join(dir, "node_modules", "@cloudflare"), { recursive: true });
+      fs.symlinkSync(vitePluginDir, path.join(dir, "node_modules", "@cloudflare", "vite-plugin"), "dir");
     }
 
     const existingToml = `# Deployed by the docs team

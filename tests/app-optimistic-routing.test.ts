@@ -227,11 +227,11 @@ function createBlogMirroredLoadingShellElements(slug: string): AppElements {
     }),
     [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
     [APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY]: key,
-    [pageId]: createElement(Suspense, { fallback: createElement("p", null, "Loading"), key }, null),
+    [pageId]: keyedSuspense(key, createElement("p", null, "Loading")),
     [routeId]: createElement(
       "main",
       null,
-      createElement(Suspense, { fallback: createElement("p", null, "Loading"), key }, "Page slot"),
+      keyedSuspense(key, createElement("p", null, "Loading"), "Page slot"),
     ),
   };
 }
@@ -263,6 +263,35 @@ function readSuspense(value: unknown) {
     throw new Error("Expected a Suspense boundary");
   }
   return value;
+}
+
+// The server keys a segment's boundaries through SegmentKeyBoundary
+// (app-page-route-wiring.tsx), which keys structurally while the server
+// renders and by its `segmentKey` in the browser (#3341,
+// vercel/next.js#98944), so shells are built the same way here.
+function keyedSuspense(segmentKey: string, fallback: ReactNode, children: ReactNode = null) {
+  return createElement(
+    SegmentKeyBoundary,
+    { segmentKey },
+    createElement(Suspense, { fallback }, children),
+  );
+}
+
+// The segment key of a SegmentKeyBoundary, its type a lazy or not.
+function readSegmentKey(value: unknown): unknown {
+  if (!isValidElement<{ segmentKey?: unknown }>(value)) throw new Error("Expected an element");
+  return value.props.segmentKey;
+}
+
+// A SegmentKeyBoundary's segment key and the loading boundary it keys.
+function readKeyedSuspense(value: unknown) {
+  if (
+    !isValidElement<{ children?: unknown; segmentKey?: unknown }>(value) ||
+    value.type !== SegmentKeyBoundary
+  ) {
+    throw new Error("Expected a SegmentKeyBoundary");
+  }
+  return { boundary: readSuspense(value.props.children), segmentKey: value.props.segmentKey };
 }
 
 function readChild(value: unknown): unknown {
@@ -641,22 +670,22 @@ describe("App Router optimistic routing", () => {
 
     const pageId = AppElementsWire.encodePageId("/blog/post-1", null);
     const elements = commitBlogShell(template, "post-1")!;
-    const optimisticBoundary = readSuspense(elements[pageId]);
+    const { boundary: optimisticBoundary, segmentKey } = readKeyedSuspense(elements[pageId]);
     // The real payload renders this keyed boundary, so React keeps the
     // fallback the optimistic commit mounted.
-    expect(optimisticBoundary.key).toBe(blogRouteStateKey("post-1"));
+    expect(segmentKey).toBe(blogRouteStateKey("post-1"));
     expect(optimisticBoundary.props.fallback).toBe(
-      readSuspense(template.elements[pageId]).props.fallback,
+      readKeyedSuspense(template.elements[pageId]).boundary.props.fallback,
     );
     expect(readTypeName(optimisticBoundary.props.children)).toBe("OptimisticRouteSegment");
-    expect(readSuspense(readChild(elements[routeElementId("post-1")])).key).toBe(
+    expect(readKeyedSuspense(readChild(elements[routeElementId("post-1")])).segmentKey).toBe(
       blogRouteStateKey("post-1"),
     );
   });
 
   it("does not keep a full prefetch's page boundary", () => {
     const pageId = AppElementsWire.encodePageId("/blog/post-1", null);
-    const pageBoundary = createElement(Suspense, { fallback: null, key: "page-key" }, null);
+    const pageBoundary = keyedSuspense("page-key", null);
     const template: OptimisticRouteTemplate = {
       elements: { [pageId]: pageBoundary },
       loadingTreePosition: null,
@@ -673,6 +702,7 @@ describe("App Router optimistic routing", () => {
 
     const pageElement = commitBlogShell(template, "post-1")![pageId];
     expect(isValidElement(pageElement) && pageElement.type).not.toBe(Suspense);
+    expect(isValidElement(pageElement) && pageElement.type).not.toBe(SegmentKeyBoundary);
   });
 
   it("keys a template learned from another URL for the target", () => {
@@ -686,6 +716,11 @@ describe("App Router optimistic routing", () => {
       _init: (payload: unknown) => payload,
       _payload: Slot,
     } as unknown as typeof Slot;
+    const lazyKeyBoundary = {
+      $$typeof: Symbol.for("react.lazy"),
+      _init: (payload: unknown) => payload,
+      _payload: SegmentKeyBoundary,
+    } as unknown as typeof SegmentKeyBoundary;
     const lazyProvider = {
       $$typeof: Symbol.for("react.lazy"),
       _init: (payload: unknown) => payload,
@@ -731,18 +766,26 @@ describe("App Router optimistic routing", () => {
                 // Children are passed as the third argument.
               } as unknown as ComponentProps<typeof LayoutSegmentProvider>,
               createElement(
-                lazySlot,
-                { id: "template:/blog", key: groupTemplateKey("post-3") },
+                lazyKeyBoundary,
+                { segmentKey: groupTemplateKey("post-3") },
                 createElement(
-                  ErrorBoundary,
-                  {
-                    fallback: SegmentError,
-                    resetKey: slugSegmentKey("post-3"),
-                  } as unknown as ComponentProps<typeof ErrorBoundary>,
+                  lazySlot,
+                  { id: "template:/blog" },
                   createElement(
-                    Suspense,
-                    { fallback: loadingFallback, key: slugSegmentKey("post-3") },
-                    readChild(shell[routeId]) as ReactNode,
+                    ErrorBoundary,
+                    {
+                      fallback: SegmentError,
+                      resetKey: slugSegmentKey("post-3"),
+                    } as unknown as ComponentProps<typeof ErrorBoundary>,
+                    createElement(
+                      lazyKeyBoundary,
+                      { segmentKey: slugSegmentKey("post-3") },
+                      createElement(
+                        Suspense,
+                        { fallback: loadingFallback },
+                        readChild(shell[routeId]) as ReactNode,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -750,9 +793,9 @@ describe("App Router optimistic routing", () => {
           } as unknown as AppElements[string],
           // A loading boundary around what the template rendered, which keys
           // its own elements.
-          "template:/blog": createElement(
-            Suspense,
-            { fallback: loadingFallback, key: slugSegmentKey("post-3") },
+          "template:/blog": keyedSuspense(
+            slugSegmentKey("post-3"),
+            loadingFallback,
             createElement(
               AppShell,
               { key: slugSegmentKey("post-3"), resetKey: slugSegmentKey("post-3") },
@@ -795,22 +838,30 @@ describe("App Router optimistic routing", () => {
     }
     // useSelectedLayoutSegment() reads the target's segments.
     expect(provider.props.segmentMap).toEqual({ children: ["(shop)", "blog", "post-4"] });
-    const routeElement = readChild(provider);
+    const templateKeyBoundary = readChild(provider);
+    const routeElement = readChild(templateKeyBoundary);
     if (!isValidElement(routeElement)) throw new Error("Expected an element");
     const errorBoundary = readChild(routeElement);
     if (!isValidElement<{ resetKey?: unknown }>(errorBoundary)) {
       throw new Error("Expected an element");
     }
-    const segmentBoundary = readSuspense(readChild(errorBoundary));
-    expect(readSuspense(payload.elements[pageId]).key).toBe(blogRouteStateKey("post-4"));
-    expect(routeElement.key).toBe(groupTemplateKey("post-4"));
+    const segmentKeyBoundary = readChild(errorBoundary);
+    const segmentBoundary = readSuspense(readChild(segmentKeyBoundary));
+    expect(readKeyedSuspense(payload.elements[pageId]).segmentKey).toBe(
+      blogRouteStateKey("post-4"),
+    );
+    expect(readSegmentKey(templateKeyBoundary)).toBe(groupTemplateKey("post-4"));
     expect(errorBoundary.props.resetKey).toBe(slugSegmentKey("post-4"));
-    expect(segmentBoundary.key).toBe(slugSegmentKey("post-4"));
-    expect(readSuspense(readChild(segmentBoundary)).key).toBe(blogRouteStateKey("post-4"));
+    expect(readSegmentKey(segmentKeyBoundary)).toBe(slugSegmentKey("post-4"));
+    expect(readKeyedSuspense(readChild(segmentBoundary)).segmentKey).toBe(
+      blogRouteStateKey("post-4"),
+    );
     // The template entry's loading boundary is rebound. What the app rendered
     // inside it keeps its keys and props.
-    const templateBoundary = readSuspense(payload.elements["template:/blog"]);
-    expect(templateBoundary.key).toBe(slugSegmentKey("post-4"));
+    const { boundary: templateBoundary, segmentKey: templateSegmentKey } = readKeyedSuspense(
+      payload.elements["template:/blog"],
+    );
+    expect(templateSegmentKey).toBe(slugSegmentKey("post-4"));
     const appShell = readChild(templateBoundary);
     if (!isValidElement<{ resetKey?: unknown }>(appShell)) throw new Error("Expected an element");
     expect(appShell.key).toBe(slugSegmentKey("post-3"));
@@ -891,8 +942,10 @@ describe("App Router optimistic routing", () => {
     // Committed for /blog/post-1, the real payload is rewritten the same way,
     // so the shell keeps its keys.
     const own = commitBlogShell(template, "post-1")!;
-    expect(readSuspense(own[pageId]).key).toBe(blogRouteStateKey("post-9"));
-    expect(readSuspense(readChild(own[routeId])).key).toBe(blogRouteStateKey("post-9"));
+    expect(readKeyedSuspense(own[pageId]).segmentKey).toBe(blogRouteStateKey("post-9"));
+    expect(readKeyedSuspense(readChild(own[routeId])).segmentKey).toBe(
+      blogRouteStateKey("post-9"),
+    );
 
     // Another URL may be rewritten to post-9 too, or not, and so may the URL
     // it was rewritten to, so the shell can't be keyed for its real payload.
@@ -918,7 +971,7 @@ describe("App Router optimistic routing", () => {
             routeId,
           }),
           [APP_PREFETCH_LOADING_SHELL_MARKER_KEY]: "LoadingBoundary",
-          [pageId]: createElement(Suspense, { fallback, key: fromKey }, null),
+          [pageId]: keyedSuspense(fromKey, fallback),
           [routeId]: createElement(
             LayoutSegmentProvider,
             {
@@ -926,7 +979,7 @@ describe("App Router optimistic routing", () => {
               segmentMap: { children: segments },
               // Children are passed as the third argument.
             } as unknown as ComponentProps<typeof LayoutSegmentProvider>,
-            createElement(Suspense, { fallback, key: fromKey }, "Page slot"),
+            keyedSuspense(fromKey, fallback, "Page slot"),
           ),
         },
         loadingTreePosition: null,
@@ -1009,7 +1062,7 @@ describe("App Router optimistic routing", () => {
     expect(commitBlogShell(pendingPage, "post-3")).toBeNull();
     // Once it has resolved, the shell is keyed for the target.
     resolved = true;
-    expect(readSuspense(commitBlogShell(pendingPage, "post-4")![pageId]).key).toBe(
+    expect(readKeyedSuspense(commitBlogShell(pendingPage, "post-4")![pageId]).segmentKey).toBe(
       blogRouteStateKey("post-4"),
     );
     resolved = false;
@@ -1021,10 +1074,10 @@ describe("App Router optimistic routing", () => {
     expect(commitBlogShell(pendingRoute, "post-3")).toBeNull();
     // So would a boundary in the route chain whose module hasn't loaded,
     // whatever it is keyed by.
-    const PendingBoundary = lazy(() => Slot);
-    const routeWithPendingType = (key: string) =>
+    const PendingBoundary = lazy(() => SegmentKeyBoundary);
+    const routeWithPendingType = (segmentKey: string) =>
       learn({
-        [routeId]: createElement(PendingBoundary, { id: "x", key }, shell[routeId] as ReactNode),
+        [routeId]: createElement(PendingBoundary, { segmentKey }, shell[routeId] as ReactNode),
       });
     expect(commitBlogShell(routeWithPendingType(slugSegmentKey), "post-4")).toBeNull();
     expect(commitBlogShell(routeWithPendingType("blog"), "post-4")).toBeNull();
@@ -1033,7 +1086,7 @@ describe("App Router optimistic routing", () => {
     // commit renders as the mirrored boundaries' fallback.
     const PendingLoading = lazy(() => () => "Loading");
     const pendingFallback = (fallback: ReactNode) =>
-      createElement(Suspense, { fallback, key: blogRouteStateKey("post-3") }, null);
+      keyedSuspense(blogRouteStateKey("post-3"), fallback);
     const routeWithPendingFallback = learn({
       [routeId]: createElement("main", null, pendingFallback(createElement(PendingLoading))),
     });
@@ -1112,9 +1165,9 @@ describe("App Router optimistic routing", () => {
     const pageId = AppElementsWire.encodePageId("/blog/post-3", null);
     const shell = createBlogMirroredLoadingShellElements("post-3");
     const key = blogRouteStateKey("post-3");
-    const routeEntry = createElement(
-      Suspense,
-      { fallback: createElement("p", null, "Loading"), key },
+    const routeEntry = keyedSuspense(
+      key,
+      createElement("p", null, "Loading"),
       createElement(
         RedirectBoundary,
         { resetKey: key } as unknown as ComponentProps<typeof RedirectBoundary>,
@@ -1146,32 +1199,30 @@ describe("App Router optimistic routing", () => {
     expect(template.routeStateKey).toBe(key);
     const payload = commitBlogShell(template, "post-4")!;
     expect(readTypeName(payload[pageId])).toBe("OptimisticRouteSegment");
-    const boundary = readSuspense(payload[routeId]);
-    expect(boundary.key).toBe(post4);
+    const { boundary, segmentKey } = readKeyedSuspense(payload[routeId]);
+    expect(segmentKey).toBe(post4);
     expect(Reflect.get(readChild(boundary) as object, "props").resetKey).toBe(post4);
 
     // Until the route entry is read, the shell can't be keyed for another URL.
     const pendingRoute = learn(true);
     expect(commitBlogShell(pendingRoute, "post-4")).toBeNull();
     resolved = true;
-    expect(readSuspense(commitBlogShell(pendingRoute, "post-4")![routeId]).key).toBe(post4);
+    expect(readKeyedSuspense(commitBlogShell(pendingRoute, "post-4")![routeId]).segmentKey).toBe(
+      post4,
+    );
   });
 
   // #3341: the server keys segment boundaries through SegmentKeyBoundary's
   // `segmentKey`, so React can key them structurally while the server renders
   // (vercel/next.js#98944). The browser keys by the prop, which an optimistic
-  // commit for another URL rebinds as it rebound the boundaries' own keys.
+  // commit for another URL rebinds.
   it("keys a shell's SegmentKeyBoundary boundaries for another URL", () => {
     const routeId = routeElementId("post-3");
     const pageId = AppElementsWire.encodePageId("/blog/post-3", null);
     const key = blogRouteStateKey("post-3");
     const post4 = blogRouteStateKey("post-4");
     const keyed = (children: ReactNode) =>
-      createElement(
-        SegmentKeyBoundary,
-        { segmentKey: key },
-        createElement(Suspense, { fallback: createElement("p", null, "Loading") }, children),
-      );
+      keyedSuspense(key, createElement("p", null, "Loading"), children);
     const routeEntry = createElement("main", null, keyed("Page slot"));
     let resolved = false;
     const pendingType = {
@@ -1266,11 +1317,7 @@ describe("App Router optimistic routing", () => {
     const shell = createBlogMirroredLoadingShellElements("post-3");
     const slotId = AppElementsWire.encodeSlotId("sidebar", "/blog/[slug]");
     const otherSlotId = AppElementsWire.encodeSlotId("modal", "/");
-    const boundary = createElement(
-      Suspense,
-      { fallback: createElement("p", null, "Loading"), key: "" },
-      null,
-    );
+    const boundary = keyedSuspense("", createElement("p", null, "Loading"));
     const appBoundary = createElement(Suspense, { fallback: null }, "Modal");
     let resolved = false;
     const learn = (slot: unknown) =>
@@ -1286,23 +1333,24 @@ describe("App Router optimistic routing", () => {
       );
 
     const committed = commitBlogShell(learn(boundary), "post-3")!;
-    const slot = readSuspense(committed[slotId]);
-    expect(slot.key).toBe("");
-    expect(slot.props.fallback).toBe(boundary.props.fallback);
+    const { boundary: slot, segmentKey: slotSegmentKey } = readKeyedSuspense(committed[slotId]);
+    expect(slotSegmentKey).toBe("");
+    expect(slot.props.fallback).toBe(readKeyedSuspense(boundary).boundary.props.fallback);
     expect(readTypeName(slot.props.children)).toBe("OptimisticRouteSegment");
     expect(committed[otherSlotId]).toBe(appBoundary);
 
     // Committed for another URL, a boundary keyed by the learned URL's route
     // state is keyed for the target, as its real payload renders it.
     const post4 = blogRouteStateKey("post-4");
-    const keyedBoundary = createElement(
-      Suspense,
-      { fallback: createElement("p", null, "Loading"), key: blogRouteStateKey("post-3") },
-      null,
+    const keyedBoundary = keyedSuspense(
+      blogRouteStateKey("post-3"),
+      createElement("p", null, "Loading"),
     );
-    expect(readSuspense(commitBlogShell(learn(keyedBoundary), "post-4")![slotId]).key).toBe(post4);
+    expect(
+      readKeyedSuspense(commitBlogShell(learn(keyedBoundary), "post-4")![slotId]).segmentKey,
+    ).toBe(post4);
     const reboundInArray = commitBlogShell(learn([keyedBoundary]), "post-4")![slotId];
-    expect(readSuspense((reboundInArray as unknown[])[0]).key).toBe(post4);
+    expect(readKeyedSuspense((reboundInArray as unknown[])[0]).segmentKey).toBe(post4);
 
     // Until the slot entry is read, its boundary can't be mirrored. Behind the
     // layouts' barrier, the row resolves to the boundary's own, which Flight
@@ -1324,12 +1372,14 @@ describe("App Router optimistic routing", () => {
     resolved = true;
     const inArray = commitBlogShell(pending, "post-3")![slotId];
     expect(Array.isArray(inArray) && inArray.length).toBe(1);
-    const mirrored = readSuspense((inArray as unknown[])[0]);
-    expect(mirrored.key).toBe("");
+    const { boundary: mirrored, segmentKey: mirroredSegmentKey } = readKeyedSuspense(
+      (inArray as unknown[])[0],
+    );
+    expect(mirroredSegmentKey).toBe("");
     expect(readTypeName(mirrored.props.children)).toBe("OptimisticRouteSegment");
 
     // A shell that doesn't mirror the route's boundaries keeps the slot as it is.
-    const plain = createElement(Suspense, { fallback: null, key: "" }, null);
+    const plain = keyedSuspense("", null);
     const unmirrored = learnBlogShell(
       {
         ...createBlogLoadingShellElements(),
@@ -1407,11 +1457,7 @@ describe("App Router optimistic routing", () => {
     const elements = {
       ...shell,
       [pageId]: deferred(
-        createElement(
-          Suspense,
-          { fallback: createElement(Loading), key: blogRouteStateKey("post-3") },
-          null,
-        ),
+        keyedSuspense(blogRouteStateKey("post-3"), createElement(Loading)),
       ),
       // A client component in a layout's output.
       "layout:/": createElement(
@@ -1423,26 +1469,30 @@ describe("App Router optimistic routing", () => {
       // A row inside a row, around a client component type.
       [routeId]: deferred(
         createElement(
-          deferred(Slot),
-          { id: "template:/blog", key: JSON.parse(blogRouteStateKey("post-3"))[1] },
-          deferred(shell[routeId]) as ReactNode,
+          deferred(SegmentKeyBoundary),
+          { segmentKey: JSON.parse(blogRouteStateKey("post-3"))[1] },
+          createElement(
+            deferred(Slot),
+            { id: "template:/blog" },
+            deferred(shell[routeId]) as ReactNode,
+          ),
         ),
       ),
       // A slot's loading boundary, behind a lazy that waits on another row.
       [APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY]: [slotId],
       [slotId]: deferred(
-        deferred(createElement(Suspense, { fallback: createElement("p"), key: "" }, null)),
+        deferred(keyedSuspense("", createElement("p"))),
       ),
     } as AppElements;
     await settleOptimisticRouteRows(elements);
     const template = learnBlogShell(elements, "post-3");
     const payload = commitBlogShell(template, "post-4");
-    expect(readSuspense(payload![pageId]).key).toBe(blogRouteStateKey("post-4"));
+    expect(readKeyedSuspense(payload![pageId]).segmentKey).toBe(blogRouteStateKey("post-4"));
     // The fallback's module has loaded, so the shell commits for its own URL.
     expect(Reflect.get(Loading, "_init")()).toBeTypeOf("function");
     expect(Reflect.get(Nav, "_init")()).toBeTypeOf("function");
     expect(region.status).toBe("fulfilled");
-    const slot = readSuspense(commitBlogShell(template, "post-3")![slotId]);
+    const { boundary: slot } = readKeyedSuspense(commitBlogShell(template, "post-3")![slotId]);
     expect(isValidElement(slot.props.children)).toBe(true);
   });
 

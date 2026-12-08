@@ -1020,7 +1020,7 @@ function withRenderMode<TRoute extends AppPageDispatchRoute>(
   return options.withRequest?.({ renderMode }) ?? { ...options, renderMode };
 }
 
-type AppPageParamMatchingAdmission = {
+export type AppPageParamMatchingAdmission = {
   fallbackMode: ParamMatchingFallbackMode | undefined;
   paramMatching: ParamMatching;
   resolvedParamCount: number;
@@ -1062,22 +1062,47 @@ function getAppPageParamMatchingAdmission<TRoute extends AppPageDispatchRoute>(
   return admission;
 }
 
-async function resolveAppPageParamMatchingAdmission<TRoute extends AppPageDispatchRoute>(
+function resolveAppPageParamMatchingAdmission<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
 ): Promise<AppPageParamMatchingAdmission | null> {
-  const route = options.route as TRoute & ParamMatchingRoute;
-  const paramMatching = await resolveRouteParamMatching(route, {
+  return resolveRouteParamMatchingAdmission({
     cacheComponents: options.pprRuntime !== undefined,
+    dynamicParamsConfig: options.dynamicParamsConfig,
+    generateStaticParams: options.generateStaticParams,
+    params: options.staticParamsValidationParams ?? options.params,
+    route: options.route as TRoute & ParamMatchingRoute,
     run: (work) => runAppPageStaticGenerationWork(options, work),
+  });
+}
+
+/**
+ * A route's `unstable_paramMatching` admission for `params`, null when the
+ * route configures no policy. The dispatch runs it for each request of the
+ * route's URL; the RSC handler runs it for a route-tree prefetch, which
+ * Next.js rejects at the same routing boundary as the page (a `not-found`
+ * mode 404s the tree), so client route discovery never learns a rejected
+ * value. `run` gives the generators the caller's static generation context.
+ */
+export async function resolveRouteParamMatchingAdmission(input: {
+  cacheComponents: boolean;
+  dynamicParamsConfig: boolean | undefined;
+  generateStaticParams: DispatchAppPageOptions<AppPageDispatchRoute>["generateStaticParams"];
+  params: AppPageParams;
+  route: ParamMatchingRoute;
+  run: <TResult>(work: () => Promise<TResult>) => Promise<TResult>;
+}): Promise<AppPageParamMatchingAdmission | null> {
+  const { route, params } = input;
+  const paramMatching = await resolveRouteParamMatching(route, {
+    cacheComponents: input.cacheComponents,
+    run: input.run,
   });
   if (!paramMatching) return null;
 
   const { hasGeneratedStaticParamsFor, resolveAppPageGeneratedStaticParams } =
     await loadAppPageRequest();
-  const params = options.staticParamsValidationParams ?? options.params;
-  const generated = await runAppPageStaticGenerationWork(options, () =>
+  const generated = await input.run(() =>
     resolveAppPageGeneratedStaticParams({
-      generateStaticParams: options.generateStaticParams,
+      generateStaticParams: input.generateStaticParams,
       params,
       rootParamNames: route.rootParamNames ?? [],
       routePattern: route.pattern,
@@ -1112,7 +1137,7 @@ async function resolveAppPageParamMatchingAdmission<TRoute extends AppPageDispat
   return {
     paramMatching,
     ...resolveParamMatchingAdmission({
-      dynamicParams: options.dynamicParamsConfig,
+      dynamicParams: input.dynamicParamsConfig,
       isGenerated: (paramNames) => hasGeneratedStaticParamsFor(params, staticParams, paramNames),
       paramMatching,
       rootParamNames: route.rootParamNames ?? [],

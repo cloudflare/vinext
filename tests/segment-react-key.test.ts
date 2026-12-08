@@ -2,10 +2,7 @@ import { createElement, Fragment, Suspense, use, type ReactNode } from "react";
 import { resume } from "react-dom/server.node";
 import { prerender } from "react-dom/static.node";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import {
-  getSegmentReactKey,
-  toStructuralSegmentStateKey,
-} from "../packages/vinext/src/shims/internal/segment-react-key.js";
+import { getSegmentReactKey } from "../packages/vinext/src/shims/internal/segment-react-key.js";
 import { SegmentKeyBoundary } from "../packages/vinext/src/shims/slot.js";
 import {
   resolveAppPageRouteStateKey,
@@ -14,20 +11,23 @@ import {
 
 // Ported in spirit from vercel/next.js#98944 (create-segment-key.ts and
 // create-segment-key.browser.ts): the server keys a segment by its structure,
-// the browser by its values.
-describe("toStructuralSegmentStateKey", () => {
+// the browser by its values. The unit tests run without a `window`, as the
+// server renders, so these read the server's structural keys.
+const serverSegmentKey = (stateKey: string): string => getSegmentReactKey(stateKey);
+
+describe("structural segment keys on the server", () => {
   it("drops the value of each kind of dynamic segment", () => {
-    expect(toStructuralSegmentStateKey("slug|hello|d")).toBe("slug|d");
-    expect(toStructuralSegmentStateKey("rest|a/b%2Fc|c")).toBe("rest|c");
-    expect(toStructuralSegmentStateKey("rest||oc")).toBe("rest|oc");
-    expect(toStructuralSegmentStateKey("slug|%5Bslug%5D|d")).toBe("slug|d");
+    expect(serverSegmentKey("slug|hello|d")).toBe("slug|d");
+    expect(serverSegmentKey("rest|a/b%2Fc|c")).toBe("rest|c");
+    expect(serverSegmentKey("rest||oc")).toBe("rest|oc");
+    expect(serverSegmentKey("slug|%5Bslug%5D|d")).toBe("slug|d");
   });
 
   it("keeps static segments, route groups and empty keys", () => {
-    expect(toStructuralSegmentStateKey("blog")).toBe("blog");
-    expect(toStructuralSegmentStateKey("(marketing)")).toBe("(marketing)");
-    expect(toStructuralSegmentStateKey("")).toBe("");
-    expect(toStructuralSegmentStateKey(JSON.stringify(["blog", "about"]))).toBe(
+    expect(serverSegmentKey("blog")).toBe("blog");
+    expect(serverSegmentKey("(marketing)")).toBe("(marketing)");
+    expect(serverSegmentKey("")).toBe("");
+    expect(serverSegmentKey(JSON.stringify(["blog", "about"]))).toBe(
       JSON.stringify(["blog", "about"]),
     );
   });
@@ -41,8 +41,8 @@ describe("toStructuralSegmentStateKey", () => {
     const request = resolveAppPageRouteStateKey(segments, { locale: "en", slug: "caf%C3%A9" });
 
     expect(shell).not.toBe(request);
-    expect(toStructuralSegmentStateKey(shell)).toBe(toStructuralSegmentStateKey(request));
-    expect(toStructuralSegmentStateKey(request)).toBe(
+    expect(serverSegmentKey(shell)).toBe(serverSegmentKey(request));
+    expect(serverSegmentKey(request)).toBe(
       JSON.stringify(["locale|d", "blog", "slug|d"]),
     );
   });
@@ -56,7 +56,7 @@ describe("toStructuralSegmentStateKey", () => {
       null,
     ]);
 
-    expect(JSON.parse(toStructuralSegmentStateKey(identity))).toEqual([
+    expect(JSON.parse(serverSegmentKey(identity))).toEqual([
       "page",
       "page:/:locale/blog/:slug",
       JSON.stringify(["locale|d", "blog", "slug|d"]),
@@ -70,11 +70,11 @@ describe("toStructuralSegmentStateKey", () => {
       { id: "42" },
     );
 
-    expect(toStructuralSegmentStateKey(intercepted)).toBe(JSON.stringify(["(..)", "id|d"]));
+    expect(serverSegmentKey(intercepted)).toBe(JSON.stringify(["(..)", "id|d"]));
   });
 
   it("leaves a string that only looks like a JSON array alone", () => {
-    expect(toStructuralSegmentStateKey("[not json")).toBe("[not json");
+    expect(serverSegmentKey("[not json")).toBe("[not json");
   });
 });
 

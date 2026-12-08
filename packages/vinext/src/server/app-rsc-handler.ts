@@ -877,9 +877,10 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
    */
   ensureRouteLoaded?: (route: TRoute) => unknown;
   /**
-   * Whether a loaded page rejects these params under `dynamicParams = false`.
-   * Absent in the request-only stage, which has no route modules and sends
-   * route tree prefetches to the full graph.
+   * Whether a loaded page rejects these params at routing: under
+   * `dynamicParams = false`, or a `not-found` param matching mode. Absent in
+   * the request-only stage, which has no route modules and sends route tree
+   * prefetches to the full graph.
    */
   isDynamicParamsMiss?: (
     route: TRoute,

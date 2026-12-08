@@ -311,6 +311,18 @@ export type AppPageSlotOverride<TModule extends AppPageModule = AppPageModule> =
   params?: AppPageParams;
   props?: Readonly<Record<string, unknown>>;
   routeSegments?: readonly string[] | null;
+  /**
+   * The slot's segments as useSelectedLayoutSegments() reads them, when they
+   * differ from `routeSegments`: an intercepting route's are its directories
+   * below the slot, as Next.js's loader tree names them.
+   */
+  selectedSegments?: readonly string[] | null;
+  /**
+   * For each of `layoutModules`, the segments below it for each prop it
+   * renders, which its own LayoutSegmentProvider holds. Null for one that
+   * gets none.
+   */
+  layoutSegmentMaps?: readonly (Readonly<Record<string, readonly string[]>> | null)[] | null;
 };
 
 export type AppPageLayoutEntry<
@@ -2485,6 +2497,33 @@ export function buildAppPageElements<
             {slotElement}
           </LayoutSegmentProvider>
         );
+      } else if (hasSlotTreeOverride && treePosition > 0) {
+        // So does an intercepting route's layout, whose segments keep the
+        // route's directories as Next.js's loader tree names them
+        // (resolveInterceptedSlotLayoutSegmentMaps).
+        const overrideLayoutIndex = layoutEntriesAtPosition.find(
+          (entry) => entry.overrideLayoutIndex !== undefined,
+        )?.overrideLayoutIndex;
+        const layoutSegmentMap =
+          overrideLayoutIndex === undefined
+            ? null
+            : slotOverride?.layoutSegmentMaps?.[overrideLayoutIndex];
+        if (layoutSegmentMap) {
+          const segmentMap: Record<string, string[]> = {};
+          for (const [key, segments] of Object.entries(layoutSegmentMap)) {
+            segmentMap[key] = resolveAppPageLayoutSegmentProviderSegments(segments, 0, slotParams);
+          }
+          const pageSlot = slotOverride?.layoutPageSlots?.[overrideLayoutIndex!] ?? "children";
+          slotElement = (
+            <LayoutSegmentProvider
+              providerId={`${slotId}:${treePosition}`}
+              segmentMap={segmentMap as { children: string[] } & Record<string, string[]>}
+              slotIds={{ [pageSlot]: slotId }}
+            >
+              {slotElement}
+            </LayoutSegmentProvider>
+          );
+        }
       }
     }
 
@@ -3020,7 +3059,8 @@ export function buildAppPageElements<
       if (shouldPreserveMountedSlot) {
         continue;
       }
-      const slotRouteSegments = slotOverride?.routeSegments ?? slot.routeSegments;
+      const slotRouteSegments =
+        slotOverride?.selectedSegments ?? slotOverride?.routeSegments ?? slot.routeSegments;
       segmentMap[slotName] = resolveAppPageNamedSlotSegments(
         hasActiveSlotPage ? slotRouteSegments : null,
         !hasActiveSlotPage && getDefaultExport(slot.default) !== null,

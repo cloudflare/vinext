@@ -31,6 +31,10 @@ export type PrerenderedPagesEntry = {
   | { kind: "not-found" }
 );
 
+function readTextFile(filePath: string): string | null {
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
+}
+
 /** The Pages ISR key of a prerendered pathname, without its explicit locale. */
 function pagesCacheKey(pathname: string, locale: string | undefined, buildId: string): string {
   // Strip the explicit prerender locale, just as the request handler does.
@@ -54,6 +58,11 @@ function pagesCacheKey(pathname: string, locale: string | undefined, buildId: st
 export function collectPrerenderedPagesEntries(
   manifest: PrerenderManifest,
   prerenderDir: string,
+  /**
+   * Reads a prerendered document, null when it is missing. Seeding from a
+   * Nitro Worker preset reads the documents from memory (seed-cache.ts).
+   */
+  readText: (filePath: string) => string | null = readTextFile,
 ): PrerenderedPagesEntry[] {
   const buildId = manifest.buildId;
   if (!buildId || !Array.isArray(manifest.routes)) return [];
@@ -67,7 +76,8 @@ export function collectPrerenderedPagesEntries(
       prerenderDir,
       getOutputPath(pathname, manifest.trailingSlash ?? false),
     );
-    if (!fs.existsSync(sourcePath)) continue;
+    const html = readText(sourcePath);
+    if (html === null) continue;
     const routeKey = pagesCacheKey(pathname, route.locale, buildId);
     if (route.notFound) {
       entries.push({ kind: "not-found", key: routeKey, route, sourcePath });
@@ -83,7 +93,6 @@ export function collectPrerenderedPagesEntries(
       });
       continue;
     }
-    const html = fs.readFileSync(sourcePath, "utf8");
     const json = extractVinextNextDataJson(html);
     // Only getStaticProps terminal results receive manifest metadata above.
     // Redirects produced before page rendering must keep running at request

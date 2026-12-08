@@ -3458,6 +3458,24 @@ function bootstrapHydration(
           // A redirect() the page throws comes after the route matched.
           if (liveFetchDecision.redirectSignal === "response-url") {
             retireContradictedPrediction();
+            // A consumed prefetch the server redirected already holds the
+            // target's payload: its response is the target's. Keep it under
+            // the target's URL so the redirect's navigation reuses it, as
+            // Next.js serves a redirected prefetch from the cache, instead of
+            // asking the server again (test/e2e/app-dir/segment-cache/
+            // optimistic-routing-redirect-prefetch-loop-regression).
+            if (consumedPrefetchSnapshot !== undefined && navResponseUrl !== null) {
+              seedPrefetchResponseSnapshot(
+                navResponseUrl,
+                { ...consumedPrefetchSnapshot, url: navResponseUrl },
+                requestInterceptionContext,
+                mountedSlotsHeader,
+                undefined,
+                false,
+                navResponseExpiresAt,
+                consumedPrefetchHeldOutsideBfcache,
+              );
+            }
           }
           if (navigationKind === "traverse") {
             restoredBfcacheIds = null;

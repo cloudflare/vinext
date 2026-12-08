@@ -68,6 +68,32 @@ import {
 } from "./prerender-manifest.js";
 import { collectPrerenderedPagesEntries } from "./prerendered-pages-entries.js";
 import { setSeededPrerenderedPages } from "./seeded-prerendered-pages.js";
+import { readPrerenderText, type PrerenderFiles } from "./prerender-files.js";
+import type { PrerenderManifest } from "./prerender-manifest.js";
+
+function createFsPrerenderFiles(serverDir: string): PrerenderFiles {
+  return {
+    read(relativePath) {
+      const filePath = path.join(serverDir, relativePath);
+      return fs.existsSync(filePath) ? fs.readFileSync(filePath) : null;
+    },
+  };
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+function readPrerenderManifestFile(files: PrerenderFiles): PrerenderManifest | null {
+  const source = readPrerenderText(files, "vinext-prerender.json");
+  if (source === null) return null;
+  try {
+    return JSON.parse(source) as PrerenderManifest;
+  } catch (error) {
+    console.warn("[vinext] Failed to read prerender manifest vinext-prerender.json:", error);
+    return null;
+  }
+}
 
 type PrerenderCacheSeedMetadata = {
   expireSeconds?: number;
@@ -122,11 +148,13 @@ type PrerenderCacheSeedOptions = {
  * Call this during production server startup, before any requests are served.
  * If the manifest doesn't exist (no prerender phase was run), this is a no-op.
  *
- * @param serverDir - Path to `dist/server/` (where vinext-prerender.json lives)
+ * @param source - Path to `dist/server/` (where vinext-prerender.json lives),
+ *   or the prerender output's files when they aren't on a filesystem (a Nitro
+ *   Worker preset bundles them as server assets).
  * @returns The number of routes seeded (0 if no manifest or no renderable routes).
  */
 export async function seedMemoryCacheFromPrerender(
-  serverDir: string,
+  source: string | PrerenderFiles,
   options?: PrerenderCacheSeedOptions,
 ): Promise<number> {
   // Clear any pre-existing concrete paths from a previous build BEFORE checking
@@ -136,15 +164,19 @@ export async function seedMemoryCacheFromPrerender(
   clearPregeneratedConcretePaths();
   setSeededPrerenderedPages(false);
 
-  const manifestPath = path.join(serverDir, "vinext-prerender.json");
-  const manifest = readPrerenderManifest(manifestPath);
+  const files = typeof source === "string" ? createFsPrerenderFiles(source) : source;
+  const manifest =
+    typeof source === "string"
+      ? readPrerenderManifest(path.join(source, "vinext-prerender.json"))
+      : readPrerenderManifestFile(source);
   if (!manifest) return 0;
 
   const { buildId, routes } = manifest;
   if (!buildId || !Array.isArray(routes)) return 0;
 
   const trailingSlash = manifest.trailingSlash ?? false;
-  const prerenderDir = path.join(serverDir, "prerendered-routes");
+  // Relative to the directory holding the manifest, which `files` reads from.
+  const prerenderDir = "prerendered-routes";
   const writeConcreteAppPageEntry = options?.writeAppPageEntry ?? isrSetPrerenderedAppPage;
   const writeAppPageFallbackShellEntry =
     options?.writeAppPageFallbackShellEntry ?? isrSetPrerenderedFallbackShell;
@@ -203,6 +235,7 @@ export async function seedMemoryCacheFromPrerender(
     if (
       await seedHtml(
         writeAppPageEntry,
+        files,
         prerenderDir,
         htmlKey,
         artifactPathname,
@@ -218,6 +251,7 @@ export async function seedMemoryCacheFromPrerender(
     ) {
       await seedRsc(
         writeAppPageEntry,
+        files,
         prerenderDir,
         rscKey,
         artifactPathname,
@@ -245,14 +279,13 @@ export async function seedMemoryCacheFromPrerender(
   ]) {
     const artifactPathname = route.path ?? route.route;
     const cachePathname = normalizePregeneratedPathname(artifactPathname);
-    const artifactPath = path.join(prerenderDir, getAppRouteOutputPath(artifactPathname));
-    if (!fs.existsSync(artifactPath)) continue;
     if (typeof route.revalidate === "number" && route.revalidate <= 0) continue;
+    const body = files.read(path.join(prerenderDir, getAppRouteOutputPath(artifactPathname)));
+    if (body === null) continue;
 
-    const body = fs.readFileSync(artifactPath);
     const data: CachedRouteValue = {
       kind: "APP_ROUTE",
-      body: body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength),
+      body: toArrayBuffer(body),
       headers: route.headers ?? {},
       status: route.responseStatus ?? 200,
     };
@@ -277,7 +310,9 @@ export async function seedMemoryCacheFromPrerender(
   // Seeded into the active CDN adapter (the default writer), they let the
   // handler serve automatically static pages from the cache as well.
   let seededPagesDocuments = false;
-  for (const entry of collectPrerenderedPagesEntries(manifest, prerenderDir)) {
+  for (const entry of collectPrerenderedPagesEntries(manifest, prerenderDir, (filePath) =>
+    readPrerenderText(files, filePath),
+  )) {
     const data: CachedPagesValue | CachedRedirectValue | null =
       entry.kind === "pages"
         ? {
@@ -311,6 +346,7 @@ export async function seedMemoryCacheFromPrerender(
  */
 async function seedHtml(
   writeAppPageEntry: NonNullable<PrerenderCacheSeedOptions["writeAppPageEntry"]>,
+  files: PrerenderFiles,
   prerenderDir: string,
   key: string,
   pathname: string,
@@ -323,23 +359,19 @@ async function seedHtml(
   tags: string[] | undefined,
   isFallbackShell: boolean,
 ): Promise<boolean> {
-  const relPath = getOutputPath(pathname, trailingSlash);
-  const fullPath = path.join(prerenderDir, relPath);
-  if (!fs.existsSync(fullPath)) return false;
+  const html = readPrerenderText(files, path.join(prerenderDir, getOutputPath(pathname, trailingSlash)));
+  if (html === null) return false;
 
   // A fallback shell's resume data cache, which a request resuming it reads.
-  const postponedPath = isFallbackShell
-    ? path.join(prerenderDir, getPostponedOutputPath(pathname))
+  const postponed = isFallbackShell
+    ? readPrerenderText(files, path.join(prerenderDir, getPostponedOutputPath(pathname)))
     : null;
   const htmlValue: CachedAppPageValue = {
     kind: "APP_PAGE",
-    html: fs.readFileSync(fullPath, "utf-8"),
+    html,
     rscData: undefined,
     headers,
-    postponed:
-      postponedPath && fs.existsSync(postponedPath)
-        ? fs.readFileSync(postponedPath, "utf-8")
-        : undefined,
+    postponed: postponed ?? undefined,
     // A build prerender that reads the query is skipped as dynamic, so this
     // entry serves every query, as Next.js serves its static output, without
     // the render observation a runtime write proves that with.
@@ -358,6 +390,7 @@ async function seedHtml(
  */
 async function seedRsc(
   writeAppPageEntry: NonNullable<PrerenderCacheSeedOptions["writeAppPageEntry"]>,
+  files: PrerenderFiles,
   prerenderDir: string,
   key: string,
   pathname: string,
@@ -368,18 +401,13 @@ async function seedRsc(
   staleSeconds: number | undefined,
   tags: string[] | undefined,
 ): Promise<void> {
-  const relPath = getRscOutputPath(pathname);
-  const fullPath = path.join(prerenderDir, relPath);
-  if (!fs.existsSync(fullPath)) return;
+  const rscBuffer = files.read(path.join(prerenderDir, getRscOutputPath(pathname)));
+  if (rscBuffer === null) return;
 
-  const rscBuffer = fs.readFileSync(fullPath);
   const rscValue: CachedAppPageValue = {
     kind: "APP_PAGE",
     html: "",
-    rscData: rscBuffer.buffer.slice(
-      rscBuffer.byteOffset,
-      rscBuffer.byteOffset + rscBuffer.byteLength,
-    ),
+    rscData: toArrayBuffer(rscBuffer),
     headers,
     postponed: undefined,
     // Serves every query, as the seeded document does.

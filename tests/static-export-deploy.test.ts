@@ -13,9 +13,16 @@ import {
   writeStaticExportWranglerConfig,
 } from "../packages/cloudflare/src/static-export-deploy.js";
 
-const { experimental_readRawConfig: readRawConfig } = createRequire(import.meta.url)(
-  "wrangler",
-) as { experimental_readRawConfig: (args: { config: string }) => { rawConfig: unknown } };
+// The repo root does not install Wrangler; a Cloudflare project gets it as the
+// peer of @cloudflare/vite-plugin, so read it from the cf-app-basic fixture's.
+const { experimental_readRawConfig: readRawConfig } = createRequire(
+  path.join(
+    fs.realpathSync(
+      path.resolve(import.meta.dirname, "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin"),
+    ),
+    "package.json",
+  ),
+)("wrangler") as { experimental_readRawConfig: (args: { config: string }) => { rawConfig: unknown } };
 
 describe("createStaticExportWranglerConfig", () => {
   it("keeps identity, routing and asset serving, and drops the Worker and its bindings", () => {

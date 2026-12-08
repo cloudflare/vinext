@@ -911,6 +911,51 @@ describe("Link App Router prefetch mode", () => {
     }
   });
 
+  // A rewrite can map an href no manifest route matches onto a page. With
+  // Cache Components, Next.js prefetches that page's static shell, so the
+  // prefetch carries its Suspense fallbacks; a loading shell carries no page
+  // without a loading.tsx. Ported from Next.js test/e2e/app-dir/segment-cache/
+  // optimistic-routing-rewrite-detection-regression ("does not predict from a
+  // rewrite that shortens the URL"), v16.4.6.
+  it("prefetches the static shell of an unmatched href with Cache Components", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: { href: "http://localhost/", origin: "http://localhost" },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        { canPrefetchLoadingShell: false, patternParts: [":teamSlug"], isDynamic: true },
+      ],
+    };
+    const unmatched = {
+      cacheForNavigation: false,
+      dynamicStaleTime: "ignore",
+      fallbackTtl: "static",
+      prefetchShellFirst: false,
+      shouldPrefetch: true,
+    };
+    try {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      expect(resolveAutoAppRoutePrefetch("/myteam/garbage")).toEqual({
+        ...unmatched,
+        staticShell: true,
+      });
+      // An intercepted prefetch has no static shell.
+      expect(resolveAutoAppRoutePrefetch("/myteam/garbage", "/feed")).toEqual(unmatched);
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "false");
+      expect(resolveAutoAppRoutePrefetch("/myteam/garbage")).toEqual(unmatched);
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      vi.stubEnv("NODE_ENV", "development");
+      expect(resolveAutoAppRoutePrefetch("/myteam/garbage")).toEqual(unmatched);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("uses reusable full-route prefetches for static exports", () => {
     const originalWindow = globalThis.window;
     vi.stubEnv("NODE_ENV", "production");
