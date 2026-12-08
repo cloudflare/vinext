@@ -84,23 +84,39 @@ export function createStaticExportWranglerConfig(
   return assetsOnly;
 }
 
-/** The project's JSON/JSONC Wrangler config, as Wrangler would find it. */
-function findJsonWranglerConfig(root: string, configPath: string | undefined): string | null {
+/**
+ * The project's Wrangler config file, as `wrangler deploy` finds it:
+ * `--config` when given, otherwise wrangler.json, wrangler.jsonc, then
+ * wrangler.toml.
+ */
+export function findWranglerConfigFile(
+  root: string,
+  configPath: string | undefined,
+): string | null {
   const candidates = configPath
     ? [path.resolve(root, configPath)]
-    : ["wrangler.jsonc", "wrangler.json"].map((file) => path.join(root, file));
-  return (
-    candidates.find(
-      (candidate) => fs.existsSync(candidate) && !candidate.toLowerCase().endsWith(".toml"),
-    ) ?? null
-  );
+    : ["wrangler.json", "wrangler.jsonc", "wrangler.toml"].map((file) => path.join(root, file));
+  return candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
+}
+
+/** Reads a TOML Wrangler config; `vinext deploy` passes the project's Wrangler parser. */
+export type ReadTomlWranglerConfig = (configPath: string) => unknown;
+
+function readWranglerConfigFile(
+  configPath: string,
+  readToml: ReadTomlWranglerConfig | undefined,
+): unknown {
+  if (configPath.toLowerCase().endsWith(".toml")) return readToml?.(configPath) ?? null;
+  return JSON.parse(stripJsonCommentsAndTrailingCommas(fs.readFileSync(configPath, "utf8")));
 }
 
 /**
  * Write the assets-only Wrangler config for a static export and return its
- * path, for `wrangler deploy --config`. Returns null when the project's
- * Wrangler config is TOML or missing; the caller then deploys the project's
- * config unchanged.
+ * path, for `wrangler deploy --config`. JSON and JSONC configs are parsed
+ * here; TOML goes through `readToml`, Wrangler's own parser, so its syntax
+ * is read exactly as Wrangler reads it. Returns null when there is no config,
+ * or a TOML one and no parser; the caller then deploys the project's config
+ * unchanged.
  *
  * The file goes under `.wrangler/`, Wrangler's own state directory, so it
  * never lands in the project's sources. An explicit `--config` also keeps
@@ -111,12 +127,11 @@ export function writeStaticExportWranglerConfig(options: {
   root: string;
   configPath?: string;
   exportDir: string;
+  readToml?: ReadTomlWranglerConfig;
 }): string | null {
-  const sourcePath = findJsonWranglerConfig(options.root, options.configPath);
+  const sourcePath = findWranglerConfigFile(options.root, options.configPath);
   if (!sourcePath) return null;
-  const parsed: unknown = JSON.parse(
-    stripJsonCommentsAndTrailingCommas(fs.readFileSync(sourcePath, "utf8")),
-  );
+  const parsed = readWranglerConfigFile(sourcePath, options.readToml);
   if (!isJsonObject(parsed)) return null;
 
   const outputDir = path.join(options.root, ".wrangler", "vinext-static-export");
@@ -131,4 +146,66 @@ export function writeStaticExportWranglerConfig(options: {
     `${JSON.stringify(createStaticExportWranglerConfig(parsed, assetsDirectory), null, 2)}\n`,
   );
   return outputPath;
+}
+
+/**
+ * Settings of a Build Output Worker config (`worker.config.json`, written by
+ * the typed cf Vite plugin) that still mean something without a script: the
+ * same identity and reachability subset as the Wrangler config above, plus
+ * Cloudflare Access, which guards who reaches the site. Bindings (`env`),
+ * `exports`, triggers, limits, placement, observability and the bundle
+ * `manifest` all belong to the script and are dropped.
+ */
+const BUILD_OUTPUT_ASSETS_ONLY_KEYS = [
+  "name",
+  "compatibilityDate",
+  "compatibilityFlags",
+  "domains",
+  "workersDev",
+  "previewUrls",
+  "access",
+] as const;
+
+/** `runWorkerFirst` only matters to a script; the rest shapes file serving. */
+const BUILD_OUTPUT_ASSETS_ONLY_ASSET_KEYS = [
+  "htmlHandling",
+  "notFoundHandling",
+  "basePath",
+] as const;
+
+/** Derive the assets-only Build Output Worker config for a static export. */
+export function createStaticExportBuildOutputWorkerConfig(config: JsonObject): JsonObject {
+  const assetsOnly: JsonObject = {};
+  for (const key of BUILD_OUTPUT_ASSETS_ONLY_KEYS) {
+    if (key in config) assetsOnly[key] = config[key];
+  }
+  if (isJsonObject(config.assets)) {
+    const assets: JsonObject = {};
+    for (const key of BUILD_OUTPUT_ASSETS_ONLY_ASSET_KEYS) {
+      if (key in config.assets) assets[key] = config.assets[key];
+    }
+    assetsOnly.assets = assets;
+  }
+  return assetsOnly;
+}
+
+/**
+ * Turn the default Worker of a cf Build Output into an assets-only Worker, the
+ * Build Output Specification's mode with an `assets/` directory, no `bundle/`
+ * and no `manifest`, which `cf deploy --prebuilt` deploys as Workers Static
+ * Assets. The export was already written to `assets/`. Returns false when the
+ * Worker has no config or no assets to serve; the caller then deploys the
+ * Build Output as it is.
+ */
+export function convertBuildOutputWorkerToStaticExport(workerDir: string): boolean {
+  const configPath = path.join(workerDir, "worker.config.json");
+  if (!fs.existsSync(configPath)) return false;
+  if (!fs.statSync(path.join(workerDir, "assets"), { throwIfNoEntry: false })?.isDirectory()) {
+    return false;
+  }
+  const parsed: unknown = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  if (!isJsonObject(parsed)) return false;
+  fs.rmSync(path.join(workerDir, "bundle"), { recursive: true, force: true });
+  fs.writeFileSync(configPath, JSON.stringify(createStaticExportBuildOutputWorkerConfig(parsed)));
+  return true;
 }

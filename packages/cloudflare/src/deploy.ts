@@ -68,7 +68,10 @@ import {
 } from "./build-output.js";
 import { resolveTPRRoutes, selectRoutes, type TrafficEntry } from "./tpr.js";
 import { parseWranglerConfig } from "./wrangler-config.js";
-import { writeStaticExportWranglerConfig } from "./static-export-deploy.js";
+import {
+  convertBuildOutputWorkerToStaticExport,
+  writeStaticExportWranglerConfig,
+} from "./static-export-deploy.js";
 import { VINEXT_EXPECTED_WORKER_VERSION_HEADER } from "./version-headers.js";
 import {
   parseWarmCacheHeaderFlags,
@@ -214,6 +217,8 @@ export type DeploymentTool = "cf" | "wrangler";
 type ProjectViteApi = Pick<typeof import("vite"), "createBuilder" | "loadConfigFromFile">;
 
 type ProjectWranglerApi = {
+  /** Wrangler's raw config reader (TOML, JSON, JSONC); absent in old Wranglers. */
+  experimental_readRawConfig?(args: { config?: string }): { rawConfig: unknown };
   unstable_readConfig(
     args: { config?: string; env?: string },
     options: {
@@ -2495,6 +2500,9 @@ export async function deploy(options: DeployOptions): Promise<void> {
     loadNextConfig(info.root, PHASE_PRODUCTION_BUILD),
   );
   const exportsStatically = fileNextConfig?.output === "export";
+  // cf deploys the Build Output the Cloudflare Vite plugin writes, so a
+  // cf project's static export still needs the plugin to build it.
+  const skipsCloudflarePlugin = exportsStatically && deploymentTool !== "cf";
   const missingScaffolding = [
     !hasViteConfig && "Vite config",
     !info.hasWranglerConfig && "Wrangler config",
@@ -2505,7 +2513,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
     );
   }
   const missingDeps = getMissingDeps(info).filter(
-    (dependency) => !(exportsStatically && dependency.name === "@cloudflare/vite-plugin"),
+    (dependency) => !(skipsCloudflarePlugin && dependency.name === "@cloudflare/vite-plugin"),
   );
   if (missingDeps.length > 0) {
     throw new Error(
@@ -2532,7 +2540,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
       );
     }
   };
-  if (!exportsStatically) assertCloudflarePlugin();
+  if (!skipsCloudflarePlugin) assertCloudflarePlugin();
 
   // Fail if the app uses ISR/caching but no cache adapter is configured. vinext
   // no longer scaffolds a KV cache handler into the Worker entry — the backend
@@ -2592,7 +2600,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
   });
   // An inline nextConfig replaces the file's: if it turns the static export
   // off, the guards skipped above apply after all.
-  if (exportsStatically && nextConfig.output !== "export") assertCloudflarePlugin();
+  if (skipsCloudflarePlugin && nextConfig.output !== "export") assertCloudflarePlugin();
 
   const shouldLoadVinextPrerenderConfig = !options.prerenderAll && nextConfig.output !== "export";
   const vinextPrerenderConfig = shouldLoadVinextPrerenderConfig
@@ -2793,11 +2801,39 @@ export async function deploy(options: DeployOptions): Promise<void> {
   }
 
   // Step 7a: a static export has no Worker to run (#566). Deploy the exported
-  // directory with an assets-only config derived from the project's own.
+  // directory with an assets-only config derived from the project's own: the
+  // cf Build Output's default Worker becomes an assets-only Worker, and
+  // Wrangler gets a generated assets-only config.
+  if (
+    nextConfig.output === "export" &&
+    deploymentTool === "cf" &&
+    convertBuildOutputWorkerToStaticExport(resolveBuildOutputDefaultWorkerDir(root))
+  ) {
+    if (options.warmCdnCache) {
+      console.log("  Skipping cache warming: a static export is served as static assets.");
+    }
+    console.log(
+      "\n  Static export: deploying the exported files as static assets (assets-only Build Output Worker).",
+    );
+    if (options.warmCdnPromote === false) {
+      const upload = runCfVersionUpload(root, wranglerOptions);
+      printDeployUrl("Version URL", upload.previewUrl ?? "(Preview URL not detected in cf output)");
+    } else {
+      printDeployUrl(
+        "Deployed to",
+        await runCfDeploy(root, { ...wranglerOptions, target: options.target }),
+      );
+    }
+    return;
+  }
   if (nextConfig.output === "export" && deploymentTool === "wrangler") {
+    const wranglerApi = await loadProjectWranglerApi(root).catch(() => null);
     const staticExportConfig = writeStaticExportWranglerConfig({
       root,
       configPath: options.config,
+      readToml: wranglerApi?.experimental_readRawConfig
+        ? (configPath) => wranglerApi.experimental_readRawConfig!({ config: configPath }).rawConfig
+        : undefined,
       exportDir: path.resolve(
         info.root,
         prerenderOutputDirs?.clientOutDir ??
@@ -2821,7 +2857,8 @@ export async function deploy(options: DeployOptions): Promise<void> {
       return;
     }
     console.warn(
-      "\n  Warning: static export assets-only deploys read a JSON or JSONC Wrangler config;" +
+      "\n  Warning: could not read the Wrangler config for an assets-only static export deploy" +
+        " (a TOML config needs a Wrangler with `experimental_readRawConfig`);" +
         " deploying the project's Wrangler config as it is.",
     );
   }

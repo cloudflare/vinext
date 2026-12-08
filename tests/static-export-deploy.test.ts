@@ -5,10 +5,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { createRequire } from "node:module";
 import {
+  convertBuildOutputWorkerToStaticExport,
   createStaticExportWranglerConfig,
+  findWranglerConfigFile,
   writeStaticExportWranglerConfig,
 } from "../packages/cloudflare/src/static-export-deploy.js";
+
+const { experimental_readRawConfig: readRawConfig } = createRequire(import.meta.url)(
+  "wrangler",
+) as { experimental_readRawConfig: (args: { config: string }) => { rawConfig: unknown } };
 
 describe("createStaticExportWranglerConfig", () => {
   it("keeps identity, routing and asset serving, and drops the Worker and its bindings", () => {
@@ -134,18 +141,121 @@ describe("writeStaticExportWranglerConfig", () => {
     });
   });
 
-  it("leaves a TOML or missing Wrangler config to the regular deploy", () => {
+  it("reads a TOML config through Wrangler's own parser", () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-static-export-deploy-"));
+    fs.writeFileSync(
+      path.join(root, "wrangler.toml"),
+      `name = "docs"
+main = "./worker/index.ts"
+compatibility_date = "2026-09-15"
+routes = [{ pattern = "docs.example.com", custom_domain = true }]
+
+[assets]
+binding = "ASSETS"
+html_handling = "drop-trailing-slash"
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "abc"
+
+[env.staging]
+name = "docs-staging"
+`,
+    );
+
+    const configPath = writeStaticExportWranglerConfig({
+      root,
+      exportDir: path.join(root, "out"),
+      readToml: (file) => readRawConfig({ config: file }).rawConfig,
+    });
+
+    expect(JSON.parse(fs.readFileSync(configPath!, "utf8"))).toEqual({
+      name: "docs",
+      compatibility_date: "2026-09-15",
+      routes: [{ pattern: "docs.example.com", custom_domain: true }],
+      assets: { directory: "../../out", html_handling: "drop-trailing-slash" },
+      env: { staging: { name: "docs-staging", assets: { directory: "../../out" } } },
+    });
+  });
+
+  it("finds the config in Wrangler's order: wrangler.json, wrangler.jsonc, wrangler.toml", () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-static-export-deploy-"));
+    fs.writeFileSync(path.join(root, "wrangler.toml"), 'name = "toml"\n');
+    expect(findWranglerConfigFile(root, undefined)).toBe(path.join(root, "wrangler.toml"));
+    fs.writeFileSync(path.join(root, "wrangler.jsonc"), '{ "name": "jsonc" }');
+    expect(findWranglerConfigFile(root, undefined)).toBe(path.join(root, "wrangler.jsonc"));
+    fs.writeFileSync(path.join(root, "wrangler.json"), '{ "name": "json" }');
+    expect(findWranglerConfigFile(root, undefined)).toBe(path.join(root, "wrangler.json"));
+  });
+
+  it("leaves a missing config, or TOML without a parser, to the regular deploy", () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-static-export-deploy-"));
     expect(writeStaticExportWranglerConfig({ root, exportDir: "dist/client" })).toBeNull();
 
     fs.writeFileSync(path.join(root, "wrangler.toml"), 'name = "docs"\n');
     expect(writeStaticExportWranglerConfig({ root, exportDir: "dist/client" })).toBeNull();
-    expect(
-      writeStaticExportWranglerConfig({
-        root,
-        configPath: "wrangler.toml",
-        exportDir: "dist/client",
+  });
+});
+
+describe("convertBuildOutputWorkerToStaticExport", () => {
+  let workerDir: string;
+
+  afterEach(() => {
+    fs.rmSync(path.dirname(workerDir), { recursive: true, force: true });
+  });
+
+  it("turns the default Worker into an assets-only Worker", () => {
+    workerDir = path.join(
+      fs.mkdtempSync(path.join(os.tmpdir(), "vinext-static-export-cf-")),
+      "default",
+    );
+    fs.mkdirSync(path.join(workerDir, "bundle"), { recursive: true });
+    fs.mkdirSync(path.join(workerDir, "assets"));
+    fs.writeFileSync(path.join(workerDir, "bundle", "index.js"), "export default {}");
+    fs.writeFileSync(path.join(workerDir, "assets", "index.html"), "<h1>docs</h1>");
+    fs.writeFileSync(
+      path.join(workerDir, "worker.config.json"),
+      JSON.stringify({
+        name: "docs",
+        compatibilityDate: "2026-09-15",
+        compatibilityFlags: ["nodejs_compat"],
+        domains: ["docs.example.com"],
+        workersDev: true,
+        assets: { htmlHandling: "auto-trailing-slash", runWorkerFirst: true },
+        env: { CACHE: { type: "kv" } },
+        exports: { default: { type: "worker" } },
+        observability: { enabled: true },
+        manifest: { type: "complete", main: "index.js" },
       }),
-    ).toBeNull();
+    );
+
+    expect(convertBuildOutputWorkerToStaticExport(workerDir)).toBe(true);
+
+    expect(fs.existsSync(path.join(workerDir, "bundle"))).toBe(false);
+    expect(fs.readFileSync(path.join(workerDir, "assets", "index.html"), "utf8")).toBe(
+      "<h1>docs</h1>",
+    );
+    expect(JSON.parse(fs.readFileSync(path.join(workerDir, "worker.config.json"), "utf8"))).toEqual(
+      {
+        name: "docs",
+        compatibilityDate: "2026-09-15",
+        compatibilityFlags: ["nodejs_compat"],
+        domains: ["docs.example.com"],
+        workersDev: true,
+        assets: { htmlHandling: "auto-trailing-slash" },
+      },
+    );
+  });
+
+  it("leaves a Worker without config or assets to the regular deploy", () => {
+    workerDir = path.join(
+      fs.mkdtempSync(path.join(os.tmpdir(), "vinext-static-export-cf-")),
+      "default",
+    );
+    fs.mkdirSync(path.join(workerDir, "bundle"), { recursive: true });
+    expect(convertBuildOutputWorkerToStaticExport(workerDir)).toBe(false);
+    fs.writeFileSync(path.join(workerDir, "worker.config.json"), JSON.stringify({ name: "docs" }));
+    expect(convertBuildOutputWorkerToStaticExport(workerDir)).toBe(false);
+    expect(fs.existsSync(path.join(workerDir, "bundle"))).toBe(true);
   });
 });
