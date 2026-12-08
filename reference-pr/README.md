@@ -49,4 +49,4 @@ Every fix comes with a test written for it. Tests ported from Next.js name the s
 ## Baselines
 
 - Next.js: v16.4.6. The deploy suite runs `scripts/run-nextjs-deploy-suite.sh` against that tag.
-- Upstream: cloudflare/vinext `main` at f3031df76, merged in 796ae683b.
+- Upstream: cloudflare/vinext `main` at 171bc6d85, merged in 375a1e2c5 (earlier: f3031df76 in 796ae683b). The merge message lists each conflict resolution; the one non-obvious one is #3066, reapplied on top of upstream's new metadata URL resolver (#5023).
