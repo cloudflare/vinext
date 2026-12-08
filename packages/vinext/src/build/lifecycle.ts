@@ -509,19 +509,18 @@ async function finalizeBuild(
   }
 
   const { printBuildReport } = await import("./report.js");
-  // The prerender phase read the built _app and _error; without one, load them
-  // for the report as Next.js's build does.
-  const pagesBuildInfo =
-    prerenderResult?.pagesBuildInfo ??
-    (context.hasPagesDir
-      ? await (
-          await import("./run-prerender.js")
-        ).readBuiltPagesBuildInfo({
-          root: context.root,
-          nextConfig: context.nextConfig,
-          routeRootConfig: buildOutput,
-        })
-      : undefined);
+  // The prerender phase read the built _app and _error; a build without one
+  // loads them for the report, as Next.js's build does. One whose prerender
+  // couldn't read them already warned, so it isn't asked again.
+  let pagesBuildInfo = prerenderResult?.pagesBuildInfo;
+  if (prerenderResult == null && context.hasPagesDir) {
+    const { readBuiltPagesBuildInfo } = await import("./run-prerender.js");
+    pagesBuildInfo = await readBuiltPagesBuildInfo({
+      root: context.root,
+      nextConfig: context.nextConfig,
+      routeRootConfig: buildOutput,
+    });
+  }
   await printBuildReport({
     root: context.root,
     pageExtensions: context.nextConfig.pageExtensions,
