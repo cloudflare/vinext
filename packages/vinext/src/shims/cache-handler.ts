@@ -627,14 +627,22 @@ export function getUseCacheHandlers(): CacheHandler[] {
   return handlers;
 }
 
-export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions): void {
+/**
+ * Size plain `"use cache"`'s memory store from `cacheMaxMemorySize`, leaving the
+ * data cache handler alone. Every entry that can run a `"use cache"` function
+ * calls it at load, the request-only stages (middleware, instrumentation) too.
+ */
+export function configureUseCacheMemorySize(options?: MemoryCacheHandlerOptions): void {
   const maxSize = resolveMemoryCacheMaxSize(options);
-  // The App and Pages entries both configure it at load: keep the default kind's
-  // entries unless the size changes.
+  // Keep the default kind's entries unless the size changes.
   if (globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] !== maxSize) {
     globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] = maxSize;
     delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
   }
+}
+
+export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions): void {
+  configureUseCacheMemorySize(options);
   const current = globalHandlers[HANDLER_KEY];
   if (current && !(current instanceof MemoryCacheHandler)) return;
   globalHandlers[HANDLER_KEY] = new MemoryCacheHandler(options);

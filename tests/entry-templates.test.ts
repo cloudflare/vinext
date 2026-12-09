@@ -2206,6 +2206,26 @@ describe("App Router generated manifest construction", () => {
 // ── App Router entry template error paths ────────────────────────────
 
 describe("App Router entry templates", () => {
+  it('sizes plain "use cache" memory in the App request stage', () => {
+    // Middleware and instrumentation can run "use cache" here before (or without)
+    // the response stage that configures the memory cache handler.
+    const code = generateAppRequestRscEntry(
+      "/tmp/test/app",
+      minimalAppRoutes,
+      null,
+      [],
+      null,
+      "",
+      false,
+      { cacheMaxMemorySize: 0 },
+    );
+    expect(code).toContain(
+      'import { configureUseCacheMemorySize as __configureUseCacheMemorySize } from "vinext/shims/cache-handler"',
+    );
+    expect(code).toContain("__configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });");
+    expect(code).not.toContain("configureMemoryCacheHandler");
+  });
+
   it("generates a parseable module-free App request stage", () => {
     const code = generateAppRequestRscEntry(
       "/tmp/test/app",
@@ -3489,6 +3509,11 @@ describe("Pages Router entry template", () => {
       );
 
       expect(code).toContain('export const buildId = "split-build"');
+      // Middleware and instrumentation can run plain "use cache" in this stage.
+      expect(code).toContain(
+        "__configureUseCacheMemorySize({ cacheMaxMemorySize: vinextConfig.cacheMaxMemorySize });",
+      );
+      expect(code).not.toContain("configureMemoryCacheHandler");
       expect(code).toContain("export const hasRequestAwareDocument = true");
       expect(code).toContain('dataKind: "static"');
       expect(code).toContain('pattern: "/api/hello"');

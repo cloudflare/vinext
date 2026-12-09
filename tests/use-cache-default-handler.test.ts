@@ -3,6 +3,7 @@ import {
   MemoryCacheHandler,
   NoOpCacheHandler,
   configureMemoryCacheHandler,
+  configureUseCacheMemorySize,
   getDataCacheHandler,
   getUseCacheHandler,
   getUseCacheHandlers,
@@ -315,6 +316,39 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(runs).toBe(3);
     });
 
+    it("refreshes a tag-stale entry once, and later reads wait for the refresh", async () => {
+      const refresh = deferred();
+      const started = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheTag("default-kind-stale-refresh");
+        cacheLife({ revalidate: 60, expire: 600 });
+        const run = ++runs;
+        if (run === 2) {
+          started.resolve();
+          await refresh.promise;
+        }
+        return `value-${run}`;
+      }, "test:default-kind-stale-refresh");
+
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 10);
+      await inRequest(async () => revalidateTag("default-kind-stale-refresh", { expire: 600 }));
+      vi.setSystemTime(Date.now() + 10);
+
+      // Served stale, refreshing in the background.
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      await started.promise;
+      // A later read waits for that refresh instead of starting another.
+      const later = inDynamicRender(() => cached());
+      await settleMicrotasks();
+      expect(runs).toBe(2);
+
+      refresh.resolve();
+      expect(await later).toBe("value-2");
+      expect(runs).toBe(2);
+    });
+
     it("lets a waiting miss generate the entry when the pending generation fails", async () => {
       const regeneration = deferred();
       const started = deferred();
@@ -362,6 +396,12 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     expect(await cached()).toBe("value-2");
     expect(await cached()).toBe("value-3");
     expect(adapter.calls).toEqual([]);
+
+    // The request-only stages size the default kind without touching the data handler.
+    configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    expect(getDataCacheHandler()).toBe(adapter);
+    expect(getUseCacheHandler("")).not.toBe(before);
+    configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });
 
     // Nothing is stored at size zero, so a concurrent call doesn't wait on another.
     const release = deferred();

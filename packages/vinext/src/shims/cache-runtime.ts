@@ -1127,7 +1127,14 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           recordRequestScopedCacheControl(existing.cacheControl);
           if (existing.cacheState === "stale") {
             const staleEntry = existing;
-            regenerateInBackground(id, () => generate(false, staleEntry));
+            // Like Next.js's default handler, whose pending set is recorded before
+            // the refreshed value is awaited, later reads of this key wait for the
+            // refresh, and a refresh already under way is not started again.
+            if (!claimPendingUseCacheGeneration(cacheVariant, handler, cacheKey, generation)) {
+              regenerateInBackground(id, () =>
+                generate(false, staleEntry).finally(resolveGeneration),
+              );
+            }
           }
           return result;
         } catch {
