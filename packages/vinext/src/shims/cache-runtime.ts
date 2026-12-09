@@ -27,7 +27,9 @@
 
 import { cache as reactCache } from "react";
 import {
+  getPendingUseCacheGeneration,
   getUseCacheHandler,
+  trackPendingUseCacheGeneration,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
@@ -876,8 +878,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
+      // The key a concurrent miss reads first, and so waits on (see below).
+      const lookupKey = cacheKey;
       if (!_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate()) {
         try {
+          // Like Next.js's default handler, wait for another call's pending write
+          // of this key instead of generating the same entry again.
+          await getPendingUseCacheGeneration(cacheVariant, handler, lookupKey);
           existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
         } catch (error) {
           console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
@@ -909,6 +916,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       const generate = async (
         propagate: boolean,
         staleEntry?: CacheHandlerValue,
+        onWrite?: (stored: Promise<void>) => void,
       ): Promise<TResult> => {
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
@@ -1039,6 +1047,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                 // A handler failure skips caching but must not fail the render.
               },
             );
+            onWrite?.(stored);
             // Like Next.js, which queues the write on the work store, a call in a
             // render, Server Action or route handler returns once the (specific
             // entry's) write has started, and the request keeps it alive. A
@@ -1086,7 +1095,22 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         }
       }
 
-      return generate(true, existing?.cacheState ? existing : undefined);
+      // Until this generation's write settles (or it fails, or stores nothing),
+      // a concurrent miss on the same key waits for it.
+      let resolveGeneration!: () => void;
+      const generation = new Promise<void>((resolve) => {
+        resolveGeneration = resolve;
+      });
+      trackPendingUseCacheGeneration(cacheVariant, handler, lookupKey, generation);
+      let write: Promise<void> | undefined;
+      try {
+        return await generate(true, existing?.cacheState ? existing : undefined, (stored) => {
+          write = stored;
+        });
+      } finally {
+        if (write) void write.then(resolveGeneration);
+        else resolveGeneration();
+      }
     }, cacheVariant);
   };
 

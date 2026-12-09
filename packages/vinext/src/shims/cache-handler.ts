@@ -113,11 +113,13 @@ export type CacheHandler = {
  * Marks a handler whose entries stay in this isolate (or that keeps none). A
  * `Symbol.for` brand rather than `instanceof`, because duplicated stage modules
  * (and the prerender process's own copy) each have their own copy of a class.
+ * The value says whether it keeps entries in memory or keeps none.
  */
 const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
+type IsolateLocalStorage = "memory" | "none";
 
 export class NoOpCacheHandler implements CacheHandler {
-  readonly [ISOLATE_LOCAL_HANDLER] = true;
+  readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "none";
 
   async get(_key: string, _ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     return null;
@@ -222,7 +224,7 @@ type TagManifestEntry = {
 };
 
 export class MemoryCacheHandler implements CacheHandler {
-  readonly [ISOLATE_LOCAL_HANDLER] = true;
+  readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "memory";
   private store = new Map<string, MemoryEntry>();
   private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
@@ -500,11 +502,75 @@ const globalSizes = globalThis as unknown as Record<PropertyKey, number | undefi
  * Whether a handler already keeps its entries in this isolate (or keeps none),
  * so plain "use cache" can share it instead of a memory handler of its own.
  */
+function isolateLocalStorage(handler: CacheHandler): IsolateLocalStorage | undefined {
+  const storage = (handler as Partial<Record<typeof ISOLATE_LOCAL_HANDLER, unknown>>)[
+    ISOLATE_LOCAL_HANDLER
+  ];
+  return storage === "memory" || storage === "none" ? storage : undefined;
+}
+
 function isIsolateLocalHandler(handler: CacheHandler): boolean {
-  return (
-    (handler as Partial<Record<typeof ISOLATE_LOCAL_HANDLER, unknown>>)[ISOLATE_LOCAL_HANDLER] ===
-    true
+  return isolateLocalStorage(handler) !== undefined;
+}
+
+// In-flight default-kind generations per handler and key, like the `pendingSets`
+// of Next.js's default handler: a miss on a key being generated waits for that
+// write and reads again, instead of running the function a second time.
+const PENDING_GENERATIONS_KEY = Symbol.for("vinext.useCacheDefaultPendingGenerations");
+const globalPending = globalThis as unknown as Record<
+  PropertyKey,
+  WeakMap<CacheHandler, Map<string, Promise<void>>> | undefined
+>;
+
+function getPendingGenerations(
+  kind: string,
+  handler: CacheHandler,
+  create: boolean,
+): Map<string, Promise<void>> | undefined {
+  // Only the default kind in a memory store: there a waiting miss reads the
+  // pending entry. A no-op handler would only serialize the misses.
+  if ((kind !== "" && kind !== "default") || isolateLocalStorage(handler) !== "memory") {
+    return undefined;
+  }
+  const byHandler = (globalPending[PENDING_GENERATIONS_KEY] ??= new WeakMap());
+  let pending = byHandler.get(handler);
+  if (!pending && create) byHandler.set(handler, (pending = new Map()));
+  return pending;
+}
+
+/**
+ * The write of a `"use cache"` entry another call is generating for this key,
+ * for the default kind in a memory store, to wait for before reading it.
+ */
+export function getPendingUseCacheGeneration(
+  kind: string,
+  handler: CacheHandler,
+  key: string,
+): Promise<void> | undefined {
+  return getPendingGenerations(kind, handler, false)?.get(key);
+}
+
+/**
+ * Record a `"use cache"` generation for this key until `settled` settles, so
+ * concurrent misses wait for its write. A no-op outside the default kind's
+ * memory store.
+ */
+export function trackPendingUseCacheGeneration(
+  kind: string,
+  handler: CacheHandler,
+  key: string,
+  settled: Promise<unknown>,
+): void {
+  const pending = getPendingGenerations(kind, handler, true);
+  if (!pending || pending.has(key)) return;
+  const done = settled.then(
+    () => undefined,
+    () => undefined,
   );
+  pending.set(key, done);
+  void done.then(() => {
+    if (pending.get(key) === done) pending.delete(key);
+  });
 }
 
 /**

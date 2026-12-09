@@ -39,6 +39,22 @@ class RemoteAdapter implements CacheHandler {
 
 const inRequest = <T>(fn: () => Promise<T>) => runWithRequestContext(createRequestContext(), fn);
 
+// A dynamic App render, which would serve a stale entry and regenerate it in
+// the background.
+const inDynamicRender = <T>(fn: () => Promise<T>) =>
+  runWithRequestContext(createRequestContext({ unstableCacheRevalidation: "background" }), fn);
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+// Lets a call started concurrently get as far as it can without the one it waits for.
+const settleMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
+
 // Next.js (server/use-cache/handlers.ts): `cacheHandlers.default` is the
 // in-memory handler sized by `cacheMaxMemorySize`; only `remote` (and other
 // named kinds) go to the configured/platform handler, and `remote` falls back
@@ -167,20 +183,71 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
         cacheLife({ revalidate: 1, expire: 60 });
         return `value-${++runs}`;
       }, "test:default-kind-past-revalidate");
-      // A dynamic App render, which would serve a stale entry and regenerate it
-      // in the background.
-      const inDynamicRender = <T>(fn: () => Promise<T>) =>
-        runWithRequestContext(
-          createRequestContext({ unstableCacheRevalidation: "background" }),
-          fn,
-        );
-
       expect(await inDynamicRender(() => cached())).toBe("value-1");
       expect(await inDynamicRender(() => cached())).toBe("value-1");
       vi.setSystemTime(Date.now() + 1_500);
       expect(await inDynamicRender(() => cached())).toBe("value-2");
       expect(runs).toBe(2);
       expect(adapter.calls).toEqual([]);
+    });
+
+    // Next.js's default handler makes a `get()` wait for a pending `set()` of
+    // the same key (its `pendingSets`), so an expired entry is regenerated once.
+    it("regenerates once for concurrent misses, which wait for the pending write", async () => {
+      const regeneration = deferred();
+      const started = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 60 });
+        const run = ++runs;
+        if (run === 2) {
+          started.resolve();
+          await regeneration.promise;
+        }
+        return `value-${run}`;
+      }, "test:default-kind-concurrent-miss");
+
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 1_500);
+      const first = inDynamicRender(() => cached());
+      await started.promise;
+      const second = inDynamicRender(() => cached());
+      await settleMicrotasks();
+      expect(runs).toBe(2);
+
+      regeneration.resolve();
+      expect(await first).toBe("value-2");
+      expect(await second).toBe("value-2");
+      expect(runs).toBe(2);
+      expect(adapter.calls).toEqual([]);
+    });
+
+    it("lets a waiting miss generate the entry when the pending generation fails", async () => {
+      const regeneration = deferred();
+      const started = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 60 });
+        const run = ++runs;
+        if (run === 1) {
+          started.resolve();
+          await regeneration.promise;
+          throw new Error("generation failed");
+        }
+        return `value-${run}`;
+      }, "test:default-kind-concurrent-miss-failure");
+
+      const first = inDynamicRender(() => cached());
+      await started.promise;
+      const second = inDynamicRender(() => cached());
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      regeneration.resolve();
+      await expect(first).rejects.toThrow("generation failed");
+      expect(await second).toBe("value-2");
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(runs).toBe(2);
     });
   });
 
@@ -229,6 +296,17 @@ describe('"use cache" handler routing without an adapter', () => {
     await cached();
     await cached();
     expect(runs).toBe(2);
+
+    // Nothing is stored for a concurrent miss to read, so it doesn't wait.
+    const release = deferred();
+    const blocking = registerCachedFunction(async () => {
+      await release.promise;
+      return ++runs;
+    }, "test:default-kind-noop-concurrent");
+    const calls = [blocking(), blocking()];
+    await settleMicrotasks();
+    release.resolve();
+    expect(new Set(await Promise.all(calls)).size).toBe(2);
   });
 
   it("recognises isolate-local handlers from another copy of the module", () => {
@@ -240,7 +318,7 @@ describe('"use cache" handler routing without an adapter', () => {
         set: async () => {},
         revalidateTag: async () => {},
       },
-      { [Symbol.for("vinext.isolateLocalCacheHandler")]: true },
+      { [Symbol.for("vinext.isolateLocalCacheHandler")]: "none" },
     );
     expect(foreign instanceof NoOpCacheHandler).toBe(false);
     setDataCacheHandler(foreign);
