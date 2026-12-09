@@ -731,7 +731,7 @@ describe("isDepInstalled", () => {
     expect(isDepInstalled(tmpDir, "vite")).toBe(false);
   });
 
-  it.each(["^8.4.0", "~8.3.2", "8.3.0", ">=8.1", "8.x", "^8.0.0-beta.1"])(
+  it.each(["^8.4.0", "~8.3.2", "8.3.0", ">=8.1", "8.x"])(
     "treats declared vite %s as meeting vite@^8",
     (declared) => {
       setupProject(tmpDir, { router: "app", extraPkg: { devDependencies: { vite: declared } } });
@@ -739,16 +739,37 @@ describe("isDepInstalled", () => {
     },
   );
 
-  it.each(["^7.0.0", "7.3.1", "^9.0.0"])("upgrades declared vite %s for vite@^8", (declared) => {
+  it.each([
+    "^7.0.0",
+    "7.3.1",
+    "^9.0.0",
+    "<8",
+    "<=7.3.1",
+    ">=7 <8",
+    "^7 || ^8",
+    "8.0.0-beta.1",
+    "latest",
+  ])("upgrades declared vite %s for vite@^8", (declared) => {
     setupProject(tmpDir, { router: "app", extraPkg: { devDependencies: { vite: declared } } });
     expect(isDepInstalled(tmpDir, "vite@^8")).toBe(false);
   });
 
-  it.each(["catalog:", "workspace:*", "npm:@voidzero-dev/vite-plus-core@latest", "^7 || ^8"])(
-    "keeps a declared vite spec it cannot compare (%s)",
+  it.each(["catalog:", "workspace:*", "npm:@voidzero-dev/vite-plus-core@latest"])(
+    "keeps a declared vite protocol spec (%s)",
     (declared) => {
       setupProject(tmpDir, { router: "app", extraPkg: { devDependencies: { vite: declared } } });
       expect(isDepInstalled(tmpDir, "vite@^8")).toBe(true);
+    },
+  );
+
+  it.each(["2.0.0-rc.9", "^2.0.0-rc.0"])(
+    "upgrades a declared @cloudflare/vite-plugin prerelease %s for ^2",
+    (declared) => {
+      setupProject(tmpDir, {
+        router: "app",
+        extraPkg: { devDependencies: { "@cloudflare/vite-plugin": declared } },
+      });
+      expect(isDepInstalled(tmpDir, "@cloudflare/vite-plugin@^2")).toBe(false);
     },
   );
 });

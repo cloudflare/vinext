@@ -472,22 +472,26 @@ export function isDepInstalled(root: string, dep: string): boolean {
 }
 
 const CARET_MAJOR_RE = /^\^(\d+)$/;
-const SIMPLE_VERSION_RANGE_RE =
-  /^(?:\^|~|>=|=)?v?(\d+)(?:\.(?:\d+|x|\*)){0,2}(?:-[0-9A-Za-z.-]+)?$/;
+// `catalog:`, `workspace:`, `npm:` aliases, `file:`, `git+https:` and so on.
+const PROTOCOL_SPEC_RE = /^[a-z][a-z0-9+.-]*:/i;
+// One stable version or range bounded below on a single major: `^8.4.0`,
+// `~8.3.2`, `8.3.0`, `8.x`, `>=8.1`. No prereleases or comparator sets.
+const STABLE_MAJOR_RANGE_RE = /^(?:\^|~|>=|=)?v?(\d+)(?:\.(?:\d+|x|\*)){0,2}$/;
 
 /**
  * Whether a declared spec meets a caret-major request like `vite@^8`, so a
- * project on `^8.4.0` keeps its spec while one on `^7.0.0` is upgraded. Specs
- * this can't read (`catalog:`, `workspace:`, `npm:` aliases, `||` ranges) are
- * the project's own choice and count as satisfied.
+ * project on `^8.4.0` keeps its spec while one on `^7.0.0` is upgraded.
+ * Protocol and alias specs are the project's own choice and count as met.
+ * Any other spec this can't confirm (`<8`, `>=7 <8`, `||` ranges,
+ * prereleases such as `2.0.0-rc.9`, dist-tags) is upgraded.
  */
 function satisfiesCaretMajor(declared: unknown, requested: string): boolean {
   const required = CARET_MAJOR_RE.exec(requested);
-  if (!required) return false;
-  if (typeof declared !== "string") return false;
-  const match = SIMPLE_VERSION_RANGE_RE.exec(declared.trim());
-  if (!match) return true;
-  return Number(match[1]) === Number(required[1]);
+  if (!required || typeof declared !== "string") return false;
+  const spec = declared.trim();
+  if (PROTOCOL_SPEC_RE.test(spec)) return true;
+  const match = STABLE_MAJOR_RANGE_RE.exec(spec);
+  return match !== null && Number(match[1]) === Number(required[1]);
 }
 
 function parseDependencySpecifier(specifier: string): {
