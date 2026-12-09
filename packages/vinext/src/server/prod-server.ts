@@ -29,7 +29,11 @@ import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
-import { enableRebuildImportScope, REBUILD_IMPORT_PARAM } from "./rebuild-import-scope.js";
+import {
+  enableRebuildImportScope,
+  evictRebuiltCommonJs,
+  REBUILD_IMPORT_PARAM,
+} from "./rebuild-import-scope.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -189,10 +193,12 @@ function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: 
  * the entry loads from its output root (see enableRebuildImportScope), so
  * the rebuilt entry, its chunks and the fixed-name SSR entry form a module
  * graph of their own, and chunks importing the entry back resolve to the
- * rebuilt instance. Production processes import each entry path exactly once
+ * rebuilt instance, and drops the output's CommonJS modules from the
+ * `require` cache. Production processes import each entry path exactly once
  * and never take this branch. {@link importServerEntryModule} also refreshes
- * the fixed-name per-build values module itself, for runtimes without
- * `module.registerHooks`, where only the entry is reloaded.
+ * the fixed-name per-build values module itself, for loaders that bypass
+ * Node's resolve hooks (the Vitest module runner), where only the entry is
+ * reloaded.
  *
  * The entry is imported via its canonical real path: the bundler
  * canonicalizes module ids with fs.realpathSync.native, so chunks evaluate
@@ -334,8 +340,10 @@ export async function importServerEntryModule(
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
   if (entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
-    enableRebuildImportScope(outputRoot);
-    enableRebuildImportScope(path.dirname(entryPath));
+    for (const root of new Set([outputRoot, path.dirname(entryPath)])) {
+      enableRebuildImportScope(root);
+      evictRebuiltCommonJs(entryRequire.cache, root);
+    }
   }
   return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
 }

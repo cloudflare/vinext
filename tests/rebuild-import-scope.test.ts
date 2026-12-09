@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
-import nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,7 +11,9 @@ import {
 } from "../packages/vinext/src/server/rebuild-import-scope.js";
 
 const execFileAsync = promisify(execFile);
-const hasRegisterHooks = typeof nodeModule.registerHooks === "function";
+const WITHOUT_REGISTER_HOOKS = pathToFileURL(
+  path.resolve(import.meta.dirname, "./fixtures/without-register-hooks.mjs"),
+).href;
 
 describe("rebuild import scope", () => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-rebuild-")));
@@ -20,14 +21,13 @@ describe("rebuild import scope", () => {
   fs.mkdirSync(path.join(serverDir, "ssr"), { recursive: true });
   const server = pathToFileURL(serverDir).href;
   const entry = `${server}/index.js?vinext-rebuild=1-abc`;
+  enableRebuildImportScope(serverDir);
 
   afterAll(() => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it.skipIf(!hasRegisterHooks)("passes a rebuilt parent's query on within its output root", () => {
-    expect(enableRebuildImportScope(serverDir)).toBe(true);
-
+  it("passes a rebuilt parent's query on within its output root", () => {
     expect(propagateRebuildQuery(`${server}/ssr/index.js`, entry)).toBe(
       `${server}/ssr/index.js?vinext-rebuild=1-abc`,
     );
@@ -40,8 +40,39 @@ describe("rebuild import scope", () => {
     ).toBe(entry);
   });
 
-  it.skipIf(!hasRegisterHooks)("leaves other imports alone", () => {
-    expect(enableRebuildImportScope(serverDir)).toBe(true);
+  it("keeps a query or fragment the import already has", () => {
+    const chunk = `${server}/_next/static/chunk.js`;
+    expect(propagateRebuildQuery(`${chunk}?mode=x`, entry)).toBe(
+      `${chunk}?mode=x&vinext-rebuild=1-abc`,
+    );
+    expect(propagateRebuildQuery(`${chunk}#part`, entry)).toBe(
+      `${chunk}?vinext-rebuild=1-abc#part`,
+    );
+    expect(propagateRebuildQuery(`${chunk}?mode=x#part`, entry)).toBe(
+      `${chunk}?mode=x&vinext-rebuild=1-abc#part`,
+    );
+    // A token the URL already has is left as it is.
+    expect(propagateRebuildQuery(`${chunk}?vinext-rebuild=2`, entry)).toBe(
+      `${chunk}?vinext-rebuild=2`,
+    );
+  });
+
+  it("propagates within an output root that sits in a node_modules directory", () => {
+    const outputDir = path.join(root, "node_modules", "app", "dist", "server");
+    fs.mkdirSync(outputDir, { recursive: true });
+    enableRebuildImportScope(outputDir);
+    const output = pathToFileURL(outputDir).href;
+    const rebuilt = `${output}/index.js?vinext-rebuild=3`;
+
+    expect(propagateRebuildQuery(`${output}/chunk.js`, rebuilt)).toBe(
+      `${output}/chunk.js?vinext-rebuild=3`,
+    );
+    // A package below the output root is still a dependency.
+    const nested = `${output}/node_modules/pkg/index.js`;
+    expect(propagateRebuildQuery(nested, rebuilt)).toBe(nested);
+  });
+
+  it("leaves other imports alone", () => {
     const chunk = `${server}/_next/static/chunk.js`;
 
     // The first build's graph, imported by bare URL.
@@ -56,24 +87,38 @@ describe("rebuild import scope", () => {
     expect(propagateRebuildQuery(outside, entry)).toBe(outside);
     // A rebuilt parent outside any registered output root.
     expect(propagateRebuildQuery(outside, `${outside}?vinext-rebuild=1-abc`)).toBe(outside);
-    // A URL that already has a query keeps it.
-    expect(propagateRebuildQuery(`${chunk}?raw`, entry)).toBe(`${chunk}?raw`);
   });
 
-  // Node's own ESM loader, which the Vitest module runner does not use.
-  it.skipIf(!hasRegisterHooks)(
-    "gives a rebuilt entry a module graph of its own in Node",
-    async () => {
-      const dir = path.join(root, "graph");
+  // Node's own ESM loader, which the Vitest module runner does not use. The
+  // off-thread hook is what Node 22.0 to 22.14, without module.registerHooks,
+  // run.
+  it.each([
+    ["in-thread", []],
+    ["off-thread", ["--import", WITHOUT_REGISTER_HOOKS]],
+  ])(
+    "gives a rebuilt entry a module graph of its own in Node (%s hook)",
+    async (name, preload) => {
+      const dir = path.join(root, `graph-${name}`);
       fs.mkdirSync(dir);
       fs.writeFileSync(path.join(dir, "shared.mjs"), "export const instance = {};\n");
       fs.writeFileSync(
         path.join(dir, "chunk.mjs"),
-        'export { instance } from "./shared.mjs";\nexport { marker } from "./index.mjs";\n',
+        [
+          'export { instance } from "./shared.mjs";',
+          'export { instance as queried } from "./shared.mjs?mode=x";',
+          'export { marker } from "./index.mjs";',
+          "",
+        ].join("\n"),
       );
       fs.writeFileSync(
         path.join(dir, "index.mjs"),
-        'export const marker = import.meta.url;\nexport { instance } from "./shared.mjs";\nexport const chunk = () => import("./chunk.mjs");\n',
+        [
+          "export const marker = import.meta.url;",
+          'export { instance } from "./shared.mjs";',
+          'export { instance as queried } from "./shared.mjs?mode=x";',
+          'export const chunk = () => import("./chunk.mjs");',
+          "",
+        ].join("\n"),
       );
       const scopeModule = path.resolve(
         import.meta.dirname,
@@ -81,26 +126,32 @@ describe("rebuild import scope", () => {
       );
       const entryHref = pathToFileURL(path.join(dir, "index.mjs")).href;
       const script = `
-        const { enableRebuildImportScope } = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+        const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
         const first = await import(${JSON.stringify(entryHref)});
-        enableRebuildImportScope(${JSON.stringify(dir)});
+        await (await first.chunk()).marker;
+        scope.enableRebuildImportScope(${JSON.stringify(dir)});
         const rebuilt = await import(${JSON.stringify(`${entryHref}?vinext-rebuild=2`)});
         const rebuiltChunk = await rebuilt.chunk();
         console.log(JSON.stringify({
           freshShared: rebuilt.instance !== first.instance,
+          freshQueried: rebuilt.queried !== first.queried,
           chunkShared: rebuiltChunk.instance === rebuilt.instance,
+          chunkQueried: rebuiltChunk.queried === rebuilt.queried,
           chunkEntry: rebuiltChunk.marker === rebuilt.marker,
           firstChunkEntry: (await first.chunk()).marker === first.marker,
         }));
       `;
       const { stdout } = await execFileAsync(process.execPath, [
+        ...preload,
         "--input-type=module",
         "-e",
         script,
       ]);
       expect(JSON.parse(stdout)).toEqual({
         freshShared: true,
+        freshQueried: true,
         chunkShared: true,
+        chunkQueried: true,
         chunkEntry: true,
         firstChunkEntry: true,
       });

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
-import nodeModule from "node:module";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { createBuilder, type PluginOption } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
@@ -12,6 +12,9 @@ const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-sta
 // app-basic links `vinext` itself, which the multi-stage entries import.
 const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "./fixtures/app-basic/node_modules");
 const execFileAsync = promisify(execFile);
+const WITHOUT_REGISTER_HOOKS = pathToFileURL(
+  path.resolve(import.meta.dirname, "./fixtures/without-register-hooks.mjs"),
+).href;
 
 // Content-hash tokens such as `-Bx3k_9aZ.js` in file names and import specifiers.
 const HASH_TOKEN = /-[A-Za-z0-9_-]{8}\.js\b/g;
@@ -207,29 +210,30 @@ describe("server chunk names across identical builds", () => {
   // previous build's chunks pairs its React with a second RSC renderer (500),
   // and the fixed-name SSR entry keeps the previous build's Pages build ID.
   // Served by the built prod-server in plain Node, whose ESM cache and resolve
-  // hooks the Vitest module runner does not use. The fresh graph needs
-  // module.registerHooks (Node 22.15+).
-  it.skipIf(typeof nodeModule.registerHooks !== "function")(
-    "serves an App Router rebuild to the same output path in one Node process",
-    async () => {
-      const root = await isolatedFixture();
-      const buildIds: string[] = [];
-      const builds: string[] = [];
-      for (let build = 0; build < 2; build++) {
-        const values = (await buildOnce(root, false)).get("__vinext_build_values.js") ?? "";
-        buildIds.push(
-          JSON.parse(values.slice(values.indexOf("{"), values.lastIndexOf("}") + 1))
-            .__VINEXT_BUILD_ID,
-        );
-        const copy = path.join(root, `build-${build}`);
-        fs.renameSync(path.join(root, "dist"), copy);
-        builds.push(copy);
-      }
-      expect(buildIds[0]).not.toBe(buildIds[1]);
+  // hooks the Vitest module runner does not use.
+  it("serves an App Router rebuild to the same output path in one Node process", async () => {
+    const root = await isolatedFixture();
+    const buildIds: string[] = [];
+    const builds: string[] = [];
+    for (let build = 0; build < 2; build++) {
+      const values = (await buildOnce(root, false)).get("__vinext_build_values.js") ?? "";
+      buildIds.push(
+        JSON.parse(values.slice(values.indexOf("{"), values.lastIndexOf("}") + 1))
+          .__VINEXT_BUILD_ID,
+      );
+      const copy = path.join(root, `build-${build}`);
+      fs.renameSync(path.join(root, "dist"), copy);
+      builds.push(copy);
+    }
+    expect(buildIds[0]).not.toBe(buildIds[1]);
 
+    // Each process starts with the first build at the path, then rebuilds it.
+    // The second one runs as Node 22.0 to 22.14 do, without registerHooks.
+    for (const preload of [[], ["--import", WITHOUT_REGISTER_HOOKS]]) {
       const { stdout } = await execFileAsync(
         process.execPath,
         [
+          ...preload,
           path.resolve(import.meta.dirname, "fixtures/serve-same-path-rebuilds.mjs"),
           path.resolve(import.meta.dirname, "../packages/vinext/dist/server/prod-server.js"),
           path.join(root, "dist"),
@@ -237,10 +241,10 @@ describe("server chunk names across identical builds", () => {
         ],
         { cwd: root, timeout: 120_000 },
       );
-      expect(JSON.parse(stdout)).toEqual(
-        buildIds.map((pagesBuildId) => ({ appStatus: 200, pagesBuildId })),
-      );
-    },
-    300_000,
-  );
+      expect({ preload, served: JSON.parse(stdout) }).toEqual({
+        preload,
+        served: buildIds.map((pagesBuildId) => ({ appStatus: 200, pagesBuildId })),
+      });
+    }
+  }, 300_000);
 });

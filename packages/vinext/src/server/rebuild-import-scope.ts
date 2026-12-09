@@ -10,7 +10,7 @@ export const REBUILD_IMPORT_PARAM = "vinext-rebuild";
 
 /** Canonical file:// URLs, with a trailing slash, of output roots served after a rebuild. */
 const rebuildScopes = new Set<string>();
-let hooksRegistered = false;
+let inThreadHooksRegistered = false;
 
 function scopeHref(outputRoot: string): string {
   let canonical: string;
@@ -23,39 +23,81 @@ function scopeHref(outputRoot: string): string {
   return href.endsWith("/") ? href : `${href}/`;
 }
 
-/** The value of the rebuild parameter in a module URL, if it has one. */
-function rebuildTokenOf(url: string | undefined): string | null {
-  if (!url?.startsWith("file:")) return null;
-  const queryStart = url.indexOf("?");
-  if (queryStart === -1) return null;
-  const hashStart = url.indexOf("#", queryStart);
-  const query = url.slice(queryStart + 1, hashStart === -1 ? undefined : hashStart);
-  return new URLSearchParams(query).get(REBUILD_IMPORT_PARAM);
+/**
+ * The URL a module imported by `parentURL` should load under: a module of one
+ * of `scopes` imported by a rebuilt parent of the same scope is given the
+ * parent's rebuild token, so it gets an instance of its own instead of the
+ * previous build's. A query or fragment the URL already has is kept.
+ *
+ * Packages in a node_modules directory below the scope are left alone: a
+ * dependency the output does not bundle is shared by every build, as it is in
+ * production.
+ *
+ * Self-contained, without references to this module's bindings: the
+ * off-thread hook embeds its source.
+ */
+function propagateRebuildQueryWithin(
+  url: string,
+  parentURL: string | undefined,
+  scopes: Iterable<string>,
+  param: string,
+): string {
+  const split = (href: string) => {
+    const hashAt = href.indexOf("#");
+    const beforeHash = hashAt === -1 ? href : href.slice(0, hashAt);
+    const queryAt = beforeHash.indexOf("?");
+    return {
+      path: queryAt === -1 ? beforeHash : beforeHash.slice(0, queryAt),
+      query: queryAt === -1 ? "" : beforeHash.slice(queryAt + 1),
+      hash: hashAt === -1 ? "" : href.slice(hashAt),
+    };
+  };
+  if (!parentURL?.startsWith("file:") || !url.startsWith("file:")) return url;
+  const parent = split(parentURL);
+  const token = new URLSearchParams(parent.query).get(param);
+  if (token === null) return url;
+  const child = split(url);
+  if (new URLSearchParams(child.query).has(param)) return url;
+  for (const scope of scopes) {
+    if (!child.path.startsWith(scope) || !parent.path.startsWith(scope)) continue;
+    if (`/${child.path.slice(scope.length)}`.includes("/node_modules/")) return url;
+    const rebuild = `${param}=${encodeURIComponent(token)}`;
+    return `${child.path}?${child.query ? `${child.query}&` : ""}${rebuild}${child.hash}`;
+  }
+  return url;
 }
 
 /**
- * The URL a module imported by `parentURL` should load under: a module of the
- * same output root as a rebuilt parent is given the parent's rebuild query,
- * so it gets an instance of its own instead of the previous build's.
- *
- * Packages under node_modules are left alone, as are URLs that already have
- * a query: a dependency the output does not bundle is shared by every build,
- * as it is in production.
- *
- * Exported for direct unit testing.
+ * {@link propagateRebuildQueryWithin} for the output roots enabled in this
+ * process. Exported for direct unit testing.
  */
 export function propagateRebuildQuery(url: string, parentURL: string | undefined): string {
-  const token = rebuildTokenOf(parentURL);
-  if (token === null || !url.startsWith("file:") || url.includes("?") || url.includes("#")) {
-    return url;
-  }
-  if (url.includes("/node_modules/")) return url;
-  for (const scope of rebuildScopes) {
-    if (url.startsWith(scope) && parentURL!.startsWith(scope)) {
-      return `${url}?${REBUILD_IMPORT_PARAM}=${encodeURIComponent(token)}`;
+  return propagateRebuildQueryWithin(url, parentURL, rebuildScopes, REBUILD_IMPORT_PARAM);
+}
+
+/**
+ * The resolve hook for Node releases without `module.registerHooks` (22.0 to
+ * 22.14): an off-thread `module.register` hook, one per output root, which
+ * `register` has initialized by the time it returns.
+ */
+function registerOffThreadRebuildScope(outputRoot: string): void {
+  const source = `
+    const propagate = ${propagateRebuildQueryWithin.toString()};
+    let scopes = [];
+    let param = "";
+    export function initialize(data) {
+      scopes = [data.scope];
+      param = data.param;
     }
-  }
-  return url;
+    export async function resolve(specifier, context, nextResolve) {
+      const result = await nextResolve(specifier, context);
+      const url = propagate(result.url, context.parentURL, scopes, param);
+      return url === result.url ? result : { ...result, url };
+    }
+  `;
+  nodeModule.register(`data:text/javascript,${encodeURIComponent(source)}`, {
+    data: { scope: scopeHref(outputRoot), param: REBUILD_IMPORT_PARAM },
+  });
 }
 
 /**
@@ -70,18 +112,19 @@ export function propagateRebuildQuery(url: string, parentURL: string | undefined
  * refuses ("only supports one RSC renderer at a time").
  *
  * The resolve hook gives each module a rebuilt module imports from the same
- * output root the importer's rebuild query, so the query spreads through the
+ * output root the importer's rebuild token, so the token spreads through the
  * whole rebuilt graph. It is registered on the first rebuild only, so a
  * process that imports each entry once (any production server) never runs it.
- *
- * Needs `module.registerHooks` (Node 22.15+), and returns false without it:
- * then only the entry is reloaded, and importServerEntryModule refreshes the
- * per-build values module the old graph reads.
+ * It runs in-thread through `module.registerHooks` (Node 22.15+), and off the
+ * main thread through `module.register` before that.
  */
-export function enableRebuildImportScope(outputRoot: string): boolean {
-  if (!hooksRegistered) {
-    const registerHooks = (nodeModule as Partial<typeof nodeModule>).registerHooks;
-    if (typeof registerHooks !== "function") return false;
+export function enableRebuildImportScope(outputRoot: string): void {
+  const scope = scopeHref(outputRoot);
+  if (rebuildScopes.has(scope)) return;
+  const registerHooks = (nodeModule as Partial<typeof nodeModule>).registerHooks;
+  if (typeof registerHooks !== "function") {
+    registerOffThreadRebuildScope(outputRoot);
+  } else if (!inThreadHooksRegistered) {
     registerHooks({
       resolve(specifier, context, nextResolve) {
         const result = nextResolve(specifier, context);
@@ -89,8 +132,25 @@ export function enableRebuildImportScope(outputRoot: string): boolean {
         return url === result.url ? result : { ...result, url };
       },
     });
-    hooksRegistered = true;
+    inThreadHooksRegistered = true;
   }
-  rebuildScopes.add(scopeHref(outputRoot));
-  return true;
+  rebuildScopes.add(scope);
+}
+
+/**
+ * Drop the CommonJS modules of an output root from the `require` cache before
+ * a rebuild of it is imported. Node caches CommonJS by file name, whatever
+ * query the ESM graph imports it under, so the rebuilt graph, and the
+ * entry-scoped `require` the production server installs, would otherwise get
+ * the previous build's exports. Packages in a node_modules directory below
+ * the root stay cached, as dependencies the output does not bundle.
+ */
+export function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], outputRoot: string): void {
+  const scope = scopeHref(outputRoot);
+  for (const filename of Object.keys(cache)) {
+    const href = pathToFileURL(filename).href;
+    if (!href.startsWith(scope)) continue;
+    if (`/${href.slice(scope.length)}`.includes("/node_modules/")) continue;
+    delete cache[filename];
+  }
 }

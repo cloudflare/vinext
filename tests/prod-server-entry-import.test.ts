@@ -216,4 +216,37 @@ describe("server entry import URL resolution", () => {
     expect(first.loaded).toBe("first entry");
     expect(second.loaded).toBe("second entry");
   });
+
+  it("requires a rebuild's own CommonJS modules", async () => {
+    const dir = makeTmpDir();
+    const entryPath = path.join(dir, "entry.mjs");
+    const dependencyPath = path.join(dir, "node_modules", "dep", "index.cjs");
+    fs.mkdirSync(path.dirname(dependencyPath), { recursive: true });
+    function writeBuild(value: string, mtime: Date): void {
+      fs.writeFileSync(
+        path.join(dir, "entry-relative.cjs"),
+        `module.exports = { value: ${JSON.stringify(value)} };\n`,
+      );
+      fs.writeFileSync(dependencyPath, `module.exports = { value: ${JSON.stringify(value)} };\n`);
+      fs.writeFileSync(
+        entryPath,
+        [
+          'export const loaded = globalThis.require("./entry-relative.cjs").value;',
+          'export const dependency = globalThis.require("./node_modules/dep/index.cjs").value;',
+          "",
+        ].join("\n"),
+      );
+      fs.utimesSync(entryPath, mtime, mtime);
+    }
+
+    writeBuild("first", new Date("2026-01-01T00:00:00Z"));
+    const first = await importServerEntryModule(entryPath);
+    expect([first.loaded, first.dependency]).toEqual(["first", "first"]);
+
+    // Rebuild to the same path: the output's own CommonJS module is loaded
+    // again, while a package below it stays the instance already loaded.
+    writeBuild("second", new Date("2026-01-02T00:00:00Z"));
+    const second = await importServerEntryModule(entryPath);
+    expect([second.loaded, second.dependency]).toEqual(["second", "first"]);
+  });
 });
