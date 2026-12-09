@@ -285,7 +285,7 @@ export function flushPreloads(): Promise<void[]> {
 function dynamic<P = {}>(
   dynamicInput: DynamicInput<P>,
   options?: DynamicOptions<P>,
-): ComponentType<P> {
+): LoadableComponent<P> {
   const normalizedOptions = normalizeDynamicOptions(dynamicInput, options);
   const {
     loader: dynamicLoader,
@@ -297,6 +297,26 @@ function dynamic<P = {}>(
     throw new Error("next/dynamic loader maps are not supported by vinext");
   }
   const loader = dynamicLoader ? normalizeLoader(dynamicLoader) : () => Promise.resolve(() => null);
+  let loadPromise: Promise<ComponentModule<P>> | undefined;
+  const load = () => {
+    if (!loadPromise) {
+      const share = isServer ? shareServerLoad : (load: Promise<ComponentModule<P>>) => load;
+      loadPromise = share(
+        (async () => {
+          const mod = await loader();
+          return hasDefaultExport(mod) ? mod : { default: mod };
+        })(),
+      );
+    }
+    return loadPromise;
+  };
+  const withPreload = (component: ComponentType<P>): LoadableComponent<P> =>
+    Object.assign(component, {
+      preload: async () => {
+        if (!ssr && isServer) return;
+        await load();
+      },
+    });
   // vinext's transform emits the already-resolved module id array, while
   // Next's public type also permits the legacy modules() loader map.
   const generatedModules = (
@@ -323,10 +343,10 @@ function dynamic<P = {}>(
             React.createElement(LoadingComponent, createDynamicLoadingProps())
           : null;
       SSRFalse.displayName = "DynamicSSRFalse";
-      return SSRFalse;
+      return withPreload(SSRFalse);
     }
 
-    const InitialLazyComponent = createLazyComponent(loader);
+    const InitialLazyComponent = createLazyComponent(load);
 
     const ClientSSRFalse = (props: P) => {
       const isAppRouterTree = useIsAppRouterTree();
@@ -371,7 +391,7 @@ function dynamic<P = {}>(
     };
 
     ClientSSRFalse.displayName = "DynamicClientSSRFalse";
-    return ClientSSRFalse;
+    return withPreload(ClientSSRFalse);
   }
 
   // SSR-enabled path
@@ -386,22 +406,18 @@ function dynamic<P = {}>(
         // async components suspend natively and parent <Suspense> boundaries
         // provide loading states. Error handling also defers to the nearest
         // error boundary in the component tree.
-        const mod = await loader();
-        const Component =
-          "default" in mod
-            ? (mod as { default: ComponentType<P> }).default
-            : (mod as ComponentType<P>);
-        return createElementWithProps(Component, props);
+        const mod = await load();
+        return createElementWithProps(mod.default, props);
       };
       AsyncServerDynamic.displayName = "DynamicAsyncServer";
       // Cast is safe: async components are natively supported by the RSC renderer,
       // but TypeScript's ComponentType<P> doesn't account for async return types.
-      return AsyncServerDynamic as unknown as ComponentType<P>;
+      return withPreload(AsyncServerDynamic as unknown as ComponentType<P>);
     }
 
     // SSR path: Use React.lazy so that renderToReadableStream can suspend
     // until the dynamically-imported component is available.
-    const LazyServer = createLazyComponent(loader, shareServerLoad);
+    const LazyServer = createLazyComponent(load);
 
     const ServerDynamic = (props: P) => {
       const isAppRouterTree = useIsAppRouterTree();
@@ -431,10 +447,10 @@ function dynamic<P = {}>(
     };
 
     ServerDynamic.displayName = "DynamicServer";
-    return ServerDynamic;
+    return withPreload(ServerDynamic);
   }
 
-  const InitialLazyComponent = createLazyComponent(loader);
+  const InitialLazyComponent = createLazyComponent(load);
 
   const ClientDynamic = (props: P) => {
     const { LazyComponent, retry, retryKey } = useRetryableLazyComponent(
@@ -466,7 +482,7 @@ function dynamic<P = {}>(
   };
 
   ClientDynamic.displayName = "DynamicClient";
-  return ClientDynamic;
+  return withPreload(ClientDynamic);
 }
 
 export function noSSR<P = {}>(
