@@ -50,6 +50,7 @@ type AppRscManifestCode = {
 };
 
 type BuildAppRscManifestCodeOptions = {
+  projectRoot?: string;
   deferEagerImports?: boolean;
   routes: AppRoute[];
   metadataRoutes?: MetadataFileRoute[];
@@ -743,7 +744,11 @@ export function buildAppRscManifestCode(
     imports: imports.imports,
     importInitializers: imports.importInitializers,
     routeEntries,
-    metaRouteEntries: createMetadataRouteEntriesSource(metadataRoutes, imports.importMap),
+    metaRouteEntries: createMetadataRouteEntriesSource(
+      metadataRoutes,
+      imports.importMap,
+      options.projectRoot,
+    ),
     generateStaticParamsEntries: buildGenerateStaticParamsEntries(
       options.routes,
       imports,

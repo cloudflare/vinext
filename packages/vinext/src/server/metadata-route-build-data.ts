@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { imageSize } from "image-size";
+import path from "pathslash";
 import { routePatternParts } from "../routing/route-pattern.js";
+import { isImageMetadataRoute } from "./metadata-image-route.js";
 import {
   getMetadataRouteKind,
   type MetadataFileRoute,
@@ -32,6 +34,7 @@ type MetadataRouteEntryData = {
   routePrefix: string;
   routeSegments: readonly string[];
   servedUrl: string;
+  sourcePath?: string;
   contentType: string;
   contentHash: string;
   headData?: MetadataRouteHeadData | null;
@@ -163,12 +166,18 @@ export function createMetadataRouteContentHash(route: MetadataFileRoute): string
   return createMetadataContentHash(readMetadataRouteFile(route));
 }
 
-export function createMetadataRouteEntryData(route: MetadataFileRoute): MetadataRouteEntryData {
+export function createMetadataRouteEntryData(
+  route: MetadataFileRoute,
+  projectRoot?: string,
+): MetadataRouteEntryData {
   const buffer = readMetadataRouteFile(route);
   const contentHash = createMetadataContentHash(buffer);
   const entryData = createBaseEntryData(route, contentHash);
 
   if (route.isDynamic) {
+    if (projectRoot && isImageMetadataRoute(route)) {
+      entryData.sourcePath = path.relative(projectRoot, route.filePath);
+    }
     if (route.type === "manifest") {
       return {
         ...entryData,
@@ -228,6 +237,7 @@ export function createMetadataRouteEntrySource(input: MetadataRouteEntrySourceIn
   pushEntryProperty(lines, "routePrefix", entryData.routePrefix);
   pushEntryProperty(lines, "routeSegments", entryData.routeSegments);
   pushEntryProperty(lines, "servedUrl", entryData.servedUrl);
+  pushEntryProperty(lines, "sourcePath", entryData.sourcePath);
   pushEntryProperty(lines, "contentType", entryData.contentType);
   pushEntryProperty(lines, "contentHash", entryData.contentHash);
   pushEntryProperty(lines, "headData", entryData.headData);
@@ -246,10 +256,11 @@ export function createMetadataRouteEntrySource(input: MetadataRouteEntrySourceIn
 export function createMetadataRouteEntriesSource(
   routes: readonly MetadataFileRoute[],
   moduleNames: ReadonlyMap<string, string>,
+  projectRoot?: string,
 ): string[] {
   return routes.map((route) =>
     createMetadataRouteEntrySource({
-      entryData: createMetadataRouteEntryData(route),
+      entryData: createMetadataRouteEntryData(route, projectRoot),
       moduleName: getDynamicMetadataRouteModuleName(route, moduleNames),
       patternParts: createMetadataRoutePatternParts(route),
     }),

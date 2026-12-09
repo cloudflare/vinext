@@ -228,6 +228,7 @@ import { installDevStackSourcemapMiddleware } from "./server/dev-stack-sourcemap
 import { resetFrameworkRequestRoute, traceFrameworkRequest } from "./server/request-tracing.js";
 
 import { invalidateMetadataFileCache, scanMetadataFiles } from "./server/metadata-routes.js";
+import { isImageMetadataRoute } from "./server/metadata-image-route.js";
 
 import {
   runPagesRequest,
@@ -301,6 +302,7 @@ import { createMiddlewareServerOnlyPlugin } from "./plugins/middleware-server-on
 import { createPagesNodeExternalsPlugin } from "./plugins/pages-node-externals.js";
 import { createCloudflareDevModuleUrlsPlugin } from "./plugins/cloudflare-dev-module-urls.js";
 import { validateMiddlewareModuleExports } from "./plugins/middleware-export-validation.js";
+import { validateMetadataImageDefaultExport } from "./plugins/metadata-image-export-validation.js";
 import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
@@ -2271,6 +2273,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     for (const glob of globs) if (!devFsDeny.includes(glob)) devFsDeny.push(glob);
   }
   let fileMatcher: ReturnType<typeof createValidFileMatcher>;
+  const metadataImageSourcePaths = new Map<string, string>();
   // Set while the TypeScript version warning may still apply: Next's dev
   // server checks again when the first TypeScript file or tsconfig appears.
   let typeScriptVersionCheck: TypeScriptVersionCheck | null = null;
@@ -6241,6 +6244,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               nextConfig?.basePath,
               nextConfig?.trailingSlash,
               {
+                projectRoot: root,
                 redirects: nextConfig?.redirects,
                 rewrites: nextConfig?.rewrites,
                 headers: nextConfig?.headers,
@@ -8905,6 +8909,30 @@ export const loadServerActionClient = ${
             void handlePagesMiddleware!(req, res, next).catch(next);
           });
         };
+      },
+    },
+    {
+      name: "vinext:validate-metadata-image-exports",
+      apply: "build",
+      enforce: "pre",
+      configResolved() {
+        metadataImageSourcePaths.clear();
+        if (!hasAppDir) return;
+        for (const route of scanMetadataFiles(appDir, fileMatcher.extensions)) {
+          if (!route.isDynamic || !isImageMetadataRoute(route)) continue;
+          const sourcePath = path.relative(root, route.filePath);
+          metadataImageSourcePaths.set(route.filePath, sourcePath);
+          metadataImageSourcePaths.set(canonicalize(route.filePath), sourcePath);
+        }
+      },
+      transform: {
+        filter: { id: /\/(?:icon|apple-icon|opengraph-image|twitter-image)\d?\.[^/?#]+$/ },
+        async handler(code, id) {
+          const sourcePath = metadataImageSourcePaths.get(id);
+          if (sourcePath !== undefined)
+            await validateMetadataImageDefaultExport(code, id, sourcePath);
+          return null;
+        },
       },
     },
     {
