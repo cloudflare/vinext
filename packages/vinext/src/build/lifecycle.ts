@@ -354,7 +354,6 @@ async function finalizeBuild(builder: ViteBuilder, context: BuildLifecycleContex
     // node would read a leading "-" as an option.
     const serverScript = scriptPath.startsWith("-") ? `./${scriptPath}` : scriptPath;
     // Single-quote any path a POSIX shell would split or expand.
-    // Single-quote any path a POSIX shell would split or expand.
     const serverArg = /^[\w@%+=:,./-]+$/.test(serverScript)
       ? serverScript
       : `'${serverScript.replaceAll("'", "'\\''")}'`;
