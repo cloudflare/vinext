@@ -443,6 +443,18 @@ const CONFIGURED_HANDLER_KEY = Symbol.for("vinext.configuredCacheHandler");
 const EXPLICIT_HANDLER_KEY = Symbol.for("vinext.explicitCacheHandler");
 const LAZY_HANDLER_KEY = Symbol.for("vinext.lazyCacheHandler");
 const globalHandlers = globalThis as unknown as Record<PropertyKey, CacheHandler>;
+// `cacheMaxMemorySize`, as the entries configured it at load.
+const DEFAULT_KIND_MAX_SIZE_KEY = Symbol.for("vinext.useCacheDefaultHandlerMaxSize");
+const globalSizes = globalThis as unknown as Record<PropertyKey, number | undefined>;
+
+/**
+ * The memory handler used when no data cache adapter is registered, sized from
+ * `cacheMaxMemorySize` even in a stage that never calls
+ * `configureMemoryCacheHandler` (the request-only stages).
+ */
+function createFallbackMemoryHandler(): MemoryCacheHandler {
+  return new MemoryCacheHandler(globalSizes[DEFAULT_KIND_MAX_SIZE_KEY]);
+}
 
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
@@ -459,7 +471,7 @@ class LazyDataCacheHandler implements CacheHandler {
           return registered;
         }
 
-        const fallback = new MemoryCacheHandler();
+        const fallback = createFallbackMemoryHandler();
         globalHandlers[HANDLER_KEY] = fallback;
         globalHandlers[CONFIGURED_HANDLER_KEY] = fallback;
         delete globalHandlers[LAZY_HANDLER_KEY];
@@ -491,15 +503,15 @@ class LazyDataCacheHandler implements CacheHandler {
 }
 
 function getActiveHandler(): CacheHandler {
-  return globalHandlers[HANDLER_KEY] ?? (globalHandlers[HANDLER_KEY] = new MemoryCacheHandler());
+  return (
+    globalHandlers[HANDLER_KEY] ?? (globalHandlers[HANDLER_KEY] = createFallbackMemoryHandler())
+  );
 }
 
 // Plain "use cache" (Next's `cacheHandlers.default`) keeps its entries in this
 // isolate's memory, sized by `cacheMaxMemorySize`, whatever data cache adapter is
 // configured. Stored on globalThis so duplicated stage modules share it.
 const DEFAULT_KIND_HANDLER_KEY = Symbol.for("vinext.useCacheDefaultHandler");
-const DEFAULT_KIND_MAX_SIZE_KEY = Symbol.for("vinext.useCacheDefaultHandlerMaxSize");
-const globalSizes = globalThis as unknown as Record<PropertyKey, number | undefined>;
 
 /**
  * Whether a handler already keeps its entries in this isolate (or keeps none),
@@ -516,7 +528,7 @@ function isIsolateLocalHandler(handler: CacheHandler): boolean {
   return isolateLocalStorage(handler) !== undefined;
 }
 
-// In-flight default-kind generations per handler and key, like the `pendingSets`
+// In-flight "use cache" generations per memory handler and key, like the `pendingSets`
 // of Next.js's default handler: a miss on a key being generated waits for that
 // write and reads again, instead of running the function a second time.
 const PENDING_GENERATIONS_KEY = Symbol.for("vinext.useCacheDefaultPendingGenerations");
@@ -526,15 +538,15 @@ const globalPending = globalThis as unknown as Record<
 >;
 
 function getPendingGenerations(
-  kind: string,
   handler: CacheHandler,
   create: boolean,
 ): Map<string, Promise<void>> | undefined {
-  // Only the default kind in a memory store: there a waiting miss reads the
-  // pending entry. A no-op handler would only serialize the misses.
-  if ((kind !== "" && kind !== "default") || isolateLocalStorage(handler) !== "memory") {
-    return undefined;
-  }
+  // Only in an isolate-local memory store, whichever kind reaches it (without an
+  // adapter, "use cache: remote" too, as Next's `remote` falls back to its
+  // default handler): there a waiting miss reads the pending entry. A no-op
+  // store would only serialize the misses, and an adapter is shared by other
+  // isolates this map can't see.
+  if (isolateLocalStorage(handler) !== "memory") return undefined;
   const byHandler = (globalPending[PENDING_GENERATIONS_KEY] ??= new WeakMap());
   let pending = byHandler.get(handler);
   if (!pending && create) byHandler.set(handler, (pending = new Map()));
@@ -543,14 +555,13 @@ function getPendingGenerations(
 
 /**
  * The write of a `"use cache"` entry another call is generating for this key,
- * for the default kind in a memory store, to wait for before reading it.
+ * in an isolate-local memory store, to wait for before reading it.
  */
 export function getPendingUseCacheGeneration(
-  kind: string,
   handler: CacheHandler,
   key: string,
 ): Promise<void> | undefined {
-  return getPendingGenerations(kind, handler, false)?.get(key);
+  return getPendingGenerations(handler, false)?.get(key);
 }
 
 /**
@@ -558,15 +569,14 @@ export function getPendingUseCacheGeneration(
  * settles, so concurrent misses wait for its write. Returns the pending write
  * of the call that already holds the claim, for a losing miss to wait for and
  * read again, or `undefined` when the caller may generate: it holds the claim,
- * or this isn't the default kind in a memory store.
+ * or the handler isn't an isolate-local memory store.
  */
 export function claimPendingUseCacheGeneration(
-  kind: string,
   handler: CacheHandler,
   key: string,
   settled: Promise<unknown>,
 ): Promise<void> | undefined {
-  const pending = getPendingGenerations(kind, handler, true);
+  const pending = getPendingGenerations(handler, true);
   if (!pending) return undefined;
   const holder = pending.get(key);
   if (holder) return holder;

@@ -113,6 +113,27 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     expect(adapter.calls.filter((call) => call.startsWith("get ")).length).toBeGreaterThan(1);
   });
 
+  it('doesn\'t make concurrent "use cache: remote" misses wait on each other in an adapter', async () => {
+    // An adapter is shared by other isolates, which this isolate's pending
+    // generations can't account for.
+    const release = deferred();
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        ++runs;
+        await release.promise;
+        return "value";
+      },
+      "test:remote-kind-adapter-concurrent",
+      "remote",
+    );
+    const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+    await settleMicrotasks();
+    expect(runs).toBe(2);
+    release.resolve();
+    await Promise.all(calls);
+  });
+
   it("revalidateTag invalidates both the adapter and the default kind's memory", async () => {
     let runs = 0;
     const cached = registerCachedFunction(async () => {
@@ -458,6 +479,56 @@ describe('"use cache" handler routing without an adapter', () => {
     await settleMicrotasks();
     release.resolve();
     expect(new Set(await Promise.all(calls)).size).toBe(2);
+  });
+
+  // Next.js maps `remote` to its default handler when none is configured, and
+  // that handler's pending sets apply whichever kind reached it.
+  it('shares one generation among concurrent "use cache: remote" misses in the fallback memory', async () => {
+    setDataCacheHandler(new MemoryCacheHandler());
+    const release = deferred();
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        const run = ++runs;
+        await release.promise;
+        return `value-${run}`;
+      },
+      "test:remote-kind-fallback-concurrent",
+      "remote",
+    );
+
+    const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+    await settleMicrotasks();
+    expect(runs).toBe(1);
+    release.resolve();
+    expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
+  });
+
+  it("sizes the fallback memory handler in a stage that never configures it", async () => {
+    // A request-only stage (middleware, instrumentation) with no adapter: only
+    // configureUseCacheMemorySize ran, and no data handler is registered yet.
+    const handlerKey = Symbol.for("vinext.cacheHandler");
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = globals[handlerKey];
+    delete globals[handlerKey];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });
+      let runs = 0;
+      const cached = registerCachedFunction(async () => ++runs, "test:request-stage-sized-zero");
+      await cached();
+      await cached();
+      expect(runs).toBe(2);
+      expect(getUseCacheHandler("")).toBe(getDataCacheHandler());
+
+      // A registered handler is kept.
+      const registered = new MemoryCacheHandler();
+      setDataCacheHandler(registered);
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      expect(getDataCacheHandler()).toBe(registered);
+    } finally {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      globals[handlerKey] = previous;
+    }
   });
 
   it("recognises isolate-local handlers from another copy of the module", () => {

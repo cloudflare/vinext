@@ -910,7 +910,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             // Like Next.js's default handler, wait for another call's pending
             // write of this key instead of generating the same entry again.
             if (!waitedKeys.has(lookupKey)) {
-              const pending = getPendingUseCacheGeneration(cacheVariant, handler, lookupKey);
+              const pending = getPendingUseCacheGeneration(handler, lookupKey);
               if (pending) {
                 waitedKeys.add(lookupKey);
                 await pending;
@@ -952,7 +952,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // write and reads again. A call that ignores the existing entry doesn't.
         // Claim the key just read, which after a root-param redirect is that
         // root param's entry, so other root params generate theirs concurrently.
-        const holder = claimPendingUseCacheGeneration(cacheVariant, handler, cacheKey, generation);
+        const holder = claimPendingUseCacheGeneration(handler, cacheKey, generation);
         if (!holder || !readsExisting || waitedKeys.has(cacheKey)) break;
         waitedKeys.add(cacheKey);
         await holder;
@@ -1130,7 +1130,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             // Like Next.js's default handler, whose pending set is recorded before
             // the refreshed value is awaited, later reads of this key wait for the
             // refresh, and a refresh already under way is not started again.
-            if (!claimPendingUseCacheGeneration(cacheVariant, handler, cacheKey, generation)) {
+            if (!claimPendingUseCacheGeneration(handler, cacheKey, generation)) {
               regenerateInBackground(id, () =>
                 generate(false, staleEntry).finally(resolveGeneration),
               );
