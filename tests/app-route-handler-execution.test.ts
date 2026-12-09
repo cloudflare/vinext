@@ -12,7 +12,10 @@ import {
   setHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
-import { isKnownDynamicAppRoute } from "../packages/vinext/src/server/app-route-handler-runtime.js";
+import {
+  isKnownDynamicAppRoute,
+  isPrivateAppRoute,
+} from "../packages/vinext/src/server/app-route-handler-runtime.js";
 import {
   executeAppRouteHandler,
   runAppRouteHandler,
@@ -731,6 +734,75 @@ describe("app route handler execution helpers", () => {
     expect(response.headers.get("x-vinext-cache")).toBeNull();
     expect(wroteCache).toBe(false);
     await expect(response.json()).resolves.toEqual({ ping: "from-header" });
+  });
+
+  it("remembers whether a route handler's last response could only stay private", async () => {
+    const routePattern = "/api/private-" + Date.now();
+    const respond = (handlerFn: (request: Request) => Response) => {
+      const dynamicUsage = createDynamicUsageState();
+      return executeAppRouteHandler({
+        buildPageCacheTags(pathname, extraTags) {
+          return [pathname, ...extraTags];
+        },
+        cleanPathname: routePattern,
+        clearRequestContext() {},
+        consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
+        executionContext: null,
+        getAndClearPendingCookies() {
+          return [];
+        },
+        getCollectedFetchTags() {
+          return [];
+        },
+        getDraftModeCookieHeader() {
+          return null;
+        },
+        handler: { dynamic: "auto" },
+        handlerFn,
+        isAutoHead: false,
+        isProduction: true,
+        isrRouteKey(pathname) {
+          return "route:" + pathname;
+        },
+        async isrSet() {},
+        markDynamicUsage: dynamicUsage.markDynamicUsage,
+        method: "GET",
+        middlewareContext: { headers: null, status: null },
+        params: {},
+        reportRequestError() {},
+        request: new Request(`https://example.com${routePattern}`, {
+          headers: { "x-test": "from-header" },
+        }),
+        revalidateSeconds: null,
+        routePattern,
+        setHeadersAccessPhase() {
+          return "render";
+        },
+      });
+    };
+
+    // Read the request and set no policy: no shared cache can keep it.
+    await respond((request) => Response.json({ ping: request.headers.get("x-test") }));
+    expect(isPrivateAppRoute(routePattern)).toBe(true);
+
+    // Its own shared policy keeps it storable, as Next.js keeps that policy.
+    await respond((request) =>
+      Response.json(
+        { ping: request.headers.get("x-test") },
+        { headers: { "Cache-Control": "public, s-maxage=60" } },
+      ),
+    );
+    expect(isPrivateAppRoute(routePattern)).toBe(false);
+
+    // Its own policy can also opt out, without reading the request.
+    await respond(() =>
+      Response.json({ ping: "static" }, { headers: { "Cache-Control": "private, max-age=300" } }),
+    );
+    expect(isPrivateAppRoute(routePattern)).toBe(true);
+
+    // Neither read the request nor opted out: it could be stored.
+    await respond(() => Response.json({ ping: "static" }));
+    expect(isPrivateAppRoute(routePattern)).toBe(false);
   });
 
   it("preserves a handler-owned public policy outside CDN admission", async () => {

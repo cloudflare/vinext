@@ -27,7 +27,10 @@ import {
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
-import { createTrackedAppRouteRequest } from "../packages/vinext/src/server/app-route-handler-runtime.js";
+import {
+  createTrackedAppRouteRequest,
+  recordAppRouteResponsePrivacy,
+} from "../packages/vinext/src/server/app-route-handler-runtime.js";
 import { readActionFormDataWithLimit } from "../packages/vinext/src/server/app-server-action-execution.js";
 import { getRequestContext } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
@@ -3264,6 +3267,50 @@ describe("createAppRscHandler", () => {
       ["Cache-Control", "s-maxage=60"],
     ]);
     expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
+  });
+
+  it("skips the shared stage for a Route Handler whose last response stayed private", async () => {
+    const pattern = "/private-route-" + Date.now();
+    const route = createPageRoute({
+      __loadPage: undefined,
+      page: null,
+      pattern,
+      routeHandler: { GET: () => new Response("get") },
+      routeSegments: [pattern.slice(1)],
+    });
+    const dispatch = async (configHeaders: TestHandlerOptions["configHeaders"]) => {
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+        Promise.resolve(new Response("stage")),
+      );
+      const handler = createHandler({
+        configHeaders,
+        matchRequestRoute: () => ({ params: {}, route }),
+        matchRoute: () => ({ params: {}, route }),
+      });
+      await handler(
+        new Request(`https://example.test/docs${pattern}`),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+      expect(dispatchResponseStage.mock.calls[0]?.[1]).toMatchObject({
+        kind: "app-route-handler",
+      });
+      return dispatchResponseStage.mock.calls[0]?.[2]?.cache;
+    };
+    const configuredPolicy = [
+      { source: pattern, headers: [{ key: "Cache-Control", value: "s-maxage=60" }] },
+    ];
+
+    expect(await dispatch([])).toBe("shared");
+
+    recordAppRouteResponsePrivacy(pattern, true);
+    expect(await dispatch([])).toBe("bypass");
+    // A next.config policy can still store it.
+    expect(await dispatch(configuredPolicy)).toBe("shared");
+
+    recordAppRouteResponsePrivacy(pattern, false);
+    expect(await dispatch([])).toBe("shared");
   });
 
   it("transports matched config cache policy to a hybrid Pages response stage", async () => {
