@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -23,7 +24,7 @@ import {
  *
  * 2. Re-importing the same path after a rebuild (test suites rebuilding a
  *    fixture to the same output path within one process) must still load the
- *    fresh build, not Node's cached copy — the reason the `?t=` query
+ *    fresh build, not Node's cached copy — the reason the `?vinext-rebuild=` query
  *    existed in the first place.
  *
  * The URL choice is asserted via resolveServerEntryImportUrl: Node's
@@ -109,7 +110,7 @@ describe("server entry import URL resolution", () => {
     const rebuiltMtime = fs.statSync(entryPath).mtimeMs;
 
     const secondBuildUrl = resolveServerEntryImportUrl(entryPath);
-    expect(secondBuildUrl).toBe(`${firstBuildUrl}?t=${rebuiltMtime}`);
+    expect(secondBuildUrl).toBe(`${firstBuildUrl}?vinext-rebuild=${rebuiltMtime}`);
 
     // Importing again without another rebuild keeps the busted URL stable,
     // so the rebuilt module instance is reused rather than re-evaluated or
@@ -137,7 +138,7 @@ describe("server entry import URL resolution", () => {
     const bumped = new Date(Date.now() + 10_000);
     fs.utimesSync(entryPath, bumped, bumped);
 
-    expect(resolveServerEntryImportUrl(entryPath)).toContain("?t=");
+    expect(resolveServerEntryImportUrl(entryPath)).toContain("?vinext-rebuild=");
     rememberCurrentServerEntryImportMtime(entryPath);
     expect(resolveServerEntryImportUrl(entryPath)).toBe(firstBuildUrl);
   });
@@ -215,5 +216,79 @@ describe("server entry import URL resolution", () => {
     ]);
     expect(first.loaded).toBe("first entry");
     expect(second.loaded).toBe("second entry");
+  });
+
+  it("requires a rebuild's own CommonJS modules", async () => {
+    const dir = makeTmpDir();
+    const entryPath = path.join(dir, "entry.mjs");
+    const dependencyPath = path.join(dir, "node_modules", "dep", "index.cjs");
+    fs.mkdirSync(path.dirname(dependencyPath), { recursive: true });
+    function writeBuild(value: string, mtime: Date): void {
+      fs.writeFileSync(
+        path.join(dir, "entry-relative.cjs"),
+        `module.exports = { value: ${JSON.stringify(value)} };\n`,
+      );
+      fs.writeFileSync(dependencyPath, `module.exports = { value: ${JSON.stringify(value)} };\n`);
+      fs.writeFileSync(
+        entryPath,
+        [
+          'export const local = globalThis.require("./entry-relative.cjs");',
+          "export const loaded = local.value;",
+          'export const dependency = globalThis.require("./node_modules/dep/index.cjs").value;',
+          "",
+        ].join("\n"),
+      );
+      fs.utimesSync(entryPath, mtime, mtime);
+    }
+
+    writeBuild("first", new Date("2026-01-01T00:00:00Z"));
+    const first = await importServerEntryModule(entryPath);
+    expect([first.loaded, first.dependency]).toEqual(["first", "first"]);
+
+    // Rebuild to the same path: the output's own CommonJS module is loaded
+    // again, while a package below it stays the instance already loaded.
+    writeBuild("second", new Date("2026-01-02T00:00:00Z"));
+    const second = await importServerEntryModule(entryPath);
+    expect([second.loaded, second.dependency]).toEqual(["second", "first"]);
+
+    // Importing the rebuilt entry again keeps the instance its graph loaded:
+    // the entry and a later require() share it.
+    const again = await importServerEntryModule(entryPath);
+    expect(again).toBe(second);
+    expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(second.local);
+  });
+
+  it("keeps a first import's CommonJS while a rebuild of it waits", async () => {
+    const dir = makeTmpDir();
+    const entryPath = path.join(dir, "entry.mjs");
+    fs.writeFileSync(path.join(dir, "shared.cjs"), "module.exports = {};\n");
+    const gate = globalThis as typeof globalThis & { __vinextFirstImportPause?: Promise<void> };
+    let release!: () => void;
+    gate.__vinextFirstImportPause = new Promise<void>((resolve) => (release = resolve));
+    fs.writeFileSync(
+      entryPath,
+      [
+        'const before = globalThis.require("./shared.cjs");',
+        "await globalThis.__vinextFirstImportPause;",
+        'export const consistent = before === globalThis.require("./shared.cjs");',
+        "",
+      ].join("\n"),
+    );
+    fs.utimesSync(entryPath, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+
+    try {
+      const first = importServerEntryModule(entryPath);
+      // Let the first import reach its pause, then rebuild the entry.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      fs.utimesSync(entryPath, new Date("2026-01-02T00:00:00Z"), new Date("2026-01-02T00:00:00Z"));
+      const rebuilt = importServerEntryModule(entryPath);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      release();
+
+      expect((await first).consistent).toBe(true);
+      expect((await rebuilt).consistent).toBe(true);
+    } finally {
+      delete gate.__vinextFirstImportPause;
+    }
   });
 });
