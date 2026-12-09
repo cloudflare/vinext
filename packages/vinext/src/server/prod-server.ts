@@ -305,13 +305,13 @@ const unscopedGlobals: ServerEntryGlobals = new Map();
 // One record per built entry file, shared by every resolver created for it.
 const serverEntryGlobalsByPath = new Map<string, ServerEntryGlobals>();
 const serverEntryGlobals = new WeakMap<ServerEntryRequire, ServerEntryGlobals>();
-// The value an entry set last, per global. Code outside every entry scope that
-// calls into a built entry (an embedding that imported it through
-// importServerEntryModule and calls its fetch handler itself) still needs the
-// loaders that entry installed as it evaluated in scope; before the globals
-// were scoped it read them straight off globalThis. With one entry loaded this
-// is that entry's own value; with several, an unscoped call sees the last one
-// installed, as every call did before.
+// The value set last, per global, from any scope: what code outside every
+// entry scope reads. An embedding that imported a built entry and calls its
+// fetch handler itself still needs the loaders that entry installed as it
+// evaluated in scope; before the globals were scoped it read them straight off
+// globalThis, where the last write won. An older unscoped value (an earlier
+// build imported directly in the same process) must not shadow a later
+// entry's loaders, or the call resolves modules against that older build.
 const latestServerEntryGlobals: ServerEntryGlobals = new Map();
 const scopedGlobalGetters = new Map<string, () => unknown>();
 
@@ -332,28 +332,27 @@ function installServerEntryScopedGlobals(): void {
         if (scoped !== unscopedGlobals) {
           return scoped.has(key) ? scoped.get(key) : unscopedGlobals.get(key);
         }
-        return unscopedGlobals.get(key) ?? latestServerEntryGlobals.get(key);
+        return latestServerEntryGlobals.get(key);
       };
       scopedGlobalGetters.set(key, get);
     }
     // A value set before the accessor went in (or after something deleted it)
-    // belongs to whoever set it outside an entry scope.
+    // belongs to whoever set it outside an entry scope, and is the latest write.
     if (descriptor) {
-      unscopedGlobals.set(
-        key,
-        "value" in descriptor ? descriptor.value : descriptor.get?.call(globalThis),
-      );
+      const value = "value" in descriptor ? descriptor.value : descriptor.get?.call(globalThis);
+      unscopedGlobals.set(key, value);
+      latestServerEntryGlobals.set(key, value);
     } else {
       unscopedGlobals.delete(key);
+      latestServerEntryGlobals.delete(key);
     }
     Object.defineProperty(globalThis, key, {
       configurable: true,
       enumerable: false,
       get,
       set(value: unknown) {
-        const scoped = activeServerEntryGlobals();
-        scoped.set(key, value);
-        if (scoped !== unscopedGlobals) latestServerEntryGlobals.set(key, value);
+        activeServerEntryGlobals().set(key, value);
+        latestServerEntryGlobals.set(key, value);
       },
     });
   }

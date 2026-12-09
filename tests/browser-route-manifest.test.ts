@@ -92,15 +92,27 @@ function* urlsUpTo(maxLength: number): Generator<string[]> {
   }
 }
 
+/**
+ * The server's matcher over `routes`: the route it picks for a URL. The trie
+ * is built once, so a loop over every URL of one app does not re-sort and
+ * rebuild the same trie per URL.
+ */
+function serverMatcher(routes: readonly TestRoute[]): (url: string[]) => TestRoute | null {
+  const trie = buildRouteTrie(sortRoutes([...routes]));
+  return (url) => trieMatchRaw(trie, url)?.route ?? null;
+}
+
 /** The route the server picks for `url` among `routes`. */
 function serverMatch(routes: readonly TestRoute[], url: string[]): TestRoute | null {
-  return trieMatchRaw(buildRouteTrie(sortRoutes([...routes])), url)?.route ?? null;
+  return serverMatcher(routes)(url);
 }
 
 describe("browser route manifest route handler selection (issue #3624)", () => {
   // Every URL the generated apps can tell apart: all route literals and one
   // other value, longer than any route pattern.
   const URL_MAX_LENGTH = 5;
+  // The same URLs for every generated app, enumerated once.
+  const URLS = [...urlsUpTo(URL_MAX_LENGTH)];
 
   it("never lets the client predict a page for a URL the router sends to an omitted handler", () => {
     const random = mulberry32(3624);
@@ -110,8 +122,9 @@ describe("browser route manifest route handler selection (issue #3624)", () => {
         toBrowserRouteManifestWire(toRouteManifest(routes)),
       );
       const shipped = browserManifest.segmentGraph.routes;
-      for (const url of urlsUpTo(URL_MAX_LENGTH)) {
-        const winner = serverMatch(routes, url);
+      const serverWinner = serverMatcher(routes);
+      for (const url of URLS) {
+        const winner = serverWinner(url);
         if (winner === null || winner.routeHandlerId === null || shipped.has(winner.id)) continue;
         const predicted = matchOptimisticRouteManifestRoute({
           basePath: "",
@@ -137,8 +150,9 @@ describe("browser route manifest route handler selection (issue #3624)", () => {
       ).segmentGraph.routes;
       for (const handler of routes.filter((route) => route.routeHandlerId !== null)) {
         let needed = false;
-        for (const url of urlsUpTo(URL_MAX_LENGTH)) {
-          if (serverMatch([handler], url) === null) continue;
+        const handlerAlone = serverMatcher([handler]);
+        for (const url of URLS) {
+          if (handlerAlone(url) === null) continue;
           const page = matchOptimisticRouteTrie(pageTrie, url)?.route;
           if (page !== undefined && serverMatch([handler, page], url) === handler) {
             needed = true;

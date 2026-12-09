@@ -207,10 +207,39 @@ export function getCloudflarePlatform(): CloudflarePlatformLike | null {
  * complete before the Worker isolate is torn down.
  */
 export function getRequestExecutionContext(): ExecutionContextLike | null {
-  if (isInsideUnifiedScope()) {
-    return getRequestContext().executionContext;
-  }
-  // getStore() returns undefined when called outside an ALS scope;
-  // normalise to null for a consistent return type.
-  return _als.getStore() ?? null;
+  const ctx = isInsideUnifiedScope()
+    ? getRequestContext().executionContext
+    : // getStore() returns undefined when called outside an ALS scope;
+      // normalise to null for a consistent return type.
+      (_als.getStore() ?? null);
+  return ctx ?? getBuiltinRequestExecutionContext();
+}
+
+const NEXT_REQUEST_CONTEXT_SYMBOL = Symbol.for("@next/request-context");
+
+type NextBuiltinRequestContext = { get(): { waitUntil?: unknown } | undefined };
+
+/**
+ * The `waitUntil` a host provides through Next.js's builtin request context,
+ * for a request that reached the handler without an ExecutionContext: an
+ * embedding that calls a built handler itself. Next.js takes `waitUntil` from
+ * `globalThis[Symbol.for("@next/request-context")].get()` before anything
+ * else (server/base-server.ts getWaitUntil; server/web/adapter.ts, v16.2.7),
+ * so a host that owns the request's lifetime can settle its background work
+ * (ISR writes, segment-data collection, after()) before it tears the build
+ * down. Without one, that work runs detached, as in Next.js.
+ */
+function getBuiltinRequestExecutionContext(): ExecutionContextLike | null {
+  const provider = Reflect.get(globalThis, NEXT_REQUEST_CONTEXT_SYMBOL) as
+    | NextBuiltinRequestContext
+    | undefined;
+  if (typeof provider?.get !== "function") return null;
+  const builtin = provider.get();
+  const waitUntil = builtin?.waitUntil;
+  if (typeof waitUntil !== "function") return null;
+  return {
+    waitUntil(promise: Promise<unknown>) {
+      Reflect.apply(waitUntil, builtin, [promise]);
+    },
+  };
 }

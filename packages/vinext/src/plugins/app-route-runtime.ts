@@ -35,6 +35,7 @@ import type { PluginApi } from "@vitejs/plugin-rsc";
 import type { AppRouteRuntime } from "../build/app-route-runtime.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
 import { isIdentifierNamed, parseProgram, scriptParserLanguage, walkAst } from "./ast-utils.js";
+import { withoutPluginHooks } from "./environment.js";
 
 const APP_ROUTE_RUNTIME_QUERY = "__vinext_app_runtime";
 
@@ -306,9 +307,20 @@ export function createAppRouteRuntimePlugin(
     return directives;
   }
 
-  return {
+  const plugin: Plugin = {
     name: "vinext:app-route-runtime",
     enforce: "pre",
+    // The browser build only strips the qualifier from a request that carries
+    // it, which has a query, and its transform never applies. Rolldown skips
+    // the call for every other import natively instead of calling into JS.
+    applyToEnvironment(environment) {
+      const resolveId = plugin.resolveId;
+      if (environment.name !== "client" || typeof resolveId !== "function") return true;
+      return {
+        ...withoutPluginHooks(plugin, ["resolveId", "transform"]),
+        resolveId: { filter: { id: /\?/ }, handler: resolveId },
+      };
+    },
     watchChange(id) {
       moduleDirectives.delete(toSlash(splitId(id).pathname));
     },
@@ -375,4 +387,5 @@ export function createAppRouteRuntimePlugin(
       },
     },
   };
+  return plugin;
 }

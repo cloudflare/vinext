@@ -1614,7 +1614,9 @@ describe("app page render lifecycle", () => {
     {
       label: "an adapter that keeps origin page entries",
       createAdapter: () => new DefaultCdnCacheAdapter(),
-      keys: ["rsc:/posts/post", "html:/posts/post"],
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
+      keys: ["html:/posts/post", "rsc:/posts/post"],
     },
     {
       label: "an edge adapter",
@@ -5063,7 +5065,9 @@ describe("runtime ISR renders that report an error", () => {
     };
 
     await expect(render(true)).resolves.toEqual([]);
-    await expect(render(false)).resolves.toEqual(["rsc:/posts/post", "html:/posts/post"]);
+    // The document first: Next.js writes both parts as one entry
+    // (server/response-cache/index.ts, v16.4.6).
+    await expect(render(false)).resolves.toEqual(["html:/posts/post", "rsc:/posts/post"]);
   });
 
   // A render no client waits on is whole before it answers, so the error is

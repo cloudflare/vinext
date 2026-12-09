@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import path from "pathslash";
 import { createIdResolver, parseSync, type ESTree, type Plugin } from "vite";
 import { fnv1a64 } from "../utils/hash.js";
+import { withoutPluginHooks } from "./environment.js";
 
 const STYLESHEET_RE = /\.(?:css|less|sass|scss|styl|stylus)$/i;
 const CSS_MODULE_RE = /\.module\.(?:css|less|sass|scss|styl|stylus)$/i;
@@ -606,10 +607,18 @@ export function createLayoutOwnedGlobalCssPlugin(
     }
   }
 
-  return {
+  const plugin: Plugin = {
     name: "vinext:layout-owned-global-css",
     enforce: "pre",
     apply: "build",
+
+    // The RSC build reads its graph in moduleParsed; resolveId and
+    // resolveDynamicImport act only in the client and Pages server builds
+    // (both return null for "rsc"), so the RSC build goes without them.
+    applyToEnvironment(environment) {
+      if (environment.name !== "rsc") return true;
+      return withoutPluginHooks(plugin, ["resolveId", "resolveDynamicImport"]);
+    },
 
     async buildStart() {
       if (isPagesServerEnvironment(this.environment)) {
@@ -737,4 +746,5 @@ export function createLayoutOwnedGlobalCssPlugin(
       },
     },
   };
+  return plugin;
 }

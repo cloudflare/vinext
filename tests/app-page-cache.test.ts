@@ -1194,17 +1194,19 @@ describe("app page cache helpers", () => {
     expect(response?.headers.get("x-vinext-cache")).toBe("STALE");
     await scheduledRegenerations[0]();
     expect(isrHtmlKey).toHaveBeenCalledOnce();
+    // The document first: Next.js writes both parts as one entry
+    // (server/response-cache/index.ts, v16.4.6).
     expect(isrSetCalls).toEqual([
-      {
-        key: "rsc:/stale-html:none",
-        expireSeconds: 20,
-        linkHeader: undefined,
-        revalidateSeconds: 10,
-      },
       {
         key: "html:/stale-html",
         expireSeconds: 20,
         linkHeader: "</fresh.css>; rel=preload; as=style",
+        revalidateSeconds: 10,
+      },
+      {
+        key: "rsc:/stale-html:none",
+        expireSeconds: 20,
+        linkHeader: undefined,
         revalidateSeconds: 10,
       },
     ]);
@@ -1261,7 +1263,8 @@ describe("app page cache helpers", () => {
   );
 
   // Next.js keeps a page's document and RSC payload in one entry, so an RSC
-  // request regenerates the document too.
+  // request regenerates the document too, and both become readable at once
+  // (server/response-cache/index.ts, v16.4.6): the document is written first.
   // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
   it.each([
     {
@@ -1271,7 +1274,7 @@ describe("app page cache helpers", () => {
       renderDocument: true,
       scheduledKey: "html:/stale",
       servedCacheState: "STALE",
-      stored: ["rsc:/stale", "html:/stale"],
+      stored: ["html:/stale", "rsc:/stale"],
     },
     {
       label: "a navigation whose shell's special error has no document",
@@ -1470,14 +1473,16 @@ describe("app page cache helpers", () => {
     expect(response?.headers.get("x-vinext-cache")).toBe("STALE");
     await scheduledRegenerations[0]();
 
+    // The document first: Next.js writes both parts as one entry
+    // (server/response-cache/index.ts, v16.4.6).
     expect(isrSetCalls).toEqual([
       {
-        key: "rsc:/config-and-fetch-revalidate:none",
+        key: "html:/config-and-fetch-revalidate",
         expireSeconds: undefined,
         revalidateSeconds: 3,
       },
       {
-        key: "html:/config-and-fetch-revalidate",
+        key: "rsc:/config-and-fetch-revalidate:none",
         expireSeconds: undefined,
         revalidateSeconds: 3,
       },
@@ -3493,27 +3498,12 @@ describe("app page regeneration failures", () => {
       await expect(scheduled[0]()).resolves.toBeUndefined();
     }
 
-    it("warns and doesn't write the HTML key when the RSC write fails", async () => {
+    // Next.js writes the document and payload as one entry
+    // (server/response-cache/index.ts, v16.4.6), so the document is written
+    // first: once the fresh payload is read, its fresh document is too.
+    it("warns and doesn't write the RSC key when the HTML write fails", async () => {
       const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const { isrSet, previousHtml, previousRsc, store } = failingStore("rsc:/stale");
-
-      await regenerate(store, isrSet);
-
-      expect(consoleWarn).toHaveBeenCalledWith(
-        "[vinext] Failed to update prerender cache for rsc:/stale:",
-        expect.objectContaining({ message: "store failed" }),
-      );
-      // The RSC key is written first, and nothing follows its failed write.
-      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(["rsc:/stale"]);
-      expect(store.get("html:/stale")).toBe(previousHtml);
-      expect(store.get("rsc:/stale")).toBe(previousRsc);
-    });
-
-    // The fresh RSC beside the stale HTML leaves the stale HTML to regenerate
-    // on its next request.
-    it("warns and keeps the fresh RSC when the HTML write fails", async () => {
-      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const { isrSet, previousHtml, store } = failingStore("html:/stale");
+      const { isrSet, previousHtml, previousRsc, store } = failingStore("html:/stale");
 
       await regenerate(store, isrSet);
 
@@ -3521,14 +3511,28 @@ describe("app page regeneration failures", () => {
         "[vinext] Failed to update prerender cache for html:/stale:",
         expect.objectContaining({ message: "store failed" }),
       );
-      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(["rsc:/stale", "html:/stale"]);
-      const storedRsc = store.get("rsc:/stale")?.value.value;
-      expect(
-        storedRsc?.kind === "APP_PAGE" && storedRsc.rscData
-          ? new TextDecoder().decode(storedRsc.rscData)
-          : undefined,
-      ).toBe("fresh-flight");
+      // The HTML key is written first, and nothing follows its failed write.
+      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(["html:/stale"]);
       expect(store.get("html:/stale")).toBe(previousHtml);
+      expect(store.get("rsc:/stale")).toBe(previousRsc);
+    });
+
+    // The fresh HTML beside the stale RSC leaves the stale RSC to regenerate
+    // on its next request.
+    it("warns and keeps the fresh HTML when the RSC write fails", async () => {
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { isrSet, previousRsc, store } = failingStore("rsc:/stale");
+
+      await regenerate(store, isrSet);
+
+      expect(consoleWarn).toHaveBeenCalledWith(
+        "[vinext] Failed to update prerender cache for rsc:/stale:",
+        expect.objectContaining({ message: "store failed" }),
+      );
+      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(["html:/stale", "rsc:/stale"]);
+      const storedHtml = store.get("html:/stale")?.value.value;
+      expect(storedHtml?.kind === "APP_PAGE" ? storedHtml.html : undefined).toBe("<h1>fresh</h1>");
+      expect(store.get("rsc:/stale")).toBe(previousRsc);
     });
   });
 

@@ -9342,7 +9342,9 @@ describe("app page dispatch", () => {
       renderedConcreteUrlPaths: new Set(["/posts/hello"]),
       foregroundStored: [],
       scheduledKeys: ["html:/posts/hello"],
-      stored: ["rsc:/posts/hello", "html:/posts/hello"],
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
+      stored: ["html:/posts/hello", "rsc:/posts/hello"],
     },
     {
       cacheState: null,
@@ -9633,9 +9635,11 @@ describe("app page dispatch", () => {
           rsc: value.rscData ? new TextDecoder().decode(value.rscData) : undefined,
           status: value.status,
         })),
+        // The document first: Next.js writes both parts as one entry
+        // (server/response-cache/index.ts, v16.4.6).
       ).toEqual([
-        { headers, html: "", key: "rsc:/posts/hello", rsc: "page-flight-with-digest", status },
         { headers: htmlHeaders, html, key: "html:/posts/hello", rsc: undefined, status },
+        { headers, html: "", key: "rsc:/posts/hello", rsc: "page-flight-with-digest", status },
       ]);
       if (status === 404) {
         // The stored document must not carry the request's query.
@@ -13805,8 +13809,10 @@ describe("query-free App page ISR entries", () => {
     expect(miss.body).toContain("ClientPageRoot");
     expect(miss.body).not.toContain(canary);
     // The stand-in SSR doesn't render the client page, so the miss stores a
-    // document beside the payload too.
-    expect([...cache.keys()]).toEqual(["rsc:/client", "html:/client"]);
+    // document beside the payload too. The document is written first: Next.js
+    // writes both parts as one entry (server/response-cache/index.ts, v16.4.6),
+    // so once the payload hits, its document must hit too.
+    expect([...cache.keys()]).toEqual(["html:/client", "rsc:/client"]);
     for (const entry of cache.values()) expectEntryFreeOf(entry, canary);
     for (const search of ["", "?other=1"]) {
       const hit = await dispatchQuery(search, overrides);

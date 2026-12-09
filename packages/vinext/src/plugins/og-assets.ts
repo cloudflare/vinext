@@ -88,6 +88,9 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
   // Unlike `cache`, it survives buildStart, which runs once per environment.
   const results = new Map<string, CachedInlineResult>();
   const ownership = new OgAssetOwnership();
+  // Narrowed to the requests the ownership can track in configResolved, once
+  // the aliases are known; until then, every request.
+  const resolveIdFilter: { id: RegExp[] } = { id: [/[\s\S]/] };
   let isBuild = false;
 
   return {
@@ -97,6 +100,9 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
     configResolved(config) {
       isBuild = config.command === "build";
       ownership.configure(config.root, config.resolve.alias);
+      // Set before Vite resolves the environment plugins, and read as each
+      // build starts.
+      resolveIdFilter.id = ownership.trackedImportFilter();
     },
 
     buildStart() {
@@ -106,18 +112,21 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
       ownership.reset();
     },
 
-    async resolveId(source, importer, options) {
-      if (!ownership.shouldTrackImport(source)) return null;
+    resolveId: {
+      filter: resolveIdFilter,
+      async handler(source, importer, options) {
+        if (!ownership.shouldTrackImport(source)) return null;
 
-      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      if (resolved !== null && !resolved.external) {
-        await ownership.recordResolvedImport(source, resolved.id);
-      }
-      // Reuse the full result instead of running the remaining resolvers again,
-      // except for require() calls: Vite's dev `this.resolve()` drops
-      // `options.kind`, so the nested result can carry a dependency's `import`
-      // export where the outer pass would pick its `require` export.
-      return options.kind === "require-call" ? null : resolved;
+        const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+        if (resolved !== null && !resolved.external) {
+          await ownership.recordResolvedImport(source, resolved.id);
+        }
+        // Reuse the full result instead of running the remaining resolvers again,
+        // except for require() calls: Vite's dev `this.resolve()` drops
+        // `options.kind`, so the nested result can carry a dependency's `import`
+        // export where the outer pass would pick its `require` export.
+        return options.kind === "require-call" ? null : resolved;
+      },
     },
 
     transform: {

@@ -3,7 +3,11 @@ import path from "pathslash";
 import { createIdResolver, type Plugin, type Rollup } from "vite";
 import { BARE_PACKAGE_SPECIFIER_RE, packageNameFromSpecifier } from "../utils/package-name.js";
 import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
+import { escapeRegExp } from "../utils/regex.js";
 import { isServerEnvironment } from "./environment.js";
+
+// Matches no request: no external packages configured.
+const NO_REQUEST_RE = /[^\s\S]/;
 
 type ExternalModuleMode = "import" | "require";
 
@@ -78,6 +82,8 @@ export function createTransitiveExternalsPlugin(options: {
   let rootResolver: NodeRequire | undefined;
   let importResolver: ReturnType<typeof createIdResolver> | undefined;
   let requireResolver: ReturnType<typeof createIdResolver> | undefined;
+  // Narrowed to the configured external packages in configResolved.
+  const resolveIdFilter: { id: RegExp } = { id: BARE_PACKAGE_SPECIFIER_RE };
 
   return {
     name: "vinext:transitive-externals",
@@ -91,6 +97,14 @@ export function createTransitiveExternalsPlugin(options: {
       const root = options.getRoot();
       if (!root) return;
       externalPackages = new Set(options.getExternalPackages());
+      // Only requests for the external packages, so Rolldown skips the call
+      // for every other bare import natively (Vite resolves the environment
+      // plugins after configResolved, and reads the filter as each build
+      // starts).
+      resolveIdFilter.id =
+        externalPackages.size === 0
+          ? NO_REQUEST_RE
+          : new RegExp(`^(?:${[...externalPackages].map(escapeRegExp).join("|")})(?:/[^?#]*)?$`);
       rootImporter = path.join(root, "package.json");
       rootResolver = createRequire(rootImporter);
       importResolver = createIdResolver(config, {
@@ -106,7 +120,7 @@ export function createTransitiveExternalsPlugin(options: {
     },
 
     resolveId: {
-      filter: { id: BARE_PACKAGE_SPECIFIER_RE },
+      filter: resolveIdFilter,
       handler(source, importer, resolveOptions) {
         if (
           !importer ||

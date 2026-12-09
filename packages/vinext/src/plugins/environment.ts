@@ -1,3 +1,24 @@
+import type { Plugin } from "vite";
+
+// Vite runs these on the top-level plugin only, and warns when a plugin
+// returned from `applyToEnvironment` defines them.
+const TOP_LEVEL_ONLY_HOOKS = ["config", "configEnvironment", "configResolved", "configureServer"];
+
+/**
+ * The plugin an environment gets from `applyToEnvironment` when some of its
+ * hooks never act there: the same hooks and state without those. A hook that
+ * isn't registered isn't called, while one that returns early still costs a
+ * call into JS (and Vite's per-call option wrapping) for every module or
+ * import of the build.
+ */
+export function withoutPluginHooks(plugin: Plugin, hooks: readonly (keyof Plugin)[]): Plugin {
+  const environmentPlugin: Plugin = { ...plugin };
+  for (const hook of [...hooks, ...TOP_LEVEL_ONLY_HOOKS, "applyToEnvironment"]) {
+    Reflect.deleteProperty(environmentPlugin, hook);
+  }
+  return environmentPlugin;
+}
+
 type PluginEnvironment = {
   name: string;
   config: {

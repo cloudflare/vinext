@@ -180,6 +180,10 @@ const memoizeModuleLoaderPath = resolveEntryPath(
   "../utils/memoize-module-loader.js",
   import.meta.url,
 );
+// The entry imports the SSR entry through this module, which keeps plugin-rsc's
+// `import.meta.viteRsc.loadModule` rewrite (a full scan and sourcemap of the
+// module) off the generated entry. See server/app-rsc-load-ssr-entry.ts.
+const loadSsrEntryPath = resolveEntryPath("../server/app-rsc-load-ssr-entry.js", import.meta.url);
 const devShellValidationChannelPath = resolveEntryPath(
   "../server/dev-shell-validation-channel.js",
   import.meta.url,
@@ -1004,7 +1008,7 @@ export function generateRscEntry(
 let __hybridPagesApplication;
 export function __ensureHybridPagesApplication(ctx) {
   return __hybridPagesApplication ??= __shareIsolatePromise((async () => {
-    const __pagesEntry = await import.meta.viteRsc.loadModule("ssr", "index");
+    const __pagesEntry = await __loadSsrEntry();
     await __pagesEntry.__ensureInstrumentation?.(ctx);
     return __pagesEntry;
   })(), ctx);
@@ -1170,17 +1174,16 @@ ${
     : ""
 }
 import { memoizeModuleLoader as __memoizeModuleLoader } from ${JSON.stringify(memoizeModuleLoaderPath)};
+import { loadSsrEntry as __loadSsrEntry } from ${JSON.stringify(loadSsrEntryPath)};
 // Lazy loaders are memoized: the modules never change at runtime, and each
 // import() re-runs module resolution, a synchronous hooks-thread round trip
 // with ESM loader hooks registered (cloudflare/vinext#2663).
-const __loadSsrModuleInProduction = __memoizeModuleLoader(() =>
-  import.meta.viteRsc.loadModule("ssr", "index"),
-);
+const __loadSsrModuleInProduction = __memoizeModuleLoader(() => __loadSsrEntry());
 function __loadSsrModule() {
   // The SSR entry bundles user code, so dev keeps the module runner's
   // re-import for HMR. Gated on Vite's build mode rather than NODE_ENV, which
   // a project may define as "production" under vite dev.
-  if (!import.meta.env.PROD) return import.meta.viteRsc.loadModule("ssr", "index");
+  if (!import.meta.env.PROD) return __loadSsrEntry();
   return __loadSsrModuleInProduction();
 }
 const __loadAppRouteHandlerDispatch = __memoizeModuleLoader(() => import(${JSON.stringify(appRouteHandlerDispatchPath)}));

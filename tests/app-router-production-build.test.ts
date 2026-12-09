@@ -39,6 +39,36 @@ function isBuiltAppHandler(value: unknown): value is BuiltAppHandler {
   return typeof value === "function";
 }
 
+// These tests call built handlers directly, as an embedding, so no server owns
+// the requests' background work (ISR writes, segment-data collection). Like a
+// host that owns the request's lifetime, the file hands the handlers a
+// waitUntil through Next.js's builtin request context and settles that work
+// before a test removes the build it loads modules from.
+const NEXT_REQUEST_CONTEXT_SYMBOL = Symbol.for("@next/request-context");
+const embedderBackgroundWork = new Set<Promise<unknown>>();
+const embedderRequestContext = {
+  waitUntil(promise: Promise<unknown>) {
+    embedderBackgroundWork.add(promise);
+  },
+};
+
+beforeAll(() => {
+  Reflect.set(globalThis, NEXT_REQUEST_CONTEXT_SYMBOL, { get: () => embedderRequestContext });
+});
+
+afterAll(() => {
+  Reflect.deleteProperty(globalThis, NEXT_REQUEST_CONTEXT_SYMBOL);
+});
+
+/** Settle the handlers' background work, including work it schedules in turn. */
+async function settleEmbedderBackgroundWork(): Promise<void> {
+  while (embedderBackgroundWork.size > 0) {
+    const pending = [...embedderBackgroundWork];
+    embedderBackgroundWork.clear();
+    await Promise.allSettled(pending);
+  }
+}
+
 /** List every file under `dir` (recursively) as sorted `/`-joined relative paths. */
 function listFiles(dir: string, prefix = ""): string[] {
   const out: string[] = [];
@@ -1452,6 +1482,7 @@ export default function proxy(request: NextRequest) {
         logSpy.mockRestore();
       }
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1538,6 +1569,7 @@ export function GET(request) {
         });
       }
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1673,6 +1705,7 @@ export default async function Page({ params }: { params: Promise<{ slug: string 
       expect(response.status).toBe(200);
       expect(await response.text()).toContain("<p>known</p>");
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1744,6 +1777,7 @@ export default async function OpenGraphImage() {
         /Metadata route returned 500/,
       );
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1859,6 +1893,7 @@ export default async function OpenGraphImage() {
       expect(response.status).toBe(200);
       expect(await response.text()).toContain("Top-level names");
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1948,6 +1983,7 @@ export default async function OpenGraphImage() {
       const appScriptMatch = appHtml.match(/<script[^>]+type="module"[^>]+src="\/cdn\/[^"]+\.js"/);
       expect(appScriptMatch).toBeTruthy();
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -2001,7 +2037,8 @@ describe("use cache production argument isolation", () => {
     handler = built.default;
   }, 120000);
 
-  afterAll(() => {
+  afterAll(async () => {
+    await settleEmbedderBackgroundWork();
     if (root) fs.rmSync(root, { recursive: true, force: true });
   });
 

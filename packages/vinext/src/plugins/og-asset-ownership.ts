@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path, { toSlash } from "pathslash";
 import { promisify } from "node:util";
 import type { Alias } from "vite";
-import { packageNameFromSpecifier } from "../utils/package-name.js";
+import { BARE_PACKAGE_SPECIFIER_RE, packageNameFromSpecifier } from "../utils/package-name.js";
+import { escapeRegExp } from "../utils/regex.js";
 import { isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
 
 const promisifiedRealpathNative = promisify(fs.realpath.native);
@@ -244,6 +245,23 @@ export class OgAssetOwnership {
   reset(): void {
     this.linkedPackageRoots.clear();
     this.resolvedImportPackageRoots.clear();
+  }
+
+  /**
+   * A resolveId hook filter admitting every request shouldTrackImport can
+   * accept: a bare package specifier (a dependency's name is one), or one a
+   * configured alias matches. Most requests are relative or virtual, and the
+   * filter keeps them out of JS.
+   */
+  trackedImportFilter(): RegExp[] {
+    return [
+      BARE_PACKAGE_SPECIFIER_RE,
+      ...this.configuredAliases.map(({ find }) =>
+        typeof find === "string"
+          ? new RegExp(`^${escapeRegExp(find)}(?:/|$)`)
+          : new RegExp(find.source, find.flags.replace(/[gy]/g, "")),
+      ),
+    ];
   }
 
   shouldTrackImport(source: string): boolean {

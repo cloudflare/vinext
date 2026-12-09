@@ -231,7 +231,13 @@ describe("server entry import URL resolution", () => {
 
       expect(await first.later).toBe("first entry");
       expect(await second.later).toBe("second entry");
-      // Outside either entry, the embedding keeps what it set.
+      // Outside every entry the last write wins, as on a plain global: the
+      // value the embedding set earlier (or an older build left behind) does
+      // not shadow the loaders the entry installed afterwards, so an
+      // embedding calling that entry's handler directly resolves against it.
+      expect((Reflect.get(globalThis, key) as unknown as () => string)()).toBe("second entry");
+      // A later write by the embedding is what it reads back.
+      Reflect.set(globalThis, key, embedderRequire);
       expect(Reflect.get(globalThis, key)).toBe(embedderRequire);
     } finally {
       Reflect.deleteProperty(globalThis, "__vinextEntryGlobalsGate");

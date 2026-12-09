@@ -3427,13 +3427,26 @@ describe("App Router entry templates", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
     expect(code).toContain(
-      'const __loadSsrModuleInProduction = __memoizeModuleLoader(() =>\n  import.meta.viteRsc.loadModule("ssr", "index"),\n);',
+      "const __loadSsrModuleInProduction = __memoizeModuleLoader(() => __loadSsrEntry());",
     );
-    expect(code).toContain(
-      'if (!import.meta.env.PROD) return import.meta.viteRsc.loadModule("ssr", "index");',
-    );
+    expect(code).toContain("if (!import.meta.env.PROD) return __loadSsrEntry();");
     expect(code).toContain("return __loadSsrModule();");
-    expect(code).not.toMatch(/return import\.meta\.viteRsc\.loadModule\("ssr", "index"\);\n\s+\},/);
+    expect(code).not.toMatch(/return __loadSsrEntry\(\);\n\s+\},/);
+  });
+
+  it("generateRscEntry leaves plugin-rsc's loadModule call to a module of its own", () => {
+    // plugin-rsc tokenizes and source-maps every module that names
+    // `import.meta.viteRsc.loadModule`; the generated entry, which grows with
+    // the app's routes, must not be one of them.
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      hasPagesDir: true,
+    });
+
+    expect(code).not.toContain("import.meta.viteRsc.loadModule");
+    expect(code).toMatch(
+      /import \{ loadSsrEntry as __loadSsrEntry \} from "[^"]*\/server\/app-rsc-load-ssr-entry\.(?:js|ts)";/,
+    );
+    expect(code).toContain("const __pagesEntry = await __loadSsrEntry();");
   });
 
   it("generateRscEntry delegates action forwarding to the typed runtime", () => {

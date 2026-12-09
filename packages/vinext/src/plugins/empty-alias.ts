@@ -46,6 +46,13 @@ export function createEmptyAliasPlugin(getKeys: () => readonly string[]): Plugin
   return {
     name: "vinext:empty-alias",
     enforce: "pre",
+    // The keys come from next.config, loaded in the config hook before Vite
+    // resolves the environment plugins (a changed config restarts the server
+    // and resolves them again). Without keys nothing resolves to the empty
+    // modules, and every import would still call into JS.
+    applyToEnvironment() {
+      return getKeys().length > 0;
+    },
     resolveId: {
       filter: { id: { exclude: /^\0(?!vinext-empty-module-commonjs$)/ } },
       handler(source, _importer, options) {

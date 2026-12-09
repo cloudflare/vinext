@@ -884,6 +884,31 @@ export async function readAppPageCacheResponse(
           }
         };
         const status = revalidatedPage.status ?? 200;
+        // Next.js writes a page's document and RSC payload as one entry, so
+        // both parts of a regeneration become readable at once
+        // (server/response-cache/index.ts and build/templates/app-page.ts,
+        // v16.4.6). Two entries here, so the document is written first: once
+        // the fresh payload is read, its fresh document is too. Written after
+        // the payload's segment collection, a request that followed the
+        // payload's update still read the stale document.
+        if (documentKey !== null) {
+          const storedHtml = await store(
+            documentKey,
+            buildAppPageCacheValue(
+              revalidatedPage.html,
+              undefined,
+              status,
+              revalidatedPage.htmlRenderObservation,
+              revalidatedPage.linkHeader
+                ? { ...revalidatedPage.headers, link: revalidatedPage.linkHeader }
+                : revalidatedPage.headers,
+            ),
+          );
+          // A failed HTML write leaves the previous page untouched, so the
+          // RSC key isn't written either.
+          if (!storedHtml) return;
+        }
+
         const rscValue = buildAppPageCacheValue(
           "",
           revalidatedPage.rscData,
@@ -902,27 +927,9 @@ export async function readAppPageCacheResponse(
             ? await withCollectedSegmentData(rscValue, options.collectSegmentData)
             : rscValue,
         );
-        // A failed RSC write leaves the previous page untouched, so the HTML
-        // key isn't written either.
+        // A failed RSC write leaves this regeneration's document beside the
+        // stale payload, which regenerates on its next request.
         if (!storedRsc) return;
-
-        if (documentKey !== null) {
-          const storedHtml = await store(
-            documentKey,
-            buildAppPageCacheValue(
-              revalidatedPage.html,
-              undefined,
-              status,
-              revalidatedPage.htmlRenderObservation,
-              revalidatedPage.linkHeader
-                ? { ...revalidatedPage.headers, link: revalidatedPage.linkHeader }
-                : revalidatedPage.headers,
-            ),
-          );
-          // A failed HTML write leaves this regeneration's RSC beside the
-          // stale HTML, which regenerates on its next request.
-          if (!storedHtml) return;
-        }
         options.isrDebug?.("regen complete", options.cleanPathname);
       };
       // As in Next.js, a failed render keeps the previous entry, re-stored
