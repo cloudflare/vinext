@@ -20,7 +20,11 @@ Vinext supports several caching setups on Cloudflare. Caching is optional: if yo
 There are two main kinds of cache:
 
 - **Response / CDN cache:** rendered HTML for both routers, App Router RSC payloads, and Pages Router JSON data used for client-side navigation (`/_next/data/...`).
-- **Data cache:** cached `fetch` calls, `unstable_cache`, and functions marked with `"use cache"`.
+- **Data cache:** cached `fetch` calls, `unstable_cache`, and functions marked with `"use cache: remote"`.
+
+As in Next.js, a function marked with plain `"use cache"` is kept in the memory of the isolate that ran it, not in the data cache. Each isolate fills its own copy and loses it when the isolate is evicted, so its first call in a new isolate runs the function. A data cache lookup is a network round trip, which pays off only when most lookups hit. Mark a function `"use cache: remote"` when every isolate should share its result, for example when it's slow or rate-limited. Without a data cache adapter, both kinds share one in-memory cache. Either way, `cacheMaxMemorySize` in `next.config` sets the in-memory cache's size (50 MB by default; `0` turns off plain `"use cache"`).
+
+`revalidateTag()`, `updateTag()` and `revalidatePath()` reach a plain `"use cache"` entry only in the isolate that called them, as they reach only one instance's memory in a self-hosted Next.js. Another isolate keeps serving its copy until the entry's `cacheLife` runs out, and a page it renders in the meantime is stored with that copy. Mark a function `"use cache: remote"` when its result must change everywhere as soon as it's revalidated.
 
 App Router uses `revalidatePath()` and `revalidateTag()` to invalidate cached content. Pages Router exposes `res.revalidate()` from API routes for on-demand page revalidation, with a current Response Store limitation described below. See [Which Pages Router pages are cached](#which-pages-router-pages-are-cached) and [Which App Router pages are cached](#which-app-router-pages-are-cached) for each router's cacheability rules.
 

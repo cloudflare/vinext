@@ -58,6 +58,8 @@ describe('callable "use cache" Flight serialization', () => {
     restoreCacheHandler = undefined;
   });
 
+  // A configured handler backs "use cache: remote"; plain "use cache" stays in
+  // the isolate's memory (see the "use cache" handler kinds tests).
   async function installRecordingCacheHandler() {
     const { setCacheHandler } = await import("../packages/vinext/src/shims/cache.js");
     const set = vi.fn(async () => undefined);
@@ -78,6 +80,7 @@ describe('callable "use cache" Flight serialization', () => {
     const cached = registerCachedFunction(
       async () => new Response("unsupported"),
       "test:root-serialization-error",
+      "remote",
     );
 
     await expect(cached()).rejects.toThrow("Flight serialization failed");
@@ -92,6 +95,7 @@ describe('callable "use cache" Flight serialization', () => {
     const cached = registerCachedFunction(
       async () => ({ value: "original" }),
       "test:successful-serialization",
+      "remote",
     );
 
     await expect(cached()).resolves.toEqual({ value: "decoded" });
@@ -106,6 +110,7 @@ describe('callable "use cache" Flight serialization', () => {
     const cached = registerCachedFunction(
       async () => ({ nested: Promise.resolve("unused") }),
       "test:nested-serialization-error",
+      "remote",
     );
 
     const result = await cached();
