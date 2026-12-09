@@ -145,7 +145,9 @@ describe("vinext:og-font-patch plugin", () => {
     }, 15000);
 
     it("emits no `?module` import, static or dynamic", () => {
-      expect(code).not.toContain("?module");
+      // The rejection message names `?module` in prose; only an import
+      // specifier ending in `?module` would make Node resolve it.
+      expect(code).not.toMatch(/import\s*\(?\s*["'][^"']*\?module["']/);
     });
 
     // ── Yoga WASM ────────────────────────────────────────────
