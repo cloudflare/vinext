@@ -156,7 +156,7 @@ function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], outputRoot: string
 
 /** The import of each rebuilt entry URL, so it is prepared and loaded once. */
 const rebuiltEntryImports = new Map<string, Promise<unknown>>();
-/** The latest rebuilt entry import of each output root. */
+/** The latest rebuilt entry import of each output root, by its scope href. */
 const outputRootImports = new Map<string, Promise<unknown>>();
 
 /**
@@ -166,10 +166,14 @@ const outputRootImports = new Map<string, Promise<unknown>>();
  *
  * Done once per rebuilt entry URL: a later import of the same URL gets the
  * module already loaded, and leaves the CommonJS modules its graph loaded in
- * the cache, so the entry and a later `require()` share them. An import that
- * shares an output root with another rebuilt entry's import waits for it to
- * settle first, so an eviction never lands in the middle of a graph's
- * evaluation.
+ * the cache, so the entry and a later `require()` share them. An import whose
+ * output roots overlap another rebuilt entry's (the same root, or one nested
+ * in the other) waits for it to settle first, so an eviction never lands in
+ * the middle of a graph's evaluation.
+ *
+ * The token and the eviction belong to the entry: the production server
+ * imports one entry per output root (the App Router RSC entry, which loads the
+ * Pages SSR entry through its own graph, or the Pages Router server entry).
  */
 export function importRebuiltServerEntry<T>(
   entryUrl: string,
@@ -180,10 +184,9 @@ export function importRebuiltServerEntry<T>(
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
   const roots = [...new Set(outputRoots.map(scopeHref))];
-  const previous = roots.flatMap((root) => {
-    const pending = outputRootImports.get(root);
-    return pending ? [pending] : [];
-  });
+  const previous = [...outputRootImports].flatMap(([other, pending]) =>
+    roots.some((root) => root.startsWith(other) || other.startsWith(root)) ? [pending] : [],
+  );
   const imported = Promise.allSettled(previous).then(() => {
     for (const root of outputRoots) {
       enableRebuildImportScope(root);

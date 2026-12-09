@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -7,6 +8,7 @@ import { promisify } from "node:util";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import {
   enableRebuildImportScope,
+  importRebuiltServerEntry,
   propagateRebuildQuery,
 } from "../packages/vinext/src/server/rebuild-import-scope.js";
 
@@ -114,6 +116,40 @@ describe("rebuild import scope", () => {
     expect(propagateRebuildQuery(outside, entry)).toBe(outside);
     // A rebuilt parent outside any registered output root.
     expect(propagateRebuildQuery(outside, `${outside}?vinext-rebuild=1-abc`)).toBe(outside);
+  });
+
+  it("does not evict a nested root's CommonJS while an outer rebuild is evaluating", async () => {
+    const outerDir = path.join(root, "overlap");
+    const innerDir = path.join(outerDir, "sub");
+    fs.mkdirSync(innerDir, { recursive: true });
+    const sharedPath = path.join(innerDir, "shared.cjs");
+    fs.writeFileSync(sharedPath, "module.exports = {};\n");
+    const req = createRequire(sharedPath);
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => (release = resolve));
+
+    const outer = importRebuiltServerEntry(
+      `${pathToFileURL(outerDir).href}/index.js?vinext-rebuild=1`,
+      [outerDir],
+      req.cache,
+      async () => {
+        const before = req(sharedPath);
+        await paused;
+        return before === req(sharedPath);
+      },
+    );
+    const inner = importRebuiltServerEntry(
+      `${pathToFileURL(innerDir).href}/index.js?vinext-rebuild=1`,
+      [innerDir],
+      req.cache,
+      async () => req(sharedPath),
+    );
+    // Let the inner import run if it does not wait for the outer one.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    release();
+
+    expect(await outer).toBe(true);
+    expect(await inner).not.toBeUndefined();
   });
 
   // Node's own ESM loader, which the Vitest module runner does not use. The
