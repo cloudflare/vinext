@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   MemoryCacheHandler,
   NoOpCacheHandler,
@@ -12,7 +12,7 @@ import {
   type IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache-handler.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
-import { cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -113,6 +113,75 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     expect(fresh === first || fresh === "value-2").toBe(true);
     expect(runs).toBe(2);
     expect(adapter.calls).toEqual([]);
+  });
+
+  // Next.js's default "use cache" handler treats an entry past its revalidate
+  // time as missing instead of serving it stale, but still serves an entry with
+  // a stale tag: https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/lib/cache-handlers/default.ts
+  describe("past its revalidate time", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const entry = (tags: string[] = []): IncrementalCacheValue => ({
+      kind: "FETCH",
+      data: { headers: {}, body: "cached", url: "" },
+      tags,
+      revalidate: 1,
+    });
+
+    it("is a miss in the default kind's handler", async () => {
+      const handler = getUseCacheHandler("");
+      await handler.set("past-revalidate", entry(), { revalidate: 1, expire: 60 });
+      expect((await handler.get("past-revalidate"))?.cacheState).toBeUndefined();
+
+      vi.setSystemTime(Date.now() + 1_500);
+      expect(await handler.get("past-revalidate")).toBeNull();
+    });
+
+    it("is still served stale when only a tag is stale", async () => {
+      const handler = getUseCacheHandler("");
+      await handler.set("stale-tag", entry(["stale-tag"]), { revalidate: 60, expire: 600 });
+      vi.setSystemTime(Date.now() + 10);
+      await handler.revalidateTag("stale-tag", { expire: 600 });
+      vi.setSystemTime(Date.now() + 10);
+      expect((await handler.get("stale-tag"))?.cacheState).toBe("stale");
+    });
+
+    it("keeps stale-while-revalidate in the shared memory handler without an adapter", async () => {
+      const memory = new MemoryCacheHandler();
+      setDataCacheHandler(memory);
+      expect(getUseCacheHandler("")).toBe(memory);
+      await memory.set("shared", entry(), { revalidate: 1, expire: 60 });
+      vi.setSystemTime(Date.now() + 1_500);
+      expect((await memory.get("shared"))?.cacheState).toBe("stale");
+    });
+
+    it('reruns a plain "use cache" function in a request that serves stale entries', async () => {
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 60 });
+        return `value-${++runs}`;
+      }, "test:default-kind-past-revalidate");
+      // A dynamic App render, which would serve a stale entry and regenerate it
+      // in the background.
+      const inDynamicRender = <T>(fn: () => Promise<T>) =>
+        runWithRequestContext(
+          createRequestContext({ unstableCacheRevalidation: "background" }),
+          fn,
+        );
+
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 1_500);
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(runs).toBe(2);
+      expect(adapter.calls).toEqual([]);
+    });
   });
 
   it("sizes the default kind's memory handler from cacheMaxMemorySize", async () => {

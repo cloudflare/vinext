@@ -227,6 +227,11 @@ export class MemoryCacheHandler implements CacheHandler {
   private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
   private currentMemoryCacheSize = 0;
+  /**
+   * Whether an entry past its time-based revalidate (or expire) is a miss
+   * instead of a stale hit. Tag-stale entries are still served stale.
+   */
+  protected readonly missOnTimeRevalidate: boolean = false;
 
   constructor(options?: number | MemoryCacheHandlerOptions) {
     this.maxMemoryCacheSize = resolveMemoryCacheMaxSize(options);
@@ -279,6 +284,19 @@ export class MemoryCacheHandler implements CacheHandler {
       hasStaleTag ||= this.isTagStale(tag, entry.lastModified);
     }
 
+    const requestedRevalidate = readPositiveNumberField(ctx, "revalidate");
+    const requestedRevalidateAt =
+      requestedRevalidate === undefined ? null : entry.lastModified + requestedRevalidate * 1000;
+    const isPastRevalidate =
+      (entry.revalidateAt !== null && now > entry.revalidateAt) ||
+      (requestedRevalidateAt !== null && now > requestedRevalidateAt) ||
+      (entry.expireAt !== null && now > entry.expireAt);
+    if (this.missOnTimeRevalidate && isPastRevalidate) {
+      // Not worth serving stale and warming in a store likely to evict it.
+      this.deleteEntry(key);
+      return null;
+    }
+
     this.touchEntry(key, entry);
 
     if (entry.expireAt !== null && now > entry.expireAt) {
@@ -290,9 +308,6 @@ export class MemoryCacheHandler implements CacheHandler {
       };
     }
 
-    const requestedRevalidate = readPositiveNumberField(ctx, "revalidate");
-    const requestedRevalidateAt =
-      requestedRevalidate === undefined ? null : entry.lastModified + requestedRevalidate * 1000;
     const isStale =
       hasStaleTag ||
       (entry.revalidateAt !== null && now > entry.revalidateAt) ||
@@ -492,8 +507,18 @@ function isIsolateLocalHandler(handler: CacheHandler): boolean {
   );
 }
 
+/**
+ * The default kind's own memory store, like Next.js's default "use cache"
+ * handler (server/lib/cache-handlers/default.ts): an entry past its revalidate
+ * time is a miss rather than served stale and regenerated in the background,
+ * while an entry with a stale tag is still served stale.
+ */
+class DefaultUseCacheMemoryHandler extends MemoryCacheHandler {
+  protected override readonly missOnTimeRevalidate = true;
+}
+
 function getDefaultKindMemoryHandler(): CacheHandler {
-  return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??= new MemoryCacheHandler(
+  return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??= new DefaultUseCacheMemoryHandler(
     globalSizes[DEFAULT_KIND_MAX_SIZE_KEY],
   ));
 }

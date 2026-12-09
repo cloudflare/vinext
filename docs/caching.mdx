@@ -564,7 +564,7 @@ The adapter changes where entries live and how they are served, but it should no
 
 As in Next.js, where `cacheHandlers.default` is in memory and `cacheHandlers.remote` is the shared handler, the directive's kind decides where its results go:
 
-- **`"use cache"`** (and `"use cache: default"`) keeps results in the memory of the isolate that ran it, up to `cacheMaxMemorySize` from `next.config` (50 MB by default; `0` turns it off). A configured data cache adapter is not read or written, so a call doesn't wait on a network round trip, but each isolate fills its own copy.
+- **`"use cache"`** (and `"use cache: default"`) keeps results in the memory of the isolate that ran it, up to `cacheMaxMemorySize` from `next.config` (50 MB by default; `0` turns it off). A configured data cache adapter is not read or written, so a call doesn't wait on a network round trip, but each isolate fills its own copy. With an adapter configured, an entry past its `cacheLife` revalidate time is run again before the response instead of being served stale, as Next.js's in-memory handler does; an entry whose tag `revalidateTag()` marked stale is still served stale while it refreshes.
 - **`"use cache: remote"`** stores results in the configured data cache adapter, such as the Workers Response Store or KV, shared by every isolate. Use it where the same results are read often across requests and isolates, so the lookup pays off. Without an adapter it uses the same in-memory store as `"use cache"`.
 - **`"use cache: private"`** is kept for the current request only.
 
