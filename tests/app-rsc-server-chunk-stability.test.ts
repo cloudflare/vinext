@@ -1,5 +1,8 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
+import nodeModule from "node:module";
 import path from "node:path";
+import { promisify } from "node:util";
 import { createBuilder, type PluginOption } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
@@ -8,6 +11,7 @@ import { createIsolatedFixture } from "./helpers.js";
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-stable-server-chunks");
 // app-basic links `vinext` itself, which the multi-stage entries import.
 const NODE_MODULES_DIR = path.resolve(import.meta.dirname, "./fixtures/app-basic/node_modules");
+const execFileAsync = promisify(execFile);
 
 // Content-hash tokens such as `-Bx3k_9aZ.js` in file names and import specifiers.
 const HASH_TOKEN = /-[A-Za-z0-9_-]{8}\.js\b/g;
@@ -160,9 +164,11 @@ describe("server chunk names across identical builds", () => {
 
   // prod-server imports a rebuilt entry with a cache-busting query, but the
   // entry's import of the fixed-name leaf module resolves to the instance the
-  // process loaded for the previous build. A Pages Router build is used: an
-  // App Router entry can't be evaluated twice in one process, since React
-  // allows one RSC renderer at a time.
+  // process loaded for the previous build. A Pages Router build is used: under
+  // the Vitest module runner only the entry is reloaded, and an App Router
+  // entry can't be evaluated twice next to the previous build's React, which
+  // allows one RSC renderer at a time. The next test covers App Router output
+  // in plain Node.
   it("serves the values of a Pages rebuild to the same output path in one process", async () => {
     const root = await isolatedFixture(
       (src) => path.relative(FIXTURE_SOURCE_DIR, src).split(path.sep)[0] !== "app",
@@ -196,4 +202,45 @@ describe("server chunk names across identical builds", () => {
     expect(leafBuildIds[0]).not.toBe(leafBuildIds[1]);
     expect(renderedBuildIds).toEqual(leafBuildIds);
   }, 300_000);
+
+  // A rebuilt App Router entry must get a module graph of its own: reusing the
+  // previous build's chunks pairs its React with a second RSC renderer (500),
+  // and the fixed-name SSR entry keeps the previous build's Pages build ID.
+  // Served by the built prod-server in plain Node, whose ESM cache and resolve
+  // hooks the Vitest module runner does not use. The fresh graph needs
+  // module.registerHooks (Node 22.15+).
+  it.skipIf(typeof nodeModule.registerHooks !== "function")(
+    "serves an App Router rebuild to the same output path in one Node process",
+    async () => {
+      const root = await isolatedFixture();
+      const buildIds: string[] = [];
+      const builds: string[] = [];
+      for (let build = 0; build < 2; build++) {
+        const values = (await buildOnce(root, false)).get("__vinext_build_values.js") ?? "";
+        buildIds.push(
+          JSON.parse(values.slice(values.indexOf("{"), values.lastIndexOf("}") + 1))
+            .__VINEXT_BUILD_ID,
+        );
+        const copy = path.join(root, `build-${build}`);
+        fs.renameSync(path.join(root, "dist"), copy);
+        builds.push(copy);
+      }
+      expect(buildIds[0]).not.toBe(buildIds[1]);
+
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          path.resolve(import.meta.dirname, "fixtures/serve-same-path-rebuilds.mjs"),
+          path.resolve(import.meta.dirname, "../packages/vinext/dist/server/prod-server.js"),
+          path.join(root, "dist"),
+          ...builds,
+        ],
+        { cwd: root, timeout: 120_000 },
+      );
+      expect(JSON.parse(stdout)).toEqual(
+        buildIds.map((pagesBuildId) => ({ appStatus: 200, pagesBuildId })),
+      );
+    },
+    300_000,
+  );
 });

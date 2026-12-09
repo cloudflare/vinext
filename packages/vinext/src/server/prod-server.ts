@@ -29,6 +29,7 @@ import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
+import { enableRebuildImportScope, REBUILD_IMPORT_PARAM } from "./rebuild-import-scope.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -180,16 +181,18 @@ function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: 
  * diverge between the two copies. See
  * https://github.com/cloudflare/vinext/issues/1923.
  *
- * A `?t=<mtime>` query string is appended only when the same path is
- * imported again after a rebuild (different mtime) — e.g. test suites that
- * rebuild a fixture to the same output path within one process — where the
- * bare URL's cache entry would return the stale previous build. Note this
- * rebuild branch trades the single-instance guarantee back: chunks that
- * import the entry by bare path still resolve to the FIRST build's cache
- * entry, so freshness and single-instance only hold together on the first
- * import of a path. Production processes import each entry path exactly
- * once and always get both. {@link importServerEntryModule} refreshes the
- * fixed-name per-build values module itself.
+ * A `?vinext-rebuild=<mtime>` query string is appended only when the same
+ * path is imported again after a rebuild (different mtime) — e.g. test suites
+ * that rebuild a fixture to the same output path within one process — where
+ * the bare URL's cache entry would return the stale previous build.
+ * {@link importServerEntryModule} then passes the query on to every module
+ * the entry loads from its output root (see enableRebuildImportScope), so
+ * the rebuilt entry, its chunks and the fixed-name SSR entry form a module
+ * graph of their own, and chunks importing the entry back resolve to the
+ * rebuilt instance. Production processes import each entry path exactly once
+ * and never take this branch. {@link importServerEntryModule} also refreshes
+ * the fixed-name per-build values module itself, for runtimes without
+ * `module.registerHooks`, where only the entry is reloaded.
  *
  * The entry is imported via its canonical real path: the bundler
  * canonicalizes module ids with fs.realpathSync.native, so chunks evaluate
@@ -217,9 +220,9 @@ export function resolveServerEntryImportUrl(
   }
   bare.buildValuesVersion ??= buildValuesVersion;
   if (bare.buildValuesVersion === buildValuesVersion || buildValuesVersion === undefined) {
-    return bare.mtime === mtime ? href : `${href}?t=${mtime}`;
+    return bare.mtime === mtime ? href : `${href}?${REBUILD_IMPORT_PARAM}=${mtime}`;
   }
-  return `${href}?t=${mtime}-${buildValuesVersion}`;
+  return `${href}?${REBUILD_IMPORT_PARAM}=${mtime}-${buildValuesVersion}`;
 }
 
 export function rememberCurrentServerEntryImportMtime(entryPath: string): void {
@@ -330,6 +333,10 @@ export async function importServerEntryModule(
   const entryRequire = createServerEntryRequire(entryPath);
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
+  if (entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
+    enableRebuildImportScope(outputRoot);
+    enableRebuildImportScope(path.dirname(entryPath));
+  }
   return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
 }
 

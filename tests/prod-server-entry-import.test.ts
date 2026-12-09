@@ -23,7 +23,7 @@ import {
  *
  * 2. Re-importing the same path after a rebuild (test suites rebuilding a
  *    fixture to the same output path within one process) must still load the
- *    fresh build, not Node's cached copy — the reason the `?t=` query
+ *    fresh build, not Node's cached copy — the reason the `?vinext-rebuild=` query
  *    existed in the first place.
  *
  * The URL choice is asserted via resolveServerEntryImportUrl: Node's
@@ -109,7 +109,7 @@ describe("server entry import URL resolution", () => {
     const rebuiltMtime = fs.statSync(entryPath).mtimeMs;
 
     const secondBuildUrl = resolveServerEntryImportUrl(entryPath);
-    expect(secondBuildUrl).toBe(`${firstBuildUrl}?t=${rebuiltMtime}`);
+    expect(secondBuildUrl).toBe(`${firstBuildUrl}?vinext-rebuild=${rebuiltMtime}`);
 
     // Importing again without another rebuild keeps the busted URL stable,
     // so the rebuilt module instance is reused rather than re-evaluated or
@@ -137,7 +137,7 @@ describe("server entry import URL resolution", () => {
     const bumped = new Date(Date.now() + 10_000);
     fs.utimesSync(entryPath, bumped, bumped);
 
-    expect(resolveServerEntryImportUrl(entryPath)).toContain("?t=");
+    expect(resolveServerEntryImportUrl(entryPath)).toContain("?vinext-rebuild=");
     rememberCurrentServerEntryImportMtime(entryPath);
     expect(resolveServerEntryImportUrl(entryPath)).toBe(firstBuildUrl);
   });

@@ -13,10 +13,11 @@
  *
  * The probe is only meaningful for a freshly built output path (the first
  * build a process imports). After a rebuild to the SAME output path, the
- * prod server intentionally cache-busts the entry while bare chunk imports
+ * prod server cache-busts the entry; in plain Node it passes the query on to
+ * the entry's chunks, but under the Vitest module runner bare chunk imports
  * still resolve to the first build (see resolveServerEntryImportUrl in
- * prod-server.ts), so this module would report `initializedBy: null` by
- * design. Tests using this probe must build into a fresh directory, as the
+ * prod-server.ts), so this module would report `initializedBy: null` there.
+ * Tests using this probe must build into a fresh directory, as the
  * entry-module-identity regression test does.
  */
 
