@@ -3266,6 +3266,34 @@ describe("createAppRscHandler", () => {
     expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
   });
 
+  it("renders an unmatched route's 404 outside the shared stage unless next.config can store it", async () => {
+    const dispatch = async (configHeaders: TestHandlerOptions["configHeaders"]) => {
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+        Promise.resolve(new Response("not found", { status: 404 })),
+      );
+      const handler = createHandler({
+        configHeaders,
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+      });
+      await handler(
+        new Request("https://example.test/docs/missing"),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+      expect(dispatchResponseStage.mock.calls[0]?.[1]).toMatchObject({ kind: "app-not-found" });
+      return dispatchResponseStage.mock.calls[0]?.[2]?.cache;
+    };
+
+    expect(await dispatch([])).toBe("bypass");
+    expect(
+      await dispatch([
+        { source: "/missing", headers: [{ key: "Cache-Control", value: "s-maxage=60" }] },
+      ]),
+    ).toBe("shared");
+  });
+
   it("transports matched config cache policy to a hybrid Pages response stage", async () => {
     useSplitPolicyAdapter();
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
@@ -3637,6 +3665,8 @@ describe("createAppRscHandler", () => {
       { kind: "hybrid-pages", noFallbackRoutes: [] },
       { kind: "app-not-found", noFallbackOwner: "/closed/:id" },
     ]);
+    // The page that rejected the path can store its 404.
+    expect(dispatchResponseStage.mock.calls[1]?.[2]).toEqual({ cache: "shared" });
     expect(notFoundOwners).toEqual([{ kind: "pages-page", pattern: "/closed/:id" }]);
   });
 
