@@ -29,6 +29,7 @@ import {
   expectRepeatedSlashRedirects,
   requestExternalRewriteHeaders,
   requestExternalRewriteWithConnectionTokens,
+  serverDefinesWithBuildValues,
   sourceVinextWorkerDeps,
   startFixtureServer,
 } from "./helpers.js";
@@ -6350,9 +6351,11 @@ describe("Plugin config", () => {
       // The compatibility ID and the per-build identity are server-only; the
       // browser bundle gets "".
       const readServerDefine = (vinextPlugins: any[], name: string) =>
-        vinextPlugins
-          .find((p) => p.name === "vinext:compiler-define-server")
-          .configEnvironment("rsc", {}, { command: "build" }).define[`process.env.${name}`];
+        serverDefinesWithBuildValues(vinextPlugins).configEnvironment!(
+          "rsc",
+          {},
+          { command: "build" },
+        )!.define![`process.env.${name}`];
       const readServerRscBuildIdentity = (vinextPlugins: any[]) =>
         readServerDefine(vinextPlugins, "__VINEXT_RSC_BUILD_IDENTITY");
       const result = await configPlugin.config(
@@ -6423,11 +6426,8 @@ describe("Plugin config", () => {
       );
 
       expect(
-        plugins
-          .find((p) => p.name === "vinext:compiler-define-server")
-          .configEnvironment("rsc", {}, { command: "build" }).define[
-          "process.env.__VINEXT_RSC_COMPATIBILITY_ID"
-        ],
+        serverDefinesWithBuildValues(plugins).configEnvironment!("rsc", {}, { command: "build" })!
+          .define!["process.env.__VINEXT_RSC_COMPATIBILITY_ID"],
       ).toBe(JSON.stringify("public-deployment-id"));
       expect(result.define["process.env.__VINEXT_RSC_COMPATIBILITY_ID"]).toBe('""');
     } finally {

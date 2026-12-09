@@ -455,8 +455,13 @@ export default { plugins: [vinext()] };
     expect(buildId).toMatch(/^[0-9a-f-]{36}$/);
     expect(fs.existsSync(path.join(root, "dist/client/_next/static", buildId))).toBe(true);
     const serverEntry = fs.readFileSync(path.join(root, "dist/server/entry.js"), "utf-8");
-    expect(serverEntry).toContain(buildId);
+    // The entry reads per-build values from one fixed-name module (#5140).
+    expect(serverEntry).not.toContain(buildId);
+    expect(serverEntry).toContain("./__vinext_build_values.js");
     expect(serverEntry).not.toContain("process.env.__VINEXT_REVALIDATE_SECRET");
+    expect(
+      fs.readFileSync(path.join(root, "dist/server/__vinext_build_values.js"), "utf-8"),
+    ).toContain(buildId);
   }, 120_000);
 
   it("lets following config hooks customize the plain Pages SSR environment", () => {

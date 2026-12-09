@@ -7,13 +7,16 @@
  *
  * Previously housed in server/app-dev-server.ts.
  */
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { buildAppRscManifestCode } from "./app-rsc-manifest.js";
 import { resolveEntryPath } from "./runtime-entry-module.js";
 import { collectConfigSources, precompiledConfigSourcesCode } from "../config/config-source.js";
 import { toSlash } from "pathslash";
 import { classifyAppPageRouteStaticEligibility } from "../build/app-page-static-eligibility.js";
+import {
+  DRAFT_MODE_SECRET_REFERENCE,
+  PRERENDER_SECRET_REFERENCE,
+} from "../build/build-values-module.js";
 import { extractExportConstString, getAppRouteRenderEntryPath } from "../build/report.js";
 import type {
   NextHeader,
@@ -301,10 +304,6 @@ type AppRouterConfig = {
   hasPagesDir?: boolean;
   /** Exact public/ file routes, using normalized leading-slash pathnames. */
   publicFiles?: string[];
-  /** Server-only token used to validate the draft-mode bypass cookie. */
-  draftModeSecret?: string;
-  /** Server-only token used to authorize build-time prerender endpoints. */
-  prerenderSecret?: string;
   /** next.config `skipProxyUrlNormalize`. */
   skipProxyUrlNormalize?: boolean;
   /** next.config `skipTrailingSlashRedirect`. */
@@ -696,8 +695,8 @@ ${
 
 const __basePath = ${JSON.stringify(bp)};
 const __trailingSlash = ${JSON.stringify(ts)};
-const __draftModeSecret = ${JSON.stringify(config?.draftModeSecret ?? "")};
-export const __prerenderSecret = ${JSON.stringify(config?.prerenderSecret ?? "")};
+const __draftModeSecret = ${DRAFT_MODE_SECRET_REFERENCE} ?? "";
+export const __prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? "";
 export const __assetPrefix = ${JSON.stringify(config?.assetPrefix ?? "")};
 export const __crossOrigin = ${JSON.stringify(config?.crossOrigin ?? "")};
 export { __basePath };
@@ -953,8 +952,6 @@ export function generateRscEntry(
   const i18nConfig = config?.i18n ?? null;
   const hasPagesDir = config?.hasPagesDir ?? false;
   const publicFiles = config?.publicFiles ?? [];
-  const draftModeSecret = config?.draftModeSecret ?? randomUUID();
-  const prerenderSecret = config?.prerenderSecret ?? randomUUID();
   const imageAllowedWidths = [
     ...(config?.imageConfig?.deviceSizes ?? DEFAULT_DEVICE_SIZES),
     ...(config?.imageConfig?.imageSizes ?? DEFAULT_IMAGE_SIZES),
@@ -1367,7 +1364,7 @@ import {
 } from ${JSON.stringify(pregeneratedConcretePathsPath)};
 import "virtual:vinext-pregenerated-concrete-paths";
 
-const __draftModeSecret = ${JSON.stringify(draftModeSecret)};
+const __draftModeSecret = ${DRAFT_MODE_SECRET_REFERENCE} ?? "";
 
 __initPregeneratedPathsFromGlobals();
 
@@ -1570,7 +1567,7 @@ ${metaRouteEntries.join(",\n")}
 export const __basePath = ${JSON.stringify(bp)};
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
-export const __prerenderSecret = ${JSON.stringify(prerenderSecret)};
+export const __prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? "";
 
 // Hoisted alongside __basePath so __fallbackRenderer / buildPageElements can
 // thread the configured trailingSlash flag through canonical URL rendering.

@@ -160,6 +160,34 @@ describe("server entry import URL resolution", () => {
     expect(chunk.state.ready).toBe(true);
   });
 
+  it("refreshes the output root's build values for a rebuilt nested entry", async () => {
+    const dir = makeTmpDir();
+    const fixtureDir = path.resolve(import.meta.dirname, "fixtures/prod-server-nested-entry");
+    fs.cpSync(fixtureDir, dir, { recursive: true });
+    const serverDir = path.join(dir, "server");
+    const entryPath = path.join(serverDir, "entries", "index.js");
+    const leafPath = path.join(serverDir, "__vinext_build_values.js");
+    const buildTime = new Date("2026-01-01T00:00:00Z");
+    fs.utimesSync(leafPath, buildTime, buildTime);
+
+    expect((await importServerEntryModule(entryPath, serverDir)).readBuildId()).toBe("first");
+
+    // Rebuild to the same path: only the fixed-name leaf's contents change.
+    // The entry keeps its bytes and mtime, and the leaf keeps its mtime too.
+    fs.copyFileSync(path.join(dir, "rebuild", "__vinext_build_values.js"), leafPath);
+    fs.utimesSync(leafPath, buildTime, buildTime);
+
+    // Concurrent imports after the rebuild all wait for the refresh.
+    const builds = await Promise.all(
+      [0, 1].map(() =>
+        importServerEntryModule(entryPath, serverDir).then((entry) => entry.readBuildId()),
+      ),
+    );
+    expect(builds).toEqual(["second", "second"]);
+    // The entry is evaluated again, so its top-level reads see the new values.
+    expect((await importServerEntryModule(entryPath, serverDir)).buildId).toBe("second");
+  });
+
   it("rebinds require relative to each ESM server entry", async () => {
     function writeEntry(value: string): string {
       const dir = makeTmpDir();

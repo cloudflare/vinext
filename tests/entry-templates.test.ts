@@ -4080,7 +4080,9 @@ describe("Pages Router entry template", () => {
         ["/public.txt"],
       );
 
-      expect(code).toContain('export const buildId = "split-build"');
+      // The build ID comes from the server define, never a literal (#5140).
+      expect(code).toContain("export const buildId = process.env.__VINEXT_BUILD_ID ?? null");
+      expect(code).not.toContain('"split-build"');
       expect(code).toContain("export const hasRequestAwareDocument = true");
       expect(code).toContain('dataKind: "static"');
       expect(code).toContain('pattern: "/api/hello"');

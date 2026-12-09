@@ -660,6 +660,14 @@ import { findMetadataImageProcessingError } from "./server/metadata-route-build-
 import { createPureCssChunkPreloadsPlugin } from "./plugins/pure-css-chunk-preloads.js";
 import { isReactServerEnvironment, isServerEnvironment } from "./plugins/environment.js";
 import {
+  BUILD_VALUES_MODULE,
+  buildValuesModuleSource,
+  createBuildValueDefines,
+  DRAFT_MODE_SECRET_REFERENCE,
+  importBuildValues,
+  PRERENDER_SECRET_REFERENCE,
+} from "./build/build-values-module.js";
+import {
   claimViteCliBuildInvocation,
   getViteCliCommand,
   getViteCliInvocation,
@@ -2972,6 +2980,34 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // Authenticates the middleware context hybrid dev forwards to the App Router.
   const devForwardedMiddlewareContextKey = randomBytes(32).toString("hex");
   let previewBuildCredentials: PreviewBuildCredentials | undefined;
+  // Server environments whose rendered chunks import the build values leaf
+  // module, so generateBundle emits it there.
+  const environmentsImportingBuildValues = new WeakSet<object>();
+  // Server values that differ on every build. Builds read them from one leaf
+  // module (see build/build-values-module.ts) so they rename no other chunk.
+  const getPerBuildServerValues = (): Record<string, string> => {
+    const values: Record<string, string> = {};
+    // On-demand ISR revalidation secret — baked SERVER-ONLY (never reaches the
+    // browser bundle) so every server bundle, and therefore every Workers
+    // isolate, shares the exact same value. This makes `res.revalidate()`'s
+    // cross-isolate loopback authenticate correctly where a per-process
+    // random secret would mismatch. Generated once by the top-level build
+    // lifecycle and read at runtime by `getRevalidateSecret()` in
+    // `server/isr-cache.ts`. Dev and programmatic builds use the
+    // process-shared runtime fallback.
+    if (revalidateSecret) values.__VINEXT_REVALIDATE_SECRET = revalidateSecret;
+    values.__VINEXT_BUILD_ID = nextConfig.buildId;
+    if (rscCompatibilityId) values.__VINEXT_RSC_COMPATIBILITY_ID = rscCompatibilityId;
+    if (rscBuildIdentity) values.__VINEXT_RSC_BUILD_IDENTITY = rscBuildIdentity;
+    values.__VINEXT_DRAFT_MODE_SECRET = draftModeSecret;
+    values.__VINEXT_PRERENDER_SECRET = prerenderSecret;
+    if (previewBuildCredentials) {
+      values.__VINEXT_PREVIEW_MODE_ID = previewBuildCredentials.id;
+      values.__VINEXT_PREVIEW_MODE_SIGNING_KEY = previewBuildCredentials.signingKey;
+      values.__VINEXT_PREVIEW_MODE_ENCRYPTION_KEY = previewBuildCredentials.encryptionKey;
+    }
+    return values;
+  };
   // Per-plugin-instance binding of the Sass-aware CSS Modules Loader. The
   // `config` hook injects `Loader` as `css.modules.Loader` and
   // `configResolved` binds the resolved config, so multiple Vite builds in
@@ -3190,7 +3226,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       {
         devFontOwners: isServeCommand,
         nodeOpenTelemetryLoader: registerNodeOpenTelemetryLoader,
-        prerenderSecret,
       },
     );
   }
@@ -3207,7 +3242,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       middlewarePath,
       instrumentationPath,
       publicFiles,
-      prerenderSecret,
     );
   }
 
@@ -3218,7 +3252,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       fileMatcher,
       middlewarePath,
       instrumentationPath,
-      prerenderSecret,
       isServeCommand,
     );
   }
@@ -5237,8 +5270,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // throw, instead of silently overwriting. Mirrors the check in
         // packages/next/src/build/define-env.ts.
         // See: https://nextjs.org/docs/app/api-reference/config/next-config-js/compiler#define
+        // Server-only internal defines that have no client placeholder above.
+        const serverOnlyDefines = new Set([
+          DRAFT_MODE_SECRET_REFERENCE,
+          PRERENDER_SECRET_REFERENCE,
+        ]);
         for (const [key, value] of Object.entries(nextConfig.compilerDefine)) {
-          if (key in defines || key === "process.browser") {
+          if (key in defines || serverOnlyDefines.has(key) || key === "process.browser") {
             throw new Error(
               `The \`compiler.define\` option is configured to replace the \`${key}\` variable. ` +
                 `This variable is either part of a built-in or is already configured.`,
@@ -5253,7 +5291,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // mode predictable: misconfigured projects fail at config resolution
         // instead of producing subtly wrong output.
         for (const key of Object.keys(nextConfig.compilerDefineServer)) {
-          if (key in defines || key === "process.browser") {
+          if (key in defines || serverOnlyDefines.has(key) || key === "process.browser") {
             throw new Error(
               `The \`compiler.defineServer\` option is configured to replace the \`${key}\` variable. ` +
                 `This variable is either part of a built-in or is already configured.`,
@@ -7744,13 +7782,6 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 globalNotFoundPath,
                 appNotFoundPath,
                 appLayoutPath,
-                // Secrets reach only the server copy of the entry: in dev the
-                // client environment serves its own copy to the browser
-                // (`/@id/virtual:vinext-rsc-entry`).
-                draftModeSecret:
-                  this.environment.config.consumer === "server" ? draftModeSecret : undefined,
-                prerenderSecret:
-                  this.environment.config.consumer === "server" ? prerenderSecret : undefined,
                 // Dev-only, and never emitted into a client-environment copy.
                 devForwardedMiddlewareContextKey:
                   isServeCommand && this.environment.config.consumer === "server"
@@ -8582,6 +8613,28 @@ export const loadServerActionClient = ${
               "delete globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS;\ndelete globalThis.__VINEXT_PRERENDERED_APP_ROUTES;\n",
           });
         }
+      },
+    },
+    {
+      name: "vinext:build-values-module",
+      apply: "build",
+
+      renderChunk(code, chunk) {
+        if (!this.environment || !isServerEnvironment(this.environment)) return null;
+        const result = importBuildValues(code, chunk.fileName);
+        if (result) environmentsImportingBuildValues.add(this.environment);
+        return result;
+      },
+
+      generateBundle() {
+        if (!this.environment || !environmentsImportingBuildValues.delete(this.environment)) {
+          return;
+        }
+        this.emitFile({
+          type: "asset",
+          fileName: BUILD_VALUES_MODULE,
+          source: buildValuesModuleSource(getPerBuildServerValues()),
+        });
       },
     },
     {
@@ -11247,7 +11300,7 @@ export const loadServerActionClient = ${
     // serialized define environments, never to `client`.
     {
       name: "vinext:compiler-define-server",
-      configEnvironment(name, config) {
+      configEnvironment(name, config, env) {
         if (name === "client" || config.consumer === "client") return null;
 
         const serverDefines: Record<string, string> = { ...nextConfig.compilerDefineServer };
@@ -11278,37 +11331,15 @@ export const loadServerActionClient = ${
         // server-global accessor instead of baking one phase into the bundle.
         serverDefines["process.env.NEXT_PHASE"] = "globalThis.__VINEXT_NEXT_PHASE";
 
-        // On-demand ISR revalidation secret — baked SERVER-ONLY (the `client`
-        // early-return above guarantees it never reaches the browser bundle) so
-        // every server bundle, and therefore every Workers isolate, shares the
-        // exact same value. This makes `res.revalidate()`'s cross-isolate
-        // loopback authenticate correctly where a per-process random secret would
-        // mismatch. Generated once by the top-level build lifecycle and read at
-        // runtime by `getRevalidateSecret()` in `server/isr-cache.ts`. Dev and
-        // programmatic builds use the process-shared runtime fallback.
-        if (revalidateSecret) {
-          serverDefines["process.env.__VINEXT_REVALIDATE_SECRET"] =
-            JSON.stringify(revalidateSecret);
-        }
-        serverDefines["process.env.__VINEXT_BUILD_ID"] = JSON.stringify(nextConfig.buildId);
-        if (rscCompatibilityId) {
-          serverDefines["process.env.__VINEXT_RSC_COMPATIBILITY_ID"] =
-            JSON.stringify(rscCompatibilityId);
-        }
-        if (rscBuildIdentity) {
-          serverDefines["process.env.__VINEXT_RSC_BUILD_IDENTITY"] =
-            JSON.stringify(rscBuildIdentity);
-        }
-        if (previewBuildCredentials) {
-          serverDefines["process.env.__VINEXT_PREVIEW_MODE_ID"] = JSON.stringify(
-            previewBuildCredentials.id,
-          );
-          serverDefines["process.env.__VINEXT_PREVIEW_MODE_SIGNING_KEY"] = JSON.stringify(
-            previewBuildCredentials.signingKey,
-          );
-          serverDefines["process.env.__VINEXT_PREVIEW_MODE_ENCRYPTION_KEY"] = JSON.stringify(
-            previewBuildCredentials.encryptionKey,
-          );
+        // Per-build values. Builds point each define at the fixed-name leaf
+        // module `vinext:build-values-module` emits; dev inlines them.
+        const buildValues = getPerBuildServerValues();
+        if (env.command === "build" && !env.isPreview) {
+          Object.assign(serverDefines, createBuildValueDefines(buildValues));
+        } else {
+          for (const [key, value] of Object.entries(buildValues)) {
+            serverDefines[`process.env.${key}`] = JSON.stringify(value);
+          }
         }
 
         return { define: serverDefines };

@@ -461,7 +461,7 @@ export function getInitDependencyGroups(
   hasMDX = false,
 ): InitDependencyGroups {
   const dependencies = ["vinext"];
-  const devDependencies = ["vite", "@vitejs/plugin-react"];
+  const devDependencies = ["vite@^8", "@vitejs/plugin-react"];
   if (isAppRouter) {
     dependencies.push("react-server-dom-webpack");
     devDependencies.push("@vitejs/plugin-rsc");
@@ -475,8 +475,7 @@ export function getInitDependencyGroups(
       dependencies.push("@cloudflare/workers-response-store");
     }
     if (!cloudflare?.legacyWrangler) {
-      devDependencies[0] = "vite@8.3.0";
-      devDependencies.push("@cloudflare/vite-plugin@^2.0.0", "cf@latest");
+      devDependencies.push("@cloudflare/vite-plugin@^2", "cf@latest");
     } else {
       devDependencies.push("@cloudflare/vite-plugin@1", "wrangler");
     }
@@ -512,10 +511,36 @@ export function isDepInstalled(root: string, dep: string): boolean {
       ...pkg.peerDependencies,
     };
     const { name, version, hasExplicitVersion } = parseDependencySpecifier(dep);
-    return name in allDeps && (!hasExplicitVersion || allDeps[name] === version);
+    if (!(name in allDeps)) return false;
+    if (!hasExplicitVersion || allDeps[name] === version) return true;
+    return satisfiesCaretMajor(allDeps[name], version);
   } catch {
     return false;
   }
+}
+
+const CARET_MAJOR_RE = /^\^(\d+)$/;
+// `catalog:`, `workspace:`, `npm:` aliases, `file:`, `git+https:` and so on.
+const PROTOCOL_SPEC_RE = /^[a-z][a-z0-9+.-]*:/i;
+// One stable version or range that stays within a single major: `^8.4.0`,
+// `~8.3.2`, `8.3.0`, `8.x`. No `>=`, prereleases or comparator sets.
+const STABLE_MAJOR_RANGE_RE = /^(?:\^|~|=)?v?(\d+)(?:\.(?:\d+|x|\*)){0,2}$/;
+
+/**
+ * Whether a declared spec meets a caret-major request like `vite@^8`, so a
+ * project on `^8.4.0` keeps its spec while one on `^7.0.0` is upgraded.
+ * Protocol and alias specs are the project's own choice and count as met.
+ * Any other spec this can't confirm stays within the major (`>=8.1`, `<8`,
+ * `>=7 <8`, `||` ranges, prereleases such as `2.0.0-rc.9`, dist-tags) is
+ * upgraded.
+ */
+function satisfiesCaretMajor(declared: unknown, requested: string): boolean {
+  const required = CARET_MAJOR_RE.exec(requested);
+  if (!required || typeof declared !== "string") return false;
+  const spec = declared.trim();
+  if (PROTOCOL_SPEC_RE.test(spec)) return true;
+  const match = STABLE_MAJOR_RANGE_RE.exec(spec);
+  return match !== null && Number(match[1]) === Number(required[1]);
 }
 
 function parseDependencySpecifier(specifier: string): {

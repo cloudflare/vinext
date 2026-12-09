@@ -547,7 +547,7 @@ describe("getInitDeps", () => {
   it("returns vinext + vite + @vitejs/plugin-react + App Router deps for App Router", () => {
     const deps = getInitDeps(true, "cloudflare");
     expect(deps).toContain("vinext");
-    expect(deps).toContain("vite@8.3.0");
+    expect(deps).toContain("vite@^8");
     expect(deps).toContain("@vitejs/plugin-react");
     expect(deps).toContain("@vitejs/plugin-rsc");
     expect(deps).toContain("react-server-dom-webpack");
@@ -556,7 +556,7 @@ describe("getInitDeps", () => {
   it("returns vinext + vite + @vitejs/plugin-react for Pages Router", () => {
     const deps = getInitDeps(false, "cloudflare");
     expect(deps).toContain("vinext");
-    expect(deps).toContain("vite@8.3.0");
+    expect(deps).toContain("vite@^8");
     expect(deps).toContain("@vitejs/plugin-react");
     expect(deps).not.toContain("@vitejs/plugin-rsc");
     expect(deps).not.toContain("react-server-dom-webpack");
@@ -564,7 +564,7 @@ describe("getInitDeps", () => {
 
   it("adds Cloudflare deployment dependencies for the Cloudflare platform", () => {
     const deps = getInitDeps(true, "cloudflare");
-    expect(deps).toContain("@cloudflare/vite-plugin@^2.0.0");
+    expect(deps).toContain("@cloudflare/vite-plugin@^2");
     expect(deps).toContain("cf@latest");
     expect(deps).not.toContain("wrangler");
     expect(deps).toContain("@vinext/cloudflare");
@@ -732,6 +732,49 @@ describe("isDepInstalled", () => {
   it("returns false when no package.json", () => {
     expect(isDepInstalled(tmpDir, "vite")).toBe(false);
   });
+
+  it.each(["^8.4.0", "~8.3.2", "8.3.0", "8.x", "8"])(
+    "treats declared vite %s as meeting vite@^8",
+    (declared) => {
+      setupProject(tmpDir, { router: "app", extraPkg: { devDependencies: { vite: declared } } });
+      expect(isDepInstalled(tmpDir, "vite@^8")).toBe(true);
+    },
+  );
+
+  it.each([
+    "^7.0.0",
+    "7.3.1",
+    "^9.0.0",
+    ">=8.1",
+    "<8",
+    "<=7.3.1",
+    ">=7 <8",
+    "^7 || ^8",
+    "8.0.0-beta.1",
+    "latest",
+  ])("upgrades declared vite %s for vite@^8", (declared) => {
+    setupProject(tmpDir, { router: "app", extraPkg: { devDependencies: { vite: declared } } });
+    expect(isDepInstalled(tmpDir, "vite@^8")).toBe(false);
+  });
+
+  it.each(["catalog:", "workspace:*", "npm:@voidzero-dev/vite-plus-core@latest"])(
+    "keeps a declared vite protocol spec (%s)",
+    (declared) => {
+      setupProject(tmpDir, { router: "app", extraPkg: { devDependencies: { vite: declared } } });
+      expect(isDepInstalled(tmpDir, "vite@^8")).toBe(true);
+    },
+  );
+
+  it.each(["2.0.0-rc.9", "^2.0.0-rc.0"])(
+    "upgrades a declared @cloudflare/vite-plugin prerelease %s for ^2",
+    (declared) => {
+      setupProject(tmpDir, {
+        router: "app",
+        extraPkg: { devDependencies: { "@cloudflare/vite-plugin": declared } },
+      });
+      expect(isDepInstalled(tmpDir, "@cloudflare/vite-plugin@^2")).toBe(false);
+    },
+  );
 });
 
 // ─── Integration: init() ─────────────────────────────────────────────────────
@@ -1487,8 +1530,8 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
         scripts: Record<string, string>;
       };
       expect(pkg.devDependencies.cf).toBe("latest");
-      expect(pkg.devDependencies["@cloudflare/vite-plugin"]).toBe("^2.0.0");
-      expect(pkg.devDependencies.vite).toBe("8.3.0");
+      expect(pkg.devDependencies["@cloudflare/vite-plugin"]).toBe("^2");
+      expect(pkg.devDependencies.vite).toBe("^8");
       expect(pkg.devDependencies.wrangler).toBeUndefined();
       expect(pkg.scripts["build:vinext"]).toBe("vite build");
       expect(pkg.scripts["deploy:vinext"]).toBe("vinext-cloudflare deploy");
@@ -2510,7 +2553,7 @@ describe("init — dependency installation", () => {
       },
     });
     const install = execCalls.find(({ cmd }) => cmd.includes("@cloudflare/vite-plugin@"));
-    expect(install?.cmd).toContain('"@cloudflare/vite-plugin@^2.0.0"');
+    expect(install?.cmd).toContain('"@cloudflare/vite-plugin@^2"');
     expect(install?.cmd).toContain('"cf@latest"');
   });
 
@@ -2521,11 +2564,11 @@ describe("init — dependency installation", () => {
 
     expect(output).toContain("  Installing dependencies:\n    - vinext\n    - @vinext/cloudflare");
     expect(output).toContain(
-      "  Installing devDependencies:\n    - vite\n    - @vitejs/plugin-react",
+      "  Installing devDependencies:\n    - vite@^8\n    - @vitejs/plugin-react",
     );
     expect(output).toContain("    ✓ Added dependencies to dependencies:\n      - vinext");
     expect(output).toContain(
-      "    ✓ Added dependencies to devDependencies:\n      - vite\n      - @vitejs/plugin-react",
+      "    ✓ Added dependencies to devDependencies:\n      - vite@^8\n      - @vitejs/plugin-react",
     );
     expect(output).not.toContain("Installing vinext, vite");
   });
@@ -2847,7 +2890,7 @@ describe("init — dependency installation", () => {
     const { result } = await runInit(tmpDir);
 
     expect(result.installedDeps).toContain("vinext");
-    expect(result.installedDeps).toContain("vite");
+    expect(result.installedDeps).toContain("vite@^8");
   });
 
   it("detects missing @vitejs/plugin-rsc for App Router", async () => {
@@ -2998,7 +3041,7 @@ describe("init — dependency installation", () => {
 
     const upgradeCall = execCalls.find((c) => c.cmd.includes('"@types/node@^22.12.0"'));
     expect(upgradeCall?.cmd).toContain("-D");
-    const viteCall = execCalls.find((c) => c.cmd.includes('"vite"'));
+    const viteCall = execCalls.find((c) => c.cmd.includes('"vite@^8"'));
     expect(execCalls.indexOf(upgradeCall!)).toBeLessThan(execCalls.indexOf(viteCall!));
     expect(output).toContain("  Upgrading devDependencies:\n    - @types/node@^22.12.0");
   });
@@ -3215,12 +3258,23 @@ describe("init — dependency installation", () => {
       "@vinext/cloudflare": "latest",
     });
     expect(pkg.devDependencies).toMatchObject({
-      vite: "latest",
+      vite: "^8",
       "@vitejs/plugin-react": "latest",
       "@vitejs/plugin-rsc": "latest",
       "@cloudflare/vite-plugin": "1",
       wrangler: "latest",
     });
+  });
+
+  // vinext requires Vite 8 (`assertSupportedViteVersion`, peer `^8.0.0`).
+  it.each([
+    ["^7.0.0", "^8"],
+    ["^8.4.0", "^8.4.0"],
+  ])("writes declared vite %s as %s without installing", async (declared, expected) => {
+    setupProject(tmpDir, { router: "app", extraPkg: { devDependencies: { vite: declared } } });
+    await runInit(tmpDir, { install: false });
+    const pkg = readPkg(tmpDir) as { devDependencies?: Record<string, string> };
+    expect(pkg.devDependencies?.vite).toBe(expected);
   });
 
   it("updates declared React pins before adding RSC without installing", async () => {
@@ -3496,7 +3550,7 @@ describe("init — guard rails", () => {
     const { result } = await runInit(tmpDir, { platform: "node" });
 
     // Dependencies should still be installed
-    expect(result.installedDeps).toContain("vite");
+    expect(result.installedDeps).toContain("vite@^8");
     // ESM migration should still happen
     expect(result.addedTypeModule).toBe(true);
     // Scripts should still be added

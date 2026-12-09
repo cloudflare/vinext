@@ -15,6 +15,7 @@ import { type ResolvedNextConfig } from "../config/next-config.js";
 import { collectConfigSources, precompiledConfigSourcesCode } from "../config/config-source.js";
 import { isProxyFile } from "../server/middleware.js";
 import { findRouteFileWithExts } from "./pages-entry-helpers.js";
+import { BUILD_ID_REFERENCE, PRERENDER_SECRET_REFERENCE } from "../build/build-values-module.js";
 import { hasExportedName } from "../build/report.js";
 import { STYLED_JSX_RUNTIME_ID } from "../plugins/styled-jsx.js";
 import {
@@ -111,7 +112,6 @@ type GeneratePagesServerEntryOptions = {
   devFontOwners?: boolean;
   includeMiddlewareRuntime?: boolean;
   nodeOpenTelemetryLoader?: boolean;
-  prerenderSecret?: string;
 };
 
 /**
@@ -125,7 +125,6 @@ export async function generatePagesRequestEntry(
   middlewarePath: string | null,
   instrumentationPath: string | null,
   publicFiles: string[] = [],
-  prerenderSecret?: string,
 ): Promise<string> {
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
@@ -251,8 +250,8 @@ ${instrumentationInitCode}
 ${middlewareImportCode}
 
 export const authorizeOnDemandRevalidate = __isOnDemandRevalidateRequest;
-export const buildId = ${JSON.stringify(nextConfig?.buildId ?? null)};
-export const prerenderSecret = ${JSON.stringify(prerenderSecret ?? null)};
+export const buildId = ${BUILD_ID_REFERENCE} ?? null;
+export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
 const i18nConfig = ${i18nConfigJson};
 export const hasMiddleware = ${JSON.stringify(Boolean(middlewarePath))};
 export const hasRequestAwareDocument = ${JSON.stringify(hasRequestAwareDocument)};
@@ -331,7 +330,6 @@ export function generatePagesResponseEntry(
   fileMatcher: ReturnType<typeof createValidFileMatcher>,
   middlewarePath: string | null,
   instrumentationPath: string | null,
-  prerenderSecret?: string,
   devFontOwners = false,
 ): Promise<string> {
   return generateServerEntry(
@@ -344,7 +342,6 @@ export function generatePagesResponseEntry(
     {
       devFontOwners,
       includeMiddlewareRuntime: false,
-      prerenderSecret,
     },
   );
 }
@@ -360,7 +357,6 @@ export async function generateServerEntry(
 ): Promise<string> {
   const includeMiddlewareRuntime = options.includeMiddlewareRuntime !== false;
   const devFontOwners = options.devFontOwners === true;
-  const prerenderSecret = options.prerenderSecret;
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
   const apiRoutes = await apiRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
 
@@ -440,9 +436,6 @@ export async function generateServerEntry(
         domains: nextConfig.i18n.domains,
       })
     : "null";
-
-  // Embed the resolved build ID at build time
-  const buildIdJson = JSON.stringify(nextConfig?.buildId ?? null);
 
   // Serialize the full resolved config for the production server.
   // This embeds redirects, rewrites, headers, basePath, trailingSlash
@@ -653,13 +646,13 @@ export const authorizeOnDemandRevalidate = __isOnDemandRevalidateRequest;
 // i18n config (embedded at build time)
 const i18nConfig = ${i18nConfigJson};
 
-// Build ID (embedded at build time). Exported so the production server can
-// match _next/data requests against the embedded buildId without needing
-// to load next.config.js at runtime.
-export const buildId = ${buildIdJson};
+// Build ID (read from the build's server define). Exported so the production
+// server can match _next/data requests against the embedded buildId without
+// needing to load next.config.js at runtime.
+export const buildId = ${BUILD_ID_REFERENCE} ?? null;
 // Per-build capability used by Worker entries to authorize remote path
 // discovery. It is never included in responses or exposed to user modules.
-export const prerenderSecret = ${JSON.stringify(prerenderSecret ?? null)};
+export const prerenderSecret = ${PRERENDER_SECRET_REFERENCE} ?? null;
 // The Worker request stage strips basePath before calling this, so the data
 // path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
 // is the page path "/docs/_next/data/...", not a data request.
