@@ -1933,6 +1933,8 @@ describe("app route handler shared cacheability record", () => {
     pathname?: string;
     readsRequest: boolean;
     routePattern: string;
+    /** The key the response stage passes; `null` for none, as for a regeneration. */
+    sharedCacheabilityKey?: string | null;
     special?: "notFound" | "permanentRedirect";
   }): Promise<Response> {
     const dynamicUsage = createDynamicUsageState();
@@ -1986,10 +1988,17 @@ describe("app route handler shared cacheability record", () => {
       setHeadersAccessPhase() {
         return "render";
       },
+      sharedCacheabilityKey:
+        options.sharedCacheabilityKey === null
+          ? undefined
+          : (options.sharedCacheabilityKey ?? keyFor(options.method ?? "GET", pathname)),
     });
   }
+  // The response stage keys a dispatch by its shared identity; any string
+  // stands in for it here.
+  const keyFor = (method: string, pathname: string) => `${method} ${pathname}`;
 
-  // Only vinext's own never-cache answer marks a request. A handler's own
+  // Only vinext's own never-cache answer marks a dispatch. A handler's own
   // policy, even `private` or `no-store`, can still be stored: its
   // `Cache-Control` is the browser's, and a provider header or the route's
   // revalidate config may admit the response.
@@ -2042,9 +2051,9 @@ describe("app route handler shared cacheability record", () => {
     async ({ name, dynamic, readsRequest, cacheControl, sharedUncacheable }) => {
       const routePattern = `/api/shared-record/${name.replaceAll(" ", "-")}`;
       await execute({ cacheControl, dynamic, readsRequest, routePattern });
-      expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(sharedUncacheable);
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
       // A bypassed request records what a shared one would have.
-      recordAppRouteSharedCacheability("GET", routePattern, !sharedUncacheable);
+      recordAppRouteSharedCacheability(keyFor("GET", routePattern), !sharedUncacheable);
       await execute({
         bypassSharedCache: true,
         cacheControl,
@@ -2052,8 +2061,8 @@ describe("app route handler shared cacheability record", () => {
         readsRequest,
         routePattern,
       });
-      expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(sharedUncacheable);
-      recordAppRouteSharedCacheability("GET", routePattern, true);
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
+      recordAppRouteSharedCacheability(keyFor("GET", routePattern), true);
     },
   );
 
@@ -2061,36 +2070,31 @@ describe("app route handler shared cacheability record", () => {
     const routePattern = "/api/shared-record/request-dependent-policy";
     const response = await execute({ readsRequest: true, routePattern });
     expect(response.headers.get("cache-control")).toMatch(/no-store/);
-    expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(true);
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
     // Its policy depends on the request: this time it allows a shared cache.
     await execute({ cacheControl: "public, s-maxage=60", readsRequest: true, routePattern });
-    expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(false);
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
   });
 
-  it("records each pathname of a pattern on its own", async () => {
-    // A shared Route Handler entry is keyed by its pathname, so a dynamic
-    // answer for one param never sends a sibling around its stored entry.
-    const routePattern = "/api/shared-record/[mode]";
-    await execute({ pathname: "/api/shared-record/private", readsRequest: true, routePattern });
-    await execute({ pathname: "/api/shared-record/public", readsRequest: false, routePattern });
-    expect(isKnownSharedUncacheableAppRoute("GET", "/api/shared-record/private")).toBe(true);
-    expect(isKnownSharedUncacheableAppRoute("GET", "/api/shared-record/public")).toBe(false);
-    expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(false);
-    recordAppRouteSharedCacheability("GET", "/api/shared-record/private", true);
-  });
-
-  it("records an explicit HEAD handler apart from its GET", async () => {
-    const routePattern = "/api/shared-record/head";
-    await execute({ method: "HEAD", readsRequest: true, routePattern });
-    expect(isKnownSharedUncacheableAppRoute("HEAD", routePattern)).toBe(true);
-    expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(false);
-    recordAppRouteSharedCacheability("HEAD", routePattern, true);
+  it("records nothing without a key, as for a regeneration of a stored entry", async () => {
+    // A store discards a non-cacheable regeneration and keeps serving the
+    // entry it holds, so the regeneration never sends requests around it.
+    const routePattern = "/api/shared-record/regeneration";
+    await execute({ readsRequest: true, routePattern, sharedCacheabilityKey: null });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+    await execute({
+      readsRequest: true,
+      routePattern,
+      sharedCacheabilityKey: null,
+      special: "permanentRedirect",
+    });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
   });
 
   it("records only GET and HEAD responses", async () => {
     const routePattern = "/api/shared-record/post";
     await execute({ method: "POST", readsRequest: true, routePattern });
-    expect(isKnownSharedUncacheableAppRoute("POST", routePattern)).toBe(false);
+    expect(isKnownSharedUncacheableAppRoute(keyFor("POST", routePattern))).toBe(false);
   });
 
   it.each(["permanentRedirect", "notFound"] as const)(
@@ -2100,7 +2104,7 @@ describe("app route handler shared cacheability record", () => {
       // A normal response that read the request marks the route, so the
       // request stage sends the next request around the shared stage.
       await execute({ readsRequest: true, routePattern });
-      expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(true);
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
 
       // That request reads the request again and answers specially. No
       // shared stage admission runs for it, so it must say no-store itself.
@@ -2109,25 +2113,25 @@ describe("app route handler shared cacheability record", () => {
       expect(dynamicSpecial.headers.get("cache-control")).toBe(
         "private, no-cache, no-store, max-age=0, must-revalidate",
       );
-      expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(true);
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
 
       // A special response that read nothing clears the record, and keeps
       // its headers as they were.
       const staticSpecial = await execute({ readsRequest: false, routePattern, special });
       expect(staticSpecial.headers.get("cache-control")).toBeNull();
-      expect(isKnownSharedUncacheableAppRoute("GET", routePattern)).toBe(false);
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
     },
   );
 
   it("forgets the oldest request once the record is full", () => {
-    recordAppRouteSharedCacheability("GET", "/api/shared-record/oldest", false);
+    recordAppRouteSharedCacheability("oldest", false);
     for (let i = 0; i < 1000; i++) {
-      recordAppRouteSharedCacheability("GET", `/api/shared-record/bulk/${i}`, false);
+      recordAppRouteSharedCacheability(`bulk/${i}`, false);
     }
-    expect(isKnownSharedUncacheableAppRoute("GET", "/api/shared-record/oldest")).toBe(false);
-    expect(isKnownSharedUncacheableAppRoute("GET", "/api/shared-record/bulk/999")).toBe(true);
+    expect(isKnownSharedUncacheableAppRoute("oldest")).toBe(false);
+    expect(isKnownSharedUncacheableAppRoute("bulk/999")).toBe(true);
     for (let i = 0; i < 1000; i++) {
-      recordAppRouteSharedCacheability("GET", `/api/shared-record/bulk/${i}`, true);
+      recordAppRouteSharedCacheability(`bulk/${i}`, true);
     }
   });
 });

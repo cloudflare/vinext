@@ -37,6 +37,7 @@ import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-
 import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+  sharedAppRouteCacheabilityKey,
   type AppWorkerResponseStageProps,
   type DispatchAppWorkerResponseStage,
 } from "../packages/vinext/src/server/app-worker-stages.js";
@@ -3169,7 +3170,7 @@ describe("createAppRscHandler", () => {
     },
   );
 
-  it("bypasses the shared response stage for a Route Handler request whose last response no shared cache could keep", async () => {
+  it("bypasses the shared response stage for a Route Handler dispatch whose last response no shared cache could keep", async () => {
     const pattern = "/api/shared-uncacheable/:mode";
     const route = createPageRoute({
       isDynamic: true,
@@ -3179,8 +3180,20 @@ describe("createAppRscHandler", () => {
       routeHandler: { GET: () => new Response("route") },
       routeSegments: ["api", "shared-uncacheable", "[mode]"],
     });
+    const useIdentityAdapter = (responseStageCacheIdentity: "host-free" | "query-free") =>
+      setCdnCacheAdapter({
+        buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
+        ownsBackgroundRevalidation: false,
+        requiresCompletedResponseAdmission: true,
+        responseStageCacheIdentity,
+        async get() {
+          return null;
+        },
+        async revalidateTag() {},
+        async set() {},
+      });
     const dispatch = async (
-      pathname: string,
+      pathAndSearch: string,
       {
         configHeaders = [],
         method = "GET",
@@ -3200,47 +3213,62 @@ describe("createAppRscHandler", () => {
             : null,
       });
       await handler(
-        new Request(`https://example.test/docs${pathname}`, { method }),
+        new Request(`https://example.test/docs${pathAndSearch}`, { method }),
         null,
         false,
         dispatchResponseStage,
       );
       expect(dispatchResponseStage).toHaveBeenCalledOnce();
-      const [, props, init] = dispatchResponseStage.mock.calls[0]!;
-      expect(props).toMatchObject({
-        cleanPathname: pathname,
-        kind: "app-route-handler",
-        routePattern: pattern,
-      });
-      return init?.cache;
+      const [stageRequest, props, init] = dispatchResponseStage.mock.calls[0]!;
+      expect(props).toMatchObject({ kind: "app-route-handler", routePattern: pattern });
+      return {
+        cache: init?.cache,
+        // What the response stage records this dispatch under.
+        key: sharedAppRouteCacheabilityKey(
+          stageRequest,
+          props as Parameters<typeof sharedAppRouteCacheabilityKey>[1],
+        ),
+      };
     };
     const privatePath = "/api/shared-uncacheable/private";
-    const publicPath = "/api/shared-uncacheable/public";
 
+    useIdentityAdapter("query-free");
+    const first = await dispatch(`${privatePath}?view=a`);
+    expect(first.cache).toBe("shared");
     try {
-      expect(await dispatch(privatePath)).toBe("shared");
-      recordAppRouteSharedCacheability("GET", privatePath, false);
-      expect(await dispatch(privatePath)).toBe("bypass");
-      // The record is keyed like a shared entry, by method and pathname: a
-      // sibling of the same pattern, or a HEAD, still looks up its own entry.
-      expect(await dispatch(publicPath)).toBe("shared");
-      expect(await dispatch(privatePath, { method: "HEAD" })).toBe("shared");
+      recordAppRouteSharedCacheability(first.key, false);
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("bypass");
+      // The query-free identity keys every query of the path to one entry.
+      expect((await dispatch(`${privatePath}?view=b`)).cache).toBe("bypass");
+      // A sibling of the same pattern, or a HEAD, has an entry of its own.
+      expect((await dispatch("/api/shared-uncacheable/public")).cache).toBe("shared");
+      expect((await dispatch(privatePath, { method: "HEAD" })).cache).toBe("shared");
       // An explicit next.config policy may still store it, as for force-dynamic.
       expect(
-        await dispatch(privatePath, {
-          configHeaders: [
-            {
-              source: "/api/:path*",
-              headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
-            },
-          ],
-        }),
+        (
+          await dispatch(privatePath, {
+            configHeaders: [
+              {
+                source: "/api/:path*",
+                headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+              },
+            ],
+          })
+        ).cache,
       ).toBe("shared");
+      // A host-free identity keeps the query, so each query has its own
+      // entry the record doesn't key: the record isn't read.
+      useIdentityAdapter("host-free");
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
+      // Without an identity, the transport keys the dispatch on its own.
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
       // A later response a shared cache could keep sends it back.
-      recordAppRouteSharedCacheability("GET", privatePath, true);
-      expect(await dispatch(privatePath)).toBe("shared");
+      useIdentityAdapter("query-free");
+      recordAppRouteSharedCacheability(first.key, true);
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
     } finally {
-      recordAppRouteSharedCacheability("GET", privatePath, true);
+      recordAppRouteSharedCacheability(first.key, true);
     }
   });
 

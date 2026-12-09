@@ -95,6 +95,8 @@ type RouteHandlerBackgroundRegenerator = (
 type DispatchAppRouteHandlerOptions = {
   basePath?: string;
   bypassSharedCache?: boolean;
+  /** The dispatch's key in the shared-cacheability record; see `executeAppRouteHandler`. */
+  sharedCacheabilityKey?: string;
   cleanPathname: string;
   clearRequestContext: () => void;
   draftModeSecret: string;
@@ -500,6 +502,7 @@ async function dispatchAppRouteHandlerImpl(
       isRevalidation,
       basePath: options.basePath,
       bypassSharedCache: options.bypassSharedCache,
+      sharedCacheabilityKey: options.sharedCacheabilityKey,
       buildPageCacheTags(pathname, extraTags) {
         return buildRouteHandlerPageCacheTags(pathname, extraTags, route.routeSegments);
       },

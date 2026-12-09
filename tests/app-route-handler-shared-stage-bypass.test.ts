@@ -4,7 +4,7 @@
 // request stage stops sending it to the shared stage, as it does for
 // `dynamic = "force-dynamic"`. Next.js knows such a handler is dynamic at
 // build time and never looks it up in its response cache.
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { createAppRscHandler } from "../packages/vinext/src/server/app-rsc-combined-handler.js";
 import { dispatchAppRouteHandler } from "../packages/vinext/src/server/app-route-handler-dispatch.js";
 import { isKnownDynamicAppRoute } from "../packages/vinext/src/server/app-route-handler-runtime.js";
@@ -14,6 +14,10 @@ import type {
 } from "../packages/vinext/src/server/app-worker-stages.js";
 import { cookies, headers } from "../packages/vinext/src/shims/headers.js";
 import { permanentRedirect } from "../packages/vinext/src/shims/navigation-errors.js";
+import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+} from "../packages/vinext/src/shims/cdn-cache.js";
 
 type TestRoute = {
   __loadRouteHandler?: unknown;
@@ -43,9 +47,11 @@ function createHandler(route: TestRoute) {
       request,
       route: matched,
       searchParams,
+      sharedCacheabilityKey,
     }) =>
       dispatchAppRouteHandler({
         bypassSharedCache: bypassInterceptionContextCache,
+        sharedCacheabilityKey,
         cleanPathname,
         clearRequestContext() {},
         draftModeSecret: "test-draft-secret",
@@ -83,6 +89,22 @@ function createHandler(route: TestRoute) {
 }
 
 describe("shared response stage for request-reading Route Handlers", () => {
+  // The Workers Response Store keys a Route Handler by its query-free identity.
+  beforeEach(() => {
+    setCdnCacheAdapter({
+      buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
+      ownsBackgroundRevalidation: false,
+      requiresCompletedResponseAdmission: true,
+      responseStageCacheIdentity: "query-free",
+      async get() {
+        return null;
+      },
+      async revalidateTag() {},
+      async set() {},
+    });
+  });
+  afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
+
   it("stops sending a cookie-reading GET handler to the shared stage after its first response", async () => {
     const route: TestRoute = {
       isDynamic: false,
@@ -121,10 +143,10 @@ describe("shared response stage for request-reading Route Handlers", () => {
 
     expect(dispatchResponseStage).toHaveBeenCalledTimes(3);
     // Nothing is known about the route before its first response.
-    expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
+    expect(dispatchResponseStage.mock.calls[0]?.[2]?.cache).toBe("shared");
     // Later requests could only miss in the shared store, so they bypass it.
-    expect(dispatchResponseStage.mock.calls[1]?.[2]).toEqual({ cache: "bypass" });
-    expect(dispatchResponseStage.mock.calls[2]?.[2]).toEqual({ cache: "bypass" });
+    expect(dispatchResponseStage.mock.calls[1]?.[2]?.cache).toBe("bypass");
+    expect(dispatchResponseStage.mock.calls[2]?.[2]?.cache).toBe("bypass");
   });
   it("keeps a request-dependent redirect private after the request stage bypassed the shared stage", async () => {
     let redirectNext = false;
@@ -154,7 +176,7 @@ describe("shared response stage for request-reading Route Handlers", () => {
 
     redirectNext = true;
     const second = await handler(request(), null, false, dispatchResponseStage);
-    expect(dispatchResponseStage.mock.calls[1]?.[2]).toEqual({ cache: "bypass" });
+    expect(dispatchResponseStage.mock.calls[1]?.[2]?.cache).toBe("bypass");
     expect(second.status).toBe(308);
     expect(second.headers.get("location")).toBe("/acme/moved");
     // No shared stage admission ran, so the request-derived redirect carries
@@ -162,5 +184,44 @@ describe("shared response stage for request-reading Route Handlers", () => {
     expect(second.headers.get("cache-control")).toBe(
       "private, no-cache, no-store, max-age=0, must-revalidate",
     );
+  });
+  it("never sends requests around a stored entry after a regeneration that isn't cacheable", async () => {
+    let readsRequest = false;
+    const route: TestRoute = {
+      isDynamic: false,
+      page: null,
+      pattern: "/api/regenerated",
+      routeHandler: {
+        async GET() {
+          // The stored entry was public; its regeneration now reads a cookie.
+          if (readsRequest) await cookies();
+          return Response.json({ ok: true });
+        },
+      },
+      routeSegments: ["api", "regenerated"],
+    };
+    const handler = createHandler(route);
+    let regenerate: (() => Promise<Response>) | undefined;
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+      (stageRequest: Request, props: AppWorkerResponseStageProps) => {
+        // The store replays the stored dispatch, as its regenerate callback does.
+        regenerate = () =>
+          handler.handleResponseStage(stageRequest.clone(), null, props, {
+            cache: "shared",
+            regeneratesStoredEntry: true,
+          });
+        return handler.handleResponseStage(stageRequest, null, props);
+      },
+    );
+    const request = () => new Request("https://example.test/api/regenerated");
+
+    await handler(request(), null, false, dispatchResponseStage);
+    readsRequest = true;
+    const regenerated = await regenerate!();
+    // The store discards this and keeps serving its entry.
+    expect(regenerated.headers.get("cache-control")).toMatch(/no-store/);
+
+    await handler(request(), null, false, dispatchResponseStage);
+    expect(dispatchResponseStage.mock.calls[1]?.[2]?.cache).toBe("shared");
   });
 });

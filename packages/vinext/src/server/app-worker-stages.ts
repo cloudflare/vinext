@@ -244,6 +244,22 @@ export function createSharedAppRouteCacheIdentity(
 }
 
 /**
+ * The key of a Route Handler dispatch in the shared-cacheability record: its
+ * query-free shared identity's method, URL and props, the parts the Response
+ * Store keys it by (the identity drops the RSC selector headers it would also
+ * key). The response stage records under it and the request stage reads it,
+ * each from the request and props of the same dispatch, so two dispatches
+ * share a record only when they share a stored entry.
+ */
+export function sharedAppRouteCacheabilityKey(
+  request: Request,
+  props: AppMatchedWorkerResponseStageProps,
+): string {
+  const identity = createSharedAppRouteCacheIdentity(request, props);
+  return JSON.stringify([identity.request.method, identity.request.url, identity.props]);
+}
+
+/**
  * Build the cache identity of a shared hybrid Pages page dispatch: the
  * dispatched request and props under `origin`, so every host that names it
  * shares one entry.

@@ -234,6 +234,13 @@ export function applyDraftModeCachePolicy(response: Response, isDraftMode: boole
 type ExecuteAppRouteHandlerOptions = {
   buildPageCacheTags: (pathname: string, extraTags: string[]) => string[];
   bypassSharedCache?: boolean;
+  /**
+   * The dispatch's key in the shared-cacheability record, set by the response
+   * stage. Absent outside a response stage and for a regeneration of a stored
+   * entry, which the store discards when it isn't cacheable and keeps serving
+   * the entry, so it must never send later requests around it.
+   */
+  sharedCacheabilityKey?: string;
   clearRequestContext: () => void;
   cleanPathname: string;
   executionContext: ExecutionContextLike | null;
@@ -479,7 +486,10 @@ async function executeAppRouteHandlerImpl(
     if (dynamicUsedInHandler) {
       markKnownDynamicAppRoute(options.routePattern);
     }
-    if (options.method === "GET" || options.method === "HEAD") {
+    if (
+      options.sharedCacheabilityKey !== undefined &&
+      (options.method === "GET" || options.method === "HEAD")
+    ) {
       // Whether a shared response stage could have kept this response, for the
       // request stage to skip a lookup that can only miss. Only vinext's own
       // never-cache answer counts: a handler that read the request and set no
@@ -490,8 +500,7 @@ async function executeAppRouteHandlerImpl(
       // bypassed request records what a shared one would have, and a handler
       // goes back to the shared stage after a response that allows it.
       recordAppRouteSharedCacheability(
-        options.method,
-        options.cleanPathname,
+        options.sharedCacheabilityKey,
         handlerSetCachePolicy ||
           !(dynamicUsedInHandler || options.handler.dynamic === "force-dynamic"),
       );
@@ -685,12 +694,14 @@ async function executeAppRouteHandlerImpl(
     if (specialError) {
       const specialResponseMustStayPrivate =
         dynamicUsedBeforeSpecialError || options.handler.dynamic === "force-dynamic";
-      if (options.method === "GET" || options.method === "HEAD") {
+      if (
+        options.sharedCacheabilityKey !== undefined &&
+        (options.method === "GET" || options.method === "HEAD")
+      ) {
         // A special response sets no policy of its own, so it is recorded as
         // the normal path records a handler that set none.
         recordAppRouteSharedCacheability(
-          options.method,
-          options.cleanPathname,
+          options.sharedCacheabilityKey,
           !specialResponseMustStayPrivate,
         );
       }

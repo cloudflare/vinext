@@ -2014,6 +2014,27 @@ describe("Cloudflare Workers Response Store adapter", () => {
     assert.match(objects.objects[0].key, /\/r2-v2\/shards-4\/[0-9a-f]{64}\/active$/);
   });
 
+  test("keeps serving a stored Route Handler entry whose regeneration reads the request", async () => {
+    const pathname = "/api/regeneration-reads-request";
+    const prepared = await request(pathname, { method: "POST" });
+    assert.equal(prepared.status, 204);
+    const seeded = await request(pathname);
+    const seededBody = await seeded.text();
+    assert.equal(seeded.headers.get("x-vinext-cache"), "MISS");
+    assert.equal((await request(pathname)).headers.get("x-vinext-cache"), "HIT");
+
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+
+    // The stale entry is served while it regenerates. The regeneration reads
+    // the request without a policy, so the store discards it.
+    assert.equal(await (await request(pathname)).text(), seededBody);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // That regeneration never sends requests around the entry the store kept.
+    const later = await request(pathname);
+    assert.notEqual(later.headers.get("x-vinext-cache"), "BYPASS");
+    assert.equal(await later.text(), seededBody);
+  });
+
   test("recomputes expired use-cache values whose getter arguments Flight replays", async () => {
     const pathname = "/use-cache-getter-args";
     const read = async () => {

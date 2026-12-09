@@ -24,6 +24,7 @@ import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
   type AppMatchedWorkerResponseStageProps,
   type AppWorkerResponseStageProps,
+  sharedAppRouteCacheabilityKey,
 } from "./app-worker-stages.js";
 import type { VinextResponseStageDispatchOptions } from "./multi-stage.js";
 import type { AppMiddlewareContext } from "./app-middleware.js";
@@ -411,6 +412,14 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
             request: cloneRequestWithUrl(routeHandlerRequest, routeHandlerUrl.toString()),
             route,
             searchParams,
+            // Keyed by the dispatch as it reached this stage, which is how the
+            // request stage keys its read. A regeneration of a stored entry
+            // records nothing: the store keeps serving the entry when the
+            // replacement isn't cacheable.
+            sharedCacheabilityKey:
+              stageOptions?.regeneratesStoredEntry === true
+                ? undefined
+                : sharedAppRouteCacheabilityKey(rawRequest, props),
           });
         }
 

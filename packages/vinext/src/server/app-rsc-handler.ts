@@ -207,6 +207,7 @@ import {
   createSharedHybridPagesCacheIdentity,
   isStaticCandidateAppPageDispatch,
   prepareSharedAppPageDispatch,
+  sharedAppRouteCacheabilityKey,
   withoutAppPageDispatchQuery,
   type AppMatchedWorkerResponseStageProps,
   type AppWorkerResponseStageProps,
@@ -667,6 +668,11 @@ type DispatchMatchedRouteHandlerOptions<TRoute> = {
   cachePathname: string;
   cleanPathname: string;
   middlewareContext: AppRscMiddlewareContext;
+  /**
+   * The dispatch's key in the Route Handler shared-cacheability record. Set
+   * only by the response stage, and never for a regeneration of a stored entry.
+   */
+  sharedCacheabilityKey?: string;
   /**
    * `null` for non-dynamic routes. Mirrors Next.js' route handler context
    * shape: user code that does `params ? await params : null` resolves to
@@ -1625,13 +1631,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
                 // force-dynamic route, so only bypass when no such policy matched.
                 (responseStagePolicy === null &&
                   (props.forceDynamic === true ||
-                    // A Route Handler request whose last response no shared
+                    // A Route Handler dispatch whose last response no shared
                     // cache could keep (it read the request without a policy of
-                    // its own) would only miss in the shared stage.
+                    // its own) would only miss in the shared stage. The record
+                    // is keyed by the query-free Route Handler identity, so it
+                    // is read only when that identity keys this dispatch: the
+                    // one it's dispatched with below, with no policy matched.
                     (props.kind === "app-route-handler" &&
+                      props.matchKind !== "interception" &&
+                      adapterSharedCacheIdentity() === "query-free" &&
                       isKnownSharedUncacheableAppRoute(
-                        stageRequest.method,
-                        props.cleanPathname,
+                        sharedAppRouteCacheabilityKey(stageRequest, {
+                          ...props,
+                          cacheability: { ...props.cacheability, policyHeaders: null },
+                        }),
                       )))))) ||
             // An interception context never selects a metadata or not-found
             // render, but its raw value stays in the stage's request headers
