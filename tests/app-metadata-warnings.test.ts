@@ -19,7 +19,8 @@ import { startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-metadata-warnings");
 
-describe("App Router metadata warnings", () => {
+// A route's first request compiles it in the dev server.
+describe("App Router metadata warnings", { timeout: 60_000 }, () => {
   let server: ViteDevServer;
   let baseUrl: string;
   const warn = vi.spyOn(console, "warn");

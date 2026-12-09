@@ -467,9 +467,10 @@ describe("Vite tsconfig paths support", () => {
     });
 
     // The materialized alias expands the template too, rather than reading
-    // it as a directory name under baseUrl.
+    // it as a directory name under baseUrl. Aliases into the project are
+    // root-relative (toViteAliasReplacement), so `<root>/src` is `/src`.
     const alias = aliasEntriesToRecord(resolvedConfig?.resolve?.alias);
-    expect(toSlash(alias["@"])).toBe(`${realRoot}/src`);
+    expect(alias["@"]).toBe("/src");
   });
 
   it("keeps the class-field wrapper in sync with every edit of the chain in dev", async () => {

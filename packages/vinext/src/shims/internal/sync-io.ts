@@ -125,7 +125,9 @@ export function withoutSyncIOTracking<T extends object>(target: T): T {
   const proxy = new Proxy(target, {
     get(object, property, receiver) {
       const value = Reflect.get(object, property, receiver);
-      if (typeof value !== "function") return value;
+      // The class stays itself: callers tell handlers apart by it
+      // (`handler.constructor !== MemoryCacheHandler` in cache-runtime.ts).
+      if (typeof value !== "function" || property === "constructor") return value;
       return function (this: unknown, ...args: unknown[]) {
         return untrackedAls.run(true, () =>
           Reflect.apply(value, this === proxy ? object : this, args),

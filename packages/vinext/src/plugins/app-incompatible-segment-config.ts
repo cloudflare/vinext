@@ -189,8 +189,10 @@ export function createIncompatibleSegmentConfigPlugin(options: {
         `Build failed with ${entries.length} error${entries.length === 1 ? "" : "s"}:\n${entries.join("\n\n")}`,
       );
       // The stack would only repeat the message above with framework frames,
-      // so each location is printed once.
-      failure.stack = failure.message;
+      // so it is just the `Error: message` line. Rolldown drops exactly that
+      // line from a plugin error's stack (`getErrorMessage`), so each location
+      // is printed once; a stack of the bare message would print them twice.
+      failure.stack = `${failure.name}: ${failure.message}`;
       throw failure;
     },
   };

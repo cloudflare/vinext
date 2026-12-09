@@ -43,7 +43,13 @@ function finalizeWith(options: {
   const builder = { environments: {} } as unknown as ViteBuilder;
   const context = {
     root: process.cwd(),
-    nextConfig: { output: options.output },
+    // resolveNextConfig always fills the tracing maps, empty by default; the
+    // standalone output reads them.
+    nextConfig: {
+      output: options.output,
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
+    },
     prerenderAll: options.prerenderAll,
     prerenderConfig: options.prerenderConfig,
   } as unknown as BuildLifecycleContext;

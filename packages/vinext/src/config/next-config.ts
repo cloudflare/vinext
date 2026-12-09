@@ -24,6 +24,7 @@ import { parsePathPattern, type PathToken } from "../utils/path-to-regexp.js";
 import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 import { isGeneratedNextConfigCjsLoader } from "../utils/project.js";
+import { resolveInstalledPackage } from "../utils/installed-package.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
 type ResolveFilename = (
@@ -3959,7 +3960,8 @@ const I18N_REQUEST_CANDIDATES = [
  * directories via standard Node module resolution. In a monorepo, next-intl
  * installed at the workspace root will trigger detection even if not listed
  * in the project's own package.json. This is acceptable since a workspace-root
- * install implies the user wants it available.
+ * install implies the user wants it available. NODE_PATH, which pnpm's bin
+ * shims point at every hoisted workspace package, does not count.
  *
  * Mutates `resolved.aliases` and `resolved.env` in place.
  */
@@ -3969,9 +3971,8 @@ export function detectNextIntlConfig(root: string, resolved: ResolvedNextConfig)
 
   // Check if next-intl is installed (use main entry — some packages
   // don't expose ./package.json in their exports map)
-  const require = createRequire(path.join(root, "package.json"));
   try {
-    require.resolve("next-intl");
+    resolveInstalledPackage(root, "next-intl");
   } catch {
     return; // next-intl not installed
   }

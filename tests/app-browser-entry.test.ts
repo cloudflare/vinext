@@ -971,8 +971,13 @@ describe("app browser entry navigation scheduling", () => {
         targetPathAndSearch: "/target",
       }),
     ).toBe(snapshot);
+    // A navigation with a search string may reuse its pathname's settled
+    // prefetch, as Next.js's route lookup falls back to the search-less entry
+    // (segment-cache/scheduler.ts pingRoute; app-router-navigation.ts
+    // findPrefetchCacheEntryForNavigation).
     expect(peek).toHaveBeenCalledWith("/target", "/parent", "slot:children:/target", {
       additionalRscUrls: ["/source"],
+      allowEmptySearchFallback: true,
     });
   });
 
@@ -10272,8 +10277,19 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
     expect(onImplicitRootError).not.toHaveBeenCalled();
   });
 
-  it("ignores redirect sentinels handled by RedirectBoundary", () => {
+  // Like Next.js's originConsoleError (next-devtools/userspace/app/errors/
+  // intercept-console-error.ts), the handler logs through the console.error
+  // in place when the overlay module loaded, ahead of its own interception,
+  // so the spy has to be in place before a fresh copy of the module loads.
+  async function loadDevOnCaughtErrorWithConsoleSpy() {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.resetModules();
+    const overlay = await import("../packages/vinext/src/client/dev-error-overlay.js");
+    return { consoleSpy, devOnCaughtError: overlay.devOnCaughtError };
+  }
+
+  it("ignores redirect sentinels handled by RedirectBoundary", async () => {
+    const { consoleSpy, devOnCaughtError } = await loadDevOnCaughtErrorWithConsoleSpy();
     try {
       devOnCaughtError(
         Object.assign(new Error("NEXT_REDIRECT:/?auth=required"), {
@@ -10287,8 +10303,8 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
     }
   });
 
-  it("logs caught errors to console.error", () => {
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("logs caught errors to console.error", async () => {
+    const { consoleSpy, devOnCaughtError } = await loadDevOnCaughtErrorWithConsoleSpy();
     try {
       const err = new Error("Maximum update depth exceeded");
       devOnCaughtError(err, { componentStack: "\n    at List\n    at Apps" });
@@ -10300,8 +10316,8 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
     }
   });
 
-  it("includes the React component stack in the log when provided", () => {
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("includes the React component stack in the log when provided", async () => {
+    const { consoleSpy, devOnCaughtError } = await loadDevOnCaughtErrorWithConsoleSpy();
     try {
       devOnCaughtError(new Error("boom"), {
         componentStack: "\n    at List (apps/list.tsx:202)",
@@ -10338,11 +10354,11 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
     }
   });
 
-  it("is not a no-op (regression guard against `() => {}`)", () => {
+  it("is not a no-op (regression guard against `() => {}`)", async () => {
     // Explicit regression guard: the original implementation was `() => {}`,
     // which silently swallowed all caught errors. This test ensures the handler
     // always calls console.error at least once.
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { consoleSpy, devOnCaughtError } = await loadDevOnCaughtErrorWithConsoleSpy();
     try {
       devOnCaughtError(new Error("regression"), {});
       expect(consoleSpy.mock.calls.length).toBeGreaterThan(0);

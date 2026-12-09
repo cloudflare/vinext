@@ -15,7 +15,6 @@
 import path, { toSlash } from "pathslash";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import {
   detectPackageManager,
@@ -31,6 +30,7 @@ import { parseArgs } from "./cli-args.js";
 import { warnNonStandardNodeEnv } from "./utils/non-standard-node-env.js";
 import { generateRouteTypes } from "./typegen.js";
 import { findWorkersBuildConfig } from "./utils/workers-build-output.js";
+import { resolveInstalledPackage } from "./utils/installed-package.js";
 import {
   findViteRoot,
   getViteCliInvocation,
@@ -100,14 +100,14 @@ function resolveProjectViteCli(root: string): string {
   const cwd = process.cwd();
   const candidates = new Set([root, cwd]);
   for (const candidate of candidates) {
-    const require = createRequire(path.join(candidate, "package.json"));
+    // Only a Vite the project installed counts: pnpm's bin shims, which run
+    // `vinext`, put every hoisted workspace package on NODE_PATH.
     let packagePath: string;
     try {
-      packagePath = require.resolve("vite/package.json");
+      packagePath = resolveInstalledPackage(candidate, "vite/package.json");
     } catch {
       continue;
     }
-
     const packageRoot = path.dirname(packagePath);
     const packageJson = JSON.parse(fs.readFileSync(packagePath, "utf-8")) as {
       bin?: string | Record<string, string>;
@@ -115,7 +115,7 @@ function resolveProjectViteCli(root: string): string {
     const bin = typeof packageJson.bin === "string" ? packageJson.bin : packageJson.bin?.vite;
     const cliPath = bin
       ? path.resolve(packageRoot, bin)
-      : path.join(path.dirname(require.resolve("vite")), "cli.js");
+      : path.join(path.dirname(resolveInstalledPackage(candidate, "vite")), "cli.js");
     if (fs.existsSync(cliPath)) return cliPath;
   }
 

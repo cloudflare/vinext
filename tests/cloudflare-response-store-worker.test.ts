@@ -1094,11 +1094,29 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
       request: { url: "https://example.com/page?q=a" },
     });
     // Its replay stores a path's own shell under the page's keys, as the
-    // render that wrote it did.
-    expect(JSON.parse(String(dataEntry?.options?.revalidator?.args[1]))).toEqual({
-      document: firstKey,
-      rsc: expect.stringContaining("_rsc="),
-    });
+    // render that wrote it did. The RSC key is the page's other stored part:
+    // the router headers that select it are in the key, so `_rsc`, a hash of
+    // them, isn't (`cacheKeyUrl`).
+    const parts = JSON.parse(String(dataEntry?.options?.revalidator?.args[1])) as {
+      document: string;
+      rsc: string;
+    };
+    expect(parts.document).toBe(firstKey);
+    expect(parts.rsc).not.toBe(firstKey);
+    expect(new URL(parts.rsc).pathname).toBe("/page");
+    // It is the key the page's RSC navigation reads.
+    dispatchWithIdentity(true, { isRscRequest: true });
+    store.fetch.mockClear();
+    await (
+      await handler.fetch(
+        new Request("https://example.com/page?_rsc=abc", {
+          headers: createCanonicalRscRequestHeaders(),
+        }),
+        {} as never,
+        context(),
+      )
+    ).text();
+    expect(store.fetch.mock.calls[0]?.[0].url).toBe(parts.rsc);
   });
 
   // A data entry may be read in the part of a page a stored shell holds, which

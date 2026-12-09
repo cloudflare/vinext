@@ -24,7 +24,9 @@ import {
   extractInstantPrefetchConfig,
   hasPartialPrefetchingConfig,
   hasRuntimeExportedName,
+  readSegmentConfigExports,
 } from "./report.js";
+import { getAppPageSegmentParamName } from "../server/app-page-params.js";
 
 /**
  * Read the segment config exports of App layout and page sources. A source MDX
@@ -520,4 +522,111 @@ export function isAppInterceptRenderedDynamically(
   } catch {
     return false;
   }
+}
+
+/** A dynamic segment whose module exports `dynamicParams = false`. */
+export type AppPageDynamicParamsFalseSegment = { filePath: string; paramName: string };
+
+/**
+ * The dynamic segments of an App page route whose module exports
+ * `dynamicParams = false`, in the order Next.js visits its loader tree
+ * (breadth first, children before the other slots).
+ *
+ * Next.js reads each loader tree node's layout, else its page or default
+ * (server/lib/app-dir-module.ts getLayoutOrPageModule), and gives the node the
+ * param of its own segment (build/segment-config/app/app-segments.ts
+ * collectAppPageSegments). A page sits in a `__PAGE__` leaf of its own, and a
+ * default in a `__DEFAULT__` one, so neither has a param: only a layout in a
+ * dynamic segment's directory, of the route or of one of its parallel slots,
+ * is such a segment. A client module has no segment config.
+ *
+ * A route handler's only module is its route file, which Next.js gives the
+ * last segment of its pathname (collectAppRouteSegments), layouts aside.
+ */
+export function collectAppPageDynamicParamsFalseSegments(
+  route: Pick<
+    AppRoute,
+    "layouts" | "layoutTreePositions" | "pagePath" | "parallelSlots" | "routePath" | "routeSegments"
+  >,
+  readMdxEsm: ((source: string) => string) | null,
+): AppPageDynamicParamsFalseSegment[] {
+  if (route.routePath && !route.pagePath) {
+    // Route groups and slots aren't in the pathname.
+    const lastSegment = route.routeSegments
+      .filter(
+        (segment) => !(segment.startsWith("(") && segment.endsWith(")")) && !segment.startsWith("@"),
+      )
+      .at(-1);
+    const paramName = lastSegment === undefined ? null : getAppPageSegmentParamName(lastSegment);
+    return paramName !== null && exportsDynamicParamsFalse(route.routePath, readMdxEsm)
+      ? [{ filePath: route.routePath, paramName }]
+      : [];
+  }
+  const candidates: (AppPageDynamicParamsFalseSegment & { depth: number })[] = [];
+  const add = (filePath: string, segments: readonly string[], position: number, depth: number) => {
+    // The root layout (position 0) sits above every segment.
+    const segment = position > 0 ? segments[position - 1] : undefined;
+    const paramName = segment === undefined ? null : getAppPageSegmentParamName(segment);
+    if (paramName === null || !exportsDynamicParamsFalse(filePath, readMdxEsm)) return;
+    candidates.push({ depth, filePath, paramName });
+  };
+  for (const [index, layoutPath] of route.layouts.entries()) {
+    const position = route.layoutTreePositions[index] ?? 0;
+    add(layoutPath, route.routeSegments, position, position);
+  }
+  for (const slot of route.parallelSlots) {
+    if (!slot.routeSegments) continue;
+    // The slot's own `@name` directory is a segment below its owner.
+    const slotRootDepth = (slot.ownerTreePosition ?? 0) + 1;
+    const positions = slot.configLayoutTreePositions ?? [];
+    for (const [index, layoutPath] of (slot.configLayoutPaths ?? []).entries()) {
+      const position = positions[index] ?? 0;
+      add(layoutPath, slot.routeSegments, position, slotRootDepth + position);
+    }
+  }
+  // Stable, so at one depth the route's own layouts stay before its slots'.
+  return candidates
+    .sort((a, b) => a.depth - b.depth)
+    .map(({ filePath, paramName }) => ({ filePath, paramName }));
+}
+
+function exportsDynamicParamsFalse(
+  filePath: string,
+  readMdxEsm: ((source: string) => string) | null,
+): boolean {
+  let code = fs.readFileSync(filePath, "utf8");
+  if (filePath.toLowerCase().endsWith(".mdx")) {
+    try {
+      code = readMdxEsm?.(code) ?? "";
+    } catch {
+      // A source MDX can't parse can't build either.
+      return false;
+    }
+  }
+  if (extractExportConstBoolean(code, "dynamicParams") !== false) return false;
+  return readSegmentConfigExports(code, [])?.isClientModule !== true;
+}
+
+/**
+ * Next.js's build error for a generated row that leaves out the param of a
+ * segment exporting `dynamicParams = false` (build/static-paths/app.ts:1087-1107):
+ * such a segment can never render a param it didn't generate. The file is
+ * named relative to the project directory. Null when every row has every such
+ * param.
+ */
+export function createDynamicParamsFalseMissingParamError(
+  segments: readonly AppPageDynamicParamsFalseSegment[],
+  routeParams: readonly Record<string, unknown>[],
+  projectDir: string,
+): Error | null {
+  for (const segment of segments) {
+    for (const params of routeParams) {
+      if (segment.paramName in params) continue;
+      const relative = path.relative(projectDir, segment.filePath);
+      return new Error(
+        `Segment "${relative}" exports "dynamicParams: false" but the param "${segment.paramName}" is missing from the generated route params.`,
+      );
+    }
+  }
+  return null;
 }

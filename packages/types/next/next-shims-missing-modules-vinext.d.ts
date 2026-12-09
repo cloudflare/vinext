@@ -66,3 +66,80 @@ declare module "next/experimental/image-optimizer-transform" {
     opts?: ImageOptimizerTransformOptions,
   ): Promise<ImageOptimizerResult>;
 }
+
+// The asset and worker import queries vinext builds with Vite, typed as
+// vite/client.d.ts declares them. Next.js types the asset imports its bundler
+// handles through next/image-types/global; these are the ones vinext's bundler
+// adds. Only the query forms are declared: vite/client's file-extension
+// modules (`*.svg`, `*.png`, ...) would conflict with next/image-types/global,
+// which keeps typing those like Next.js. This file is part of both
+// `vinext/types` and `vinext/types/augmentations`, so the build type check
+// accepts them whichever next-env.d.ts the project has.
+
+declare module "*?worker" {
+  const workerConstructor: {
+    new (options?: { name?: string }): Worker;
+  };
+  export default workerConstructor;
+}
+
+declare module "*?worker&inline" {
+  const workerConstructor: {
+    new (options?: { name?: string }): Worker;
+  };
+  export default workerConstructor;
+}
+
+declare module "*?worker&url" {
+  const src: string;
+  export default src;
+}
+
+declare module "*?sharedworker" {
+  const sharedWorkerConstructor: {
+    new (options?: { name?: string }): SharedWorker;
+  };
+  export default sharedWorkerConstructor;
+}
+
+declare module "*?sharedworker&inline" {
+  const sharedWorkerConstructor: {
+    new (options?: { name?: string }): SharedWorker;
+  };
+  export default sharedWorkerConstructor;
+}
+
+declare module "*?sharedworker&url" {
+  const src: string;
+  export default src;
+}
+
+declare module "*?raw" {
+  const src: string;
+  export default src;
+}
+
+declare module "*?url" {
+  const src: string;
+  export default src;
+}
+
+declare module "*?inline" {
+  const src: string;
+  export default src;
+}
+
+declare module "*?no-inline" {
+  const src: string;
+  export default src;
+}
+
+declare module "*?url&inline" {
+  const src: string;
+  export default src;
+}
+
+declare module "*?url&no-inline" {
+  const src: string;
+  export default src;
+}

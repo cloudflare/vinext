@@ -7,7 +7,18 @@
  * error.tsx above a throwing layout catches its error, and global-error.tsx
  * catches the root layout's. An error streamed inside Suspense keeps the 200
  * the shell already sent.
+ *
+ * The boundary is not rendered on the server: an error that rejects the shell
+ * answers with the `<html id="__next_error__">` error document
+ * (`getErrorRSCPayload` in app-render.tsx), and the browser renders the tree
+ * from the payload without hydrating (`app-index.tsx`: "Server rendering
+ * failed, fall back to client-side rendering"), where the boundary catches the
+ * error (#4411). So the document must not carry any boundary's markup; which
+ * boundary the browser shows is covered by
+ * tests/e2e/app-router/nextjs-compat/layout-error.browser.spec.ts and
+ * ssr-error-shell-recovery.browser.spec.ts.
  * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/client/app-index.tsx
  * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
  */
 import fs from "node:fs";
@@ -201,67 +212,115 @@ describe.each([
     return { res, html: await res.text() };
   }
 
-  function expectHtmlError(res: Response) {
+  // The error document: 500, HTML, and no boundary or layout rendered on the
+  // server. The browser renders them from the payload.
+  function expectErrorDocument(res: Response, html: string) {
     expect(res.status).toBe(500);
     expect(res.headers.get("content-type")).toContain("text/html");
+    expect(html).toContain('<html id="__next_error__"');
+    for (const id of [
+      "root-error",
+      "nested-error",
+      "badlayout-error",
+      "outer-error",
+      "inner-error",
+      "global-error",
+      "root-layout",
+      "outer-layout",
+    ]) {
+      expect(html).not.toContain(`id="${id}"`);
+    }
   }
 
-  it("renders the page with 200 when nothing throws", async () => {
-    const { res, html } = await get("/");
-    expect(res.status).toBe(200);
-    expect(html).toContain('id="page"');
-  });
+  // A layout's output as the inlined Flight payload carries it, quotes
+  // escaped inside the script's string literal.
+  const payloadElementId = (id: string) => new RegExp(`id\\\\?":\\\\?"${id}\\\\?"`);
 
-  it("renders the root error.tsx with 500 when a page throws", async () => {
-    const { res, html } = await get("/throw-page");
-    expectHtmlError(res);
-    expect(html).toContain('id="root-error"');
-    expect(html).toContain('id="root-layout"');
-    expect(html).not.toContain('id="global-error"');
-  });
+  // In dev the first request to each route compiles its modules, which takes
+  // longer than the default 5s.
+  const REQUEST_TIMEOUT = 30_000;
 
-  it("renders the nested error.tsx with 500 when a nested page throws", async () => {
-    const { res, html } = await get("/nested/throw");
-    expectHtmlError(res);
-    expect(html).toContain('id="nested-error"');
-    expect(html).not.toContain('id="root-error"');
-  });
+  it(
+    "renders the page with 200 when nothing throws",
+    async () => {
+      const { res, html } = await get("/");
+      expect(res.status).toBe(200);
+      expect(html).toContain('id="page"');
+    },
+    REQUEST_TIMEOUT,
+  );
 
-  it("renders the error.tsx above a throwing nested layout with 500", async () => {
-    const { res, html } = await get("/badlayout");
-    expectHtmlError(res);
-    expect(html).toContain('id="root-error"');
-    expect(html).toContain('id="root-layout"');
-    expect(html).not.toContain('id="badlayout-error"');
-    expect(html).not.toContain('id="global-error"');
-  });
+  it(
+    "answers 500 with the error document when a page under the root error.tsx throws",
+    async () => {
+      const { res, html } = await get("/throw-page");
+      expectErrorDocument(res, html);
+      // The payload the browser renders carries the root layout the boundary
+      // sits in.
+      expect(html).toMatch(payloadElementId("root-layout"));
+    },
+    REQUEST_TIMEOUT,
+  );
 
-  it("renders the boundary above a deeper throwing layout inside the layouts above it", async () => {
-    const { res, html } = await get("/outer/inner");
-    expectHtmlError(res);
-    expect(html).toContain('id="outer-error"');
-    expect(html).toContain('id="outer-layout"');
-    expect(html).toContain('id="root-layout"');
-    expect(html).not.toContain('id="inner-error"');
-    expect(html).not.toContain('id="root-error"');
-  });
+  it(
+    "answers 500 with the error document when a page under a nested error.tsx throws",
+    async () => {
+      const { res, html } = await get("/nested/throw");
+      expectErrorDocument(res, html);
+      expect(html).toMatch(payloadElementId("root-layout"));
+    },
+    REQUEST_TIMEOUT,
+  );
 
-  it("renders global-error.tsx with 500 when the root layout throws", async () => {
-    const { res, html } = await get("/", { "x-throw-root-layout": "1" });
-    expectHtmlError(res);
-    expect(html).toContain('id="global-error"');
-    expect(html).not.toContain('id="root-error"');
-    expect(html).not.toContain('id="root-layout"');
-  });
+  it(
+    "answers 500 with the error document when a nested layout throws",
+    async () => {
+      const { res, html } = await get("/badlayout");
+      expectErrorDocument(res, html);
+      expect(html).toMatch(payloadElementId("root-layout"));
+    },
+    REQUEST_TIMEOUT,
+  );
 
-  it("keeps 200 for an error streamed inside Suspense after the shell", async () => {
-    const { res, html } = await get("/streamed");
-    expect(res.status).toBe(200);
-    expect(html).toContain('id="streamed-shell"');
-  });
+  it(
+    "carries the layouts above a deeper throwing layout in the error document's payload",
+    async () => {
+      const { res, html } = await get("/outer/inner");
+      expectErrorDocument(res, html);
+      expect(html).toMatch(payloadElementId("outer-layout"));
+      expect(html).toMatch(payloadElementId("root-layout"));
+    },
+    REQUEST_TIMEOUT,
+  );
 
-  it("keeps 404 for notFound()", async () => {
-    const { res } = await get("/missing");
-    expect(res.status).toBe(404);
-  });
+  it(
+    "answers 500 with the error document when the root layout throws",
+    async () => {
+      const { res, html } = await get("/", { "x-throw-root-layout": "1" });
+      expectErrorDocument(res, html);
+      // The root layout never rendered, so global-error.tsx catches it in the
+      // browser.
+      expect(html).not.toMatch(payloadElementId("root-layout"));
+    },
+    REQUEST_TIMEOUT,
+  );
+
+  it(
+    "keeps 200 for an error streamed inside Suspense after the shell",
+    async () => {
+      const { res, html } = await get("/streamed");
+      expect(res.status).toBe(200);
+      expect(html).toContain('id="streamed-shell"');
+    },
+    REQUEST_TIMEOUT,
+  );
+
+  it(
+    "keeps 404 for notFound()",
+    async () => {
+      const { res } = await get("/missing");
+      expect(res.status).toBe(404);
+    },
+    REQUEST_TIMEOUT,
+  );
 });

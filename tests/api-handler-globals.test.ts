@@ -88,6 +88,11 @@ function mockRes(): MockResponse {
     getHeader(name: string) {
       return headers[name.toLowerCase()];
     },
+    // http.ServerResponse API: the handler drops middleware's internal
+    // x-middleware-set-cookie copy from `res` (api-handler.ts).
+    removeHeader(name: string) {
+      delete headers[name.toLowerCase()];
+    },
     write(data: string | Buffer | Uint8Array) {
       const chunk =
         typeof data === "string"

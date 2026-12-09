@@ -622,8 +622,12 @@ describe("parallel route supplemental refreshes", () => {
           previousNextUrl: "/docs/nested-revalidate/drawer",
           slotBindings: [
             {
+              // Rendered by the current page, so it carries the refresh URL
+              // and is left to the refresh request itself.
               activeRouteId: "route:/nested-revalidate/modal",
               ownerLayoutId: "layout:/",
+              refreshPathname: "/nested-revalidate/modal",
+              refreshSearch: "?view=current",
               slotId: "slot:children:/",
               state: "active",
             },

@@ -106,7 +106,7 @@ export function reactUpgradeRequiredMessage(
     (appRouter
       ? `vinext: App Router requires react, react-dom, and react-server-dom-webpack ${MINIMUM_REACT_VERSION.join(".")} or later.\n`
       : `vinext: requires react and react-dom ${PAGES_MINIMUM_REACT_VERSION.join(".")} or later.\n`) +
-    `Run:${installCommand} ${upgrades.join(" ")}`
+    `Run: ${installCommand} ${upgrades.join(" ")}`
   );
 }
 

@@ -76,6 +76,7 @@ import {
   setFrameworkRequestRoute,
 } from "./request-tracing.js";
 import {
+  MIDDLEWARE_SET_COOKIE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
@@ -820,6 +821,19 @@ export async function runPagesRequest(
   }
 
   // Step 6: Unpack middleware request headers
+  // Unpacking strips every x-middleware-* signal from the staged record. The
+  // page render still gets middleware's internal cookie copy among its staged
+  // headers: the response stage reads it to skip the shared cache entry
+  // (pages-response-stage.ts). The client response never carries it.
+  const middlewareSetCookieCopy = middlewareHeaders[MIDDLEWARE_SET_COOKIE_HEADER];
+  const stagedRenderHeaders = (): Headers => {
+    const headers = headersFromRecord(middlewareHeaders);
+    if (middlewareSetCookieCopy === undefined) return headers;
+    for (const value of [middlewareSetCookieCopy].flat()) {
+      headers.append(MIDDLEWARE_SET_COOKIE_HEADER, value);
+    }
+    return headers;
+  };
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
     middlewareHeaders,
     request,
@@ -1221,7 +1235,7 @@ export async function runPagesRequest(
     // Convert staged middleware headers to a Web Headers object for renderPage.
     // Adapters that need to inject per-request values (e.g. CSP nonces) into the
     // rendered HTML can access them via this argument.
-    let stagedHeaders = headersFromRecord(middlewareHeaders);
+    let stagedHeaders = stagedRenderHeaders();
 
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
@@ -1304,7 +1318,7 @@ export async function runPagesRequest(
         renderPageMatch = resumed.match;
         resumedPastNoFallback = true;
       }
-      stagedHeaders = headersFromRecord(middlewareHeaders);
+      stagedHeaders = stagedRenderHeaders();
       response = await deps.renderPage(
         request,
         resolvedUrl,

@@ -1230,7 +1230,10 @@ class HtmlClosingTokenScanner {
  * (see `createMoveSuffixStream` and `CLOSE_TAG`)
  */
 const DOCUMENT_CLOSE_SUFFIX = "</body></html>";
-const HEAD_CLOSE_BYTES = new TextEncoder().encode("</head>");
+// The start of a closing head tag, which a browser accepts in any case and
+// followed by whitespace or attributes (`</HEAD>`, `</head >`), so it's matched
+// up to its name, ASCII case-insensitively.
+const HEAD_CLOSE_START_BYTES = new TextEncoder().encode("</head");
 
 /**
  * Whether `chunks` end partway through a UTF-8 character, i.e. whether a
@@ -1268,6 +1271,25 @@ function indexOfAsciiBytes(bytes: Uint8Array, pattern: Uint8Array, from: number)
   search: for (let index = from; index <= last; index++) {
     for (let offset = 0; offset < pattern.byteLength; offset++) {
       if (bytes[index + offset] !== pattern[offset]) continue search;
+    }
+    return index;
+  }
+  return -1;
+}
+
+/**
+ * `indexOfAsciiBytes` for a lowercase pattern, ignoring ASCII case: setting
+ * bit 0x20 lowers a letter and leaves `<` and `/` as they are.
+ */
+function indexOfAsciiBytesIgnoringCase(
+  bytes: Uint8Array,
+  lowercasePattern: Uint8Array,
+  from: number,
+): number {
+  const last = bytes.byteLength - lowercasePattern.byteLength;
+  search: for (let index = from; index <= last; index++) {
+    for (let offset = 0; offset < lowercasePattern.byteLength; offset++) {
+      if ((bytes[index + offset]! | 0x20) !== lowercasePattern[offset]) continue search;
     }
     return index;
   }
@@ -1553,9 +1575,9 @@ export function createTickBufferedTransform(
           // dropped adds up to three), and `</head>` can't start within
           // those three bytes, so the first byte match from there is it.
           const rawHeadEnd = headEnd - (working.length - rawHtml.length);
-          const byteHeadEnd = indexOfAsciiBytes(
+          const byteHeadEnd = indexOfAsciiBytesIgnoringCase(
             unchangedBytes,
-            HEAD_CLOSE_BYTES,
+            HEAD_CLOSE_START_BYTES,
             encoder.encode(rawHtml.slice(0, rawHeadEnd)).byteLength,
           );
           controller.enqueue(

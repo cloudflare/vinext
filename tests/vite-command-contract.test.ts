@@ -152,6 +152,13 @@ export default {};
   );
   write(root, ".env", "FROM_DOTENV=config-time-dotenv\n");
   write(root, "contract-value.ts", 'export const aliasMarker = "top-level-alias-ran";\n');
+  // The build type checks the app, like `next build`: a Vite alias needs its
+  // module typed, as a webpack alias does in a Next.js app.
+  write(
+    root,
+    "virtual-modules.d.ts",
+    'declare module "virtual:contract-value" {\n  export const aliasMarker: string;\n}\n',
+  );
   write(
     root,
     "app/layout.tsx",

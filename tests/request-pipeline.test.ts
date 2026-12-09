@@ -39,6 +39,7 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
+  VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
@@ -1534,6 +1535,7 @@ describe("filterInternalHeaders", () => {
       [VINEXT_PRERENDER_REWRITTEN_HEADER]: "0",
       [VINEXT_PRERENDER_ROUTE_PARAMS_HEADER]: "forged",
       [VINEXT_PRERENDER_SPECULATIVE_HEADER]: "forged",
+      [VINEXT_PRERENDER_SEGMENT_DATA_HEADER]: "forged",
       [VINEXT_REVALIDATED_CACHE_TAG_HEADER]: "forged",
       [VINEXT_REVALIDATE_HOST_HEADER]: "example.fr",
       [VINEXT_TRACE_BUFFERED_BODY_HEADER]: "forged",
@@ -1554,6 +1556,9 @@ describe("filterInternalHeaders", () => {
       VINEXT_MW_CTX_HEADER,
       VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
       VINEXT_PRERENDER_SPECULATIVE_HEADER,
+      // A page's static shell entry request, which only the prerender's own
+      // internal request may carry (server/headers.ts).
+      VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
       VINEXT_PRERENDER_CACHE_LIFE_HEADER,
       VINEXT_PRERENDER_LINK_HEADER,
       VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,
@@ -1576,6 +1581,7 @@ describe("filterInternalHeaders", () => {
     expect(result.has(VINEXT_PRERENDER_REWRITTEN_HEADER)).toBe(false);
     expect(result.has(VINEXT_PRERENDER_CACHE_LIFE_HEADER)).toBe(false);
     expect(result.has(VINEXT_PRERENDER_LINK_HEADER)).toBe(false);
+    expect(result.has(VINEXT_PRERENDER_SEGMENT_DATA_HEADER)).toBe(false);
     expect(result.has(VINEXT_REVALIDATE_HOST_HEADER)).toBe(false);
     expect(result.has(VINEXT_REVALIDATED_CACHE_TAG_HEADER)).toBe(false);
     expect(result.has(VINEXT_TRACE_BUFFERED_BODY_HEADER)).toBe(false);

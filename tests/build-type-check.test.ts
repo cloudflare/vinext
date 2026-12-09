@@ -175,6 +175,48 @@ describe("build type check", () => {
     expect(log.lines.at(-1)).toMatch(/^ {2}✓ Finished TypeScript in \d+ms$/);
   });
 
+  // `next build` checks the files of a Next.js app. The same app built by
+  // Next.js has no Vite config: vinext adds it, and Vite loads it without a
+  // type check, so the check leaves the loaded config file out.
+  it("leaves the Vite config file the build loaded out of the check", async () => {
+    const root = makeTypeScriptProject(`const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args.includes("--showConfig")) {
+  process.stdout.write(JSON.stringify({
+    compilerOptions: {},
+    files: ["./vite.config.ts", "./next.config.ts", "./app/page.tsx"],
+  }));
+  process.exit(0);
+}
+fs.writeFileSync(path.join(process.cwd(), "tsc-args.json"), JSON.stringify(args));
+process.exit(0);
+`);
+    writeFile(root, "vite.config.ts", "export default {};\n");
+    const log = captureLog();
+
+    await startTypeChecking({
+      root,
+      typescript: {},
+      appDir: path.join(root, "app"),
+      pagesDir: null,
+      viteConfigFile: path.join(root, "vite.config.ts"),
+      log,
+    });
+
+    const derived = path.join(root, ".next", "cache", "tsconfig.type-check.json");
+    const args = JSON.parse(fs.readFileSync(path.join(root, "tsc-args.json"), "utf8")) as string[];
+    expect(args.slice(0, 2)).toEqual(["--project", derived]);
+    // The derived config inherits everything else from the project's tsconfig,
+    // which stays as the user wrote it.
+    expect(JSON.parse(fs.readFileSync(derived, "utf8"))).toEqual({
+      extends: path.join(root, "tsconfig.json"),
+      files: [path.join(root, "next.config.ts"), path.join(root, "app", "page.tsx")],
+      include: [],
+    });
+    expect(log.lines.at(-1)).toMatch(/^ {2}✓ Finished TypeScript in \d+ms$/);
+  });
+
   it("skips validation with typescript.ignoreBuildErrors", async () => {
     const root = makeTypeScriptProject(FAILING_TSC);
     const log = captureLog();

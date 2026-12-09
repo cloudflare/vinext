@@ -22,9 +22,15 @@ type StyledJsxPluginOptions = {
  */
 export const STYLED_JSX_RUNTIME_ID = "virtual:vinext-styled-jsx-runtime";
 const RESOLVED_STYLED_JSX_RUNTIME_ID = `\0${STYLED_JSX_RUNTIME_ID}`;
-// `styled-jsx` and its subpaths, plus the Pages runtime virtual module.
-const STYLED_JSX_RESOLVE_RE = /^(?:styled-jsx(?:\/.*)?|virtual:vinext-styled-jsx-runtime)$/;
-const RESOLVED_STYLED_JSX_RUNTIME_RE = /^\0virtual:vinext-styled-jsx-runtime$/;
+// styled-jsx's `require("react")` in a server build that leaves React external.
+const RESOLVED_STYLED_JSX_REACT_ID = "\0vinext:styled-jsx-react";
+// `styled-jsx` and its subpaths, the Pages runtime virtual module, and the
+// `react` request styled-jsx's own files make.
+const STYLED_JSX_RESOLVE_RE =
+  /^(?:styled-jsx(?:\/.*)?|virtual:vinext-styled-jsx-runtime|react)$/;
+const RESOLVED_STYLED_JSX_RUNTIME_RE =
+  /^\0(?:virtual:vinext-styled-jsx-runtime|vinext:styled-jsx-react)$/;
+const STYLED_JSX_PACKAGE_FILE_RE = /[\\/]node_modules[\\/]styled-jsx[\\/]/;
 // Browser-side entry points: compiled `<style jsx>` imports `styled-jsx/style`,
 // and App Router style registries import `styled-jsx`.
 const STYLED_JSX_RUNTIME_IDS = ["styled-jsx", "styled-jsx/style"];
@@ -109,7 +115,33 @@ export function createStyledJsxPlugin(
     },
     resolveId: {
       filter: { id: STYLED_JSX_RESOLVE_RE },
-      async handler(source, _importer, resolveOptions) {
+      async handler(source, importer, resolveOptions) {
+        if (source === "react") {
+          // The server bundle compiles in styled-jsx (FRAMEWORK_PACKAGES in
+          // pages-node-externals.ts), and its CommonJS dist loads React with
+          // `require("react")`. With React external, Rolldown emits that as
+          // `createRequire(import.meta.url)("react")`, resolved from wherever
+          // the bundle sits, not from the project: a bundle written outside
+          // it can't find React. Next.js's server never compiles styled-jsx
+          // in; Node loads it from `next`'s dependencies, so its React comes
+          // from the same install (build/handle-externals.ts:279). Routing the
+          // request through an ES module in the bundle makes it an `import`
+          // of React, which the bundle's other React imports share.
+          if (
+            development ||
+            this.environment.name === "client" ||
+            !importer ||
+            !STYLED_JSX_PACKAGE_FILE_RE.test(importer)
+          ) {
+            return null;
+          }
+          const resolved = await this.resolve(source, importer, {
+            ...resolveOptions,
+            skipSelf: true,
+          });
+          // A bundled React (Workers) is already part of the module graph.
+          return resolved?.external ? RESOLVED_STYLED_JSX_REACT_ID : resolved;
+        }
         if (source === STYLED_JSX_RUNTIME_ID) return RESOLVED_STYLED_JSX_RUNTIME_ID;
         const packageJson = getNextPackageJson();
         if (development && packageJson && this.environment.name === "client") {
@@ -133,6 +165,12 @@ export function createStyledJsxPlugin(
     load: {
       filter: { id: RESOLVED_STYLED_JSX_RUNTIME_RE },
       handler(id) {
+        if (id === RESOLVED_STYLED_JSX_REACT_ID) {
+          // `require()` of this module returns its namespace: React's named
+          // exports for `React.createContext`, and `default` for styled-jsx's
+          // `_interopDefaultLegacy(React)["default"]`.
+          return 'export * from "react";\nexport { default } from "react";\n';
+        }
         if (id !== RESOLVED_STYLED_JSX_RUNTIME_ID) return null;
         // The Pages server render wraps each page in this registry so
         // `<style jsx>` rules reach the SSR HTML (server/pages-styled-jsx.ts).

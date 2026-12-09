@@ -226,6 +226,46 @@ export async function* scanWithExtensions(
   }
 }
 
+/**
+ * `scanWithExtensions` for several stems in one directory walk, grouped by
+ * stem in the walk's order. node's glob walks the whole tree for each pattern,
+ * and the walk dominates App Router discovery, so one walk for all stems
+ * replaces one per stem. Each stem keeps the declaration-file rule its own scan
+ * would apply.
+ */
+export async function scanStemsWithExtensions<Stem extends string>(
+  stems: readonly Stem[],
+  cwd: string,
+  extensions: readonly string[],
+  exclude?: (name: string) => boolean,
+  options: { keepDeclarationFiles?: readonly Stem[] } = {},
+): Promise<Map<Stem, string[]>> {
+  const files = new Map<string, string[]>(stems.map((stem) => [stem, []]));
+  const skipDeclarations = skipsDeclarationFiles(extensions);
+  const stemGlob = stems.length === 1 ? `**/${stems[0]}` : `**/{${stems.join(",")}}`;
+  const pattern = includeDotDirectoryMatches(buildExtensionGlob(stemGlob, extensions));
+  for await (const file of glob(pattern, {
+    cwd,
+    ...(exclude ? { exclude } : {}),
+  })) {
+    const slashed = toSlash(file);
+    // The glob matched `<stem>.<extension>`, and stems carry no dot.
+    const basename = slashed.slice(slashed.lastIndexOf("/") + 1);
+    const stem = basename.slice(0, basename.indexOf("."));
+    const stemFiles = files.get(stem);
+    if (!stemFiles) continue;
+    if (
+      skipDeclarations &&
+      !options.keepDeclarationFiles?.some((kept) => kept === stem) &&
+      slashed.endsWith(".d.ts")
+    ) {
+      continue;
+    }
+    stemFiles.push(slashed);
+  }
+  return files as Map<Stem, string[]>;
+}
+
 // optimizeDeps.entries globs for the route source files under `dir`.
 //
 // The dependency scan can't parse every TypeScript declaration file as a

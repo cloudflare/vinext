@@ -208,7 +208,9 @@ export function createWebpackLoadersPlugin(options: {
                 )
               : null;
         return [
-          ...(rulePlugin ? [rulePlugin] : []),
+          // Ahead of Vite's own plugins, as this plugin is in the app (a rule
+          // takes a module from Vite's asset, JSON or CSS handling).
+          ...(rulePlugin ? [{ ...rulePlugin, enforce: "pre" as const }] : []),
           createImportModuleAssetUrlPlugin(
             (file) => options.loadAssetUrl(file, command),
             options.onAsset,

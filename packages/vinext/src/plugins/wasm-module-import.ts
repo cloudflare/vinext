@@ -120,46 +120,54 @@ export function createWasmModuleImportPlugin(): Plugin {
     load: {
       // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
       filter: { id: /^\u0000vinext-wasm-(?:module|instance|workers):/ },
-      async handler(id: string) {
+      handler(id: string) {
         const workers = id.startsWith(WASM_WORKERS_PREFIX);
         if (workers || id.startsWith(WASM_INSTANCE_PREFIX)) {
-          const wasmFile = id.slice((workers ? WASM_WORKERS_PREFIX : WASM_INSTANCE_PREFIX).length);
-          this.addWatchFile(wasmFile);
-          let wasmModule: WebAssembly.Module;
-          try {
-            wasmModule = await WebAssembly.compile(new Uint8Array(fs.readFileSync(wasmFile)));
-          } catch (error) {
-            return this.error(
-              `[vinext] Could not read WASM file: ${wasmFile}: ${error instanceof Error ? error.message : String(error)}`,
+          // The instance module needs the compiled module's imports and
+          // exports (asynchronous); the `?module` module below stays a
+          // synchronous load.
+          const loadInstanceModule = async () => {
+            const wasmFile = id.slice(
+              (workers ? WASM_WORKERS_PREFIX : WASM_INSTANCE_PREFIX).length,
             );
-          }
-          if (workers) {
-            // A worker app may instantiate the default export itself, with
-            // imports it provides (wasm-bindgen's `wbg`, an `env`): only a
-            // module whose imports all resolve gets instantiated, so those
-            // keep building, and only their named imports are missing.
-            let instantiable = true;
-            for (const { module } of WebAssembly.Module.imports(wasmModule)) {
-              const resolved = await this.resolve(module, wasmFile);
-              if (!resolved || resolved.external) {
-                instantiable = false;
-                break;
+            this.addWatchFile(wasmFile);
+            let wasmModule: WebAssembly.Module;
+            try {
+              wasmModule = await WebAssembly.compile(new Uint8Array(fs.readFileSync(wasmFile)));
+            } catch (error) {
+              return this.error(
+                `[vinext] Could not read WASM file: ${wasmFile}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+            if (workers) {
+              // A worker app may instantiate the default export itself, with
+              // imports it provides (wasm-bindgen's `wbg`, an `env`): only a
+              // module whose imports all resolve gets instantiated, so those
+              // keep building, and only their named imports are missing.
+              let instantiable = true;
+              for (const { module } of WebAssembly.Module.imports(wasmModule)) {
+                const resolved = await this.resolve(module, wasmFile);
+                if (!resolved || resolved.external) {
+                  instantiable = false;
+                  break;
+                }
               }
+              return {
+                code: instanceModuleSource(wasmFile, wasmModule, "workers", instantiable),
+                moduleType: "js" as const,
+              };
             }
             return {
-              code: instanceModuleSource(wasmFile, wasmModule, "workers", instantiable),
-              moduleType: "js",
+              code: instanceModuleSource(
+                wasmFile,
+                wasmModule,
+                this.environment?.config.consumer === "client" ? "client" : "server",
+                true,
+              ),
+              moduleType: "js" as const,
             };
-          }
-          return {
-            code: instanceModuleSource(
-              wasmFile,
-              wasmModule,
-              this.environment?.config.consumer === "client" ? "client" : "server",
-              true,
-            ),
-            moduleType: "js",
           };
+          return loadInstanceModule();
         }
         // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
         const filePath = id.replace(/^\u0000vinext-wasm-module:/, "");

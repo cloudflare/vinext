@@ -145,9 +145,17 @@ describe("createRuntimePrerenderStages", () => {
       void stages.controller.waitForStage(RenderStage.ShellRuntime).then(() => {
         setTimeout(() => abort.abort(), 0);
       });
+      // React writes an aborted hole's error row once the abort happened, so
+      // the row waits for it (else it would land before the abort, in the
+      // session stage, and rightly be kept).
       return source.pipeThrough(
         new TransformStream<Uint8Array, Uint8Array>({
-          flush(controller) {
+          async flush(controller) {
+            if (!abort.signal.aborted) {
+              await new Promise((resolve) =>
+                abort.signal.addEventListener("abort", resolve, { once: true }),
+              );
+            }
             controller.enqueue(encoder.encode("error-row;"));
           },
         }),

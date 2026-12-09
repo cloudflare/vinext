@@ -3466,6 +3466,9 @@ describe("App Router entry templates", () => {
     });
 
     expect(code).not.toContain('"@vitejs/plugin-rsc/rsc"');
+    // Segment data collection still decodes client references through the
+    // server require, which only that import would install.
+    expect(code).toContain("__setRequireModule({");
     expect(code).not.toContain("app-server-action-execution.js");
     expect(code).not.toContain("decodeAction,");
     expect(code).not.toContain("decodeFormState,");

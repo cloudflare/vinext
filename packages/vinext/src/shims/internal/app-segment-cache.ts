@@ -25,6 +25,7 @@ import {
   APP_STREAMING_METADATA_OUTLET_ID_PREFIX,
   type AppElements,
 } from "../../server/app-elements.js";
+import { createAppElementsWireSlotIdFromWireTreePath } from "../../server/app-elements-wire-key.js";
 import {
   HEAD_SEGMENT_REQUEST_KEY,
   ROOT_SEGMENT_REQUEST_KEY,
@@ -34,6 +35,10 @@ import {
   parseSegmentRequestKeyPart,
 } from "../../server/app-segment-request-key.js";
 import type { PrefetchedRouteTree } from "./app-prefetched-route-tree.js";
+import {
+  SEGMENT_CACHE_ROUTE_TREE_READER,
+  type SegmentCacheRouteTreeReaderScope,
+} from "./segment-cache-route-tree-reader.js";
 
 /** A stored vary path part that matches any value (Next's `Fallback`). */
 export const FALLBACK: unique symbol = Symbol.for("vinext.segmentCache.fallback");
@@ -375,7 +380,10 @@ export function describeRouteTreeSegments(tree: PrefetchedRouteTree): RouteTreeS
         branchLeaf ??= childLeaf;
       } else if (childLeaf !== null) {
         // The slot id names its owner's tree path, which is the owner's key.
-        bySlotId.set(`slot:${slotName}:${requestKeyToWireTreePath(key)}`, childLeaf);
+        bySlotId.set(
+          createAppElementsWireSlotIdFromWireTreePath(slotName, requestKeyToWireTreePath(key)),
+          childLeaf,
+        );
       }
     }
     return branchLeaf;
@@ -580,6 +588,11 @@ export function readRouteEntry(
   return null;
 }
 
+// The prefetch policy plans a route's static attempts from its cached tree,
+// and reads it through this slot (see segment-cache-route-tree-reader.ts).
+(globalThis as SegmentCacheRouteTreeReaderScope)[SEGMENT_CACHE_ROUTE_TREE_READER] = (key) =>
+  readRouteEntry(key)?.tree ?? null;
+
 export function deleteRouteEntry(entry: RouteEntry, cache: SegmentCache = getSegmentCache()): void {
   cache.routes.delete(routeEntryPath(entry.key, entry.couldBeIntercepted));
 }
@@ -636,7 +649,12 @@ export function placeAppElement(
       return { key: wire === "/" ? ROOT_SEGMENT_REQUEST_KEY : wire, role: id };
     }
     case "page":
-      if (parsed.interceptionContext !== null || `route:${parsed.path}` !== routeId) return null;
+      if (
+        parsed.interceptionContext !== null ||
+        AppElementsWire.encodeRouteId(parsed.path, null) !== routeId
+      ) {
+        return null;
+      }
       return described?.page ? { key: described.page, role: SEGMENT_PAGE_ROLE } : null;
     case "slot": {
       const leaf =

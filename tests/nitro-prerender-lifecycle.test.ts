@@ -43,11 +43,12 @@ function setup(options: { deferPostBuild?: boolean } = {}) {
     root,
     nextConfig: { output: undefined, pageExtensions: ["tsx"] },
     prerenderConfig: { routes: "*" },
-    deferPostBuild: options.deferPostBuild,
   } as unknown as BuildLifecycleContext;
   const onHostPrerendered = vi.fn();
   const plugins = createBuildLifecyclePlugins({
     createContext: () => context,
+    // The lifecycle sets the context's deferPostBuild from this option.
+    shouldDeferPostBuild: () => options.deferPostBuild === true,
     isEnabled: () => true,
     shouldPrepare: () => false,
     shouldBuildPlainPages: () => false,

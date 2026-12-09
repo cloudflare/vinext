@@ -137,7 +137,10 @@ export const observedRuntime = process.env.NEXT_RUNTIME
       ["edge", "edge"],
       ["nodejs", "nodejs"],
     ] as const) {
-      const response = await fetch(`${baseUrl}/${route}.rsc`, {
+      // Next.js posts an action to the page's own URL (fetchServerAction in
+      // client/components/router-reducer/reducers/server-action-reducer.ts:151);
+      // since #4471 `.rsc` is no route suffix, so `/edge.rsc` matches no route.
+      const response = await fetch(`${baseUrl}/${route}`, {
         method: "POST",
         headers: {
           Accept: "text/x-component",

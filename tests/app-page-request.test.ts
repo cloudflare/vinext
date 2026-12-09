@@ -226,9 +226,15 @@ describe("app page request helpers", () => {
     }
   });
 
-  // Next.js runs every slot's generators in one chain, where a later slot's
-  // generator can leave a row without a param that vinext's separate chains
-  // never see, so vinext doesn't store such a route.
+  // Next.js 16.4.6 runs every slot's generators in one chain, and a parent a
+  // later generator returns nothing for passes through without that param
+  // (build/static-paths/app.ts `generateRouteStaticParams`, 789-799). A row
+  // missing a param means not every param was generated
+  // (`hadAllParamsGenerated`, 1122-1124), so no path is built, and with no
+  // generator on the last dynamic segment `prerenderedRoutes` stays undefined
+  // (1425-1433): the route isn't SSG, has no prerender-manifest entry, and
+  // its `fallback: false` never applies (build/index.ts 2710-2721,
+  // templates/app-page-runtime.ts 1229-1240). Any params render.
   it("never confirms a route whose parallel route slots export generators", async () => {
     const check = (params: { a: string; b: string }) =>
       runWithRequestContext(createRequestContext(), () =>
@@ -264,7 +270,12 @@ describe("app page request helpers", () => {
       response: null,
       generatesEveryParam: false,
     });
-    expect((await check({ a: "x", b: "2" })).response?.status).toBe(404);
+    // `{ a: "y" }` comes out without `b`, so the route builds no paths and
+    // an ungenerated `b` renders too.
+    expect(await check({ a: "x", b: "2" })).toEqual({
+      response: null,
+      generatesEveryParam: false,
+    });
   });
 
   it("decides a miss under a parent no generator gives from every parent's rows", async () => {

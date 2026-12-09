@@ -243,7 +243,11 @@ export function deferResponseStoreAdmission(
             return;
           }
           controller.enqueue(result.value);
-          await writeAdmission(result.value);
+          // Queued, not awaited: a TransformStream write waits for its reader,
+          // and the foreground must not wait for admission, as Next.js streams
+          // a page it doesn't store while it renders. Admission needs the
+          // whole body anyway, so the queue holds no more than it would.
+          void writeAdmission(result.value);
         } catch (error) {
           releaseSource();
           controller.error(error);

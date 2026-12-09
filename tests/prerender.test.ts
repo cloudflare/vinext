@@ -2863,6 +2863,76 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
     }
   });
 
+  it("fails a generated row without the param of a segment exporting dynamicParams = false", async () => {
+    // Ported from Next.js: packages/next/src/build/static-paths/app.ts:1087-1107
+    const root = tmpDir("vinext-prerender-dynamic-params-segment-");
+    const outDir = path.join(root, "out");
+    const appDir = path.join(root, "app");
+    fs.mkdirSync(path.join(appDir, "[lang]", "[slug]"), { recursive: true });
+    fs.writeFileSync(
+      path.join(appDir, "layout.tsx"),
+      "export default function Layout({ children }) { return children; }\n",
+    );
+    fs.writeFileSync(
+      path.join(appDir, "[lang]", "layout.tsx"),
+      "export const dynamicParams = false;\nexport default function Layout({ children }) { return children; }\n",
+    );
+    fs.writeFileSync(
+      path.join(appDir, "[lang]", "[slug]", "page.tsx"),
+      "export default function Page() { return null; }\n",
+    );
+
+    // Only the page generates params, and only its own.
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/__vinext/prerender/static-params") {
+        res.setHeader("content-type", "application/json");
+        res.end(
+          url.searchParams.get("pattern") === "/:lang/:slug"
+            ? JSON.stringify([{ slug: "hello" }])
+            : "null",
+        );
+        return;
+      }
+      res.setHeader("content-type", "text/html");
+      res.end(
+        "<html><body>" +
+          runtimeRscChunkScript(`0:["$","div",null,{}]\n`) +
+          runtimeRscDoneScript() +
+          "</body></html>",
+      );
+    });
+
+    const port = await listen(server);
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const routes = await appRouter(appDir);
+      const config = await resolveNextConfig({});
+
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath: path.join(root, "dist", "server", "index.js"),
+        routes,
+        outDir,
+        config,
+        root,
+        _prodServer: { port },
+      });
+
+      expect(result.routes.find((r) => r.route === "/:lang/:slug")).toEqual({
+        route: "/:lang/:slug",
+        status: "error",
+        error: `Error: Segment "${path.join("app", "[lang]", "layout.tsx")}" exports "dynamicParams: false" but the param "lang" is missing from the generated route params.`,
+        fatal: true,
+      });
+    } finally {
+      await closeServer(server);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("still warn-skips (does not fail) when the static-params endpoint 404s (disabled/stale secret)", async () => {
     const root = tmpDir("vinext-prerender-gsp-secret-");
     const outDir = path.join(root, "out");

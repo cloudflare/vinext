@@ -24,6 +24,22 @@ import {
   runWranglerVersionUpload,
 } from "../packages/cloudflare/src/version-deploy.js";
 
+/**
+ * A project root with its own cf package. Without one, cf resolves through
+ * NODE_PATH, which the test runner points at the workspace's hoisted
+ * packages, so the bin would be the workspace's cf.
+ */
+function createCfProjectRoot(prefix: string): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const packageDir = path.join(root, "node_modules/cf");
+  fs.mkdirSync(packageDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(packageDir, "package.json"),
+    JSON.stringify({ name: "cf", bin: { cf: "bin/cf" } }),
+  );
+  return root;
+}
+
 describe("Cloudflare Wrangler version deployment helpers", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -79,7 +95,7 @@ describe("Cloudflare Wrangler version deployment helpers", () => {
 
   it("uses cf for a Build Output version upload", () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-cf-upload-"));
+    const root = createCfProjectRoot("vinext-cf-upload-");
     const configPath = path.join(root, ".cloudflare/output/v0/workers/default/worker.config.json");
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, JSON.stringify({ name: "my-worker" }));
@@ -607,7 +623,7 @@ describe("Cloudflare Wrangler version deployment helpers", () => {
       }),
       stderr: "",
     }));
-    const root = "/tmp/app";
+    const root = createCfProjectRoot("vinext-cf-deploy-");
     const bin = path.join(root, "node_modules/cf/bin/cf");
     expect(runCfDeploymentStatus(root, { name: "my-worker" }, execute as never).deploymentId).toBe(
       "current",
@@ -667,5 +683,6 @@ describe("Cloudflare Wrangler version deployment helpers", () => {
       [bin, "workers", "triggers", "deploy", "--prebuilt", "--mode", "staging"],
       expect.objectContaining({ cwd: root, shell: false }),
     );
+    fs.rmSync(root, { recursive: true, force: true });
   });
 });

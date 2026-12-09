@@ -141,7 +141,8 @@ describe("SCSS preprocessing (Pages Router)", () => {
     const css = await cssRes.text();
     expect(css).not.toContain("$var");
     expect(css.toLowerCase()).toMatch(RESOLVED_BLUE_REGEX);
-  });
+    // The first request compiles the page, `_app` and the Sass stylesheet.
+  }, 30_000);
 
   it("links and serves resolved SCSS through the production Pages Router server", async () => {
     // End-to-end production parity check. Mirrors what a Next.js
@@ -150,7 +151,9 @@ describe("SCSS preprocessing (Pages Router)", () => {
     // A failure here is what produces `rgb(0, 0, 0)` in the deploy suite
     // (the browser sees `color: $var` which is invalid CSS and falls back
     // to the user-agent default).
-    const outDir = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-scss-pages-build-"));
+    // Inside the fixture, whose `node_modules` the server output loads React
+    // from: a Pages server build keeps React external, as `next build` does.
+    const outDir = await fs.mkdtemp(path.join(tmpDir, "build-"));
     try {
       await build({
         root: tmpDir,

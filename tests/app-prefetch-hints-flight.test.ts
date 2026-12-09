@@ -89,7 +89,8 @@ describe("decodePrerenderedFlight", () => {
       {
         cwd: process.cwd(),
         env: { ...process.env, NODE_ENV: "production" },
-        timeout: 20_000,
+        // Starting Vite in the subprocess takes most of it.
+        timeout: 60_000,
       },
     );
 
@@ -98,5 +99,6 @@ describe("decodePrerenderedFlight", () => {
     // the collector measures the payload the page actually sent.
     expect(reencoded).toContain('I["/app/button.tsx",["button","$1"],"Button",1]');
     expect(reencoded).toContain('{"page":["$","$L2",null,{"label":"hi"}]}');
-  });
+    // The subprocess's own timeout ends it first.
+  }, 90_000);
 });

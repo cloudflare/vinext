@@ -807,7 +807,14 @@ describe("App Router route graph builder", () => {
       // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
       // ("keeps a named-only matcher when every declared slot matches"):
       // /named-catchall/foo renders @specific/foo and @catchall/[...slug].
-      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      // Unlike that fixture, @dynamic here has no page or default for /foo, so
+      // Next.js 16.4.6's strict route matching (the default) omits the matcher
+      // (server/lib/router-utils/normalize-catchall-routes.ts:312,
+      // pruneUnrenderableRoutes); the
+      // slot filling below is what `deprecated.looseRouteMatching` renders.
+      const strict = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      expect(strict.routes.some((route) => route.pattern === "/named-sibling/foo")).toBe(false);
+      const graph = await buildLooseGraph();
 
       const foo = findRoute(graph.routes, "/named-sibling/foo");
       const slot = (name: string) => foo.parallelSlots.find((entry) => entry.name === name);

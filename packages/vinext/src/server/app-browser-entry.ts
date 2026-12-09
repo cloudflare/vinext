@@ -4234,6 +4234,7 @@ function bootstrapHydration(
       }
       return createFromFetch<unknown>(Promise.resolve(response));
     },
+    isOptimisticRouteRetired: (routeId) => optimisticRouteTemplates.isRetired(routeId),
     claimCurrentHistoryTreeSnapshot: (historyUpdateMode, previousHistoryState) =>
       historyController.claimCurrentHistoryTreeSnapshot(historyUpdateMode, previousHistoryState),
     commitAppOwnedHistoryStateWrite: (historyUpdateMode, previousHistoryState) =>

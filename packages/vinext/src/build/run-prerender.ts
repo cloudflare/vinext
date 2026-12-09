@@ -435,6 +435,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         serverDir,
         buildOutDir,
         clientDir,
+        root,
         // An MDX segment's `instant` decides whether its Cache Components
         // route may block, as the browser entry's instant config reads it.
         readMdxEsm:

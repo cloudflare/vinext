@@ -63,6 +63,10 @@ import {
 } from "./ast-utils.js";
 import { optimizedDependencySource, type DepsOptimizerLike } from "./cjs-default-import-interop.js";
 import { runtimeFromId, withAppRouteRuntime, withoutAppRouteRuntime } from "./app-route-runtime.js";
+import { isPagesExternalCandidate } from "./pages-node-externals.js";
+import { packageNameFromSpecifier } from "../utils/package-name.js";
+
+const NO_BUNDLED_PACKAGES: ReadonlySet<string> = new Set();
 
 export type EdgeRuntimeProject = {
   root: string;
@@ -445,7 +449,32 @@ export function createEdgeRuntimeConditionsPlugin(
         }
 
         const resolved = await this.resolve(id, importer, { ...options, skipSelf: true });
-        if (!resolved || resolved.external || resolved.id.startsWith("\0")) return resolved;
+        if (!resolved || resolved.id.startsWith("\0")) return resolved;
+        // A Pages production build leaves a Pages file's packages external
+        // (plugins/pages-node-externals.ts), and Node then loads them with
+        // its `node` condition. Next.js externalizes only Node.js Pages code:
+        // an Edge API route or page compiles in the Edge bundle, where every
+        // package is bundled with the Edge conditions (webpack's
+        // handleExternals runs for the server compiler only,
+        // build/webpack-config.ts; Turbopack's edge context installs no
+        // ExternalCjsModulesResolvePlugin, crates/next-core/src/next_edge/context.rs).
+        // So an Edge-only importer bundles the file the Edge conditions pick.
+        // An App Router route copy keeps the externals its graph decided, and
+        // React, `next` and vinext stay external: the Edge route shares the
+        // renderer's single copy, as Next.js's Edge bundle shares its own.
+        // Dev keeps Vite's externals: its module runner loads an external
+        // CommonJS package natively, and can't evaluate one it inlines.
+        if (resolved.external) {
+          const packageName = packageNameFromSpecifier(id);
+          if (
+            config.command !== "build" ||
+            routeRuntimeCopy ||
+            !packageName ||
+            !isPagesExternalCandidate(packageName, NO_BUNDLED_PACKAGES)
+          ) {
+            return resolved;
+          }
+        }
         const reactServer =
           middlewareLayer || this.environment.config.resolve.conditions.includes("react-server");
         let edgeResolver = edgeResolvers.get(reactServer);
@@ -461,6 +490,10 @@ export function createEdgeRuntimeConditionsPlugin(
           routeRuntimeCopy ? withoutAppRouteRuntime(importer) : importer,
         );
         if (!edgeId || !path.isAbsolute(cleanId(edgeId))) return resolved;
+        if (resolved.external) {
+          edgePackageFiles.set(cleanId(edgeId), middlewareLayer);
+          return { id: edgeId };
+        }
         // vinext:app-route-runtime left this import canonical on purpose: a
         // framework package or a "use client" boundary keeps one identity.
         if (routeRuntimeCopy && runtimeFromId(resolved.id) !== "edge") return resolved;

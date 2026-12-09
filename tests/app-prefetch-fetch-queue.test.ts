@@ -272,11 +272,16 @@ describe("app prefetch fetch queue priority", () => {
     const queue = await loadQueue();
     const { releases, schedule, started } = track(queue);
 
+    // The queue runs the most recently scheduled request first (Next.js's
+    // compareQueuePriority, scheduler.ts:2695-2716), so the four that fill
+    // the default slots start before the two that wait are scheduled.
     for (let index = 0; index < 4; index++) void schedule(`low-${index}`, "low");
+    await flushMicrotasks();
     const six = schedule("6", "low");
     void schedule("5", "low");
     await flushMicrotasks();
     expect(started).toHaveLength(4);
+    expect(started).not.toContain("6");
 
     // The hover bandwidth has room, so the bumped request is sent at once.
     queue.bumpAppPrefetchFetch(six, "high");

@@ -9,7 +9,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import path from "pathslash";
+import path, { toSlash } from "pathslash";
 import { CompileError } from "./compile-error.js";
 import { paint } from "./log.js";
 
@@ -197,7 +197,7 @@ async function getTypeScriptConfigurationCli(options: {
   baseDir: string;
   tsConfigPath: string;
   tscPath: string;
-}): Promise<{ compilerOptions: Record<string, unknown> }> {
+}): Promise<{ compilerOptions: Record<string, unknown>; files?: string[] }> {
   const result = await runTypeScriptCli({
     cwd: options.baseDir,
     tscPath: options.tscPath,
@@ -208,7 +208,10 @@ async function getTypeScriptConfigurationCli(options: {
     throw new Error([result.stdout, result.stderr].filter(Boolean).join("\n").trim());
   }
   try {
-    return JSON.parse(result.stdout) as { compilerOptions: Record<string, unknown> };
+    return JSON.parse(result.stdout) as {
+      compilerOptions: Record<string, unknown>;
+      files?: string[];
+    };
   } catch (cause) {
     throw new Error(`Could not parse output from TypeScript's --showConfig.`, { cause });
   }
@@ -223,14 +226,19 @@ export async function runTypeCheckCli(options: {
   tsConfigPath: string;
   tscPath: string;
   cacheDir?: string;
+  /** Root files to leave out of the check (see VerifyTypeScriptOptions.excludeFiles). */
+  excludeFiles?: readonly string[];
 }): Promise<TypeCheckResult> {
   const configuration = await getTypeScriptConfigurationCli(options);
   const incremental = Boolean(
     configuration.compilerOptions?.incremental || configuration.compilerOptions?.composite,
   );
+  const project = projectWithoutFiles(options, configuration.files);
+  // Every root file was excluded: nothing of the app to check.
+  if (project === null) return { incremental };
   const args = [
     "--project",
-    options.tsConfigPath,
+    project,
     "--noEmit",
     "--declarationMap",
     "false",
@@ -247,4 +255,68 @@ export async function runTypeCheckCli(options: {
   });
   if (result.exitCode !== 0) throw new CompileError();
   return { incremental };
+}
+
+/**
+ * Whether `fileName` is one of `excluded`, by path or by real path.
+ */
+export function isExcludedFile(fileName: string, excluded: readonly string[]): boolean {
+  if (excluded.length === 0) return false;
+  const candidates = new Set([path.resolve(fileName)]);
+  try {
+    candidates.add(toSlash(fs.realpathSync(fileName)));
+  } catch {
+    // A file tsc listed that is gone keeps its listed path.
+  }
+  return excluded.some((file) => {
+    if (candidates.has(path.resolve(file))) return true;
+    try {
+      return candidates.has(toSlash(fs.realpathSync(file)));
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * The `--project` for the check: the project's tsconfig, or, when some of its
+ * root files are excluded, a config next to the build cache that extends it
+ * and lists its other root files. tsc has no flag to drop a root file, and the
+ * project's `exclude` is left as the user wrote it. Null when every root file
+ * is excluded.
+ */
+function projectWithoutFiles(
+  options: {
+    baseDir: string;
+    tsConfigPath: string;
+    cacheDir?: string;
+    excludeFiles?: readonly string[];
+  },
+  files: string[] | undefined,
+): string | null {
+  const excluded = options.excludeFiles ?? [];
+  if (!files || excluded.length === 0) return options.tsConfigPath;
+  // --showConfig lists root files relative to the config's directory.
+  const configDir = path.dirname(path.resolve(options.baseDir, options.tsConfigPath));
+  const rootFiles = files.map((file) => path.resolve(configDir, file));
+  const kept = rootFiles.filter((file) => !isExcludedFile(file, excluded));
+  if (kept.length === rootFiles.length) return options.tsConfigPath;
+  if (kept.length === 0) return null;
+
+  const outDir = options.cacheDir ?? path.join(options.baseDir, ".next", "cache");
+  const derivedPath = path.join(outDir, "tsconfig.type-check.json");
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(
+    derivedPath,
+    JSON.stringify(
+      {
+        extends: path.resolve(options.baseDir, options.tsConfigPath),
+        files: kept,
+        include: [],
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  return derivedPath;
 }

@@ -408,7 +408,10 @@ export default function Page() {
   it("stops recursive forwarding after an owner-route middleware rewrite", async () => {
     const loopActionId = findActionId(builtSource, "$$hoist_0_loopAction");
     const response = await handler(actionRequest("/", loopActionId, []));
-    expect([200, 404]).toContain(response.status);
+    // Once forwarding stops, "/" doesn't own the action: like Next.js, an
+    // unrecognized action id of the Server Reference shape is a 409
+    // (app-render/action-handler.ts getUnrecognizedActionStatusCode).
+    expect([200, 409]).toContain(response.status);
     expect(await response.text()).not.toContain("LOOP_ACTION_EXECUTED");
   });
 });

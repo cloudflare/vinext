@@ -1519,7 +1519,11 @@ describe("app page render lifecycle", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("text/x-component");
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    // Next.js 16.4.6 buffers the MISS of a page it generates statically and
+    // sends it with the entry's policy (build/templates/app-page-runtime.ts:
+    // 2089-2109, `isSSG` with a numeric revalidate). Without a prerender
+    // manifest the route policy stands in for `isSSG`.
+    expect(response.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
     await expect(response.text()).resolves.toBe("flight-data");
 
@@ -1621,6 +1625,11 @@ describe("app page render lifecycle", () => {
         });
       },
       revalidateSeconds: 60,
+      // The build found the route dynamic, so its MISS streams, as Next.js
+      // 16.4.6 streams a page its prerender manifest doesn't list (`isSSG`
+      // false, build/templates/app-page-runtime.ts:614-619, 2089-2092); a
+      // listed one would wait for its whole render.
+      staticGeneration: "dynamic",
     });
 
     expect(response.status).toBe(200);
@@ -2721,7 +2730,9 @@ describe("app page render lifecycle", () => {
     });
 
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    // The request isn't in draft mode, so Next.js 16.4.6 buffers the MISS and
+    // sends the entry's policy (build/templates/app-page-runtime.ts:2083-2109).
+    expect(response.headers.get("cache-control")).toBe("s-maxage=30, stale-while-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
     expect(response.headers.get("set-cookie")).toBe("draft=1; Path=/");
     await expect(response.text()).resolves.toBe("<html>page</html>");
@@ -3771,7 +3782,9 @@ describe("ISR storage of a page's special error", () => {
     });
 
     expect(response.status).toBe(404);
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    // Stored with its status, the MISS is sent with the entry's policy, as
+    // Next.js 16.4.6 sends a buffered entry (app-page-runtime.ts:2089-2109).
+    expect(response.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
     await expect(response.text()).resolves.toBe("page:404");
     await Promise.all(common.waitUntilPromises);
@@ -4878,11 +4891,16 @@ describe("runtime ISR renders that report an error", () => {
   };
 
   for (const isRscRequest of [false, true]) {
-    it(`streams a live miss but never stores it (${isRscRequest ? "RSC" : "HTML"})`, async () => {
+    // Next.js 16.4.6 buffers an SSG page's MISS until its entry is stored, so
+    // an error a Suspense boundary reports after the shell still reaches the
+    // response: the response cache entry carries it and the page answers a
+    // 500 it never stores (build/templates/app-page-runtime.ts:1862, the
+    // `'error' in cacheEntry` branch).
+    it(`answers a live miss that reports an error with a 500 it never stores (${isRscRequest ? "RSC" : "HTML"})`, async () => {
       const render = async (reportsError: boolean) => {
         const common = createCommonOptions();
         const late = lateRender(reportsError && "flight");
-        const response = await renderAppPageLifecycle({
+        const responsePromise = renderAppPageLifecycle({
           ...common.options,
           isProduction: true,
           isRscRequest,
@@ -4890,14 +4908,17 @@ describe("runtime ISR renders that report an error", () => {
           renderToReadableStream: late.renderToReadableStream,
           revalidateSeconds: 60,
         });
+        // The MISS waits for the whole render, so the error is released
+        // while it waits.
         late.release();
+        const response = await responsePromise;
         await response.arrayBuffer();
         await Promise.all(common.waitUntilPromises);
         return { isrSet: common.isrSet, response };
       };
 
       const failed = await render(true);
-      expect(failed.response.status).toBe(200);
+      expect(failed.response.status).toBe(500);
       expect(failed.isrSet).not.toHaveBeenCalled();
       // Only a build's prerender reads the marker.
       expect(failed.response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
@@ -4967,7 +4988,7 @@ describe("runtime ISR renders that report an error", () => {
     const render = async (reportsError: boolean) => {
       const common = createCommonOptions();
       const late = lateRender(reportsError && "document");
-      const response = await renderAppPageLifecycle({
+      const responsePromise = renderAppPageLifecycle({
         ...common.options,
         isCacheCandidate: true,
         isProduction: true,
@@ -4976,7 +4997,10 @@ describe("runtime ISR renders that report an error", () => {
         renderToReadableStream: late.renderToReadableStream,
         revalidateSeconds: 60,
       });
+      // The MISS waits for its store decision (Next.js 16.4.6 buffers an SSG
+      // page's MISS), so the render is released while it waits.
       late.release();
+      const response = await responsePromise;
       await response.text();
       await Promise.all(common.waitUntilPromises);
       // The document rendered to be stored beside the payload.
@@ -5387,7 +5411,11 @@ describe("static routes under the default revalidate = false", () => {
     ]);
   });
 
-  it("does not send static headers on an RSC miss that can still turn dynamic", async () => {
+  // Next.js 16.4.6 buffers an SSG page's MISS until its entry is stored, so
+  // the render can no longer turn dynamic when headers go out, and a
+  // `revalidate = false` entry is sent with the one-year policy
+  // (build/templates/app-page-runtime.ts:2089-2117, CACHE_ONE_YEAR_SECONDS).
+  it("sends static headers on an RSC miss only once its entry is stored", async () => {
     const common = createCommonOptions();
 
     const response = await renderAppPageLifecycle({
@@ -5398,10 +5426,10 @@ describe("static routes under the default revalidate = false", () => {
     });
 
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
-    expect(response.headers.get("cache-control")).not.toBe(STATIC_CACHE_CONTROL);
-    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get("cache-control")).toBe(STATIC_CACHE_CONTROL);
     await response.arrayBuffer();
     await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet.mock.calls.map(([key]) => key)).toEqual(["rsc:/posts/post"]);
   });
 
   // The literal route and the `[]` generateStaticParams route both render

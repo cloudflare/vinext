@@ -452,6 +452,9 @@ describe("pages page data", () => {
         return { appValue: "preserved", pageProps: { discarded: true } };
       },
     });
+    // getStaticPaths needs getStaticProps (Next.js render.tsx:601-605); the
+    // fallback shell renders without running it.
+    const getStaticProps = vi.fn(() => ({ props: { fromStatic: true } }));
     const result = await resolvePagesPageData(
       createOptions({
         AppComponent,
@@ -460,6 +463,7 @@ describe("pages page data", () => {
           getStaticPaths() {
             return { fallback: true, paths: [] };
           },
+          getStaticProps,
         },
         route: { isDynamic: true },
       }),
@@ -471,6 +475,7 @@ describe("pages page data", () => {
       pageProps: {},
       props: { appValue: "preserved", pageProps: {} },
     });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it("preserves custom app props during stale ISR regeneration", async () => {
@@ -685,6 +690,7 @@ describe("pages page data", () => {
   });
 
   it("returns a notFound signal when getStaticPaths excludes a dynamic HTML path", async () => {
+    const getStaticProps = vi.fn(async () => ({ props: {} }));
     const result = await resolvePagesPageData(
       createOptions({
         pageModule: {
@@ -694,6 +700,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: "hello-world" } }],
             };
           },
+          getStaticProps,
         },
         params: { slug: "missing" },
         query: { slug: "missing" },
@@ -703,6 +710,7 @@ describe("pages page data", () => {
     );
 
     expect(result).toEqual({ kind: "notFound", noFallback: true });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -913,6 +921,7 @@ describe("pages page data", () => {
   });
 
   it("requires every dynamic key for mixed required and optional catch-all routes", async () => {
+    const getStaticProps = vi.fn(async () => ({ props: {} }));
     const result = await resolvePagesPageData(
       createOptions({
         pageModule: {
@@ -922,6 +931,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: [] } }],
             };
           },
+          getStaticProps,
         },
         params: { category: "guides" },
         query: { category: "guides" },
@@ -932,6 +942,7 @@ describe("pages page data", () => {
     );
 
     expect(result).toEqual({ kind: "notFound", noFallback: true });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it("accepts mixed required and empty optional catch-all params", async () => {
@@ -968,6 +979,7 @@ describe("pages page data", () => {
     ["false", false],
     ["empty array", []],
   ])("rejects required catch-all %s", async (_label, slug) => {
+    const getStaticProps = vi.fn(async () => ({ props: {} }));
     const result = await resolvePagesPageData(
       createOptions({
         pageModule: {
@@ -977,6 +989,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug } }],
             };
           },
+          getStaticProps,
         },
         params: { slug: ["guide"] },
         query: { slug: ["guide"] },
@@ -987,6 +1000,7 @@ describe("pages page data", () => {
     );
 
     expect(result).toEqual({ kind: "notFound", noFallback: true });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it("runs page getInitialProps with the original request URL and asPath", async () => {
@@ -1201,6 +1215,7 @@ describe("pages page data", () => {
   });
 
   it("returns JSON 404 envelope for data requests when getStaticPaths excludes a path", async () => {
+    const getStaticProps = vi.fn(async () => ({ props: {} }));
     const result = await resolvePagesPageData(
       createOptions({
         isDataReq: true,
@@ -1211,6 +1226,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: "hello-world" } }],
             };
           },
+          getStaticProps,
         },
         params: { slug: "missing" },
         query: { slug: "missing" },
@@ -1226,6 +1242,7 @@ describe("pages page data", () => {
     expect(result.response.status).toBe(404);
     expect(result.response.headers.get("content-type")).toBe("application/json");
     await expect(result.response.json()).resolves.toEqual({ notFound: true });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it("returns JSON 404 envelope for data requests when getStaticProps returns notFound", async () => {
@@ -2554,6 +2571,9 @@ describe("pages page data", () => {
         pageModule: {
           async getStaticPaths() {
             return { fallback: false, paths: [{ params: { slug: "known" } }] };
+          },
+          async getStaticProps() {
+            return { props: {} };
           },
         },
         params: { slug: "unknown" },

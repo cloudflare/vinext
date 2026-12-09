@@ -291,7 +291,11 @@ describe("generateRouteTypes", () => {
     });
   });
 
-  it("maps slots to the owning layout when the slot directory has no layout", async () => {
+  it("leaves a slot out of LayoutSlotMap when its parent segment has no layout", async () => {
+    // Next.js 16.4.6 keys a slot by its parent segment (build/file-classifier.ts:13-24,
+    // `parent: "/dashboard"`) and adds it only to a layout route of that exact
+    // path (server/lib/router-utils/route-types-utils.ts:331-335), so without
+    // app/dashboard/layout.tsx no layout gets the slot.
     await withTempProject(async (root) => {
       await writeProjectFile(root, "app/layout.tsx", EMPTY_LAYOUT);
       await writeProjectFile(root, "app/dashboard/page.tsx", EMPTY_PAGE);
@@ -301,7 +305,7 @@ describe("generateRouteTypes", () => {
       const generated = await readFile(routeTypesPath, "utf-8");
 
       expect(generated).toContain('type LayoutRoute = "/";');
-      expect(generated).toContain('"/": "analytics";');
+      expect(generated).toContain('"/": never;');
       expect(generated).not.toContain('"/dashboard": "analytics";');
     });
   });
@@ -469,12 +473,17 @@ describe("generateRouteTypes", () => {
       expect(vinextTarball).toBeDefined();
 
       const typesVersion = await readPackageVersion(path.resolve("packages/types/package.json"));
+      // The consumer sits outside the repo, so without its own packageManager
+      // Corepack runs its global default pnpm instead of the repo's pinned one
+      // (a different major, which may not even be in Corepack's cache offline).
+      const { packageManager } = JSON.parse(await readFile(path.resolve("package.json"), "utf8"));
 
       await writeProjectFile(
         consumer,
         "package.json",
         JSON.stringify({
           private: true,
+          packageManager,
           dependencies: { vinext: `file:${path.join(packDir, vinextTarball!)}` },
         }),
       );

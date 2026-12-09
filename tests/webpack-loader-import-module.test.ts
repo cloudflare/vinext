@@ -403,6 +403,8 @@ export const results = {
         assetsInlineLimit: 0,
         rolldownOptions: {
           input: path.join(root, "entry.js"),
+          // An app build drops an entry's exports; the test reads them.
+          preserveEntrySignatures: "strict",
           output: { entryFileNames: "entry.js" },
         },
       },
@@ -529,5 +531,7 @@ describe("webpack-loader-import-module in development", () => {
     expect(res.status).toBe(200);
     expectImportModuleOutput(html, "development");
     await expectAssetServed(html, dev.baseUrl);
-  });
+    // The first request compiles the page, and each of its loader's
+    // importModule calls evaluates in an environment of its own (dev).
+  }, 60_000);
 });

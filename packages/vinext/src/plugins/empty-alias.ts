@@ -9,7 +9,10 @@
  * `require()` gives `{}` (test/e2e/app-dir/turbopack-resolve-alias-false).
  * One module can't be both: a `require()` makes the bundler treat a module
  * as CommonJS, whose namespace then carries `default`. So a `require()` gets
- * its own CommonJS empty module and imports get one with no exports at all.
+ * the CommonJS empty module, and imports get an ES module that re-exports it
+ * (`export *` from CommonJS makes its names dynamic, so importing any name
+ * gives `undefined` instead of a missing-export error) with an `undefined`
+ * default.
  */
 import type { Plugin } from "vite";
 import { escapeRegExp } from "../utils/regex.js";
@@ -44,8 +47,10 @@ export function createEmptyAliasPlugin(getKeys: () => readonly string[]): Plugin
     name: "vinext:empty-alias",
     enforce: "pre",
     resolveId: {
-      filter: { id: { exclude: /^\0/ } },
+      filter: { id: { exclude: /^\0(?!vinext-empty-module-commonjs$)/ } },
       handler(source, _importer, options) {
+        // The ES empty module's re-export.
+        if (source === EMPTY_COMMONJS_MODULE_ID) return source;
         const keys = getKeys();
         if (keys.length === 0) return null;
         if (keys !== matcherKeys) {
@@ -64,9 +69,12 @@ export function createEmptyAliasPlugin(getKeys: () => readonly string[]): Plugin
         ),
       },
       handler(id) {
-        // No import or export at all: importing a name gives `undefined`
-        // instead of a missing-export error.
-        if (id === EMPTY_MODULE_ID) return { code: "", moduleSideEffects: false };
+        if (id === EMPTY_MODULE_ID) {
+          return {
+            code: `export * from ${JSON.stringify(EMPTY_COMMONJS_MODULE_ID)};\nexport default undefined;\n`,
+            moduleSideEffects: false,
+          };
+        }
         if (id === EMPTY_COMMONJS_MODULE_ID) {
           return { code: "module.exports = {};", moduleSideEffects: false };
         }

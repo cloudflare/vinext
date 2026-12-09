@@ -1065,7 +1065,16 @@ ${
   decodeReply,
   loadServerAction,
 } from "@vitejs/plugin-rsc/rsc";\n`
-    : ""
+    : // Decoding a prerendered payload (segment data collection) resolves each
+      // client reference through plugin-rsc's server require ($$decode-client
+      // ids), which only @vitejs/plugin-rsc/rsc installs, and only an app with
+      // server actions imports it. An app without server references has none
+      // to load, so the decode-only require rejects any.
+      `import { setRequireModule as __setRequireModule } from "@vitejs/plugin-rsc/core/rsc";
+__setRequireModule({
+  load: (id) => Promise.reject(new Error("[vinext] server reference not found '" + id + "'")),
+});
+`
 }import { createClientManifest as _createClientManifest } from "@vitejs/plugin-rsc/core/rsc";
 import { renderToReadableStream as _renderToReadableStream } from "@vitejs/plugin-rsc/vendor/react-server-dom/server.edge";
 import { prerender as _prerender } from "@vitejs/plugin-rsc/vendor/react-server-dom/static.edge";

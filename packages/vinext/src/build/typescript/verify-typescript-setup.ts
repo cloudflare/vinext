@@ -42,6 +42,13 @@ export type VerifyTypeScriptOptions = {
   pagesDir?: string;
   /** `experimental.useTypeScriptCli`: check with `tsc` instead of the compiler API. */
   useTypeScriptCli: boolean;
+  /**
+   * Root files the check leaves out: the Vite config file. `next build`
+   * checks the files of a Next.js app, and the same app built by Next.js has
+   * no Vite config, which vinext adds and Vite loads without type checking.
+   * A file the app imports is still checked through that import.
+   */
+  excludeFiles?: string[];
 };
 
 export type VerifyTypeScriptResult = {
@@ -254,6 +261,7 @@ export async function verifyAndRunTypeScript(
           tsConfigPath: resolvedTsConfigPath,
           tscPath: typeScriptPath,
           cacheDir: options.cacheDir,
+          excludeFiles: options.excludeFiles,
         });
       } else {
         const typescript = createRequire(import.meta.url)(typeScriptPath) as TypeScriptApi;
@@ -265,6 +273,7 @@ export async function verifyAndRunTypeScript(
           cacheDir: options.cacheDir,
           isAppDirEnabled: options.hasAppDir,
           log,
+          excludeFiles: options.excludeFiles,
         });
       }
     }

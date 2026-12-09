@@ -126,6 +126,13 @@ describe("createNavigationStateTree", () => {
   });
 
   it("marks the root when nothing is held, with 4-element segments and no page search", () => {
+    // Like Next.js's route cache (segment-cache/vary-path.ts getRouteVaryPath),
+    // a route entry is keyed by its URL's search too: the URL with a query has
+    // its own. Without one, the header is Next's unknown tree (test above).
+    upsertRouteEntry(
+      routeEntry({ key: { nextUrl: null, pathname: "/acme/dashboard", search: "?tab=1" } }),
+      cache,
+    );
     const tree = createNavigationStateTree({
       cache,
       current: null,

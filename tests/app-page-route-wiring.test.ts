@@ -852,11 +852,15 @@ describe("app page route wiring helpers", () => {
 
     expect(head).not.toContain("<title>generated page</title>");
     expect(head).not.toContain('rel="canonical"');
-    expect(head).not.toContain('hreflang="en-US"');
+    // React renders the body's tags, as Next.js's metadata elements
+    // (metadata-elements.tsx:244-252): `rel`, `hrefLang`, then `href`.
+    expect(head).not.toMatch(/hreflang="en-US"/i);
     expect(head).not.toContain('name="robots"');
     expect(body).toContain("<title>generated page</title>");
     expect(body).toContain('rel="canonical" href="https://example.com/generated"');
-    expect(body).toContain('href="https://example.com/en/generated" hreflang="en-US"');
+    expect(body).toContain(
+      'rel="alternate" hrefLang="en-US" href="https://example.com/en/generated"',
+    );
     expect(body).toContain('name="robots" content="noindex, nofollow"');
   });
 
@@ -1022,29 +1026,36 @@ describe("app page route wiring helpers", () => {
   it("encodes the active app source page from route segments", () => {
     // Ported from Next.js: test/e2e/app-dir/app/index.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app/index.test.ts
+    // Each folder travels as its segment request key part, as Next.js encodes
+    // a segment (segment-value-encoding.ts:13-75): `$d$name` for a dynamic
+    // one, `!` + base64url for a name that isn't URL-safe.
     const cases: Array<{
       routePath: string;
       routeSegments: readonly string[];
       sourcePage: string;
+      wireSegments: readonly string[];
     }> = [
       {
         routePath: "/dashboard",
         routeSegments: ["dashboard"],
         sourcePage: "/dashboard/page",
+        wireSegments: ["dashboard", "page"],
       },
       {
         routePath: "/dynamic/category-1/id-2",
         routeSegments: ["dynamic", "[category]", "[id]"],
         sourcePage: "/dynamic/[category]/[id]/page",
+        wireSegments: ["dynamic", "$d$category", "$d$id", "page"],
       },
       {
         routePath: "/dashboard/another",
         routeSegments: ["(newroot)", "dashboard", "another"],
         sourcePage: "/(newroot)/dashboard/another/page",
+        wireSegments: ["!KG5ld3Jvb3Qp", "dashboard", "another", "page"],
       },
     ];
 
-    for (const { routePath, routeSegments, sourcePage } of cases) {
+    for (const { routePath, routeSegments, sourcePage, wireSegments } of cases) {
       const elements = buildAppPageElements({
         element: createElement(PageProbe),
         makeThenableParams(params) {
@@ -1068,7 +1079,7 @@ describe("app page route wiring helpers", () => {
         rootNotFoundModule: null,
       });
 
-      expect(elements[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual(sourcePage.slice(1).split("/"));
+      expect(elements[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual(wireSegments);
       expect(AppElementsWire.readMetadata(elements).sourcePage).toBe(sourcePage);
     }
   });
@@ -1755,8 +1766,10 @@ describe("app page route wiring helpers", () => {
         notFound: null,
         notFounds: [null],
         routeSegments: ["specific"],
+        // RootLayout renders the `sidebar` slot, so @outer of Next.js's test
+        // sits there.
         slots: {
-          outer: {
+          sidebar: {
             configLayoutPageSlots: [],
             configLayoutSlotModules: [null, null, null, null, null, { default: InnerPage }],
             configLayoutSlots: [
@@ -1769,7 +1782,7 @@ describe("app page route wiring helpers", () => {
             layout: { default: OuterLayout },
             layoutIndex: 0,
             loading: null,
-            name: "outer",
+            name: "sidebar",
             page: { default: SlotPage },
             routeSegments: ["specific"],
           },
@@ -2656,7 +2669,11 @@ describe("app page route wiring helpers", () => {
     const rekeyed = createOptimisticRouteElements(template, { slug: "other" }, otherRouteStateKey)!;
     const routeBoundary = `Symbol(react.suspense)#${routeStateKey}`;
     expect(shellPath).toContain(routeBoundary);
-    expect(shellPath).toContain("Symbol(react.suspense)#blog");
+    // The root loading.tsx's boundary is keyed by its child segment, as
+    // Next.js keys it inside the child's TemplateContext.Provider
+    // (layout-router.tsx, createRouterCacheKey), with vinext's template state
+    // key for that segment (resolveAppPageTemplateStateKey).
+    expect(shellPath).toContain('Symbol(react.suspense)#["blog"]');
     expect(findSlotPath(rekeyed["route:/blog/hello"], "page:/blog/hello")).toEqual(
       shellPath?.map((entry) =>
         entry === routeBoundary ? `Symbol(react.suspense)#${otherRouteStateKey}` : entry,
@@ -2875,7 +2892,11 @@ describe("app page route wiring helpers", () => {
       const full = build("3", {});
 
       const routeKeys = collectElementKeys(full["route:/3"]);
-      expect(routeKeys).toContain(`Symbol(react.suspense)#${JSON.parse(routeStateKey("3"))[0]}`);
+      // The root loading.tsx's boundary is keyed by its child segment (the
+      // template state key of `[id]`: resolveAppPageTemplateStateKey), as
+      // Next.js keys it inside that child's TemplateContext.Provider.
+      const idSegmentKey = JSON.stringify([JSON.parse(routeStateKey("3"))[0]]);
+      expect(routeKeys).toContain(`Symbol(react.suspense)#${idSegmentKey}`);
       expect(collectElementKeys(optimistic["route:/2"])).toEqual(routeKeys);
       expect(findSlotPath(optimistic["route:/2"], "page:/2")).toEqual(
         findSlotPath(full["route:/3"], "page:/3"),

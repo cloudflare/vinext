@@ -22,9 +22,11 @@ import {
   APP_STREAMING_METADATA_BODY_ID_PREFIX,
   APP_STREAMING_METADATA_OUTLET_ID_PREFIX,
   APP_UNMATCHED_SLOT_WIRE_VALUE,
+  AppElementsWire,
   UNMATCHED_SLOT,
   type AppElements,
 } from "../../server/app-elements.js";
+import { encodeAppElementsWireTreePath } from "../../server/app-elements-wire-key.js";
 import { createAppPageSegmentStateKeyRebinder } from "../../server/app-page-segment-state.js";
 import {
   HEAD_SEGMENT_REQUEST_KEY,
@@ -167,19 +169,14 @@ function resolveElementTreeNode(
   nodes: ReadonlyMap<string, PrefetchedRouteTree>,
 ): PrefetchedRouteTree {
   const tree = fallback;
-  const keyOf = (treePath: string) => (treePath === "/" ? "" : treePath);
-  for (const prefix of ["layout:", "template:"]) {
-    if (id.startsWith(prefix)) return nodes.get(keyOf(id.slice(prefix.length))) ?? tree;
-  }
-  if (id.startsWith("slot:")) {
-    const rest = id.slice("slot:".length);
-    const separator = rest.indexOf(":");
-    if (separator > 0) {
-      const owner = nodes.get(keyOf(rest.slice(separator + 1)));
-      return owner?.slots?.[rest.slice(0, separator)] ?? tree;
-    }
-  }
-  return tree;
+  const parsed = AppElementsWire.parseElementKey(id);
+  if (parsed === null || parsed.kind === "route" || parsed.kind === "page") return tree;
+  // The nodes are keyed by segment request key, the wire form of a tree path
+  // (the root's is empty).
+  const wireTreePath = encodeAppElementsWireTreePath(parsed.treePath);
+  const node = nodes.get(wireTreePath === "/" ? "" : wireTreePath);
+  if (parsed.kind === "slot") return node?.slots?.[parsed.name] ?? tree;
+  return node ?? tree;
 }
 
 /**
@@ -273,7 +270,13 @@ export function rebindParamValues(
 
 /** The concrete id a role key names for the route `routeId`. */
 export function resolveRoleElementId(role: string, routeId: string): string {
-  if (role === SEGMENT_PAGE_ROLE) return `page:${routeId.slice("route:".length)}`;
+  if (role === SEGMENT_PAGE_ROLE) {
+    const route = AppElementsWire.parseElementKey(routeId);
+    // A skeleton's route id is always a route key; anything else is a corrupt
+    // payload, which must not quietly name another element.
+    if (route?.kind !== "route") throw new Error(`[vinext] Not an App route id: ${routeId}`);
+    return AppElementsWire.encodePageId(route.path, route.interceptionContext);
+  }
   if (role === SEGMENT_HEAD_ROLE) return `${APP_ROUTE_HEAD_ID_PREFIX}${routeId}`;
   if (role === SEGMENT_HEAD_BODY_ROLE) return `${APP_STREAMING_METADATA_BODY_ID_PREFIX}${routeId}`;
   if (role === SEGMENT_HEAD_OUTLET_ROLE) {

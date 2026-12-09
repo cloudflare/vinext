@@ -308,6 +308,10 @@ function appendEdgeApiResponseHeaders(
     if (name !== "set-cookie") append(name, value);
   }
   for (const cookie of response.headers.getSetCookie()) append("set-cookie", cookie);
+  // Staged middleware headers, and an edge handler's own NextResponse, carry
+  // the internal cookie copy so this request can read it. The client only
+  // receives Set-Cookie (withInitialResponseHeaders does the same).
+  values.delete(MIDDLEWARE_SET_COOKIE_HEADER);
   const headers = new Headers();
   for (const [name, list] of values) {
     for (const value of list) headers.append(name, value);

@@ -12,6 +12,8 @@ import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 import { parseAst, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
 import { createUseCacheCallablePlugin } from "../packages/vinext/src/plugins/use-cache-callable.js";
+import { injectEmptyGenerateStaticParamsErrorFactory } from "../packages/vinext/src/plugins/empty-generate-static-params.js";
+import { EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT } from "../packages/vinext/src/shims/internal/empty-generate-static-params-error.js";
 import { APP_FIXTURE_DIR, RSC_ENTRIES } from "./helpers.js";
 
 // oxlint-disable-next-line typescript/no-explicit-any
@@ -946,6 +948,31 @@ describe("plugin-rsc inline use-cache references", () => {
     },
   );
 
+  it("leaves the empty generateStaticParams error factory of a file-level cache page alone", async () => {
+    // Next.js appends the factory after its server actions pass
+    // (chain_transforms.rs:317 then 362), so the module's "use cache" never
+    // sees it. vinext appends it first, in a pre transform.
+    const injected = injectEmptyGenerateStaticParamsErrorFactory(
+      [
+        `"use cache";`,
+        `export async function generateStaticParams() { return [{ slug: "a" }]; }`,
+        `export default async function Page() { return null; }`,
+      ].join("\n"),
+      moduleId,
+    );
+    expect(injected!.code).toContain(`export const ${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT} =`);
+
+    const code = await transformRsc(injected!.code);
+    expect(code).toContain(`export const ${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT} =`);
+    expect(code).not.toMatch(
+      new RegExp(`registerCachedFunction\\([^;]*"[^"]*:${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT}"`),
+    );
+    expect(Object.keys(getCacheWrapperOptionsByName(code)).sort()).toEqual([
+      "default",
+      "generateStaticParams",
+    ]);
+  });
+
   it.each(["rsc", "ssr", "client"])(
     "allows scalar route segment config exports from file-level cache pages in the %s graph",
     async (environmentName) => {
@@ -1294,6 +1321,10 @@ describe("plugin-rsc inline use-cache references", () => {
         expect(calls).toBe(2);
       }
     },
+    // vinext:config scans the whole app-basic fixture (its app/ alone holds
+    // hundreds of routes): measured at 6-15 s on a loaded machine, past the
+    // 5 s default, while the cache calls take under 200 ms.
+    30_000,
   );
 
   it.each(["ssr", "client"])(

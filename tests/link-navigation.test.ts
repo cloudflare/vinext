@@ -13,6 +13,7 @@ import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
   APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+  VINEXT_STATIC_SHELL_HEADER,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
@@ -3115,25 +3116,44 @@ describe("Link prefetch scheduling", () => {
     });
 
     try {
+      // The shell request is answered with a partial static shell; the route
+      // tree request before it with an empty tree.
+      result.fetch.mockImplementation((_input, init) =>
+        Promise.resolve(
+          createFlightResponse(
+            "",
+            (init?.headers as Headers | undefined)?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER) ===
+              "/_tree"
+              ? {}
+              : { [VINEXT_STATIC_SHELL_HEADER]: "partial" },
+          ),
+        ),
+      );
       observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 1);
+      await waitForFetchCalls(result.fetch, 2);
+
+      // Like Next.js's segment cache, the route tree comes first
+      // (fetchRouteOnCacheMiss, segment-cache/cache.ts), then the shell.
+      const treeInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      const treeHeaders = treeInit?.headers as Headers | undefined;
+      expect(treeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
 
       // Ported from Next.js:
       // test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
       // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
       expectCanonicalRscFetchCall(
-        result.fetch.mock.calls[0],
+        result.fetch.mock.calls[1],
         "/viewport-prefetch-target",
         expect.objectContaining({
           credentials: "include",
           priority: "low",
         }),
       );
-      const fetchedInput = result.fetch.mock.calls[0]?.[0];
+      const fetchedInput = result.fetch.mock.calls[1]?.[0];
       expect(typeof fetchedInput).toBe("string");
       const fetchedUrl = new URL(fetchedInput as string, "https://example.com");
       expect(fetchedUrl.searchParams.get("searchParam")).toBe("a_PPR");
-      const fetchInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      const fetchInit = result.fetch.mock.calls[1]?.[1] as RequestInit | undefined;
       // Like Next.js's static prefetch, the shell never renders search params,
       // so every query string of the page shares it.
       expect((fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
@@ -3142,9 +3162,15 @@ describe("Link prefetch scheduling", () => {
       expect((fetchInit?.headers as Headers | undefined)?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe(
         "1",
       );
+      expect(
+        (fetchInit?.headers as Headers | undefined)?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
+      ).not.toBe("/_tree");
+      await flushPrefetchTasks();
       const { getPrefetchCache } =
         await import("../packages/vinext/src/shims/app-router-navigation.js");
-      const entry = Array.from(getPrefetchCache().values())[0];
+      const entry = Array.from(getPrefetchCache().values()).find(
+        (candidate) => candidate.prefetchKind !== "route-tree",
+      );
       expect(entry?.cacheForNavigation).toBe(false);
       expect(entry?.prefetchKind).toBe("static-shell");
       expect(entry?.searchAgnosticShell).not.toBe(true);
@@ -3223,11 +3249,16 @@ describe("Link prefetch scheduling", () => {
 
     try {
       observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 1);
+      await waitForFetchCalls(result.fetch, 2);
       await flushPrefetchTasks();
 
-      expect(result.fetch).toHaveBeenCalledTimes(1);
-      const fetchInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      // The automatic prefetch's route tree (segment-cache/cache.ts
+      // fetchRouteOnCacheMiss), then its static shell: no full prefetch.
+      expect(result.fetch).toHaveBeenCalledTimes(2);
+      const treeInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      const treeHeaders = treeInit?.headers as Headers | undefined;
+      expect(treeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
+      const fetchInit = result.fetch.mock.calls[1]?.[1] as RequestInit | undefined;
       expect((fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
         APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
       );
@@ -4449,23 +4480,30 @@ describe("Link prefetch scheduling", () => {
       );
 
       observer.dispatchIntersectingEntry(result.anchor);
-      await waitForFetchCalls(result.fetch, 1);
+      await waitForFetchCalls(result.fetch, 2);
 
       // Like Next.js, which prerenders a shell per root param value, the
-      // prefetch is the page's static shell under its concrete URL, with no
-      // route-tree request first.
-      expectCanonicalRscFetchCall(
-        result.fetch.mock.calls[0],
-        "/root-param/aaa",
-        expect.objectContaining({ credentials: "include", priority: "low" }),
-      );
-      const shellInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      // prefetch is the page's static shell under its concrete URL. Like
+      // Next.js's segment cache, the route tree comes first
+      // (fetchRouteOnCacheMiss, segment-cache/cache.ts), under the same URL.
+      for (const call of result.fetch.mock.calls.slice(0, 2)) {
+        expectCanonicalRscFetchCall(
+          call,
+          "/root-param/aaa",
+          expect.objectContaining({ credentials: "include", priority: "low" }),
+        );
+        expect(call[0] as string).not.toContain("%5Bvalue%5D");
+      }
+      const treeInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      const treeHeaders = treeInit?.headers as Headers | undefined;
+      expect(treeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
+      const shellInit = result.fetch.mock.calls[1]?.[1] as RequestInit | undefined;
       const shellHeaders = shellInit?.headers as Headers | undefined;
       expect(shellHeaders?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
         APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
       );
       expect(shellHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).not.toBe("/_tree");
-      const shellRequestUrl = result.fetch.mock.calls[0]?.[0];
+      const shellRequestUrl = result.fetch.mock.calls[1]?.[0];
       expect(typeof shellRequestUrl).toBe("string");
       expect(shellRequestUrl as string).not.toContain("%5Bvalue%5D");
     } finally {
@@ -4505,8 +4543,11 @@ describe("Link prefetch scheduling", () => {
 
       const { consumePrefetchResponseForNavigation, getPrefetchCache } =
         await import("../packages/vinext/src/shims/app-router-navigation.js");
+      // A Cache Components root-param route prefetches its static shell
+      // (app-route-prefetch-policy.ts), gated on the route tree held above.
+      // A navigation may still use a pending shell that turns out complete.
       const [cacheKey] = Array.from(getPrefetchCache().entries()).find(
-        ([, entry]) => entry.prefetchKind === "navigation",
+        ([, entry]) => entry.prefetchKind === "static-shell",
       )!;
       const { startAppPrefetchRevalidationCooldown } =
         await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");

@@ -164,7 +164,9 @@ describe("App Router: global-not-found CSS order (production, #1549)", () => {
 
     await expect(import(entryUrl.href)).resolves.toBeDefined();
     startupImportValidated = true;
-  });
+    // Evaluating the whole production server bundle cold takes longer than
+    // the default 5s when the suite runs in parallel.
+  }, 30_000);
 
   it("matched routes serve the root layout's CSS (green wins)", async () => {
     await startPreviewServer();

@@ -12,6 +12,7 @@ import {
   getServerActionsKeyCacheFsDeny,
   loadOrGenerateServerActionsEncryptionKey,
 } from "../build/server-actions-encryption-key.js";
+import { EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT } from "vinext/shims/internal/empty-generate-static-params-error";
 import { parseProgramAsync, walkAst } from "./ast-utils.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { magicStringTransformResult, serverReferenceProxyResult } from "./transform-result.js";
@@ -577,6 +578,11 @@ export async function createUseCacheCallablePlugin(
       ? transforms.transformWrapExport(code, ast, {
           filter: (name, meta) => {
             if (
+              // The empty generateStaticParams error factory is vinext's, not
+              // the user's: Next.js appends it after its server actions pass
+              // (chain_transforms.rs:317 then 362), so a "use cache" module
+              // never wraps or validates it, though it isn't async.
+              name === EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT ||
               hasFunctionDirective(meta, "use server") ||
               !shouldTransformModuleExport(name, id, meta)
             ) {

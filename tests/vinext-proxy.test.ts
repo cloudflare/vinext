@@ -144,7 +144,11 @@ describe("thin vinext command proxies", () => {
       write(
         root,
         "config-env.ts",
+        // The build type checks every file the tsconfig includes, like
+        // `next build`, and TypeScript 7 no longer loads @types/node globals
+        // by default (`types` defaults to []), so `process` is imported.
         `
+import process from "node:process";
 if (process.env.CONFIG_ONLY_VALUE !== "from-staging") {
   throw new Error("missing config-time dotenv: " + process.env.CONFIG_ONLY_VALUE);
 }

@@ -61,6 +61,7 @@ import { ASSET_PREFIX_URL_DIR } from "../utils/asset-prefix.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { APP_ROUTE_SCRIPT_MODULE_ID_RE } from "./app-route-runtime.js";
 import { fnv1a64 } from "../utils/hash.js";
+import { escapeRegExp } from "../utils/regex.js";
 import { generateLocalFontFaceCSS, type LocalFontSrc } from "vinext/shims/font-utils";
 import { getGoogleFontCss, type FontLoaderOptions } from "vinext/shims/font-google-base";
 import { getLocalFontCss, type LocalFontOptions } from "vinext/shims/font-local";
@@ -713,6 +714,12 @@ export function createGoogleFontsPlugin(
         const moduleCss: string[] = [];
         let cssModuleOwnerKey: string | null = null;
         const preloadImports: string[] = [];
+        // The CSS module's font files and the preloads naming them are always
+        // emitted as files, like next-font-loader's (`emitFile`), never
+        // inlined as data URLs by the server environments' default
+        // `assetsInlineLimit`: a preload needs a URL, and so does the cache.
+        // Vite drops the query from the built URL; dev serves files anyway.
+        const noInlineQuery = this.environment?.config?.command === "build" ? "?no-inline" : "";
 
         // Imports and re-exports are read from the program's top-level
         // declarations, so a `next/font/google` mention in a comment or a
@@ -955,7 +962,9 @@ export function createGoogleFontsPlugin(
               if (!url.startsWith(`${servedRoot}/`)) return JSON.stringify(url);
               const local = `__vinext_google_font_preload_${preloadImports.length}`;
               const file = path.join(cacheDir, url.slice(servedRoot.length + 1));
-              preloadImports.push(`import ${local} from ${JSON.stringify(file)};`);
+              preloadImports.push(
+                `import ${local} from ${JSON.stringify(file + noInlineQuery)};`,
+              );
               return local;
             });
             preloadUrlsSource = `[${preloadLocals.join(", ")}]`;
@@ -974,7 +983,14 @@ export function createGoogleFontsPlugin(
               { ...(staticOptions as FontLoaderOptions), _vinext: { font: internalFont } },
               servedCSS,
             );
-            moduleCss.push(css.split(servedRoot).join(relativeFontCssUrl(ownerFile, cacheDir)));
+            const relativeRoot = relativeFontCssUrl(ownerFile, cacheDir);
+            moduleCss.push(
+              css.replace(
+                new RegExp(`url\\((['"]?)${escapeRegExp(servedRoot)}/([^'")]+)\\1\\)`, "g"),
+                (_match, quote: string, file: string) =>
+                  `url(${quote}${relativeRoot}/${file}${noInlineQuery}${quote})`,
+              ),
+            );
             cssModuleOwnerKey = ownerKey;
           }
           const internalFontProperties = [
@@ -1137,6 +1153,21 @@ export function createGoogleFontsPlugin(
 }
 
 const RELATIVE_FONT_PATH_RE = /^\.\.?\//;
+
+/**
+ * Add `query` to the relative font file `url()`s of `localFont()` CSS
+ * (`generateLocalFontFaceCSS` writes them single-quoted and escaped). The
+ * CSS is changed rather than the `src` paths, whose extension picks each
+ * rule's `format()`.
+ */
+function withLocalFontUrlQuery(css: string, query: string): string {
+  if (!query) return css;
+  return css.replace(/url\('((?:\\.|[^'\\])*)'\)/g, (match, url: string) =>
+    RELATIVE_FONT_PATH_RE.test(url) && LOCAL_FONT_FILE_RE.test(url)
+      ? `url('${url}${query}')`
+      : match,
+  );
+}
 
 /**
  * Find the font file Next.js would generate the `adjustFontFallback` face
@@ -1435,6 +1466,12 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
         const moduleCss: string[] = [];
         let cssModuleOwnerKey: string | null = null;
         const moduleKey = toSlash(path.relative(this.environment?.config?.root ?? "", ownerFile));
+        // The font files are always emitted as files, like next-font-loader's
+        // (`emitFile`), never inlined as data URLs by a server environment's
+        // default `assetsInlineLimit`: the imports below and the `url()`s of
+        // the extracted stylesheet and the CSS module. Vite drops the query
+        // from the built URL; dev serves files anyway.
+        const noInlineQuery = this.environment?.config?.command === "build" ? "?no-inline" : "";
 
         walkAst(program, (node) => {
           // `path: "./font.woff2"` / `src: "./font.woff2"` — anywhere in the
@@ -1451,7 +1488,7 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
             // Import the font file — Vite resolves it as a static asset and
             // returns the correct URL for both dev and prod.
             const varName = `__vinext_local_font_${fontImportCounter++}`;
-            imports.push(`import ${varName} from ${JSON.stringify(fontPath)};`);
+            imports.push(`import ${varName} from ${JSON.stringify(fontPath + noInlineQuery)};`);
             // Replace: path: "./font.woff2" -> path: __vinext_local_font_0
             s.overwrite(node.value.start, node.value.end, varName);
             hasChanges = true;
@@ -1521,23 +1558,29 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
           // resolve.
           if (fontId && cssModuleCalls && typeof ownerKey === "string") {
             moduleCss.push(
-              getLocalFontCss({
-                ...(fontOptions as LocalFontOptions),
-                _vinext: {
-                  font: {
-                    family: bindingName,
-                    id: fontId,
-                    ...(adjustedFallbackCSS ? { adjustedFallbackCSS } : {}),
+              withLocalFontUrlQuery(
+                getLocalFontCss({
+                  ...(fontOptions as LocalFontOptions),
+                  _vinext: {
+                    font: {
+                      family: bindingName,
+                      id: fontId,
+                      ...(adjustedFallbackCSS ? { adjustedFallbackCSS } : {}),
+                    },
                   },
-                },
-              }),
+                }),
+                noInlineQuery,
+              ),
             );
             cssModuleOwnerKey = ownerKey;
             internalFontProperties.push("cssModule: true");
           } else if (extractedCSS) {
             const basename = `__vinext_local_font_${fnv1a64(extractedCSS)}.css`;
             const cssId = path.join(path.dirname(stripViteModuleQuery(id)), basename);
-            extractedFontCss.set(basename, { id: cssId, css: extractedCSS });
+            extractedFontCss.set(basename, {
+              id: cssId,
+              css: withLocalFontUrlQuery(extractedCSS, noInlineQuery),
+            });
             // Imported by URL rather than for its side effect: the shim
             // links it from the document head like the Google font
             // stylesheet, which works whichever environment evaluates the

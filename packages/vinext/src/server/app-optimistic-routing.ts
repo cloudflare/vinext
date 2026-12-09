@@ -208,6 +208,13 @@ export function isOptimisticRoutePredictionMismatch(options: {
  * `matchKnownRoute`. `predictRouteEntry` refuses a source that can't stand
  * for the target; one whose payload names another route (a rewrite) is
  * refused here too.
+ *
+ * The same pathname with another query string is another URL too: Next.js
+ * keys a route entry by its search string (vary-path.ts `getRouteVaryPath`),
+ * yet `matchKnownRoute` matches the pathname alone and reifies the tree with
+ * the target's search (optimistic-routes.ts:738-830, v16.4.6). Only what
+ * read the search string varies on it: the segments are still looked up by
+ * the target's own vary paths, so a page that renders search params misses.
  */
 export function predictSegmentCacheRouteEntry(options: {
   basePath: string;
@@ -227,7 +234,12 @@ export function predictSegmentCacheRouteEntry(options: {
       source.status !== "fulfilled" ||
       source.staleAt <= now ||
       source.skeleton === null ||
-      source.key.pathname === key.pathname
+      // The URL's own entry. One read under another interception context
+      // (`nextUrl`) is refused by `predictRouteEntry`, its tree depending on
+      // the page navigated from.
+      (source.key.pathname === key.pathname &&
+        source.key.search === key.search &&
+        source.key.nextUrl === key.nextUrl)
     ) {
       continue;
     }

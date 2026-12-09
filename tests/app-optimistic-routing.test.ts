@@ -3482,7 +3482,12 @@ describe("predictSegmentCacheRouteEntry", () => {
       key: { nextUrl: null, pathname, search: "" },
       rootParamNames: [],
       segments: describeRouteTreeSegments(blogTree),
-      skeleton: { __route: `route:${pathname.replace(/^\/docs/, "")}` } as never,
+      // A skeleton keeps the payload's route-level keys, which always carry
+      // the root layout (readAppElementsMetadata requires it).
+      skeleton: {
+        __rootLayout: null,
+        __route: `route:${pathname.replace(/^\/docs/, "")}`,
+      } as never,
       staleAt: Date.now() + 60_000,
       status: "fulfilled",
       tree: blogTree,
@@ -3523,6 +3528,26 @@ describe("predictSegmentCacheRouteEntry", () => {
         isRetired: (routeId) => routeId === "route:/blog/:slug",
       }),
     ).toBeNull();
+  });
+
+  // Next.js keys a route entry by its search string (vary-path.ts
+  // getRouteVaryPath), yet matchKnownRoute matches the pathname alone
+  // (optimistic-routes.ts:738, v16.4.6), so another query string's tree
+  // stands for this one.
+  it("predicts from the same pathname with another query string", () => {
+    const cache = createSegmentCache();
+    upsertRouteEntry(
+      blogEntry("/blog/b", { key: { nextUrl: null, pathname: "/blog/b", search: "?q=a" } }),
+      cache,
+    );
+    const predicted = predictSegmentCacheRouteEntry({
+      basePath: "",
+      cache,
+      key: { ...target, search: "?q=b" },
+      routeManifest: blogManifest(),
+    });
+    expect(predicted?.routeId).toBe("route:/blog/:slug");
+    expect(predicted?.entry.key).toEqual({ nextUrl: null, pathname: "/blog/b", search: "?q=b" });
   });
 
   it("reads a basePath source's route id without the basePath", () => {

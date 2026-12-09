@@ -344,8 +344,9 @@ describe("vinext:local-fonts plugin", () => {
       const result = transform.call(plugin, code, "/app/layout.tsx");
 
       expect(result).not.toBeNull();
+      // A static `src` also gets its route-scoped stylesheet and id.
       expect(result.code).toMatch(
-        /display: "swap"\s*, _vinext: \{ font: \{ family: "myFont" \} \}/,
+        /display: "swap"\s*, _vinext: \{ font: \{ family: "myFont", stylesheet: __vinext_local_font_css_0, id: "[0-9a-f]+" \} \}/,
       );
     },
   );
@@ -366,7 +367,9 @@ describe("vinext:local-fonts plugin", () => {
     const result = transform.call(plugin, code, "/app/layout.tsx");
 
     expect(result).not.toBeNull();
-    expect(result.code).toContain(`_vinext: { font: { family: "myFont" } }`);
+    expect(result.code).toMatch(
+      /_vinext: \{ font: \{ family: "myFont", stylesheet: __vinext_local_font_css_0, id: "[0-9a-f]+" \} \}/,
+    );
   });
 
   // ── Object src with path property ────────────────────────────

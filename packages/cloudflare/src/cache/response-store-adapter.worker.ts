@@ -1275,7 +1275,9 @@ const handler = {
           (admission ? admission.then(([admitted]) => admitted) : capture.admittedResponse)
             .then(async (admitted) => {
               if (!isCacheable(admitted, stageRequest)) {
-                await admitted.body?.cancel().catch(() => {});
+                // Not awaited: a branch of the clone the client is sent
+                // settles its cancel only once the client's branch is done.
+                void admitted.body?.cancel().catch(() => {});
                 void capture.rscData?.catch(() => {});
                 return;
               }

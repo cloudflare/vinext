@@ -614,6 +614,8 @@ export function createBuildLifecyclePlugins(options: {
   // Router app after (packages/next/src/build/index.ts, the two
   // startTypeChecking calls). Set when a build starts; the check runs once.
   let typeCheckPending = false;
+  // The Vite config file the build loaded, which the check leaves out.
+  let viteConfigFile: string | undefined;
   const runTypeCheck = async (context: BuildLifecycleContext) => {
     if (!typeCheckPending) return;
     typeCheckPending = false;
@@ -627,6 +629,7 @@ export function createBuildLifecyclePlugins(options: {
       typescript: context.nextConfig.typescript,
       appDir: context.hasAppDir ? sourceDir("app") : null,
       pagesDir: context.hasPagesDir ? sourceDir("pages") : null,
+      viteConfigFile,
     });
   };
   const afterCompile = async (context: BuildLifecycleContext) => {
@@ -728,6 +731,7 @@ export function createBuildLifecyclePlugins(options: {
           if (!options.isEnabled(builder)) return;
           // Ordered pre, this runs before Vite builds any environment.
           typeCheckPending = true;
+          viteConfigFile = builder.config.configFile;
           const context = createContext();
           if (!context.hasAppDir) await runTypeCheck(context);
           compileStartedAt = performance.now();

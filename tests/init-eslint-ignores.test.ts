@@ -59,7 +59,9 @@ const nodeOutput = "dist/server/index.js";
 const cacheOutput = ".vinext/cache/entry.js";
 
 describe("vinext init ESLint ignores", () => {
-  it("makes eslint-config-next ignore the Cloudflare build output", async () => {
+  // The first ESLint run loads eslint-config-next (typescript-eslint and the
+  // React plugins), measured at 5 to 7 s alone; init itself takes ~100 ms.
+  it("makes eslint-config-next ignore the Cloudflare build output", { timeout: 60_000 }, async () => {
     const root = await copyFixture();
     // create-next-app's config ignores only Next.js output, so ESLint lints
     // .cloudflare/ even though init lists it in .gitignore.

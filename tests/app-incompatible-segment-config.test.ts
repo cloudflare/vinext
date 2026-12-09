@@ -125,8 +125,9 @@ describe("incompatible segment configs in a build", () => {
     const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-incompatible-config-"));
     const root = path.join(fixtureRoot, "app-root");
     roots.push(root);
-    symlinkDir(ROOT_NODE_MODULES, path.join(root, "node_modules"));
+    // The link goes inside `root`, which has to exist first.
     await fs.mkdir(root, { recursive: true });
+    symlinkDir(ROOT_NODE_MODULES, path.join(root, "node_modules"));
     await fs.writeFile(path.join(root, "next.config.mjs"), `export default ${nextConfig};\n`);
     for (const [file, source] of Object.entries(files)) {
       await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true });

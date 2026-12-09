@@ -12865,14 +12865,16 @@ describe("double-encoded path handling in middleware", () => {
       },
     ]);
     expect(code).toContain("createAppRscRouteMatcher as __createAppRscRouteMatcher");
-    expect(code).toContain("return __routeMatcher.matchRoute(url);");
-    expect(code).toContain("return __routeMatcher.matchRequestRoute(url);");
+    // The entry forwards the routes a request excludes (e.g. an interception
+    // source already tried) to the shared matcher.
+    expect(code).toContain("return __routeMatcher.matchRoute(url, excludedRoutes);");
+    expect(code).toContain("return __routeMatcher.matchRequestRoute(url, excludedRoutes);");
 
     const routeMatchingSource = await readFile(
       new URL("../packages/vinext/src/server/app-rsc-route-matching.ts", import.meta.url),
       "utf8",
     );
-    expect(routeMatchingSource).toContain("trieMatchRaw(routeTrie");
+    expect(routeMatchingSource).toContain("trieMatchRaw(trieExcluding(excludedRoutes), rawParts)");
     expect(routeMatchingSource).toContain("canonicalizeAppPageParams(result.params)");
     const segmentStateSource = await readFile(
       new URL("../packages/vinext/src/server/app-page-segment-state.ts", import.meta.url),
@@ -19164,9 +19166,11 @@ describe("next/font/local shim", () => {
       src: "/assets/adjusted-local-abc.woff2",
       _vinext: {
         font: {
-          family: "Adjusted Local",
+          // vinext:local-fonts passes the font's binding name as the family
+          // (plugins/fonts.ts), an identifier like this one.
+          family: "AdjustedLocal",
           adjustedFallbackCSS:
-            "@font-face { font-family: 'Adjusted Local Fallback'; size-adjust: 95%; }",
+            "@font-face { font-family: 'AdjustedLocal Fallback'; size-adjust: 95%; }",
         },
       },
     } as any);
@@ -34140,7 +34144,16 @@ describe("next/constants shim", () => {
             : CLIENT_STATIC_FILES_RUNTIME_POLYFILLS_SYMBOL,
       };
     };
-    expect(normalizeConstants(constants)).toEqual(normalizeConstants(constantsFromNext));
+    // The installed next predates 16.4.6, which adds these two
+    // (packages/next/src/shared/lib/constants.ts:98, :103).
+    const next1646Additions = {
+      PREVIEW_PROPS_MANIFEST: "preview-props.json",
+      REQUEST_INSIGHTS_DEV_ENDPOINT: "/_next/development/request-insights",
+    };
+    expect(normalizeConstants(constants)).toEqual({
+      ...next1646Additions,
+      ...normalizeConstants(constantsFromNext),
+    });
   });
 });
 
@@ -34734,9 +34747,13 @@ describe("vinext:react-canary transform logic", () => {
     };
     const id = "/app/page.tsx?loader=active&__vinext_app_runtime=edge";
     expect(transform.filter.id.include.test(id)).toBe(true);
-    expect(transform.handler(`import { ViewTransition } from "react";`).code).toContain(
-      'from "virtual:vinext-react-canary"',
-    );
+    // The handler reads the environment's resolve conditions to pick the React
+    // entry whose exports it checks (#4962); without a project root it finds
+    // none, so the import is rewritten.
+    const context = { environment: { config: { resolve: { conditions: [] } } } };
+    expect(
+      transform.handler.call(context, `import { ViewTransition } from "react";`).code,
+    ).toContain('from "virtual:vinext-react-canary"');
   });
 
   it("detects ViewTransition import from react", () => {
@@ -36769,8 +36786,11 @@ describe("locale: false on rewrites/redirects (issue #1336)", () => {
       matchRedirect("/fr/nobp", rules, emptyCtx, { basePath: "/app", hadBasePath: false })
         ?.destination,
     ).toBe("http://example.fr/new");
+    // An external destination gets no default-locale variants and, like
+    // Next.js, no unprefixed copy: only the locale-prefixed rule
+    // (processRoutes, Next.js 16.4.6 lib/load-custom-routes.ts:538-580).
     expect(rules.filter((rule) => rule.source.endsWith("/ext")).map((rule) => rule.source)).toEqual(
-      ["/:nextInternalLocale(en|fr|nl)/ext", "/ext"],
+      ["/:nextInternalLocale(en|fr|nl)/ext"],
     );
 
     // Without a domain whose default is the global default, the global

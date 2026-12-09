@@ -7,7 +7,10 @@ export type SerializedRequest = {
   url: string;
 };
 
-async function readIncomingBody(request: IncomingMessage): Promise<Uint8Array | null> {
+// `Uint8Array<ArrayBuffer>`: since TS 5.7 a plain `Uint8Array` may sit on a
+// SharedArrayBuffer and is not a `BodyInit`. The body below is a fresh
+// `new Uint8Array(length)`, so it is always backed by an ArrayBuffer.
+async function readIncomingBody(request: IncomingMessage): Promise<Uint8Array<ArrayBuffer> | null> {
   if (request.method === "GET" || request.method === "HEAD") return null;
   const chunks: Uint8Array[] = [];
   for await (const chunk of request) {

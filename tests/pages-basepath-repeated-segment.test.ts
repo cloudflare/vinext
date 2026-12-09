@@ -99,7 +99,9 @@ describe.each(["development", "production"] as const)(
       const res = await fetch(`${baseUrl}/docs/missing.json`, { redirect: "manual" });
       expect(res.status).toBe(404);
       expect(await res.text()).toContain("404 - Page Not Found");
-    });
+      // In dev this is the first page render: it compiles _app, _document and
+      // the 404 page cold (5.6 s under the parallel suite).
+    }, 30_000);
 
     // Next.js applies its `isNonHtmlSecFetchDest()` 404 outside the basePath
     // too (router-server.ts). In dev, Vite's base middleware answers every

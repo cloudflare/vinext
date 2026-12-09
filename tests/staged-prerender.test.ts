@@ -172,10 +172,14 @@ describe("makeHangingPromise", () => {
     const listener = (reason: unknown) => {
       seen.push(reason);
     };
+    // Calling the filter delegates to every queued listener, the test
+    // runner's too, which would report "live" as a real unhandled rejection.
+    // So the queue holds only this test's listener while it runs.
+    process.removeAllListeners("unhandledRejection");
     process.on("unhandledRejection", listener);
     try {
-      // The listener joined the private queue behind the filter.
-      expect(process.listeners("unhandledRejection")).toEqual([filter, ...rest, listener]);
+      // The queue was emptied, not the filter; the listener joined behind it.
+      expect(process.listeners("unhandledRejection")).toEqual([filter, listener]);
       const controller = new AbortController();
       controller.abort();
       const promise = Promise.resolve();
@@ -190,6 +194,9 @@ describe("makeHangingPromise", () => {
       expect(seen).toEqual(["live"]);
     } finally {
       process.off("unhandledRejection", listener);
+      for (const other of rest) {
+        process.on("unhandledRejection", other as NodeJS.UnhandledRejectionListener);
+      }
     }
     expect(process.listeners("unhandledRejection")).toEqual([filter, ...rest]);
   });

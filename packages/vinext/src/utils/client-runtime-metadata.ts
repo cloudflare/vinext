@@ -308,9 +308,12 @@ export function computeClientRuntimeMetadata(opts: {
   //   lets lazy chunks leak back into modulepreload hints.
   // - `dynamicPreloads` is consumed by `DynamicPreloadChunks` during SSR, which
   //   renders real `<link>` hrefs, so these DO need the full assetPrefix.
-  const lazyChunks = computeLazyChunks(buildManifest).map((file) =>
-    manifestFileWithBase(file, opts.assetBase),
-  );
+  // The route manifest chunk is loaded by the browser entry at startup (and
+  // preloaded above), though nothing in the build manifest imports it.
+  const eagerAppChunk = clientEntryManifest?.appRouteManifest;
+  const lazyChunks = computeLazyChunks(buildManifest)
+    .filter((file) => file !== eagerAppChunk)
+    .map((file) => manifestFileWithBase(file, opts.assetBase));
   if (lazyChunks.length > 0) metadata.lazyChunks = lazyChunks;
 
   const dynamicImportPreloads = computeDynamicImportPreloads(buildManifest);

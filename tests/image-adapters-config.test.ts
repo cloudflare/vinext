@@ -29,7 +29,10 @@ import {
   generateAppRequestRscEntry,
   generateRscEntry,
 } from "../packages/vinext/src/entries/app-rsc-entry.js";
-import { readPagesRouterEntrySource } from "./worker-entry-source.js";
+import {
+  readPagesRouterEntrySource,
+  readWorkerImageOptimizationSource,
+} from "./worker-entry-source.js";
 import { imagesOptimizer } from "../packages/cloudflare/src/images/images-optimizer.js";
 import createCloudflareImageOptimizer from "../packages/cloudflare/src/images/images-optimizer.runtime.js";
 
@@ -415,7 +418,10 @@ describe("registration is wired into the router/runtime entries", () => {
     const code = readPagesRouterEntrySource();
     expect(code).toContain('from "virtual:vinext-image-adapters"');
     expect(code).toContain("registerConfiguredImageOptimizer(env)");
-    expect(code).toContain("handleConfiguredImageOptimization(");
+    // Through the Worker helper, which runs the configured optimizer and
+    // fetches an allowed remote source as Next.js' default loader does.
+    expect(code).toContain("handleWorkerImageOptimization(");
+    expect(readWorkerImageOptimizationSource()).toContain("handleConfiguredImageOptimization(");
     // No longer wires the Cloudflare Images binding inline.
     expect(code).not.toContain("env.IMAGES");
   });

@@ -1243,7 +1243,8 @@ describe("optimizeDeps.exclude for vinext", () => {
           exclude: ["already-excluded"],
         },
       };
-      (mainPlugin as any).configEnvironment("worker", workerEnvConfig);
+      // Vite passes the ConfigEnv to every configEnvironment hook.
+      (mainPlugin as any).configEnvironment("worker", workerEnvConfig, { command: "serve" });
       await (mainPlugin as any).configResolved({
         cacheDir: path.join(tmpDir, ".vite"),
         command: "serve",
@@ -1494,9 +1495,10 @@ describe("optimizeDeps.exclude for vinext", () => {
       };
       const client: any = { consumer: "client", optimizeDeps: {} };
       const browser: any = { consumer: "client" };
-      (mainPlugin as any).configEnvironment("custom-worker", custom);
-      (mainPlugin as any).configEnvironment("client", client);
-      (mainPlugin as any).configEnvironment("browser", browser);
+      const env = { command: "serve" };
+      (mainPlugin as any).configEnvironment("custom-worker", custom, env);
+      (mainPlugin as any).configEnvironment("client", client, env);
+      (mainPlugin as any).configEnvironment("browser", browser, env);
 
       expect(custom.optimizeDeps.exclude).toEqual(
         expect.arrayContaining(["already-excluded", "vinext", "next/link", "next/headers"]),
@@ -1779,7 +1781,7 @@ describe("optimizeDeps.exclude for vinext", () => {
         );
 
         const workerConfig = { optimizeDeps: { include: [...include], exclude: [...exclude] } };
-        (mainPlugin as any).configEnvironment("worker", workerConfig);
+        (mainPlugin as any).configEnvironment("worker", workerConfig, { command: "serve" });
         await (mainPlugin as any).configResolved({
           cacheDir: path.join(tmpDir, "node_modules", ".vite"),
           command: "serve",
@@ -1835,7 +1837,7 @@ describe("optimizeDeps.exclude for vinext", () => {
             include: explicit ? ["use-sync-external-store/with-selector"] : [],
           },
         };
-        (mainPlugin as any).configEnvironment("worker", workerConfig);
+        (mainPlugin as any).configEnvironment("worker", workerConfig, { command: "serve" });
         const warned: string[] = [];
         const logger = {
           hasWarned: false,
@@ -7639,7 +7641,9 @@ describe("createMultiStageChunkFileNames", () => {
     } finally {
       await fsp.rm(root, { recursive: true, force: true });
     }
-  }, 30_000);
+    // A full App Router buildApp(), like the other buildApp() tests' budget:
+    // a minimal App build measured ~33 s alone on the dev machine.
+  }, 120_000);
 
   it("keeps every Pages response-stage output self-contained across output arrays", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
@@ -7846,7 +7850,8 @@ describe("createMultiStageChunkFileNames", () => {
     } finally {
       await fsp.rm(root, { recursive: true, force: true });
     }
-  }, 30_000);
+    // A full App Router buildApp(), budgeted like the test above.
+  }, 120_000);
 
   it("applies App stage isolation only to the RSC environment", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;

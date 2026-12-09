@@ -39,12 +39,23 @@ let cachedGraph: AppRouteGraph | null = null;
 let cachedAppDir: string | null = null;
 let cachedPageExtensionsKey: string | null = null;
 let cacheGeneration = 0;
+// The scan in flight, shared by every caller that asks for the same app
+// directory and extensions in the same cache generation. The RSC, SSR and
+// client environments ask for the routes at the same time on a cold start;
+// without this each started its own full filesystem walk.
+let pendingScan: {
+  appDir: string;
+  pageExtensionsKey: string;
+  generation: number;
+  graph: Promise<AppRouteGraph>;
+} | null = null;
 
 export function invalidateAppRouteCache(): void {
   cacheGeneration++;
   cachedGraph = null;
   cachedAppDir = null;
   cachedPageExtensionsKey = null;
+  pendingScan = null;
 }
 
 /**
@@ -67,7 +78,29 @@ export async function appRouteGraph(
     }
 
     const scanGeneration = cacheGeneration;
-    const graph = await buildAppRouteGraph(appDir, matcher);
+    let scan = pendingScan;
+    if (
+      scan === null ||
+      scan.appDir !== appDir ||
+      scan.pageExtensionsKey !== pageExtensionsKey ||
+      scan.generation !== scanGeneration
+    ) {
+      const started = {
+        appDir,
+        pageExtensionsKey,
+        generation: scanGeneration,
+        graph: buildAppRouteGraph(appDir, matcher),
+      };
+      pendingScan = started;
+      scan = started;
+      // A failed or finished scan is never shared again: the next caller
+      // either reads the cache or starts a fresh walk.
+      const release = () => {
+        if (pendingScan === started) pendingScan = null;
+      };
+      void started.graph.then(release, release);
+    }
+    const graph = await scan.graph;
     // A watcher may invalidate while the async filesystem scan is still in
     // flight. Retry instead of returning or caching that obsolete snapshot.
     // Watcher invalidations arrive in finite bursts, so intentionally wait for

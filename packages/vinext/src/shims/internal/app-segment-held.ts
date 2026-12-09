@@ -18,6 +18,9 @@
  */
 
 import { APP_ROUTE_KEY, AppElementsWire, type AppElements } from "../../server/app-elements.js";
+import {
+  createAppElementsWireLayoutIdFromWireTreePath,
+} from "../../server/app-elements-wire-key.js";
 import { assembleFromSegmentCache } from "./app-segment-assemble.js";
 import {
   createSegmentLookupPath,
@@ -156,7 +159,7 @@ export function createNavigationStateTree(options: {
     const currentNode = currentChain[index];
     prefixOnScreen &&=
       currentNode !== undefined && segmentsMatch(currentNode[0], targetChain[index]![0]);
-    const layoutId = `layout:${requestKeyToWireTreePath(key)}`;
+    const layoutId = createAppElementsWireLayoutIdFromWireTreePath(requestKeyToWireTreePath(key));
     const onScreen =
       prefixOnScreen &&
       (!currentLayoutIds.has(layoutId) || Object.hasOwn(options.current!.elements, layoutId));

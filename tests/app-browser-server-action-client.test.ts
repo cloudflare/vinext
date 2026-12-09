@@ -620,18 +620,22 @@ describe("app browser server action client", () => {
       // The loop guard refused the navigation, so this document stays.
       const performHardNavigation = vi.fn();
 
-      await invokeClientServerAction("action-id", [], actionInitiation, {
-        basePath,
-        clearClientNavigationCaches,
-        clearDynamicClientNavigationCaches: vi.fn(),
-        clientRscCompatibilityId: null,
-        commitSameUrlNavigatePayload: vi.fn(),
-        navigationPlanner,
-        performHardNavigation,
-        renderRedirectPayload: vi.fn(),
-        syncCurrentHistoryState: vi.fn(),
-        syncServerActionHttpFallbackHead: vi.fn(),
-      });
+      // As in Next.js, the caller's promise rejects with the redirect error
+      // while the document navigates (#4837).
+      await expect(
+        invokeClientServerAction("action-id", [], actionInitiation, {
+          basePath,
+          clearClientNavigationCaches,
+          clearDynamicClientNavigationCaches: vi.fn(),
+          clientRscCompatibilityId: null,
+          commitSameUrlNavigatePayload: vi.fn(),
+          navigationPlanner,
+          performHardNavigation,
+          renderRedirectPayload: vi.fn(),
+          syncCurrentHistoryState: vi.fn(),
+          syncServerActionHttpFallbackHead: vi.fn(),
+        }),
+      ).rejects.toMatchObject({ handled: true, message: "NEXT_REDIRECT" });
 
       expect(performHardNavigation).toHaveBeenCalledOnce();
       expect(performHardNavigation.mock.calls[0]?.[0]).toBe(navigatesTo);
@@ -683,7 +687,13 @@ describe("app browser server action client", () => {
     });
 
     expect(performHardNavigation).toHaveBeenCalledOnce();
-    expect(createFromFetch).not.toHaveBeenCalled();
+    // The action still ran, so, as in Next.js, its caller gets its result,
+    // decoded before the document navigates, with the newer build's tree
+    // discarded (#4837).
+    expect(createFromFetch).toHaveBeenCalledOnce();
+    expect(vi.mocked(createFromFetch).mock.invocationCallOrder[0]).toBeLessThan(
+      performHardNavigation.mock.invocationCallOrder[0]!,
+    );
     const cooldownStarts = vi.mocked(startAppPrefetchRevalidationCooldown).mock;
     expect(cooldownStarts.calls.length).toBe(1);
     expect(clearClientNavigationCaches).toHaveBeenCalledOnce();

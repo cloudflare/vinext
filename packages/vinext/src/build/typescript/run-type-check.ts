@@ -12,7 +12,7 @@ import { CompileError } from "./compile-error.js";
 import { getFormattedDiagnostic } from "./diagnostic-formatter.js";
 import { paint, type TypeCheckLog } from "./log.js";
 import { getRequiredConfiguration } from "./tsconfig-defaults.js";
-import type { TypeCheckResult } from "./typescript-cli.js";
+import { isExcludedFile, type TypeCheckResult } from "./typescript-cli.js";
 import type {
   CompilerOptions,
   ParsedCommandLine,
@@ -91,6 +91,8 @@ export async function runTypeCheck(options: {
   cacheDir?: string;
   isAppDirEnabled: boolean;
   log: TypeCheckLog;
+  /** Root files to leave out of the check (see VerifyTypeScriptOptions.excludeFiles). */
+  excludeFiles?: readonly string[];
 }): Promise<TypeCheckResult> {
   const { typescript, baseDir, distDir, cacheDir, log } = options;
   const effectiveConfiguration = getTypeScriptConfiguration(
@@ -102,6 +104,10 @@ export async function runTypeCheck(options: {
   let fileNames = effectiveConfiguration.fileNames;
   const devTypesDir = getDevTypesPath(baseDir, distDir);
   if (devTypesDir) fileNames = fileNames.filter((fileName) => !fileName.startsWith(devTypesDir));
+  const excludeFiles = options.excludeFiles ?? [];
+  if (excludeFiles.length > 0) {
+    fileNames = fileNames.filter((fileName) => !isExcludedFile(fileName, excludeFiles));
+  }
   if (fileNames.length < 1) return { inputFilesCount: 0, totalFilesCount: 0, incremental: false };
 
   const compilerOptions: CompilerOptions = {

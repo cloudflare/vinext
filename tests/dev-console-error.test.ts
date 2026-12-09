@@ -41,8 +41,10 @@ describe("console.error in the dev overlay (#2705)", () => {
   });
 
   it("separates the entries of a logged object", () => {
-    expect(formatConsoleArgs(["state %o", { a: 1, b: 2, "c-d": [1, 2] }])).toBe(
-      'state {a: 1, b: 2, "c-d": [...]}',
+    // Next.js quotes a key only when JSON.stringify escapes it
+    // (client/lib/console.ts:34-38), so `c-d` prints bare and `q"k` quoted.
+    expect(formatConsoleArgs(["state %o", { a: 1, b: 2, "c-d": [1, 2], 'q"k': 3 }])).toBe(
+      'state {a: 1, b: 2, c-d: [...], "q\\"k": 3}',
     );
   });
 

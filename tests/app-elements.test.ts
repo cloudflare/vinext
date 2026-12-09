@@ -74,6 +74,7 @@ describe("AppElementsWire", () => {
     expect(decoded["slot:modal:/"]).toBe(UNMATCHED_SLOT);
     expect(AppElementsWire.readMetadata(decoded)).toEqual({
       artifactCompatibility: createArtifactCompatibilityEnvelope(),
+      closedParamNames: [],
       interception: null,
       interceptionContext: "/feed",
       layoutIds: [],
@@ -340,6 +341,7 @@ describe("AppElementsWire", () => {
 
     expect(AppElementsWire.readMetadata(payload)).toEqual({
       artifactCompatibility: createArtifactCompatibilityEnvelope(),
+      closedParamNames: [],
       interception: null,
       interceptionContext: null,
       layoutIds: [],
@@ -399,6 +401,12 @@ describe("AppElementsWire", () => {
       path.join(sourceRoot, "server/app-elements-wire.ts"),
       path.join(sourceRoot, "server/app-elements-wire-key.ts"),
     ]);
+    const falsePositives: ReadonlyArray<readonly [string, string]> = [
+      [
+        path.join(sourceRoot, "server/isr-cache.ts"),
+        'const isRouteHandler = suffix === "route" || suffix.startsWith("route:");',
+      ],
+    ];
     const rawWireConstruction =
       /`(?:route|page|layout|template):\$\{|`slot:\$\{|["'](?:route|page|layout|template):["']\s*\+|["']slot:["']\s*\+|\.startsWith\(["'](?:slot|layout|page|route|template):["']\)/;
 
@@ -417,7 +425,12 @@ describe("AppElementsWire", () => {
         if (!entry.isFile() || !/\.(?:ts|tsx)$/.test(entry.name)) continue;
         if (allowed.has(fullPath)) continue;
 
-        const source = fs.readFileSync(fullPath, "utf8");
+        let source = fs.readFileSync(fullPath, "utf8");
+        // Look-alikes that aren't AppElements keys: an ISR artifact suffix
+        // ("route" or "route:<variant>") names a route handler's cache entry.
+        for (const [file, line] of falsePositives) {
+          if (fullPath === file) source = source.replace(line, "");
+        }
         if (rawWireConstruction.test(source)) {
           violations.push(path.relative(root, fullPath));
         }
@@ -1052,7 +1065,10 @@ describe("buildOutgoingAppPayload", () => {
 
     expect(isAppElementsRecord(result)).toBe(true);
     if (isAppElementsRecord(result)) {
-      expect(result[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual(["(marketing)", "pricing", "page"]);
+      // Each folder travels as its segment request key part, as Next.js
+      // encodes a segment (segment-value-encoding.ts:64-75): `(marketing)`
+      // isn't URL-safe, so it's `!` + base64url.
+      expect(result[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual(["!KG1hcmtldGluZyk", "pricing", "page"]);
       expect(AppElementsWire.readMetadata(result).sourcePage).toBe("/(marketing)/pricing/page");
       expect(JSON.stringify(result)).not.toContain("__sourcePage");
       expect(JSON.stringify(result)).not.toContain("/(marketing)/pricing/page");

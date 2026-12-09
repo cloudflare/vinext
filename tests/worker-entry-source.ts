@@ -60,3 +60,16 @@ export function readPagesResponseStageEntrySource(): string {
     "utf-8",
   );
 }
+
+/** The Worker image helper the request-stage entries call. */
+export function readWorkerImageOptimizationSource(): string {
+  const sourceUrl = new URL(
+    "../packages/vinext/src/server/worker-image-optimization.ts",
+    import.meta.url,
+  );
+  if (fs.existsSync(sourceUrl)) return fs.readFileSync(sourceUrl, "utf-8");
+  return fs.readFileSync(
+    new URL("../packages/vinext/src/server/worker-image-optimization.js", import.meta.url),
+    "utf-8",
+  );
+}

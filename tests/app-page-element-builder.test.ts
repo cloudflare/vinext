@@ -839,9 +839,24 @@ describe("buildPageElements", () => {
     });
     const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
 
-    expect(html).toContain("Loading shell");
     expect(html).not.toContain("Page content");
     expect(Page).not.toHaveBeenCalled();
+    // The shell mirrors the full render's loading boundary without the page
+    // (cloudflare/vinext#4075), so the browser's optimistic commit suspends
+    // inside it and shows its fallback, as Next.js's shell and page share one
+    // LoadingBoundary (layout-router.tsx).
+    const findSuspenseFallback = (node: unknown): React.ReactNode => {
+      if (!React.isValidElement<{ children?: unknown; fallback?: React.ReactNode }>(node)) {
+        return null;
+      }
+      if (node.type === React.Suspense) return node.props.fallback ?? null;
+      return findSuspenseFallback(node.props.children);
+    };
+    const pageEntry = (result as Record<string, unknown>)["page:/slow"];
+    const { renderToString } = await import("react-dom/server");
+    expect(
+      renderToString(React.createElement(React.Fragment, null, findSuspenseFallback(pageEntry))),
+    ).toContain("Loading shell");
   });
 
   it("returns an error element record when a page module has no default export", async () => {
@@ -1241,10 +1256,13 @@ describe("buildPageElements", () => {
       }),
     );
 
+    // Each folder travels as its segment request key part, as Next.js encodes
+    // a segment (segment-value-encoding.ts:64-75): `(..)(..)hoge` isn't
+    // URL-safe, so it's `!` + base64url.
     expect((result as Record<string, unknown>)[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual([
       "foo",
       "bar",
-      "(..)(..)hoge",
+      "!KC4uKSguLilob2dl",
       "page",
     ]);
   });
@@ -4042,7 +4060,14 @@ describe("buildPageElements", () => {
         route,
         routePath: "/photo/42",
         opts: {
-          interceptLayouts: [{ metadata: { description: "Intercept layout" } }],
+          // A layout is a component, as Next.js's default export check needs
+          // (app-page-default-exports.ts).
+          interceptLayouts: [
+            {
+              default: ({ children }: { children?: React.ReactNode }) => children,
+              metadata: { description: "Intercept layout" },
+            },
+          ],
           interceptPage,
           interceptParams: {},
           interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
@@ -4379,7 +4404,14 @@ describe("buildPageElements", () => {
       routeSegments: ["first"],
     };
     const titles: unknown[] = [];
-    for (const alphaPage of [null, { metadata: { applicationName: "Alpha" } }]) {
+    for (const alphaPage of [
+      null,
+      // A page is a component, as Next.js's default export check needs.
+      {
+        default: () => React.createElement("p", null, "alpha"),
+        metadata: { applicationName: "Alpha" },
+      },
+    ]) {
       const route = createSyntheticRoute({
         childrenSlot: { id: "children:/nc", ownerTreePath: "/nc", state: "unmatched" },
         layouts: [

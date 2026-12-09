@@ -484,7 +484,11 @@ describe("single-request cacheability admission", () => {
       context,
     );
 
-    expect(response.headers.get("Content-Length")).toBe("999");
+    // The admitted document is sent as the string it's stored as, with its
+    // ETag, as Next.js's sendPayload sends a cache entry with that string's
+    // own length (send-payload.ts:64-79), so the render's framing header
+    // doesn't carry over; the runtime frames the string.
+    expect(response.headers.get("Content-Length")).toBeNull();
     await expect(response.text()).resolves.toBe(`<head>${authoredMarkedBlock}</head>`);
   });
 

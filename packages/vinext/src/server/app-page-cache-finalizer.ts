@@ -641,15 +641,17 @@ export function finalizeAppPageHtmlCacheResponse(
       }
       // Next.js sends the document it stores, whose policy is now known: the
       // render completed without dynamic usage, which the pending policy waits
-      // for (shims/cdn-cache.ts).
-      decideStore({
+      // for (shims/cdn-cache.ts). It sends it once its entry, payload and
+      // segment data included, is set (server/response-cache/index.ts,
+      // v16.4.6), so a navigation right after it hits.
+      const storeDecision = {
         cacheControl:
           options.preserveClientResponseHeaders === true
             ? null
             : appPageCacheControlHeader(cacheControl),
         html: cachedHtml,
         tags: pageTags,
-      });
+      };
       const writes = [
         options.isrSet(
           htmlKey,
@@ -682,6 +684,7 @@ export function finalizeAppPageHtmlCacheResponse(
 
       await Promise.all(writes);
       options.isrDebug?.("HTML cache written", htmlKey);
+      decideStore(storeDecision);
     } catch (cacheError) {
       console.error("[vinext] ISR cache write error:", cacheError);
     } finally {
@@ -838,14 +841,18 @@ export function scheduleAppPageRscCacheWrite(
         options.isrDebug?.("RSC cache write skipped (unstorable special error)", rscKey);
         return;
       }
-      // Next.js sends the payload it stores with the entry's policy.
-      decideStore({
+      // Next.js sends the payload it stores with the entry's policy, once the
+      // entry is set: its response cache awaits `incrementalCache.set` before
+      // it returns the entry (server/response-cache/index.ts, v16.4.6), so the
+      // next request hits. The entry waits for its segment data, as Next.js's
+      // render collects it before the entry exists.
+      const storeDecision = {
         cacheControl:
           options.preserveClientResponseHeaders === true
             ? null
             : appPageCacheControlHeader(cacheControl),
         tags: pageTags,
-      });
+      };
       await options.isrSet(
         rscKey,
         renderStatus.kind === "special-error"
@@ -867,6 +874,7 @@ export function scheduleAppPageRscCacheWrite(
         { cacheControl, tags: pageTags },
       );
       options.isrDebug?.("RSC cache written", rscKey);
+      decideStore(storeDecision);
 
       // Next.js keeps a page's document and RSC payload in one entry, so an
       // RSC miss stores the document as well.

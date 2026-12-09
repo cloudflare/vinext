@@ -118,8 +118,10 @@ describe("App prerender endpoint helpers", () => {
     );
 
     expect(response?.status).toBe(500);
+    // The stack comes along for the build to print the user's frame.
     await expect(response?.json()).resolves.toEqual({
       error: "Error: generateStaticParams must return an array of objects",
+      stack: expect.stringContaining("generateStaticParams must return an array of objects"),
     });
   });
 
@@ -157,6 +159,7 @@ describe("App prerender endpoint helpers", () => {
       error: expect.stringContaining(
         "Route /[lang]/[locale]/other/[slug] used `import('next/root-params').lang()` inside `generateStaticParams`",
       ),
+      stack: expect.stringContaining("at getRootParam"),
     });
   });
 

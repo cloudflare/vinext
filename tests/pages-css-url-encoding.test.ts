@@ -41,11 +41,23 @@ function setupFixture(registerCleanup: (cleanup: () => void) => void): {
   // files imported from a single page.
   fs.writeFileSync(path.join(tmpDir, "my@style.css"), "body { background: rgb(0, 0, 255); }\n");
   fs.writeFileSync(path.join(tmpDir, "with space.css"), "html { color: rgb(255, 0, 0); }\n");
+  // Imported from the custom App: without an `app` directory, Next rejects
+  // global CSS imported by any other file (crates/next-api/src/module_graph.rs,
+  // packages/next/src/build/webpack/config/blocks/css/messages.ts). The
+  // Next fixture imports it from a page because it has an `app` directory.
   fs.writeFileSync(
-    path.join(tmpDir, "pages", "index.tsx"),
+    path.join(tmpDir, "pages", "_app.tsx"),
     `import "../my@style.css";
 import "../with space.css";
-export default function HomePage() {
+import type { AppProps } from "next/app";
+export default function App({ Component, pageProps }: AppProps) {
+  return <Component {...pageProps} />;
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "pages", "index.tsx"),
+    `export default function HomePage() {
   return <p>hello world</p>;
 }
 `,

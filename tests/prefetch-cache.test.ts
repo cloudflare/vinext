@@ -4620,14 +4620,20 @@ describe("static-shell prefetch", () => {
       },
     };
     appRouterInstance.prefetch("/test");
-    await waitForPrefetchSetup(() => fetch.mock.calls.length === 1);
-    const headers = fetch.mock.calls[0]?.[1]?.headers as Headers | undefined;
+    // Like Next.js's segment cache, the route's tree comes first
+    // (fetchRouteOnCacheMiss, segment-cache/cache.ts), then the shell, here
+    // whole: the mocked tree names no segments to fetch one by one.
+    await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
+    const treeHeaders = fetch.mock.calls[0]?.[1]?.headers as Headers | undefined;
+    expect(treeHeaders?.get("Next-Router-Segment-Prefetch")).toBe("/_tree");
+    const headers = fetch.mock.calls[1]?.[1]?.headers as Headers | undefined;
     expect(headers?.get("X-Vinext-Rsc-Render-Mode")).toBe("prefetch-static-shell");
+    expect(headers?.get("Next-Router-Segment-Prefetch")).not.toBe("/_tree");
     // The shell is the same from any page, so the router state stays out of
     // its request and cache key.
     expect(headers?.get("Next-Router-State-Tree")).toBeNull();
     expect(headers?.get("X-Vinext-Rsc-State-Fingerprint")).toBeNull();
-    const rscUrl = toRscUrlString(fetch.mock.calls[0]![0]);
+    const rscUrl = toRscUrlString(fetch.mock.calls[1]![0]);
     const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, null);
     await waitForPrefetchSetup(() => getPrefetchCache().get(cacheKey)?.outcome === "cache-seeded");
     return rscUrl;
@@ -5241,29 +5247,105 @@ describe("static-shell prefetch", () => {
       return release;
     }
 
+    type ShopTreeNode = {
+      name: string;
+      param: { type: "d" } | null;
+      prefetchHints: number;
+      slots: Record<string, ShopTreeNode> | null;
+    };
+
+    /**
+     * The shop route served per segment, as the server answers a static
+     * shell: the `/_tree` body is row 0 with the tree, then the skeleton's own
+     * stream; each segment comes from the per-segment cache
+     * (`x-nextjs-postponed: 2`) and reads no param and no search param. The
+     * runtime decodes each body's row 0 as Flight would.
+     */
+    function mockShopSegmentFetch() {
+      const shopNode = (
+        name: string,
+        slots: Record<string, ShopTreeNode> | null = null,
+        param: ShopTreeNode["param"] = null,
+      ): ShopTreeNode => ({ name, param, prefetchHints: 0, slots });
+      const tree = shopNode("", {
+        children: shopNode("shop", {
+          children: shopNode(
+            "category",
+            {
+              children: shopNode("item", { children: shopNode("__PAGE__") }, { type: "d" }),
+            },
+            { type: "d" },
+          ),
+        }),
+      });
+      const runtime = (globalThis as any).window[Symbol.for("vinext.navigationRuntime")];
+      runtime.functions.decodeFlightResponse = async (response: Response) =>
+        JSON.parse((await response.text()).slice(2));
+      const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const segment = new Headers(init?.headers).get("Next-Router-Segment-Prefetch");
+        const treeRow = JSON.stringify({ buildId: null, staleTime: 300, tree });
+        const skeleton = JSON.stringify({
+          isPartial: false,
+          rsc: { __rootLayout: null, __route: "route:/shop/electronics/phone" },
+          staleTime: -1,
+          varyParams: null,
+        });
+        const body =
+          segment === "/_tree"
+            ? `0:${treeRow}\n0:${skeleton}\n`
+            : `0:${JSON.stringify({ isPartial: false, rsc: {}, staleTime: 300, varyParams: [] })}\n`;
+        return new Response(body, {
+          headers: { "content-type": "text/x-component", "x-nextjs-postponed": "2" },
+        });
+      });
+      (globalThis as any).fetch = fetch;
+      return fetch;
+    }
+
     // Ported from Next.js:
     // test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
-    // Its segment cache keys a pending static prefetch without its search
-    // string, so links to two query strings shown together share one request.
+    // ("when fetching with PPR, does not include search params in the cache
+    // key"). A pending static prefetch is keyed without its search string, so
+    // links to two query strings shown together share one request. Once q=a's
+    // tree and segments are in, q=b's route is predicted from q=a's tree
+    // (matchKnownRoute, optimistic-routes.ts:738, v16.4.6) and every segment
+    // it needs is cached, none reading the search string: q=b sends nothing,
+    // not even its own `/_tree`.
     it("waits on another query string's pending shell instead of fetching its own", async () => {
       setUpShopRoute({ isRuntime: false });
-      const fetch = mockShellFetch();
+      const fetch = mockShopSegmentFetch();
       const release = holdShellFetch(fetch);
+      const { readRouteEntry } =
+        await import("../packages/vinext/src/shims/internal/app-segment-cache.js");
+      const routeKey = (search: string) => ({
+        nextUrl: null,
+        pathname: "/shop/electronics/phone",
+        search,
+      });
 
       appRouterInstance.prefetch("/shop/electronics/phone?q=a");
       appRouterInstance.prefetch("/shop/electronics/phone?q=b");
       await waitForPrefetchSetup(() => fetch.mock.calls.length > 0);
       await settlePrefetchSetup();
+      // Only q=a's route tree is in flight; q=b waits on it.
       expect(fetch).toHaveBeenCalledTimes(1);
       release();
-      await waitForPrefetchSetup(
-        () => findEntry("/shop/electronics/phone?q=b")?.outcome === "cache-seeded",
+      await waitForPrefetchSetup(() => readRouteEntry(routeKey("?q=a")) !== null);
+      await settlePrefetchSetup();
+      await settlePrefetchSetup();
+
+      const segmentHeaders = fetch.mock.calls.map(([, init]) =>
+        new Headers(init?.headers).get("Next-Router-Segment-Prefetch"),
       );
-      expect(findEntry("/shop/electronics/phone?q=a")?.outcome).toBe("cache-seeded");
-      expect(findEntry("/shop/electronics/phone?q=b")?.snapshot?.renderedPathAndSearch).toBe(
-        "/shop/electronics/phone?q=b",
-      );
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(segmentHeaders.filter((header) => header === "/_tree")).toHaveLength(1);
+      // q=a's tree and segments are every request sent.
+      expect(segmentHeaders.length).toBeGreaterThan(1);
+      for (const [input] of fetch.mock.calls) {
+        expect(new URL(toRscUrlString(input), "http://localhost").searchParams.get("q")).toBe("a");
+      }
+      // The prediction is never stored, as Next.js's synthetic entry isn't.
+      expect(readRouteEntry(routeKey("?q=b"))).toBeNull();
+      expect(findEntry("/shop/electronics/phone?q=b")).toBeUndefined();
     });
 
     it("drops a wait on another query string's pending shell that a refresh cancelled", async () => {
@@ -5282,7 +5364,13 @@ describe("static-shell prefetch", () => {
       expect(onInvalidate).toHaveBeenCalledTimes(1);
       release();
       await settlePrefetchSetup();
-      expect(fetch).toHaveBeenCalledTimes(1);
+      // Only q=a's own requests went out: its route tree, which a static shell
+      // asks for first (segment-cache/cache.ts fetchRouteOnCacheMiss), then
+      // its shell. The dropped wait sent nothing for q=b.
+      expect(fetch.mock.calls.length).toBeGreaterThan(0);
+      for (const [input] of fetch.mock.calls) {
+        expect(new URL(toRscUrlString(input), "http://localhost").searchParams.get("q")).toBe("a");
+      }
       expect(findEntry("/shop/electronics/phone?q=b")).toBeUndefined();
       expect(onInvalidate).toHaveBeenCalledTimes(1);
     });

@@ -147,7 +147,13 @@ describe("Pages prerender response metadata", () => {
       res.end("<html>Custom 404</html>");
     });
 
-    expect(requested).toEqual([`${VINEXT_PRERENDER_NOT_FOUND_PATH}?router=pages`]);
+    // The build info comes first: `next build` collects `/404`'s page data
+    // before it renders it (build/index.ts:2852-2861), and `/404` itself is
+    // never requested through routing.
+    expect(requested).toEqual([
+      VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
+      `${VINEXT_PRERENDER_NOT_FOUND_PATH}?router=pages`,
+    ]);
     expect(result.routes.find((route) => route.route === "/404")).toMatchObject({
       status: "rendered",
       router: "pages",

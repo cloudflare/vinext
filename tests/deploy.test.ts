@@ -65,6 +65,7 @@ import {
   readPagesResponseStageEntrySource,
   readPagesRouterEntrySource,
   readPagesSingleEntrySource,
+  readWorkerImageOptimizationSource,
 } from "./worker-entry-source.js";
 import { scanPublicFileRoutes } from "../packages/vinext/src/utils/public-routes.js";
 import { isUnknownRecord } from "../packages/vinext/src/utils/record.js";
@@ -2360,7 +2361,10 @@ describe("readPagesRouterEntrySource", () => {
   it("includes image optimization handler", () => {
     const content = readPagesRouterEntrySource();
     expect(content).toContain("isImageOptimizationPath");
-    expect(content).toContain("handleConfiguredImageOptimization");
+    // The Worker helper runs the configured optimizer, fetching an allowed
+    // remote source as Next.js' default loader does (67ed4227b).
+    expect(content).toContain("handleWorkerImageOptimization(");
+    expect(readWorkerImageOptimizationSource()).toContain("handleConfiguredImageOptimization(");
     expect(content).toContain("registerConfiguredImageOptimizer(env)");
   });
 
@@ -2380,7 +2384,8 @@ describe("readPagesRouterEntrySource", () => {
 
   it("delegates image transforms to the configured adapter", () => {
     const content = readPagesRouterEntrySource();
-    expect(content).toContain("handleConfiguredImageOptimization(");
+    expect(content).toContain("handleWorkerImageOptimization(");
+    expect(readWorkerImageOptimizationSource()).toContain("handleConfiguredImageOptimization(");
     expect(content).toContain("assets.fetch(");
     expect(content).not.toContain("env.IMAGES");
   });

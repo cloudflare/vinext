@@ -1739,11 +1739,16 @@ describe("fetch cache shim", () => {
       });
 
       let settled = false;
-      void runWithPprFallbackShellState(state, () =>
+      // The hole rejects once the shell aborts, as Next.js's hanging promise
+      // does. This promise is derived outside the render, where the filter
+      // for aborted prerenders can't tell it apart, so the test handles it.
+      runWithPprFallbackShellState(state, () =>
         fetch("https://api.example.com/shell-uncached", init as RequestInit | undefined),
-      ).finally(() => {
-        settled = true;
-      });
+      )
+        .finally(() => {
+          settled = true;
+        })
+        .catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, 0));
 
       expect(settled).toBe(false);
@@ -1772,8 +1777,12 @@ describe("fetch cache shim", () => {
     expect(state.hasDynamicBoundary).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // Awaiting it later makes the hole.
-    void response.then(() => {});
+    // Awaiting it later makes the hole. It rejects once the shell aborts, and
+    // this derived promise lives outside the render, so it's handled here.
+    response.then(
+      () => {},
+      () => {},
+    );
     expect(state.hasDynamicBoundary).toBe(true);
     state.abortController.abort();
   });

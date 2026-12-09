@@ -51,6 +51,8 @@ export type StartTypeCheckingOptions = {
   typescript: ResolvedNextConfig["typescript"];
   appDir: string | null;
   pagesDir: string | null;
+  /** The Vite config file the build loaded, left out of the check. */
+  viteConfigFile?: string;
   /** The compiler-API worker script. Tests point it at a fixture. */
   workerUrl?: URL;
   log?: TypeCheckLog;
@@ -115,6 +117,7 @@ export async function startTypeChecking(options: StartTypeCheckingOptions): Prom
     appDir: options.appDir ?? undefined,
     pagesDir: options.pagesDir ?? undefined,
     useTypeScriptCli,
+    excludeFiles: options.viteConfigFile ? [options.viteConfigFile] : [],
   };
 
   const started = performance.now();

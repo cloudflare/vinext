@@ -162,7 +162,9 @@ describe("Pages Router production Worker readiness", () => {
     } finally {
       await server.close();
     }
-  });
+    // A cold Vite server transforms the Worker entry's server graph (~90
+    // modules) first: about 6 s alone, far more under a parallel suite.
+  }, 60_000);
 
   it("finalizes completed-response admission around the whole single-stage Pages pipeline", async () => {
     const server = await createServer({
@@ -259,5 +261,6 @@ describe("Pages Router production Worker readiness", () => {
     } finally {
       await server.close();
     }
-  });
+    // A cold Vite server transforms the Worker entry's server graph first.
+  }, 60_000);
 });

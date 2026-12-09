@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import fs from "node:fs";
 import path from "node:path";
-import { createRequire } from "node:module";
+import Module, { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -300,13 +300,33 @@ function writeApiOnlyProject(): void {
   writeFile("dist/server/index.js", "export default {};\n");
 }
 
-describe("deploy prerender config wiring", () => {
+/**
+ * Set NODE_PATH and re-run Node's path setup, which reads it once at startup.
+ * The test runner puts the workspace's hoisted packages on NODE_PATH.
+ */
+function setNodePath(value: string | undefined): void {
+  if (value === undefined) delete process.env.NODE_PATH;
+  else process.env.NODE_PATH = value;
+  (Module as unknown as { _initPaths(): void })._initPaths();
+}
+
+// Each deploy loads the project's Vite config and some build it, as the
+// integration project's tests do, so they get its timeout.
+describe("deploy prerender config wiring", { timeout: 30_000 }, () => {
+  beforeAll(async () => {
+    // The first import of the deploy module transforms its whole graph; keep
+    // that out of the first test's time.
+    await import("../packages/cloudflare/src/deploy.js");
+  }, 60_000);
+
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(process.cwd(), ".tmp-vinext-deploy-prerender-"));
     runPrerenderMock.mockClear();
     emitPrerenderPathManifestMock.mockClear();
     discoverPrerenderPathManifestMock.mockClear();
-    resolveTPRRoutesMock.mockClear();
+    // Reset, not clear: a test that fails before deploy reads its queued
+    // TPR result would hand that result to the next test.
+    resolveTPRRoutesMock.mockReset();
     resolveVersionAnnotationsMock.mockClear();
     vi.mocked(execFileSync).mockClear();
     vi.mocked(spawn).mockClear();
@@ -339,9 +359,16 @@ describe("deploy prerender config wiring", () => {
     writeFile("cloudflare.config.ts", "export default {};\n");
     const { deploy } = await import("../packages/cloudflare/src/deploy.js");
 
-    await expect(deploy({ root: tmpDir, dryRun: true })).rejects.toThrow(
-      "Missing deployment dependencies: cf",
-    );
+    // Without this, the workspace's own cf on NODE_PATH counts as installed.
+    const originalNodePath = process.env.NODE_PATH;
+    try {
+      setNodePath(undefined);
+      await expect(deploy({ root: tmpDir, dryRun: true })).rejects.toThrow(
+        "Missing deployment dependencies: cf",
+      );
+    } finally {
+      setNodePath(originalNodePath);
+    }
   });
 
   it("accepts a typed Cloudflare app without a Wrangler config", async () => {
@@ -672,12 +699,8 @@ export function createBuilder(config) {
     await expect(deploy({ root: tmpDir, skipBuild: true })).rejects.toThrow("vite config loaded");
   });
 
-  it.each([
-    ["TPR despite an ignored prerender setting", "true", false],
-    ["explicit cache warming without analytics", undefined, true],
-    ["staged warming with configured prerendering", "true", true],
-  ])("keeps %s when TPR is also enabled", async (_, prerender, warmCdn) => {
-    writeProject(prerender, '{ data: kvDataAdapter({ binding: "MY_KV" }) }');
+  it("keeps explicit cache warming without analytics when TPR is also enabled", async () => {
+    writeProject(undefined, '{ data: kvDataAdapter({ binding: "MY_KV" }) }');
     writeFile(
       "wrangler.jsonc",
       '{"name":"test-worker","main":"vinext/server/app-router-entry","assets":{"directory":"dist/client"}}\n',
@@ -722,7 +745,7 @@ export function createBuilder(config) {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { deploy } = await import("../packages/cloudflare/src/deploy.js");
     resolveTPRRoutesMock.mockResolvedValueOnce({
-      routes: prerender ? [{ path: "/missing", requests: 10 }] : [],
+      routes: [],
       targetUrl: "https://vinext.dev",
     });
 
@@ -730,7 +753,7 @@ export function createBuilder(config) {
       root: tmpDir,
       skipBuild: true,
       experimentalTPR: true,
-      warmCdnCache: warmCdn,
+      warmCdnCache: true,
       warmCdnPromotionDelay: 0,
       warmCdnReadinessProbeDelay: 0,
       warmCdnReadinessProbes: 1,
@@ -739,24 +762,18 @@ export function createBuilder(config) {
     expect(fs.readFileSync(path.join(tmpDir, "config-load-count.txt"), "utf8")).toBe("1");
     expect(runPrerenderMock).not.toHaveBeenCalled();
     expect(resolveTPRRoutesMock).toHaveBeenCalledOnce();
-    if (prerender) {
-      expect(warn).toHaveBeenCalledWith(
-        expect.stringContaining("vinext prerender config is ignored by Cloudflare deploy"),
-      );
-    } else {
-      expect(warn).not.toHaveBeenCalled();
-    }
+    expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
     expect(fs.existsSync(path.join(tmpDir, "dist/server/vinext-prerender-paths.json"))).toBe(false);
     expect(discoverPrerenderPathManifestMock).toHaveBeenCalledOnce();
     expect(discoverPrerenderPathManifestMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        candidatePaths: prerender ? ["/missing"] : [],
+        candidatePaths: [],
         requestRouting: "uncached-stage",
         pathDiscoveryTarget: expect.objectContaining({ baseUrl: "https://vinext.dev" }),
       }),
     );
-    if (warmCdn) expect(fetchMock).toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalled();
     expect(
       vi.mocked(spawn).mock.calls.some(([, args]) => {
         const wranglerArgs = args as string[];
@@ -770,6 +787,69 @@ export function createBuilder(config) {
       }),
     ).toBe(true);
   });
+
+  // KV alone packages the prerendered pages, which the deploy writes to the
+  // namespace (3bd41534f), so its prerender config is no longer ignored: the
+  // deploy prerenders every route, as OpenNext's deploy populates its
+  // incremental cache with the build's prerendered routes. Every page then
+  // starts cached, so TPR has nothing to select, as for a static export.
+  it.each([false, true])(
+    "prerenders locally instead of selecting TPR routes when KV alone holds the pages (warmCdn: %s)",
+    async (warmCdn) => {
+      writeProject("true", '{ data: kvDataAdapter({ binding: "MY_KV" }) }');
+      writeFile(
+        "node_modules/wrangler/package.json",
+        JSON.stringify({ name: "wrangler", type: "module", main: "index.js" }),
+      );
+      writeFile(
+        "node_modules/wrangler/index.js",
+        `export * from ${JSON.stringify(realWranglerUrl)};\n`,
+      );
+      writeFile("dist/server/BUILD_ID", "build-a\n");
+      writeFile("dist/server/RSC_BUILD_ID", "build-a\n");
+      writeFile("dist/server/index.js", "export default {};\n");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response("<html>Home</html>", {
+              headers: {
+                "Content-Type": "text/html",
+                "X-Vinext-Build-Id": "build-a",
+                "X-Vinext-Cache": "MISS",
+              },
+            }),
+        ),
+      );
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const { deploy } = await import("../packages/cloudflare/src/deploy.js");
+
+        await deploy({
+          root: tmpDir,
+          skipBuild: true,
+          experimentalTPR: true,
+          warmCdnCache: warmCdn,
+          warmCdnPromotionDelay: 0,
+          warmCdnReadinessProbeDelay: 0,
+          warmCdnReadinessProbes: 1,
+        });
+
+        expect(runPrerenderMock).toHaveBeenCalledOnce();
+        expect(resolveTPRRoutesMock).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith(
+          "  TPR: Skipping route selection (all-route prerendering configured)",
+        );
+        expect(warn).not.toHaveBeenCalledWith(
+          expect.stringContaining("is ignored by Cloudflare deploy"),
+        );
+      } finally {
+        log.mockRestore();
+        warn.mockRestore();
+      }
+    },
+  );
 
   it.each([
     { warmCdnTarget: undefined, certify: false, promote: false },

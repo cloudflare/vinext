@@ -28,6 +28,10 @@ describe("fast setImmediate in sequential tasks (Node)", () => {
       },
       () => log.push("stage 2"),
     );
+    // The group resolves in its last timer, before the user's timer, which
+    // was queued after every stage timer.
+    expect(log).toEqual(["immediate", "tick", "from microtask", "nested immediate", "stage 2"]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(log).toEqual([
       "immediate",
       "tick",

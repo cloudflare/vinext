@@ -35,6 +35,22 @@ export function createAppElementsWireTemplateId(treePath: string): string {
   return `template:${encodeAppElementsWireTreePath(treePath)}`;
 }
 
+/**
+ * The layout id of a tree path already in its wire form, as the client's
+ * segment cache holds it (a segment request key, the root as `/`).
+ */
+export function createAppElementsWireLayoutIdFromWireTreePath(wireTreePath: string): string {
+  return `layout:${wireTreePath}`;
+}
+
+/** The slot id of an owner tree path already in its wire form. */
+export function createAppElementsWireSlotIdFromWireTreePath(
+  slotName: string,
+  wireTreePath: string,
+): string {
+  return `slot:${slotName}:${wireTreePath}`;
+}
+
 export function isAppElementsWireSlotId(key: string): boolean {
   if (!key.startsWith("slot:")) return false;
   const body = key.slice("slot:".length);

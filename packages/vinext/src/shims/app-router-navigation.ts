@@ -85,7 +85,10 @@ import {
   withBasePath,
 } from "./url-utils.js";
 import { navigationPlanner } from "../server/navigation-planner.js";
-import { matchOptimisticRouteManifestRoute } from "../server/app-optimistic-routing.js";
+import {
+  matchOptimisticRouteManifestRoute,
+  predictSegmentCacheRouteEntry,
+} from "../server/app-optimistic-routing.js";
 import { stripBasePath } from "../utils/base-path.js";
 import { isBotUserAgent } from "../utils/html-limited-bots.js";
 import { isExternalUrl } from "../utils/external-url.js";
@@ -144,10 +147,17 @@ import {
   clearSegmentCache,
   getSegmentCache,
   readRouteEntry,
+  type RouteEntry,
+  type RouteEntryKey,
 } from "./internal/app-segment-cache.js";
+import {
+  SEGMENT_CACHE_ROUTE_TREE_READER,
+  type SegmentCacheRouteTreeReaderScope,
+} from "./internal/segment-cache-route-tree-reader.js";
 import { enterNavigatorOperation } from "./internal/app-router-queue.js";
 import {
   createSegmentRequestUrl,
+  fetchRouteSegments,
   parseRouteTreeRow,
   resolveStaticExportRouteHref,
   writeRouteEntryFromTree,
@@ -2321,6 +2331,47 @@ async function requestRouteTree(
 }
 
 /**
+ * The segment cache's route entry for `key`, or on a miss one predicted from
+ * a known URL of the same route, as Next.js's `readRouteCacheEntry` falls back
+ * to `matchKnownRoute` (optimistic-routes.ts:738, v16.4.6; on by default,
+ * config-shared.ts:2411). That includes the same pathname with another query
+ * string, so a prefetch of `?q=b` plans from `?q=a`'s tree and sends no
+ * `/_tree` request of its own (test/e2e/app-dir/segment-cache/search-params,
+ * "does not include search params in the cache key"). The prediction isn't
+ * stored, as Next.js's synthetic entry lives only as long as the task that
+ * read it. Never under an interception context, whose tree depends on the
+ * page navigated from, nor in `output: "export"`, where the tree request
+ * first asks the host where the page lives (`resolveStaticExportRouteHref`).
+ */
+function readOrPredictPrefetchRouteEntry(key: RouteEntryKey): RouteEntry | null {
+  const cached = readRouteEntry(key);
+  if (cached !== null || key.nextUrl !== null) return cached;
+  if (process.env.NODE_ENV === "production" && process.env.__NEXT_CONFIG_OUTPUT === "export") {
+    return null;
+  }
+  const runtime = getNavigationRuntime();
+  const routeManifest = runtime?.bootstrap.routeManifest ?? null;
+  if (routeManifest === null) return null;
+  return (
+    predictSegmentCacheRouteEntry({
+      basePath: __basePath,
+      isRetired: runtime?.functions.isOptimisticRouteRetired,
+      key,
+      routeManifest,
+    })?.entry ?? null
+  );
+}
+
+// The prefetch policy plans a Partial Prefetching route's static attempts
+// from its tree's hints, read through this slot. The segment cache publishes
+// a reader of its own entries when it loads (app-segment-cache.ts), which
+// this module imports, so this one replaces it once the App Router runtime
+// is loaded: a predicted route's tree carries the same hints, as Next.js's
+// scheduler reads them off matchKnownRoute's synthetic entry.
+(globalThis as SegmentCacheRouteTreeReaderScope)[SEGMENT_CACHE_ROUTE_TREE_READER] = (key) =>
+  readOrPredictPrefetchRouteEntry(key)?.tree ?? null;
+
+/**
  * Make sure the segment cache holds the href's route entry before a Partial
  * Prefetching route's prefetch is planned, as Next.js's scheduler reads a
  * route's cache entry, fetching its tree on a miss, before it plans any
@@ -2328,13 +2379,14 @@ async function requestRouteTree(
  * hints that say whether the App Shell and the prefetch stage are worth a
  * static attempt (`ShouldAttemptStaticShell`, `ShouldAttemptStaticPrefetch`)
  * live on the tree. Only the tree's first row is stored; the segments follow
- * the plan.
+ * the plan. A route entry predicted from a known one needs no request: its
+ * tree is the known one's.
  */
 export async function ensureRouteTreeForPrefetch(options: RouteTreeRequestOptions): Promise<void> {
   if (options.interceptionContext !== null) return;
   const url = new URL(options.fullHref, "http://n");
   const key = { nextUrl: null, pathname: url.pathname, search: url.search };
-  if (readRouteEntry(key) !== null) return;
+  if (readOrPredictPrefetchRouteEntry(key) !== null) return;
   const cache = getSegmentCache();
   const generation = cache.generation;
   const routeTree = await requestRouteTree(options);
@@ -2380,6 +2432,34 @@ export async function fetchRouteTreeGatedPrefetch(options: {
   // What this prefetch brings belongs to the cache as it is now: a refresh
   // or an action clearing it meanwhile voids the writes.
   const segmentCacheGeneration = getSegmentCache().generation;
+  // A route entry predicted from a known URL of the route needs no `/_tree`
+  // request: its segments follow straight away, each only when the cache
+  // misses it by the URL's own vary path, as Next.js's scheduler plans a
+  // route from matchKnownRoute's synthetic entry (scheduler.ts pingRoute,
+  // cache.ts readRouteCacheEntry). When one isn't served per segment, the
+  // URL's own tree and whole-page prefetch below take over.
+  if (interceptionContext === null) {
+    const url = new URL(fullHref, "http://n");
+    const key = { nextUrl: null, pathname: url.pathname, search: url.search };
+    const decode = getNavigationRuntime()?.functions.decodeFlightResponse;
+    const predicted = readRouteEntry(key) === null ? readOrPredictPrefetchRouteEntry(key) : null;
+    if (
+      predicted !== null &&
+      decode !== undefined &&
+      (await fetchRouteSegments({
+        baseHeaders: headers,
+        cache: getSegmentCache(),
+        decode,
+        fallbackTtlMs: PREFETCH_CACHE_TTL,
+        generation: segmentCacheGeneration,
+        href: fullHref,
+        route: predicted,
+        send: fetchRouteTree,
+      }))
+    ) {
+      return new Response(null, { status: SEGMENT_CACHE_SERVED_STATUS });
+    }
+  }
   const routeTree = await requestRouteTree(options);
   if (routeTree === null) return new Response(null, { status: SEGMENT_CACHE_SERVED_STATUS });
   const { routeHref, routeTreeEntry } = routeTree;

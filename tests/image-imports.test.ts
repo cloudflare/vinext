@@ -63,7 +63,9 @@ describe("vinext:image-imports — load", () => {
     const result = await load.call(context, `\0vinext-image-meta:${PNG_PATH}`);
     expect(watched).toEqual([PNG_PATH]);
     expect(result).toContain("export default");
-    const json = result.replace("export default ", "").replace(";", "");
+    // Only the statement's own `;`: the blur placeholder's data URL has one
+    // too (`data:image/png;base64,...`, as Next's next-image-loader makes).
+    const json = result.replace("export default ", "").replace(/;\s*$/, "");
     const dims = JSON.parse(json);
     expect(dims.width).toBe(4);
     expect(dims.height).toBe(3);
@@ -75,7 +77,7 @@ describe("vinext:image-imports — load", () => {
     const { context, watched } = createLoadContext(plugin);
     const result = await load.call(context, `\0vinext-image-meta:${JPG_PATH}`);
     expect(watched).toEqual([JPG_PATH]);
-    const json = result.replace("export default ", "").replace(";", "");
+    const json = result.replace("export default ", "").replace(/;\s*$/, "");
     const dims = JSON.parse(json);
     expect(dims.width).toBe(8);
     expect(dims.height).toBe(6);

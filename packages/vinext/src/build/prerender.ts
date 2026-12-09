@@ -39,6 +39,8 @@ import {
   readPagesBuildInfoFromSource,
 } from "./report.js";
 import {
+  collectAppPageDynamicParamsFalseSegments,
+  createDynamicParamsFalseMissingParamError,
   isAppPageRouteAllowedToBlock,
   isAppPageRouteEnsureStaticNavigation,
 } from "./app-page-static-eligibility.js";
@@ -495,6 +497,12 @@ type PrerenderAppOptions = {
    * Without one, an MDX segment exports none.
    */
   readMdxEsm?: ((source: string) => string) | null;
+  /**
+   * The project directory, which a build error names a segment's file
+   * relative to, as Next.js names it relative to its `dir`. Defaults to the
+   * working directory.
+   */
+  root?: string;
 } & PrerenderOptions;
 
 // ─── Internal option extensions ───────────────────────────────────────────────
@@ -1848,6 +1856,7 @@ export async function prerenderApp({
   rscBundlePath,
   serverDir = path.dirname(rscBundlePath),
   buildOutDir = path.dirname(serverDir),
+  root = process.cwd(),
   ...options
 }: PrerenderAppOptionsInternal): Promise<PrerenderAppResult> {
   const manifestDir = options.manifestDir ?? outDir;
@@ -2318,6 +2327,22 @@ export async function prerenderApp({
         results.push({ route: route.pattern, status: "error", error: String(error), fatal: true });
         return true;
       };
+      // A segment exporting `dynamicParams = false` can't render a param its
+      // generators left out, so a composed set without it fails the build
+      // (build/static-paths/app.ts:1087-1107), whatever the mode.
+      const rejectDynamicParamsFalseMissingParam = (
+        paramSets: readonly Record<string, unknown>[],
+      ): boolean => {
+        if (paramSets.length === 0) return false;
+        const error = createDynamicParamsFalseMissingParamError(
+          collectAppPageDynamicParamsFalseSegments(route, options.readMdxEsm ?? null),
+          paramSets,
+          root,
+        );
+        if (!error) return false;
+        results.push({ route: route.pattern, status: "error", error: String(error), fatal: true });
+        return true;
+      };
 
       const configuredDynamicResult = (): PrerenderRouteResult =>
         mode === "export"
@@ -2407,6 +2432,7 @@ export async function prerenderApp({
               }
             }
             if (rejectMissingRootParams(paramSets ?? parentParamSets)) continue;
+            if (rejectDynamicParamsFalseMissingParam(paramSets ?? parentParamSets)) continue;
             // Check every final set, layout-only or composed with the page,
             // against the route before building its URL.
             if (paramSets !== null) {
@@ -2422,6 +2448,9 @@ export async function prerenderApp({
               throw emptyStaticExportParamsError(route.pattern);
             }
             if (rejectMissingRootParams(Array.isArray(results) ? results : [])) continue;
+            if (rejectDynamicParamsFalseMissingParam(Array.isArray(results) ? results : [])) {
+              continue;
+            }
             // The resolver can reach the page after an empty layout result at
             // the same pattern, so check these sets against the route too.
             paramSets =

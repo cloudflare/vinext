@@ -252,6 +252,7 @@ describe("imageOptimizationUrl honors trailingSlash", () => {
 describe("images.loader config validation", () => {
   afterEach(() => {
     delete process.env.__VINEXT_IMAGE_CUSTOM_LOADER;
+    delete process.env.__VINEXT_IMAGE_LOADER;
     delete process.env.__VINEXT_IMAGE_LOADER_FILE;
     vi.resetModules();
   });
@@ -286,7 +287,11 @@ describe("images.loader config validation", () => {
   // Next.js's next/legacy/image ignores the loaderFile, and its "custom" loader
   // only throws when it has to build a URL (client/legacy/image.tsx).
   it("keeps next/legacy/image off loaderFile and lets unoptimized images through", async () => {
+    // index.ts defines both flags from `images.loader: "custom"`; the legacy
+    // shim picks its loader by name (__VINEXT_IMAGE_LOADER), as Next.js's
+    // legacy Image picks from `loaders` by `config.loader`.
     process.env.__VINEXT_IMAGE_CUSTOM_LOADER = "true";
+    process.env.__VINEXT_IMAGE_LOADER = "custom";
     process.env.__VINEXT_IMAGE_LOADER_FILE = "true";
     vi.resetModules();
     vi.doMock("vinext/shims/image-loader-file", () => ({ default: undefined }));
@@ -311,6 +316,7 @@ describe("images.loader config validation", () => {
   // it builds a URL, so its "custom" loader neither throws nor runs for them.
   it("renders inline next/legacy/image sources as-is when images.loader is custom", async () => {
     process.env.__VINEXT_IMAGE_CUSTOM_LOADER = "true";
+    process.env.__VINEXT_IMAGE_LOADER = "custom";
     vi.resetModules();
     const { default: LegacyImage } = await import("../packages/vinext/src/shims/legacy-image.js");
 

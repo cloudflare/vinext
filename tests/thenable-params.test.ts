@@ -499,27 +499,36 @@ describe("makeThenableParams", () => {
     state.abortController.abort();
   });
 
-  it("keeps continuations of fallback params pending after the shell aborts", async () => {
+  // Next.js's fallback params are a hanging promise that rejects once the
+  // prerender aborts (server/dynamic-rendering-utils.ts `makeHangingPromise`).
+  // A continuation user code leaves unhandled inside the render is dropped by
+  // the unhandled-rejection filter (aborted-prerender-rejection.ts), as
+  // Next.js's server/node-environment-extensions/unhandled-rejection.tsx does.
+  it("rejects continuations of fallback params with the hanging-promise error once the shell aborts", async () => {
     const state = createPprFallbackShellState({
       fallbackParamNames: ["slug"],
       routePattern: "/:locale/blog/:slug",
     });
-    let settled = false;
+    let rejection: unknown;
 
     runWithPprFallbackShellState(state, () => {
       const params = makeThenableParams({ locale: "en", slug: "[slug]" });
-      // Nothing listens to the derived promise, so a rejection on abort would
-      // surface as an unhandled rejection.
-      void params
+      params
         .then((resolved) => resolved.slug)
-        .finally(() => {
-          settled = true;
+        .catch((error: unknown) => {
+          rejection = error;
         });
     });
 
+    await delay(5);
+    expect(rejection).toBeUndefined();
     state.abortController.abort();
     await delay(5);
-    expect(settled).toBe(false);
+    expect(rejection).toMatchObject({
+      digest: "HANGING_PROMISE_REJECTION",
+      route: "/:locale/blog/:slug",
+      expression: "`params`",
+    });
   });
 
   it("does not mark dynamic boundary until a fallback param is actually accessed", () => {
@@ -622,16 +631,20 @@ describe("makeThenableParams", () => {
     expect(finalPromise).toBeDefined();
     expect(finalPromise).not.toBe(warmupPromise);
 
-    // Aborting the live controller leaves the final-phase suspension pending
-    // instead of rejecting it.
-    let isFinalSettled = false;
-    void finalPromise?.finally(() => {
-      isFinalSettled = true;
+    // The warmup's abort leaves the final-phase suspension pending; only the
+    // live controller's abort rejects it, as Next.js's hanging promise
+    // rejects with its own render's signal (dynamic-rendering-utils.ts).
+    let finalRejection: unknown;
+    finalPromise?.catch((error: unknown) => {
+      finalRejection = error;
     });
-    state.abortController.abort();
+    warmupPromise?.catch(() => {});
     warmupController.abort();
     await delay(5);
-    expect(isFinalSettled).toBe(false);
+    expect(finalRejection).toBeUndefined();
+    state.abortController.abort();
+    await delay(5);
+    expect(finalRejection).toMatchObject({ digest: "HANGING_PROMISE_REJECTION" });
   });
 
   it("Object.keys(params) does not mark dynamic boundary before fallback param access", () => {

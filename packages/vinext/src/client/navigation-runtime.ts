@@ -119,6 +119,13 @@ export type NavigationRuntimeFunctions = {
    */
   decodeFlightResponse?: (response: Response) => Promise<unknown>;
   /**
+   * Whether a navigation proved the route rewritten (the optimistic route
+   * template store's `isRetired`), so a prefetch never predicts its route
+   * entry from another URL, as Next.js stops predicting a pattern marked
+   * `hasDynamicRewrite`.
+   */
+  isOptimisticRouteRetired?: (routeId: string) => boolean;
+  /**
    * The visited (BFCache) response a full prefetch can be fulfilled from, and
    * until when a navigation would still reuse it (null if it wouldn't).
    */

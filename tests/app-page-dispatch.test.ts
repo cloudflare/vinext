@@ -2427,10 +2427,13 @@ describe("app page dispatch", () => {
       // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/app-shell-root-params/app-shell-root-params.test.ts
       // The App Shell leaves every param but the root params to holes, so it
       // answers every path that shares them (vercel/next.js@643e34a). The
-      // static shell renders them all.
+      // static shell of a path the build didn't generate is its route's
+      // fallback shell: with no generateStaticParams, every param but the root
+      // params is a fallback param (Next.js 16.4.6 build/static-paths/app.ts:
+      // 1212-1230, served through build/templates/app-page-runtime.ts:747-760).
       it.each([
         [APP_RSC_RENDER_MODE_PREFETCH_APP_SHELL, ["region", "id"]],
-        [APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL, []],
+        [APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL, ["region", "id"]],
       ] as const)(
         "leaves the params of the %s render below its root params",
         async (renderMode, holes) => {
@@ -3259,7 +3262,10 @@ describe("app page dispatch", () => {
     // so a candidate miss reports MISS with or without a query.
     expect(ssrOptions).toEqual([{ isCacheCandidate: true }]);
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    // The stored MISS is sent with its entry's policy, as Next.js 16.4.6
+    // buffers an SSG page's MISS (build/templates/app-page-runtime.ts:
+    // 2089-2109); App Router's cache key leaves the query out.
+    expect(response.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
     await expect(response.text()).resolves.toBe("<html>page</html>");
     await Promise.all(waitUntilPromises.splice(0));
     expect(isrSet).toHaveBeenCalledTimes(1);
@@ -4828,7 +4834,9 @@ describe("app page dispatch", () => {
     }
 
     const queryless = await request(new URLSearchParams());
-    expect(queryless.headers.get("cache-control")).toContain("no-store");
+    // Stored, the MISS carries its entry's policy, as Next.js 16.4.6 sends a
+    // buffered SSG entry (build/templates/app-page-runtime.ts:2089-2109).
+    expect(queryless.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
     const cached = cache.get("html:/loading-static")?.value.value;
     expect(isCachedAppPageValue(cached)).toBe(true);
     if (!isCachedAppPageValue(cached)) throw new Error("expected cached loading page");
@@ -5105,9 +5113,10 @@ describe("app page dispatch", () => {
     const response = await dispatchAppPage(options);
 
     expect(response.status).toBe(200);
-    // Ordinary streaming misses remain private until the response completes;
-    // the CDN-admission E2E covers the manifest-backed public header.
-    expect(response.headers.get("cache-control")).toContain("no-store");
+    // The route's dynamicRoutes entry makes it `isSSG`, so Next.js 16.4.6
+    // buffers the MISS and sends its `revalidate = false` entry with the
+    // one-year policy (build/templates/app-page-runtime.ts:614-619, 2089-2117).
+    expect(response.headers.get("cache-control")).toBe("s-maxage=31536000, stale-while-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
     await expect(response.text()).resolves.toBe("<html>page</html>");
     expect(options.isrSet).toHaveBeenCalled();
@@ -6206,9 +6215,13 @@ describe("app page dispatch", () => {
 
     // Dev answers every App page response with `no-store` (vercel/next.js#97505,
     // our DEV_DOCUMENT_CACHE_CONTROL), so the classification shows only in
-    // production: a static intercept is never stored but isn't dynamic either.
+    // production. A static intercept is stored under its interception
+    // context's key, as Next.js 16.4.6 stores the rewritten interception
+    // route under its own `ssgCacheKey` and varies the response on Next-Url
+    // (build/templates/app-page-runtime.ts:719-739, 808-812). Its MISS waits
+    // for that entry and carries its `revalidate = false` policy (2089-2117).
     await expect(dispatchWithOwnerDefault({ default: () => null }, true)).resolves.toMatchObject({
-      cacheControl: "no-store, must-revalidate",
+      cacheControl: "s-maxage=31536000, stale-while-revalidate",
     });
     await expect(
       dispatchWithOwnerDefault({ default: () => null, dynamic: "force-dynamic" }, true),
@@ -9330,10 +9343,11 @@ describe("app page dispatch", () => {
       cacheState: null,
       label: "a path not generated at build time",
       renderedConcreteUrlPaths: new Set(["/posts/other"]),
-      // Its render reads the route's fallback shell, which it schedules too
-      // when the route has none yet.
+      // Under Cache Components a dynamic RSC request doesn't use the route's
+      // fallback shell, so it neither reads nor schedules one
+      // (app-page-runtime.ts:1296-1303 in 16.4.6, `!isDynamicRSCRequest`).
       foregroundStored: [],
-      scheduledKeys: ["rsc:/posts/hello", "shell:/posts/[slug]"],
+      scheduledKeys: ["rsc:/posts/hello"],
       stored: ["rsc:/posts/hello"],
     },
   ])(
@@ -10032,9 +10046,14 @@ describe("app page dispatch", () => {
         placeStreamedMetadataInHead: true,
         serveStreamingMetadata: true,
       });
-      // An RSC payload streams either way; only a document waits for SSR.
+      // An RSC payload streams either way; only a document waits for SSR. The
+      // RSC miss still renders the document stored beside it, as Next.js
+      // 16.4.6's response cache entry for an SSG page holds both
+      // (build/templates/app-page-runtime.ts, `CachedRouteKind.APP_PAGE` with
+      // `html` and `rscData`), and that render doesn't wait for all ready.
       if (isRscRequest) {
-        expect(ssrOptions).toEqual([]);
+        expect(ssrOptions).toEqual([expect.objectContaining({ isCacheCandidate: true })]);
+        expect(ssrOptions[0]).not.toMatchObject({ waitForAllReady: true });
       } else {
         expect(ssrOptions[0]).toMatchObject({ waitForAllReady });
       }
@@ -11081,7 +11100,11 @@ describe("app page dispatch", () => {
     ]);
   });
 
-  it("reads a missing shell again after asking generateStaticParams", async () => {
+  // Next.js 16.4.6 looks a path's fallback shell up once, through the response
+  // cache (build/templates/app-page-runtime.ts:1352-1380), so a shell another
+  // request stores while this one asks generateStaticParams isn't read again:
+  // the request renders blocking.
+  it("doesn't read a missing shell again after asking generateStaticParams", async () => {
     let shellReads = 0;
     const isrSetFallbackShell = vi.fn<NonNullable<DispatchOptions["isrSetFallbackShell"]>>(
       async () => {},
@@ -11102,8 +11125,8 @@ describe("app page dispatch", () => {
       dispatchAppPage({ ...options, isrSetFallbackShell }),
     );
 
-    await expect(response.text()).resolves.toContain("Locale: en");
-    expect(isrSetFallbackShell).not.toHaveBeenCalled();
+    await expect(response.text()).resolves.not.toContain("Locale: en");
+    expect(shellReads).toBe(1);
   });
 
   it("records that a fallback shell's kept params weren't generated, then decides from it", async () => {
@@ -11966,6 +11989,11 @@ describe("app page dispatch", () => {
             : null,
       ),
       params: { locale: "en", slug: "hello" },
+      // The build generated the path, so its RSC request is answered from and
+      // stored to its entry; any other path's would be a dynamic RSC request,
+      // never stored (`isDynamicRSCRequest`, build/templates/
+      // app-page-runtime.ts:563-580, 719-739 in Next.js 16.4.6).
+      renderedConcreteUrlPaths: new Set(["/en/blog/hello"]),
       renderToReadableStream() {
         return createStream(["payload"]);
       },
@@ -12302,13 +12330,14 @@ describe("app page dispatch", () => {
 
     // As Response Store's gateway does, the edge hands the render what its
     // read of the page's part found, so each read and write names its part:
-    // the request's read, then the check of both keys before writing.
+    // the request's read, then the check of both keys before writing, which
+    // carries the request's read as its write guard (AppPageShellWriteGuard).
     expect(
       isrGetFallbackShell.mock.calls.filter(([key]) => key.endsWith(":/en/blog/hello")),
     ).toEqual([
       ["html:/en/blog/hello", "document"],
-      ["html:/en/blog/hello", "document"],
-      ["rsc:/en/blog/hello", "rsc"],
+      ["html:/en/blog/hello", "document", { cacheRead: expect.any(Object) }],
+      ["rsc:/en/blog/hello", "rsc", { cacheRead: expect.any(Object) }],
     ]);
     // A fallback shell names no page part.
     expect(
@@ -12771,8 +12800,12 @@ describe("app page dispatch", () => {
       expect(response.headers.get("x-vinext-cache")).toBe("MISS");
       await expect(response.text()).resolves.toContain("fresh render");
 
-      expect(backgroundRenders).toHaveLength(1);
-      await runWithRequestContext(createRequestContext(), () => backgroundRenders[0]!());
+      // The request already read the stored shell, so it schedules nothing for
+      // it (produceMissingFallbackShells reuses the request's reads).
+      expect(backgroundRenders).toHaveLength(produced);
+      for (const render of backgroundRenders) {
+        await runWithRequestContext(createRequestContext(), () => render());
+      }
       expect(isrSetFallbackShell).toHaveBeenCalledTimes(produced);
     },
   );
@@ -13776,99 +13809,199 @@ describe("query-free App page ISR entries", () => {
   });
 
   // An RSC-only miss resolves its status by rendering the document's shell
-  // from the completed payload. The payload can complete after the response
-  // has left and the request's context is cleared, so the shell pass must
-  // carry its own navigation context.
-  it.each([
+  // from the completed payload. These overrides render a page whose
+  // notFound() the stand-in Flight render reports, with a payload that
+  // completes once `payloadReleased` settles.
+  function createNotFoundPayloadOverrides(input: {
+    payloadReleased: Promise<void>;
+    shellRenders: { cleared: boolean; pathname: string }[];
+    isCleared: () => boolean;
+    navigation: { current: NavigationContext | null };
+    onPayloadComplete?: () => void;
+    suspense: boolean;
+  }) {
+    function NotFoundPage(): React.ReactNode {
+      input.shellRenders.push({ cleared: input.isCleared(), pathname: usePathname() });
+      notFound();
+    }
+    const page = React.createElement(NotFoundPage);
+    return {
+      buildPageElement: async () =>
+        toDispatchElementRecord({
+          ...AppElementsWire.createMetadataEntries({
+            interceptionContext: null,
+            layoutIds: [],
+            rootLayoutTreePath: null,
+            routeId: ROUTE_ID,
+          }),
+          [ROUTE_ID]: input.suspense
+            ? React.createElement(
+                React.Suspense,
+                { fallback: React.createElement("p", null, "loading") },
+                page,
+              )
+            : page,
+        }),
+      clearRequestContext() {
+        setHeadersContext(null);
+        input.navigation.current = null;
+      },
+      getNavigationContext: () => input.navigation.current,
+      isRscRequest: true,
+      loadSsrHandler: createProductionSsrHandler([]),
+      renderToReadableStream(payload, { onError }) {
+        // The stand-in Flight render doesn't run components, so report the
+        // page's notFound() as Flight would.
+        try {
+          notFound();
+        } catch (error) {
+          onError(error, undefined, undefined);
+        }
+        return serializePayloadToStream(payload).pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            flush: async () => {
+              await input.payloadReleased;
+              input.onPayloadComplete?.();
+            },
+          }),
+        );
+      },
+      setNavigationContext(next) {
+        input.navigation.current = next;
+      },
+    } satisfies CreateDispatchOptionsOverrides;
+  }
+
+  const notFoundCases = [
     { name: "a notFound() that rejects the shell with its status", status: 404, suspense: false },
     // As in Next.js's static generation, one a Suspense boundary caught sets
     // the status too.
     { name: "a notFound() inside Suspense with its status", status: 404, suspense: true },
-  ])("stores $name after the request context is cleared", async ({ status, suspense }) => {
-    const { cache, isrGet, isrSet } = createCache();
-    let navigation: NavigationContext | null = null;
-    let cleared = false;
-    const shellRenders: { cleared: boolean; pathname: string }[] = [];
-    function NotFoundPage(): React.ReactNode {
-      shellRenders.push({ cleared, pathname: usePathname() });
-      notFound();
-    }
-    const page = React.createElement(NotFoundPage);
-    let releasePayload!: () => void;
-    const payloadReleased = new Promise<void>((resolve) => {
-      releasePayload = resolve;
-    });
+  ];
 
-    const { body, response } = await dispatchQuery(
-      "",
-      {
-        buildPageElement: async () =>
-          toDispatchElementRecord({
-            ...AppElementsWire.createMetadataEntries({
-              interceptionContext: null,
-              layoutIds: [],
-              rootLayoutTreePath: null,
-              routeId: ROUTE_ID,
-            }),
-            [ROUTE_ID]: suspense
-              ? React.createElement(
-                  React.Suspense,
-                  { fallback: React.createElement("p", null, "loading") },
-                  page,
-                )
-              : page,
+  // On core, the MISS waits for its whole payload and its stored entry, as
+  // Next.js 16.4.6 buffers an SSG page's MISS
+  // (build/templates/app-page-runtime.ts:2089-2109), so the shell pass runs
+  // before the response leaves.
+  it.each(notFoundCases)(
+    "waits for the payload of an RSC-only miss on core and stores $name",
+    async ({ status, suspense }) => {
+      const { cache, isrGet, isrSet } = createCache();
+      const events: string[] = [];
+      const shellRenders: { cleared: boolean; pathname: string }[] = [];
+
+      const { body, response } = await dispatchQuery(
+        "",
+        {
+          ...createNotFoundPayloadOverrides({
+            isCleared: () => false,
+            navigation: { current: null },
+            onPayloadComplete: () => events.push("payload complete"),
+            payloadReleased: Promise.resolve(),
+            shellRenders,
+            suspense,
           }),
-        clearRequestContext() {
-          setHeadersContext(null);
-          navigation = null;
+          isrGet,
+          isrSet,
         },
-        getNavigationContext: () => navigation,
-        isRscRequest: true,
-        isrGet,
-        isrSet,
-        loadSsrHandler: createProductionSsrHandler([]),
-        renderToReadableStream(payload, { onError }) {
-          // The stand-in Flight render doesn't run components, so report the
-          // page's notFound() as Flight would.
-          try {
-            notFound();
-          } catch (error) {
-            onError(error, undefined, undefined);
-          }
-          return serializePayloadToStream(payload).pipeThrough(
-            new TransformStream<Uint8Array, Uint8Array>({ flush: () => payloadReleased }),
-          );
-        },
-        setNavigationContext(next) {
-          navigation = next;
-        },
-      },
-      undefined,
-      () => {
-        // The response has left: clear the request's context before the
-        // payload completes.
-        setHeadersContext(null);
-        navigation = null;
-        cleared = true;
-        releasePayload();
-      },
-    );
+        undefined,
+        () => events.push("response"),
+      );
 
-    expect(response.status).toBe(200);
-    expect(body).not.toBe("");
-    // React renders a Suspense boundary's failed content again before
-    // falling back to the client.
-    expect(shellRenders.length).toBeGreaterThan(0);
-    expect(shellRenders).toEqual(
-      shellRenders.map(() => ({ cleared: true, pathname: "/posts/hello" })),
-    );
-    // A special error leaves its document to an HTML request, whether it
-    // rejected the shell or a Suspense boundary caught it.
-    expect([...cache.keys()]).toEqual(["rsc:/posts/hello"]);
-    const stored = cache.get("rsc:/posts/hello")!.value.value as CachedAppPageValue;
-    expect(stored.status).toBe(status);
-    expect(new TextDecoder().decode(stored.rscData)).toBe(body);
-  });
+      expect(events).toEqual(["payload complete", "response"]);
+      expect(body).not.toBe("");
+      expect(shellRenders.length).toBeGreaterThan(0);
+      expect(shellRenders).toEqual(
+        shellRenders.map(() => ({ cleared: false, pathname: "/posts/hello" })),
+      );
+      expect(response.headers.get("x-vinext-cache")).toBe("MISS");
+      // A special error leaves its document to an HTML request, whether it
+      // rejected the shell or a Suspense boundary caught it.
+      expect([...cache.keys()]).toEqual(["rsc:/posts/hello"]);
+      const stored = cache.get("rsc:/posts/hello")!.value.value as CachedAppPageValue;
+      expect(stored.status).toBe(status);
+      expect(new TextDecoder().decode(stored.rscData)).toBe(body);
+    },
+  );
+
+  // An adapter that stores the completed response itself gets the MISS while
+  // it streams. The payload can then complete after the response has left
+  // and the request's context is cleared, so the shell pass must carry its
+  // own navigation context, and the admitted response takes its status.
+  it.each(notFoundCases)(
+    "admits $name to Workers Cache after the request context is cleared",
+    async ({ status, suspense }) => {
+      setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+      try {
+        let cleared = false;
+        let releasePayload!: () => void;
+        const payloadReleased = new Promise<void>((resolve) => {
+          releasePayload = resolve;
+        });
+        const shellRenders: { cleared: boolean; pathname: string }[] = [];
+        const request = new Request("https://example.test/posts/hello", {
+          headers: { Accept: "text/x-component", RSC: "1" },
+        });
+        const context = createWorkerCacheabilityAdmissionContext(
+          { waitUntil() {} },
+          request,
+          null,
+          "build-a",
+          true,
+          undefined,
+          undefined,
+          undefined,
+          { applyCompletedResponsePolicy: true },
+        );
+        const { options } = createDispatchOptions({
+          ...createNotFoundPayloadOverrides({
+            isCleared: () => cleared,
+            navigation: { current: null },
+            payloadReleased,
+            shellRenders,
+            suspense,
+          }),
+          // A scanned /posts/[slug] route is a cache candidate through
+          // generateStaticParams, as in dispatchQuery.
+          generateStaticParams: async () => [{ slug: "hello" }],
+          isProduction: true,
+          request,
+          route: createRoute({ isDynamic: true, params: ["slug"] }),
+          searchParams: new URLSearchParams(),
+        });
+
+        const response = await runWithRequestContext(
+          createRequestContext({
+            executionContext: context,
+            headersContext: headersContextFromRequest(request),
+          }),
+          async () => {
+            const dispatched = await runWithExecutionContext(context, () =>
+              dispatchAppPage(options),
+            );
+            // The response has left: clear the request's context before the
+            // payload completes.
+            setHeadersContext(null);
+            cleared = true;
+            releasePayload();
+            return finalizeWorkerCacheabilityResponse(dispatched, context);
+          },
+        );
+        const body = await response.text();
+
+        expect(body).not.toBe("");
+        // React renders a Suspense boundary's failed content again before
+        // falling back to the client.
+        expect(shellRenders.length).toBeGreaterThan(0);
+        expect(shellRenders).toEqual(
+          shellRenders.map(() => ({ cleared: true, pathname: "/posts/hello" })),
+        );
+        expect(response.status).toBe(status);
+      } finally {
+        setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+      }
+    },
+  );
 
   // A dynamic-segment route without generateStaticParams is ƒ: it renders
   // per request, so useSearchParams() inside Suspense server-renders the real
@@ -14022,9 +14155,12 @@ describe("query-free App page ISR entries", () => {
     ] as const;
 
     // Page code runs while Flight renders, so this stand-in calls cacheLife()
-    // after the RSC stream's first chunk, once dispatch has returned the
-    // response's headers, in the render's request context.
-    function createDeferredCacheLifeRender() {
+    // after the RSC stream's first chunk, in the render's request context:
+    // once dispatch has returned the response's headers when the response
+    // streams, or right away when the MISS waits for its store decision, as
+    // Next.js 16.4.6 buffers an SSG page's MISS
+    // (build/templates/app-page-runtime.ts:2089-2109).
+    function createDeferredCacheLifeRender({ afterHeaders }: { afterHeaders: boolean }) {
       const events: string[] = [];
       let resolveHeaders!: () => void;
       const headersSent = new Promise<void>((resolve) => {
@@ -14037,7 +14173,7 @@ describe("query-free App page ISR entries", () => {
           async start(controller) {
             const json = JSON.stringify(await serializeFlightValue(payload, new WeakSet()));
             controller.enqueue(new TextEncoder().encode(json));
-            await headersSent;
+            if (afterHeaders) await headersSent;
             cacheLife({ revalidate: 60 });
             events.push("cacheLife");
             controller.close();
@@ -14060,7 +14196,7 @@ describe("query-free App page ISR entries", () => {
     for (const [label, pathname, routeOverrides] of routes) {
       it(`sends s-maxage=60 on a core HIT (${label})`, async () => {
         const { isrGet, isrSet } = createCache();
-        const render = createDeferredCacheLifeRender();
+        const render = createDeferredCacheLifeRender({ afterHeaders: false });
         const overrides = {
           ...routeOverrides,
           ...render.overrides,
@@ -14071,7 +14207,7 @@ describe("query-free App page ISR entries", () => {
         const request = () => new Request(`https://example.test${pathname}`);
 
         await dispatchQuery("", { ...overrides, request: request() }, undefined, render.onResponse);
-        expect(render.events).toEqual(["stream", "headers", "cacheLife"]);
+        expect(render.events).toEqual(["stream", "cacheLife", "headers"]);
         expect(
           Object.fromEntries(
             isrSet.mock.calls.map(([key, , policy]) => [key, policy.cacheControl.revalidate]),
@@ -14105,7 +14241,7 @@ describe("query-free App page ISR entries", () => {
               undefined,
               { applyCompletedResponsePolicy: true },
             );
-            const render = createDeferredCacheLifeRender();
+            const render = createDeferredCacheLifeRender({ afterHeaders: true });
             let navigationContext: ReturnType<DispatchOptions["getNavigationContext"]> = null;
             const { options } = createDispatchOptions({
               ...routeOverrides,
@@ -14253,6 +14389,11 @@ describe("staged dynamic document", () => {
     try {
       let sent: Record<string, unknown> | null = null;
       const { options } = createDispatchOptions({
+        // Only an elements record carries the stage byte lengths beside its
+        // entries, as Next.js's `l` sits beside the tree in its payload.
+        buildPageElement: async () => ({
+          "page:/posts/hello": React.createElement("main", null, "page"),
+        }),
         isProduction: true,
         isRscRequest: false,
         pprRuntime: appPagePprRuntime,

@@ -7,7 +7,10 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 const subscriptions = vi.hoisted(() => [] as { name: string; opts: unknown }[]);
 
-vi.mock("web-vitals", () => {
+// `web-vitals` is a dependency of packages/vinext only: a bare specifier does
+// not resolve from tests/, so the mock would never match the module the shim
+// imports. Mock it by the path the shim resolves it from.
+vi.mock("../packages/vinext/node_modules/web-vitals", () => {
   const subscribe = (name: string) => (callback: unknown, opts?: unknown) => {
     subscriptions.push({ name, opts });
     void callback;

@@ -2,6 +2,7 @@ import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import type { AppPageStoreDecision } from "./app-page-cache-finalizer.js";
 import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
+import { setCacheStateHeaders } from "./cache-headers.js";
 import { NEXTJS_CACHE_HEADER, VINEXT_CACHE_HEADER } from "./headers.js";
 import {
   generateETag,
@@ -101,6 +102,10 @@ export async function sendStoredAppPageDocument(
   // (shims/cdn-cache.ts); a stored render did.
   if (decision?.cacheControl) {
     applyCdnResponseHeaders(headers, { cacheControl: decision.cacheControl, tags: decision.tags });
+    // A render that left its pending state out still sends the MISS it
+    // stored, as Next.js sets `x-nextjs-cache: MISS` on a stored page's miss
+    // (build/templates/app-page-runtime.ts:2039-2059).
+    if (!headers.has(VINEXT_CACHE_HEADER)) setCacheStateHeaders(headers, "MISS");
   }
   const html = decision?.html;
   // The stored string can be shorter than the rendered one.

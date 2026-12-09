@@ -109,7 +109,8 @@ describe("collectAppPageSegmentData on a real Flight payload", () => {
       {
         cwd: process.cwd(),
         env: { ...process.env, NODE_ENV: "production" },
-        timeout: 30_000,
+        // Starting Vite in the subprocess takes most of it.
+        timeout: 60_000,
       },
     );
 
@@ -126,5 +127,6 @@ describe("collectAppPageSegmentData on a real Flight payload", () => {
     // No error row: the hole was halted, not rejected.
     expect(page).not.toMatch(/^[0-9a-f]+:E/m);
     expect(page).not.toContain("Connection closed");
-  });
+    // The subprocess's own timeout ends it first.
+  }, 90_000);
 });

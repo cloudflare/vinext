@@ -55,7 +55,9 @@ describe("draft mode secret exposure", () => {
 
   afterAll(async () => {
     await server?.close();
-  });
+    // Closing a dev server that compiled the whole app-basic fixture waits on
+    // its environments' module runners, past 10 s under a parallel suite.
+  }, 60_000);
 
   it("does not expose the draft mode secret in Vite's dev env payload", async () => {
     const response = await fetch(`${baseUrl}/@vite/env`);
@@ -185,5 +187,7 @@ export default function Page() {
     if (!(statusResponse instanceof Response)) return;
 
     await expect(statusResponse.json()).resolves.toEqual({ isEnabled: true });
-  });
+    // Importing the built RSC bundle of the whole app-basic fixture and its
+    // first two requests take seconds, past the 5 s default under load.
+  }, 30_000);
 });

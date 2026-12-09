@@ -307,6 +307,10 @@ export function parseSegmentPrefetchHeader(header: string): SegmentPrefetchTarge
   if (header === INDEX_SEGMENT_REQUEST_KEY) {
     return { kind: "segment", requestKey: ROOT_SEGMENT_REQUEST_KEY };
   }
+  // The root segment's key is empty, but its header is `/_index`
+  // (segment-value-encoding.ts, convertSegmentPathToStaticExportFilename):
+  // an empty header is none Next.js sends.
+  if (header === ROOT_SEGMENT_REQUEST_KEY) return null;
   return decodeSegmentRequestKeyAsTreePath(header) === null
     ? null
     : { kind: "segment", requestKey: header };

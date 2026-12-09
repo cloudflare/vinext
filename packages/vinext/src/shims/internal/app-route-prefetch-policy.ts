@@ -22,7 +22,10 @@ import { matchRoutePatternPrefix, matchRoutePatternRaw } from "../../routing/rou
 import { decodePercentEncodedUnreserved, splitPathSegments } from "../../routing/utils.js";
 import { stripBasePath } from "../../utils/base-path.js";
 import type { PrefetchedRouteTree } from "./app-prefetched-route-tree.js";
-import { readRouteEntry } from "./app-segment-cache.js";
+import {
+  SEGMENT_CACHE_ROUTE_TREE_READER,
+  type SegmentCacheRouteTreeReaderScope,
+} from "./segment-cache-route-tree-reader.js";
 
 declare global {
   // Window is an ambient interface from lib.dom; interface merging is required
@@ -202,10 +205,14 @@ function isStaticPrefetchAttemptHinted(href: string): boolean {
  */
 function readCachedRouteTree(href: string): PrefetchedRouteTree | null {
   if (typeof window === "undefined") return null;
+  // The segment cache publishes its lookup when its module loads (with the
+  // App Router runtime). The policy is also in the Pages Router's Link graph,
+  // which must not import the segment cache and the AppElements codec behind
+  // it; until that module loads, no tree is cached.
+  const reader = (globalThis as SegmentCacheRouteTreeReaderScope)[SEGMENT_CACHE_ROUTE_TREE_READER];
+  if (reader === undefined) return null;
   const url = new URL(href, window.location.href);
-  return (
-    readRouteEntry({ nextUrl: null, pathname: url.pathname, search: url.search })?.tree ?? null
-  );
+  return reader({ nextUrl: null, pathname: url.pathname, search: url.search });
 }
 
 export function canAutoPrefetchFullAppRoute(href: string): boolean {

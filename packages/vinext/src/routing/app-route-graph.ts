@@ -11,7 +11,7 @@ import { decodeRouteSegment, isInvisibleSegment, sortRoutes } from "./utils.js";
 import {
   findFileWithExts,
   findRouteFileWithExts,
-  scanWithExtensions,
+  scanStemsWithExtensions,
   type ValidFileMatcher,
 } from "./file-matcher.js";
 import { patternToNextFormat, validateRoutePatterns } from "./route-validation.js";
@@ -1217,25 +1217,26 @@ export async function buildAppRouteGraph(
     name.startsWith("_") ||
     isInterceptionMarkerDir(name);
 
-  // Process page files in a single pass
+  // Page, route handler and layout files come from one walk of the app
+  // directory: the walk, not the matching, is what a scan spends its time on.
   // Use function form of exclude for Node < 22.14 compatibility (string arrays require >= 22.14)
-  for await (const file of scanWithExtensions(
-    "**/page",
+  const conventionFiles = await scanStemsWithExtensions(
+    ["page", "route", "layout"],
     appDir,
     scanMatcher.extensions,
     excludeDir,
-  )) {
+    // Layouts resolve through `findFileWithExts` everywhere else (see
+    // `discoverLayouts`), so declaration files stay layout candidates here too.
+    { keepDeclarationFiles: ["layout"] },
+  );
+
+  for (const file of conventionFiles.get("page")!) {
     const route = fileToAppRoute(file, appDir, "page", scanMatcher);
     if (route) routes.push(route);
   }
 
-  // Process route handler files (API routes) in a single pass
-  for await (const file of scanWithExtensions(
-    "**/route",
-    appDir,
-    scanMatcher.extensions,
-    excludeDir,
-  )) {
+  // Route handler files (API routes)
+  for (const file of conventionFiles.get("route")!) {
     const route = fileToAppRoute(file, appDir, "route", scanMatcher);
     if (route) routes.push(route);
   }
@@ -1250,15 +1251,7 @@ export async function buildAppRouteGraph(
   // contribute synthetic sub-routes (e.g. @parallel/[...catcher]/page.tsx →
   // /:catcher+), but the ghost itself is not added to the routes table.
   const ghostParentRoutes: AppRouteGraphRoute[] = [];
-  // Layouts resolve through `findFileWithExts` everywhere else (see
-  // `discoverLayouts`), so declaration files stay layout candidates here too.
-  for await (const file of scanWithExtensions(
-    "**/layout",
-    appDir,
-    scanMatcher.extensions,
-    excludeDir,
-    { keepDeclarationFiles: true },
-  )) {
+  for (const file of conventionFiles.get("layout")!) {
     const dir = path.dirname(file);
     const routeDir = dir === "." ? appDir : path.join(appDir, dir);
     if (!hasParallelSlotDirectory(routeDir)) continue;
