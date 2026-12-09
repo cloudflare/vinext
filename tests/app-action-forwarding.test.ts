@@ -4,6 +4,11 @@ import {
   createForwardedActionContext,
   forwardServerActionIfNeeded,
 } from "../packages/vinext/src/server/app-action-forwarding.js";
+import { VINEXT_RSC_COMPATIBILITY_ID_HEADER } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
+import {
+  finalizeAppRscResponse,
+  markStreamedActionRedirectResponse,
+} from "../packages/vinext/src/server/app-rsc-response-finalizer.js";
 import {
   ACTION_FORWARDED_HEADER,
   ACTION_REDIRECT_HEADER,
@@ -384,6 +389,73 @@ describe("server action forwarding", () => {
     expect(response?.headers.get("x-source")).toBe("kept");
     expect(response?.headers.getSetCookie()).toEqual(["source=1"]);
   });
+
+  it.each([
+    { source: "middleware", targetDeploymentId: "target-dpl" },
+    { source: "middleware", targetDeploymentId: null },
+    { source: "config", targetDeploymentId: "target-dpl" },
+    { source: "config", targetDeploymentId: null },
+  ])(
+    "preserves a forwarded redirect's deployment ID ($targetDeploymentId) with source $source",
+    async ({ source, targetDeploymentId }) => {
+      const actionRequest = request();
+      const response = await forwardServerActionIfNeeded(
+        options({
+          request: actionRequest,
+          async dispatch() {
+            const headers = new Headers({
+              "content-type": "text/x-component",
+              [ACTION_REDIRECT_HEADER]: "/base/target",
+              [VINEXT_RSC_COMPATIBILITY_ID_HEADER]: "target-compat",
+            });
+            if (targetDeploymentId !== null) {
+              headers.set("x-nextjs-deployment-id", targetDeploymentId);
+            }
+            return markStreamedActionRedirectResponse(new Response("target-flight", { headers }));
+          },
+          middlewareContext: {
+            headers:
+              source === "middleware"
+                ? new Headers({ "x-nextjs-deployment-id": "source-dpl", "x-source-only": "kept" })
+                : null,
+            requestHeaders: null,
+            status: null,
+          },
+        }),
+      );
+      expect(response).not.toBeNull();
+      const finalized = await finalizeAppRscResponse(response!, actionRequest, {
+        basePath: "/base",
+        configHeaders:
+          source === "config"
+            ? [
+                {
+                  source: "/source",
+                  basePath: false,
+                  headers: [
+                    { key: "x-nextjs-deployment-id", value: "source-dpl" },
+                    { key: "x-source-only", value: "kept" },
+                  ],
+                },
+              ]
+            : [],
+        i18nConfig: null,
+        requestContext: {
+          headers: actionRequest.headers,
+          cookies: {},
+          query: new URL(actionRequest.url).searchParams,
+          host: "example.com",
+        },
+      });
+
+      expect(finalized.status).toBe(200);
+      expect(finalized.headers.get(ACTION_REDIRECT_HEADER)).toBe("/base/target");
+      expect(finalized.headers.get("x-source-only")).toBe("kept");
+      expect(finalized.headers.get(VINEXT_RSC_COMPATIBILITY_ID_HEADER)).toBe("target-compat");
+      expect(await finalized.text()).toBe("target-flight");
+      expect(finalized.headers.get("x-nextjs-deployment-id")).toBe(targetDeploymentId);
+    },
+  );
 
   it("preserves action cookies from the forwarded owner", async () => {
     const response = await forwardServerActionIfNeeded(
