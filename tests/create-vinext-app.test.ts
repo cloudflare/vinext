@@ -242,7 +242,7 @@ describe("createVinextApp", () => {
     expect(pkg.devDependencies).toMatchObject({
       tailwindcss: "latest",
       typescript: "latest",
-      vite: "latest",
+      vite: "^8",
       "@vitejs/plugin-react": "latest",
       "@vitejs/plugin-rsc": "latest",
       "@cloudflare/vite-plugin": "^2",
@@ -291,7 +291,7 @@ describe("createVinextApp", () => {
       'pnpm add "vinext" "react-server-dom-webpack" "@vinext/cloudflare" "@cloudflare/workers-response-store"',
     );
     expect(calls).toContain(
-      'pnpm add -D "vite" "@vitejs/plugin-react" "@vitejs/plugin-rsc" "@cloudflare/vite-plugin@^2" "cf@latest"',
+      'pnpm add -D "vite@^8" "@vitejs/plugin-react" "@vitejs/plugin-rsc" "@cloudflare/vite-plugin@^2" "cf@latest"',
     );
     expect(calls.some((command) => command.split(/\s+/).includes('"next"'))).toBe(false);
     expect(calls.some((command) => command.includes("typegen"))).toBe(false);
@@ -552,7 +552,7 @@ describe("create-vinext-app CLI", () => {
       expect(pkg.devDependencies).toMatchObject({
         "@cloudflare/vite-plugin": "^2",
         cf: "latest",
-        vite: "latest",
+        vite: "^8",
       });
       expect(pkg.devDependencies).not.toHaveProperty("wrangler");
       expect(readFile(appPath, ".gitignore")).toContain(".cloudflare/");

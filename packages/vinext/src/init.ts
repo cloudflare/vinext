@@ -418,7 +418,7 @@ export function getInitDependencyGroups(
   tailwindPostcss = false,
 ): InitDependencyGroups {
   const dependencies = ["vinext"];
-  const devDependencies = ["vite", "@vitejs/plugin-react"];
+  const devDependencies = ["vite@^8", "@vitejs/plugin-react"];
   if (isAppRouter) {
     dependencies.push("react-server-dom-webpack");
     devDependencies.push("@vitejs/plugin-rsc");
@@ -463,10 +463,31 @@ export function isDepInstalled(root: string, dep: string): boolean {
       ...pkg.peerDependencies,
     };
     const { name, version, hasExplicitVersion } = parseDependencySpecifier(dep);
-    return name in allDeps && (!hasExplicitVersion || allDeps[name] === version);
+    if (!(name in allDeps)) return false;
+    if (!hasExplicitVersion || allDeps[name] === version) return true;
+    return satisfiesCaretMajor(allDeps[name], version);
   } catch {
     return false;
   }
+}
+
+const CARET_MAJOR_RE = /^\^(\d+)$/;
+const SIMPLE_VERSION_RANGE_RE =
+  /^(?:\^|~|>=|=)?v?(\d+)(?:\.(?:\d+|x|\*)){0,2}(?:-[0-9A-Za-z.-]+)?$/;
+
+/**
+ * Whether a declared spec meets a caret-major request like `vite@^8`, so a
+ * project on `^8.4.0` keeps its spec while one on `^7.0.0` is upgraded. Specs
+ * this can't read (`catalog:`, `workspace:`, `npm:` aliases, `||` ranges) are
+ * the project's own choice and count as satisfied.
+ */
+function satisfiesCaretMajor(declared: unknown, requested: string): boolean {
+  const required = CARET_MAJOR_RE.exec(requested);
+  if (!required) return false;
+  if (typeof declared !== "string") return false;
+  const match = SIMPLE_VERSION_RANGE_RE.exec(declared.trim());
+  if (!match) return true;
+  return Number(match[1]) === Number(required[1]);
 }
 
 function parseDependencySpecifier(specifier: string): {
