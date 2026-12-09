@@ -46,6 +46,7 @@ import {
   createTrackedAppRouteRequest,
   markKnownDynamicAppRoute,
 } from "./app-route-handler-runtime.js";
+import { recordAppRouteSharedCacheability } from "./app-route-handler-shared-cacheability.js";
 import {
   getRouteCacheabilityCaptureOptions,
   getRouteCacheabilityDynamicReason,
@@ -477,6 +478,19 @@ async function executeAppRouteHandlerImpl(
     );
     if (dynamicUsedInHandler) {
       markKnownDynamicAppRoute(options.routePattern);
+    }
+    if (options.method === "GET" || options.method === "HEAD") {
+      // Whether a shared response stage could have kept this response, for the
+      // request stage to skip a lookup that can only miss. Neither input
+      // depends on `bypassSharedCache`, so a bypassed request records what a
+      // shared one would have, and a handler goes back to the shared stage
+      // after a response that allows it.
+      recordAppRouteSharedCacheability(
+        options.routePattern,
+        handlerSetCachePolicy
+          ? !hasExplicitNonCacheableResponsePolicy(response.headers)
+          : !(dynamicUsedInHandler || options.handler.dynamic === "force-dynamic"),
+      );
     }
 
     const pendingCookies = options.getAndClearPendingCookies();

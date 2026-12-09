@@ -28,6 +28,7 @@ import {
 } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import { createTrackedAppRouteRequest } from "../packages/vinext/src/server/app-route-handler-runtime.js";
+import { recordAppRouteSharedCacheability } from "../packages/vinext/src/server/app-route-handler-shared-cacheability.js";
 import { readActionFormDataWithLimit } from "../packages/vinext/src/server/app-server-action-execution.js";
 import { getRequestContext } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
@@ -3167,6 +3168,55 @@ describe("createAppRscHandler", () => {
       expect(init).toEqual({ cache: "bypass" });
     },
   );
+
+  it("bypasses the shared response stage for a Route Handler whose last response no shared cache could keep", async () => {
+    const pattern = "/api/shared-uncacheable-route";
+    const route = createPageRoute({
+      page: null,
+      pattern,
+      routeHandler: { GET: () => new Response("route") },
+      routeSegments: ["api", "shared-uncacheable-route"],
+    });
+    const dispatch = async (configHeaders: HandlerOptions["configHeaders"] = []) => {
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+        Promise.resolve(new Response("stage")),
+      );
+      const handler = createHandler({
+        configHeaders,
+        matchRoute: (pathname) => (pathname === pattern ? { params: {}, route } : null),
+      });
+      await handler(
+        new Request(`https://example.test/docs${pattern}`),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+      expect(dispatchResponseStage).toHaveBeenCalledOnce();
+      const [, props, init] = dispatchResponseStage.mock.calls[0]!;
+      expect(props).toMatchObject({ kind: "app-route-handler", routePattern: pattern });
+      return init?.cache;
+    };
+
+    try {
+      expect(await dispatch()).toBe("shared");
+      recordAppRouteSharedCacheability(pattern, false);
+      expect(await dispatch()).toBe("bypass");
+      // An explicit next.config policy may still store it, as for force-dynamic.
+      expect(
+        await dispatch([
+          {
+            source: "/api/:path*",
+            headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+          },
+        ]),
+      ).toBe("shared");
+      // A later response a shared cache could keep sends it back.
+      recordAppRouteSharedCacheability(pattern, true);
+      expect(await dispatch()).toBe("shared");
+    } finally {
+      recordAppRouteSharedCacheability(pattern, true);
+    }
+  });
 
   it("takes force-dynamic from the intercept a late rewrite reaches", async () => {
     const targetRoute = createPageRoute({

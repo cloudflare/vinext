@@ -120,6 +120,7 @@ import type { RouteHandlerRuntime } from "./config-headers.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
 import { normalizeRscRequest } from "./app-rsc-request-normalization.js";
 import { isAppRouteHandlerRoute } from "./app-rsc-route-matching.js";
+import { isKnownSharedUncacheableAppRoute } from "./app-route-handler-shared-cacheability.js";
 import {
   resolveAppPageNavigationParams,
   type AppPageNavigationParamSlot,
@@ -1622,7 +1623,13 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               (props.bypassInterceptionContextCache ||
                 // Next.js lets an explicit next.config public policy cache a
                 // force-dynamic route, so only bypass when no such policy matched.
-                (props.forceDynamic === true && responseStagePolicy === null))) ||
+                (responseStagePolicy === null &&
+                  (props.forceDynamic === true ||
+                    // A Route Handler whose last response no shared cache could
+                    // keep (it read the request without a policy of its own, or
+                    // its policy opts out) would only miss in the shared stage.
+                    (props.kind === "app-route-handler" &&
+                      isKnownSharedUncacheableAppRoute(props.routePattern)))))) ||
             // An interception context never selects a metadata or not-found
             // render, but its raw value stays in the stage's request headers
             // and RSC URL hash, so it would only split their shared entries.

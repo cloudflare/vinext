@@ -14,6 +14,10 @@ import {
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { isKnownDynamicAppRoute } from "../packages/vinext/src/server/app-route-handler-runtime.js";
 import {
+  isKnownSharedUncacheableAppRoute,
+  recordAppRouteSharedCacheability,
+} from "../packages/vinext/src/server/app-route-handler-shared-cacheability.js";
+import {
   executeAppRouteHandler,
   runAppRouteHandler,
 } from "../packages/vinext/src/server/app-route-handler-execution.js";
@@ -1917,5 +1921,124 @@ describe("app route handler execution helpers", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+});
+
+describe("app route handler shared cacheability record", () => {
+  async function execute(options: {
+    bypassSharedCache?: boolean;
+    cacheControl?: string;
+    method?: string;
+    readsRequest: boolean;
+    routePattern: string;
+  }): Promise<Response> {
+    const dynamicUsage = createDynamicUsageState();
+    return executeAppRouteHandler({
+      buildPageCacheTags() {
+        return [];
+      },
+      bypassSharedCache: options.bypassSharedCache,
+      cleanPathname: options.routePattern,
+      clearRequestContext() {},
+      consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
+      executionContext: null,
+      getAndClearPendingCookies() {
+        return [];
+      },
+      getCollectedFetchTags() {
+        return [];
+      },
+      getDraftModeCookieHeader() {
+        return null;
+      },
+      handler: { dynamic: "auto" },
+      handlerFn() {
+        // What `cookies()` or `headers()` report when a handler reads them.
+        if (options.readsRequest) dynamicUsage.markDynamicUsage();
+        return new Response("body", {
+          headers: options.cacheControl ? { "Cache-Control": options.cacheControl } : {},
+        });
+      },
+      isAutoHead: false,
+      isProduction: true,
+      isrRouteKey(pathname) {
+        return pathname;
+      },
+      async isrSet() {},
+      markDynamicUsage: dynamicUsage.markDynamicUsage,
+      method: options.method ?? "GET",
+      middlewareContext: { headers: null, status: null },
+      params: {},
+      reportRequestError() {},
+      request: new Request(`https://example.com${options.routePattern}`, {
+        method: options.method ?? "GET",
+      }),
+      revalidateSeconds: null,
+      routePattern: options.routePattern,
+      setHeadersAccessPhase() {
+        return "render";
+      },
+    });
+  }
+
+  it.each([
+    {
+      name: "reads the request and sets no policy",
+      readsRequest: true,
+      cacheControl: undefined,
+      sharedUncacheable: true,
+    },
+    {
+      name: "reads the request and sets a public policy",
+      readsRequest: true,
+      cacheControl: "public, s-maxage=60",
+      sharedUncacheable: false,
+    },
+    {
+      name: "sets a private policy without reading the request",
+      readsRequest: false,
+      cacheControl: "private, max-age=60",
+      sharedUncacheable: true,
+    },
+    {
+      name: "sets a no-store policy without reading the request",
+      readsRequest: false,
+      cacheControl: "no-store",
+      sharedUncacheable: true,
+    },
+    {
+      name: "neither reads the request nor sets a policy",
+      readsRequest: false,
+      cacheControl: undefined,
+      sharedUncacheable: false,
+    },
+  ])(
+    "records a GET handler that $name",
+    async ({ name, readsRequest, cacheControl, sharedUncacheable }) => {
+      const routePattern = `/api/shared-record/${name.replaceAll(" ", "-")}`;
+      await execute({ cacheControl, readsRequest, routePattern });
+      expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(sharedUncacheable);
+      // A bypassed request records what a shared one would have.
+      recordAppRouteSharedCacheability(routePattern, !sharedUncacheable);
+      await execute({ bypassSharedCache: true, cacheControl, readsRequest, routePattern });
+      expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(sharedUncacheable);
+      recordAppRouteSharedCacheability(routePattern, true);
+    },
+  );
+
+  it("sends a handler back after a response a shared cache could keep", async () => {
+    const routePattern = "/api/shared-record/request-dependent-policy";
+    const response = await execute({ readsRequest: true, routePattern });
+    expect(response.headers.get("cache-control")).toMatch(/no-store/);
+    expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(true);
+    // Its policy depends on the request: this time it allows a shared cache.
+    await execute({ cacheControl: "public, s-maxage=60", readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(false);
+  });
+
+  it("records only GET and HEAD responses", async () => {
+    const routePattern = "/api/shared-record/post";
+    await execute({ method: "POST", readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(false);
   });
 });
