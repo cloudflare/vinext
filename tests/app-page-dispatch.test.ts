@@ -6560,6 +6560,90 @@ describe("app page dispatch", () => {
     },
   );
 
+  // app/feed/page.tsx is static; app/feed/@modal/(..)photos/[id]/page.tsx
+  // generates its params and has no revalidate, as does app/photos/[id]. In a
+  // cacheComponents build, a stale entry for /photos/2 intercepted from /feed
+  // regenerates as that interception, which keeps Next.js's static
+  // `revalidate = false`.
+  it("regenerates a stale static interception from another route indefinitely in a cacheComponents build", async () => {
+    const sourceRoute = createRoute({
+      layouts: [{ default: () => null }],
+      layoutTreePositions: [1],
+      params: [],
+      pattern: "/feed",
+      routeSegments: ["feed"],
+      slots: {
+        "modal@app/feed/@modal": { layoutIndex: 0, name: "modal", ownerTreePosition: 1 },
+      },
+    });
+    const currentRoute = createRoute({
+      isDynamic: true,
+      params: ["id"],
+      pattern: "/photos/[id]",
+      routeSegments: ["photos", "[id]"],
+    });
+    let scheduledRender: unknown = null;
+    const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+    const { options } = createDispatchOptions({
+      cleanPathname: "/photos/2",
+      findIntercept: () => ({
+        interceptBranchSegments: ["(..)photos", "[id]"],
+        matchedParams: { id: "2" },
+        page: { default: "photo-modal", generateStaticParams: async () => [] },
+        slotKey: "modal@app/feed/@modal",
+        sourceRouteIndex: 0,
+      }),
+      getSourceRoute: () => sourceRoute,
+      hasAnyGenerateStaticParams: true,
+      interceptionContext: "/feed",
+      isProduction: true,
+      isRscRequest: true,
+      isrGet: vi.fn(async () =>
+        buildISRCacheEntry(
+          buildCachedAppPageValue(
+            "",
+            new TextEncoder().encode("stale-flight").buffer,
+            undefined,
+            buildQueryInvariantRenderObservation(),
+          ),
+          true,
+        ),
+      ),
+      isrSet,
+      loadSsrHandler: async () => ({
+        async handleSsr(_rscStream, _navigationContext, _fontData, captureOptions) {
+          if (captureOptions?.capturedRscDataRef) {
+            captureOptions.capturedRscDataRef.value = Promise.resolve(
+              new TextEncoder().encode("fresh-flight").buffer,
+            );
+          }
+          void captureOptions?.sideStream?.cancel().catch(() => {});
+          return createStream(["<html>fresh</html>"]);
+        },
+      }),
+      pprRuntime: appPagePprRuntime,
+      renderToReadableStream: () => createStream(["fresh-flight"]),
+      route: currentRoute,
+      scheduleBackgroundRegeneration(_key, renderFn) {
+        scheduledRender = renderFn;
+      },
+    });
+
+    const response = await dispatchAppPage(options);
+    await response.text();
+    expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+    if (typeof scheduledRender !== "function") {
+      throw new Error("expected the stale entry to schedule regeneration");
+    }
+
+    await scheduledRender();
+
+    expect(isrSet).toHaveBeenCalled();
+    for (const [key, , policy] of isrSet.mock.calls) {
+      expect(policy.cacheControl.revalidate, key).toBe(Infinity);
+    }
+  });
+
   it("fresh-renders mounted-slot intercepted RSC requests without persistent cache reuse", async () => {
     const sourceRoute = createRoute({ params: [], pattern: "/feed", routeSegments: ["feed"] });
     const currentRoute = createRoute({
@@ -9277,24 +9361,31 @@ describe("app page dispatch", () => {
     // Next.js defaults every static or SSG route to `revalidate = false`, so a
     // static page with no revalidate source is served until it's revalidated.
     // https://github.com/vercel/next.js/blob/v16.2.6/packages/next/src/build/index.ts
-    for (const isRscRequest of [false, true]) {
-      it(`stores a static route with no revalidate source indefinitely (${isRscRequest ? "RSC" : "HTML"})`, async () => {
-        const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
-        const { options } = createDispatchOptions({
-          isProduction: true,
-          isRscRequest,
-          isrSet,
-          route: createRoute({ pattern: "/about", routeSegments: ["about"] }),
-          cleanPathname: "/about",
+    // With cacheComponents, a prerender that collects no cacheLife keeps
+    // INFINITE_CACHE, which Next.js stores as `revalidate: false` too.
+    // https://github.com/vercel/next.js/blob/v16.2.6/packages/next/src/server/app-render/app-render.tsx
+    for (const pprRuntime of [undefined, appPagePprRuntime]) {
+      const build = pprRuntime ? "a cacheComponents build" : "a standard build";
+      for (const isRscRequest of [false, true]) {
+        it(`stores a static route with no revalidate source indefinitely in ${build} (${isRscRequest ? "RSC" : "HTML"})`, async () => {
+          const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+          const { options } = createDispatchOptions({
+            isProduction: true,
+            isRscRequest,
+            isrSet,
+            pprRuntime,
+            route: createRoute({ pattern: "/about", routeSegments: ["about"] }),
+            cleanPathname: "/about",
+          });
+
+          const { response } = await dispatchAndDrain(options);
+
+          expect(response.headers.get("x-vinext-cache")).toBe("MISS");
+          const key = isRscRequest ? "rsc:/about" : "html:/about";
+          const write = isrSet.mock.calls.find(([writtenKey]) => writtenKey === key);
+          expect(write?.[2].cacheControl.revalidate).toBe(Infinity);
         });
-
-        const { response } = await dispatchAndDrain(options);
-
-        expect(response.headers.get("x-vinext-cache")).toBe("MISS");
-        const key = isRscRequest ? "rsc:/about" : "html:/about";
-        const write = isrSet.mock.calls.find(([writtenKey]) => writtenKey === key);
-        expect(write?.[2].cacheControl.revalidate).toBe(Infinity);
-      });
+      }
     }
 
     it("reports a static route with no revalidate source as cacheable to adapter admission", async () => {
