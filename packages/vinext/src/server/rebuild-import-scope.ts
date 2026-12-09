@@ -49,6 +49,9 @@ export function registerServerOutputRoots(...outputRoots: string[]): readonly st
   const existing = outputRootGroups.get(key);
   if (existing) return existing;
   outputRootGroups.set(key, scopes);
+  // An off-thread hook only knows the groups it was registered with, and a
+  // new group can take modules over from one it knows.
+  if (offThreadGroups !== undefined) refreshOffThreadRebuildScope();
   return scopes;
 }
 
@@ -139,9 +142,10 @@ export function propagateRebuildQuery(url: string, parentURL: string | undefined
  * The resolve hook for Node releases without `module.registerHooks` (22.0 to
  * 22.14): an off-thread `module.register` hook, which `register` has
  * initialized by the time it returns. It runs in another thread, so the
- * groups are part of its source; a rebuild that brings a group the latest
- * hook does not know registers another one. Node runs the latest hook last
- * on each result, and it decides the token again with every group.
+ * groups are part of its source. Once one is registered, each group recorded
+ * after it, by a rebuild or by a first import, registers another one. Node
+ * runs the latest hook last on each result, and it decides the token again
+ * with every group.
  *
  * The groups also give each hook a URL of its own: the loader thread caches a
  * hook module by URL.
@@ -150,7 +154,9 @@ export function propagateRebuildQuery(url: string, parentURL: string | undefined
  * rebuilt entry loads through `require()` (Node 22.12+) stays the previous
  * build's on these releases.
  */
-function registerOffThreadRebuildScope(groups: string): void {
+function refreshOffThreadRebuildScope(): void {
+  const groups = JSON.stringify([...outputRootGroups.values()]);
+  if (groups === offThreadGroups) return;
   const source = `
     const propagate = ${propagateRebuildQueryWithin.toString()};
     const groups = ${groups};
@@ -162,6 +168,7 @@ function registerOffThreadRebuildScope(groups: string): void {
     }
   `;
   nodeModule.register(`data:text/javascript,${encodeURIComponent(source)}`);
+  offThreadGroups = groups;
 }
 
 /**
@@ -189,10 +196,7 @@ export function enableRebuildImportScope(...outputRoots: string[]): void {
   const registerHooks = (nodeModule as Partial<typeof nodeModule>).registerHooks;
   if (typeof registerHooks !== "function") {
     if (process.permission && !process.permission.has("worker")) return;
-    const groups = JSON.stringify([...outputRootGroups.values()]);
-    if (groups === offThreadGroups) return;
-    registerOffThreadRebuildScope(groups);
-    offThreadGroups = groups;
+    refreshOffThreadRebuildScope();
   } else if (!inThreadHooksRegistered) {
     registerHooks({
       resolve(specifier, context, nextResolve) {

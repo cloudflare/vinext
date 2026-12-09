@@ -18,6 +18,10 @@ const WITHOUT_REGISTER_HOOKS = pathToFileURL(
   path.resolve(import.meta.dirname, "./fixtures/without-register-hooks.mjs"),
 ).href;
 
+const prodServerModule = pathToFileURL(
+  path.resolve(import.meta.dirname, "../packages/vinext/dist/server/prod-server.js"),
+).href;
+
 const scopeModule = path.resolve(
   import.meta.dirname,
   "../packages/vinext/src/server/rebuild-import-scope.ts",
@@ -420,6 +424,86 @@ describe("rebuild import scope", () => {
         innerFresh: true,
         innerKeepsOuter: true,
       });
+    },
+    30_000,
+  );
+
+  it.each([
+    ["in-thread", []],
+    ["off-thread", ["--import", WITHOUT_REGISTER_HOOKS]],
+  ])(
+    "keeps a nested entry imported after an outer rebuild to itself in Node (%s hook)",
+    async (name, preload) => {
+      const outerDir = path.join(root, `late-nested-${name}`);
+      const innerDir = path.join(outerDir, "inner");
+      fs.mkdirSync(innerDir, { recursive: true });
+      fs.writeFileSync(path.join(innerDir, "shared.mjs"), "export const instance = {};\n");
+      fs.writeFileSync(path.join(innerDir, "index.mjs"), 'export * from "./shared.mjs";\n');
+      fs.writeFileSync(
+        path.join(outerDir, "index.mjs"),
+        'export const inner = () => import("./inner/shared.mjs");\n',
+      );
+      const [outer, inner] = [outerDir, innerDir].map(
+        (dir) => pathToFileURL(path.join(dir, "index.mjs")).href,
+      );
+      const script = `
+        const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+        await import(${JSON.stringify(outer)});
+        scope.enableRebuildImportScope(${JSON.stringify(outerDir)});
+        const rebuiltOuter = await import(${JSON.stringify(`${outer}?vinext-rebuild=2`)});
+        // The nested entry's first import, after the outer rebuild's hook.
+        scope.registerServerOutputRoots(${JSON.stringify(innerDir)});
+        const firstInner = await import(${JSON.stringify(inner)});
+        const lazy = await rebuiltOuter.inner();
+        console.log(JSON.stringify({ sameInstance: lazy.instance === firstInner.instance }));
+      `;
+      const { stdout } = await execFileAsync(process.execPath, [
+        ...preload,
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      expect(JSON.parse(stdout)).toEqual({ sameInstance: true });
+    },
+    30_000,
+  );
+
+  // A symlinked entry file is imported under its real path, in a directory
+  // of its own. Run against the built prod-server, as Node loads it.
+  it.each([
+    ["in-thread", []],
+    ["off-thread", ["--import", WITHOUT_REGISTER_HOOKS]],
+  ])(
+    "gives a symlinked entry file's real directory the rebuilt modules (%s hook)",
+    async (name, preload) => {
+      const base = path.join(root, `entry-link-${name}`);
+      const serverDir = path.join(base, "server");
+      const actualDir = path.join(base, "actual");
+      fs.mkdirSync(serverDir, { recursive: true });
+      fs.mkdirSync(actualDir, { recursive: true });
+      fs.writeFileSync(path.join(actualDir, "dep.mjs"), "export const instance = {};\n");
+      const actualEntry = path.join(actualDir, "index.mjs");
+      fs.writeFileSync(actualEntry, 'export { instance } from "./dep.mjs";\n');
+      const entryPath = path.join(serverDir, "index.mjs");
+      fs.symlinkSync(actualEntry, entryPath);
+      const script = `
+        import fs from "node:fs";
+        const { importServerEntryModule } = await import(${JSON.stringify(prodServerModule)});
+        const entryPath = ${JSON.stringify(entryPath)};
+        const serverDir = ${JSON.stringify(serverDir)};
+        const first = await importServerEntryModule(entryPath, serverDir);
+        const later = new Date(Date.now() + 60_000);
+        fs.utimesSync(${JSON.stringify(actualEntry)}, later, later);
+        const rebuilt = await importServerEntryModule(entryPath, serverDir);
+        console.log(JSON.stringify({ fresh: rebuilt.instance !== first.instance }));
+      `;
+      const { stdout } = await execFileAsync(process.execPath, [
+        ...preload,
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      expect(JSON.parse(stdout)).toEqual({ fresh: true });
     },
     30_000,
   );

@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable, pipeline } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "pathslash";
@@ -340,7 +340,9 @@ export async function importServerEntryModule(
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
   const load = () => runWithServerEntryRequire(entryRequire, () => import(entryUrl));
-  const outputRoots = [outputRoot, path.dirname(entryPath)];
+  // The entry is imported under its real path, whose directory a symlinked
+  // entry file does not share.
+  const outputRoots = [outputRoot, path.dirname(entryPath), fileURLToPath(new URL(".", entryUrl))];
   if (entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
     return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
   }
