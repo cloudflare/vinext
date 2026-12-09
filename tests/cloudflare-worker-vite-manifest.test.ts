@@ -216,6 +216,31 @@ describe("Cloudflare Worker Vite manifest", () => {
     );
   }, 240_000);
 
+  it("does not warn when the Worker writes its output to a custom output dir", async () => {
+    const { root, warnings } = await buildCollectingManifestWarnings(CF_APP_FIXTURE_DIR, {
+      cloudflareOptions: { viteEnvironment: APP_ROUTER_WORKER },
+      extraPlugins: [
+        {
+          name: "test:worker-output-dir",
+          config: (config) => ({
+            environments: {
+              rsc: {
+                build: {
+                  rolldownOptions: { output: { dir: path.join(config.root!, "dist/worker") } },
+                },
+              },
+            },
+          }),
+        },
+      ],
+    });
+    roots.push(root);
+
+    expect(fs.existsSync(path.join(root, "dist/server/.vite/manifest.json"))).toBe(false);
+    expect(fs.existsSync(path.join(root, "dist/worker/.vite/manifest.json"))).toBe(true);
+    expect(warnings).toEqual([]);
+  }, 240_000);
+
   it("warns only about the Pages Router entry Worker, not an auxiliary Worker", async () => {
     const entryWorker = "vinext_cf_pages_cjs_package_scope";
     // The auxiliary Worker turns the manifest off, as the 1.x plugin does. The
@@ -242,7 +267,8 @@ describe("Cloudflare Worker Vite manifest", () => {
       setup: (fixtureRoot) =>
         fs.writeFileSync(
           path.join(fixtureRoot, "aux-worker.js"),
-          'export default { fetch: () => new Response("aux") };\n',
+          // An auxiliary Worker may delegate to vinext's handler as well.
+          'export { default } from "vinext/server/fetch-handler";\n',
         ),
     });
     roots.push(root);

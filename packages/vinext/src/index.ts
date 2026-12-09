@@ -1826,28 +1826,43 @@ const PAGES_RESPONSE_STAGE_ENTRY = resolveRuntimeEntryModule("pages-response-sta
 const NITRO_PUBLIC_FILES_ENTRY = resolveRuntimeEntryModule("nitro-public-files");
 const NITRO_PUBLIC_FILES_PLUGIN = resolveRuntimeEntryModule("nitro-public-files-plugin");
 const SRVX_MIDDLEWARE_ORIGIN_ENTRY = resolveRuntimeEntryModule("srvx-middleware-origin");
-const PAGES_ROUTER_WORKER_ENTRY = resolveRuntimeEntryModule("pages-router-entry");
 const WORKER_ROUTER_ENTRIES = new Set([
   resolveRuntimeEntryModule("app-router-entry"),
-  PAGES_ROUTER_WORKER_ENTRY,
+  resolveRuntimeEntryModule("pages-router-entry"),
 ]);
 
 /**
- * Whether a build output bundles vinext's Worker: the entry facade that
- * `vinext/server/fetch-handler` re-exports, or the Pages Router entry a custom
- * Worker imports itself. An auxiliary Worker's own entry bundles neither.
+ * The directories the Cloudflare plugin's generated artifacts name as the
+ * entry Worker's, the one deploys upload: the directory of the `configPath`
+ * in `.wrangler/deploy/config.json` (@cloudflare/vite-plugin 1.x, which lists
+ * auxiliary Workers separately), and the Build Output's default Worker bundle
+ * (`.cloudflare/output/v<n>/workers/default/bundle`, 2.x).
  */
-function bundlesVinextPagesWorker(
-  bundle: Record<string, { type: string; moduleIds?: readonly string[] }>,
-): boolean {
-  return Object.values(bundle).some(
-    (output) =>
-      output.type === "chunk" &&
-      (output.moduleIds ?? []).some((id) => {
-        const cleanId = toSlash(stripViteModuleQuery(id));
-        return cleanId === RESOLVED_WORKER_ENTRY || cleanId === PAGES_ROUTER_WORKER_ENTRY;
-      }),
-  );
+function resolveCloudflareEntryWorkerDirs(root: string): Set<string> {
+  const dirs = new Set<string>();
+  const deployConfigPath = path.join(root, ".wrangler", "deploy", "config.json");
+  try {
+    const deployConfig: unknown = JSON.parse(fs.readFileSync(deployConfigPath, "utf8"));
+    const configPath =
+      deployConfig && typeof deployConfig === "object" && "configPath" in deployConfig
+        ? deployConfig.configPath
+        : undefined;
+    if (typeof configPath === "string") {
+      dirs.add(path.dirname(path.resolve(path.dirname(deployConfigPath), configPath)));
+    }
+  } catch {
+    // No Wrangler deploy redirect, or an unreadable one.
+  }
+  const buildOutputDir = path.join(root, ".cloudflare", "output");
+  try {
+    for (const entry of fs.readdirSync(buildOutputDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^v\d+$/.test(entry.name)) continue;
+      dirs.add(path.join(buildOutputDir, entry.name, "workers", "default", "bundle"));
+    }
+  } catch {
+    // No Build Output.
+  }
+  return dirs;
 }
 /** Virtual module that registers config-driven cache adapters (see VinextOptions.cache). */
 const RESOLVED_CACHE_ADAPTERS = VIRTUAL_PREFIX + VIRTUAL_CACHE_ADAPTERS;
@@ -6822,22 +6837,21 @@ export const loadServerActionClient = ${
     // written, as the last `buildApp` hook: Vite writes the manifest with the
     // last of several outputs, and later plugins' write hooks may remove it.
     (() => {
-      // The Worker environments `--warm-cache` deploys: `rsc` for the App
-      // Router; for the Pages Router, the server environment that bundles
-      // vinext's Worker. That leaves out auxiliary Workers, which are server
-      // environments too and get vinext's stage entries.
-      const deployedWorkerEnvironments = new Set<string>();
+      // Each server environment's output directories, in write order. Vite
+      // writes the manifest into each output's own `dir`, and with several
+      // outputs only the last one keeps it.
+      const serverOutputDirs = new Map<string, string[]>();
       const plugin: Plugin = {
         name: "vinext:cloudflare-worker-manifest-check",
         apply: "build",
         enforce: "post",
-        writeBundle(_outputOptions, bundle) {
+        writeBundle(outputOptions) {
           const environment = this.environment;
-          if (!hasCloudflarePlugin || !environment) return;
-          const isDeployedWorker = hasAppDir
-            ? environment.name === "rsc"
-            : isServerEnvironment(environment) && bundlesVinextPagesWorker(bundle);
-          if (isDeployedWorker) deployedWorkerEnvironments.add(environment.name);
+          if (!hasCloudflarePlugin || !environment || !outputOptions.dir) return;
+          if (!isServerEnvironment(environment)) return;
+          const dirs = serverOutputDirs.get(environment.name) ?? [];
+          dirs.push(path.resolve(environment.config.root, outputOptions.dir));
+          serverOutputDirs.set(environment.name, dirs);
         },
         configResolved: {
           order: "post",
@@ -6852,20 +6866,29 @@ export const loadServerActionClient = ${
         buildApp: {
           order: "post",
           async handler(builder) {
-            const environmentNames = [...deployedWorkerEnvironments];
-            deployedWorkerEnvironments.clear();
+            const outputs = [...serverOutputDirs];
+            serverOutputDirs.clear();
             if (!hasCloudflarePlugin) return;
             if (!requiresRouteCacheabilityProbeManifest(options.cache)) return;
             const buildRoot = builder.config.root;
-            for (const environmentName of environmentNames) {
+            // Only the entry Worker is deployed with `--warm-cache`: find it
+            // from the Cloudflare plugin's generated artifacts, not by name or
+            // contents, since auxiliary Workers may use vinext's handler too.
+            const entryWorkerDirs = resolveCloudflareEntryWorkerDirs(buildRoot);
+            for (const [environmentName, outputDirs] of outputs) {
               const environment = builder.environments[environmentName];
-              if (!environment?.isBuilt || environment.config.build.write === false) continue;
-              const viteManifestPath = path.join(
+              if (!environment) continue;
+              const artifactDirs = [
                 path.resolve(buildRoot, environment.config.build.outDir),
-                ".vite",
-                "manifest.json",
+                ...outputDirs,
+              ].filter((dir) => entryWorkerDirs.has(dir));
+              if (artifactDirs.length === 0) continue;
+              const manifestPaths = [...new Set([...outputDirs, ...artifactDirs])].map((dir) =>
+                path.join(dir, ".vite", "manifest.json"),
               );
-              if (fs.existsSync(viteManifestPath)) continue;
+              if (manifestPaths.some((manifestPath) => fs.existsSync(manifestPath))) continue;
+              // Where Vite would have written it: the last output's directory.
+              const viteManifestPath = path.join(outputDirs.at(-1)!, ".vite", "manifest.json");
               console.warn(
                 `[vinext] The ${environmentName} Worker build did not emit its Vite manifest at ` +
                   `${path.relative(buildRoot, viteManifestPath)}. \`vinext-cloudflare deploy --warm-cache\` ` +
