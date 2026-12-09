@@ -7,7 +7,7 @@
 import { afterEach, describe, it, expect } from "vite-plus/test";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Plugin, ViteDevServer } from "vite-plus";
+import { createServer, type Plugin, type ViteDevServer } from "vite-plus";
 import { createOptimizeImportsPlugin } from "../packages/vinext/src/plugins/optimize-imports.js";
 import { toSlash } from "pathslash";
 import { buildAppFixture, startFixtureServer } from "./helpers.js";
@@ -27,17 +27,36 @@ async function transformImport(
 ) {
   const plugin = createOptimizeImportsPlugin(
     () => ({ optimizePackageImports: [packageName] }) as any,
-    () => FIXTURE_ROOT,
   ) as Plugin;
   await unwrapHook((plugin as any).buildStart)?.call(plugin);
 
   const transform = unwrapHook(plugin.transform)!;
-  const result = await transform.call(
-    { ...plugin, environment: { name: envName } },
-    code,
-    path.posix.join(FIXTURE_ROOT, "app/page.tsx"),
-  );
-  return result?.code ?? "<import left unchanged>";
+  const server = await createServer({
+    root: FIXTURE_ROOT,
+    configFile: false,
+    logLevel: "silent",
+    server: { host: "127.0.0.1", middlewareMode: true, hmr: false, watch: null },
+    environments: {
+      [envName]: {
+        optimizeDeps: { noDiscovery: true, include: [] },
+        resolve: {
+          noExternal: true,
+          conditions: envName === "rsc" ? ["react-server", "module", "node"] : ["module", "node"],
+        },
+      },
+    },
+  });
+  try {
+    const container = server.environments[envName].pluginContainer;
+    const result = await transform.call(
+      { ...plugin, environment: { name: envName }, resolve: container.resolveId.bind(container) },
+      code,
+      path.posix.join(FIXTURE_ROOT, "app/page.tsx"),
+    );
+    return result?.code ?? "<import left unchanged>";
+  } finally {
+    await server.close();
+  }
 }
 
 describe("optimize-imports barrel entry with a CJS `node` export condition", () => {
