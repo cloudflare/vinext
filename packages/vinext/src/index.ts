@@ -99,6 +99,7 @@ import {
   VIRTUAL_CACHE_ADAPTERS,
   generateCdnCacheAdapterModule,
   generateCacheAdaptersModule,
+  requiresRouteCacheabilityProbeManifest,
   VINEXT_CACHE_CONFIG_PLUGIN_PROPERTY,
   type VinextCacheConfig,
 } from "./cache/cache-adapters-virtual.js";
@@ -1837,6 +1838,40 @@ const WORKER_ROUTER_ENTRIES = new Set([
   resolveRuntimeEntryModule("app-router-entry"),
   resolveRuntimeEntryModule("pages-router-entry"),
 ]);
+
+/**
+ * The directories the Cloudflare plugin's generated artifacts name as the
+ * entry Worker's, the one deploys upload: the directory of the `configPath`
+ * in `.wrangler/deploy/config.json` (@cloudflare/vite-plugin 1.x, which lists
+ * auxiliary Workers separately), and the Build Output's default Worker bundle
+ * (`.cloudflare/output/v<n>/workers/default/bundle`, 2.x).
+ */
+function resolveCloudflareEntryWorkerDirs(root: string): Set<string> {
+  const dirs = new Set<string>();
+  const deployConfigPath = path.join(root, ".wrangler", "deploy", "config.json");
+  try {
+    const deployConfig: unknown = JSON.parse(fs.readFileSync(deployConfigPath, "utf8"));
+    const configPath =
+      deployConfig && typeof deployConfig === "object" && "configPath" in deployConfig
+        ? deployConfig.configPath
+        : undefined;
+    if (typeof configPath === "string") {
+      dirs.add(path.dirname(path.resolve(path.dirname(deployConfigPath), configPath)));
+    }
+  } catch {
+    // No Wrangler deploy redirect, or an unreadable one.
+  }
+  const buildOutputDir = path.join(root, ".cloudflare", "output");
+  try {
+    for (const entry of fs.readdirSync(buildOutputDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !/^v\d+$/.test(entry.name)) continue;
+      dirs.add(path.join(buildOutputDir, entry.name, "workers", "default", "bundle"));
+    }
+  } catch {
+    // No Build Output.
+  }
+  return dirs;
+}
 /** Virtual module that registers config-driven cache adapters (see VinextOptions.cache). */
 const RESOLVED_CACHE_ADAPTERS = VIRTUAL_PREFIX + VIRTUAL_CACHE_ADAPTERS;
 /** CDN-only registrar kept out of the data-cache response graph. */
@@ -6831,6 +6866,80 @@ export const loadServerActionClient = ${
         return { build: { manifest: true } };
       },
     },
+    // `--warm-cache` only reads the Worker's Vite manifest after it has
+    // uploaded the probe version, so say at build time when it is missing.
+    // Only a warning: the build cannot tell whether the app will be deployed
+    // with `--warm-cache`. The check runs once every environment is built and
+    // written, as the last `buildApp` hook: Vite writes the manifest with the
+    // last of several outputs, and later plugins' write hooks may remove it.
+    (() => {
+      // Each server environment's output directories, in write order. Vite
+      // writes the manifest into each output's own `dir`, and with several
+      // outputs only the last one keeps it.
+      const serverOutputDirs = new Map<string, string[]>();
+      const plugin: Plugin = {
+        name: "vinext:cloudflare-worker-manifest-check",
+        apply: "build",
+        enforce: "post",
+        writeBundle(outputOptions) {
+          const environment = this.environment;
+          if (!hasCloudflarePlugin || !environment || !outputOptions.dir) return;
+          if (!isServerEnvironment(environment)) return;
+          const dirs = serverOutputDirs.get(environment.name) ?? [];
+          dirs.push(path.resolve(environment.config.root, outputOptions.dir));
+          serverOutputDirs.set(environment.name, dirs);
+        },
+        configResolved: {
+          order: "post",
+          handler(config) {
+            const plugins = config.plugins as Plugin[];
+            const index = plugins.indexOf(plugin);
+            if (index !== -1 && index !== plugins.length - 1) {
+              plugins.push(...plugins.splice(index, 1));
+            }
+          },
+        },
+        buildApp: {
+          order: "post",
+          async handler(builder) {
+            const outputs = [...serverOutputDirs];
+            serverOutputDirs.clear();
+            if (!hasCloudflarePlugin) return;
+            if (!requiresRouteCacheabilityProbeManifest(options.cache)) return;
+            const buildRoot = builder.config.root;
+            // Only the entry Worker is deployed with `--warm-cache`: find it
+            // from the Cloudflare plugin's generated artifacts, not by name or
+            // contents, since auxiliary Workers may use vinext's handler too.
+            const entryWorkerDirs = resolveCloudflareEntryWorkerDirs(buildRoot);
+            for (const [environmentName, outputDirs] of outputs) {
+              const environment = builder.environments[environmentName];
+              if (!environment) continue;
+              const artifactDirs = [
+                ...new Set([
+                  path.resolve(buildRoot, environment.config.build.outDir),
+                  ...outputDirs,
+                ]),
+              ].filter((dir) => entryWorkerDirs.has(dir));
+              if (artifactDirs.length === 0) continue;
+              // The deploy reads the manifest next to the entry Worker's
+              // artifact, so a manifest in any other output does not count.
+              const manifestPaths = artifactDirs.map((dir) =>
+                path.join(dir, ".vite", "manifest.json"),
+              );
+              if (manifestPaths.some((manifestPath) => fs.existsSync(manifestPath))) continue;
+              console.warn(
+                `[vinext] The ${environmentName} Worker build did not emit its Vite manifest at ` +
+                  `${path.relative(buildRoot, manifestPaths[0]!)}. \`vinext-cloudflare deploy --warm-cache\` ` +
+                  `needs it, and fails without it after uploading the probe version. Set ` +
+                  `\`environments.${environmentName}.build.manifest\` to \`true\` (a custom manifest ` +
+                  `path is not read) and make sure no plugin removes the file.`,
+              );
+            }
+          },
+        },
+      };
+      return plugin;
+    })(),
     {
       name: "vinext:server-conditions",
       enforce: "post",
