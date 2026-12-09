@@ -4,7 +4,7 @@ import { connection } from "next/server";
 let routeRenders = 0;
 
 async function getCachedValue(prefix: string): Promise<string> {
-  "use cache";
+  "use cache: remote";
   cacheLife({ revalidate: 1, expire: 60 });
   cacheTag("response-store-use-cache");
   return `${prefix}:${crypto.randomUUID()}`;

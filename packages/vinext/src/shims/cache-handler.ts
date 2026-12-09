@@ -109,7 +109,16 @@ export type CacheHandler = {
   resetRequestCache?(): void;
 };
 
+/**
+ * Marks a handler whose entries stay in this isolate (or that keeps none). A
+ * `Symbol.for` brand rather than `instanceof`, because duplicated stage modules
+ * (and the prerender process's own copy) each have their own copy of a class.
+ */
+const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
+
 export class NoOpCacheHandler implements CacheHandler {
+  readonly [ISOLATE_LOCAL_HANDLER] = true;
+
   async get(_key: string, _ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     return null;
   }
@@ -213,6 +222,7 @@ type TagManifestEntry = {
 };
 
 export class MemoryCacheHandler implements CacheHandler {
+  readonly [ISOLATE_LOCAL_HANDLER] = true;
   private store = new Map<string, MemoryEntry>();
   private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
@@ -464,7 +474,68 @@ function getActiveHandler(): CacheHandler {
   return globalHandlers[HANDLER_KEY] ?? (globalHandlers[HANDLER_KEY] = new MemoryCacheHandler());
 }
 
+// Plain "use cache" (Next's `cacheHandlers.default`) keeps its entries in this
+// isolate's memory, sized by `cacheMaxMemorySize`, whatever data cache adapter is
+// configured. Stored on globalThis so duplicated stage modules share it.
+const DEFAULT_KIND_HANDLER_KEY = Symbol.for("vinext.useCacheDefaultHandler");
+const DEFAULT_KIND_MAX_SIZE_KEY = Symbol.for("vinext.useCacheDefaultHandlerMaxSize");
+const globalSizes = globalThis as unknown as Record<PropertyKey, number | undefined>;
+
+/**
+ * Whether a handler already keeps its entries in this isolate (or keeps none),
+ * so plain "use cache" can share it instead of a memory handler of its own.
+ */
+function isIsolateLocalHandler(handler: CacheHandler): boolean {
+  return (
+    (handler as Partial<Record<typeof ISOLATE_LOCAL_HANDLER, unknown>>)[ISOLATE_LOCAL_HANDLER] ===
+    true
+  );
+}
+
+function getDefaultKindMemoryHandler(): CacheHandler {
+  return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??= new MemoryCacheHandler(
+    globalSizes[DEFAULT_KIND_MAX_SIZE_KEY],
+  ));
+}
+
+/**
+ * The handler for a `"use cache"` kind, as Next.js's `getCacheHandler(kind)`
+ * (server/use-cache/handlers.ts) picks it:
+ *
+ * - plain `"use cache"` (kind `""`) and `"use cache: default"` are in-memory
+ *   per isolate. They share the data handler when that is itself isolate-local
+ *   (the default memory handler, or the no-op handler prerendering installs),
+ *   and otherwise use a memory handler of their own.
+ * - `"use cache: remote"` and other named kinds use the configured data cache
+ *   adapter, which without one is the same memory handler, as Next's `remote`
+ *   falls back to `default`.
+ */
+export function getUseCacheHandler(kind: string): CacheHandler {
+  const dataHandler = getActiveHandler();
+  const isDefaultKind = kind === "" || kind === "default";
+  if (!isDefaultKind || isIsolateLocalHandler(dataHandler)) return dataHandler;
+  return getDefaultKindMemoryHandler();
+}
+
+/**
+ * Every distinct handler `"use cache"` entries may be stored in, for tag
+ * invalidation, as Next.js's `getCacheHandlers()` revalidates each of them.
+ */
+export function getUseCacheHandlers(): CacheHandler[] {
+  const handlers = [getActiveHandler()];
+  const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  if (defaultKind && defaultKind !== handlers[0]) handlers.push(defaultKind);
+  return handlers;
+}
+
 export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions): void {
+  const maxSize = resolveMemoryCacheMaxSize(options);
+  // The App and Pages entries both configure it at load: keep the default kind's
+  // entries unless the size changes.
+  if (globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] !== maxSize) {
+    globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] = maxSize;
+    delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  }
   const current = globalHandlers[HANDLER_KEY];
   if (current && !(current instanceof MemoryCacheHandler)) return;
   globalHandlers[HANDLER_KEY] = new MemoryCacheHandler(options);

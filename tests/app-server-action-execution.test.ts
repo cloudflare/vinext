@@ -2819,12 +2819,21 @@ describe("app server action execution helpers", () => {
   // ("should not use stale caches in server actions that have revalidated").
   // Next.js runs an action in its page's request store, whose implicit tags
   // let a cache read inside the action observe the action's own revalidatePath().
+  // "use cache: remote" reads the configured adapter, which sees the soft tags;
+  // plain "use cache" stays in isolate memory, which revalidatePath() also reaches.
   it.each([
-    { kind: "fetch", pathname: "/dashboard" },
-    { kind: "progressive", pathname: "/action-source" },
+    { kind: "fetch", pathname: "/dashboard", variant: "remote", directive: "use cache: remote" },
+    {
+      kind: "progressive",
+      pathname: "/action-source",
+      variant: "remote",
+      directive: "use cache: remote",
+    },
+    { kind: "fetch", pathname: "/dashboard", variant: "", directive: "use cache" },
+    { kind: "progressive", pathname: "/action-source", variant: "", directive: "use cache" },
   ])(
-    "reads caches inside a $kind action with its page's implicit tags",
-    async ({ kind, pathname }) => {
+    "reads caches inside a $kind action with its page's implicit tags ($directive)",
+    async ({ kind, pathname, variant }) => {
       const previousHandler = getDataCacheHandler();
       const memoryHandler = new MemoryCacheHandler();
       const getSoftTags: string[][] = [];
@@ -2839,7 +2848,8 @@ describe("app server action execution helpers", () => {
       let calls = 0;
       const readCached = registerCachedFunction(
         async () => ++calls,
-        `test:action-implicit-tags-${kind}`,
+        `test:action-implicit-tags-${kind}-${variant}`,
+        variant,
       );
       const values: unknown[] = [];
       const action = async () => {
@@ -2875,7 +2885,11 @@ describe("app server action execution helpers", () => {
                 }),
               ),
         );
-        expect(getSoftTags[0]).toContain(`_N_T_${pathname}`);
+        if (variant === "remote") {
+          expect(getSoftTags[0]).toContain(`_N_T_${pathname}`);
+        } else {
+          expect(getSoftTags).toEqual([]);
+        }
         expect(values).toEqual([1, 2]);
       } finally {
         setDataCacheHandler(previousHandler);

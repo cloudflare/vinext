@@ -11,7 +11,7 @@ const input = {
 };
 
 async function getValue(value: { id: string }): Promise<string> {
-  "use cache";
+  "use cache: remote";
   cacheLife({ revalidate: 60, expire: 120 });
   cacheTag("getter-args-tagged");
   return `${value.id}:${crypto.randomUUID()}`;

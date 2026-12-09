@@ -1,0 +1,181 @@
+import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+import {
+  MemoryCacheHandler,
+  NoOpCacheHandler,
+  configureMemoryCacheHandler,
+  getDataCacheHandler,
+  getUseCacheHandler,
+  getUseCacheHandlers,
+  setDataCacheHandler,
+  type CacheHandler,
+  type CacheHandlerValue,
+  type IncrementalCacheValue,
+} from "../packages/vinext/src/shims/cache-handler.js";
+import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
+import { cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import {
+  createRequestContext,
+  runWithRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
+
+// Stands in for a configured, non-isolate-local data cache adapter such as
+// responseStoreAdapter() or kvDataAdapter(): every call is a network round trip.
+class RemoteAdapter implements CacheHandler {
+  readonly calls: string[] = [];
+  readonly revalidatedTags: string[] = [];
+  private readonly store = new Map<string, CacheHandlerValue>();
+  async get(key: string): Promise<CacheHandlerValue | null> {
+    this.calls.push(`get ${key}`);
+    return this.store.get(key) ?? null;
+  }
+  async set(key: string, data: IncrementalCacheValue | null): Promise<void> {
+    this.calls.push(`set ${key}`);
+    if (data) this.store.set(key, { lastModified: Date.now(), value: data });
+  }
+  async revalidateTag(tags: string | string[]): Promise<void> {
+    this.revalidatedTags.push(...(Array.isArray(tags) ? tags : [tags]));
+  }
+}
+
+const inRequest = <T>(fn: () => Promise<T>) => runWithRequestContext(createRequestContext(), fn);
+
+// Next.js (server/use-cache/handlers.ts): `cacheHandlers.default` is the
+// in-memory handler sized by `cacheMaxMemorySize`; only `remote` (and other
+// named kinds) go to the configured/platform handler, and `remote` falls back
+// to `default` when there is none. Configuring the incremental/data cache never
+// moves plain "use cache".
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/handlers.ts
+describe('"use cache" handler routing with a configured data cache adapter', () => {
+  let adapter: RemoteAdapter;
+  beforeEach(() => {
+    configureMemoryCacheHandler({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    adapter = new RemoteAdapter();
+    setDataCacheHandler(adapter);
+  });
+  afterEach(() => {
+    setDataCacheHandler(new MemoryCacheHandler());
+  });
+
+  it('keeps plain "use cache" in instance memory, off the adapter', async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(async (id: string) => {
+      runs++;
+      return `row:${id}`;
+    }, "test:plain-default-kind");
+
+    expect(await cached("a")).toBe("row:a");
+    expect(await cached("a")).toBe("row:a");
+    expect(runs).toBe(1);
+    expect(adapter.calls).toEqual([]);
+  });
+
+  it('keeps "use cache: default" in instance memory too', async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async (id: string) => `row:${id}:${++runs}`,
+      "test:explicit-default-kind",
+      "default",
+    );
+
+    expect(await cached("a")).toBe("row:a:1");
+    expect(await cached("a")).toBe("row:a:1");
+    expect(adapter.calls).toEqual([]);
+  });
+
+  it('sends "use cache: remote" to the adapter', async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async (id: string) => `row:${id}:${++runs}`,
+      "test:remote-kind",
+      "remote",
+    );
+    expect(await cached("a")).toBe("row:a:1");
+    expect(await cached("a")).toBe("row:a:1");
+    expect(adapter.calls.filter((call) => call.startsWith("set "))).toHaveLength(1);
+    expect(adapter.calls.filter((call) => call.startsWith("get ")).length).toBeGreaterThan(1);
+  });
+
+  it("revalidateTag invalidates both the adapter and the default kind's memory", async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(async () => {
+      cacheTag("default-kind-tag");
+      return `value-${++runs}`;
+    }, "test:default-kind-revalidate");
+
+    const first = await inRequest(() => cached());
+    expect(await inRequest(() => cached())).toBe(first);
+
+    await inRequest(async () => revalidateTag("default-kind-tag", "max"));
+
+    expect(adapter.revalidatedTags).toContain("default-kind-tag");
+    const fresh = await inRequest(() => cached());
+    // Stale-while-revalidate may serve the old value once while it refreshes.
+    expect(fresh === first || fresh === "value-2").toBe(true);
+    expect(runs).toBe(2);
+    expect(adapter.calls).toEqual([]);
+  });
+
+  it("sizes the default kind's memory handler from cacheMaxMemorySize", async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(async () => `value-${++runs}`, "test:default-kind-sized");
+    expect(await cached()).toBe("value-1");
+
+    // Configuring the same size again (both entries do at load) keeps entries.
+    const before = getUseCacheHandler("");
+    configureMemoryCacheHandler({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    expect(getUseCacheHandler("")).toBe(before);
+    expect(await cached()).toBe("value-1");
+
+    // `cacheMaxMemorySize: 0` disables the in-memory cache, as in Next.js; the
+    // default kind still does not fall back to the adapter.
+    configureMemoryCacheHandler({ cacheMaxMemorySize: 0 });
+    expect(getUseCacheHandler("")).not.toBe(before);
+    expect(await cached()).toBe("value-2");
+    expect(await cached()).toBe("value-3");
+    expect(adapter.calls).toEqual([]);
+  });
+});
+
+describe('"use cache" handler routing without an adapter', () => {
+  afterEach(() => {
+    setDataCacheHandler(new MemoryCacheHandler());
+  });
+
+  it("shares the one memory handler between the default and remote kinds", () => {
+    const memory = new MemoryCacheHandler();
+    setDataCacheHandler(memory);
+    expect(getUseCacheHandler("")).toBe(memory);
+    expect(getUseCacheHandler("remote")).toBe(memory);
+    expect(getUseCacheHandlers()[0]).toBe(memory);
+  });
+
+  it("disables every kind while the no-op handler is installed (prerendering)", async () => {
+    const noop = new NoOpCacheHandler();
+    setDataCacheHandler(noop);
+    expect(getUseCacheHandler("")).toBe(noop);
+    expect(getUseCacheHandler("remote")).toBe(noop);
+
+    let runs = 0;
+    const cached = registerCachedFunction(async () => ++runs, "test:default-kind-noop");
+    await cached();
+    await cached();
+    expect(runs).toBe(2);
+  });
+
+  it("recognises isolate-local handlers from another copy of the module", () => {
+    // Duplicated stage modules (and the prerender process) each have their own
+    // handler classes, so `instanceof` fails; the shared brand still matches.
+    const foreign: CacheHandler = Object.assign(
+      {
+        get: async () => null,
+        set: async () => {},
+        revalidateTag: async () => {},
+      },
+      { [Symbol.for("vinext.isolateLocalCacheHandler")]: true },
+    );
+    expect(foreign instanceof NoOpCacheHandler).toBe(false);
+    setDataCacheHandler(foreign);
+    expect(getDataCacheHandler()).toBe(foreign);
+    expect(getUseCacheHandler("")).toBe(foreign);
+  });
+});
