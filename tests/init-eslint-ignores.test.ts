@@ -61,35 +61,39 @@ const cacheOutput = ".vinext/cache/entry.js";
 describe("vinext init ESLint ignores", () => {
   // The first ESLint run loads eslint-config-next (typescript-eslint and the
   // React plugins), measured at 5 to 7 s alone; init itself takes ~100 ms.
-  it("makes eslint-config-next ignore the Cloudflare build output", { timeout: 60_000 }, async () => {
-    const root = await copyFixture();
-    // create-next-app's config ignores only Next.js output, so ESLint lints
-    // .cloudflare/ even though init lists it in .gitignore.
-    expect(await ignoredPaths(root, [cloudflareOutput, nodeOutput, cacheOutput])).toEqual([]);
+  it(
+    "makes eslint-config-next ignore the Cloudflare build output",
+    { timeout: 60_000 },
+    async () => {
+      const root = await copyFixture();
+      // create-next-app's config ignores only Next.js output, so ESLint lints
+      // .cloudflare/ even though init lists it in .gitignore.
+      expect(await ignoredPaths(root, [cloudflareOutput, nodeOutput, cacheOutput])).toEqual([]);
 
-    const output = await runInit(root, {
-      platform: "cloudflare",
-      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
-    });
+      const output = await runInit(root, {
+        platform: "cloudflare",
+        cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+      });
 
-    expect(fs.readFileSync(path.join(root, ".gitignore"), "utf8")).toContain(".cloudflare/");
-    expect(fs.readFileSync(path.join(root, "eslint.config.mjs"), "utf8")).toContain(
-      [
-        '    "next-env.d.ts",',
-        "    // vinext build output:",
-        '    "dist/**",',
-        '    ".vinext/**",',
-        '    ".cloudflare/**",',
-        "  ]),",
-      ].join("\n"),
-    );
-    expect(output).toContain(
-      '✓ Added "dist/**", ".vinext/**", ".cloudflare/**" to the ignores in eslint.config.mjs',
-    );
-    expect(
-      await ignoredPaths(root, [cloudflareOutput, nodeOutput, cacheOutput, "app/page.tsx"]),
-    ).toEqual([cloudflareOutput, nodeOutput, cacheOutput]);
-  });
+      expect(fs.readFileSync(path.join(root, ".gitignore"), "utf8")).toContain(".cloudflare/");
+      expect(fs.readFileSync(path.join(root, "eslint.config.mjs"), "utf8")).toContain(
+        [
+          '    "next-env.d.ts",',
+          "    // vinext build output:",
+          '    "dist/**",',
+          '    ".vinext/**",',
+          '    ".cloudflare/**",',
+          "  ]),",
+        ].join("\n"),
+      );
+      expect(output).toContain(
+        '✓ Added "dist/**", ".vinext/**", ".cloudflare/**" to the ignores in eslint.config.mjs',
+      );
+      expect(
+        await ignoredPaths(root, [cloudflareOutput, nodeOutput, cacheOutput, "app/page.tsx"]),
+      ).toEqual([cloudflareOutput, nodeOutput, cacheOutput]);
+    },
+  );
 
   it("ignores the Node and legacy Wrangler output and adds each entry once", async () => {
     const root = await copyFixture();

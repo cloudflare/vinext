@@ -41,10 +41,11 @@ describe("memoizeModuleLoader", () => {
   // server's isolate-sharing helper, which keeps the starting request alive.
   it("shares the load through the server's isolate helper once", async () => {
     const key = Symbol.for("vinext.shareIsolatePromise");
-    const globals = globalThis as { [key]?: <T>(promise: Promise<T>) => Promise<T> };
+    type ShareLoad = <T>(promise: Promise<T>) => Promise<T>;
+    const globals = globalThis as { [key]?: ShareLoad };
     const previous = globals[key];
-    const share = vi.fn(<T>(promise: Promise<T>) => promise.then((value) => value));
-    globals[key] = share;
+    const share = vi.fn((promise: Promise<unknown>) => promise);
+    globals[key] = share as ShareLoad;
     try {
       const memoized = memoizeModuleLoader(async () => ({ value: 42 }));
       const first = memoized();

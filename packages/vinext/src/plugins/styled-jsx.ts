@@ -26,8 +26,7 @@ const RESOLVED_STYLED_JSX_RUNTIME_ID = `\0${STYLED_JSX_RUNTIME_ID}`;
 const RESOLVED_STYLED_JSX_REACT_ID = "\0vinext:styled-jsx-react";
 // `styled-jsx` and its subpaths, the Pages runtime virtual module, and the
 // `react` request styled-jsx's own files make.
-const STYLED_JSX_RESOLVE_RE =
-  /^(?:styled-jsx(?:\/.*)?|virtual:vinext-styled-jsx-runtime|react)$/;
+const STYLED_JSX_RESOLVE_RE = /^(?:styled-jsx(?:\/.*)?|virtual:vinext-styled-jsx-runtime|react)$/;
 const RESOLVED_STYLED_JSX_RUNTIME_RE =
   /^\0(?:virtual:vinext-styled-jsx-runtime|vinext:styled-jsx-react)$/;
 const STYLED_JSX_PACKAGE_FILE_RE = /[\\/]node_modules[\\/]styled-jsx[\\/]/;

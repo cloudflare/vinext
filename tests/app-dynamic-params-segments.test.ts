@@ -137,7 +137,9 @@ describe("collectAppPageDynamicParamsFalseSegments", () => {
 
 describe("createDynamicParamsFalseMissingParamError", () => {
   const projectDir = path.join(os.tmpdir(), "project");
-  const segments = [{ filePath: path.join(projectDir, "app/[lang]/layout.tsx"), paramName: "lang" }];
+  const segments = [
+    { filePath: path.join(projectDir, "app/[lang]/layout.tsx"), paramName: "lang" },
+  ];
 
   it("fails a row without the segment's param with Next.js's message", () => {
     expect(

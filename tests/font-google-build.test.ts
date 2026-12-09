@@ -165,9 +165,9 @@ describe("font-google build with a font cache written elsewhere", () => {
     const serverJs = await readAllJs(path.join(outDir, "server"));
     const servedUrls = [
       ...new Set(
-        [
-          ...serverJs.matchAll(/\/_next\/static\/(_vinext_fonts|media)\/([\w./-]+?\.woff2)/g),
-        ].map((match) => `${match[1]}/${match[2]}`),
+        [...serverJs.matchAll(/\/_next\/static\/(_vinext_fonts|media)\/([\w./-]+?\.woff2)/g)].map(
+          (match) => `${match[1]}/${match[2]}`,
+        ),
       ),
     ];
     expect(servedUrls.length).toBeGreaterThan(0);

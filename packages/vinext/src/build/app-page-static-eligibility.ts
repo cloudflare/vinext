@@ -554,7 +554,8 @@ export function collectAppPageDynamicParamsFalseSegments(
     // Route groups and slots aren't in the pathname.
     const lastSegment = route.routeSegments
       .filter(
-        (segment) => !(segment.startsWith("(") && segment.endsWith(")")) && !segment.startsWith("@"),
+        (segment) =>
+          !(segment.startsWith("(") && segment.endsWith(")")) && !segment.startsWith("@"),
       )
       .at(-1);
     const paramName = lastSegment === undefined ? null : getAppPageSegmentParamName(lastSegment);

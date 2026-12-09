@@ -962,9 +962,7 @@ export function createGoogleFontsPlugin(
               if (!url.startsWith(`${servedRoot}/`)) return JSON.stringify(url);
               const local = `__vinext_google_font_preload_${preloadImports.length}`;
               const file = path.join(cacheDir, url.slice(servedRoot.length + 1));
-              preloadImports.push(
-                `import ${local} from ${JSON.stringify(file + noInlineQuery)};`,
-              );
+              preloadImports.push(`import ${local} from ${JSON.stringify(file + noInlineQuery)};`);
               return local;
             });
             preloadUrlsSource = `[${preloadLocals.join(", ")}]`;

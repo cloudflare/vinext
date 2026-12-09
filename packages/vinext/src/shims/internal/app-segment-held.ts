@@ -18,9 +18,7 @@
  */
 
 import { APP_ROUTE_KEY, AppElementsWire, type AppElements } from "../../server/app-elements.js";
-import {
-  createAppElementsWireLayoutIdFromWireTreePath,
-} from "../../server/app-elements-wire-key.js";
+import { createAppElementsWireLayoutIdFromWireTreePath } from "../../server/app-elements-wire-key.js";
 import { assembleFromSegmentCache } from "./app-segment-assemble.js";
 import {
   createSegmentLookupPath,

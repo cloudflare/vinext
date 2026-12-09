@@ -2358,8 +2358,8 @@ const appOnlyClientCodeSplittingConfig = createClientCodeSplittingConfig(appOnly
 
 /** Whether a build config sets how its output is split into chunks. */
 function buildSetsChunking(build: UserConfig["build"] | undefined): boolean {
-  const outputs = [build?.rolldownOptions?.output, build?.rollupOptions?.output].flatMap(
-    (output) => (output === undefined ? [] : Array.isArray(output) ? output : [output]),
+  const outputs = [build?.rolldownOptions?.output, build?.rollupOptions?.output].flatMap((output) =>
+    output === undefined ? [] : Array.isArray(output) ? output : [output],
   );
   return outputs.some((output) => {
     const { advancedChunks, codeSplitting, inlineDynamicImports, manualChunks } = output as {

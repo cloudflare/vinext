@@ -1833,7 +1833,9 @@ describe("prerender path manifest", () => {
     // The uploaded Worker answers the Pages build info, read off the modules it
     // loaded, before the page's getStaticPaths.
     const remoteFetch = vi.fn<typeof fetch>(async (input) =>
-      String(input).includes("/__vinext/prerender/pages-build-info")
+      (input instanceof Request ? input.url : input.toString()).includes(
+        "/__vinext/prerender/pages-build-info",
+      )
         ? Response.json({
             customAppGetInitialProps: false,
             nonStaticErrorPage: false,

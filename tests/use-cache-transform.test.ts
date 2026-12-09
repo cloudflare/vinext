@@ -965,7 +965,9 @@ describe("plugin-rsc inline use-cache references", () => {
     const code = await transformRsc(injected!.code);
     expect(code).toContain(`export const ${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT} =`);
     expect(code).not.toMatch(
-      new RegExp(`registerCachedFunction\\([^;]*"[^"]*:${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT}"`),
+      new RegExp(
+        `registerCachedFunction\\([^;]*"[^"]*:${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT}"`,
+      ),
     );
     expect(Object.keys(getCacheWrapperOptionsByName(code)).sort()).toEqual([
       "default",

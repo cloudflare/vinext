@@ -1262,24 +1262,10 @@ function endsWithIncompleteUtf8Character(
 }
 
 /**
- * Find an ASCII `pattern` in UTF-8 `bytes`, starting at `from`. ASCII bytes
- * never occur inside a multi-byte character, so every byte match is a match
- * in the decoded text too.
- */
-function indexOfAsciiBytes(bytes: Uint8Array, pattern: Uint8Array, from: number): number {
-  const last = bytes.byteLength - pattern.byteLength;
-  search: for (let index = from; index <= last; index++) {
-    for (let offset = 0; offset < pattern.byteLength; offset++) {
-      if (bytes[index + offset] !== pattern[offset]) continue search;
-    }
-    return index;
-  }
-  return -1;
-}
-
-/**
- * `indexOfAsciiBytes` for a lowercase pattern, ignoring ASCII case: setting
- * bit 0x20 lowers a letter and leaves `<` and `/` as they are.
+ * Find a lowercase ASCII `pattern` in UTF-8 `bytes`, starting at `from`,
+ * ignoring ASCII case. ASCII bytes never occur inside a multi-byte character,
+ * so every byte match is a match in the decoded text too. Setting bit 0x20
+ * lowers a letter and leaves `<` and `/` as they are.
  */
 function indexOfAsciiBytesIgnoringCase(
   bytes: Uint8Array,
