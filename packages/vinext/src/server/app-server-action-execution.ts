@@ -419,6 +419,16 @@ export type HandleServerActionRscRequestOptions<
   isRscRequest: boolean;
   loadServerAction: (actionId: string) => Promise<unknown>;
   /**
+   * The server reference the requested action id runs as on this route. An
+   * Edge route runs its actions in the route's Edge module copy, which plugin-rsc
+   * registers under its own id (`<module>?__vinext_app_runtime=edge#<export>`),
+   * so the loaded function is checked against that id, not the requested one.
+   * Next.js resolves one action id to the module of the route's own runtime
+   * the same way: its server module map reads the `edge` or `node` half of
+   * the actions manifest (app-render/manifests-singleton.ts:361).
+   */
+  resolveServerActionReferenceId?: (actionId: string) => string;
+  /**
    * Whether these Server Actions belong to the current route. Next.js resolves
    * argument references through the current page's server module map, so an
    * action owned by another route must not decode into a callable function.
@@ -1569,6 +1579,9 @@ export async function handleServerActionRscRequest<
   }
   // Narrowed copy for the loader closures below.
   const actionId = options.actionId;
+  // `loadServerAction` imports the id this route runs the action as, so the
+  // loaded function carries that id.
+  const loadedActionId = options.resolveServerActionReferenceId?.(actionId) ?? actionId;
 
   const csrfResponse = validateCsrfOrigin(options.request, options.allowedOrigins);
   if (csrfResponse) return csrfResponse;
@@ -1601,7 +1614,7 @@ export async function handleServerActionRscRequest<
       if (
         !isAppServerActionFunction(loadedAction) ||
         (requiresRegisteredServerReferenceMatch(options.actionId) &&
-          !matchesRegisteredServerReference(loadedAction, options.actionId))
+          !matchesRegisteredServerReference(loadedAction, loadedActionId))
       ) {
         return createActionNotFoundResponse(options.actionId, {
           clearRequestContext: options.clearRequestContext,
@@ -1648,7 +1661,7 @@ export async function handleServerActionRscRequest<
       if (
         !isAppServerActionFunction(loadedAction) ||
         (requiresRegisteredServerReferenceMatch(options.actionId) &&
-          !matchesRegisteredServerReference(loadedAction, options.actionId))
+          !matchesRegisteredServerReference(loadedAction, loadedActionId))
       ) {
         return createActionNotFoundResponse(options.actionId, {
           clearRequestContext: options.clearRequestContext,

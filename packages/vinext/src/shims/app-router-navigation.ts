@@ -1250,7 +1250,10 @@ function evictStaticShellEntriesCoveredBy(
   interceptionContext: string | null,
 ): void {
   const rank = getStaticShellEntryRank(entry);
-  if (rank === null) return;
+  // A response can settle after the page's window is gone (an unloaded
+  // document, a torn-down test environment): `isServer` was read when the
+  // module loaded, so the cache lookup below would read a missing `window`.
+  if (rank === null || typeof window === "undefined") return;
   const cache = getPrefetchCache();
   forEachStaticShellEntryForUrl(
     [AppElementsWire.decodeCacheKey(cacheKey).rscUrl],

@@ -42,6 +42,20 @@ it.each([vinextCli, viteCli])(
           ],
         };
       `,
+      // The build type checks the app like `next build`. A Worker project
+      // types its bindings and `cloudflare:workers` with `wrangler types`;
+      // this is that file, trimmed to what the app uses. MY_BINDING is left
+      // out of wrangler.jsonc on purpose: reading it is the prerender error.
+      "worker-configuration.d.ts": `
+        declare namespace Cloudflare {
+          interface Env {
+            MY_BINDING: string;
+          }
+        }
+        declare module "cloudflare:workers" {
+          export const env: Cloudflare.Env;
+        }
+      `,
       "app/layout.tsx": `export default function Layout({ children }) {
         return <html><body>{children}</body></html>;
       }`,

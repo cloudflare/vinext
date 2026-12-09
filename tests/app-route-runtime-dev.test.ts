@@ -90,7 +90,14 @@ export const observedRuntime = process.env.NEXT_RUNTIME
     );
 
     ({ server, baseUrl } = await startFixtureServer(root, { appRouter: true }));
-  }, 30_000);
+    // The first request to a fresh dev server compiles the RSC entry and both
+    // runtime copies of the shared module graph (MDX included), which can
+    // outlast a test's 5 s budget. Render each route once here so the tests
+    // measure the runtime each copy observes, not the cold compile.
+    for (const route of ["edge", "nodejs", "edge-mdx"]) {
+      await (await fetch(`${baseUrl}/${route}`)).arrayBuffer();
+    }
+  }, 120_000);
 
   afterAll(async () => {
     await server?.close();

@@ -5363,6 +5363,8 @@ describe("static-shell prefetch", () => {
       invalidatePrefetchCache({ pingVisibleLinks: false });
       expect(onInvalidate).toHaveBeenCalledTimes(1);
       release();
+      // q=a's tree, then its shell, settle before the environment is torn down.
+      await waitForPrefetchSetup(() => fetch.mock.calls.length >= 2);
       await settlePrefetchSetup();
       // Only q=a's own requests went out: its route tree, which a static shell
       // asks for first (segment-cache/cache.ts fetchRouteOnCacheMiss), then
@@ -5386,6 +5388,13 @@ describe("static-shell prefetch", () => {
       await waitForPrefetchSetup(() => fetch.mock.calls.length === 2);
       expect(fetch).toHaveBeenCalledTimes(2);
       release();
+      // Both shells settle before the environment is torn down.
+      await waitForPrefetchSetup(
+        () =>
+          findEntry("/shop/electronics/phone?q=a")?.pending === undefined &&
+          findEntry("/shop/electronics/phone?q=b")?.pending === undefined,
+      );
+      await settlePrefetchSetup();
     });
 
     // Ported from Next.js: test/e2e/app-dir/segment-cache/prefetch-static-shell

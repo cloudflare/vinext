@@ -169,11 +169,19 @@ export function collectRscActionReachability(
   options: {
     canonicalizeModuleId?: (id: string) => string;
     getModuleInfo: (id: string) => ActionOwnerModuleInfo | null;
+    /**
+     * The module ids a route entry file can have in the RSC graph. An Edge
+     * route's files are built as their own runtime-qualified copies
+     * (plugins/app-route-runtime.ts), so the bare file id is not in its graph.
+     */
+    routeModuleIds?: (id: string) => readonly string[];
     routes: readonly ActionOwnerRoute[];
     sharedRoots?: readonly string[];
   } & ActionOwnerReferenceMaps,
 ): ActionOwnerRouteReachability {
   const getModuleInfo = memoizeModuleInfo(options.getModuleInfo);
+  const canonicalizeModuleId = options.canonicalizeModuleId ?? ((id: string) => id);
+  const routeModuleIds = options.routeModuleIds ?? ((id: string) => [id]);
   const routeReachability: ActionOwnerRouteReachability = new Map(
     options.routes.map((route) => [
       route.pattern,
@@ -181,7 +189,9 @@ export function collectRscActionReachability(
         canonicalizeModuleId: options.canonicalizeModuleId,
         clientReferenceMetaMap: options.clientReferenceMetaMap,
         getModuleInfo,
-        roots: actionOwnerRouteEntryIds(route),
+        roots: actionOwnerRouteEntryIds(route).flatMap((id) =>
+          routeModuleIds(canonicalizeModuleId(id)),
+        ),
         serverReferenceMetaMap: options.serverReferenceMetaMap,
       }),
     ]),

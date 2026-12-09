@@ -2356,6 +2356,27 @@ const appClientCodeSplittingConfig = createClientCodeSplittingConfig(appClientMa
 const appOnlyClientManualChunks = createClientManualChunks(_shimsDir, true, false);
 const appOnlyClientCodeSplittingConfig = createClientCodeSplittingConfig(appOnlyClientManualChunks);
 
+/** Whether a build config sets how its output is split into chunks. */
+function buildSetsChunking(build: UserConfig["build"] | undefined): boolean {
+  const outputs = [build?.rolldownOptions?.output, build?.rollupOptions?.output].flatMap(
+    (output) => (output === undefined ? [] : Array.isArray(output) ? output : [output]),
+  );
+  return outputs.some((output) => {
+    const { advancedChunks, codeSplitting, inlineDynamicImports, manualChunks } = output as {
+      advancedChunks?: unknown;
+      codeSplitting?: unknown;
+      inlineDynamicImports?: unknown;
+      manualChunks?: unknown;
+    };
+    return (
+      advancedChunks !== undefined ||
+      codeSplitting !== undefined ||
+      inlineDynamicImports !== undefined ||
+      manualChunks !== undefined
+    );
+  });
+}
+
 function getClientOutputConfig(preserveAppRouteBoundaries = false, hasPagesRouter = true) {
   const codeSplitting = !preserveAppRouteBoundaries
     ? clientCodeSplittingConfig
@@ -2777,6 +2798,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     isServerEnvironment(environment) && (!hasAppDir || environment.name === "rsc");
   let warnedInlineNextConfigOverride = false;
   let hasNitroPlugin = false;
+  // The server environments whose chunking the app's own config chose (read
+  // from the config vinext's config hook receives, before other plugins add
+  // theirs). Under Nitro the others are built as one chunk each.
+  let appChosenServerChunking = new Set<string>();
   let nitroHostRuntime: "node" | "worker" = "node";
   // Copies `outputFileTracingIncludes` files Nitro's dependency trace did not
   // write into its server output; set by the Nitro setup hook.
@@ -4396,6 +4421,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               : undefined;
         hasPlainPagesBuildEnvironments = false;
         originalPlainPagesEnvironments = undefined;
+        appChosenServerChunking = new Set(
+          ["rsc", "ssr"].filter(
+            (name) =>
+              buildSetsChunking(config.build) ||
+              buildSetsChunking(config.environments?.[name]?.build),
+          ),
+        );
         buildEmptyOutDir =
           typeof config.build?.emptyOutDir === "boolean" ? config.build.emptyOutDir : undefined;
         isServeCommand = env.command === "serve";
@@ -11772,26 +11804,18 @@ export const loadServerActionClient = ${
       // statically and Nitro still loads each service lazily. Rolldown keeps
       // the inlined dynamic imports lazy (each module runs on its first
       // `import()`), as the split chunks did. An app that chose its own server
-      // chunking keeps it.
+      // chunking in its config keeps it. Chunking another plugin set does not
+      // count: whatever it is, it splits the service again.
       outputOptions(output) {
         const environment = this.environment;
         if (!hasNitroPlugin || environment?.mode !== "build") return;
         if (environment.name !== "rsc" && environment.name !== "ssr") return;
-        const { advancedChunks, codeSplitting, inlineDynamicImports, manualChunks } = output as {
-          advancedChunks?: unknown;
-          codeSplitting?: unknown;
-          inlineDynamicImports?: unknown;
-          manualChunks?: unknown;
-        };
-        if (
-          advancedChunks !== undefined ||
-          codeSplitting !== undefined ||
-          inlineDynamicImports !== undefined ||
-          manualChunks !== undefined
-        ) {
-          return;
+        if (appChosenServerChunking.has(environment.name)) return;
+        const singleChunk = { ...output, codeSplitting: false };
+        for (const option of ["advancedChunks", "inlineDynamicImports", "manualChunks"]) {
+          Reflect.deleteProperty(singleChunk, option);
         }
-        return { ...output, codeSplitting: false };
+        return singleChunk;
       },
       // Ship the routes the prerender phase rendered before this bundle was
       // built (vinext:build-lifecycle-host-prerender) inside Nitro's server

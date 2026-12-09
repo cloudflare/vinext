@@ -9,6 +9,7 @@ import { version as viteVersion } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { getLockfilePath, readLockfile } from "../packages/vinext/src/server/dev-lockfile.js";
 import { supportsNativeCommandLock } from "../packages/vinext/src/utils/vite-version.js";
+import { linkWorkspaceNodeModules } from "./link-workspace-node-modules.js";
 import { sendSignal, spawnNode } from "./signals.js";
 
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
@@ -139,16 +140,16 @@ describe("thin vinext command proxies", () => {
     "preloads legacy dotenv for static config imports during %s",
     async (command) => {
       const root = createRoot();
+      // config-env.ts uses `process.env`, typed by the vinext types
+      // next-env.d.ts loads, so the project needs vinext installed.
+      fs.unlinkSync(path.join(root, "node_modules"));
+      linkWorkspaceNodeModules(root);
       writeProject(root);
       write(root, ".env.staging", "CONFIG_ONLY_VALUE=from-staging\nEXPANDED=$NODE_ENV\n");
       write(
         root,
         "config-env.ts",
-        // The build type checks every file the tsconfig includes, like
-        // `next build`, and TypeScript 7 no longer loads @types/node globals
-        // by default (`types` defaults to []), so `process` is imported.
         `
-import process from "node:process";
 if (process.env.CONFIG_ONLY_VALUE !== "from-staging") {
   throw new Error("missing config-time dotenv: " + process.env.CONFIG_ONLY_VALUE);
 }

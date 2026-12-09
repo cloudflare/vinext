@@ -2470,6 +2470,14 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           ),
         );
       },
+      resolveServerActionReferenceId(actionReferenceId) {
+        return __resolveServerActionRuntimeId(
+          actionReferenceId,
+          __actionIsEdgeRuntime,
+          __serverActionRuntimeMap,
+          import.meta.env.DEV,
+        );
+      },
       validateActionReferences(__argumentActionIds) {
         return __areServerActionsOwnedByRoute(
           __VINEXT_ACTION_OWNERS(),

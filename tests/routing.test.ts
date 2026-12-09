@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vite-plus/test";
+import { beforeAll, describe, it, expect, vi } from "vite-plus/test";
 import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -11,7 +11,7 @@ import {
 } from "../packages/vinext/src/routing/pages-router.js";
 import {
   appRouteGraph,
-  appRouter,
+  appRouter as scanAppRouter,
   computeRootParamNames,
   matchAppRoute,
   invalidateAppRouteCache,
@@ -495,6 +495,24 @@ describe("apiRouter - route discovery", () => {
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-basic/app");
 
+// The app-basic fixture is large (over 2000 files) and never changes during
+// this file, while most tests clear the route cache before scanning, so every
+// test would pay a full scan. Its read-only tests share one; the cache test
+// calls the real appRouter, and other fixtures still scan on every call.
+let appBasicRoutes: ReturnType<typeof scanAppRouter> | undefined;
+function appRouter(...args: Parameters<typeof scanAppRouter>): ReturnType<typeof scanAppRouter> {
+  if (args[0] === APP_FIXTURE_DIR && args.length === 1) {
+    appBasicRoutes ??= scanAppRouter(APP_FIXTURE_DIR);
+    return appBasicRoutes;
+  }
+  return scanAppRouter(...args);
+}
+
+// The shared scan runs once, outside every test's own time budget.
+beforeAll(async () => {
+  await appRouter(APP_FIXTURE_DIR);
+}, 60_000);
+
 describe("appRouter - route discovery", () => {
   it("discovers page routes from the app directory", async () => {
     const routes = await appRouter(APP_FIXTURE_DIR);
@@ -518,13 +536,14 @@ describe("appRouter - route discovery", () => {
     invalidateAppRouteCache();
 
     const graph = await appRouteGraph(APP_FIXTURE_DIR);
-    const routes = await appRouter(APP_FIXTURE_DIR);
+    const routes = await scanAppRouter(APP_FIXTURE_DIR);
     const cachedGraph = await appRouteGraph(APP_FIXTURE_DIR);
 
     expect(routes).toBe(graph.routes);
     expect(cachedGraph).toBe(graph);
     expect(graph.routeManifest.segmentGraph.routes.size).toBeGreaterThan(0);
-  });
+    // A real scan of app-basic, outside the shared one.
+  }, 30_000);
 
   it("rejects page and route handler files at the same app route", async () => {
     // Next.js docs forbid page.js and route.js at the same normalized route:

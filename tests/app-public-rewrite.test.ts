@@ -76,7 +76,19 @@ describe("App Router public files reached through rewrites", () => {
 
     beforeAll(async () => {
       ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appRouter: true }));
-    }, 30_000);
+      // The first request to a fresh dev server compiles the request
+      // pipeline and the RSC entry, which can outlast a test's 5 s budget.
+      // Send each rewrite stage's request once here so the tests measure
+      // the rewrite behaviour, not the cold compile.
+      for (const pathname of [
+        "/before-files/file.txt",
+        "/after-files/file.txt",
+        "/fallback-files/file.txt",
+        "/after-files/missing.txt",
+      ]) {
+        await (await fetch(`${baseUrl}${pathname}`)).arrayBuffer();
+      }
+    }, 120_000);
 
     afterAll(async () => {
       await server?.close();

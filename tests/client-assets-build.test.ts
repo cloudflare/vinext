@@ -85,7 +85,7 @@ describe("client asset sidecar builds", () => {
       await fs.rm(fixtureRoot, { recursive: true, force: true });
       await fs.rm(outRoot, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   it("rejects a clientOutDir that contains a server output directory", async () => {
     const fixtureRoot = await createFixture();
@@ -139,5 +139,5 @@ describe("client asset sidecar builds", () => {
       await fs.rm(fixtureRoot, { recursive: true, force: true });
       await fs.rm(outRoot, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 });

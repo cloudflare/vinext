@@ -5,6 +5,7 @@ import type { Plugin, ResolvedConfig, Rollup } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
 import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
+import { withAppRouteRuntime } from "./app-route-runtime.js";
 import {
   addClientActionReachability,
   buildActionOwnerManifest,
@@ -73,6 +74,11 @@ export function createActionOwnerManifestPlugin(options: {
           canonicalizeModuleId: options.canonicalizeModuleId,
           clientReferenceMetaMap: manager.clientReferenceMetaMap,
           getModuleInfo: (id) => getModuleInfo(this, id),
+          routeModuleIds: (id) => [
+            id,
+            withAppRouteRuntime(id, "edge"),
+            withAppRouteRuntime(id, "nodejs"),
+          ],
           routes: options.getRoutes(),
           serverReferenceMetaMap: manager.serverReferences.metaMap,
           sharedRoots: options.getSharedRoots(),

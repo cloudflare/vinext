@@ -88,6 +88,13 @@ describe("react-dom/server in App Router route handlers (dev)", () => {
     await devServer.listen();
     const addr = devServer.httpServer!.address();
     baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+    // The first request to a fresh dev server compiles the RSC entry and the
+    // route handlers' react-dom/server graph, which can outlast a test's 5 s
+    // budget. Call the handlers once here so the tests measure the rendering,
+    // not the cold compile.
+    for (const pathname of ["/api/email", "/api/welcome"]) {
+      await (await fetch(`${baseUrl}${pathname}`)).arrayBuffer();
+    }
   }, 120000);
 
   afterAll(async () => {

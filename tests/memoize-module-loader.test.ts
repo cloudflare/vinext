@@ -34,4 +34,26 @@ describe("memoizeModuleLoader", () => {
     await expect(memoized()).resolves.toEqual({ value: 42 });
     expect(load).toHaveBeenCalledTimes(2);
   });
+
+  // On Workers the memoized import outlives the request that started it. If
+  // that request is canceled, workerd drops the import's continuations and
+  // every later request awaiting it hangs, so the load must go through the
+  // server's isolate-sharing helper, which keeps the starting request alive.
+  it("shares the load through the server's isolate helper once", async () => {
+    const key = Symbol.for("vinext.shareIsolatePromise");
+    const globals = globalThis as { [key]?: <T>(promise: Promise<T>) => Promise<T> };
+    const previous = globals[key];
+    const share = vi.fn(<T>(promise: Promise<T>) => promise.then((value) => value));
+    globals[key] = share;
+    try {
+      const memoized = memoizeModuleLoader(async () => ({ value: 42 }));
+      const first = memoized();
+      expect(memoized()).toBe(first);
+      await expect(first).resolves.toEqual({ value: 42 });
+      expect(share).toHaveBeenCalledTimes(1);
+    } finally {
+      if (previous) globals[key] = previous;
+      else delete globals[key];
+    }
+  });
 });

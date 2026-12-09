@@ -113,6 +113,13 @@ describe("forwarded middleware context (App-only dev)", () => {
       appRouter: true,
       prependPlugins: [earlyDispatchPlugin],
     }));
+    // The first request to a fresh dev server compiles the middleware, the
+    // RSC entry and the page graph, which can outlast a test's 5 s budget.
+    // Send a plain request to the guarded path and the page once here so the
+    // tests measure the middleware behaviour, not the cold compile.
+    for (const pathname of ["/secret", "/"]) {
+      await (await fetch(`${baseUrl}${pathname}`)).arrayBuffer();
+    }
   }, 120_000);
 
   afterAll(async () => {

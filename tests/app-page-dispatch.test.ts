@@ -13792,8 +13792,11 @@ describe("query-free App page ISR entries", () => {
 
     const miss = await dispatchQuery(`?canary=${canary}`, overrides);
 
-    // A query-bearing RSC miss keeps its cache state provisional.
-    expect(miss.response.headers.get("x-vinext-cache")).toBeNull();
+    // The miss waits for its entry, which leaves the query out, so its MISS
+    // is final whatever the query: Next.js 16.4.6 sets `x-nextjs-cache: MISS`
+    // on an SSG page's stored miss (build/templates/app-page-runtime.ts:
+    // 2039-2059), and App Router's cache key is the pathname (719-739).
+    expect(miss.response.headers.get("x-vinext-cache")).toBe("MISS");
     expect(miss.body).toContain("ClientPageRoot");
     expect(miss.body).not.toContain(canary);
     // The stand-in SSR doesn't render the client page, so the miss stores a

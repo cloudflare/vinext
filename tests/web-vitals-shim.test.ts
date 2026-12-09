@@ -8,9 +8,23 @@ import { describe, expect, it, vi } from "vite-plus/test";
 const subscriptions = vi.hoisted(() => [] as { name: string; opts: unknown }[]);
 
 // `web-vitals` is a dependency of packages/vinext only: a bare specifier does
-// not resolve from tests/, so the mock would never match the module the shim
-// imports. Mock it by the path the shim resolves it from.
-vi.mock("../packages/vinext/node_modules/web-vitals", () => {
+// not resolve from tests/, and a path to the package directory resolves
+// through its `main` (the UMD build), so neither matches the module the shim
+// imports. Mock the file the shim's `import` resolves to: the package's
+// `exports["."].default`, through the pnpm symlink, as Vite resolves it.
+const webVitalsEntry = await vi.hoisted(async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const packageDir = fs.realpathSync(
+    path.resolve(import.meta.dirname, "../packages/vinext/node_modules/web-vitals"),
+  );
+  const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")) as {
+    exports: { ".": { default: string } };
+  };
+  return path.join(packageDir, manifest.exports["."].default);
+});
+
+vi.mock(webVitalsEntry, () => {
   const subscribe = (name: string) => (callback: unknown, opts?: unknown) => {
     subscriptions.push({ name, opts });
     void callback;

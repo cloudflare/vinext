@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBuilder } from "vite";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/lifecycle.js";
+import { linkWorkspaceNodeModules } from "./link-workspace-node-modules.js";
 import { packageBin } from "./package-bin.js";
 
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
@@ -29,11 +30,8 @@ function createHybridProject(configFile = "vite.config.ts"): string {
     fs.mkdtempSync(path.join(os.tmpdir(), "vinext-vite-command-contract-")),
   );
   temporaryProjects.push(root);
-  fs.symlinkSync(
-    path.resolve(import.meta.dirname, "../node_modules"),
-    path.join(root, "node_modules"),
-    "junction",
-  );
+  // The pages use `process.env`, typed by the vinext types next-env.d.ts loads.
+  linkWorkspaceNodeModules(root);
   write(root, "package.json", '{"type":"module"}\n');
   write(
     root,
