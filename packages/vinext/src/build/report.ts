@@ -130,7 +130,7 @@ function declarationHasBindingName(declaration: Statement | null, name: string):
 
   if (declaration.type !== "VariableDeclaration") return false;
 
-  return declaration.declarations.some((declaration) => bindingName(declaration.id, name));
+  return declaration.declarations.some((declaration) => bindingName(declaration.id) === name);
 }
 
 /**
@@ -432,11 +432,13 @@ function extractNumberFromConstInitializer(initializer: Expression | null): numb
 
 /**
  * Extracts the `revalidate` value from inside a `getStaticProps` return object.
- * Looks for: `return { revalidate: <number> }` or `return { revalidate: false }`.
- * `false` means "never revalidate" (fully static).
+ * Looks for:  revalidate: <number>  or  revalidate: false  or  revalidate: Infinity
+ *
  * Returns:
- *   number   — the revalidation interval in seconds
+ *   number   — a positive revalidation interval (enables ISR)
+ *   0        — treat as SSR (revalidate every request)
  *   false    — fully static (no revalidation)
+ *   Infinity — fully static (treated same as false by Next.js)
  *   null     — no `revalidate` key found (fully static)
  */
 export function extractGetStaticPropsRevalidate(code: string): number | false | null {
@@ -685,7 +687,7 @@ export function classifyPagesRoute(filePath: string): {
       return { type: "ssr" };
     }
     // Positive number → ISR
-    return { hasStaticProps: true, type: "isr", revalidate: revalidate };
+    return { hasStaticProps: true, type: "isr", revalidate };
   }
 
   return { type: "static" };
