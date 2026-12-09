@@ -15,7 +15,6 @@
  */
 import { fork, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "pathslash";
 import { fileURLToPath } from "node:url";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
@@ -35,22 +34,6 @@ export function prerenderPoolAvailable(): boolean {
   return fs.existsSync(WORKER_ENTRY);
 }
 
-/** Hard cap on render processes. Beyond this the main thread (which collects
- * HTML and writes files) becomes the bottleneck, so more workers don't help. */
-const MAX_POOL_SIZE = 8;
-/** Don't fork a dedicated process unless a worker gets at least this many
- * routes — below this the fork + bundle-import startup cost outweighs the
- * parallel-render saving (measured: a 2-worker pool only reliably beats the
- * single server from ~50 routes/worker up). */
-const MIN_ROUTES_PER_WORKER = 48;
-/** Rough memory budget reserved for the main build process plus its in-process
- * prerender server. */
-const APPROX_MAIN_PROCESS_BYTES = 768 * 1024 * 1024;
-/** Rough memory budget per worker (a worker loads the whole server bundle).
- * Used with total system memory as a coarse upper bound on constrained machines
- * so K render processes don't OOM. Deliberately under-forks rather than risking
- * OOM; measured mid-size apps are usually lower (~260-380 MB/worker). */
-const APPROX_BYTES_PER_WORKER = 768 * 1024 * 1024;
 /** Per-worker readiness timeout. */
 const WORKER_READY_TIMEOUT_MS = 60_000;
 /** Best-effort close timeout so build cleanup is not blocked forever by a wedged child. */
@@ -138,29 +121,6 @@ export async function startPrerenderProdServer(
     recordRenderError() {},
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
-}
-
-/**
- * Choose how many render processes to fork for `routeCount` routes.
- *
- * Returns 1 to mean "don't fork — render in-process as before" (small apps,
- * single/dual-core, low memory, or an explicit `--prerender-concurrency 1`).
- * `maxOverride` comes from `--prerender-concurrency`, which caps both the
- * number of in-flight route fetches and the worker count (the default is capped
- * at `min(cores, 8)`).
- */
-export function resolvePrerenderPoolSize(routeCount: number, maxOverride?: number): number {
-  const cores = Math.max(1, os.availableParallelism());
-  // Leave one core for the main thread (fetch + file writes) and OS.
-  const byCores = Math.max(1, Math.min(cores - 1, MAX_POOL_SIZE));
-  // Cap by total memory, reserving room for the main process/in-process server
-  // first. This is still a coarse upper bound (not live free memory), so worker
-  // OOMs remain fatal via assertHealthy().
-  const memoryForWorkers = Math.max(0, os.totalmem() - APPROX_MAIN_PROCESS_BYTES);
-  const byMemory = Math.max(1, Math.floor(memoryForWorkers / APPROX_BYTES_PER_WORKER));
-  const cap = maxOverride && maxOverride > 0 ? Math.min(maxOverride, byCores) : byCores;
-  const byRoutes = Math.floor(routeCount / MIN_ROUTES_PER_WORKER);
-  return Math.max(1, Math.min(cap, byMemory, byRoutes));
 }
 
 function getErrorCauseCode(err: unknown): string | undefined {

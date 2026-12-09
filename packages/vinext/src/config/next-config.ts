@@ -25,6 +25,11 @@ import { loadTsconfigResolutionForRoot } from "./tsconfig-paths.js";
 import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loader.js";
 import { isGeneratedNextConfigCjsLoader } from "../utils/project.js";
 import { resolveInstalledPackage } from "../utils/installed-package.js";
+import {
+  DEFAULT_STATIC_GENERATION_CONFIG,
+  readStaticGenerationConfig,
+  type StaticGenerationConfig,
+} from "../build/static-generation-schedule.js";
 export const VINEXT_NEXT_CONFIG_PLUGIN_PROPERTY = "__vinextNextConfig";
 
 type ResolveFilename = (
@@ -644,6 +649,16 @@ export type NextConfig = {
      * module and the chunks it preloads.
      */
     sri?: { algorithm?: SriAlgorithm };
+    /** Static generation workers (Next.js defaults to cores - 1). */
+    cpus?: number;
+    /** One static generation worker per free GB of memory, at least 4. */
+    memoryBasedWorkersCount?: boolean;
+    /** Attempts per route during static generation (default 1). */
+    staticGenerationRetryCount?: number;
+    /** Routes each static generation worker renders at once (default 8). */
+    staticGenerationMaxConcurrency?: number;
+    /** Minimum routes given to each static generation worker (default 25). */
+    staticGenerationMinPagesPerWorker?: number;
     [key: string]: unknown;
   };
   /**
@@ -930,6 +945,11 @@ export type ResolvedNextConfig = {
   outputFileTracingExcludes: Record<string, string[]>;
   /** Enable sourcemaps for prerender error stack traces. Defaults to true. */
   enablePrerenderSourceMaps: boolean;
+  /**
+   * How the prerender phase schedules routes: `experimental.cpus`,
+   * `memoryBasedWorkersCount` and the `staticGeneration*` keys.
+   */
+  staticGeneration: StaticGenerationConfig;
   /**
    * Enable App Shell prefetching (from experimental.appShells).
    * Plumbing-only in vinext — the flag is accepted and forwarded to the client
@@ -2709,6 +2729,7 @@ export async function resolveNextConfig(
       cacheHandler: undefined,
       cacheMaxMemorySize: undefined,
       enablePrerenderSourceMaps: true,
+      staticGeneration: { ...DEFAULT_STATIC_GENERATION_CONFIG },
       appShells: false,
       prepareNavigation: false,
       hashSalt: process.env.NEXT_HASH_SALT ?? "",
@@ -3301,6 +3322,7 @@ export async function resolveNextConfig(
     cacheHandler,
     cacheMaxMemorySize,
     enablePrerenderSourceMaps: config.enablePrerenderSourceMaps ?? true,
+    staticGeneration: readStaticGenerationConfig(experimental),
     appShells,
     prepareNavigation: experimental?.prepareNavigation === true,
     hashSalt,

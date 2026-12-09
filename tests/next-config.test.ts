@@ -3380,6 +3380,13 @@ describe("detectNextIntlConfig", () => {
       cacheMaxMemorySize: undefined,
       hashSalt: "",
       enablePrerenderSourceMaps: true,
+      staticGeneration: {
+        cpus: undefined,
+        memoryBasedWorkersCount: false,
+        maxConcurrency: 8,
+        minPagesPerWorker: 25,
+        retryCount: 1,
+      },
       appShells: false,
       expireTime: 31_536_000,
       reactMaxHeadersLength: 6000,

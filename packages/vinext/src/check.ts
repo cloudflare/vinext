@@ -430,6 +430,26 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     detail:
       "App Router production HTML inlines stylesheet links as <style> in <head>; next/font CSS is merged into the first inline style",
   },
+  "experimental.cpus": {
+    status: "supported",
+    detail: "number of prerender render servers",
+  },
+  "experimental.memoryBasedWorkersCount": {
+    status: "supported",
+    detail: "prerender render servers sized by free memory",
+  },
+  "experimental.staticGenerationMaxConcurrency": {
+    status: "supported",
+    detail: "routes each prerender render server renders at once",
+  },
+  "experimental.staticGenerationMinPagesPerWorker": {
+    status: "supported",
+    detail: "minimum routes per prerender render server",
+  },
+  "experimental.staticGenerationRetryCount": {
+    status: "supported",
+    detail: "attempts per prerendered route, with Next.js's backoff",
+  },
   "experimental.varyParams": {
     status: "partial",
     detail: "config recognized; vinext does not implement root-param-aware cache keying",

@@ -2,47 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  resolvePrerenderPoolSize,
-  startPrerenderServerPool,
-} from "../packages/vinext/src/build/prerender-server-pool.js";
+import { startPrerenderServerPool } from "../packages/vinext/src/build/prerender-server-pool.js";
 
-describe("prerender server pool sizing", () => {
+// Pool sizing (worker count, renders in flight, retries) is covered in
+// tests/static-generation-schedule.test.ts.
+describe("prerender server pool", () => {
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  function mockMachine(cores: number, totalmem: number): void {
-    vi.spyOn(os, "availableParallelism").mockReturnValue(cores);
-    vi.spyOn(os, "totalmem").mockReturnValue(totalmem);
-  }
-
-  it("keeps small prerenders in the in-process server", () => {
-    mockMachine(16, 64 * 1024 * 1024 * 1024);
-
-    expect(resolvePrerenderPoolSize(47)).toBe(1);
-  });
-
-  it("caps by routes, cores, memory, and the explicit worker override", () => {
-    mockMachine(16, 64 * 1024 * 1024 * 1024);
-
-    expect(resolvePrerenderPoolSize(96, 2)).toBe(2);
-    expect(resolvePrerenderPoolSize(384)).toBe(8);
-
-    mockMachine(4, 64 * 1024 * 1024 * 1024);
-    expect(resolvePrerenderPoolSize(384)).toBe(3);
-
-    mockMachine(16, 2 * 1024 * 1024 * 1024);
-    expect(resolvePrerenderPoolSize(384)).toBe(1);
-
-    mockMachine(16, 2.5 * 1024 * 1024 * 1024);
-    expect(resolvePrerenderPoolSize(384)).toBe(2);
-  });
-
-  it("treats an explicit concurrency of 1 as opting out of the process pool", () => {
-    mockMachine(16, 64 * 1024 * 1024 * 1024);
-
-    expect(resolvePrerenderPoolSize(384, 1)).toBe(1);
   });
 
   function writeWorkerEntry(source: string): { dir: string; entry: string } {

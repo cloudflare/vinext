@@ -19,7 +19,6 @@
 import path from "pathslash";
 import fs from "node:fs";
 import { escapePathDelimiters } from "../utils/escape-path-delimiters.js";
-import os from "node:os";
 import type { Route } from "../routing/pages-router.js";
 import { appRouteLayoutStaticParamsGroups, type AppRoute } from "../routing/app-router.js";
 import type { ResolvedNextConfig } from "../config/next-config.js";
@@ -104,12 +103,16 @@ import {
 } from "../server/prerender-route-params.js";
 import {
   prerenderPoolAvailable,
-  resolvePrerenderPoolSize,
   startPrerenderProdServer,
   startPrerenderServerPool,
   type PrerenderProdServer,
   type PrerenderServerPool,
 } from "./prerender-server-pool.js";
+import {
+  createStaticGenerationRetry,
+  resolvePrerenderConcurrency,
+  resolvePrerenderPoolSize,
+} from "./static-generation-schedule.js";
 import { readPrerenderSecret } from "./server-manifest.js";
 import { parsePagesBuildInfo, type PagesBuildInfo } from "../server/pages-build-info.js";
 import { assertPagesBuildInfoValid, SERVER_PROPS_EXPORT_ERROR } from "./pages-build-validation.js";
@@ -440,8 +443,9 @@ type PrerenderOptions = {
   /** Resolved next.config.js. */
   config: ResolvedNextConfig;
   /**
-   * Maximum number of routes rendered in parallel.
-   * Defaults to `os.availableParallelism()` capped at 8.
+   * Maximum number of routes rendered in parallel, in total.
+   * Defaults to Next.js's schedule: each render server renders
+   * `experimental.staticGenerationMaxConcurrency` routes at once.
    */
   concurrency?: number;
   /**
@@ -543,8 +547,6 @@ type PrerenderAppOptionsInternal = PrerenderAppOptions & {
 };
 
 // ─── Concurrency helpers ──────────────────────────────────────────────────────
-
-const DEFAULT_CONCURRENCY = Math.min(os.availableParallelism(), 8);
 
 const RSC_LEGACY_CHUNK_SCRIPT_PREFIX = "self.__VINEXT_RSC_CHUNKS__=self.__VINEXT_RSC_CHUNKS__||[];";
 const RSC_LEGACY_DONE_SCRIPT = "self.__VINEXT_RSC_DONE__=true";
@@ -1152,7 +1154,6 @@ export async function prerenderPages({
 }: PrerenderPagesOptionsInternal): Promise<PrerenderResult> {
   const pagesBundlePath = options.pagesBundlePath;
   const manifestDir = options.manifestDir ?? outDir;
-  const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
   const onProgress = options.onProgress;
   const skipManifest = options.skipManifest ?? false;
   const fileMatcher = createValidFileMatcher(config.pageExtensions);
@@ -1556,7 +1557,11 @@ export async function prerenderPages({
     // doing the per-route fetch + file write; the forked servers do the
     // CPU-bound rendering on their own cores.
     if (!options._prodServer && pagesBundlePath && prerenderPoolAvailable()) {
-      const poolSize = resolvePrerenderPoolSize(pagesToRender.length, concurrency);
+      const poolSize = resolvePrerenderPoolSize(
+        pagesToRender.length,
+        config.staticGeneration,
+        options.concurrency,
+      );
       if (poolSize > 1) {
         const poolOutDir = path.dirname(path.dirname(pagesBundlePath));
         renderPool = await startOptionalPrerenderServerPool(
@@ -1571,11 +1576,27 @@ export async function prerenderPages({
     }
 
     // ── Render each page ──────────────────────────────────────────────────
+    // Each render server takes `staticGenerationMaxConcurrency` routes at a
+    // time, as a Next.js static worker does (export/worker.ts), and a failed
+    // route is attempted `staticGenerationRetryCount` times.
     let completed = 0;
+    const retryPageRoute = createStaticGenerationRetry<PageToRender, PrerenderRouteResult>({
+      maxAttempts: config.staticGeneration.retryCount,
+      label: ({ route, urlPath }) =>
+        route.pattern !== urlPath ? `${route.pattern}: ${urlPath}` : urlPath,
+      onResult: ({ urlPath }, result) => {
+        onProgress?.({
+          completed: ++completed,
+          total: pagesToRender.length,
+          route: urlPath,
+          status: result.status,
+        });
+      },
+    });
     const pageResults = await runWithConcurrency(
       pagesToRender,
-      concurrency,
-      async ({ route, urlPath, revalidate, hasStaticProps, locale }) => {
+      resolvePrerenderConcurrency(renderPorts.length, config.staticGeneration, options.concurrency),
+      retryPageRoute(async ({ route, urlPath, revalidate, hasStaticProps, locale }) => {
         let result: PrerenderRouteResult;
         // Next.js's export worker times each page from before its render to
         // after its files are written (export/worker.ts, `Date.now() - start`).
@@ -1595,12 +1616,6 @@ export async function prerenderPages({
               status: "skipped",
               reason: "dynamic",
             };
-            onProgress?.({
-              completed: ++completed,
-              total: pagesToRender.length,
-              route: urlPath,
-              status: skipped.status,
-            });
             return skipped;
           }
           if (response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER) === "1") {
@@ -1709,14 +1724,8 @@ export async function prerenderPages({
             ...(e instanceof PrerenderRenderError ? { fatal: true as const } : {}),
           };
         }
-        onProgress?.({
-          completed: ++completed,
-          total: pagesToRender.length,
-          route: urlPath,
-          status: result.status,
-        });
         return result;
-      },
+      }),
     );
     results.push(...pageResults);
 
@@ -1868,7 +1877,6 @@ export async function prerenderApp({
   ...options
 }: PrerenderAppOptionsInternal): Promise<PrerenderAppResult> {
   const manifestDir = options.manifestDir ?? outDir;
-  const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
   const onProgress = options.onProgress;
   const skipManifest = options.skipManifest ?? false;
   const results: PrerenderRouteResult[] = [];
@@ -3417,7 +3425,11 @@ export async function prerenderApp({
     // collecting HTML/RSC and writing files; the forked servers render on
     // their own cores.
     if (!options._prodServer && prerenderPoolAvailable()) {
-      const poolSize = resolvePrerenderPoolSize(urlsToRender.length, concurrency);
+      const poolSize = resolvePrerenderPoolSize(
+        urlsToRender.length,
+        config.staticGeneration,
+        options.concurrency,
+      );
       if (poolSize > 1) {
         renderPool = await startOptionalPrerenderServerPool(
           buildOutDir,
@@ -3430,17 +3442,28 @@ export async function prerenderApp({
       }
     }
 
+    // Each render server takes `staticGenerationMaxConcurrency` routes at a
+    // time, as a Next.js static worker does (export/worker.ts), and a failed
+    // route is attempted `staticGenerationRetryCount` times.
     let completedApp = 0;
-    const appResults = await runWithConcurrency(urlsToRender, concurrency, async (urlToRender) => {
-      const result = await renderUrl(urlToRender);
-      onProgress?.({
-        completed: ++completedApp,
-        total: urlsToRender.length,
-        route: urlToRender.urlPath,
-        status: result.status,
-      });
-      return result;
+    const retryAppRoute = createStaticGenerationRetry<UrlToRender, PrerenderRouteResult>({
+      maxAttempts: config.staticGeneration.retryCount,
+      label: ({ routePattern, urlPath }) =>
+        routePattern !== urlPath ? `${routePattern}: ${urlPath}` : urlPath,
+      onResult: ({ urlPath }, result) => {
+        onProgress?.({
+          completed: ++completedApp,
+          total: urlsToRender.length,
+          route: urlPath,
+          status: result.status,
+        });
+      },
     });
+    const appResults = await runWithConcurrency(
+      urlsToRender,
+      resolvePrerenderConcurrency(renderPorts.length, config.staticGeneration, options.concurrency),
+      retryAppRoute(renderUrl),
+    );
     results.push(...appResults);
 
     // Fail loudly if a render worker crashed mid-build (otherwise its routes
