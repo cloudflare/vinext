@@ -1627,7 +1627,13 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             // render, but its raw value stays in the stage's request headers
             // and RSC URL hash, so it would only split their shared entries.
             ((props.kind === "app-metadata" || props.kind === "app-not-found") &&
-              hasRawInterceptionContext)
+              hasRawInterceptionContext) ||
+            // An unmatched route's 404 has no route to admit, so without a
+            // next.config policy or a Pages `fallback: false` owner it always
+            // leaves with no-store and a shared lookup could only miss.
+            (props.kind === "app-not-found" &&
+              responseStagePolicy === null &&
+              props.noFallbackOwner === undefined)
               ? "bypass"
               : canUseSharedWorkerResponseStage
                 ? "shared"

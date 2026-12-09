@@ -3637,6 +3637,8 @@ describe("createAppRscHandler", () => {
       { kind: "hybrid-pages", noFallbackRoutes: [] },
       { kind: "app-not-found", noFallbackOwner: "/closed/:id" },
     ]);
+    // The rejecting page owns this 404, so cacheability can admit it.
+    expect(dispatchResponseStage.mock.calls[1]?.[2]).toEqual({ cache: "shared" });
     expect(notFoundOwners).toEqual([{ kind: "pages-page", pattern: "/closed/:id" }]);
   });
 
@@ -5003,6 +5005,75 @@ describe("createAppRscHandler", () => {
 
     expect(response.status).toBe(200);
     expect(dispatchMatchedPage).toHaveBeenCalledOnce();
+  });
+
+  // An unmatched route's 404 has no route to admit and leaves with no-store,
+  // as in Next.js, so a shared lookup before it renders could only miss.
+  it.each(["/docs/does-not-exist", "/docs/.env", "/docs/.git/config", "/docs/wp-admin/setup.php"])(
+    "renders an unmatched route's 404 without a shared lookup (%s)",
+    async (pathname) => {
+      const handler = createHandler({
+        configHeaders: [
+          {
+            source: "/about",
+            headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+          },
+        ],
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        renderNotFound: async () => new Response("not found page", { status: 404 }),
+      });
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        (stageRequest, props, stageOptions) =>
+          handler.handleResponseStage(stageRequest, null, props, stageOptions),
+      );
+
+      const response = await handler(
+        new Request(`https://example.test${pathname}`),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(dispatchResponseStage).toHaveBeenCalledOnce();
+      const [, props, stageOptions] = dispatchResponseStage.mock.calls[0]!;
+      expect(props).toMatchObject({ kind: "app-not-found" });
+      expect(props.cacheability.policyHeaders).toBeNull();
+      expect(stageOptions).toEqual({ cache: "bypass" });
+    },
+  );
+
+  // A next.config policy can store a response vinext never stores itself, so
+  // the not-found render it matches keeps its shared lookup.
+  it("keeps an unmatched route's 404 shared when next.config supplies a cache policy", async () => {
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+      Promise.resolve(new Response("configured not found", { status: 404 })),
+    );
+    const handler = createHandler({
+      configHeaders: [
+        {
+          source: "/:path*",
+          headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+        },
+      ],
+      matchRequestRoute: () => null,
+      matchRoute: () => null,
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/missing"),
+      null,
+      false,
+      dispatchResponseStage,
+    );
+
+    expect(response.status).toBe(404);
+    const [, props, stageOptions] = dispatchResponseStage.mock.calls[0]!;
+    expect(props).toMatchObject({ kind: "app-not-found" });
+    expect(props.cacheability.policyHeaders).toEqual([["Cache-Control", "public, s-maxage=60"]]);
+    expect(stageOptions).toEqual({ cache: "shared" });
   });
 
   it("renders staged App not-found responses without rerunning middleware", async () => {
