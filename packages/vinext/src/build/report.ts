@@ -386,8 +386,7 @@ function isStaticMatcherConditions(value: unknown): value is Array<Record<string
   if (!Array.isArray(value)) return false;
   return value.every((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-    const record = item as Record<string, unknown>;
-    return Object.values(record).every((entry) => typeof entry === "string");
+    return Object.values(item).every((entry) => typeof entry === "string");
   });
 }
 
@@ -536,6 +535,7 @@ function findFunctionLikeVariable(
       return initializer;
     }
   }
+
   return null;
 }
 
@@ -550,6 +550,7 @@ function extractWrappedGetStaticPropsRevalidate(code: string): number | false | 
       return extractFunctionRevalidate(node);
     }
   }
+
   return null;
 }
 
@@ -558,6 +559,7 @@ function extractFunctionRevalidate(fn: FunctionLike): number | false | null {
     const expression = unwrapStaticExpression(fn.body);
     return expression.type === "ObjectExpression" ? extractObjectRevalidate(expression) : null;
   }
+
   if (!fn.body || fn.body.type !== "BlockStatement") return null;
   return extractBlockRevalidate(fn.body);
 }
