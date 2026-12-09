@@ -15,6 +15,14 @@ export function adapterSharedCacheIdentity(): "host-free" | "query-free" | null 
   return adapter.responseStageCacheIdentity ?? null;
 }
 
+/**
+ * Whether the configured adapter also partitions shared entries by the request
+ * headers a response's Vary names, beyond the dispatch's cache identity.
+ */
+export function adapterPartitionsByResponseVary(): boolean {
+  return getCdnCacheAdapter().responseVary === "verbatim";
+}
+
 /** Whether the configured adapter keys shared dispatches by a core cache identity. */
 export function adapterUsesSharedCacheIdentity(): boolean {
   return adapterSharedCacheIdentity() !== null;

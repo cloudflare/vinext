@@ -12,7 +12,14 @@ import {
   setHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
+import { hasPostConfigLinkHeaders } from "../packages/vinext/src/server/app-response-header-provenance.js";
 import { isKnownDynamicAppRoute } from "../packages/vinext/src/server/app-route-handler-runtime.js";
+import {
+  isKnownSharedUncacheableAppRoute,
+  MAX_SHARED_UNCACHEABLE_KEY_LENGTH,
+  recordAppRouteSharedCacheability,
+  SHARED_UNCACHEABLE_TTL_MS,
+} from "../packages/vinext/src/server/app-route-handler-shared-cacheability.js";
 import {
   executeAppRouteHandler,
   runAppRouteHandler,
@@ -1917,5 +1924,396 @@ describe("app route handler execution helpers", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+});
+
+describe("app route handler shared cacheability record", () => {
+  async function execute(options: {
+    bypassSharedCache?: boolean;
+    cacheControl?: string;
+    dynamic?: "auto" | "force-dynamic";
+    method?: string;
+    pathname?: string;
+    readsRequest: boolean;
+    routePattern: string;
+    /** The key the response stage passes; `null` for none, as for a regeneration. */
+    sharedCacheabilityKey?: string | null;
+    /** Whether the dispatch's shared lookup missed (default) or it was bypassed. */
+    lookedUp?: boolean;
+    sharedStageBypassedByRecord?: boolean;
+    status?: number;
+    special?: "notFound" | "permanentRedirect" | "throws";
+    middlewareContext?: { headers: Headers | null; status: number | null };
+    link?: string;
+    runtime?: "edge";
+  }): Promise<Response> {
+    const dynamicUsage = createDynamicUsageState();
+    const pathname = options.pathname ?? options.routePattern;
+    return executeAppRouteHandler({
+      buildPageCacheTags() {
+        return [];
+      },
+      bypassSharedCache: options.bypassSharedCache,
+      cleanPathname: pathname,
+      clearRequestContext() {},
+      consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
+      executionContext: null,
+      getAndClearPendingCookies() {
+        return [];
+      },
+      getCollectedFetchTags() {
+        return [];
+      },
+      getDraftModeCookieHeader() {
+        return null;
+      },
+      handler: { dynamic: options.dynamic ?? "auto", runtime: options.runtime },
+      handlerFn() {
+        // What `cookies()` or `headers()` report when a handler reads them.
+        if (options.readsRequest) dynamicUsage.markDynamicUsage();
+        if (options.special === "permanentRedirect") {
+          throw { digest: "NEXT_REDIRECT;replace;%2Ftarget;308" };
+        }
+        if (options.special === "notFound") throw { digest: "NEXT_NOT_FOUND" };
+        if (options.special === "throws") throw new Error("handler failed");
+        const headers = new Headers();
+        if (options.cacheControl) headers.set("Cache-Control", options.cacheControl);
+        if (options.link) headers.set("Link", options.link);
+        return new Response("body", {
+          headers,
+          status: options.status ?? 200,
+        });
+      },
+      isAutoHead: false,
+      isProduction: true,
+      isrRouteKey(pathname) {
+        return pathname;
+      },
+      async isrSet() {},
+      markDynamicUsage: dynamicUsage.markDynamicUsage,
+      method: options.method ?? "GET",
+      middlewareContext: options.middlewareContext ?? { headers: null, status: null },
+      params: {},
+      reportRequestError() {},
+      request: new Request(`https://example.com${pathname}`, {
+        method: options.method ?? "GET",
+      }),
+      revalidateSeconds: null,
+      routePattern: options.routePattern,
+      setHeadersAccessPhase() {
+        return "render";
+      },
+      sharedCacheability:
+        options.sharedCacheabilityKey === null
+          ? undefined
+          : {
+              key: options.sharedCacheabilityKey ?? keyFor(options.method ?? "GET", pathname),
+              lookedUp: options.lookedUp ?? true,
+              bypassedByRecord: options.sharedStageBypassedByRecord === true,
+            },
+    });
+  }
+  const dispatchOf = (key: string, lookedUp = true) => ({
+    key,
+    lookedUp,
+    bypassedByRecord: false,
+  });
+  // The response stage keys a dispatch by its shared identity; any string
+  // stands in for it here.
+  const keyFor = (method: string, pathname: string) => `${method} ${pathname}`;
+
+  // Only vinext's own never-cache answer marks a dispatch. A handler's own
+  // policy, even `private` or `no-store`, can still be stored: its
+  // `Cache-Control` is the browser's, and a provider header or the route's
+  // revalidate config may admit the response.
+  it.each([
+    {
+      name: "reads the request and sets no policy",
+      readsRequest: true,
+      cacheControl: undefined,
+      sharedUncacheable: true,
+    },
+    {
+      name: "is force-dynamic and sets no policy",
+      dynamic: "force-dynamic" as const,
+      readsRequest: false,
+      cacheControl: undefined,
+      sharedUncacheable: true,
+    },
+    {
+      name: "reads the request and sets a public policy",
+      readsRequest: true,
+      cacheControl: "public, s-maxage=60",
+      sharedUncacheable: false,
+    },
+    {
+      name: "reads the request and sets a private policy",
+      readsRequest: true,
+      cacheControl: "private, max-age=60",
+      sharedUncacheable: false,
+    },
+    {
+      name: "sets a private policy without reading the request",
+      readsRequest: false,
+      cacheControl: "private, max-age=60",
+      sharedUncacheable: false,
+    },
+    {
+      name: "sets a no-store policy without reading the request",
+      readsRequest: false,
+      cacheControl: "no-store",
+      sharedUncacheable: false,
+    },
+    {
+      name: "neither reads the request nor sets a policy",
+      readsRequest: false,
+      cacheControl: undefined,
+      sharedUncacheable: false,
+    },
+  ])(
+    "records a GET handler that $name",
+    async ({ name, dynamic, readsRequest, cacheControl, sharedUncacheable }) => {
+      const routePattern = `/api/shared-record/${name.replaceAll(" ", "-")}`;
+      await execute({ cacheControl, dynamic, readsRequest, routePattern });
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
+      // A bypassed execution of the same answer leaves the record as it was.
+      await execute({
+        bypassSharedCache: true,
+        cacheControl,
+        dynamic,
+        lookedUp: false,
+        readsRequest,
+        routePattern,
+      });
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
+      recordAppRouteSharedCacheability(dispatchOf(keyFor("GET", routePattern)), true);
+    },
+  );
+
+  it("sends a handler back after a response a shared cache could keep", async () => {
+    const routePattern = "/api/shared-record/request-dependent-policy";
+    const response = await execute({ readsRequest: true, routePattern });
+    expect(response.headers.get("cache-control")).toMatch(/no-store/);
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
+    // Its policy depends on the request: this time it allows a shared cache.
+    await execute({ cacheControl: "public, s-maxage=60", readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+  });
+
+  it("records nothing without a key, as for a regeneration of a stored entry", async () => {
+    // A store discards a non-cacheable regeneration and keeps serving the
+    // entry it holds, so the regeneration never sends requests around it.
+    const routePattern = "/api/shared-record/regeneration";
+    await execute({ readsRequest: true, routePattern, sharedCacheabilityKey: null });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+    await execute({
+      readsRequest: true,
+      routePattern,
+      sharedCacheabilityKey: null,
+      special: "permanentRedirect",
+    });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+  });
+
+  it("records only GET and HEAD responses", async () => {
+    const routePattern = "/api/shared-record/post";
+    await execute({ method: "POST", readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("POST", routePattern))).toBe(false);
+  });
+
+  it.each(["permanentRedirect", "notFound"] as const)(
+    "records a %s response and keeps a request-dependent one private",
+    async (special) => {
+      const routePattern = `/api/shared-record/special-${special}`;
+      // A normal response that read the request marks the route, so the
+      // request stage sends the next request around the shared stage.
+      await execute({ readsRequest: true, routePattern });
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
+
+      // That request reads the request again and answers specially. No
+      // shared stage admission runs for it, so it must say no-store itself.
+      const dynamicSpecial = await execute({ readsRequest: true, routePattern, special });
+      expect(dynamicSpecial.status).toBe(special === "notFound" ? 404 : 308);
+      expect(dynamicSpecial.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
+
+      // A special response that read nothing clears the record, and keeps
+      // its headers as they were.
+      const staticSpecial = await execute({ readsRequest: false, routePattern, special });
+      expect(staticSpecial.headers.get("cache-control")).toBeNull();
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+    },
+  );
+
+  it.each([
+    { name: "a 404", status: 404, special: undefined },
+    { name: "a 200", status: 200, special: undefined },
+    { name: "a permanentRedirect", status: 308, special: "permanentRedirect" as const },
+    { name: "a notFound", status: 404, special: "notFound" as const },
+  ])(
+    "gives $name without a policy the never-cache policy when the record bypassed the shared stage",
+    async ({ status, special }) => {
+      const routePattern = `/api/shared-record/bypassed-${status}-${special ?? "response"}`;
+      const options = { readsRequest: false, routePattern, special, status };
+      const shared = await execute(options);
+      expect(shared.status).toBe(status);
+      // On the shared stage, execution leaves its policy to admission.
+      expect(shared.headers.get("cache-control")).toBeNull();
+      const bypassed = await execute({ ...options, sharedStageBypassedByRecord: true });
+      expect(bypassed.status).toBe(status);
+      expect(bypassed.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    },
+  );
+
+  it.each([
+    { name: "its 500", middlewareContext: undefined, status: 500 },
+    // Middleware may set the status, which makes the error look like a success.
+    {
+      name: "the 200 middleware gives it",
+      middlewareContext: { headers: null, status: 200 },
+      status: 200,
+    },
+  ])(
+    "gives a handler that throws $name the never-cache policy when the record bypassed the shared stage",
+    async ({ middlewareContext, status }) => {
+      const options = {
+        middlewareContext,
+        readsRequest: false,
+        routePattern: `/api/shared-record/bypassed-throws-${status}`,
+        special: "throws" as const,
+      };
+      const shared = await execute(options);
+      expect(shared.status).toBe(status);
+      expect(shared.headers.get("cache-control")).toBeNull();
+      const bypassed = await execute({ ...options, sharedStageBypassedByRecord: true });
+      expect(bypassed.status).toBe(status);
+      expect(bypassed.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    },
+  );
+
+  it("keeps a middleware policy on a handler's error when the record bypassed the shared stage", async () => {
+    const response = await execute({
+      middlewareContext: {
+        headers: new Headers({ "Cache-Control": "public, max-age=5" }),
+        status: null,
+      },
+      readsRequest: false,
+      routePattern: "/api/shared-record/bypassed-throws-middleware-policy",
+      sharedStageBypassedByRecord: true,
+      special: "throws",
+    });
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=5");
+  });
+
+  it("keeps an Edge handler's Link provenance when the record bypassed the shared stage", async () => {
+    // Middleware's Link makes finalization rebuild the response, so only the
+    // rebuilt headers carry the mark that has outer config precede the
+    // handler's Link instead of replacing it.
+    const response = await execute({
+      link: "</handler.css>; rel=preload; as=style",
+      middlewareContext: {
+        headers: new Headers({ Link: "</middleware.css>; rel=preload; as=style" }),
+        status: null,
+      },
+      readsRequest: false,
+      routePattern: "/api/shared-record/bypassed-edge-link",
+      runtime: "edge",
+      sharedStageBypassedByRecord: true,
+    });
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.get("link")).toBe(
+      "</middleware.css>; rel=preload; as=style, </handler.css>; rel=preload; as=style",
+    );
+    expect(hasPostConfigLinkHeaders(response.headers)).toBe(true);
+  });
+
+  it("keeps a handler's own policy when the record bypassed the shared stage", async () => {
+    const response = await execute({
+      cacheControl: "public, max-age=60",
+      readsRequest: false,
+      routePattern: "/api/shared-record/bypassed-own-policy",
+      sharedStageBypassedByRecord: true,
+    });
+    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+  });
+
+  it("marks a dispatch only from an execution whose shared lookup missed", async () => {
+    // A bypassed execution saw nothing of the shared store, which another
+    // isolate may have filled, so it can't say the store holds no entry.
+    const routePattern = "/api/shared-record/bypassed-only";
+    await execute({ lookedUp: false, readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+    await execute({
+      lookedUp: false,
+      readsRequest: true,
+      routePattern,
+      special: "permanentRedirect",
+    });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+    // Clearing only costs a lookup, so a bypassed execution may clear a mark.
+    await execute({ readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
+    await execute({ lookedUp: false, readsRequest: false, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+  });
+
+  it("forgets a mark once it expires, so a lookup checks the shared store again", () => {
+    vi.useFakeTimers();
+    try {
+      recordAppRouteSharedCacheability(dispatchOf("expiring"), false);
+      vi.advanceTimersByTime(SHARED_UNCACHEABLE_TTL_MS - 1);
+      expect(isKnownSharedUncacheableAppRoute("expiring")).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(isKnownSharedUncacheableAppRoute("expiring")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forgets the oldest request once the record is full", () => {
+    recordAppRouteSharedCacheability(dispatchOf("oldest"), false);
+    for (let i = 0; i < 1000; i++) {
+      recordAppRouteSharedCacheability(dispatchOf(`bulk/${i}`), false);
+    }
+    expect(isKnownSharedUncacheableAppRoute("oldest")).toBe(false);
+    expect(isKnownSharedUncacheableAppRoute("bulk/999")).toBe(true);
+    for (let i = 0; i < 1000; i++) {
+      recordAppRouteSharedCacheability(dispatchOf(`bulk/${i}`), true);
+    }
+  });
+
+  it("never marks a key longer than the record keeps", async () => {
+    // A catch-all repeats a long path several times in its key, so the cap on
+    // marks alone wouldn't bound what the record retains.
+    const longest = "k".repeat(MAX_SHARED_UNCACHEABLE_KEY_LENGTH);
+    recordAppRouteSharedCacheability(dispatchOf(longest), false);
+    expect(isKnownSharedUncacheableAppRoute(longest)).toBe(true);
+    recordAppRouteSharedCacheability(dispatchOf(longest), true);
+
+    const oversized = `${longest}k`;
+    recordAppRouteSharedCacheability(dispatchOf(oversized), false);
+    expect(isKnownSharedUncacheableAppRoute(oversized)).toBe(false);
+
+    // A request-reading handler whose key is oversized still gets its
+    // never-cache answer, and is looked up again next time.
+    const routePattern = "/api/shared-record/oversized";
+    const response = await execute({
+      readsRequest: true,
+      routePattern,
+      sharedCacheabilityKey: oversized,
+    });
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(isKnownSharedUncacheableAppRoute(oversized)).toBe(false);
   });
 });

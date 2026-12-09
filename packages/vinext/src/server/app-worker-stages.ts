@@ -58,6 +58,13 @@ export type AppMatchedWorkerResponseStageProps = AppWorkerResponseStageEnvelope 
   interceptionContext: string | null;
   interceptionId: string | null;
   isRscRequest: boolean;
+  /**
+   * Set on a Route Handler dispatch the request stage sent around the shared
+   * stage because the shared-cacheability record says no shared cache keeps
+   * it. No admission runs for it, so the response stage gives a response
+   * without a policy of its own the never-cache policy admission would.
+   */
+  knownSharedUncacheable?: true;
   matchKind: "interception" | "raw-request" | "request" | "resolved";
   mountedSlotsHeader: string | null;
   params: AppPageParams;
@@ -244,6 +251,24 @@ export function createSharedAppRouteCacheIdentity(
 }
 
 /**
+ * The key of a Route Handler dispatch in the shared-cacheability record: its
+ * query-free shared identity's method, URL and props, the parts the Response
+ * Store keys it by (the identity drops the RSC selector headers it would also
+ * key). The response stage records under it and the request stage reads it,
+ * each from the request and props of the same dispatch, so two dispatches
+ * share a record only when they share a stored entry.
+ */
+export function sharedAppRouteCacheabilityKey(
+  request: Request,
+  props: AppMatchedWorkerResponseStageProps,
+): string {
+  // The record's own bypass flag is no part of the dispatch it keys.
+  const { knownSharedUncacheable: _knownSharedUncacheable, ...dispatchProps } = props;
+  const identity = createSharedAppRouteCacheIdentity(request, dispatchProps);
+  return JSON.stringify([identity.request.method, identity.request.url, identity.props]);
+}
+
+/**
  * Build the cache identity of a shared hybrid Pages page dispatch: the
  * dispatched request and props under `origin`, so every host that names it
  * shares one entry.
@@ -422,6 +447,7 @@ export function isAppWorkerResponseStageProps(
     (props.interceptionContext === null || typeof props.interceptionContext === "string") &&
     (props.interceptionId === null || typeof props.interceptionId === "string") &&
     typeof props.isRscRequest === "boolean" &&
+    (props.knownSharedUncacheable === undefined || props.knownSharedUncacheable === true) &&
     (props.matchKind === "interception" ||
       props.matchKind === "raw-request" ||
       props.matchKind === "request" ||

@@ -121,6 +121,10 @@ import { withRequestStageBypassCacheState } from "./cache-headers.js";
 import { normalizeRscRequest } from "./app-rsc-request-normalization.js";
 import { isAppRouteHandlerRoute } from "./app-rsc-route-matching.js";
 import {
+  isKnownSharedUncacheableAppRoute,
+  type AppRouteSharedCacheabilityDispatch,
+} from "./app-route-handler-shared-cacheability.js";
+import {
   resolveAppPageNavigationParams,
   type AppPageNavigationParamSlot,
 } from "./app-page-navigation-params.js";
@@ -206,6 +210,7 @@ import {
   createSharedHybridPagesCacheIdentity,
   isStaticCandidateAppPageDispatch,
   prepareSharedAppPageDispatch,
+  sharedAppRouteCacheabilityKey,
   withoutAppPageDispatchQuery,
   type AppMatchedWorkerResponseStageProps,
   type AppWorkerResponseStageProps,
@@ -215,6 +220,7 @@ import {
 } from "./app-worker-stages.js";
 import type { VinextCacheabilityProbeMode } from "./multi-stage.js";
 import {
+  adapterPartitionsByResponseVary,
   adapterSharedCacheIdentity,
   adapterUsesSharedCacheIdentity,
   pagesCacheIdentityOrigin,
@@ -666,6 +672,11 @@ type DispatchMatchedRouteHandlerOptions<TRoute> = {
   cachePathname: string;
   cleanPathname: string;
   middlewareContext: AppRscMiddlewareContext;
+  /**
+   * The dispatch's place in the Route Handler shared-cacheability record. Set
+   * only by the response stage, and never for a regeneration of a stored entry.
+   */
+  sharedCacheability?: AppRouteSharedCacheabilityDispatch;
   /**
    * `null` for non-dynamic routes. Mirrors Next.js' route handler context
    * shape: user code that does `params ? await params : null` resolves to
@@ -1615,6 +1626,28 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     dispatchResponseStage
       ? async (stageRequest, props) => {
           const responseStagePolicy = await loadResponseStagePolicy();
+          // A Route Handler dispatch whose last response no shared cache could
+          // keep (it read the request without a policy of its own) would only
+          // miss in the shared stage. The record is keyed by the query-free
+          // Route Handler identity's method, URL and props, so it is read only
+          // when they alone key this dispatch: the identity it's dispatched
+          // with below (no policy matched, no interception), under an adapter
+          // that partitions no entry by the response's Vary headers. A probe
+          // or on-demand revalidation bypasses on its own and keeps its policy.
+          const knownSharedUncacheable =
+            !responseStageProbeMode &&
+            !isOnDemandRevalidate &&
+            props.kind === "app-route-handler" &&
+            responseStagePolicy === null &&
+            props.matchKind !== "interception" &&
+            adapterSharedCacheIdentity() === "query-free" &&
+            !adapterPartitionsByResponseVary() &&
+            isKnownSharedUncacheableAppRoute(
+              sharedAppRouteCacheabilityKey(stageRequest, {
+                ...props,
+                cacheability: { ...props.cacheability, policyHeaders: null },
+              }),
+            );
           const cache =
             responseStageProbeMode ||
             isOnDemandRevalidate ||
@@ -1622,7 +1655,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               (props.bypassInterceptionContextCache ||
                 // Next.js lets an explicit next.config public policy cache a
                 // force-dynamic route, so only bypass when no such policy matched.
-                (props.forceDynamic === true && responseStagePolicy === null))) ||
+                (responseStagePolicy === null && props.forceDynamic === true) ||
+                knownSharedUncacheable)) ||
             // An interception context never selects a metadata or not-found
             // render, but its raw value stays in the stage's request headers
             // and RSC URL hash, so it would only split their shared entries.
@@ -1693,6 +1727,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               ...props.cacheability,
               policyHeaders: responseStagePolicy,
             },
+            // No admission runs for it, so the response stage applies the
+            // never-cache policy admission would give an unproven response.
+            ...(knownSharedUncacheable ? { knownSharedUncacheable: true as const } : {}),
           };
           // Workers Cache keys a dispatch by its URL and props, and a hit runs
           // no code, so a static-candidate path drops the user query from the

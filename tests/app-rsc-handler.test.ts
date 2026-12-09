@@ -28,6 +28,7 @@ import {
 } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import { createTrackedAppRouteRequest } from "../packages/vinext/src/server/app-route-handler-runtime.js";
+import { recordAppRouteSharedCacheability } from "../packages/vinext/src/server/app-route-handler-shared-cacheability.js";
 import { readActionFormDataWithLimit } from "../packages/vinext/src/server/app-server-action-execution.js";
 import { getRequestContext } from "../packages/vinext/src/shims/unified-request-context.js";
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
@@ -36,6 +37,7 @@ import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-
 import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+  sharedAppRouteCacheabilityKey,
   type AppWorkerResponseStageProps,
   type DispatchAppWorkerResponseStage,
 } from "../packages/vinext/src/server/app-worker-stages.js";
@@ -3167,6 +3169,127 @@ describe("createAppRscHandler", () => {
       expect(init).toEqual({ cache: "bypass" });
     },
   );
+
+  it("bypasses the shared response stage for a Route Handler dispatch whose last response no shared cache could keep", async () => {
+    const pattern = "/api/shared-uncacheable/:mode";
+    const route = createPageRoute({
+      isDynamic: true,
+      page: null,
+      params: ["mode"],
+      pattern,
+      routeHandler: { GET: () => new Response("route") },
+      routeSegments: ["api", "shared-uncacheable", "[mode]"],
+    });
+    const useIdentityAdapter = (
+      responseStageCacheIdentity: "host-free" | "query-free",
+      responseVary?: "verbatim",
+    ) =>
+      setCdnCacheAdapter({
+        buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
+        ownsBackgroundRevalidation: false,
+        requiresCompletedResponseAdmission: true,
+        responseStageCacheIdentity,
+        responseVary,
+        async get() {
+          return null;
+        },
+        async revalidateTag() {},
+        async set() {},
+      });
+    const dispatch = async (
+      pathAndSearch: string,
+      {
+        configHeaders = [],
+        method = "GET",
+      }: {
+        configHeaders?: HandlerOptions["configHeaders"];
+        method?: string;
+      } = {},
+    ) => {
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
+        Promise.resolve(new Response("stage")),
+      );
+      const handler = createHandler({
+        configHeaders,
+        matchRoute: (target) =>
+          target.startsWith("/api/shared-uncacheable/")
+            ? { params: { mode: target.split("/").at(-1)! }, route }
+            : null,
+      });
+      await handler(
+        new Request(`https://example.test/docs${pathAndSearch}`, { method }),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+      expect(dispatchResponseStage).toHaveBeenCalledOnce();
+      const [stageRequest, props, init] = dispatchResponseStage.mock.calls[0]!;
+      expect(props).toMatchObject({ kind: "app-route-handler", routePattern: pattern });
+      // Every bypass here comes from the record, and only those say so.
+      expect(Object.hasOwn(props, "knownSharedUncacheable")).toBe(init?.cache === "bypass");
+      return {
+        cache: init?.cache,
+        // What the response stage records this dispatch under.
+        key: sharedAppRouteCacheabilityKey(
+          stageRequest,
+          props as Parameters<typeof sharedAppRouteCacheabilityKey>[1],
+        ),
+      };
+    };
+    const privatePath = "/api/shared-uncacheable/private";
+
+    useIdentityAdapter("query-free");
+    const first = await dispatch(`${privatePath}?view=a`);
+    expect(first.cache).toBe("shared");
+    try {
+      recordAppRouteSharedCacheability(
+        { key: first.key, lookedUp: true, bypassedByRecord: false },
+        false,
+      );
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("bypass");
+      // The query-free identity keys every query of the path to one entry.
+      expect((await dispatch(`${privatePath}?view=b`)).cache).toBe("bypass");
+      // A sibling of the same pattern, or a HEAD, has an entry of its own.
+      expect((await dispatch("/api/shared-uncacheable/public")).cache).toBe("shared");
+      expect((await dispatch(privatePath, { method: "HEAD" })).cache).toBe("shared");
+      // An explicit next.config policy may still store it, as for force-dynamic.
+      expect(
+        (
+          await dispatch(privatePath, {
+            configHeaders: [
+              {
+                source: "/api/:path*",
+                headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+              },
+            ],
+          })
+        ).cache,
+      ).toBe("shared");
+      // A host-free identity keeps the query, so each query has its own
+      // entry the record doesn't key: the record isn't read.
+      useIdentityAdapter("host-free");
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
+      // An adapter that also partitions entries by the response's Vary
+      // headers keys more than the record does: the record isn't read.
+      useIdentityAdapter("query-free", "verbatim");
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
+      // Without an identity, the transport keys the dispatch on its own.
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
+      // A later response a shared cache could keep sends it back.
+      useIdentityAdapter("query-free");
+      recordAppRouteSharedCacheability(
+        { key: first.key, lookedUp: true, bypassedByRecord: false },
+        true,
+      );
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
+    } finally {
+      recordAppRouteSharedCacheability(
+        { key: first.key, lookedUp: true, bypassedByRecord: false },
+        true,
+      );
+    }
+  });
 
   it("takes force-dynamic from the intercept a late rewrite reaches", async () => {
     const targetRoute = createPageRoute({

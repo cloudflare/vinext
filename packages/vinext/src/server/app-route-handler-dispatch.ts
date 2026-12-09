@@ -73,6 +73,7 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { traceResponseStart } from "./response-start-tracing.js";
+import type { AppRouteSharedCacheabilityDispatch } from "./app-route-handler-shared-cacheability.js";
 
 type AppRouteHandlerDispatchRoute = {
   pattern: string;
@@ -95,6 +96,8 @@ type RouteHandlerBackgroundRegenerator = (
 type DispatchAppRouteHandlerOptions = {
   basePath?: string;
   bypassSharedCache?: boolean;
+  /** The dispatch's place in the shared-cacheability record; see `executeAppRouteHandler`. */
+  sharedCacheability?: AppRouteSharedCacheabilityDispatch;
   cleanPathname: string;
   clearRequestContext: () => void;
   draftModeSecret: string;
@@ -500,6 +503,7 @@ async function dispatchAppRouteHandlerImpl(
       isRevalidation,
       basePath: options.basePath,
       bypassSharedCache: options.bypassSharedCache,
+      sharedCacheability: options.sharedCacheability,
       buildPageCacheTags(pathname, extraTags) {
         return buildRouteHandlerPageCacheTags(pathname, extraTags, route.routeSegments);
       },

@@ -1885,12 +1885,14 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     resumeRoutingAfterMiss,
     route,
     searchParams,
+    sharedCacheability,
   }) {
     const { dispatchAppRouteHandler: __dispatchAppRouteHandler } =
       await __loadAppRouteHandlerDispatch();
     return __dispatchAppRouteHandler({
       basePath: __basePath,
       bypassSharedCache: bypassInterceptionContextCache,
+      sharedCacheability,
       cleanPathname,
       clearRequestContext() {
         __clearRequestContext();

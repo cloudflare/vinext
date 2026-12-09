@@ -47,6 +47,10 @@ import {
   markKnownDynamicAppRoute,
 } from "./app-route-handler-runtime.js";
 import {
+  recordAppRouteSharedCacheability,
+  type AppRouteSharedCacheabilityDispatch,
+} from "./app-route-handler-shared-cacheability.js";
+import {
   getRouteCacheabilityCaptureOptions,
   getRouteCacheabilityDynamicReason,
   isRouteCacheabilityEvaluation,
@@ -233,6 +237,18 @@ export function applyDraftModeCachePolicy(response: Response, isDraftMode: boole
 type ExecuteAppRouteHandlerOptions = {
   buildPageCacheTags: (pathname: string, extraTags: string[]) => string[];
   bypassSharedCache?: boolean;
+  /**
+   * The dispatch's place in the shared-cacheability record, set by the
+   * response stage. Absent outside a response stage and for a regeneration of
+   * a stored entry, which the store discards when it isn't cacheable and keeps
+   * serving the entry, so it must never send later requests around it.
+   *
+   * When `bypassedByRecord` is set, no admission runs, so a response with no
+   * policy of its own takes the never-cache policy admission would give it,
+   * rather than leaving with none, which lets a client keep a 404 or 308
+   * heuristically.
+   */
+  sharedCacheability?: AppRouteSharedCacheabilityDispatch;
   clearRequestContext: () => void;
   cleanPathname: string;
   executionContext: ExecutionContextLike | null;
@@ -478,6 +494,25 @@ async function executeAppRouteHandlerImpl(
     if (dynamicUsedInHandler) {
       markKnownDynamicAppRoute(options.routePattern);
     }
+    if (
+      options.sharedCacheability !== undefined &&
+      (options.method === "GET" || options.method === "HEAD")
+    ) {
+      // Whether a shared response stage could have kept this response, for the
+      // request stage to skip a lookup that would only miss. Only vinext's own
+      // never-cache answer counts: a handler that read the request and set no
+      // policy. A handler's own policy, even `private` or `no-store`, can
+      // still be stored (its `Cache-Control` is the browser's, and a provider
+      // header or the route's revalidate config may admit it), so it never
+      // marks the dispatch. Only an execution whose shared lookup missed marks
+      // it (see the record), and any response that allows a shared cache
+      // clears the mark.
+      recordAppRouteSharedCacheability(
+        options.sharedCacheability,
+        handlerSetCachePolicy ||
+          !(dynamicUsedInHandler || options.handler.dynamic === "force-dynamic"),
+      );
+    }
 
     const pendingCookies = options.getAndClearPendingCookies();
     const handlerDraftCookie =
@@ -619,15 +654,23 @@ async function executeAppRouteHandlerImpl(
     // handler used request data. During CDN probe/admission the adapter still
     // owns fail-closed policy until the completed response is authorized.
     const preserveHandlerPolicy = handlerSetCachePolicy;
-    if (options.bypassSharedCache === true || (responseMustStayPrivate && !preserveHandlerPolicy)) {
-      const headers = new Headers(finalized.headers);
+    if (
+      options.bypassSharedCache === true ||
+      (responseMustStayPrivate && !preserveHandlerPolicy) ||
+      (options.sharedCacheability?.bypassedByRecord === true &&
+        !hasCdnResponsePolicy(finalized.headers))
+    ) {
+      // Middleware and draft-mode finalization may have rebuilt the response,
+      // and only the finalized headers carry an Edge handler's Link mark.
+      const finalizedHeaders = finalized.headers;
+      const headers = new Headers(finalizedHeaders);
       applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
       finalized = new Response(finalized.body, {
         headers,
         status: finalized.status,
         statusText: finalized.statusText,
       });
-      copyLinkHeaderProvenance(response.headers, finalized.headers);
+      copyLinkHeaderProvenance(finalizedHeaders, finalized.headers);
     }
 
     if (!cleanupDeferredToBody) {
@@ -658,41 +701,72 @@ async function executeAppRouteHandlerImpl(
     });
     // A request read before redirect() or notFound() makes the response
     // depend on the request, so no provider policy may share it.
-    if (specialError && options.consumeDynamicUsage()) {
+    const dynamicUsedBeforeSpecialError = specialError ? options.consumeDynamicUsage() : false;
+    if (dynamicUsedBeforeSpecialError) {
       recordRouteCacheability({ cacheable: false, dynamicUsage: true });
     }
     options.clearRequestContext();
 
     if (specialError) {
-      if (specialError.kind === "redirect") {
-        return applyDraftModeCachePolicy(
-          applyRouteHandlerMiddlewareContext(
-            finalizeRouteHandlerResponse(
-              new Response(null, {
-                status: specialError.statusCode,
-                headers: { Location: specialError.location },
-              }),
-              {
-                pendingCookies,
-                draftCookie,
-                isHead: options.isAutoHead,
-              },
-            ),
-            options.middlewareContext,
-            middlewareMergeOptions,
-          ),
-          shouldApplyDraftPolicy,
+      const specialResponseMustStayPrivate =
+        dynamicUsedBeforeSpecialError || options.handler.dynamic === "force-dynamic";
+      if (
+        options.sharedCacheability !== undefined &&
+        (options.method === "GET" || options.method === "HEAD")
+      ) {
+        // A special response sets no policy of its own, so it is recorded as
+        // the normal path records a handler that set none.
+        recordAppRouteSharedCacheability(
+          options.sharedCacheability,
+          !specialResponseMustStayPrivate,
         );
       }
-
-      return applyDraftModeCachePolicy(
-        applyRouteHandlerMiddlewareContext(
-          new Response(null, { status: specialError.statusCode }),
-          options.middlewareContext,
-          middlewareMergeOptions,
-        ),
-        shouldApplyDraftPolicy,
-      );
+      let specialResponse =
+        specialError.kind === "redirect"
+          ? applyDraftModeCachePolicy(
+              applyRouteHandlerMiddlewareContext(
+                finalizeRouteHandlerResponse(
+                  new Response(null, {
+                    status: specialError.statusCode,
+                    headers: { Location: specialError.location },
+                  }),
+                  {
+                    pendingCookies,
+                    draftCookie,
+                    isHead: options.isAutoHead,
+                  },
+                ),
+                options.middlewareContext,
+                middlewareMergeOptions,
+              ),
+              shouldApplyDraftPolicy,
+            )
+          : applyDraftModeCachePolicy(
+              applyRouteHandlerMiddlewareContext(
+                new Response(null, { status: specialError.statusCode }),
+                options.middlewareContext,
+                middlewareMergeOptions,
+              ),
+              shouldApplyDraftPolicy,
+            );
+      // As on the normal path: a request-dependent or bypassed special
+      // response carries the never-cache policy itself, since a request the
+      // request stage sent around the shared stage gets no admission there.
+      if (
+        options.bypassSharedCache === true ||
+        specialResponseMustStayPrivate ||
+        (options.sharedCacheability?.bypassedByRecord === true &&
+          !hasCdnResponsePolicy(specialResponse.headers))
+      ) {
+        const headers = new Headers(specialResponse.headers);
+        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+        specialResponse = new Response(specialResponse.body, {
+          headers,
+          status: specialResponse.status,
+          statusText: specialResponse.statusText,
+        });
+      }
+      return specialResponse;
     }
 
     logRequestError("[vinext] Route handler error:", error);
@@ -711,7 +785,7 @@ async function executeAppRouteHandlerImpl(
       },
     );
 
-    return applyDraftModeCachePolicy(
+    const errorResponse = applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(
         new Response(null, { status: 500 }),
         options.middlewareContext,
@@ -719,6 +793,22 @@ async function executeAppRouteHandlerImpl(
       ),
       shouldApplyDraftPolicy,
     );
+    // No admission runs for a dispatch the record sent around the shared
+    // stage, and middleware may turn the 500 into a cacheable status, so it
+    // carries the never-cache policy unless middleware set a policy.
+    if (
+      options.sharedCacheability?.bypassedByRecord === true &&
+      !hasCdnResponsePolicy(errorResponse.headers)
+    ) {
+      const headers = new Headers(errorResponse.headers);
+      applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+      return new Response(errorResponse.body, {
+        headers,
+        status: errorResponse.status,
+        statusText: errorResponse.statusText,
+      });
+    }
+    return errorResponse;
   } finally {
     if (!cleanupDeferredToBody) options.setHeadersAccessPhase(previousHeadersPhase);
   }
