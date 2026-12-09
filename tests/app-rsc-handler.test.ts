@@ -3180,12 +3180,16 @@ describe("createAppRscHandler", () => {
       routeHandler: { GET: () => new Response("route") },
       routeSegments: ["api", "shared-uncacheable", "[mode]"],
     });
-    const useIdentityAdapter = (responseStageCacheIdentity: "host-free" | "query-free") =>
+    const useIdentityAdapter = (
+      responseStageCacheIdentity: "host-free" | "query-free",
+      responseVary?: "verbatim",
+    ) =>
       setCdnCacheAdapter({
         buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
         ownsBackgroundRevalidation: false,
         requiresCompletedResponseAdmission: true,
         responseStageCacheIdentity,
+        responseVary,
         async get() {
           return null;
         },
@@ -3221,6 +3225,8 @@ describe("createAppRscHandler", () => {
       expect(dispatchResponseStage).toHaveBeenCalledOnce();
       const [stageRequest, props, init] = dispatchResponseStage.mock.calls[0]!;
       expect(props).toMatchObject({ kind: "app-route-handler", routePattern: pattern });
+      // Every bypass here comes from the record, and only those say so.
+      expect(Object.hasOwn(props, "knownSharedUncacheable")).toBe(init?.cache === "bypass");
       return {
         cache: init?.cache,
         // What the response stage records this dispatch under.
@@ -3259,6 +3265,10 @@ describe("createAppRscHandler", () => {
       // A host-free identity keeps the query, so each query has its own
       // entry the record doesn't key: the record isn't read.
       useIdentityAdapter("host-free");
+      expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
+      // An adapter that also partitions entries by the response's Vary
+      // headers keys more than the record does: the record isn't read.
+      useIdentityAdapter("query-free", "verbatim");
       expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
       // Without an identity, the transport keys the dispatch on its own.
       setCdnCacheAdapter(new DefaultCdnCacheAdapter());

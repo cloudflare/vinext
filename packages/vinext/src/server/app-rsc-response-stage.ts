@@ -420,6 +420,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
               stageOptions?.regeneratesStoredEntry === true
                 ? undefined
                 : sharedAppRouteCacheabilityKey(rawRequest, props),
+            sharedStageBypassedByRecord: props.knownSharedUncacheable === true,
           });
         }
 

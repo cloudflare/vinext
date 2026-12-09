@@ -48,10 +48,12 @@ function createHandler(route: TestRoute) {
       route: matched,
       searchParams,
       sharedCacheabilityKey,
+      sharedStageBypassedByRecord,
     }) =>
       dispatchAppRouteHandler({
         bypassSharedCache: bypassInterceptionContextCache,
         sharedCacheabilityKey,
+        sharedStageBypassedByRecord,
         cleanPathname,
         clearRequestContext() {},
         draftModeSecret: "test-draft-secret",
@@ -223,5 +225,60 @@ describe("shared response stage for request-reading Route Handlers", () => {
 
     await handler(request(), null, false, dispatchResponseStage);
     expect(dispatchResponseStage.mock.calls[1]?.[2]?.cache).toBe("shared");
+  });
+  it("gives a bypassed response without a policy of its own the never-cache policy admission would", async () => {
+    let answer: "dynamic" | "notFound" | "own-policy" | "redirect" = "dynamic";
+    const route: TestRoute = {
+      isDynamic: false,
+      page: null,
+      pattern: "/api/branching",
+      routeHandler: {
+        async GET() {
+          if (answer === "dynamic") {
+            return Response.json({ tenant: (await headers()).get("x-tenant") });
+          }
+          // These branches read nothing and set no policy.
+          if (answer === "redirect") permanentRedirect("/moved");
+          if (answer === "notFound") return new Response(null, { status: 404 });
+          return Response.json({}, { headers: { "Cache-Control": "public, max-age=60" } });
+        },
+      },
+      routeSegments: ["api", "branching"],
+    };
+    const handler = createHandler(route);
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+      (stageRequest: Request, props: AppWorkerResponseStageProps) =>
+        handler.handleResponseStage(stageRequest, null, props),
+    );
+    const request = () => new Request("https://example.test/api/branching");
+    const answerAfterDynamic = async (next: typeof answer) => {
+      answer = "dynamic";
+      await handler(request(), null, false, dispatchResponseStage);
+      answer = next;
+      const response = await handler(request(), null, false, dispatchResponseStage);
+      const calls = dispatchResponseStage.mock.calls;
+      expect(calls.at(-1)?.[2]?.cache).toBe("bypass");
+      expect(calls.at(-1)?.[1]).toMatchObject({ knownSharedUncacheable: true });
+      return response;
+    };
+    const never = "private, no-cache, no-store, max-age=0, must-revalidate";
+
+    // A 308 or 404 without Cache-Control is cacheable by heuristic, and no
+    // admission ran to add the policy the shared stage would have.
+    const redirect = await answerAfterDynamic("redirect");
+    expect(redirect.status).toBe(308);
+    expect(redirect.headers.get("cache-control")).toBe(never);
+    const notFound = await answerAfterDynamic("notFound");
+    expect(notFound.status).toBe(404);
+    expect(notFound.headers.get("cache-control")).toBe(never);
+    // A handler's own policy is the browser's, and it keeps it.
+    const ownPolicy = await answerAfterDynamic("own-policy");
+    expect(ownPolicy.headers.get("cache-control")).toBe("public, max-age=60");
+    // Those answers read nothing, so the next request is shared again.
+    await handler(request(), null, false, dispatchResponseStage);
+    expect(dispatchResponseStage.mock.calls.at(-1)?.[2]?.cache).toBe("shared");
+    expect(dispatchResponseStage.mock.calls.at(-1)?.[1]).not.toHaveProperty(
+      "knownSharedUncacheable",
+    );
   });
 });

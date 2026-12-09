@@ -1886,6 +1886,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     route,
     searchParams,
     sharedCacheabilityKey,
+    sharedStageBypassedByRecord,
   }) {
     const { dispatchAppRouteHandler: __dispatchAppRouteHandler } =
       await __loadAppRouteHandlerDispatch();
@@ -1893,6 +1894,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       basePath: __basePath,
       bypassSharedCache: bypassInterceptionContextCache,
       sharedCacheabilityKey,
+      sharedStageBypassedByRecord,
       cleanPathname,
       clearRequestContext() {
         __clearRequestContext();

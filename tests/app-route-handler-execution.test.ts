@@ -1935,6 +1935,8 @@ describe("app route handler shared cacheability record", () => {
     routePattern: string;
     /** The key the response stage passes; `null` for none, as for a regeneration. */
     sharedCacheabilityKey?: string | null;
+    sharedStageBypassedByRecord?: boolean;
+    status?: number;
     special?: "notFound" | "permanentRedirect";
   }): Promise<Response> {
     const dynamicUsage = createDynamicUsageState();
@@ -1967,6 +1969,7 @@ describe("app route handler shared cacheability record", () => {
         if (options.special === "notFound") throw { digest: "NEXT_NOT_FOUND" };
         return new Response("body", {
           headers: options.cacheControl ? { "Cache-Control": options.cacheControl } : {},
+          status: options.status ?? 200,
         });
       },
       isAutoHead: false,
@@ -1988,6 +1991,7 @@ describe("app route handler shared cacheability record", () => {
       setHeadersAccessPhase() {
         return "render";
       },
+      sharedStageBypassedByRecord: options.sharedStageBypassedByRecord,
       sharedCacheabilityKey:
         options.sharedCacheabilityKey === null
           ? undefined
@@ -2122,6 +2126,38 @@ describe("app route handler shared cacheability record", () => {
       expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
     },
   );
+
+  it.each([
+    { name: "a 404", status: 404, special: undefined },
+    { name: "a 200", status: 200, special: undefined },
+    { name: "a permanentRedirect", status: 308, special: "permanentRedirect" as const },
+    { name: "a notFound", status: 404, special: "notFound" as const },
+  ])(
+    "gives $name without a policy the never-cache policy when the record bypassed the shared stage",
+    async ({ status, special }) => {
+      const routePattern = `/api/shared-record/bypassed-${status}-${special ?? "response"}`;
+      const options = { readsRequest: false, routePattern, special, status };
+      const shared = await execute(options);
+      expect(shared.status).toBe(status);
+      // On the shared stage, execution leaves its policy to admission.
+      expect(shared.headers.get("cache-control")).toBeNull();
+      const bypassed = await execute({ ...options, sharedStageBypassedByRecord: true });
+      expect(bypassed.status).toBe(status);
+      expect(bypassed.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    },
+  );
+
+  it("keeps a handler's own policy when the record bypassed the shared stage", async () => {
+    const response = await execute({
+      cacheControl: "public, max-age=60",
+      readsRequest: false,
+      routePattern: "/api/shared-record/bypassed-own-policy",
+      sharedStageBypassedByRecord: true,
+    });
+    expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+  });
 
   it("forgets the oldest request once the record is full", () => {
     recordAppRouteSharedCacheability("oldest", false);

@@ -58,6 +58,13 @@ export type AppMatchedWorkerResponseStageProps = AppWorkerResponseStageEnvelope 
   interceptionContext: string | null;
   interceptionId: string | null;
   isRscRequest: boolean;
+  /**
+   * Set on a Route Handler dispatch the request stage sent around the shared
+   * stage because the shared-cacheability record says no shared cache keeps
+   * it. No admission runs for it, so the response stage gives a response
+   * without a policy of its own the never-cache policy admission would.
+   */
+  knownSharedUncacheable?: true;
   matchKind: "interception" | "raw-request" | "request" | "resolved";
   mountedSlotsHeader: string | null;
   params: AppPageParams;
@@ -255,7 +262,9 @@ export function sharedAppRouteCacheabilityKey(
   request: Request,
   props: AppMatchedWorkerResponseStageProps,
 ): string {
-  const identity = createSharedAppRouteCacheIdentity(request, props);
+  // The record's own bypass flag is no part of the dispatch it keys.
+  const { knownSharedUncacheable: _knownSharedUncacheable, ...dispatchProps } = props;
+  const identity = createSharedAppRouteCacheIdentity(request, dispatchProps);
   return JSON.stringify([identity.request.method, identity.request.url, identity.props]);
 }
 
@@ -438,6 +447,7 @@ export function isAppWorkerResponseStageProps(
     (props.interceptionContext === null || typeof props.interceptionContext === "string") &&
     (props.interceptionId === null || typeof props.interceptionId === "string") &&
     typeof props.isRscRequest === "boolean" &&
+    (props.knownSharedUncacheable === undefined || props.knownSharedUncacheable === true) &&
     (props.matchKind === "interception" ||
       props.matchKind === "raw-request" ||
       props.matchKind === "request" ||

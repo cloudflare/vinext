@@ -241,6 +241,14 @@ type ExecuteAppRouteHandlerOptions = {
    * the entry, so it must never send later requests around it.
    */
   sharedCacheabilityKey?: string;
+  /**
+   * The request stage sent this dispatch around the shared stage because the
+   * record says no shared cache keeps it, so no admission runs. A response
+   * with no policy of its own then takes the never-cache policy admission
+   * would give it, rather than leaving with none, which lets a client keep a
+   * 404 or 308 heuristically.
+   */
+  sharedStageBypassedByRecord?: boolean;
   clearRequestContext: () => void;
   cleanPathname: string;
   executionContext: ExecutionContextLike | null;
@@ -646,7 +654,11 @@ async function executeAppRouteHandlerImpl(
     // handler used request data. During CDN probe/admission the adapter still
     // owns fail-closed policy until the completed response is authorized.
     const preserveHandlerPolicy = handlerSetCachePolicy;
-    if (options.bypassSharedCache === true || (responseMustStayPrivate && !preserveHandlerPolicy)) {
+    if (
+      options.bypassSharedCache === true ||
+      (responseMustStayPrivate && !preserveHandlerPolicy) ||
+      (options.sharedStageBypassedByRecord === true && !hasCdnResponsePolicy(finalized.headers))
+    ) {
       const headers = new Headers(finalized.headers);
       applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
       finalized = new Response(finalized.body, {
@@ -736,7 +748,12 @@ async function executeAppRouteHandlerImpl(
       // As on the normal path: a request-dependent or bypassed special
       // response carries the never-cache policy itself, since a request the
       // request stage sent around the shared stage gets no admission there.
-      if (options.bypassSharedCache === true || specialResponseMustStayPrivate) {
+      if (
+        options.bypassSharedCache === true ||
+        specialResponseMustStayPrivate ||
+        (options.sharedStageBypassedByRecord === true &&
+          !hasCdnResponsePolicy(specialResponse.headers))
+      ) {
         const headers = new Headers(specialResponse.headers);
         applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
         specialResponse = new Response(specialResponse.body, {

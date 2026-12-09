@@ -97,6 +97,8 @@ type DispatchAppRouteHandlerOptions = {
   bypassSharedCache?: boolean;
   /** The dispatch's key in the shared-cacheability record; see `executeAppRouteHandler`. */
   sharedCacheabilityKey?: string;
+  /** No admission runs for this dispatch's response; see `executeAppRouteHandler`. */
+  sharedStageBypassedByRecord?: boolean;
   cleanPathname: string;
   clearRequestContext: () => void;
   draftModeSecret: string;
@@ -503,6 +505,7 @@ async function dispatchAppRouteHandlerImpl(
       basePath: options.basePath,
       bypassSharedCache: options.bypassSharedCache,
       sharedCacheabilityKey: options.sharedCacheabilityKey,
+      sharedStageBypassedByRecord: options.sharedStageBypassedByRecord,
       buildPageCacheTags(pathname, extraTags) {
         return buildRouteHandlerPageCacheTags(pathname, extraTags, route.routeSegments);
       },
