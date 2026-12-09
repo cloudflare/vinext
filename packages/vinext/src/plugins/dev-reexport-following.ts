@@ -238,7 +238,7 @@ export function createDevReexportFollowingPlugin(): Plugin {
         : new RegExp(find.source, find.flags.replace("g", "")).test(source),
     );
     if (aliased) return false;
-    for (let dir = importerDir; ; ) {
+    for (let dir = importerDir; ;) {
       const packageDir = path.join(dir, "node_modules", packageName);
       if (await isDirectory(packageDir)) {
         const scope = await findPackageScope(packageDir);

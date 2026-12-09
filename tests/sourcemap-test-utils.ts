@@ -51,7 +51,9 @@ export function encodeMappings(lines: number[][][]): string {
 export function perCharacterMappings(source: string, lineOffset = 0): string {
   const lines: number[][][] = Array.from({ length: lineOffset }, () => []);
   source.split("\n").forEach((text, line) => {
-    lines.push([...text].map((_, column) => [column, 0, line, column]));
+    // Sourcemap columns count UTF-16 code units, which is what split("")
+    // yields (a spread would group surrogate pairs into one entry).
+    lines.push(text.split("").map((_, column) => [column, 0, line, column]));
   });
   return encodeMappings(lines);
 }

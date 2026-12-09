@@ -154,7 +154,9 @@ export function staysExternal(options: {
   } catch {
     return false;
   }
-  return canonicalizeFilePath(rootResolution) === canonicalizeFilePath(stripViteModuleQuery(resolvedId));
+  return (
+    canonicalizeFilePath(rootResolution) === canonicalizeFilePath(stripViteModuleQuery(resolvedId))
+  );
 }
 
 export type CreateRequireCall = {
@@ -393,4 +395,3 @@ export function createCreateRequireCallsPlugin(options: {
     },
   };
 }
-

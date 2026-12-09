@@ -214,19 +214,19 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
       // A hook without a filter runs in JS for every module load of the build.
       filter: { id: /^\0virtual:vinext-external-next-shims$/ },
       async handler(id) {
-      if (id !== RESOLVED_EXTERNAL_NEXT_SHIMS) return;
-      const mapped = getSpecifiers(this.environment.name);
-      const resolved = new Map<string, string>();
-      for (const specifier of mapped) {
-        const shim = await this.resolve(specifier, RESOLVED_EXTERNAL_NEXT_SHIMS);
-        if (shim && !shim.external) resolved.set(specifier, shim.id);
-      }
-      resolvedShims.set(this.environment.name, resolved);
-      return createExternalNextShimsRegistrySource(
-        options.runtimeModule,
-        this.environment.name,
-        mapped,
-      );
+        if (id !== RESOLVED_EXTERNAL_NEXT_SHIMS) return;
+        const mapped = getSpecifiers(this.environment.name);
+        const resolved = new Map<string, string>();
+        for (const specifier of mapped) {
+          const shim = await this.resolve(specifier, RESOLVED_EXTERNAL_NEXT_SHIMS);
+          if (shim && !shim.external) resolved.set(specifier, shim.id);
+        }
+        resolvedShims.set(this.environment.name, resolved);
+        return createExternalNextShimsRegistrySource(
+          options.runtimeModule,
+          this.environment.name,
+          mapped,
+        );
       },
     },
     transform(code, id) {

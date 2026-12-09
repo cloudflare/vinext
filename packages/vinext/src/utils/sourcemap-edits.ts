@@ -3,21 +3,28 @@ import { SourceMap, type SourceMapSegment } from "magic-string";
 /** Replace `code.slice(start, end)` with `content`. */
 export type SourceEdit = { start: number; end: number; content: string };
 
-/** The fields of an output chunk's sourcemap this module reads. */
+/**
+ * The fields of an output chunk's sourcemap this module reads. Rolldown's
+ * output `SourceMap` allows `null` sources and carries both `ignoreList` and
+ * the deprecated `x_google_ignoreList`, so the shape accepts all of them.
+ */
 export type ChunkSourceMap = {
   file?: string | null;
-  sources: string[];
+  sources: Array<string | null>;
   sourcesContent?: Array<string | null> | null;
   names: string[];
   mappings: string;
+  ignoreList?: number[] | null;
   x_google_ignoreList?: number[] | null;
   debugId?: string | null;
 };
 
+// The base64 alphabet is ASCII, so splitting into UTF-16 code units yields
+// exactly one digit per entry.
 const BASE64_DIGITS = new Map(
-  [..."ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"].map(
-    (char, index) => [char, index] as const,
-  ),
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    .split("")
+    .map((char, index) => [char, index] as const),
 );
 
 /**
@@ -129,7 +136,7 @@ export function sourcemapThroughEdits(
   map: ChunkSourceMap,
   code: string,
   edits: readonly SourceEdit[],
-): SourceMap {
+): SourceMap & { ignoreList?: number[] } {
   const sorted = [...edits].sort((a, b) => a.start - b.start);
   const ends = sorted.map((edit) => edit.end);
   // shifts[n]: how far text after the first n edits moved.
@@ -157,14 +164,20 @@ export function sourcemapThroughEdits(
     }
   }
 
-  const result = new SourceMap({
+  // magic-string's SourceMap stores `sources` and `sourcesContent` as given and
+  // serializes them with JSON.stringify, so `null` entries pass through
+  // unchanged; its types only declare the string case.
+  const result: SourceMap & { ignoreList?: number[] } = new SourceMap({
     file: map.file ?? "",
-    sources: map.sources,
+    sources: map.sources as string[],
     sourcesContent: (map.sourcesContent ?? undefined) as string[] | undefined,
     names: map.names,
     mappings,
     ...(map.x_google_ignoreList ? { x_google_ignoreList: map.x_google_ignoreList } : {}),
   });
+  // magic-string has no `ignoreList` field (only the deprecated
+  // x_google_ignoreList), so carry the standard one over by hand.
+  if (map.ignoreList) result.ignoreList = map.ignoreList;
   if (map.debugId) result.debugId = map.debugId;
   return result;
 }

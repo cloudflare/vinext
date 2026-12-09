@@ -627,6 +627,12 @@ export async function buildAppFixture(
     cacheDir: testCacheDir(fixtureDir),
     configFile: false,
     plugins: [vinext({ appDir: fixtureDir, rscOutDir, ssrOutDir, clientOutDir, nextConfig })],
+    // The build's metadata (BUILD_ID, vinext-server.json, prerender output)
+    // goes to `<build.outDir>/server`, like Next.js's `<distDir>/BUILD_ID`,
+    // wherever the bundles go. Rooting it in the temp dir keeps every file of
+    // this build together, so two test files building the same fixture at
+    // once never overwrite each other's `<fixture>/dist`.
+    build: { outDir },
     logLevel: "silent",
   });
   await builder.buildApp();

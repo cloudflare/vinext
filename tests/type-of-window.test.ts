@@ -704,7 +704,9 @@ export { outer, Unrelated }`;
     expect(result?.code).toContain(
       "const unrelated = { a: [1, 2, 3], b() { return this.a.map((x) => x * 2) } }",
     );
-    expect(result?.code).toContain("class Unrelated { method() { return [1, 2].filter(Boolean) } }");
+    expect(result?.code).toContain(
+      "class Unrelated { method() { return [1, 2].filter(Boolean) } }",
+    );
 
     // An escaped identifier hides the word the skip looks for; the fold
     // still happens because every node is then walked.

@@ -125,9 +125,7 @@ const load = createRequire(import.meta.url);
 import { createRequire } from "node:module";
 export const a = createRequire(import.meta.url)("x");
 `;
-    expect(findCreateRequireCalls(code, "/app/actions.js")?.insertAt).toBe(
-      code.indexOf(";") + 1,
-    );
+    expect(findCreateRequireCalls(code, "/app/actions.js")?.insertAt).toBe(code.indexOf(";") + 1);
   });
 });
 
@@ -172,9 +170,15 @@ export const dynamic = (name) => require(name);
 `;
 
   it("bundles a call that resolves to a module, from the importing file", async () => {
-    const plugin = createCreateRequireCallsPlugin({ isNodeServerEnvironment: () => true, getRoot: () => "/app" });
+    const plugin = createCreateRequireCallsPlugin({
+      isNodeServerEnvironment: () => true,
+      getRoot: () => "/app",
+    });
     const { result, resolveCalls } = transformWith(plugin, code, {
-      "nested-ext": { id: "/app/node_modules/esm-lib/node_modules/nested-ext/index.js", external: false },
+      "nested-ext": {
+        id: "/app/node_modules/esm-lib/node_modules/nested-ext/index.js",
+        external: false,
+      },
       "root-ext": { id: "root-ext", external: true },
     });
     const output = (await result)!.code;
@@ -201,7 +205,10 @@ export const dynamic = (name) => require(name);
   });
 
   it("changes nothing when every call stays external", async () => {
-    const plugin = createCreateRequireCallsPlugin({ isNodeServerEnvironment: () => true, getRoot: () => "/app" });
+    const plugin = createCreateRequireCallsPlugin({
+      isNodeServerEnvironment: () => true,
+      getRoot: () => "/app",
+    });
     const { result } = transformWith(plugin, code, {
       "nested-ext": { id: "nested-ext", external: "absolute" },
       "root-ext": { id: "root-ext", external: true },
@@ -246,7 +253,10 @@ describe("calls that stay runtime requires", () => {
       "node_modules/esm-lib/node_modules/nested-ext/package.json",
       JSON.stringify({ name: "nested-ext" }),
     );
-    nestedFile = write("node_modules/esm-lib/node_modules/nested-ext/index.js", "module.exports = 2;\n");
+    nestedFile = write(
+      "node_modules/esm-lib/node_modules/nested-ext/index.js",
+      "module.exports = 2;\n",
+    );
     addonFile = write("node_modules/addon/build/addon.node", "");
   });
 
@@ -265,9 +275,9 @@ describe("calls that stay runtime requires", () => {
     expect(
       staysExternal({ specifier: "root-ext", resolvedId: rootFile, external: ["root-ext"], root }),
     ).toBe(true);
-    expect(staysExternal({ specifier: "root-ext", resolvedId: rootFile, external: true, root })).toBe(
-      true,
-    );
+    expect(
+      staysExternal({ specifier: "root-ext", resolvedId: rootFile, external: true, root }),
+    ).toBe(true);
     // Not listed: bundled like any dependency.
     expect(staysExternal({ specifier: "root-ext", resolvedId: rootFile, external: [], root })).toBe(
       false,
@@ -331,7 +341,10 @@ describe("external packages and native binaries", () => {
     write("node_modules/sharp/package.json", JSON.stringify({ name: "sharp" }));
     sharpFile = write("node_modules/sharp/dist/sharp.mjs", "export {};\n");
     platformDir = path.join(root, "node_modules/@img/sharp-linux-x64");
-    write("node_modules/@img/sharp-linux-x64/package.json", JSON.stringify({ name: "@img/sharp-linux-x64" }));
+    write(
+      "node_modules/@img/sharp-linux-x64/package.json",
+      JSON.stringify({ name: "@img/sharp-linux-x64" }),
+    );
     write(
       "node_modules/@img/sharp-linux-x64/index.cjs",
       'module.exports = require("./lib/sharp-linux-x64.node");\n',
@@ -370,7 +383,9 @@ describe("external packages and native binaries", () => {
         return { id: path.join(platformDir, "index.cjs"), external: false };
       },
     };
-    const transform = plugin.transform as {
+    // The fake context carries only what the hook reads, not the whole
+    // TransformPluginContext, so the hook type is reached through `unknown`.
+    const transform = plugin.transform as unknown as {
       handler: (this: typeof context, code: string, id: string) => Promise<unknown>;
     };
     const source = `import { createRequire } from "node:module";
@@ -391,13 +406,17 @@ export const binding = require("@img/sharp-linux-x64/sharp.node");
         return { id: path.join(platformDir, "index.cjs"), external: false };
       },
     };
-    const transform = plugin.transform as {
+    // The fake context carries only what the hook reads, not the whole
+    // TransformPluginContext, so the hook type is reached through `unknown`.
+    const transform = plugin.transform as unknown as {
       handler: (this: typeof context, code: string, id: string) => Promise<unknown>;
     };
     const source = `import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 export const binding = require("@img/sharp-linux-x64");
 `;
-    expect(await transform.handler.call(context, source, path.join(root, "lib/load.mjs"))).toBeNull();
+    expect(
+      await transform.handler.call(context, source, path.join(root, "lib/load.mjs")),
+    ).toBeNull();
   });
 });

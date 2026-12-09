@@ -281,10 +281,7 @@ describe("vinext:require-condition-resolution", () => {
 
       const load = hookHandler(plugin.load);
       expect(
-        await load.call(
-          { addWatchFile: vi.fn() } as never,
-          `${target}.vinext-require.js`,
-        ),
+        await load.call({ addWatchFile: vi.fn() } as never, `${target}.vinext-require.js`),
       ).toBeUndefined();
     } finally {
       await rm(root, { recursive: true, force: true });

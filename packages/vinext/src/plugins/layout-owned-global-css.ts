@@ -598,7 +598,7 @@ export function createLayoutOwnedGlobalCssPlugin(
     }
     // isDescendantPath(importerPath, owner) holds exactly when the owner is
     // the importer's path or one of its ancestor folders.
-    for (let directory = importerPath; ; ) {
+    for (let directory = importerPath; ;) {
       if (owningDirectories.has(directoryKey(directory))) return true;
       const parent = path.dirname(directory);
       if (parent === directory) return false;

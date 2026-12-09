@@ -48,7 +48,10 @@ describe("aliased server externals", () => {
 
   beforeAll(() => {
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-nitro-alias-")));
-    storeDir = path.join(root, "node_modules/.pnpm/esm-package@file+esm-package/node_modules/esm-package");
+    storeDir = path.join(
+      root,
+      "node_modules/.pnpm/esm-package@file+esm-package/node_modules/esm-package",
+    );
     writeFile(
       path.join(storeDir, "package.json"),
       JSON.stringify({ name: "esm-package", main: "index.js" }),

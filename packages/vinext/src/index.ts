@@ -11344,60 +11344,63 @@ export const loadServerActionClient = ${
         // A hook without a filter runs in JS for every module load of the build.
         filter: { id: /^\0vinext-image-(?:url|meta):/ },
         async handler(id) {
-        if (id.startsWith("\0vinext-image-url:")) {
-          const imagePath = id.replace("\0vinext-image-url:", "");
+          if (id.startsWith("\0vinext-image-url:")) {
+            const imagePath = id.replace("\0vinext-image-url:", "");
+            this.addWatchFile(imagePath);
+            return staticImageUrlModule(imagePath, this.environment.config.command);
+          }
+          if (!id.startsWith("\0vinext-image-meta:")) return null;
+          const imagePath = id.replace("\0vinext-image-meta:", "");
           this.addWatchFile(imagePath);
-          return staticImageUrlModule(imagePath, this.environment.config.command);
-        }
-        if (!id.startsWith("\0vinext-image-meta:")) return null;
-        const imagePath = id.replace("\0vinext-image-meta:", "");
-        this.addWatchFile(imagePath);
-        const isDev = this.environment.config.command === "serve";
+          const isDev = this.environment.config.command === "serve";
 
-        // Read from cache first
-        const cache = imageImportDimCache;
-        let meta = cache.get(imagePath);
-        if (!meta) {
-          // Like Next.js' next-image-loader: the dimensions, and a blur
-          // placeholder for still JPEG, PNG, WebP and AVIF images.
-          let buffer: Buffer | undefined;
-          let dims = { width: 0, height: 0 };
-          try {
-            const { imageSize } = await import("image-size");
-            buffer = fs.readFileSync(imagePath);
-            const result = imageSize(buffer);
-            dims = { width: result.width ?? 0, height: result.height ?? 0 };
-          } catch {
-            buffer = undefined;
-          }
-          let blur: StaticImageBlur = { blurWidth: 0, blurHeight: 0 };
-          if (buffer) {
-            let extension = path.extname(imagePath).slice(1).toLowerCase();
-            if (extension === "jpg") extension = "jpeg";
+          // Read from cache first
+          const cache = imageImportDimCache;
+          let meta = cache.get(imagePath);
+          if (!meta) {
+            // Like Next.js' next-image-loader: the dimensions, and a blur
+            // placeholder for still JPEG, PNG, WebP and AVIF images.
+            let buffer: Buffer | undefined;
+            let dims = { width: 0, height: 0 };
             try {
-              blur = await getStaticImageBlur(buffer, extension, dims, {
-                isDev,
-                root: root ?? process.cwd(),
-              });
-            } catch (error) {
-              console.warn(`[vinext] Failed to make the blur placeholder of ${imagePath}:`, error);
+              const { imageSize } = await import("image-size");
+              buffer = fs.readFileSync(imagePath);
+              const result = imageSize(buffer);
+              dims = { width: result.width ?? 0, height: result.height ?? 0 };
+            } catch {
+              buffer = undefined;
             }
+            let blur: StaticImageBlur = { blurWidth: 0, blurHeight: 0 };
+            if (buffer) {
+              let extension = path.extname(imagePath).slice(1).toLowerCase();
+              if (extension === "jpg") extension = "jpeg";
+              try {
+                blur = await getStaticImageBlur(buffer, extension, dims, {
+                  isDev,
+                  root: root ?? process.cwd(),
+                });
+              } catch (error) {
+                console.warn(
+                  `[vinext] Failed to make the blur placeholder of ${imagePath}:`,
+                  error,
+                );
+              }
+            }
+            meta = { ...dims, ...blur };
+            if (buffer) cache.set(imagePath, meta);
           }
-          meta = { ...dims, ...blur };
-          if (buffer) cache.set(imagePath, meta);
-        }
 
-        if (isDev && meta.blurWidth > 0) {
-          // As in `next dev`, the dev server makes the placeholder on request.
-          return [
-            `import url from ${JSON.stringify(imagePath + "?vinext-image-url")};`,
-            `const meta = ${JSON.stringify(meta)};`,
-            `meta.blurDataURL = ${JSON.stringify(`${nextConfig.basePath}/_next/image?`)} + ` +
-              `new URLSearchParams({ url, w: String(meta.blurWidth), q: "${BLUR_QUALITY}" });`,
-            "export default meta;",
-          ].join("\n");
-        }
-        return `export default ${JSON.stringify(meta)};`;
+          if (isDev && meta.blurWidth > 0) {
+            // As in `next dev`, the dev server makes the placeholder on request.
+            return [
+              `import url from ${JSON.stringify(imagePath + "?vinext-image-url")};`,
+              `const meta = ${JSON.stringify(meta)};`,
+              `meta.blurDataURL = ${JSON.stringify(`${nextConfig.basePath}/_next/image?`)} + ` +
+                `new URLSearchParams({ url, w: String(meta.blurWidth), q: "${BLUR_QUALITY}" });`,
+              "export default meta;",
+            ].join("\n");
+          }
+          return `export default ${JSON.stringify(meta)};`;
         },
       },
 

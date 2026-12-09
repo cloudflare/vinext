@@ -27,7 +27,7 @@ import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/life
 import { emitPrerenderPathManifest } from "../packages/vinext/src/build/prerender-paths.js";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { buildAppFixture, createIsolatedFixture } from "./helpers.js";
 
 const APP_FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-build-outdir");
 const PAGES_FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-build-outdir");
@@ -139,6 +139,26 @@ describe("build.outDir", () => {
       ]),
     );
     expect(listFiles(path.join(outDir, "client")).some((file) => file.endsWith(".js"))).toBe(true);
+  }, 180_000);
+
+  // Like Next.js's `<distDir>/BUILD_ID`, the server metadata follows
+  // build.outDir, not the bundle dirs. buildAppFixture sets custom RSC, SSR
+  // and client dirs and roots build.outDir in the same temp dir, so a build
+  // leaves nothing in the fixture's `dist` for a concurrent build to clobber.
+  it("keeps the test helper's build, BUILD_ID included, out of the fixture's dist", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    // The hybrid Pages Router bundle is only built by the build lifecycle.
+    fs.rmSync(path.join(fixtureDir, "pages"), { recursive: true });
+
+    const entryPath = await buildAppFixture(fixtureDir);
+    const outDir = path.dirname(path.dirname(entryPath));
+    temporaryDirs.push(outDir);
+
+    expect(fs.existsSync(path.join(fixtureDir, "dist"))).toBe(false);
+    expect(listFiles(path.join(outDir, "server"))).toEqual(
+      expect.arrayContaining(["index.js", "ssr/index.js", "BUILD_ID", "vinext-server.json"]),
+    );
+    expect(fs.readFileSync(path.join(outDir, "server", "BUILD_ID"), "utf-8").trim()).not.toBe("");
   }, 180_000);
 
   it("cleans, builds and prerenders a hybrid project under a relative build.outDir", async () => {

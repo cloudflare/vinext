@@ -2928,8 +2928,7 @@ export async function prerenderApp({
             // and the segments of a postponed page are written all the same
             // (export/routes/app-page.ts:190-205, v16.4.6).
             const hasCacheComponentData = responseCacheLife !== null || cacheTags.length > 0;
-            const measuresDynamicRender =
-              config.cacheComponents === true && hasCacheComponentData;
+            const measuresDynamicRender = config.cacheComponents === true && hasCacheComponentData;
             if (!ok || (cacheControl.includes("no-store") && !measuresDynamicRender)) {
               await response.body?.cancel();
               return {

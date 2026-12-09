@@ -5097,10 +5097,12 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
   it("keeps the layout's root params in the fallback shells of a page without generateStaticParams", async () => {
     const { parseAppPprShellState } =
       await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
-    const { fallbackHtml, fallbackPostponed, renderedPaths } =
-      await prerenderDynamicRootParamRoute(true, undefined, undefined, (pattern) =>
-        pattern === "layouts:[locale]" ? [{ locale: "en" }] : null,
-      );
+    const { fallbackHtml, fallbackPostponed, renderedPaths } = await prerenderDynamicRootParamRoute(
+      true,
+      undefined,
+      undefined,
+      (pattern) => (pattern === "layouts:[locale]" ? [{ locale: "en" }] : null),
+    );
 
     expect(renderedPaths).toContain("/en/blog/[slug]");
     expect(fallbackHtml).toContain("<!--vinext-ppr-dynamic-fallback-shell-->");
@@ -5125,26 +5127,29 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
       (pattern: string | null) =>
         pattern === "layouts:[locale]" ? [] : [{ locale: "en", slug: "hello" }],
     ],
-  ])("fails the build when %s generateStaticParams returns no params", async (_label, staticParamsFor) => {
-    const { EMPTY_GENERATE_STATIC_PARAMS_MESSAGE } =
-      await import("../packages/vinext/src/shims/internal/empty-generate-static-params-error.js");
-    const { renderedPaths, routes } = await prerenderDynamicRootParamRoute(
-      true,
-      undefined,
-      undefined,
-      staticParamsFor,
-    );
+  ])(
+    "fails the build when %s generateStaticParams returns no params",
+    async (_label, staticParamsFor) => {
+      const { EMPTY_GENERATE_STATIC_PARAMS_MESSAGE } =
+        await import("../packages/vinext/src/shims/internal/empty-generate-static-params-error.js");
+      const { renderedPaths, routes } = await prerenderDynamicRootParamRoute(
+        true,
+        undefined,
+        undefined,
+        staticParamsFor,
+      );
 
-    expect(routes).toContainEqual(
-      expect.objectContaining({
-        error: expect.stringContaining(EMPTY_GENERATE_STATIC_PARAMS_MESSAGE),
-        fatal: true,
-        route: "/:locale/blog/:slug",
-        status: "error",
-      }),
-    );
-    expect(renderedPaths.filter((pathname) => pathname.includes("blog"))).toEqual([]);
-  });
+      expect(routes).toContainEqual(
+        expect.objectContaining({
+          error: expect.stringContaining(EMPTY_GENERATE_STATIC_PARAMS_MESSAGE),
+          fatal: true,
+          route: "/:locale/blog/:slug",
+          status: "error",
+        }),
+      );
+      expect(renderedPaths.filter((pathname) => pathname.includes("blog"))).toEqual([]);
+    },
+  );
 
   // Ported from Next.js: test/e2e/app-dir/ensure-static-navigation and
   // test/e2e/app-dir/ensure-static-navigation-runtime

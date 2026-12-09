@@ -67,7 +67,9 @@ describe("createOutputRootExternalsPlugin", () => {
     // per plugin over the whole chunk; one pass builds one.
     const externals = new OutputRootExternals();
     externals.add(targets);
-    externals.add(new Map([["virtual:vinext-action-owner-manifest", "__vinext_action_owner_manifest.js"]]));
+    externals.add(
+      new Map([["virtual:vinext-action-owner-manifest", "__vinext_action_owner_manifest.js"]]),
+    );
     externals.setEnvironment(
       "ssr",
       new Map([["virtual:vinext-pages-client-assets", "../vinext-client-assets.js"]]),

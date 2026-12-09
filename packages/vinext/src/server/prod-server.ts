@@ -275,6 +275,77 @@ const serverEntryRequireDispatcher = new Proxy(
   },
 );
 
+/**
+ * The process globals a built entry installs as it evaluates: plugin-rsc's
+ * module loaders (the RSC entry sets the server and internal ones, the SSR
+ * entry the client one as the first render imports it) and the webpack names
+ * React's Flight client and vinext's client-reference loader read. Two
+ * servers started in one process would otherwise share them, and the server
+ * started last would resolve the other's client references against its own
+ * build ("client reference not found"). Next.js keeps its equivalents,
+ * `__next_require__` and `__next_chunk_load__`, to the render that uses them
+ * by installing them again at the start of every render
+ * (server/app-render/app-render.tsx); here each server entry keeps its own
+ * values, read and written through the entry scope its requests run in.
+ */
+const SERVER_ENTRY_SCOPED_GLOBALS = [
+  "__vite_rsc_require__",
+  "__vite_rsc_client_require__",
+  "__vite_rsc_server_require__",
+  "__webpack_chunk_load__",
+  "__webpack_require__",
+] as const;
+
+type ServerEntryGlobals = Map<string, unknown>;
+
+// What code outside any server entry scope (the embedding, a dev server in the
+// same process) sees and sets, and what an entry falls back to for a global it
+// never set itself.
+const unscopedGlobals: ServerEntryGlobals = new Map();
+// One record per built entry file, shared by every resolver created for it.
+const serverEntryGlobalsByPath = new Map<string, ServerEntryGlobals>();
+const serverEntryGlobals = new WeakMap<ServerEntryRequire, ServerEntryGlobals>();
+const scopedGlobalGetters = new Map<string, () => unknown>();
+
+function activeServerEntryGlobals(): ServerEntryGlobals {
+  const entryRequire = serverEntryRequireStorage.getStore();
+  return (entryRequire && serverEntryGlobals.get(entryRequire)) ?? unscopedGlobals;
+}
+
+function installServerEntryScopedGlobals(): void {
+  for (const key of SERVER_ENTRY_SCOPED_GLOBALS) {
+    let get = scopedGlobalGetters.get(key);
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+    if (get && descriptor?.get === get) continue;
+    if (descriptor && !descriptor.configurable) continue;
+    if (!get) {
+      get = () => {
+        const scoped = activeServerEntryGlobals();
+        return scoped.has(key) ? scoped.get(key) : unscopedGlobals.get(key);
+      };
+      scopedGlobalGetters.set(key, get);
+    }
+    // A value set before the accessor went in (or after something deleted it)
+    // belongs to whoever set it outside an entry scope.
+    if (descriptor) {
+      unscopedGlobals.set(
+        key,
+        "value" in descriptor ? descriptor.value : descriptor.get?.call(globalThis),
+      );
+    } else {
+      unscopedGlobals.delete(key);
+    }
+    Object.defineProperty(globalThis, key, {
+      configurable: true,
+      enumerable: false,
+      get,
+      set(value: unknown) {
+        activeServerEntryGlobals().set(key, value);
+      },
+    });
+  }
+}
+
 function runWithServerEntryRequire<T>(entryRequire: ServerEntryRequire, callback: () => T): T {
   // Keep one process-global dispatcher installed for the lifetime of the Node
   // adapter. The resolver itself is entry-scoped through AsyncLocalStorage;
@@ -282,11 +353,22 @@ function runWithServerEntryRequire<T>(entryRequire: ServerEntryRequire, callback
   // resolver captured above, or intentionally throw the adapter-specific
   // error from activeServerEntryRequire when no resolver existed.
   globalThis.require = serverEntryRequireDispatcher;
+  // Installed again on every entry, like the dispatcher above, in case
+  // something replaced or deleted the accessors in between.
+  installServerEntryScopedGlobals();
   return serverEntryRequireStorage.run(entryRequire, callback);
 }
 
 function createServerEntryRequire(entryPath: string): ServerEntryRequire {
-  return createRequire(pathToFileURL(entryPath));
+  const entryRequire = createRequire(pathToFileURL(entryPath));
+  const resolvedPath = path.resolve(entryPath);
+  let globals = serverEntryGlobalsByPath.get(resolvedPath);
+  if (!globals) {
+    globals = new Map();
+    serverEntryGlobalsByPath.set(resolvedPath, globals);
+  }
+  serverEntryGlobals.set(entryRequire, globals);
+  return entryRequire;
 }
 
 // oxlint-disable-next-line typescript/no-explicit-any -- built entry modules are untyped, matching the previous inline `await import(...)`

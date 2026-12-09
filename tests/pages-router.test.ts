@@ -5213,15 +5213,11 @@ describe("Virtual server entry generation", () => {
     // plugins/styled-jsx.ts), which vinext's runner evaluates with
     // `module`/`exports` (CommonJsCompatEvaluator in server/dev-module-runner.ts);
     // `ssrLoadModule`'s plain ESM evaluator has no `module`.
-    const { createDirectRunner } = await import(
-      "../packages/vinext/src/server/dev-module-runner.js"
-    );
+    const { createDirectRunner } =
+      await import("../packages/vinext/src/server/dev-module-runner.js");
     const runner = createDirectRunner(testServer.environments.ssr);
     try {
-      const entry = (await runner.import("virtual:vinext-server-entry")) as Record<
-        string,
-        unknown
-      >;
+      const entry = (await runner.import("virtual:vinext-server-entry")) as Record<string, unknown>;
 
       // Verify it exports the expected functions
       expect(typeof entry.renderPage).toBe("function");
@@ -12732,9 +12728,7 @@ export default function Page() { return <p>bare css module</p>; }
       const html = await response.text();
       expect(html).toContain("bare css module");
       const cssBasename = path.basename(cssWithMarker[0]);
-      expect(getStylesheetHrefs(html).some((href) => href.endsWith(`/${cssBasename}`))).toBe(
-        true,
-      );
+      expect(getStylesheetHrefs(html).some((href) => href.endsWith(`/${cssBasename}`))).toBe(true);
     } finally {
       await fsp.rm(root, { recursive: true, force: true });
     }

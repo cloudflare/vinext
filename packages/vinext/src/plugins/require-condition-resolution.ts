@@ -200,24 +200,24 @@ export function createRequireConditionResolutionPlugin(
       // As resolveId: only the `.vinext-require.<moduleType>` ids.
       filter: { id: /\.vinext-require\.\w+$/ },
       async handler(id) {
-      const target = virtualTargets.get(id);
-      if (!target) return;
-      this.addWatchFile(target.file);
-      try {
-        return {
-          code: await readFile(target.file, "utf8"),
-          moduleType: target.moduleType,
-        };
-      } catch (error) {
-        const code =
-          typeof error === "object" && error !== null && "code" in error
-            ? Reflect.get(error, "code")
-            : undefined;
-        // Match Vite's filesystem loader: allow the normal load pipeline to
-        // produce its contextual missing-file error for stale or proxy ids.
-        if (code === "ENOENT" || code === "EISDIR") return;
-        throw error;
-      }
+        const target = virtualTargets.get(id);
+        if (!target) return;
+        this.addWatchFile(target.file);
+        try {
+          return {
+            code: await readFile(target.file, "utf8"),
+            moduleType: target.moduleType,
+          };
+        } catch (error) {
+          const code =
+            typeof error === "object" && error !== null && "code" in error
+              ? Reflect.get(error, "code")
+              : undefined;
+          // Match Vite's filesystem loader: allow the normal load pipeline to
+          // produce its contextual missing-file error for stale or proxy ids.
+          if (code === "ENOENT" || code === "EISDIR") return;
+          throw error;
+        }
       },
     },
     transform: {
