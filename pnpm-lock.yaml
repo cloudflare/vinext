@@ -1511,6 +1511,8 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-static: {}
+
   tests/fixtures/app-cjs-mjs-pages: {}
 
   tests/fixtures/app-cjs-nested-module-scope: {}

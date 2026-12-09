@@ -933,9 +933,11 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // paths, on the first on-demand render of an unknown path. Dev has no ISR.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/index.ts
   // Any segment's generator still sets this default, which the fetch shim and
-  // cacheComponents fallback shells read.
-  const hasStaticRevalidateDefault =
-    options.isProduction && options.pprRuntime === undefined && isNextStaticEligible;
+  // cacheComponents fallback shells read. With cacheComponents, a prerender
+  // that collects no cacheLife keeps INFINITE_CACHE, which Next.js also stores
+  // as `revalidate = false`, so the default holds there too.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/app-render.tsx
+  const hasStaticRevalidateDefault = options.isProduction && isNextStaticEligible;
   const currentRevalidateSeconds =
     options.revalidateSeconds ??
     (hasStaticRevalidateDefault || options.hasAnyGenerateStaticParams ? Infinity : null);
@@ -1229,7 +1231,6 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
               (revalidationDynamicConfig === "force-static" ||
               revalidationDynamicConfig === "error" ||
               (options.isProduction &&
-                options.pprRuntime === undefined &&
                 (revalidationInterceptConfig?.isStaticEligible ??
                   options.resolveRouteStaticEligible(revalidationTarget.route)))
                 ? Infinity

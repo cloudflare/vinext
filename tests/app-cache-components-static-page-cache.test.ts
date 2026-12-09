@@ -1,0 +1,75 @@
+/**
+ * With `cacheComponents: true`, a static App Router page that reads no dynamic
+ * API and claims no cacheLife is stored like Next.js's prerender, which keeps
+ * INFINITE_CACHE and stores it as `revalidate: false`. A second request is a
+ * cache HIT. A page that reads a request API is still never stored.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { createBuilder } from "vite";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import vinext from "../packages/vinext/src/index.js";
+import { createIsolatedFixture } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/app-cache-components-static");
+
+describe("cacheComponents static page without cacheLife", () => {
+  let root: string;
+  let server: import("node:http").Server | undefined;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    root = await createIsolatedFixture(FIXTURE_DIR, "vinext-cc-static-");
+    const builder = await createBuilder({
+      root,
+      configFile: false,
+      plugins: [vinext({ appDir: root })],
+      logLevel: "silent",
+    });
+    await builder.buildApp();
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    ({ server } = await startProdServer({
+      port: 0,
+      outDir: path.join(root, "dist"),
+      noCompression: true,
+    }));
+    const addr = server.address();
+    baseUrl = `http://localhost:${typeof addr === "object" && addr ? addr.port : 0}`;
+  }, 120_000);
+
+  afterAll(() => {
+    server?.close();
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  async function twice(pathname: string, init?: RequestInit) {
+    const first = await fetch(`${baseUrl}${pathname}`, init);
+    await first.text();
+    // Give a background cache write a moment to land.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const second = await fetch(`${baseUrl}${pathname}`, init);
+    const body = await second.text();
+    return { first, second, body };
+  }
+
+  it("stores a page whose 'use cache' function sets a cacheLife", async () => {
+    const { second, body } = await twice("/cached");
+    expect(body).toContain("cached value");
+    expect(second.headers.get("x-vinext-cache")).toBe("HIT");
+  });
+
+  it("stores a static page with no cacheLife until it is revalidated", async () => {
+    const { first, second, body } = await twice("/terms");
+    expect(body).toContain("Terms of service");
+    expect(first.headers.get("x-vinext-cache")).toBe("MISS");
+    expect(second.headers.get("x-vinext-cache")).toBe("HIT");
+    expect(second.headers.get("cache-control")).toBe("s-maxage=31536000, stale-while-revalidate");
+  });
+
+  it("never stores a page that reads cookies()", async () => {
+    const { second, body } = await twice("/dynamic", { headers: { cookie: "theme=dark" } });
+    expect(body).toContain("dark");
+    expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
+    expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+  });
+});
