@@ -1312,7 +1312,21 @@ function buildExtractedLocalFontFaceCSS(
  *   mirrors `createGoogleFontsPlugin`, which takes `shimsDir` for the same
  *   reason.
  */
-export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOptions): Plugin {
+export const LOCAL_FONTS_PLUGIN_NAME = "vinext:local-fonts";
+
+export type LocalFontsPluginApi = {
+  /**
+   * Whether `id` is a stylesheet this plugin extracted from a `localFont()`
+   * call (any query). Next.js's font loader emits its CSS as a CSS module, so
+   * checks for first-party global CSS must not see it.
+   */
+  isExtractedFontStylesheet(id: string): boolean;
+};
+
+export function createLocalFontsPlugin(
+  shimsDir: string,
+  fontCss?: FontCssOptions,
+): Plugin<LocalFontsPluginApi> {
   // Parsed fallback metrics keyed by font file path, so a font is read once
   // even though every environment transforms the module that loads it.
   // `null` records a file that couldn't be read as a font.
@@ -1354,8 +1368,16 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
   }
 
   return {
-    name: "vinext:local-fonts",
+    name: LOCAL_FONTS_PLUGIN_NAME,
     enforce: "pre",
+
+    api: {
+      isExtractedFontStylesheet(id) {
+        const file = stripViteModuleQuery(id);
+        const match = EXTRACTED_LOCAL_FONT_CSS_RE.exec(file);
+        return match !== null && extractedFontCss.get(match[1])?.id === file;
+      },
+    },
 
     watchChange(id) {
       fontMetricsCache.delete(toSlash(id));

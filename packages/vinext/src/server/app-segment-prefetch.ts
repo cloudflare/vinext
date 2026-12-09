@@ -22,6 +22,10 @@ import {
 } from "./app-page-static-shell-prefetch.js";
 import { bytesToBase64 } from "./app-rsc-embedded-chunks.js";
 import {
+  PRERENDER_JSON_HEADERS,
+  segmentDataToBase64,
+} from "./app-prerender-segment-data-response.js";
+import {
   VINEXT_RSC_CONTENT_TYPE,
   VINEXT_RSC_VARY_HEADER,
   applyRscCompatibilityIdHeader,
@@ -387,21 +391,6 @@ export async function serveAppPageSegmentPrefetch<TRoute extends AppPageDispatch
   return serveFromEntry(options, rendered, header, false, cache);
 }
 
-function segmentDataToBase64(
-  segmentData: NonNullable<CachedAppPageValue["segmentData"]>,
-): Record<string, string> {
-  const encoded: Record<string, string> = {};
-  for (const [key, body] of Object.entries(segmentData)) {
-    encoded[key] = bytesToBase64(new Uint8Array(body));
-  }
-  return encoded;
-}
-
-const PRERENDER_JSON_HEADERS = {
-  "cache-control": "no-store",
-  "content-type": "application/json",
-};
-
 /**
  * The build's segment-data request for a Cache Components page
  * (`/__vinext/prerender/segment-data`, forwarded here by the RSC handler): the
@@ -450,22 +439,6 @@ export async function servePrerenderStaticShellSegmentData<TRoute extends AppPag
         },
       ),
     }),
-    { headers: PRERENDER_JSON_HEADERS },
-  );
-}
-
-/**
- * The build's segment-data answer for a page without Cache Components: the
- * segments of the payload the build sent, which its RSC entry stores.
- */
-export function createPrerenderRscSegmentDataResponse(
-  segmentData: CachedAppPageValue["segmentData"] | null,
-): Response {
-  if (!segmentData) {
-    return new Response(null, { headers: { "cache-control": "no-store" }, status: 404 });
-  }
-  return new Response(
-    JSON.stringify({ entry: "rsc", segmentData: segmentDataToBase64(segmentData) }),
     { headers: PRERENDER_JSON_HEADERS },
   );
 }

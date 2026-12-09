@@ -1578,7 +1578,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       },
       collectPrefetchHints: options.collectPrefetchHints,
       async collectSegmentData({ pathname: pagePathname, pattern, rscData }) {
-        const { createPrerenderRscSegmentDataResponse } = await import("./app-segment-prefetch.js");
+        // Not app-segment-prefetch.js: this handler is in the request stage,
+        // whose closure must stay free of the segment codec.
+        const { createPrerenderRscSegmentDataResponse } =
+          await import("./app-prerender-segment-data-response.js");
         if (rscData !== null) {
           return createPrerenderRscSegmentDataResponse(
             (await options.collectSegmentData?.({ pathname: pagePathname, pattern, rscData })) ??

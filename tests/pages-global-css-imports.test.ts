@@ -86,6 +86,23 @@ describe("Pages Router global CSS imports", () => {
     expect(found).toEqual([]);
   });
 
+  it("allows the stylesheets next/font generated, and only those", () => {
+    // vinext's `?url` module for the extracted `@font-face` stylesheet
+    // imports the stylesheet itself; Next.js emits that CSS as a CSS module.
+    const fontCss = `${ROOT}/pages/__vinext_local_font_abc123.css`;
+    const lookalike = `${ROOT}/pages/__vinext_local_font_def456.css`;
+    const found = findPagesGlobalCssImports(
+      graph({
+        [INDEX]: [`${fontCss}?url`, lookalike],
+        [`${fontCss}?url`]: [fontCss],
+      }),
+      new Set([INDEX]),
+      null,
+      (id) => id.split("?")[0] === fontCss,
+    );
+    expect(found).toEqual([{ importer: INDEX, stylesheet: lookalike }]);
+  });
+
   it("ignores modules outside the pages graph", () => {
     const orphan = `${ROOT}/other/entry.js`;
     const found = findPagesGlobalCssImports(

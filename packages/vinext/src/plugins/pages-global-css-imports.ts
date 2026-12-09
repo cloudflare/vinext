@@ -21,6 +21,7 @@ import path from "pathslash";
 import type { Plugin } from "vite";
 import { reportNextBuildError } from "../build/build-error-report.js";
 import { NODE_MODULES_PATH_RE, stripViteModuleQuery } from "../utils/path.js";
+import { LOCAL_FONTS_PLUGIN_NAME, type LocalFontsPluginApi } from "./fonts.js";
 
 // Turbopack's `CssModule`: the stylesheet languages Next compiles as global CSS.
 const GLOBAL_STYLESHEET_RE = /\.(?:css|scss|sass)$/i;
@@ -60,11 +61,15 @@ function isStylesheet(id: string): boolean {
  * The imports of first-party global CSS that Next.js rejects, found by walking
  * the graph from the Pages Router roots (`roots`, canonical file paths of the
  * pages and `_app`). `appFile` is the canonical path of `pages/_app`, or null.
+ * `isFontLoaderStylesheet` names the stylesheets next/font generated: Next.js's
+ * font loader emits its CSS as a CSS module (next-font-loader), never as global
+ * CSS, so a page that calls `localFont()` imports no global stylesheet.
  */
 export function findPagesGlobalCssImports(
   graph: PagesGlobalCssGraph,
   roots: ReadonlySet<string>,
   appFile: string | null,
+  isFontLoaderStylesheet: (id: string) => boolean = () => false,
 ): PagesGlobalCssImport[] {
   const pending: string[] = [];
   for (const id of graph.moduleIds) {
@@ -81,7 +86,8 @@ export function findPagesGlobalCssImports(
       if (
         !importerIsExempt &&
         isGlobalStylesheet(imported) &&
-        !NODE_MODULES_PATH_RE.test(stripViteModuleQuery(imported))
+        !NODE_MODULES_PATH_RE.test(stripViteModuleQuery(imported)) &&
+        !isFontLoaderStylesheet(imported)
       ) {
         found.push({ importer, stylesheet: imported });
       }
@@ -130,6 +136,9 @@ export function createPagesGlobalCssImportsPlugin(options: {
     async buildEnd(error) {
       if (error || !options.isEnabled()) return;
       if (this.environment?.config.consumer !== "client") return;
+      const localFonts = this.environment.config.plugins.find(
+        (plugin): plugin is Plugin<LocalFontsPluginApi> => plugin.name === LOCAL_FONTS_PLUGIN_NAME,
+      );
       const found = findPagesGlobalCssImports(
         {
           moduleIds: this.getModuleIds(),
@@ -140,6 +149,7 @@ export function createPagesGlobalCssImportsPlugin(options: {
         },
         await options.getPagesRoots(),
         options.getAppFile(),
+        (id) => localFonts?.api?.isExtractedFontStylesheet(id) ?? false,
       );
       if (found.length === 0) return;
       const root = options.getRoot();
