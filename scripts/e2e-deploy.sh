@@ -637,13 +637,17 @@ function normalizeAppRouterReactDeps() {
 // node_modules (vinext is installed via a `file:` symlink, so its transitive
 // deps live under `.vinext-local-package/node_modules`, which Node's ESM
 // resolver can't see from `<test-app>/dist/...`).
+// `@mdx-js/react` is not one of them: vinext never imports it, and installing
+// it changes what `next-mdx-import-source-file` resolves to (Turbopack picks
+// `@mdx-js/react` over `@next/mdx/mdx-components.js` when the app has it, and
+// its module-level createContext fails in React Server Components), so a
+// fixture gets it only when its test declares it, as in Next.js's harness.
 for (const dep of [
   'vite',
   '@vitejs/plugin-react',
   '@vitejs/plugin-rsc',
   'react-server-dom-webpack',
   '@mdx-js/rollup',
-  '@mdx-js/react',
   'ipaddr.js',
 ]) {
   if (!pkg.devDependencies[dep] && !pkg.dependencies?.[dep]) {

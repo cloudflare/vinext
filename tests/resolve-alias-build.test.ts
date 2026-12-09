@@ -95,4 +95,21 @@ export default function Home() {
       }),
     ).resolves.toBeUndefined();
   }, 180_000);
+
+  // test/e2e/app-dir/scss/npm-import-tilde: `'/*': './*'` maps Turbopack's
+  // server-relative requests to the project. vinext's entries import its
+  // runtime by absolute path; remapping those under the project failed the
+  // build with UNLOADABLE_DEPENDENCY.
+  it("builds when a turbopack.resolveAlias `/*` key maps to the project", async () => {
+    await expect(
+      buildPagesFixture(`{ turbopack: { resolveAlias: { "/*": "./*", "~*": "*" } } }`, {
+        "lib/value.ts": `export const value = "from the project root";\n`,
+        "pages/index.tsx": `import { value } from "/lib/value";
+export default function Home() {
+  return <p>{value}</p>;
+}
+`,
+      }),
+    ).resolves.toBeUndefined();
+  }, 180_000);
 });

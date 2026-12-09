@@ -375,7 +375,7 @@ import {
 } from "./plugins/instrumentation-client.js";
 import { createNextIntlCatalogPlugin } from "./plugins/next-intl-catalog.js";
 import { createWebpackLoadersPlugin } from "./plugins/webpack-loaders.js";
-import { createStyledJsxPlugin } from "./plugins/styled-jsx.js";
+import { createStyledJsxPlugin, styledJsxExternalSpecifiers } from "./plugins/styled-jsx.js";
 import { createSwcPluginsPlugin } from "./plugins/swc-plugins.js";
 import { createNextCjsViewsPlugin } from "./plugins/next-cjs-views.js";
 import { resolveVinextPackageRoot } from "./utils/vinext-root.js";
@@ -592,6 +592,10 @@ import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
 import { createEmptyAliasPlugin } from "./plugins/empty-alias.js";
 import { createMdxImportSourcePlugin } from "./plugins/mdx-import-source.js";
+import {
+  maskFunctionScopedRequires,
+  restoreFunctionScopedRequires,
+} from "./plugins/lazy-require.js";
 import { createConcurrentRouterQueuePlugin } from "./plugins/concurrent-router-queue.js";
 import { createServiceWorkerPlugin } from "./plugins/service-worker.js";
 import {
@@ -2014,11 +2018,40 @@ function wildcardAliasEntry(find: string, replacement: string): Alias {
   if (star === -1) return { find, replacement };
   const prefix = escapeRegExp(find.slice(0, star));
   const suffix = escapeRegExp(find.slice(star + 1));
+  const exclusions = find.slice(0, star) === "/" ? fileSystemPathExclusion(replacement) : "";
   return {
-    find: new RegExp(`^${prefix}(.*)${suffix}$`),
+    find: new RegExp(`^${prefix}${exclusions}(.*)${suffix}$`),
     // Literal `$` in the target, then the capture for its `*`.
     replacement: replacement.replaceAll("$", "$$$$").replace("*", () => "$1"),
   };
+}
+
+/**
+ * A `/*` key (test/e2e/app-dir/scss/npm-import-tilde: `'/*': './*'`) matches
+ * Turbopack's server-relative requests: Turbopack's file system starts at the
+ * project, so `/x` can only mean a project file. Vite ids are OS paths, and
+ * vinext's entries import its runtime and React by absolute path
+ * (`/home/…/vinext/dist/…`), which the alias would remap under the project.
+ * A request whose first segment is a top-level directory of the OS root that
+ * the alias target lacks is such a path, so the alias leaves it alone, as it
+ * does Vite's `/@fs/` and `/@id/` ids.
+ */
+function fileSystemPathExclusion(replacement: string): string {
+  const star = replacement.indexOf("*");
+  const target = star === -1 ? "" : toSlash(replacement.slice(0, star));
+  if (process.platform === "win32" || !target.startsWith("/")) return "";
+  let osRootEntries: string[];
+  let targetEntries: Set<string>;
+  try {
+    osRootEntries = fs.readdirSync("/");
+    targetEntries = new Set(fs.readdirSync(target));
+  } catch {
+    return "";
+  }
+  const segments = osRootEntries
+    .filter((entry) => !targetEntries.has(entry))
+    .map((entry) => `${escapeRegExp(entry)}/`);
+  return `(?!(?:${[...segments, "@fs/", "@id/"].join("|")}))`;
 }
 
 // Vite 8 logs a deprecation warning when `resolve.alias` contains a
@@ -3726,20 +3759,28 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       const previous = transformBundledCommonJsDependencies;
       transformProjectLocalCommonJs = projectLocal && isDev;
       transformBundledCommonJsDependencies = bundledDependency;
+      // A build keeps `require()` calls inside functions lazy, as webpack and
+      // Turbopack do: Rolldown bundles them, so vite-plugin-commonjs must not
+      // hoist them (see src/plugins/lazy-require.ts).
+      const lazyRequireCode = isDev ? null : maskFunctionScopedRequires(code, id);
       let result: ReturnType<typeof commonJsTransform>;
       try {
         // Do not await here: the filter is consulted synchronously while this
         // environment-scoped flag is set. The remaining async transform work
         // does not read it, so concurrent module transforms cannot cross-talk.
-        result = commonJsTransform.call(this, code, id, ...args);
+        result = commonJsTransform.call(this, lazyRequireCode ?? code, id, ...args);
       } finally {
         transformProjectLocalCommonJs = previousProjectLocal;
         transformBundledCommonJsDependencies = previous;
       }
-      return Promise.resolve(result).then((transformed) => {
-        if (typeof transformed !== "object" || typeof transformed?.code !== "string") {
-          return transformed;
+      return Promise.resolve(result).then((output) => {
+        if (typeof output !== "object" || typeof output?.code !== "string") {
+          return output;
         }
+        const transformed = {
+          ...output,
+          code: lazyRequireCode === null ? output.code : restoreFunctionScopedRequires(output.code),
+        };
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
         if (stripped !== undefined) return { ...transformed, code: stripped };
         // `module.exports = { foo }` exports `foo` to a named import, as in
@@ -4959,6 +5000,13 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // the define they never ran and a navigation that lost the network
         // fell back to a document load (test/e2e/app-dir/use-offline).
         defines["process.env.__NEXT_USE_OFFLINE"] = JSON.stringify(nextConfig.useOffline);
+        // `experimental.optimisticRouting`, a raw boolean as Next.js's
+        // define-env.ts emits it. It gates the segment cache's prediction of
+        // a route entry from a known URL of the same route
+        // (segment-cache/cache.ts:605, `matchKnownRoute`).
+        defines["process.env.__NEXT_OPTIMISTIC_ROUTING"] = JSON.stringify(
+          nextConfig.optimisticRouting,
+        );
         defines["process.env.__NEXT_TEST_MODE"] = JSON.stringify(
           process.env.__NEXT_TEST_MODE ?? false,
         );
@@ -5274,6 +5322,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               "work-unit-async-storage",
             ),
             "next/dist/server/request/root-params": path.join(shimsDir, "root-params"),
+            // `cacheLife` and `cacheTag` by their module paths, which
+            // `next/cache` re-exports (packages/next/cache.js, v16.4.6). Real
+            // Next's copies read `__NEXT_USE_CACHE` and Next's own work-unit
+            // store, so they throw or do nothing in a vinext render.
+            "next/dist/server/use-cache/cache-life": path.join(shimsDir, "cache"),
+            "next/dist/server/use-cache/cache-tag": path.join(shimsDir, "cache"),
             // Re-export public modules for internal path imports
             // "next/dist/client/components/navigation" in _reactServerShims (#834).
             "next/dist/server/config-shared": path.join(shimsDir, "internal", "utils"),
@@ -11686,12 +11740,17 @@ export const loadServerActionClient = ${
       runtimeModule: resolveRuntimeEntryModule("external-next-shims"),
       // Pages Router dependencies loaded from node_modules render in the SSR
       // environment; with React bundled there they get the bundle's copy.
-      getEnvironmentSpecifiers: (environmentName) =>
+      // Their styled-jsx is always the bundle's, whose registry the Pages
+      // render collects. Only a build loads them from node_modules.
+      getEnvironmentSpecifiers: (environmentName, mode) =>
         environmentName === "ssr" &&
         hasPagesDir &&
         !hasCloudflarePlugin &&
         nextConfig?.bundlePagesRouterDependencies !== true
-          ? bundledReactSpecifiers(nextConfig?.transpilePackages ?? [])
+          ? [
+              ...bundledReactSpecifiers(nextConfig?.transpilePackages ?? []),
+              ...(mode === "build" ? styledJsxExternalSpecifiers(nextSwcLoader) : []),
+            ]
           : [],
       // Their `next/*` imports reach the shims too. The registry is linked
       // before the build finds which of them stay external, so every declared

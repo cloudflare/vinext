@@ -3,7 +3,7 @@ import { createLogger, createServer, type ViteDevServer } from "vite-plus";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import vinext from "../packages/vinext/src/index.js";
 import { generateRouteTypes } from "../packages/vinext/src/typegen.js";
@@ -555,6 +555,167 @@ describe("generateRouteTypes", () => {
       const generated = await readFile(path.join(root, "next-env.d.ts"), "utf-8");
       expect(generated).toContain('/// <reference types="next" />');
       expect(generated).not.toContain('import "vinext/types";');
+    });
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/app-root-params-getters/typecheck.test.ts
+  // (fixtures/simple and fixtures/multiple-roots typecheck-validation.ts), against
+  // a Next.js 16.4.6 that declares `next/root-params` bare and
+  // `AppRouterInstance.bfcacheId` itself.
+  it("types next/root-params getters and merges with Next.js 16.4's AppRouterInstance", async () => {
+    await withTempProject(async (root) => {
+      await writeProjectFile(
+        root,
+        "package.json",
+        '{"private":true,"dependencies":{"vinext":"*","next":"*"}}\n',
+      );
+      for (const packageName of ["@types/node", "@types/react"]) {
+        await linkPackage(root, packageName);
+      }
+      // Copied rather than linked, so `next/*` imports in @vinext/types resolve
+      // to this project's Next.js and not to the workspace's.
+      await cp(
+        fileURLToPath(new URL("../packages/types/next", import.meta.url)),
+        path.join(root, "node_modules/@vinext/types/next"),
+        { recursive: true },
+      );
+      await cp(
+        fileURLToPath(new URL("../packages/types/package.json", import.meta.url)),
+        path.join(root, "node_modules/@vinext/types/package.json"),
+      );
+      await writeProjectFile(
+        root,
+        "node_modules/vinext/package.json",
+        JSON.stringify({
+          name: "vinext",
+          exports: { "./types/augmentations": { types: "./augmentations.d.ts" } },
+        }),
+      );
+      await cp(
+        fileURLToPath(
+          new URL("../packages/vinext/src/shims/next-shims-augmentations.d.ts", import.meta.url),
+        ),
+        path.join(root, "node_modules/vinext/augmentations.d.ts"),
+      );
+      await writeProjectFile(
+        root,
+        "node_modules/next/package.json",
+        '{"name":"next","version":"16.4.6","types":"index.d.ts"}\n',
+      );
+      await writeProjectFile(root, "node_modules/next/index.d.ts", "export {};\n");
+      await writeProjectFile(root, "node_modules/next/image-types/global.d.ts", "export {};\n");
+      // packages/next/root-params.d.ts in Next.js 16.4.6.
+      await writeProjectFile(
+        root,
+        "node_modules/next/root-params.d.ts",
+        "declare module 'next/root-params'\n",
+      );
+      // packages/next/src/shared/lib/app-router-context.shared-runtime.ts in Next.js 16.4.6.
+      await writeProjectFile(
+        root,
+        "node_modules/next/dist/shared/lib/app-router-context.shared-runtime.d.ts",
+        "export interface AppRouterInstance {\n  refresh(): void;\n  bfcacheId: string;\n}\n",
+      );
+
+      await writeProjectFile(root, "app/[lang]/[locale]/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/[lang]/[locale]/page.tsx", EMPTY_PAGE);
+      await writeProjectFile(root, "app/[lang]/[locale]/other/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/[lang]/[locale]/other/[slug]/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/[lang]/[locale]/other/[slug]/page.tsx", EMPTY_PAGE);
+      await writeProjectFile(root, "app/catch-all/[...path]/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/catch-all/[...path]/page.tsx", EMPTY_PAGE);
+      await writeProjectFile(root, "app/optional-catch-all/[[...path]]/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/optional-catch-all/[[...path]]/page.tsx", EMPTY_PAGE);
+      await writeProjectFile(
+        root,
+        "typecheck-validation.ts",
+        `import { lang, locale, path } from "next/root-params";
+// @ts-expect-error nonexistent is not a root param
+import { nonexistent as _nonexistent } from "next/root-params";
+import type { AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
+
+export async function validate(router: AppRouterInstance) {
+  const _langVal: string | undefined = await lang();
+  // @ts-expect-error lang() does not return a number
+  const _langBad: number = await lang();
+  const _localeVal: string | undefined = await locale();
+  // @ts-expect-error locale() does not return a number
+  const _localeBad: number = await locale();
+  const _pathVal: string[] | undefined = await path();
+  // @ts-expect-error path() does not return a plain string
+  const _pathBad: string = await path();
+  return router.bfcacheId satisfies string;
+}
+`,
+      );
+
+      await generateRouteTypes({ root });
+      expect(await readFile(path.join(root, ".next/types/root-params.d.ts"), "utf-8")).toBe(
+        `// Type definitions for Next.js root params (next/root-params)
+
+declare module 'next/root-params' {
+  export function lang(): Promise<string | undefined>
+  export function locale(): Promise<string | undefined>
+  export function path(): Promise<string[] | undefined>
+}
+`,
+      );
+
+      const tscPath = fileURLToPath(
+        new URL("bin/tsc", import.meta.resolve("typescript/package.json")),
+      );
+      // No --skipLibCheck: the bfcacheId conflict (TS2687) is reported in the
+      // declaration files themselves, as the Next.js build's type check saw it.
+      const result = spawnSync(
+        process.execPath,
+        [
+          tscPath,
+          "--ignoreConfig",
+          "--strict",
+          "--noEmit",
+          "--module",
+          "esnext",
+          "--moduleResolution",
+          "bundler",
+          "--target",
+          "es2022",
+          "--types",
+          "node",
+          path.join(root, "next-env.d.ts"),
+          path.join(root, "typecheck-validation.ts"),
+        ],
+        { cwd: root, encoding: "utf-8" },
+      );
+      expect(`${result.stdout ?? ""}${result.stderr ?? ""}`).toBe("");
+      expect(result.status).toBe(0);
+    });
+  });
+
+  it("types a root param that only some root layouts have as possibly undefined", async () => {
+    await withTempProject(async (root) => {
+      await writeProjectFile(root, "app/dashboard/[id]/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/dashboard/[id]/page.tsx", EMPTY_PAGE);
+      await writeProjectFile(root, "app/landing/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/landing/page.tsx", EMPTY_PAGE);
+      await generateRouteTypes({ root });
+      expect(await readFile(path.join(root, ".next/types/root-params.d.ts"), "utf-8")).toContain(
+        "  export function id(): Promise<string | undefined>\n",
+      );
+      expect(await readFile(path.join(root, ".next/types/routes.d.ts"), "utf-8")).toContain(
+        'import "./root-params.d.ts";',
+      );
+    });
+  });
+
+  it("writes an empty root-params module when the root layout is at /", async () => {
+    await withTempProject(async (root) => {
+      await writeProjectFile(root, "app/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/[slug]/layout.tsx", EMPTY_LAYOUT);
+      await writeProjectFile(root, "app/[slug]/page.tsx", EMPTY_PAGE);
+      await generateRouteTypes({ root });
+      expect(await readFile(path.join(root, ".next/types/root-params.d.ts"), "utf-8")).toBe(
+        "// Type definitions for Next.js root params (next/root-params)\n// No root params detected.\nexport {}\n",
+      );
     });
   });
 

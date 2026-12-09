@@ -4201,14 +4201,23 @@ describe("prerenderApp — prefetch hint collection", () => {
     expect(route).toMatchObject({ route: "/", status: "rendered", prefetchHints: HINT_TREE });
   });
 
-  it("skips an ordinary dynamic route without invoking the collector", async () => {
-    const { hintRequests, route } = await prerenderRootPage({
+  it("measures a dynamic Cache Components render without cached data too", async () => {
+    // Next.js 16.4.6 collects the hints of every prerendered Cache Components
+    // page (export/routes/app-page.ts), a plain `"use cache"` page included,
+    // which reports neither a cacheLife nor tags.
+    const { hintRequests, htmlWritten, route } = await prerenderRootPage({
       cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
-      hintsStatus: 500,
+      hintsStatus: 200,
     });
 
-    expect(route).toEqual({ route: "/", status: "skipped", reason: "dynamic" });
-    expect(hintRequests).toHaveLength(0);
+    expect(hintRequests).toHaveLength(1);
+    expect(route).toEqual({
+      route: "/",
+      status: "skipped",
+      reason: "dynamic",
+      prefetchHints: HINT_TREE,
+    });
+    expect(htmlWritten).toBe(false);
   });
 
   it("measures a dynamic Cache Components render with cached data without storing it", async () => {
@@ -4450,6 +4459,57 @@ describe("prerenderApp — per-segment prefetch output", () => {
         "index.segments/_tree.segment.rsc",
         "index.static-shell.rsc",
       ]);
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  it("collects a dynamic Cache Components page's segments without a cacheLife or tags", async () => {
+    // Ported from Next.js 16.4.6: export/routes/app-page.ts collects the
+    // segments of every prerendered page. A plain `"use cache"` page reports
+    // neither a cacheLife nor tags, and without its build tree `/_tree`
+    // disables prefetching for the route.
+    const result = await prerenderWithSegments({
+      cacheComponents: true,
+      cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
+      segmentStatus: 200,
+      segmentBody: {
+        entry: "static-shell",
+        value: { rscData: b64("shell"), segmentData: { "/_tree": b64("tree") } },
+        cacheControl: { revalidate: false },
+        tags: [],
+      },
+    });
+    try {
+      expect(result.segmentRequests).toHaveLength(1);
+      expect(result.route).toMatchObject({
+        status: "skipped",
+        reason: "dynamic",
+        segments: { entry: "static-shell", keys: ["/_tree"] },
+      });
+    } finally {
+      result.cleanup();
+    }
+  });
+
+  it("keeps the hint tree the segment-data server measured, with no hints request of its own", async () => {
+    // The build's render pool sends each request to the next server, and only
+    // the one that split the segments measured the route's tree, so the tree
+    // rides with the segments (app-rsc-handler.ts).
+    const tree = { name: "", param: null, prefetchHints: 64, slots: null };
+    const result = await prerenderWithSegments({
+      cacheComponents: true,
+      segmentStatus: 200,
+      segmentBody: {
+        entry: "static-shell",
+        value: { rscData: b64("shell"), segmentData: { "/_tree": b64("tree") } },
+        cacheControl: { revalidate: false },
+        tags: [],
+        prefetchHints: tree,
+      },
+    });
+    try {
+      expect(result.route).toMatchObject({ status: "rendered", prefetchHints: tree });
     } finally {
       result.cleanup();
     }

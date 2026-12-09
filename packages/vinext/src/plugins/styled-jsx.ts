@@ -70,6 +70,26 @@ function hasStyledJsxTag(source: string, id: string): boolean {
   return found;
 }
 
+/**
+ * The styled-jsx requests a Pages Router dependency loaded from node_modules
+ * receives the server bundle's styled-jsx for, so its `<style jsx>` rules
+ * reach the registry the Pages render collects (server/pages-styled-jsx.ts).
+ * Next.js's require hook pins the same three to the copy its server renders
+ * with, whatever styled-jsx the app installs
+ * (packages/next/src/server/require-hook.ts:24, v16.4.6). None when no `next`
+ * package provides styled-jsx: the bundle then has none to share.
+ */
+export function styledJsxExternalSpecifiers(
+  loader: Pick<NextSwcLoader, "getNextRequire">,
+): string[] {
+  try {
+    if (!loader.getNextRequire()?.resolve("styled-jsx/style")) return [];
+  } catch {
+    return [];
+  }
+  return ["styled-jsx", "styled-jsx/style", "styled-jsx/style.js"];
+}
+
 function createProjectRequire(projectRoot: string) {
   return createRequire(path.join(projectRoot, "package.json"));
 }

@@ -222,6 +222,20 @@ class PrerenderSegmentDataError extends Error {}
 const PRERENDER_RENDER_ERROR_MESSAGE = "Error occurred prerendering page";
 
 /**
+ * Headers every page render the build requests from its prerender server
+ * starts from. Next.js's export renders a page with a mocked request that has
+ * no headers (export/routes/app-page.ts, pages.ts), so no User-Agent: Node's
+ * fetch would otherwise send `user-agent: node`, which an `htmlLimitedBots`
+ * pattern matching every agent (`.*`) takes for an HTML-limited bot. The
+ * build then renders blocking metadata, and a page whose `generateMetadata()`
+ * reads request data fails to prerender, where Next.js streams it
+ * (export/worker.ts, `serveStreamingMetadata: true`).
+ */
+export const PRERENDER_PAGE_REQUEST_HEADERS: Readonly<Record<string, string>> = {
+  "user-agent": "",
+};
+
+/**
  * A page whose prerender reported an error. Given the failure, it prints what
  * Next.js's export worker does: the path's line, then the error the render
  * carried (export/worker.ts:625-641 in 16.4.6).
@@ -1296,7 +1310,7 @@ export async function prerenderPages({
           ? config.basePath
           : `${config.basePath ?? ""}${routeRequestPath}`;
       return fetch(`http://127.0.0.1:${port}${requestPath}`, {
-        headers: secretHeaders,
+        headers: { ...PRERENDER_PAGE_REQUEST_HEADERS, ...secretHeaders },
         redirect: "manual",
       });
     };
@@ -1976,7 +1990,11 @@ export async function prerenderApp({
         req.method !== "GET" && req.method !== "HEAD" ? await req.arrayBuffer() : undefined;
       return fetch(url, {
         method: req.method,
-        headers: { ...secretHeaders, ...Object.fromEntries(req.headers.entries()) },
+        headers: {
+          ...PRERENDER_PAGE_REQUEST_HEADERS,
+          ...secretHeaders,
+          ...Object.fromEntries(req.headers.entries()),
+        },
         body,
         redirect: "manual",
       });
@@ -2936,9 +2954,12 @@ export async function prerenderApp({
             // depends on prefetchInlining: without it the hint tree carries the
             // base hints only (collect-segment-data.tsx, `inlining === false`),
             // and the segments of a postponed page are written all the same
-            // (export/routes/app-page.ts:190-205, v16.4.6).
+            // (export/routes/app-page.ts:190-205, v16.4.6). That holds for
+            // every Cache Components page, not only one whose render reported
+            // a cacheLife or tags: a plain `"use cache"` page reports neither,
+            // and without its tree `/_tree` disables prefetching for it.
             const hasCacheComponentData = responseCacheLife !== null || cacheTags.length > 0;
-            const measuresDynamicRender = config.cacheComponents === true && hasCacheComponentData;
+            const measuresDynamicRender = config.cacheComponents === true;
             if (!ok || (cacheControl.includes("no-store") && !measuresDynamicRender)) {
               await response.body?.cancel();
               return {
@@ -3144,9 +3165,9 @@ export async function prerenderApp({
               fatal: true,
             };
           }
-          // Only a Cache Components render with cached data goes on, to have
-          // its prefetch hints measured; it is still not stored. Its own
-          // shell, when it has one, is.
+          // Only a Cache Components render goes on, to have its segments and
+          // prefetch hints measured; it is still not stored. Its own shell,
+          // when it has one, is.
           if (htmlRender.html === null || isFallback || htmlRender.isSpecialError) {
             const postponedShell = await renderPostponedShell();
             if (blockingShellError !== null) {
@@ -3157,10 +3178,29 @@ export async function prerenderApp({
                 fatal: true,
               };
             }
+            // Like Next.js, the route's prefetch hints come from its fallback
+            // shell too (export/routes/app-page.ts); nothing else is stored.
+            const fallbackHints =
+              isFallback && config.cacheComponents === true && !htmlRender.isSpecialError
+                ? (
+                    await writePrerenderSegmentData({
+                      rscHandler,
+                      urlPath,
+                      routePattern,
+                      rscData: null,
+                      cacheComponents: true,
+                      outDir,
+                      exportBasePath: mode === "export" ? (config.basePath ?? "") : null,
+                      prerenderRouteParamsHeader,
+                      measureOnly: true,
+                    })
+                  ).prefetchHints
+                : undefined;
             return {
               route: routePattern,
               status: "skipped",
               reason: "dynamic",
+              ...(fallbackHints ? { prefetchHints: fallbackHints } : {}),
               ...(postponedShell ? { postponedShell, path: urlPath } : {}),
             };
           }
@@ -3229,8 +3269,10 @@ export async function prerenderApp({
 
         // A dynamic page's own payload is a request's, so only a Cache
         // Components page, whose static shell is not, has segments then.
+        // A Cache Components fallback shell is only measured: Next.js collects
+        // its route's hints from it, but no page is served its segments.
         const segmentResult =
-          isFallback ||
+          (isFallback && config.cacheComponents !== true) ||
           htmlRender.isSpecialError ||
           (isDynamicRender && config.cacheComponents !== true)
             ? undefined
@@ -3242,6 +3284,8 @@ export async function prerenderApp({
                 cacheComponents: config.cacheComponents === true,
                 outDir,
                 exportBasePath: mode === "export" ? (config.basePath ?? "") : null,
+                prerenderRouteParamsHeader,
+                measureOnly: isFallback,
               });
         const segments = segmentResult?.segments;
         // Like Next.js's build (export/routes/app-page.ts collectPrefetchHints),
@@ -3256,10 +3300,13 @@ export async function prerenderApp({
         // (collect-segment-data.tsx, `inlining === false`). The server answers
         // 404 for a path it does not match to this route (a rewrite or a route
         // handler), or one without a tree.
-        let prefetchHints: TreePrefetch | undefined;
+        // The segment-data server measured it alongside the segments, which a
+        // separate request, sent to the next server of a render pool, can miss.
+        let prefetchHints: TreePrefetch | undefined = segmentResult?.prefetchHints;
         // A dynamic page without Cache Components is never prerendered in
         // Next.js, so it has no tree either.
         if (
+          prefetchHints === undefined &&
           !isFallback &&
           (config.cacheComponents === true ? true : rscData !== null && !isDynamicRender)
         ) {
@@ -3637,8 +3684,21 @@ async function writePrerenderSegmentData(options: {
   outDir: string;
   /** Export output is served as files under the basePath, and has no static shell entry. */
   exportBasePath: string | null;
+  /**
+   * The render's route params (a fallback shell's fallback param names), so
+   * the page's dispatch renders the same shell the document did.
+   */
+  prerenderRouteParamsHeader?: string | null;
+  /**
+   * Only measure the route's hint tree, writing and listing no segments: a
+   * fallback shell is never served as a page's segments, but Next.js still
+   * collects its route's prefetch hints from it (export/routes/app-page.ts).
+   */
+  measureOnly?: boolean;
 }): Promise<{
   segments?: PrerenderManifestSegments;
+  /** The route's hint tree, measured by the server that split the segments. */
+  prefetchHints?: TreePrefetch;
   shouldAttemptStaticShell: boolean;
   shouldAttemptStaticPrefetch?: boolean;
 }> {
@@ -3646,15 +3706,20 @@ async function writePrerenderSegmentData(options: {
     return { shouldAttemptStaticShell: false };
   }
   const search = new URLSearchParams({ pathname: options.urlPath, pattern: options.routePattern });
+  const requestHeaders = new Headers();
+  if (options.prerenderRouteParamsHeader) {
+    requestHeaders.set(VINEXT_PRERENDER_ROUTE_PARAMS_HEADER, options.prerenderRouteParamsHeader);
+  }
+  if (!options.cacheComponents && options.rscData !== null) {
+    requestHeaders.set("content-type", "application/octet-stream");
+  }
   const response = await options.rscHandler(
     new Request(`http://localhost${VINEXT_PRERENDER_SEGMENT_DATA_PATH}?${search}`, {
       method: "POST",
+      headers: requestHeaders,
       ...(options.cacheComponents || options.rscData === null
         ? {}
-        : {
-            body: options.rscData.slice().buffer,
-            headers: { "content-type": "application/octet-stream" },
-          }),
+        : { body: options.rscData.slice().buffer }),
     }),
   );
   if (response.status === 404) {
@@ -3668,8 +3733,15 @@ async function writePrerenderSegmentData(options: {
     );
   }
   let data: PrerenderSegmentDataResponse;
+  let prefetchHints: TreePrefetch | undefined;
   try {
-    data = parsePrerenderSegmentDataResponse(await response.json());
+    const json: unknown = await response.json();
+    // The segment-data endpoint adds the hint tree its server measured
+    // (app-rsc-handler.ts), so a render pool never splits the two.
+    if (isUnknownRecord(json) && isUnknownRecord(json.prefetchHints)) {
+      prefetchHints = json.prefetchHints as TreePrefetch;
+    }
+    data = parsePrerenderSegmentDataResponse(json);
   } catch (error) {
     throw new PrerenderSegmentDataError(
       `[vinext] prerenderApp: segment data collection for ${options.urlPath} returned ${
@@ -3694,6 +3766,9 @@ async function writePrerenderSegmentData(options: {
   // deopts the shell deopts the prefetch (collect-segment-data.tsx:413-424).
   const shouldAttemptStaticPrefetch =
     shouldAttemptStaticShell && data.entry === "static-shell" && data.shouldAttemptStaticPrefetch;
+  const hints = prefetchHints ? { prefetchHints } : {};
+  if (options.measureOnly)
+    return { shouldAttemptStaticShell, shouldAttemptStaticPrefetch, ...hints };
   const isExport = options.exportBasePath !== null;
   const basePath = options.exportBasePath?.replace(/^\/+|\/+$/g, "") ?? "";
   const prefix = basePath === "" ? "" : `${basePath}/`;
@@ -3719,7 +3794,7 @@ async function writePrerenderSegmentData(options: {
     console.warn(
       `[vinext] prerenderApp: segment prefetch data for ${options.urlPath} left out: ${JSON.stringify(tooLong[0])} has a part longer than ${MAX_FILE_NAME_BYTES} bytes.`,
     );
-    return { shouldAttemptStaticShell, shouldAttemptStaticPrefetch };
+    return { shouldAttemptStaticShell, shouldAttemptStaticPrefetch, ...hints };
   }
   for (const [relativePath, base64] of files) {
     const fullPath = resolvePrerenderOutputFile(options.outDir, relativePath);
@@ -3727,9 +3802,9 @@ async function writePrerenderSegmentData(options: {
     fs.writeFileSync(fullPath, Buffer.from(base64, "base64"));
   }
   // Nothing seeds an export, so it lists no segments.
-  if (isExport) return { shouldAttemptStaticShell, shouldAttemptStaticPrefetch };
+  if (isExport) return { shouldAttemptStaticShell, shouldAttemptStaticPrefetch, ...hints };
   if (data.entry === "rsc") {
-    return { segments: { entry: "rsc", keys }, shouldAttemptStaticShell: false };
+    return { segments: { entry: "rsc", keys }, shouldAttemptStaticShell: false, ...hints };
   }
   return {
     segments: {
@@ -3743,6 +3818,7 @@ async function writePrerenderSegmentData(options: {
     },
     shouldAttemptStaticShell,
     shouldAttemptStaticPrefetch,
+    ...hints,
   };
 }
 

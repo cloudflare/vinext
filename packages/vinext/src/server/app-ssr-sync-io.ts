@@ -32,6 +32,8 @@ export function runWithClientSyncIOTracking<T>(
    * validation reports as Next.js's `syncDynamicErrorWithStack`.
    */
   onSyncIO?: (error: Error) => void,
+  /** See PrerenderStore.onHangingInput. */
+  onHangingInput?: () => void,
 ): T {
   const outerStore = workUnitAsyncStorage.getStore();
   if (outerStore?.type !== "prerender") return render(signal);
@@ -44,6 +46,7 @@ export function runWithClientSyncIOTracking<T>(
       route: outerStore.route,
       controller,
       ...(onSyncIO ? { onSyncIO } : {}),
+      ...(onHangingInput ? { onHangingInput } : {}),
     },
     () => render(renderSignal),
   );

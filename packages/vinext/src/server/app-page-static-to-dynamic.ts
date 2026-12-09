@@ -18,17 +18,26 @@
  * Whether a production render of a page the build generated statically fails
  * once it turns dynamic. Development guesses which page is static, so Next.js
  * never fails there, and a PPR route's shell expects dynamic holes. A
- * prerender reports its dynamic usage to the build instead.
+ * prerender reports its dynamic usage to the build instead. A draft mode
+ * request and a server action's render are request-specific: Next.js renders
+ * them with `renderOperation: 'render'` (`supportsDynamicResponse ||
+ * isPossibleServerAction`, app-page-runtime.ts:1710-1720), not as a
+ * prerender, so they carry no revalidate of 0 to fail on (app-render.tsx,
+ * `applyMetadataFromPrerenderResult`).
  */
 export function failsAppPageWhenTurnedDynamic(options: {
+  isDraftMode?: boolean;
   isPrerender?: boolean;
+  isProgressiveActionRender?: boolean;
   isProduction: boolean;
   isRoutePPREnabled?: boolean;
   staticGeneration: "static" | "dynamic" | undefined;
 }): boolean {
   return (
     options.isProduction &&
+    options.isDraftMode !== true &&
     options.isPrerender !== true &&
+    options.isProgressiveActionRender !== true &&
     options.isRoutePPREnabled !== true &&
     options.staticGeneration === "static"
   );

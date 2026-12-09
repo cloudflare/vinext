@@ -1411,11 +1411,11 @@ describe("Pages Router script loader", () => {
     ).toEqual({
       head:
         '<script id="inline" nonce="request-nonce" crossorigin="anonymous" data-nscript="beforeInteractive">a(\'</\\u0073cript>\')</script>' +
-        // The Document's nonce and crossOrigin win (pages/_document.tsx
-        // getPreloadMainLinks, getPreNextScripts); a src script keeps its own
-        // nonce first.
-        '<link rel="preload" href="/src.js" as="script" nonce="request-nonce" crossorigin="anonymous" />' +
-        '<link rel="preload" href="/explicit.js" as="script" nonce="request-nonce" crossorigin="anonymous" />' +
+        // The Document's crossOrigin wins (pages/_document.tsx
+        // getPreNextScripts); a src script keeps its own nonce first. Without
+        // disableOptimizedLoading, Next.js's Head preloads none of them
+        // (`disableJsPreload`), so a script's own nonce is the only one
+        // (test/e2e/app-dir/app, "should pass manual `nonce` pages").
         '<script id="src" src="/src.js" nonce="own-nonce" crossorigin="anonymous" defer data-nscript="beforeInteractive"></script>' +
         '<script src="/explicit.js" nonce="request-nonce" crossorigin="anonymous" data-nscript="beforeInteractive"></script>',
       afterNextData: "",
@@ -1423,6 +1423,21 @@ describe("Pages Router script loader", () => {
     expect(renderLatePagesBeforeInteractiveScripts([scripts[1]!], {})).toBe(
       '<script id="src" src="/src.js" nonce="own-nonce" data-nscript="beforeInteractive"></script>',
     );
+  });
+
+  it("preloads src scripts with the Document's nonce only with disableOptimizedLoading", () => {
+    const scripts: PagesBeforeInteractiveScript[] = [{ id: "src", src: "/src.js", nonce: "own" }];
+    expect(
+      renderPagesBeforeInteractiveScripts(scripts, {
+        scriptNonce: "request-nonce",
+        crossOrigin: "anonymous",
+        disableOptimizedLoading: true,
+      }),
+    ).toEqual({
+      head: '<link rel="preload" href="/src.js" as="script" nonce="request-nonce" crossorigin="anonymous" />',
+      afterNextData:
+        '<script id="src" src="/src.js" nonce="own" crossorigin="anonymous" data-nscript="beforeInteractive"></script>',
+    });
   });
 
   it("gives an inline beforeInteractive script the Document's nonce, not its own", () => {

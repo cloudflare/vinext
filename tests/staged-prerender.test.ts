@@ -29,6 +29,7 @@ import {
 } from "../packages/vinext/src/shims/internal/staged-rendering.js";
 import {
   createHangingInputAbortSignal,
+  createStagedPrerenderCacheTasks,
   trackStagedPrerenderCacheTask,
 } from "../packages/vinext/src/shims/internal/staged-prerender-cache-tasks.js";
 import {
@@ -288,6 +289,33 @@ describe("sync IO tracking", () => {
     expect(result.postponed).not.toBeNull();
   });
 
+  // Ported from Next.js: test/e2e/app-dir/ensure-static-navigation-runtime
+  // ("client-only IO"): a Client Component's `use(io())` in the build's HTML
+  // render. Next.js aborts the final client prerender with the server one.
+  it("tells a client prerender's owner about input that never settles", async () => {
+    const { runWithClientSyncIOTracking } =
+      await import("../packages/vinext/src/server/app-ssr-sync-io.js");
+    const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const controller = new AbortController();
+    let hangs = 0;
+    const pending = runInWorkStoreScope(() =>
+      workUnitAsyncStorage.run(prerenderStore(), () =>
+        runWithClientSyncIOTracking(
+          controller,
+          undefined,
+          () => io(),
+          undefined,
+          () => hangs++,
+        ),
+      ),
+    );
+    // `use(io())` in a Client Component: the owner ends the HTML render, as
+    // Next.js aborts its final client prerender, which rejects the promise.
+    expect(hangs).toBe(1);
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+  });
+
   it("ignores a prospective render, untracked framework work and a render that turned dynamic", () => {
     const controller = new AbortController();
     const errors: Error[] = [];
@@ -485,6 +513,127 @@ describe("createHangingInputAbortSignal", () => {
       workUnitAsyncStorage.run(prerenderStore(), () => createHangingInputAbortSignal()),
     ).toBeUndefined();
     expect(createHangingInputAbortSignal()).toBeUndefined();
+  });
+});
+
+// Ported from Next.js: use-cache-wrapper.ts (`generateCacheEntry` decodes the
+// arguments from an iterable it keeps open until the prerender ends, "we
+// don't want to reject with Error: Connection closed") and
+// test/e2e/app-dir/fallback-shells (a cached function given `params` it
+// can't encode in the shell).
+describe('"use cache" with an input still pending at the final stage', () => {
+  async function callWithInput(input: Promise<string>) {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const stagedRendering = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.Static,
+    });
+    const render = new AbortController();
+    const cacheTasks = createStagedPrerenderCacheTasks();
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async (value: Promise<string>) => {
+        runs++;
+        return `cached ${await value}`;
+      },
+      `test:hanging-input:${Math.random()}`,
+      "",
+    );
+    const result = workUnitAsyncStorage.run(
+      prerenderStore({ renderSignal: render.signal, stagedRendering, cacheTasks }),
+      () => cached(input),
+    );
+    let outcome: { value?: unknown; error?: unknown } | "pending" = "pending";
+    result.then(
+      (value) => (outcome = { value }),
+      (error: unknown) => (outcome = { error }),
+    );
+    stagedRendering.advanceStage(RenderStage.Static);
+    for (let i = 0; i < 10; i++) await nextTask();
+    return { render, cacheTasks, getRuns: () => runs, getOutcome: () => outcome };
+  }
+
+  it("hangs until the prerender ends, without failing or holding the task boundary", async () => {
+    const { render, cacheTasks, getRuns, getOutcome } = await callWithInput(
+      new Promise<string>(() => {}),
+    );
+    // Not "Error: Connection closed." from decoding a reply without its part.
+    expect(getOutcome()).toBe("pending");
+    expect(getRuns()).toBe(0);
+    expect(cacheTasks.pending).toBe(0);
+    render.abort();
+    await nextTask();
+    const outcome = getOutcome();
+    expect(outcome).not.toBe("pending");
+    expect((outcome as { error?: Error }).error?.name).toBe("HangingPromiseRejectionError");
+  });
+
+  it("runs a call whose inputs were encoded before the final stage", async () => {
+    const { cacheTasks, getOutcome } = await callWithInput(Promise.resolve("value"));
+    expect(getOutcome()).toEqual({ value: "cached value" });
+    expect(cacheTasks.pending).toBe(0);
+  });
+});
+
+// Ported from Next.js: test/e2e/app-dir/segment-cache/prefetch-runtime,
+// /errors/sync-io-after-runtime-api/quickly-expiring-public-cache. Its build
+// failed on the sync IO after `await publicCache()` with cacheLife('seconds').
+describe('a short-lived "use cache" in a static prerender', () => {
+  async function callWithLife(profile: string) {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { cacheLife } = await import("../packages/vinext/src/shims/cache.js");
+    const stagedRendering = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.Static,
+    });
+    const render = new AbortController();
+    const cacheTasks = createStagedPrerenderCacheTasks();
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        cacheLife(profile);
+        runs++;
+        return "cached";
+      },
+      `test:short-lived:${profile}:${Math.random()}`,
+      "",
+    );
+    const result = workUnitAsyncStorage.run(
+      prerenderStore({ renderSignal: render.signal, stagedRendering, cacheTasks }),
+      () => cached(),
+    );
+    let outcome: { value?: unknown; error?: unknown } | "pending" = "pending";
+    result.then(
+      (value) => (outcome = { value }),
+      (error: unknown) => (outcome = { error }),
+    );
+    stagedRendering.advanceStage(RenderStage.Static);
+    for (let i = 0; i < 10; i++) await nextTask();
+    return { render, cacheTasks, getRuns: () => runs, getOutcome: () => outcome };
+  }
+
+  it("is a hole: the caller never resumes in the shell, so its sync IO never runs", async () => {
+    const { render, cacheTasks, getRuns, getOutcome } = await callWithLife("seconds");
+    // Like Next.js's `prerender-dynamic` result: the value is still computed
+    // and stored for requests, but the prerender gets a hanging promise.
+    expect(getRuns()).toBe(1);
+    expect(getOutcome()).toBe("pending");
+    expect(cacheTasks.pending).toBe(0);
+    render.abort();
+    await nextTask();
+    const outcome = getOutcome();
+    expect((outcome as { error?: Error }).error?.name).toBe("HangingPromiseRejectionError");
+  });
+
+  it("keeps a cache that lives long enough", async () => {
+    const { getOutcome } = await callWithLife("hours");
+    expect(getOutcome()).toEqual({ value: "cached" });
   });
 });
 

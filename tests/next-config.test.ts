@@ -3337,6 +3337,7 @@ describe("detectNextIntlConfig", () => {
       gestureTransition: false,
       parallelRouteMetadata: false,
       useOffline: false,
+      optimisticRouting: true,
       turbopackImportTypeBytes: false,
       swcPlugins: [],
       prefetchInlining: false,

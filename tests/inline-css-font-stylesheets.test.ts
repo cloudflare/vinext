@@ -33,6 +33,21 @@ describe("inline CSS that holds next/font stylesheets", () => {
     );
     expect(html).not.toContain("data-vinext-inline-fonts");
   });
+
+  // Ported from Next.js: test/e2e/app-dir/app-inline-css ("should render page
+  // with correct styles"), as the deploy suite runs it, with a deployment id:
+  // the stylesheet link carries `?dpl=<id>`, the manifest the emitted file.
+  it("inlines a stylesheet whose href carries the deployment id query", () => {
+    const { html } = rewriteInlineCssStylesheetLinks(
+      '<link rel="stylesheet" href="/_next/static/css/app.css?dpl=vinext-local-1" data-precedence="next"/>',
+      { "/_next/static/css/app.css": "p{color:yellow}" },
+      "",
+      undefined,
+    );
+    expect(html).not.toContain("<link");
+    expect(html).toContain(">p{color:yellow}</style>");
+    expect(html).toContain('data-href="/_next/static/css/app.css?dpl=vinext-local-1"');
+  });
 });
 
 describe("insertRouteFonts", () => {

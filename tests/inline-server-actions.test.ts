@@ -10,11 +10,23 @@ import {
   decryptActionBoundArgs,
   encryptActionBoundArgs,
 } from "../packages/vinext/src/shims/server-action-bound-args.js";
+import { trackSyncIO } from "../packages/vinext/src/shims/internal/sync-io.js";
+import {
+  workUnitAsyncStorage,
+  type PrerenderStore,
+} from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
+import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
 import { APP_FIXTURE_DIR, RSC_ENTRIES } from "./helpers.js";
 
-const encryption = vi.hoisted(() => ({ values: new Map<string, unknown>() }));
+const encryption = vi.hoisted(() => ({
+  values: new Map<string, unknown>(),
+  onEncrypt: undefined as (() => void) | undefined,
+}));
 vi.mock("@vitejs/plugin-rsc/utils/encryption-runtime", () => ({
   async encryptActionBoundArgs(value: unknown) {
+    await Promise.resolve();
+    // plugin-rsc draws the IV with crypto.getRandomValues() after serializing.
+    encryption.onEncrypt?.();
     const id = `encrypted:${encryption.values.size}`;
     encryption.values.set(id, value);
     return id;
@@ -23,7 +35,10 @@ vi.mock("@vitejs/plugin-rsc/utils/encryption-runtime", () => ({
     return encryption.values.get(await id);
   },
 }));
-beforeEach(() => encryption.values.clear());
+beforeEach(() => {
+  encryption.values.clear();
+  encryption.onEncrypt = undefined;
+});
 
 // oxlint-disable-next-line typescript/no-explicit-any
 function unwrapHook(hook: any): ((...args: any[]) => any) | undefined {
@@ -223,6 +238,32 @@ describe("Server Action bound-args runtime", () => {
     await expect(decryptActionBoundArgs("key#$$hoist_1_readProtected", encrypted)).rejects.toThrow(
       "Invalid Server Action payload: failed to decrypt.",
     );
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/cache-components/
+  // cache-components.server-action.test.ts ("should not have cache components
+  // errors when encoding bound args for inline server actions"), whose page
+  // passes an inline action with captures; encryption.ts draws the IV with
+  // `workUnitAsyncStorage.exit(() => crypto.getRandomValues(randomBytes))`.
+  it("keeps the encryption IV out of a prerender's sync IO tracking", async () => {
+    encryption.onEncrypt = () => trackSyncIO("`crypto.getRandomValues()`", "crypto");
+    const controller = new AbortController();
+    const errors: Error[] = [];
+    const store: PrerenderStore = {
+      type: "prerender",
+      renderSignal: controller.signal,
+      route: "/server-action-inline",
+      controller,
+      onSyncIO: (error) => errors.push(error),
+    };
+    const encrypted = await runInWorkStoreScope(() =>
+      workUnitAsyncStorage.run(store, () =>
+        encryptActionBoundArgs("key#$$hoist_0_action", ["result"]),
+      ),
+    );
+    expect(errors).toEqual([]);
+    expect(controller.signal.aborted).toBe(false);
+    expect(await decryptActionBoundArgs("key#$$hoist_0_action", encrypted)).toEqual(["result"]);
   });
 
   it("rejects payloads without an action id", async () => {

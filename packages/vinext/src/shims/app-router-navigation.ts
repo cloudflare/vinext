@@ -2345,10 +2345,14 @@ async function requestRouteTree(
  * read it. Never under an interception context, whose tree depends on the
  * page navigated from, nor in `output: "export"`, where the tree request
  * first asks the host where the page lives (`resolveStaticExportRouteHref`).
+ * Nor with `experimental.optimisticRouting: false`, which Next.js checks
+ * before `matchKnownRoute` (segment-cache/cache.ts:605): the miss stays a miss
+ * and the URL's own tree is requested.
  */
 function readOrPredictPrefetchRouteEntry(key: RouteEntryKey): RouteEntry | null {
   const cached = readRouteEntry(key);
   if (cached !== null || key.nextUrl !== null) return cached;
+  if (String(process.env.__NEXT_OPTIMISTIC_ROUTING) === "false") return null;
   if (process.env.NODE_ENV === "production" && process.env.__NEXT_CONFIG_OUTPUT === "export") {
     return null;
   }

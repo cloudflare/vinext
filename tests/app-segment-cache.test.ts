@@ -42,6 +42,7 @@ import {
   writeRouteEntryFromTree,
 } from "../packages/vinext/src/shims/internal/app-segment-fetch.js";
 import { writeCommittedRouteTreeToHistory } from "../packages/vinext/src/shims/internal/app-history-route-tree.js";
+import { scheduleAppPrefetchFetch } from "../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js";
 import { getStaticExportSegmentOutputPath } from "../packages/vinext/src/utils/prerender-output-paths.js";
 import {
   predictRouteEntry,
@@ -364,6 +365,30 @@ describe("writeElementsIntoSegmentCache", () => {
     expect(team.boundParams).toEqual({ project: "dashboard", teamSlug: "acme" });
   });
 
+  it("keys each page's head under the page, so two param-less pages never share one", () => {
+    // Ported from Next.js: test/e2e/app-dir/app-a11y/index.test.ts (the route
+    // announcer reads the title of /noop-layout/page-1, not /page-with-title's).
+    // Next.js keys the head by its page's request key (getHeadRequestKey,
+    // segment-cache/cache.ts, v16.4.6); the server's bare `/_head` names one
+    // head per URL, which two URLs without params would share.
+    const write = (page: string) => {
+      const tree = node("", { children: node(page, { children: node("__PAGE__") }) });
+      const routeId = `route:/${page}`;
+      const written = writeElementsIntoSegmentCache(
+        { __route: routeId, [`__vinext_route_head:${routeId}`]: `${page} head` },
+        { cache, fallbackTtlMs: 30_000, params: {}, strategy: "navigation", tree, url: `/${page}` },
+      );
+      return { head: written.find((entry) => entry.key === "/_head")!, tree };
+    };
+    const first = write("page-one");
+    const second = write("page-two");
+    expect(first.head.varyPath[0]).toBe(`${describeRouteTreeSegments(first.tree).page}/_head`);
+    expect(first.head.varyPath).not.toEqual(second.head.varyPath);
+    expect(cache.segments.getExact(first.head.varyPath)?.elements).toEqual({
+      __HEAD__: "page-one head",
+    });
+  });
+
   it("writes nothing that would be stale at once", () => {
     expect(
       writeElementsIntoSegmentCache(
@@ -394,6 +419,7 @@ describe("assembleFromSegmentCache", () => {
         varyParams: new Set(),
         varyPath: createSegmentVaryPath({
           key,
+          pageKey: described.page,
           paramChain: chain,
           params: { project: "dashboard", teamSlug: "acme" },
           rootParamNames: [],
@@ -846,6 +872,51 @@ describe("segment requests", () => {
         send,
       }),
     ).toBe(false);
+  });
+
+  // Each segment request holds one of the prefetch queue's few default slots
+  // until its response is read. A slot kept after decoding left a link's
+  // later prefetch, the one a click waits on, queued for good
+  // (test/e2e/app-dir/parallel-routes-scroll-owner).
+  it("frees the prefetch queue's slot once each segment response is read", async () => {
+    const hang = new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 1_000));
+    const queued = (postponed: boolean) =>
+      vi.fn((_rscUrl: string, _headers: Headers) =>
+        scheduleAppPrefetchFetch(async () => segmentResponse(postponed), "low"),
+      );
+    const decode = vi.fn(async () => ({
+      isPartial: false,
+      rsc: {},
+      staleTime: 300,
+      varyParams: [],
+    }));
+    // Six segments against four slots: the last two start only once earlier
+    // responses gave theirs back.
+    const send = queued(true);
+    const served = fetchRouteSegments({
+      baseHeaders: new Headers(),
+      cache: createSegmentCache(),
+      decode,
+      fallbackTtlMs: 30_000,
+      href: "/acme/dashboard",
+      route,
+      send,
+    });
+    expect(await Promise.race([served, hang])).toBe(true);
+    expect(send).toHaveBeenCalledTimes(6);
+    // A response the per-segment cache didn't serve gives its slot back too.
+    const notServed = fetchRouteSegments({
+      baseHeaders: new Headers(),
+      cache: createSegmentCache(),
+      decode,
+      fallbackTtlMs: 30_000,
+      href: "/acme/dashboard",
+      route,
+      send: queued(false),
+    });
+    expect(await Promise.race([notServed, hang])).toBe(false);
+    const later = scheduleAppPrefetchFetch(async () => new Response(""), "low");
+    expect(await Promise.race([later.then(() => "started"), hang])).toBe("started");
   });
 
   // S2's contract: row 0 stays `{ tree, buildId, staleTime }`, and the

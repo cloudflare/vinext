@@ -94,7 +94,7 @@ import {
   isRouteCacheabilityProbe,
   recordRouteCacheabilityProbeBailout,
 } from "./cacheability-classification.js";
-import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
+import { workUnitAsyncStorage, type PrerenderStore } from "./internal/work-unit-async-storage.js";
 import { RENDER_STAGES_BY_DATA_KIND } from "./internal/staged-rendering.js";
 import { UseCacheDeadlockError, UseCacheTimeoutError } from "./internal/use-cache-errors.js";
 import {
@@ -170,7 +170,24 @@ const MIN_SHELL_STALE = 300;
 
 /** A cache result a shell render leaves out, as a dynamic hole. */
 const OMITTED_FROM_SHELL: unique symbol = Symbol("vinext.omittedFromShell");
-type ShellResult<T> = T | typeof OMITTED_FROM_SHELL;
+/**
+ * A call whose arguments a staged final prerender stopped encoding: an input
+ * still pending at its final stage. Settles the cache task, and the caller
+ * gets a promise that hangs until the prerender ends.
+ */
+const HANGING_INPUT: unique symbol = Symbol("vinext.hangingInput");
+type ShellResult<T> = T | typeof OMITTED_FROM_SHELL | typeof HANGING_INPUT;
+
+/** Next.js's `scheduleOnNextTick`: after pending microtasks, before the next task. */
+function scheduleAfterMicrotasks(callback: () => void): void {
+  void Promise.resolve().then(() => {
+    if (typeof process !== "undefined" && typeof process.nextTick === "function") {
+      process.nextTick(callback);
+    } else {
+      setTimeout(callback, 0);
+    }
+  });
+}
 
 type ShellCacheLife = { revalidate?: number | false; expire?: number; stale?: number };
 
@@ -1042,13 +1059,25 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     // A runtime prefetch keeps short-lived caches. Both leave out those about
     // to go stale, and an App Shell those that go stale within its own life.
     const shellState = cacheContextStorage.getStore() ? null : getPprFallbackShellState();
-    const omitFromShell = (life: ShellCacheLife | undefined) =>
-      shellState?.phase === "final" &&
-      life !== undefined &&
-      (isSoonStaleCacheLife(life) ||
-        (!shellState.isRuntimePrefetch && isShortLivedCacheLife(life)) ||
-        (shellState.prefetchStage === "shell" && isShellStaleCacheLife(life)));
 
+    // Like Next.js, a staged final prerender stops waiting for arguments that
+    // are still pending at its final stage (`createHangingInputAbortSignal`).
+    const hangingInputSignal = replay ? undefined : createHangingInputAbortSignal();
+    // A static prerender's short-lived outermost cache is a dynamic hole too,
+    // as Next.js's prerender resolves it with a hanging promise
+    // (use-cache-wrapper.ts, `prerender-dynamic`): what renders after it, sync
+    // IO included, never runs in the static shell. A runtime prerender keeps it.
+    const isStaticPrerenderOutermost =
+      hangingInputSignal !== undefined &&
+      outerWorkUnit?.type === "prerender" &&
+      !cacheContextStorage.getStore();
+    const omitFromShell = (life: ShellCacheLife | undefined) =>
+      life !== undefined &&
+      ((shellState?.phase === "final" &&
+        (isSoonStaleCacheLife(life) ||
+          (!shellState.isRuntimePrefetch && isShortLivedCacheLife(life)) ||
+          (shellState.prefetchStage === "shell" && isShellStaleCacheLife(life)))) ||
+        (isStaticPrerenderOutermost && isShortLivedCacheLife(life)));
     const task = trackPprFallbackShellCacheTask(async (): Promise<ShellResult<TResult>> => {
       const codec = await getRscModule();
       const clientReferences = codec.createClientTemporaryReferenceSet();
@@ -1133,19 +1162,51 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         pagePropsIndex === undefined
           ? serializationArgs
           : toReplayablePageArgs(serializationArgs, pagePropsIndex);
+      let isMissingHangingInput = false;
+      const encodeArguments = () => {
+        if (!hangingInputSignal) {
+          return rsc.encodeReply(keyArgs, { temporaryReferences: clientReferences });
+        }
+        // The encoding stops only if it is still waiting for an input, so the
+        // reply then lacks that input's part. One already encoded is whole.
+        const encodeController = new AbortController();
+        let isEncoded = false;
+        const stopWaiting = () => {
+          if (isEncoded) return;
+          isMissingHangingInput = true;
+          encodeController.abort();
+        };
+        if (hangingInputSignal.aborted) {
+          // A call that starts after the final stage gets the same tick.
+          scheduleAfterMicrotasks(stopWaiting);
+        } else {
+          hangingInputSignal.addEventListener("abort", stopWaiting, { once: true });
+        }
+        return rsc
+          .encodeReply(keyArgs, {
+            temporaryReferences: clientReferences,
+            signal: encodeController.signal,
+          })
+          .then((reply) => {
+            isEncoded = true;
+            return reply;
+          });
+      };
       const flightArguments =
         replay ??
         (await snapshotFlightReply(
-          await waitForPprFallbackShellCacheInput(
-            rsc.encodeReply(keyArgs, {
-              temporaryReferences: clientReferences,
-              // Like Next.js, a staged final prerender stops waiting for
-              // arguments that are still pending at its final stage.
-              signal: createHangingInputAbortSignal(),
-            }),
-          ),
+          await waitForPprFallbackShellCacheInput(encodeArguments()),
           isPageInvocation ? pagePropsArgIndex : undefined,
         ));
+      // Such a reply can't be decoded: React's `decodeReply` closes it and
+      // rejects its pending references with "Connection closed.", which would
+      // fail the prerender. Next.js decodes it from an iterable it keeps open
+      // until the prerender ends (use-cache-wrapper.ts `generateCacheEntry`,
+      // "we intentionally keep the iterable alive"), so the function never
+      // gets those inputs while the prerender runs, and the call is a hole.
+      // The call hangs the same way here, without counting as a pending cache
+      // read the staged prerender's task boundary would wait for.
+      if (isMissingHangingInput) return HANGING_INPUT;
       if (!replay && layoutPropsArgIndex !== -1) {
         flightArguments.layoutPropsIndex = layoutPropsArgIndex;
       }
@@ -1681,11 +1742,38 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         throw error;
       }
     }, cacheVariant);
+    if (hangingInputSignal) {
+      // A hanging input signal exists only in a staged final prerender.
+      const prerenderStore = outerWorkUnit as PrerenderStore;
+      return task.then((result) => {
+        if (result === HANGING_INPUT) {
+          return makeHangingPromise<TResult>(
+            prerenderStore.renderSignal,
+            prerenderStore.route ?? "unknown",
+            'dynamic "use cache"',
+          );
+        }
+        if (result === OMITTED_FROM_SHELL && shellState !== null) {
+          return createPprFallbackShellSuspensePromiseForState<TResult>(
+            shellState,
+            'dynamic "use cache"',
+          );
+        }
+        if (result === OMITTED_FROM_SHELL) {
+          return makeHangingPromise<TResult>(
+            prerenderStore.renderSignal,
+            prerenderStore.route ?? "unknown",
+            'dynamic "use cache"',
+          );
+        }
+        return result as TResult;
+      });
+    }
     if (shellState === null) return task as Promise<TResult>;
     return task.then((result) =>
       result === OMITTED_FROM_SHELL
         ? createPprFallbackShellSuspensePromiseForState<TResult>(shellState, 'dynamic "use cache"')
-        : result,
+        : (result as TResult),
     );
   };
 

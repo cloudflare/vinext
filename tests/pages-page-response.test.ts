@@ -2335,7 +2335,9 @@ describe("pages page response next/script placement", () => {
     expect(head).toContain(
       '<script id="page-inline" data-nscript="beforeInteractive">window.inlineRan = \'</\\u0073cript>\'</script>',
     );
-    expect(head).toContain('<link rel="preload" href="/page-before.js" as="script" />');
+    // Next.js's Head preloads it only with disableOptimizedLoading
+    // (pages/_document.tsx, `disableJsPreload`).
+    expect(head).not.toContain('<link rel="preload" href="/page-before.js"');
     expect(head).toContain(
       '<script id="page-src" src="/page-before.js" defer data-nscript="beforeInteractive"></script>',
     );

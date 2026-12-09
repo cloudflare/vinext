@@ -5,6 +5,12 @@ import {
   type LinkTypesManifest,
 } from "./typegen/link-types.js";
 import { generateCacheLifeTypes } from "./typegen/cache-life-types.js";
+import {
+  collectRootParamsFromLayouts,
+  generateRootParamsTypes,
+  type RootParamInfo,
+  type RootParamShape,
+} from "./typegen/root-params-types.js";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -71,13 +77,14 @@ export async function generateRouteTypes(
   const pagesDir = findDir(root, "pages", "src/pages");
 
   const declareParamMatching = await nextLacksParamMatchingType(root);
-  const content = appDir
-    ? renderRouteTypes(
-        await collectRouteTypeModel(appDir, options.pageExtensions),
-        pagesDir !== null,
-        declareParamMatching,
-      )
-    : renderRouteTypes(emptyRouteTypeModel(), false, declareParamMatching);
+  const model = appDir
+    ? await collectRouteTypeModel(appDir, options.pageExtensions)
+    : emptyRouteTypeModel();
+  const content = renderRouteTypes(
+    model,
+    appDir !== null && pagesDir !== null,
+    declareParamMatching,
+  );
 
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   // Like Next.js's type generation, the resolved cacheLife profiles become
@@ -101,7 +108,16 @@ export async function generateRouteTypes(
   } else {
     await fs.rm(linkTypesPath, { force: true });
   }
+  // Like Next.js (build/index.ts writeRootParamsTypes), the root layouts'
+  // params become typed `next/root-params` getters. Next.js imports the file
+  // from next-env.d.ts; vinext imports it here, with the other generated types.
+  await fs.writeFile(
+    path.join(path.dirname(outPath), "root-params.d.ts"),
+    generateRootParamsTypes(model.rootParams),
+    "utf-8",
+  );
   const typeImports = [
+    'import "./root-params.d.ts";',
     ...(hasCacheLifeTypes ? ['import "./cache-life.d.ts";'] : []),
     ...(options.typedRoutes === true ? ['import "./link.d.ts";'] : []),
   ];
@@ -282,6 +298,7 @@ type RouteTypeModel = {
   routeHandlerRoutes: string[];
   params: Map<string, ParamShape>;
   layoutSlots: Map<string, string[]>;
+  rootParams: Map<string, RootParamInfo>;
 };
 
 function emptyRouteTypeModel(): RouteTypeModel {
@@ -291,6 +308,7 @@ function emptyRouteTypeModel(): RouteTypeModel {
     routeHandlerRoutes: [],
     params: new Map(),
     layoutSlots: new Map(),
+    rootParams: new Map(),
   };
 }
 
@@ -328,16 +346,17 @@ async function collectRouteTypeModel(
     );
   }
 
+  // Root params are read from the layouts' URL routes, as Next.js keys its
+  // layout routes (route groups and slots stripped, the first layout wins).
+  const rootParamLayoutRoutes = new Map<string, ReadonlyMap<string, RootParamShape>>();
   for (const layout of segmentGraph.layouts.values()) {
     const route = layoutRouteKeys.get(layout.treePath) ?? treePathToRouteLiteral(layout.treePath);
-    addRoute(
-      model.layoutRoutes,
-      layoutRouteSet,
-      model.params,
-      route,
-      paramsForPatternParts(layout.patternParts),
-    );
+    const layoutParams = paramsForPatternParts(layout.patternParts);
+    addRoute(model.layoutRoutes, layoutRouteSet, model.params, route, layoutParams);
+    const urlRoute = treePathToRouteLiteral(layout.treePath);
+    if (!rootParamLayoutRoutes.has(urlRoute)) rootParamLayoutRoutes.set(urlRoute, layoutParams);
   }
+  model.rootParams = collectRootParamsFromLayouts(rootParamLayoutRoutes);
 
   const layoutSlotSets = new Map<string, Set<string>>();
   for (const slot of segmentGraph.slots.values()) {

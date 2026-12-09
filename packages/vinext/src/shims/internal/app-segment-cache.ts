@@ -471,14 +471,23 @@ function isSearchSegment(key: string): boolean {
  */
 export function createSegmentVaryPath(options: {
   key: string;
+  /**
+   * The route's page request key. The head's vary path starts with it and the
+   * head's own key: the server knows one head per URL, so its bare key would
+   * let two param-less pages share one head (Next.js's getHeadRequestKey,
+   * segment-cache/cache.ts, v16.4.6).
+   */
+  pageKey?: string | null;
   paramChain: readonly RouteParamRef[];
   params: TargetParams;
   rootParamNames: readonly string[];
   search: string;
   varyParams: ReadonlySet<string> | null;
 }): VaryPath {
-  const { key, paramChain, params, rootParamNames, search, varyParams } = options;
-  const path: VaryPathPart[] = [key];
+  const { key, pageKey, paramChain, params, rootParamNames, search, varyParams } = options;
+  const path: VaryPathPart[] = [
+    key === HEAD_SEGMENT_REQUEST_KEY && pageKey ? `${pageKey}${HEAD_SEGMENT_REQUEST_KEY}` : key,
+  ];
   if (isSearchSegment(key)) {
     // A static segment never renders search params (they're holes in a
     // static shell), so it serves every query string; an untracked one may
@@ -496,6 +505,7 @@ export function createSegmentVaryPath(options: {
 /** The path a lookup for `target` matches stored paths against: every part concrete. */
 export function createSegmentLookupPath(options: {
   key: string;
+  pageKey?: string | null;
   paramChain: readonly RouteParamRef[];
   params: TargetParams;
   search: string;
@@ -772,6 +782,7 @@ export function writeElementsIntoSegmentCache(
       varyParams,
       varyPath: createSegmentVaryPath({
         key,
+        pageKey: described?.page ?? null,
         paramChain: chain,
         params: options.params,
         rootParamNames: options.rootParamNames ?? [],

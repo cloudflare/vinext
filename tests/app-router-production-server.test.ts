@@ -18,6 +18,7 @@ import {
 } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { VINEXT_RSC_STATE_FINGERPRINT_HEADER } from "../packages/vinext/src/server/headers.js";
+import { setPrerenderedAppRoutePatterns } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import {
   APP_FIXTURE_DIR,
   createIsolatedFixture,
@@ -1203,6 +1204,34 @@ describe("App Router Production server (startProdServer)", () => {
       });
       expect(prefetch.status).toBe(200);
       await prefetch.body?.cancel();
+    });
+
+    // Ported from Next.js: test/e2e/app-dir/app-static/app-static.test.ts
+    // ("should serve Flight and HTML for a static fallback first requested via
+    // RSC"). An RSC request for a static route renders the static response with
+    // its Flight headers stripped (app-page-runtime.ts:766-774, v16.4.6), so
+    // its router state tree is never parsed.
+    it("serves a static route's Flight response whatever router state tree it sends", async () => {
+      // This build runs no prerender phase, so the server has no prerender
+      // manifest and can't tell a static route (Next.js reads `isSSG` from
+      // it). Record what a prerendering build lists for /about.
+      const key = Symbol.for("vinext.prerenderedAppRoutes");
+      const globals = globalThis as Record<symbol, unknown>;
+      const previous = globals[key];
+      setPrerenderedAppRoutePatterns(["/about"]);
+      try {
+        const headers = new Headers({
+          RSC: "1",
+          "Next-Router-State-Tree": JSON.stringify(["", ""]),
+        });
+        const url = await createRscRequestUrl("/about", headers);
+        const res = await fetch(`${baseUrl}${url}`, { headers, redirect: "manual" });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toContain("text/x-component");
+        expect(await res.text()).toContain("This is the about page.");
+      } finally {
+        globals[key] = previous;
+      }
     });
 
     it("accepts the _rsc hashes a Next.js client computes", async () => {

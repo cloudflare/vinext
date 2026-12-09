@@ -78,6 +78,12 @@ export type PrerenderStore = {
    * microtasks Next.js's prefilled ones resolve in.
    */
   readonly cacheTasks?: StagedPrerenderCacheTasks;
+  /**
+   * A client prerender's input that never settles (`io()` in a Client
+   * Component): its owner then ends the HTML render on a later task, as
+   * Next.js aborts its final client prerender after the task it started in.
+   */
+  readonly onHangingInput?: () => void;
 };
 
 export type CacheStore = {

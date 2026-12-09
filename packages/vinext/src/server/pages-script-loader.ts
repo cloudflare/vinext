@@ -4,11 +4,12 @@
  *
  * - inline scripts as `<script data-nscript="beforeInteractive">` in `<head>`
  *   (`Head.getBeforeInteractiveInlineScripts`);
- * - `src` scripts as a `<link rel="preload" as="script">` in `<head>`
- *   (`Head.getPreloadMainLinks`) plus a `<script defer>` that runs before the
- *   framework scripts (`getPreNextScripts`). With
- *   `experimental.disableOptimizedLoading`, `<NextScript />` renders that
- *   script after `__NEXT_DATA__`, without `defer`.
+ * - `src` scripts as a `<script defer>` that runs before the framework
+ *   scripts (`getPreNextScripts`). With `experimental.disableOptimizedLoading`,
+ *   `<NextScript />` renders that script after `__NEXT_DATA__`, without
+ *   `defer`, and `<Head>` preloads it with a `<link rel="preload"
+ *   as="script">` (`Head.getPreloadMainLinks`, which Next.js renders only
+ *   then: `disableJsPreload` is `!disableOptimizedLoading`).
  *
  * Inputs are concatenated into HTML: attribute names are gated and values and
  * inline bodies escaped here.
@@ -95,7 +96,10 @@ export function renderPagesBeforeInteractiveScripts(
       inlineScripts += renderScriptTag(script, false, options);
       continue;
     }
-    preloadLinks += renderPreloadLink(script, options);
+    // Next.js's Head preloads them only with disableOptimizedLoading
+    // (pages/_document.tsx, `disableJsPreload`, v16.4.6): the deferred
+    // script in the head needs none.
+    if (options.disableOptimizedLoading) preloadLinks += renderPreloadLink(script, options);
     srcScripts += renderScriptTag(
       script,
       script.defer ?? !options.disableOptimizedLoading,

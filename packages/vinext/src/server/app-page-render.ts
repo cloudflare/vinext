@@ -1183,7 +1183,9 @@ async function renderAppPageLifecycleImpl(
   // the build didn't prerender can (app-page-static-to-dynamic.ts). Next.js
   // reports the error and answers 500 with the route's error boundary.
   const failsWhenTurnedDynamic = failsAppPageWhenTurnedDynamic({
+    isDraftMode: options.isDraftMode,
     isPrerender: options.isPrerender,
+    isProgressiveActionRender: options.isProgressiveActionRender,
     isProduction: options.isProduction,
     isRoutePPREnabled: options.isRoutePPREnabled,
     staticGeneration: options.staticGeneration,

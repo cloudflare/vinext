@@ -1600,19 +1600,62 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         // whose closure must stay free of the segment codec.
         const { createPrerenderRscSegmentDataResponse } =
           await import("./app-prerender-segment-data-response.js");
+        // The route's hint tree rides with its segments. The collector that
+        // split them recorded it in this process (recordBuildPrefetchHints),
+        // and the build's render pool sends each request to the next server
+        // in turn, so a separate hints request may reach a server that never
+        // measured the route, as Next.js's static worker collects a page's
+        // segments and hints in one pass (export/routes/app-page.ts).
+        const withPrefetchHints = async (response: Response): Promise<Response> => {
+          if (
+            response.status !== 200 ||
+            !response.headers.get("content-type")?.startsWith("application/json") ||
+            !options.collectPrefetchHints
+          ) {
+            return response;
+          }
+          const body = (await response.json()) as Record<string, unknown>;
+          const prefetchHints = await options
+            .collectPrefetchHints({
+              pathname: pagePathname,
+              pattern,
+              rscData: rscData ?? new Uint8Array(),
+            })
+            .catch(() => null);
+          const headers = new Headers(response.headers);
+          headers.delete("content-length");
+          return new Response(JSON.stringify(prefetchHints ? { ...body, prefetchHints } : body), {
+            headers,
+            status: response.status,
+          });
+        };
         if (rscData !== null) {
-          return createPrerenderRscSegmentDataResponse(
-            (await options.collectSegmentData?.({ pathname: pagePathname, pattern, rscData })) ??
-              null,
+          return withPrefetchHints(
+            createPrerenderRscSegmentDataResponse(
+              (await options.collectSegmentData?.({ pathname: pagePathname, pattern, rscData })) ??
+                null,
+            ),
           );
         }
         // A Cache Components page's segments come from its static shell, which
         // only the page's own dispatch renders: ask it with an internal RSC
         // request it honours only while prerendering (app-page-dispatch.ts).
+        // It carries its cache-busting `_rsc` param, as any App page RSC
+        // request must: without it the handler answers with a redirect that
+        // adds one, so the build got no segments, and no prefetch hints, for
+        // any Cache Components page.
+        const segmentDataHeaders = new Headers({
+          [RSC_HEADER]: "1",
+          [VINEXT_PRERENDER_SEGMENT_DATA_HEADER]: "1",
+        });
         const response = await dispatchInternalRequest(
-          new Request(new URL(`${options.basePath}${pagePathname}`, url), {
-            headers: { [RSC_HEADER]: "1", [VINEXT_PRERENDER_SEGMENT_DATA_HEADER]: "1" },
-          }),
+          new Request(
+            new URL(
+              await createRscRequestUrl(`${options.basePath}${pagePathname}`, segmentDataHeaders),
+              url,
+            ),
+            { headers: segmentDataHeaders },
+          ),
         );
         // Anything but the page's JSON answer (a route handler, a redirect, a
         // page the request didn't reach) has no segments to seed.
@@ -1623,7 +1666,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           await response.body?.cancel();
           return createPrerenderRscSegmentDataResponse(null);
         }
-        return response;
+        return withPrefetchHints(response);
       },
       getMetadataRoutePaths: options.getPrerenderMetadataRoutePaths,
       loadPagesRoutes: options.loadPrerenderPagesRoutes,

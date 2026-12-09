@@ -40,6 +40,7 @@ import {
   TREE_SEGMENT_REQUEST_KEY,
   toSegmentPrefetchHeader,
 } from "../../server/app-segment-request-key.js";
+import { releaseAppPrefetchFetchSlot } from "./app-prefetch-fetch-queue.js";
 import type { PrefetchedRouteTree } from "./app-prefetched-route-tree.js";
 import {
   createSegmentLookupPath,
@@ -476,7 +477,13 @@ export async function fetchRouteSegments(options: FetchRouteSegmentsOptions): Pr
   const requests = listRouteSegmentRequestKeys(route.segments).map(async (key) => {
     const paramChain =
       key === HEAD_SEGMENT_REQUEST_KEY ? [...allParams].reverse() : (chainByKey.get(key) ?? []);
-    const lookup = createSegmentLookupPath({ key, paramChain, params, search: url.search });
+    const lookup = createSegmentLookupPath({
+      key,
+      pageKey: route.segments?.page ?? null,
+      paramChain,
+      params,
+      search: url.search,
+    });
     const existing = readSegmentEntry(lookup, cache, clock());
     if (existing !== null && existing.status !== "pending") return true;
     if (existing?.pending) {
@@ -507,7 +514,13 @@ async function fetchSegment(
   if (cache.generation !== generation) return false;
   // A pending entry keyed by the target's concrete path dedupes concurrent
   // prefetches of the same URL until the response says what it varies on.
-  const pendingPath = createSegmentLookupPath({ key, paramChain, params, search });
+  const pendingPath = createSegmentLookupPath({
+    key,
+    pageKey: route.segments?.page ?? null,
+    paramChain,
+    params,
+    search,
+  });
   let settle!: () => void;
   const pending: SegmentEntry = {
     boundParams: {},
@@ -527,10 +540,22 @@ async function fetchSegment(
   try {
     const response = await options.send(rscUrl, headers);
     if (!wasServedFromPerSegmentCache(response)) {
+      releaseAppPrefetchFetchSlot(response);
       void response.body?.cancel().catch(() => {});
       return false;
     }
-    const body = parseSegmentPrefetchBody(await options.decode(response));
+    // Decoding reads the body, so the prefetch queue's slot is freed once it
+    // has, as snapshotRscResponse frees a whole-page prefetch's: a segment
+    // response that kept it would hold one of the few default slots for good,
+    // and a link's later prefetch (the one a navigation waits on) would never
+    // start.
+    let decoded: unknown;
+    try {
+      decoded = await options.decode(response);
+    } finally {
+      releaseAppPrefetchFetchSlot(response);
+    }
+    const body = parseSegmentPrefetchBody(decoded);
     if (body === null) return false;
     if (route.buildId !== null && body.buildId !== null && body.buildId !== route.buildId) {
       return false;
@@ -548,6 +573,7 @@ async function fetchSegment(
       varyParams,
       varyPath: createSegmentVaryPath({
         key,
+        pageKey: route.segments?.page ?? null,
         paramChain,
         params,
         rootParamNames: route.rootParamNames,

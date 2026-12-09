@@ -772,13 +772,18 @@ function prefetchUrl(
         // each segment the cache misses, and the whole shell only when the
         // server can't serve them one by one (design §4.4). A Partial
         // Prefetching stage or a runtime prefetch is a render for the
-        // request, not segments.
+        // request, not segments, with inlining or without: Next.js's
+        // scheduler sends it as one request once the route's tree is known
+        // (scheduler.ts:1158-1171, `fetchSegmentPrefetchesUsingRuntimeRequest`
+        // in cache.ts). Gating it would request the tree again with the
+        // stage's render mode, and the tree's segments would stand in for the
+        // render, so the stage's content never arrived. `router.prefetch()`
+        // gates the same static shells only (app-router-navigation.ts).
         const gateStaticShellViaRouteTree =
           mode === "auto" &&
           autoPrefetch.staticShell === true &&
-          (__prefetchInlining ||
-            (autoPrefetch.prefetchStage === undefined &&
-              autoPrefetch.prefetchesAtRuntime !== true));
+          autoPrefetch.prefetchStage === undefined &&
+          autoPrefetch.prefetchesAtRuntime !== true;
         const fetchFullRscPayload = gateStaticShellViaRouteTree
           ? (phase?: AppPrefetchPhase) =>
               markGatedAppPrefetchFetch(

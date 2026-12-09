@@ -383,6 +383,77 @@ describe("Pages Router dependencies", () => {
   }, 120_000);
 });
 
+// test/e2e/styled-jsx: a compiled component package requires
+// `styled-jsx/style`, and the app installs its own styled-jsx. Next.js's
+// require hook gives the external the styled-jsx its server renders with
+// (packages/next/src/server/require-hook.ts:24), so the component's rules
+// reach the SSR HTML with the page's.
+describe("styled-jsx of Pages Router externals", () => {
+  it("renders an external component's styled-jsx rules into the SSR HTML", async () => {
+    const root = createProject({
+      "node_modules/my-comps/package.json": JSON.stringify({ name: "my-comps", version: "1.0.0" }),
+      "node_modules/my-comps/button.js": `Object.defineProperty(exports, "__esModule", { value: true });
+function _interopDefault(ex) {
+  return ex && typeof ex === "object" && "default" in ex ? ex["default"] : ex;
+}
+var _JSXStyle = _interopDefault(require("styled-jsx/style"));
+var React = require("react");
+exports.Button = function Button() {
+  return React.createElement(
+    "button",
+    { className: "jsx-451104437" },
+    "hello",
+    React.createElement(_JSXStyle, { id: "451104437" }, ".jsx-451104437{color:cyan;}"),
+  );
+};
+`,
+      // The app's own styled-jsx: another instance, whose styles no registry collects.
+      "node_modules/styled-jsx/package.json": JSON.stringify({
+        name: "styled-jsx",
+        version: "5.0.0",
+        main: "index.js",
+      }),
+      "node_modules/styled-jsx/index.js": "exports.StyleRegistry = null;\n",
+      "node_modules/styled-jsx/style.js":
+        "module.exports = function JSXStyle() { return null; };\n",
+      "pages/styled.jsx": `import { Button } from "my-comps/button";
+
+export default function Page() {
+  return (
+    <div>
+      <style jsx>{"p { color: red; }"}</style>
+      <p>hello world</p>
+      <Button />
+    </div>
+  );
+}
+`,
+    });
+    await build(root);
+    expect(externalPackages(root)).toContain("my-comps");
+
+    const result = await startProdServer({
+      host: "127.0.0.1",
+      port: 0,
+      outDir: path.join(root, "dist"),
+    });
+    const server = "server" in result ? result.server : result;
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing server address");
+      const response = await fetch(`http://127.0.0.1:${address.port}/styled`);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toMatch(/color:.*?red/);
+      expect(html).toMatch(/color:.*?cyan/);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  }, 120_000);
+});
+
 // Next.js copies what output file tracing reaches from each external
 // (packages/next/src/build/collect-build-traces.ts:314, nodeFileTrace).
 // vinext's standalone tracer follows the externals' require() calls the same

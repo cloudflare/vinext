@@ -128,6 +128,7 @@ import {
 } from "../build/server-manifest.js";
 import {
   isMiddlewareSetCookieHeader,
+  VINEXT_PRERENDER_LINK_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -2150,15 +2151,27 @@ function createNodeExecutionContext(
 /**
  * Sets the prerender special-error marker only from the page's recorded
  * special error, which middleware, route handlers and external rewrites can't
- * reach, and drops one they set.
+ * reach, and drops one they set. Also drops the public Link a page answer
+ * carries beside the build's own copy of it.
  */
 function markPrerenderSpecialError(
   response: Response,
   marker: PrerenderSpecialErrorMarker | undefined,
 ): Response {
   const trusted = marker !== undefined && marker.status === response.status;
-  if (!trusted && !response.headers.has(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER)) return response;
+  // The build stores only the renderer's own Link (VINEXT_PRERENDER_LINK_HEADER,
+  // cloudflare/vinext#4596) and never reads the public one. Sending both
+  // doubles the page's preload list on the wire: a page at
+  // `reactMaxHeadersLength` 10000 then passes undici's 16 KiB response header
+  // limit, and the build's fetch fails with UND_ERR_HEADERS_OVERFLOW. Next.js
+  // renders in-process with no such limit (export/routes/app-page.ts).
+  const duplicatedLink =
+    response.headers.has(VINEXT_PRERENDER_LINK_HEADER) && response.headers.has("link");
+  if (!trusted && !duplicatedLink && !response.headers.has(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER)) {
+    return response;
+  }
   const headers = new Headers(response.headers);
+  if (duplicatedLink) headers.delete("link");
   headers.delete(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER);
   if (trusted) headers.set(VINEXT_PRERENDER_SPECIAL_ERROR_HEADER, JSON.stringify(marker.headers));
   return new Response(response.body, {

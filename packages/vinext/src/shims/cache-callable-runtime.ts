@@ -15,6 +15,7 @@ import {
   restoreFlightReply,
   type CacheFlightArguments,
 } from "./cache-flight-arguments.js";
+import { runWithoutSyncIOTracking } from "./internal/sync-io.js";
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
 
 const CACHE_CAPTURE_TYPE = "use-cache-captures";
@@ -26,7 +27,9 @@ type CacheCaptureEnvelope = {
 async function encryptArguments(value: CacheFlightArguments): Promise<string> {
   // The encryption helper uses the result codec internally. A string preserves
   // the argument payload exactly, including File metadata and multipart order.
-  return encryptActionBoundArgs(JSON.stringify(value));
+  // The IV's `crypto.getRandomValues()` is the framework's, not the page's
+  // sync IO (Next.js's encryption.ts draws it outside the work unit store).
+  return runWithoutSyncIOTracking(() => encryptActionBoundArgs(JSON.stringify(value)));
 }
 
 async function decryptArguments(
@@ -91,14 +94,17 @@ async function encryptCaptures(referenceId: string, captures: unknown[]): Promis
   });
   const bytes = await new Response(stream).arrayBuffer();
   if (didCatchError) throw error;
-  return encryptActionBoundArgs(
-    JSON.stringify({
-      version: 1,
-      referenceId,
-      result: Buffer.from(bytes).toString("base64"),
-      files: await snapshotFlightReply(files),
-    }),
-  );
+  const payload = JSON.stringify({
+    version: 1,
+    referenceId,
+    result: Buffer.from(bytes).toString("base64"),
+    files: await snapshotFlightReply(files),
+  });
+  // Only the encryption runs untracked: its IV's `crypto.getRandomValues()` is
+  // the framework's, as Next.js draws it outside the work unit store
+  // (encryption.ts `encodeActionBoundArg`). The captures' Flight render above
+  // stays tracked, as Next.js's does.
+  return runWithoutSyncIOTracking(() => encryptActionBoundArgs(payload));
 }
 
 // Like Next.js (use-cache-wrapper.ts, `boundArgsLength`), a function that

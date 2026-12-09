@@ -409,6 +409,7 @@ export function io(): Promise<void> {
         // dynamic without a catchable framework error reaching user code. A
         // build prerender keeps rendering its fallback, so it is not told.
         if (isRouteCacheabilityProbe()) workUnitStore.signalPrerenderBailout?.("`io()`");
+        if (workUnitStore.type === "prerender-client") workUnitStore.onHangingInput?.();
         return makeHangingPromise(
           workUnitStore.renderSignal,
           /* route */ workUnitStore.route ?? "unknown",

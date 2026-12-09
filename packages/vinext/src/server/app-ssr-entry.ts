@@ -123,7 +123,12 @@ import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import { ssrAppRouterInstance } from "./app-ssr-router-instance.js";
 import { createRenderStreamCancellation, isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
-import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
+import { anyAbortSignal } from "../utils/any-abort-signal.js";
+import {
+  BailoutToCSRError,
+  isBailoutToCSRError,
+  isDynamicServerError,
+} from "vinext/shims/navigation-errors";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
 import { isClientSyncIOTracked, runWithClientSyncIOTracking } from "./app-ssr-sync-io.js";
@@ -217,6 +222,36 @@ async function loadStaticPrerenderImpl(): Promise<StaticPrerender> {
     return staticRenderer.prerender;
   }
   throw new Error("[vinext] react-dom/static did not expose prerender().");
+}
+
+/**
+ * Next.js's `resumeAndAbort` (app-render.tsx) for a static prerender whose
+ * boundaries only postponed on hanging client input: resumes the render with
+ * an already aborted signal, whose `BailoutToCSRError` reason makes React
+ * leave each postponed boundary to the browser ($RX), and appends that output
+ * to the prelude in place of its closing `</body></html>`, as Next.js's
+ * `continueStaticPrerender` moves the suffix after the chained streams.
+ */
+async function renderPostponedInBrowser(
+  prelude: ReadableStream<Uint8Array>,
+  root: ReactElement,
+  postponed: PostponedState,
+  nonce: string | undefined,
+): Promise<ReadableStream<Uint8Array>> {
+  const controller = new AbortController();
+  controller.abort(new BailoutToCSRError("Render in Browser"));
+  const resumed = await resume(root, JSON.parse(JSON.stringify(postponed)) as PostponedState, {
+    nonce,
+    signal: controller.signal,
+    onError: (error: unknown) => getNextErrorDigest(error) ?? undefined,
+  });
+  const [preludeHtml, resumedHtml] = await Promise.all([
+    new Response(prelude).text(),
+    new Response(resumed).text(),
+  ]);
+  const suffix = "</body></html>";
+  const head = preludeHtml.endsWith(suffix) ? preludeHtml.slice(0, -suffix.length) : preludeHtml;
+  return createUtf8Stream(head + resumedHtml);
 }
 
 function createUtf8Stream(html: string): ReadableStream<Uint8Array> {
@@ -1318,22 +1353,61 @@ export async function handleSsr(
                 : null;
             if (clientSyncIOController) {
               const prerender = await loadStaticPrerender();
-              const result = await runWithClientSyncIOTracking(
-                clientSyncIOController,
-                renderSignal,
-                (signal) =>
-                  runWithStreamedClientReferences(streamedReferences, () =>
-                    prerender(ssrRoot, { ...renderOptions, signal }),
-                  ),
-              );
-              // Postponed boundaries make the document a prelude, which only
-              // the shell render stores with its postponed state: the page is
-              // dynamic here, as a request API read in SSR makes it, and the
-              // lifecycle prerenders its shell instead.
-              if (clientSyncIOController.signal.aborted || result.postponed !== null) {
-                markDynamicUsage();
+              // Input a Client Component waits on that never settles
+              // (`use(io())`) ends the render on the next task, as Next.js
+              // aborts its final client prerender after the task it started
+              // in (app-render.tsx, `runInSequentialTasks`). Without it, the
+              // render, and the build, would wait forever.
+              const hangingInputController = new AbortController();
+              let hangingInputTimer: ReturnType<typeof setTimeout> | undefined;
+              const onHangingInput = (): void => {
+                hangingInputTimer ??= setTimeout(() => hangingInputController.abort(), 0);
+              };
+              const prerenderSignal = renderSignal
+                ? anyAbortSignal(renderSignal, hangingInputController.signal)
+                : hangingInputController.signal;
+              let result: Awaited<ReturnType<StaticPrerender>>;
+              try {
+                result = await runWithClientSyncIOTracking(
+                  clientSyncIOController,
+                  prerenderSignal,
+                  (signal) =>
+                    runWithStreamedClientReferences(streamedReferences, () =>
+                      prerender(ssrRoot, { ...renderOptions, signal }),
+                    ),
+                  undefined,
+                  onHangingInput,
+                );
+              } finally {
+                clearTimeout(hangingInputTimer);
               }
-              htmlStream = result.prelude;
+              if (
+                !clientSyncIOController.signal.aborted &&
+                renderSignal?.aborted !== true &&
+                hangingInputController.signal.aborted &&
+                result.postponed !== null
+              ) {
+                // Only hanging client input postponed boundaries: the page is
+                // still static. Like Next.js ("We postponed but nothing dynamic
+                // was used", app-render.tsx), resume the render already aborted,
+                // so each postponed boundary renders in the browser, and store
+                // the prelude followed by the resume's output.
+                htmlStream = await renderPostponedInBrowser(
+                  result.prelude,
+                  ssrRoot,
+                  result.postponed,
+                  options?.scriptNonce,
+                );
+              } else {
+                // Postponed boundaries make the document a prelude, which only
+                // the shell render stores with its postponed state: the page is
+                // dynamic here, as a request API read in SSR makes it, and the
+                // lifecycle prerenders its shell instead.
+                if (clientSyncIOController.signal.aborted || result.postponed !== null) {
+                  markDynamicUsage();
+                }
+                htmlStream = result.prelude;
+              }
             } else {
               streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
                 renderToReadableStream(ssrRoot, {

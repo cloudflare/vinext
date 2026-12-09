@@ -424,7 +424,13 @@ export function assembleFromSegmentCache(options: AssembleOptions): SegmentAssem
     const paramChain =
       key === HEAD_SEGMENT_REQUEST_KEY ? [...allParams].reverse() : (chainByKey.get(key) ?? []);
     const entry = readSegmentEntry(
-      createSegmentLookupPath({ key, paramChain, params: options.params, search: options.search }),
+      createSegmentLookupPath({
+        key,
+        pageKey: route.segments.page,
+        paramChain,
+        params: options.params,
+        search: options.search,
+      }),
       cache,
       now,
     );

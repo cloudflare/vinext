@@ -630,6 +630,12 @@ export type NextConfig = {
      * waits for it to return and runs again.
      */
     useOffline?: boolean;
+    /**
+     * Lets the client segment cache plan a route it has no entry for from a
+     * known URL of the same route (Next.js's `matchKnownRoute`). On unless
+     * set to `false` (server/config-shared.ts:2411, v16.4.6).
+     */
+    optimisticRouting?: boolean;
     /** Enables `with { type: "bytes" }` on ESM imports, as Turbopack does. */
     turbopackImportTypeBytes?: boolean;
     /** SWC Wasm plugins as `[name, options]`, run on app code (config-shared.ts:717). */
@@ -820,6 +826,8 @@ export type ResolvedNextConfig = {
   parallelRouteMetadata: boolean;
   /** `experimental.useOffline`: `next/offline` and the App Router's offline retry. */
   useOffline: boolean;
+  /** `experimental.optimisticRouting`, on by default as in Next.js. */
+  optimisticRouting: boolean;
   /** `experimental.turbopackImportTypeBytes`: `import x from "./f" with { type: "bytes" }`. */
   turbopackImportTypeBytes: boolean;
   /**
@@ -2689,6 +2697,7 @@ export async function resolveNextConfig(
       gestureTransition: false,
       parallelRouteMetadata: false,
       useOffline: false,
+      optimisticRouting: true,
       turbopackImportTypeBytes: false,
       swcPlugins: [],
       prefetchInlining: normalizePrefetchInliningConfig(undefined),
@@ -3268,6 +3277,7 @@ export async function resolveNextConfig(
     gestureTransition: experimental?.gestureTransition === true,
     parallelRouteMetadata: experimental?.parallelRouteMetadata === true,
     useOffline: experimental?.useOffline === true,
+    optimisticRouting: experimental?.optimisticRouting !== false,
     turbopackImportTypeBytes: experimental?.turbopackImportTypeBytes === true,
     swcPlugins: Array.isArray(experimental?.swcPlugins)
       ? experimental.swcPlugins

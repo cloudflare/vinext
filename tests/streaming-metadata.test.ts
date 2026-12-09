@@ -1,4 +1,7 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { PRERENDER_PAGE_REQUEST_HEADERS } from "../packages/vinext/src/build/prerender.js";
 import { shouldServeStreamingMetadata } from "../packages/vinext/src/server/streaming-metadata.js";
 import {
   getHtmlLimitedBotRegex,
@@ -74,5 +77,32 @@ describe("streaming metadata bot matching", () => {
     ).toBe(false);
     // A user-provided htmlLimitedBots config still replaces the default list.
     expect(shouldServeStreamingMetadata("meta-externalagent/1.1", "Minibot")).toBe(true);
+  });
+});
+
+// Ported from Next.js: test/e2e/app-dir/metadata-streaming-cache-components/
+// metadata-streaming-cache-components-wildcard-bots.test.ts. Next.js's export
+// renders with a headerless mocked request and `serveStreamingMetadata: true`
+// (export/worker.ts), so `htmlLimitedBots: /.*/` doesn't make the build block
+// on a generateMetadata() that reads request data.
+describe("build prerender requests", () => {
+  it("carry no User-Agent an htmlLimitedBots pattern could take for a bot", async () => {
+    const received: Array<string | undefined> = [];
+    const server = createServer((request, response) => {
+      received.push(request.headers["user-agent"]);
+      response.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/partial`;
+      await (await fetch(url)).arrayBuffer();
+      await (await fetch(url, { headers: { ...PRERENDER_PAGE_REQUEST_HEADERS } })).arrayBuffer();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    // Node's fetch names itself, which `.*` matches.
+    expect(shouldServeStreamingMetadata(received[0] ?? "", ".*")).toBe(false);
+    expect(received[1] ?? "").toBe("");
+    expect(shouldServeStreamingMetadata(received[1] ?? "", ".*")).toBe(true);
   });
 });

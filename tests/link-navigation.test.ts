@@ -4453,6 +4453,55 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  it("sends a runtime prefetch as one render request under prefetchInlining", async () => {
+    // Ported from Next.js (cacheComponents: true, prefetchInlining on by
+    // default in v16.4.6):
+    // test/e2e/app-dir/segment-cache/staleness/segment-cache-stale-time.test.ts
+    // ("expires runtime prefetches when their stale time has elapsed").
+    // Next.js's scheduler sends a runtime prefetch as one request
+    // (scheduler.ts, fetchSegmentPrefetchesUsingRuntimeRequest in cache.ts),
+    // never as the route's per-segment tree, whose segments would stand in for
+    // the render and leave out what it renders for the request.
+    vi.stubEnv("__VINEXT_PREFETCH_INLINING", "true");
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/runtime-target",
+      nodeEnv: "production",
+      windowOverrides: {
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: false,
+            instant: "runtime",
+            isDynamic: false,
+            patternParts: ["runtime-target"],
+          },
+        ],
+      },
+    });
+
+    try {
+      result.fetch.mockImplementation(() =>
+        Promise.resolve(createFlightResponse("runtime prefetch")),
+      );
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+      await flushPrefetchTasks();
+
+      expect(result.fetch).toHaveBeenCalledTimes(1);
+      const headers = (result.fetch.mock.calls[0]?.[1] as RequestInit | undefined)?.headers as
+        | Headers
+        | undefined;
+      expect(headers?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).not.toBe("/_tree");
+      expect(headers?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      );
+    } finally {
+      await flushPrefetchTasks();
+      result.restoreNodeEnv();
+    }
+  });
+
   it("prefetches a root-param route's static shell under its concrete URL", async () => {
     // Ported from Next.js:
     // test/e2e/app-dir/segment-cache/vary-params/root-params-segment-prefetch.test.ts

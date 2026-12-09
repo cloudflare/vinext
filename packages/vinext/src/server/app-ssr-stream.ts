@@ -581,6 +581,17 @@ export function getInlineCss(manifest: InlineCssManifest, href: string): string 
     // Relative asset URLs are looked up by their emitted href.
   }
 
+  // With a deployment id, stylesheet hrefs carry `?dpl=<id>`
+  // (utils/deployment-id.ts), but the manifest is keyed by the emitted file.
+  // Next.js inlines by the CSS file itself, whatever its URL's query.
+  const queryStart = href.search(/[?#]/);
+  if (queryStart !== -1) {
+    const file = href.slice(0, queryStart);
+    if (Object.prototype.hasOwnProperty.call(manifest, file)) {
+      return manifest[file] ?? "";
+    }
+  }
+
   return null;
 }
 

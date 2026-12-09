@@ -28,6 +28,8 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
+  VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
@@ -210,6 +212,7 @@ function createHandler(overrides: Partial<TestHandlerOptions> = {}) {
     buildId: overrides.buildId ?? "build-id",
     cacheabilityRequestProjection: overrides.cacheabilityRequestProjection,
     clearRequestContext: overrides.clearRequestContext ?? (() => {}),
+    collectPrefetchHints: overrides.collectPrefetchHints,
     configHeaders: overrides.configHeaders ?? [
       {
         source: "/about",
@@ -14633,6 +14636,47 @@ describe("createAppRscHandler", () => {
     expect(response.status).toBe(200);
     expect(response.headers.getSetCookie()).toEqual([]);
     expect(response.headers.has("x-action-revalidated")).toBe(false);
+  });
+
+  it("asks a Cache Components page for its segment data with its _rsc param, and adds the route's hint tree", async () => {
+    // Ported from Next.js 16.4.6: export/routes/app-page.ts collects every
+    // prerendered page's segments and prefetch hints. The internal request
+    // lacked the cache-busting `_rsc` param, so the handler redirected it and
+    // the build got no segments and no hints for any Cache Components page.
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const tree = { name: "", param: null, prefetchHints: 64, slots: null };
+    const collectPrefetchHints = vi.fn(async () => tree);
+    const dispatchMatchedPage = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ entry: "static-shell" }), {
+          headers: { "content-type": "application/json" },
+          status: 200,
+        }),
+    );
+    const handler = createHandler({ collectPrefetchHints, configHeaders: [], dispatchMatchedPage });
+    try {
+      const response = await handler(
+        new Request(
+          `https://example.test${VINEXT_PRERENDER_SEGMENT_DATA_PATH}?pathname=%2Fabout&pattern=%2Fabout`,
+          { headers: { [VINEXT_PRERENDER_SECRET_HEADER]: "secret" }, method: "POST" },
+        ),
+        null,
+      );
+
+      expect(response.status).toBe(200);
+      expect(dispatchMatchedPage).toHaveBeenCalledOnce();
+      const dispatched = (dispatchMatchedPage.mock.calls[0] as unknown[])[0] as {
+        request: Request;
+      };
+      expect(new URL(dispatched.request.url).searchParams.has("_rsc")).toBe(true);
+      expect(dispatched.request.headers.get(VINEXT_PRERENDER_SEGMENT_DATA_HEADER)).toBe("1");
+      expect(await response.json()).toEqual({ entry: "static-shell", prefetchHints: tree });
+      expect(collectPrefetchHints).toHaveBeenCalledWith(
+        expect.objectContaining({ pathname: "/about", pattern: "/about" }),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("uses encoded prerender route params for rendering while retaining decoded params for static validation", async () => {

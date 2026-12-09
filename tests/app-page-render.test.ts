@@ -1483,10 +1483,20 @@ describe("app page render lifecycle", () => {
     });
 
     // A PPR route's shell expects its dynamic holes, and an unlisted route
-    // turned dynamic at build, so neither fails.
+    // turned dynamic at build, so neither fails. Nor does a draft mode request
+    // (test/e2e/app-dir/draft-mode, "should read other cookies when draft
+    // mode enabled") or a server action's render: Next.js renders them as a
+    // request-specific render, not as a prerender.
     it.each([
       ["a PPR route", { isRoutePPREnabled: true, staticGeneration: "static" as const }],
       ["an unlisted route", { staticGeneration: "dynamic" as const }],
+      ["a draft mode request", { isDraftMode: true, staticGeneration: "static" as const }],
+      // test/e2e/app-dir/actions/app-action-progressive-enhancement.test.ts
+      // ("should support headers and cookies without JS (runtime: node)").
+      [
+        "a progressive server action's render",
+        { isProgressiveActionRender: true, staticGeneration: "static" as const },
+      ],
     ])("streams %s that turns dynamic", async (_name, overrides) => {
       const { common, responsePromise, streamGate } = lazyDynamicRender(60, overrides);
 

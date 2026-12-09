@@ -2999,9 +2999,19 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // Next.js parses the router state tree header when an RSC request renders
   // the page, not when its response cache serves a stored entry, and skips it
   // for a prefetch with PPR (parseRequestHeaders in app-page-runtime.ts's
-  // doRender). An invalid header fails the render.
+  // doRender). An invalid header fails the render. A production RSC request
+  // for a route the build generates statically, outside draft mode and not a
+  // dynamic RSC request, has its Flight headers stripped first so it renders
+  // the static response (app-page-runtime.ts:766-774, `stripFlightHeaders`),
+  // so its header is never parsed.
+  const rendersStaticFlightResponse =
+    options.isProduction &&
+    !isDraftMode &&
+    !isDynamicRscRequest &&
+    resolveAppPageStaticGeneration(route.pattern) === "static";
   if (
     options.isRscRequest &&
+    !rendersStaticFlightResponse &&
     !(
       options.pprRuntime !== undefined &&
       options.request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1"

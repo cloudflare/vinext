@@ -37,7 +37,7 @@ type ExternalNextShimsPluginOptions = {
    * React, when the SSR environment bundles it, so a Pages Router dependency
    * loaded from node_modules renders with the bundle's copy.
    */
-  getEnvironmentSpecifiers?: (environmentName: string) => Iterable<string>;
+  getEnvironmentSpecifiers?: (environmentName: string, mode: string) => Iterable<string>;
   /**
    * Packages Node loads natively for one environment besides
    * `getExternalPackages`: the Pages Router dependencies the SSR build leaves
@@ -170,7 +170,7 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
   let specifiers: string[] | undefined;
   // The `next/*` specifiers each environment's own externals reference.
   const environmentSpecifiers = new Map<string, string[]>();
-  const getSpecifiers = (environmentName: string): string[] => {
+  const getSpecifiers = (environmentName: string, mode: string): string[] => {
     if (options.isWorkerRuntime()) return [];
     specifiers ??= findExternalNextSpecifiers(
       options.getRoot(),
@@ -190,7 +190,7 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
           : [];
       environmentSpecifiers.set(environmentName, scanned);
     }
-    const extra = options.getEnvironmentSpecifiers?.(environmentName) ?? [];
+    const extra = options.getEnvironmentSpecifiers?.(environmentName, mode) ?? [];
     return [...new Set([...specifiers, ...scanned, ...extra])].sort();
   };
   // The shim each specifier resolved to, per environment, for the manifest.
@@ -202,6 +202,23 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
     buildStart() {
       specifiers = undefined;
       environmentSpecifiers.clear();
+      // Rolldown hoists a chunk's external imports above the code it inlines,
+      // so a registry inlined into the server entry would run after the
+      // externals the entry imports: one that requires a mapped specifier
+      // while it evaluates (a compiled component's
+      // `_interopDefault(require("styled-jsx/style"))`) would read it before
+      // it was provided. In its own chunk the registry is an import of the
+      // entry, placed before the externals, so Node evaluates it first.
+      if (
+        this.environment.mode === "build" &&
+        getSpecifiers(this.environment.name, this.environment.mode).length > 0
+      ) {
+        this.emitFile({
+          type: "chunk",
+          id: VIRTUAL_EXTERNAL_NEXT_SHIMS,
+          name: "vinext-external-next-shims",
+        });
+      }
     },
     resolveId: {
       // A hook without a filter runs in JS for every resolution of the build.
@@ -215,7 +232,7 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
       filter: { id: /^\0virtual:vinext-external-next-shims$/ },
       async handler(id) {
         if (id !== RESOLVED_EXTERNAL_NEXT_SHIMS) return;
-        const mapped = getSpecifiers(this.environment.name);
+        const mapped = getSpecifiers(this.environment.name, this.environment.mode);
         const resolved = new Map<string, string>();
         for (const specifier of mapped) {
           const shim = await this.resolve(specifier, RESOLVED_EXTERNAL_NEXT_SHIMS);
@@ -233,7 +250,12 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
       const pagesDir = this.environment.mode === "dev" ? options.getPagesDir() : null;
       const loadsRegistry =
         options.entryIds.includes(id) || (!!pagesDir && id.startsWith(`${pagesDir}/`));
-      if (!loadsRegistry || getSpecifiers(this.environment.name).length === 0) return;
+      if (
+        !loadsRegistry ||
+        getSpecifiers(this.environment.name, this.environment.mode).length === 0
+      ) {
+        return;
+      }
       const output = new MagicString(code);
       output.prepend(`import ${JSON.stringify(VIRTUAL_EXTERNAL_NEXT_SHIMS)};\n`);
       return { code: output.toString(), map: output.generateMap({ hires: "boundary" }) };
