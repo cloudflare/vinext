@@ -30,6 +30,7 @@ const tmpDirs: string[] = [];
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const dir of tmpDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -485,6 +486,66 @@ describe("tsconfig defaults", () => {
     expect(config.compilerOptions.moduleResolution).toBe("node");
     expect(config.include).toEqual(["src/**/*.ts"]);
     expect(config.exclude).toEqual(["node_modules"]);
+  });
+
+  // Next.js's test harness copies a fixture's `*.test.ts` into the app and
+  // sets NEXT_PRIVATE_LOCAL_DEV (test/lib/next-modes/next-deploy.ts). Those
+  // files use Jest globals the app doesn't install, so the tsconfig leaves
+  // them out, silently (lib/typescript/writeConfigurationDefaults.ts).
+  it("leaves the Next.js harness's test files out under NEXT_PRIVATE_LOCAL_DEV", () => {
+    vi.stubEnv("NEXT_PRIVATE_LOCAL_DEV", "1");
+    const root = makeTmpDir();
+    const tsconfigPath = path.join(root, "tsconfig.json");
+
+    writeConfigurationDefaults(
+      "6.0.3",
+      tsconfigPath,
+      true,
+      true,
+      ".next",
+      false,
+      false,
+      captureLog(),
+    );
+    expect(JSON.parse(fs.readFileSync(tsconfigPath, "utf8")).exclude).toEqual([
+      "node_modules",
+      "**/*.test.ts",
+      "**/*.test.tsx",
+    ]);
+
+    // An existing tsconfig gets them too, without a "mandatory changes" note.
+    fs.writeFileSync(
+      tsconfigPath,
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2017",
+          lib: ["dom", "dom.iterable", "esnext"],
+          allowJs: true,
+          skipLibCheck: true,
+          strict: true,
+          noEmit: true,
+          incremental: true,
+          module: "esnext",
+          esModuleInterop: true,
+          moduleResolution: "bundler",
+          resolveJsonModule: true,
+          isolatedModules: true,
+          jsx: "react-jsx",
+          plugins: [{ name: "next" }],
+        },
+        include: ["next-env.d.ts", ".next/types/**/*.ts", ".next/dev/types/**/*.ts", "**/*.ts"],
+        exclude: ["node_modules", "**/*.test.ts"],
+      }),
+    );
+    const log = captureLog();
+    writeConfigurationDefaults("6.0.3", tsconfigPath, false, true, ".next", false, false, log);
+    expect(JSON.parse(fs.readFileSync(tsconfigPath, "utf8")).exclude).toEqual([
+      "node_modules",
+      "**/*.test.ts",
+      "**/*.test.tsx",
+    ]);
+    expect(log.lines.join("\n")).not.toContain("mandatory changes");
+    expect(log.lines.join("\n")).not.toContain("NEXT_PRIVATE_LOCAL_DEV_TEST_FILES_EXCLUDE");
   });
 
   it("leaves a tsconfig that extends another one alone", () => {

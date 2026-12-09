@@ -178,6 +178,10 @@ export function getTypeDefinitionGlobPatterns(distDir: string): string[] {
  * plugin for the App Router. A tsconfig that `extends` or has `references`
  * is left alone.
  */
+// Next.js: lib/typescript/writeConfigurationDefaults.ts, localDevTestFilesExcludeAction.
+const LOCAL_DEV_TEST_FILE_EXCLUDES = ["**/*.test.ts", "**/*.test.tsx"];
+const LOCAL_DEV_TEST_FILES_EXCLUDE_ACTION = "NEXT_PRIVATE_LOCAL_DEV_TEST_FILES_EXCLUDE";
+
 /** An option's value as the message prints it: an array joined, as Next.js's template does. */
 function formatOptionValue(value: JsoncValue): string {
   if (Array.isArray(value)) return value.map(formatOptionValue).join(",");
@@ -310,6 +314,21 @@ export function writeConfigurationDefaults(
     suggestedActions.push(cyan("exclude") + " was set to " + bold(`['node_modules']`));
   }
 
+  // Next.js's own test harness sets NEXT_PRIVATE_LOCAL_DEV for a fixture
+  // copied from its repo (test/lib/next-modes/next-deploy.ts and
+  // next-start.ts), which copies the fixture's `*.test.ts` along with it.
+  // Those files type-check against Jest globals the app doesn't install, so
+  // Next.js leaves them out of the app's tsconfig; the TypeScript CLI check
+  // `next build` runs by default would otherwise fail on them.
+  const exclude = userTsConfig.exclude;
+  if (process.env.NEXT_PRIVATE_LOCAL_DEV && Array.isArray(exclude)) {
+    const missing = LOCAL_DEV_TEST_FILE_EXCLUDES.filter((glob) => !exclude.includes(glob));
+    if (missing.length > 0) {
+      userTsConfig.exclude = [...exclude, ...missing];
+      requiredActions.push(LOCAL_DEV_TEST_FILES_EXCLUDE_ACTION);
+    }
+  }
+
   if (suggestedActions.length < 1 && requiredActions.length < 1) return;
 
   fs.writeFileSync(
@@ -339,13 +358,17 @@ export function writeConfigurationDefaults(
     for (const action of suggestedActions) log.info(`\t- ${action}`);
     log.info("");
   }
-  if (requiredActions.length) {
+  // The harness-only exclude is not reported to the user.
+  const requiredActionsToBeLogged = process.env.NEXT_PRIVATE_LOCAL_DEV
+    ? requiredActions.filter((action) => action !== LOCAL_DEV_TEST_FILES_EXCLUDE_ACTION)
+    : requiredActions;
+  if (requiredActionsToBeLogged.length) {
     log.info(
       `The following ${paint(color, "white", "mandatory changes")} were made to your ${cyan(
         "tsconfig.json",
       )}:\n`,
     );
-    for (const action of requiredActions) log.info(`\t- ${action}`);
+    for (const action of requiredActionsToBeLogged) log.info(`\t- ${action}`);
     log.info("");
   }
 }
