@@ -29,7 +29,11 @@ import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
-import { importRebuiltServerEntry, REBUILD_IMPORT_PARAM } from "./rebuild-import-scope.js";
+import {
+  importRebuiltServerEntry,
+  REBUILD_IMPORT_PARAM,
+  registerServerOutputRoots,
+} from "./rebuild-import-scope.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -336,14 +340,12 @@ export async function importServerEntryModule(
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
   const load = () => runWithServerEntryRequire(entryRequire, () => import(entryUrl));
+  const outputRoots = [outputRoot, path.dirname(entryPath)];
   if (entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
-    return importRebuiltServerEntry(
-      entryUrl,
-      [outputRoot, path.dirname(entryPath)],
-      entryRequire.cache,
-      load,
-    );
+    return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
   }
+  // Known, so a rebuild of a root this one is nested in leaves its modules alone.
+  registerServerOutputRoots(...outputRoots);
   return load();
 }
 

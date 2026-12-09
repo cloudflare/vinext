@@ -10,6 +10,7 @@ import {
   enableRebuildImportScope,
   importRebuiltServerEntry,
   propagateRebuildQuery,
+  registerServerOutputRoots,
 } from "../packages/vinext/src/server/rebuild-import-scope.js";
 
 const execFileAsync = promisify(execFile);
@@ -119,6 +120,41 @@ describe("rebuild import scope", () => {
     ).toBe(generated);
   });
 
+  it.each([
+    ["outer first", ["outer", "outer/inner"]],
+    ["inner first", ["outer/inner", "outer"]],
+  ])("keeps an entry nested in another's root to itself (%s)", (name, order) => {
+    const base = path.join(root, `nested-${name.replace(" ", "-")}`);
+    for (const dir of order) {
+      fs.mkdirSync(path.join(base, dir), { recursive: true });
+      enableRebuildImportScope(path.join(base, dir));
+    }
+    const outer = pathToFileURL(path.join(base, "outer")).href;
+    const inner = `${outer}/inner`;
+
+    // Each entry's rebuild still reaches its own modules.
+    expect(propagateRebuildQuery(`${outer}/chunk.js`, `${outer}/index.js?vinext-rebuild=8`)).toBe(
+      `${outer}/chunk.js?vinext-rebuild=8`,
+    );
+    expect(propagateRebuildQuery(`${inner}/chunk.js`, `${inner}/index.js?vinext-rebuild=9`)).toBe(
+      `${inner}/chunk.js?vinext-rebuild=9`,
+    );
+    // And never the other's.
+    expect(propagateRebuildQuery(`${outer}/private.js`, `${inner}/index.js?vinext-rebuild=9`)).toBe(
+      `${outer}/private.js`,
+    );
+    expect(propagateRebuildQuery(`${inner}/chunk.js`, `${outer}/index.js?vinext-rebuild=8`)).toBe(
+      `${inner}/chunk.js`,
+    );
+    // A token an earlier off-thread hook gave across the entries is taken back.
+    expect(
+      propagateRebuildQuery(
+        `${outer}/private.js?mode=x&vinext-rebuild=9`,
+        `${inner}/index.js?vinext-rebuild=9`,
+      ),
+    ).toBe(`${outer}/private.js?mode=x`);
+  });
+
   it("leaves other imports alone", () => {
     const chunk = `${server}/_next/static/chunk.js`;
 
@@ -168,6 +204,62 @@ describe("rebuild import scope", () => {
 
     expect(await outer).toBe(true);
     expect(await inner).not.toBeUndefined();
+  });
+
+  it.each([
+    ["rebuilt", true],
+    ["imported once", false],
+  ])("keeps the CommonJS of an entry nested in a rebuilt root (%s)", async (name, rebuilt) => {
+    const outerDir = path.join(root, `cjs-${name.replace(" ", "-")}`);
+    const innerDir = path.join(outerDir, "inner");
+    fs.mkdirSync(innerDir, { recursive: true });
+    const innerShared = path.join(innerDir, "shared.cjs");
+    const outerShared = path.join(outerDir, "shared.cjs");
+    fs.writeFileSync(innerShared, "module.exports = {};\n");
+    fs.writeFileSync(outerShared, "module.exports = {};\n");
+    const req = createRequire(innerShared);
+    let held: unknown;
+    if (rebuilt) {
+      held = await importRebuiltServerEntry(
+        `${pathToFileURL(innerDir).href}/index.js?vinext-rebuild=1`,
+        [innerDir],
+        req.cache,
+        async () => req(innerShared),
+      );
+    } else {
+      registerServerOutputRoots(innerDir);
+      held = req(innerShared);
+    }
+    const outerBefore = req(outerShared);
+
+    await importRebuiltServerEntry(
+      `${pathToFileURL(outerDir).href}/index.js?vinext-rebuild=1`,
+      [outerDir],
+      req.cache,
+      async () => undefined,
+    );
+
+    expect(req(innerShared)).toBe(held);
+    expect(req(outerShared)).not.toBe(outerBefore);
+  });
+
+  it("evicts CommonJS cached under a symlinked output root's own path", async () => {
+    const realDir = path.join(root, "symlink-real");
+    const linkDir = path.join(root, "symlink-link");
+    fs.mkdirSync(realDir);
+    fs.symlinkSync(realDir, linkDir, "dir");
+    // The cache key Node uses under --preserve-symlinks.
+    const lexical = path.join(linkDir, "shared.cjs");
+    const cache: NodeJS.Require["cache"] = { [lexical]: undefined };
+
+    const kept = await importRebuiltServerEntry(
+      `${pathToFileURL(linkDir).href}/index.js?vinext-rebuild=1`,
+      [linkDir],
+      cache,
+      async () => lexical in cache,
+    );
+
+    expect(kept).toBe(false);
   });
 
   // Node's own ESM loader, which the Vitest module runner does not use. The
@@ -267,6 +359,67 @@ describe("rebuild import scope", () => {
         script,
       ]);
       expect(JSON.parse(stdout)).toEqual({ fresh: true });
+    },
+    30_000,
+  );
+
+  it.each([
+    ["in-thread", []],
+    ["off-thread", ["--import", WITHOUT_REGISTER_HOOKS]],
+  ])(
+    "keeps an entry nested in another's root to itself in Node (%s hook)",
+    async (name, preload) => {
+      const outerDir = path.join(root, `nested-node-${name}`);
+      const innerDir = path.join(outerDir, "inner");
+      fs.mkdirSync(innerDir, { recursive: true });
+      fs.writeFileSync(path.join(outerDir, "private.mjs"), "export const instance = {};\n");
+      fs.writeFileSync(path.join(innerDir, "shared.mjs"), "export const instance = {};\n");
+      fs.writeFileSync(
+        path.join(outerDir, "index.mjs"),
+        [
+          'export { instance } from "./private.mjs";',
+          'export { instance as inner } from "./inner/shared.mjs";',
+          "",
+        ].join("\n"),
+      );
+      fs.writeFileSync(
+        path.join(innerDir, "index.mjs"),
+        [
+          'export { instance } from "./shared.mjs";',
+          'export { instance as outer } from "../private.mjs";',
+          "",
+        ].join("\n"),
+      );
+      const [outer, inner] = [outerDir, innerDir].map(
+        (dir) => pathToFileURL(path.join(dir, "index.mjs")).href,
+      );
+      const script = `
+        const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+        const firstOuter = await import(${JSON.stringify(outer)});
+        const firstInner = await import(${JSON.stringify(inner)});
+        scope.enableRebuildImportScope(${JSON.stringify(outerDir)});
+        scope.enableRebuildImportScope(${JSON.stringify(innerDir)});
+        const outer2 = await import(${JSON.stringify(`${outer}?vinext-rebuild=2`)});
+        const inner2 = await import(${JSON.stringify(`${inner}?vinext-rebuild=3`)});
+        console.log(JSON.stringify({
+          outerFresh: outer2.instance !== firstOuter.instance,
+          outerKeepsInner: outer2.inner === firstInner.instance,
+          innerFresh: inner2.instance !== firstInner.instance,
+          innerKeepsOuter: inner2.outer === firstOuter.instance,
+        }));
+      `;
+      const { stdout } = await execFileAsync(process.execPath, [
+        ...preload,
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      expect(JSON.parse(stdout)).toEqual({
+        outerFresh: true,
+        outerKeepsInner: true,
+        innerFresh: true,
+        innerKeepsOuter: true,
+      });
     },
     30_000,
   );

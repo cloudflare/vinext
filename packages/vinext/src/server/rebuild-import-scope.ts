@@ -9,21 +9,47 @@ import fs from "node:fs";
 export const REBUILD_IMPORT_PARAM = "vinext-rebuild";
 
 /**
- * The output roots served after a rebuild, one group per entry: the canonical
- * file:// URLs, with a trailing slash, of the roots its modules live in.
+ * The output roots of each server entry imported in this process, one group
+ * per entry: the file:// URLs, with a trailing slash, of the roots its modules
+ * live in, each as given and canonical. A module belongs to the most specific
+ * root that contains it.
  */
-const rebuildScopes = new Map<string, readonly string[]>();
+const outputRootGroups = new Map<string, readonly string[]>();
 let inThreadHooksRegistered = false;
+/** The groups the latest off-thread hook was registered with. */
+let offThreadGroups: string | undefined;
 
-function scopeHref(outputRoot: string): string {
-  let canonical: string;
-  try {
-    canonical = fs.realpathSync.native(outputRoot);
-  } catch {
-    canonical = outputRoot;
-  }
-  const href = pathToFileURL(canonical).href;
+function withTrailingSlash(href: string): string {
   return href.endsWith("/") ? href : `${href}/`;
+}
+
+/**
+ * A root's URL as given and canonical: Node keys modules by the path they were
+ * loaded through under `--preserve-symlinks`, and by the real path otherwise.
+ */
+function scopeHrefs(outputRoot: string): string[] {
+  const lexical = withTrailingSlash(pathToFileURL(outputRoot).href);
+  let canonical = lexical;
+  try {
+    canonical = withTrailingSlash(pathToFileURL(fs.realpathSync.native(outputRoot)).href);
+  } catch {
+    // A root that does not exist yet has no other path.
+  }
+  return canonical === lexical ? [lexical] : [lexical, canonical];
+}
+
+/**
+ * Record the output roots of a server entry the production server imports,
+ * so that the rebuild of another entry's roots leaves the modules of these
+ * alone. Returns the group's scopes.
+ */
+export function registerServerOutputRoots(...outputRoots: string[]): readonly string[] {
+  const scopes = [...new Set(outputRoots.flatMap(scopeHrefs))].sort();
+  const key = JSON.stringify(scopes);
+  const existing = outputRootGroups.get(key);
+  if (existing) return existing;
+  outputRootGroups.set(key, scopes);
+  return scopes;
 }
 
 /**
@@ -32,11 +58,17 @@ function scopeHref(outputRoot: string): string {
  * group is given the parent's rebuild token, so it gets an instance of its own
  * instead of the previous build's. A query or fragment the URL already has is
  * kept. The token crosses between the roots of one entry, an entry outside its
- * server directory and that directory, and never into another entry's roots.
+ * server directory and that directory, and never into another entry's roots:
+ * each module belongs to the most specific scope that contains it, so the
+ * output of an entry nested in another's root is that entry's own.
  *
  * Packages in a node_modules directory below the scope are left alone: a
  * dependency the output does not bundle is shared by every build, as it is in
  * production.
+ *
+ * A token the parent's own token already gave the URL is decided again, with
+ * the groups given: an off-thread hook registered earlier, which knew fewer
+ * groups, may have added it.
  *
  * Self-contained, without references to this module's bindings: the
  * off-thread hook embeds its source.
@@ -62,45 +94,66 @@ function propagateRebuildQueryWithin(
   const token = new URLSearchParams(parent.query).get(param);
   if (token === null) return url;
   const child = split(url);
-  if (new URLSearchParams(child.query).has(param)) return url;
-  for (const scopes of groups) {
-    if (!scopes.some((scope) => parent.path.startsWith(scope))) continue;
-    for (const scope of scopes) {
-      if (!child.path.startsWith(scope)) continue;
-      // A package of this scope can still be the output of a scope nested in it.
-      if (`/${child.path.slice(scope.length)}`.includes("/node_modules/")) continue;
-      const rebuild = `${param}=${encodeURIComponent(token)}`;
-      return `${child.path}?${child.query ? `${child.query}&` : ""}${rebuild}${child.hash}`;
+  const rebuild = `${param}=${encodeURIComponent(token)}`;
+  const parts = child.query === "" ? [] : child.query.split("&");
+  const kept = parts.filter((part) => part !== rebuild);
+  const query = kept.join("&");
+  const base =
+    kept.length === parts.length ? url : `${child.path}${query ? `?${query}` : ""}${child.hash}`;
+  if (new URLSearchParams(query).has(param)) return base;
+  const all = [...groups];
+  const owner = (path: string) => {
+    let best = "";
+    for (const scopes of all) {
+      for (const scope of scopes) {
+        if (scope.length > best.length && path.startsWith(scope)) best = scope;
+      }
     }
-  }
-  return url;
+    return best;
+  };
+  const parentScope = owner(parent.path);
+  const childScope = owner(child.path);
+  if (parentScope === "" || childScope === "") return base;
+  if (`/${child.path.slice(childScope.length)}`.includes("/node_modules/")) return base;
+  const sameEntry = all.some(
+    (scopes) => scopes.includes(parentScope) && scopes.includes(childScope),
+  );
+  if (!sameEntry) return base;
+  return `${child.path}?${query ? `${query}&` : ""}${rebuild}${child.hash}`;
 }
 
 /**
- * {@link propagateRebuildQueryWithin} for the output roots enabled in this
+ * {@link propagateRebuildQueryWithin} for the output roots known in this
  * process. Exported for direct unit testing.
  */
 export function propagateRebuildQuery(url: string, parentURL: string | undefined): string {
-  return propagateRebuildQueryWithin(url, parentURL, rebuildScopes.values(), REBUILD_IMPORT_PARAM);
+  return propagateRebuildQueryWithin(
+    url,
+    parentURL,
+    outputRootGroups.values(),
+    REBUILD_IMPORT_PARAM,
+  );
 }
 
 /**
  * The resolve hook for Node releases without `module.registerHooks` (22.0 to
- * 22.14): an off-thread `module.register` hook, one per group of output roots,
- * which `register` has initialized by the time it returns.
+ * 22.14): an off-thread `module.register` hook, which `register` has
+ * initialized by the time it returns. It runs in another thread, so the
+ * groups are part of its source; a rebuild that brings a group the latest
+ * hook does not know registers another one. Node runs the latest hook last
+ * on each result, and it decides the token again with every group.
  *
- * The group is part of the hook's source, so each group's hook has a URL of
- * its own: the loader thread caches a hook module by URL, and hooks sharing
- * one would share its scopes.
+ * The groups also give each hook a URL of its own: the loader thread caches a
+ * hook module by URL.
  *
  * An asynchronous hook only reaches `import`: an output-local ES module the
  * rebuilt entry loads through `require()` (Node 22.12+) stays the previous
  * build's on these releases.
  */
-function registerOffThreadRebuildScope(scopes: readonly string[]): void {
+function registerOffThreadRebuildScope(groups: string): void {
   const source = `
     const propagate = ${propagateRebuildQueryWithin.toString()};
-    const groups = [${JSON.stringify(scopes)}];
+    const groups = ${groups};
     const param = ${JSON.stringify(REBUILD_IMPORT_PARAM)};
     export async function resolve(specifier, context, nextResolve) {
       const result = await nextResolve(specifier, context);
@@ -132,13 +185,14 @@ function registerOffThreadRebuildScope(scopes: readonly string[]): void {
  * there is no hook on those releases, and only the entry is imported again.
  */
 export function enableRebuildImportScope(...outputRoots: string[]): void {
-  const scopes = [...new Set(outputRoots.map(scopeHref))].sort();
-  const key = JSON.stringify(scopes);
-  if (rebuildScopes.has(key)) return;
+  registerServerOutputRoots(...outputRoots);
   const registerHooks = (nodeModule as Partial<typeof nodeModule>).registerHooks;
   if (typeof registerHooks !== "function") {
     if (process.permission && !process.permission.has("worker")) return;
-    registerOffThreadRebuildScope(scopes);
+    const groups = JSON.stringify([...outputRootGroups.values()]);
+    if (groups === offThreadGroups) return;
+    registerOffThreadRebuildScope(groups);
+    offThreadGroups = groups;
   } else if (!inThreadHooksRegistered) {
     registerHooks({
       resolve(specifier, context, nextResolve) {
@@ -149,23 +203,28 @@ export function enableRebuildImportScope(...outputRoots: string[]): void {
     });
     inThreadHooksRegistered = true;
   }
-  rebuildScopes.set(key, scopes);
 }
 
 /**
- * Drop the CommonJS modules of an output root from the `require` cache before
- * a rebuild of it is imported. Node caches CommonJS by file name, whatever
- * query the ESM graph imports it under, so the rebuilt graph, and the
- * entry-scoped `require` the production server installs, would otherwise get
- * the previous build's exports. Packages in a node_modules directory below
- * the root stay cached, as dependencies the output does not bundle.
+ * Drop the CommonJS modules of an entry's output roots from the `require`
+ * cache before a rebuild of it is imported. Node caches CommonJS by file
+ * name, whatever query the ESM graph imports it under, so the rebuilt graph,
+ * and the entry-scoped `require` the production server installs, would
+ * otherwise get the previous build's exports. Packages in a node_modules
+ * directory below a root stay cached, as dependencies the output does not
+ * bundle, and so do the modules of another entry's root nested in one of
+ * these: that entry still holds them.
  */
-function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], outputRoot: string): void {
-  const scope = scopeHref(outputRoot);
+function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], group: readonly string[]): void {
+  const scopes = [...outputRootGroups.values()].flat();
   for (const filename of Object.keys(cache)) {
     const href = pathToFileURL(filename).href;
-    if (!href.startsWith(scope)) continue;
-    if (`/${href.slice(scope.length)}`.includes("/node_modules/")) continue;
+    let owner = "";
+    for (const scope of scopes) {
+      if (scope.length > owner.length && href.startsWith(scope)) owner = scope;
+    }
+    if (!group.includes(owner)) continue;
+    if (`/${href.slice(owner.length)}`.includes("/node_modules/")) continue;
     delete cache[filename];
   }
 }
@@ -199,13 +258,13 @@ export function importRebuiltServerEntry<T>(
 ): Promise<T> {
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
-  const roots = [...new Set(outputRoots.map(scopeHref))];
+  const roots = registerServerOutputRoots(...outputRoots);
   const previous = [...outputRootImports].flatMap(([other, pending]) =>
     roots.some((root) => root.startsWith(other) || other.startsWith(root)) ? [pending] : [],
   );
   const imported = Promise.allSettled(previous).then(() => {
     enableRebuildImportScope(...outputRoots);
-    for (const root of outputRoots) evictRebuiltCommonJs(cache, root);
+    evictRebuiltCommonJs(cache, roots);
     return load();
   });
   rebuiltEntryImports.set(entryUrl, imported);
