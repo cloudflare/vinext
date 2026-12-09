@@ -878,7 +878,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
-      // The key a concurrent miss reads first, and so claims and waits on.
+      // The key this call reads first, and waits on while another call generates it.
       const lookupKey = cacheKey;
       const readsExisting = !_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate();
       const isServableHit = (
@@ -896,6 +896,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       });
       // A redirect read stale and followed, which the redirect's own write refreshes.
       let staleRedirect: CacheHandlerValue | undefined;
+      // Keys this call has waited on once already. A miss after that wait means
+      // the holder stored nothing (it failed, the entry was no-store or too big):
+      // like Next's pending set releasing every reader, generate rather than
+      // queue behind the next caller to claim it.
+      const waitedKeys = new Set<string>();
       for (;;) {
         cacheKey = lookupKey;
         existing = null;
@@ -904,7 +909,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           try {
             // Like Next.js's default handler, wait for another call's pending
             // write of this key instead of generating the same entry again.
-            await getPendingUseCacheGeneration(cacheVariant, handler, lookupKey);
+            if (!waitedKeys.has(lookupKey)) {
+              const pending = getPendingUseCacheGeneration(cacheVariant, handler, lookupKey);
+              if (pending) {
+                waitedKeys.add(lookupKey);
+                await pending;
+              }
+            }
             existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
           } catch (error) {
             console.error(
@@ -939,8 +950,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Claim the miss in the same turn as the read settles. Two misses can both
         // read before either claims: the one that loses waits for the holder's
         // write and reads again. A call that ignores the existing entry doesn't.
-        const holder = claimPendingUseCacheGeneration(cacheVariant, handler, lookupKey, generation);
-        if (!holder || !readsExisting) break;
+        // Claim the key just read, which after a root-param redirect is that
+        // root param's entry, so other root params generate theirs concurrently.
+        const holder = claimPendingUseCacheGeneration(cacheVariant, handler, cacheKey, generation);
+        if (!holder || !readsExisting || waitedKeys.has(cacheKey)) break;
+        waitedKeys.add(cacheKey);
         await holder;
       }
       // Execute the function and store its result. A background regeneration doesn't

@@ -13,6 +13,7 @@ import {
 } from "../packages/vinext/src/shims/cache-handler.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -239,6 +240,79 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       regeneration.resolve();
       expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
       expect(runs).toBe(1);
+    });
+
+    it("releases every waiting miss at once when the holder stores nothing", async () => {
+      const holder = deferred();
+      const started = deferred();
+      const waiters = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        // No-store: the memory handler keeps nothing at revalidate 0.
+        cacheLife({ revalidate: 0, expire: 600 });
+        const run = ++runs;
+        if (run === 1) {
+          started.resolve();
+          await holder.promise;
+        } else {
+          await waiters.promise;
+        }
+        return `value-${run}`;
+      }, "test:default-kind-no-store-waiters");
+
+      const first = inDynamicRender(() => cached());
+      await started.promise;
+      const rest = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      // Both waiters read a miss again and run together, not one after another.
+      holder.resolve();
+      await settleMicrotasks();
+      expect(runs).toBe(3);
+      waiters.resolve();
+      expect(await first).toBe("value-1");
+      expect((await Promise.all(rest)).sort()).toEqual(["value-2", "value-3"]);
+    });
+
+    it("generates different root params concurrently once the redirect is stored", async () => {
+      const coarse = deferred();
+      const started = deferred();
+      const specific = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        const lang = await getRootParam("lang");
+        const run = ++runs;
+        if (run === 1) {
+          started.resolve();
+          await coarse.promise;
+        } else {
+          await specific.promise;
+        }
+        return `${String(lang)}-${run}`;
+      }, "test:default-kind-root-param-misses");
+      const withLang = (lang: string) =>
+        inDynamicRender(() => runWithRootParamsScope({ lang }, () => cached()));
+
+      // A cold isolate: every call reads the coarse key, and waits on "en".
+      const en = withLang("en");
+      await started.promise;
+      const others = [withLang("fr"), withLang("fr"), withLang("de")];
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      // Through the redirect, "fr" and "de" each claim their own entry: they run
+      // together, and the second "fr" waits for the first.
+      coarse.resolve();
+      expect(await en).toBe("en-1");
+      await settleMicrotasks();
+      expect(runs).toBe(3);
+      specific.resolve();
+      const [fr, frAgain, de] = await Promise.all(others);
+      expect(frAgain).toBe(fr);
+      expect(fr).toMatch(/^fr-[23]$/);
+      expect(de).toMatch(/^de-[23]$/);
+      expect(runs).toBe(3);
     });
 
     it("lets a waiting miss generate the entry when the pending generation fails", async () => {
