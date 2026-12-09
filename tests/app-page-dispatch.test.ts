@@ -9696,9 +9696,11 @@ describe("app page dispatch", () => {
     }
     await scheduledRender();
 
+    // The document first: Next.js writes both parts as one entry
+    // (server/response-cache/index.ts, v16.4.6).
     expect(isrSet.mock.calls.map(([key, value]) => [key, value.headers])).toEqual([
-      ["rsc:/posts/hello", undefined],
       ["html:/posts/hello", { link: frameworkLink }],
+      ["rsc:/posts/hello", undefined],
     ]);
   });
 

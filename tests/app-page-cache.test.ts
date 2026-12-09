@@ -1536,9 +1536,11 @@ describe("app page cache helpers", () => {
       const cacheControl = renderCacheControl
         ? { revalidate: Infinity, expire: 600 }
         : { revalidate: Infinity };
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
       expect(isrSetCalls).toEqual([
-        ["rsc:/static", cacheControl],
         ["html:/static", cacheControl],
+        ["rsc:/static", cacheControl],
       ]);
     });
   }
@@ -3149,11 +3151,13 @@ describe("app page special-error entries", () => {
         key,
         status: value.status,
       }));
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
       expect(stored).toEqual([
-        { headers: { location: "/target" }, key: "rsc:/stale", status: 307 },
         ...(isRscRequest
           ? []
           : [{ headers: { location: "/target" }, key: "html:/stale", status: 307 }]),
+        { headers: { location: "/target" }, key: "rsc:/stale", status: 307 },
       ]);
     },
   );
@@ -3375,13 +3379,15 @@ describe("app page regeneration failures", () => {
       const { isrSet, regeneration } = await regenerate(page, true);
 
       await expect(regeneration).resolves.toBeUndefined();
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
       expect(isrSet.mock.calls.map(([key, data, policy]) => [key, data.html, policy])).toEqual([
-        ["rsc:/stale", "", { cacheControl: { revalidate: 0 }, tags: ["_N_T_/stale"] }],
         [
           "html:/stale",
           "<h1>fresh</h1>",
           { cacheControl: { revalidate: 0 }, tags: ["_N_T_/stale"] },
         ],
+        ["rsc:/stale", "", { cacheControl: { revalidate: 0 }, tags: ["_N_T_/stale"] }],
       ]);
     });
 
