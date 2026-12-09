@@ -8504,6 +8504,36 @@ describe("Production server middleware (Pages Router)", () => {
     expect(await res.text()).toContain("Method Not Allowed");
   });
 
+  // Next.js 16.2.7 `next start` (webpack and Turbopack) renders Pages for
+  // TRACE: only route handlers and middleware build a Fetch Request. Node
+  // can't build one for TRACE, so the prod server carries it under a stand-in.
+  // fetch() forbids TRACE, so the requests go through node:http.
+  it("serves raw TRACE requests to Pages pages and API routes (prod)", async () => {
+    const trace = (requestPath: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = httpRequest(`${prodUrl}${requestPath}`, { method: "TRACE" }, (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => (body += chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    const ssr = await trace("/ssr");
+    expect(ssr.status).toBe(200);
+    expect(ssr.body).toContain("Hello from getServerSideProps");
+
+    const staticPage = await trace("/about");
+    expect(staticPage.status).toBe(405);
+    expect(staticPage.body).toContain("Method Not Allowed");
+
+    const api = await trace("/api/hello");
+    expect(api.status).toBe(200);
+    expect(JSON.parse(api.body)).toEqual({ message: "Hello from API!" });
+  });
+
   it("returns 405 with Allow: GET, HEAD on POST to an existing public file (prod)", async () => {
     const res = await fetch(`${prodUrl}/dedupe-script.js`, { method: "POST" });
 
