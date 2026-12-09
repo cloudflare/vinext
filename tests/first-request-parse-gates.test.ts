@@ -217,7 +217,17 @@ describe("edge-runtime-conditions import walk", () => {
       extensionRegex: /\.(?:tsx|ts|jsx|js)$/,
     };
 
-    const first = await collectEdgeOnlyFiles(project, resolve);
+    const readFileSync = vi.spyOn(fs, "readFileSync");
+    let reads: string[] = [];
+    const first = await collectEdgeOnlyFiles(project, resolve).finally(() => {
+      reads = readFileSync.mock.calls
+        .map(([file]) => String(file))
+        .filter((file) => file.startsWith(root));
+      readFileSync.mockRestore();
+    });
+    // The root scan and the walks share one read of each file: the page and
+    // middleware are read for their runtime and walked without a second read.
+    expect(reads.sort()).toEqual([lib, middleware, page, util].sort());
     expect(Object.fromEntries(first)).toEqual({
       [page]: false,
       [lib]: false,

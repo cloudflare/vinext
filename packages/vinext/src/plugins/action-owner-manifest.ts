@@ -4,8 +4,7 @@ import path from "pathslash";
 import type { Plugin, ResolvedConfig, Rollup } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
-import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
-import { omitUnusedBuildSourcemap } from "./transform-result.js";
+import type { OutputRootExternals } from "../build/output-root-externals.js";
 import { withAppRouteRuntime } from "./app-route-runtime.js";
 import {
   addClientActionReachability,
@@ -37,8 +36,11 @@ export function createActionOwnerManifestPlugin(options: {
   getManager: (config: ResolvedConfig) => Promise<RscPluginManager | undefined>;
   getRoutes: () => readonly AppRoute[];
   getSharedRoots: () => readonly string[];
+  /** Where the build's import of the manifest is pointed at the emitted file. */
+  outputRootExternals: OutputRootExternals;
   onComplete?: () => void;
 }): Plugin {
+  options.outputRootExternals.add(ACTION_OWNER_MANIFEST_EXTERNALS);
   let config: ResolvedConfig;
   let routeReachability: ActionOwnerRouteReachability = new Map();
   let manifest: Record<string, string[]> = {};
@@ -103,12 +105,6 @@ export function createActionOwnerManifestPlugin(options: {
         });
         manifest = buildActionOwnerManifest(routeReachability);
       }
-    },
-    renderChunk(code, chunk) {
-      return omitUnusedBuildSourcemap(
-        this.environment,
-        rewriteOutputRootExternals(code, chunk.fileName, ACTION_OWNER_MANIFEST_EXTERNALS),
-      );
     },
     buildApp: {
       order: "post",

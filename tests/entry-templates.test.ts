@@ -751,6 +751,17 @@ describe("App Router generated manifest construction", () => {
       };
       expect(classifyAppPageRouteStaticEligibility(withSlotGenerator, null)).toBe("ineligible");
       expect(classifyAppPageRouteStaticEligibility(langRoute(page), null)).toBe("ineligible");
+
+      // Segment configs are cached by source text: editing a shared layout
+      // reclassifies every route below it, and the edit can be undone.
+      const about = routes[2]!;
+      expect(classifyAppPageRouteStaticEligibility(about, null)).toBe("eligible");
+      const rootLayout = fs.readFileSync(layoutPath, "utf8");
+      fs.writeFileSync(layoutPath, `export const dynamic = "force-dynamic";\n${rootLayout}`);
+      expect(classifyAppPageRouteStaticEligibility(about, null)).toBe("ineligible");
+      expect(isAppPageRouteRenderedDynamically(routes[0]!, null)).toBe(true);
+      fs.writeFileSync(layoutPath, rootLayout);
+      expect(classifyAppPageRouteStaticEligibility(about, null)).toBe("eligible");
     } finally {
       fs.rmSync(appDir, { force: true, recursive: true });
     }

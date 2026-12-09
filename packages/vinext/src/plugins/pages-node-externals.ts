@@ -315,6 +315,30 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
     }
     return file;
   };
+  // Whether a canonical file is the pages directory or inside it, asked on
+  // every transform and resolution of the same files. Keyed by the pages
+  // directory too, so a new one never reads an old answer.
+  const insidePagesDir = new Map<string, boolean>();
+  const isInsidePagesDir = (pagesDir: string, file: string): boolean => {
+    const key = `${pagesDir}\0${file}`;
+    let inside = insidePagesDir.get(key);
+    if (inside === undefined) {
+      inside = isPathInsideOrEqual(canonical(pagesDir), file);
+      insidePagesDir.set(key, inside);
+    }
+    return inside;
+  };
+  // A Pages-owned file's dependency specifiers, by the text they were read
+  // from: every server environment transforms the same files. An edited file
+  // is read anew.
+  const dependencySpecifiers = new Map<string, { code: string; specifiers: string[] }>();
+  const cachedDependencySpecifiers = (code: string, file: string): string[] => {
+    const cached = dependencySpecifiers.get(file);
+    if (cached?.code === code) return cached.specifiers;
+    const specifiers = moduleDependencySpecifiers(code, file);
+    dependencySpecifiers.set(file, { code, specifiers });
+    return specifiers;
+  };
 
   return {
     name: "vinext:pages-node-externals",
@@ -329,6 +353,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
     },
     buildStart() {
       canonicalFiles.clear();
+      insidePagesDir.clear();
     },
     applyToEnvironment(environment) {
       return (
@@ -359,15 +384,12 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         }
 
         const pagesOwnedModules = pagesOwnedModulesFor(environment.name);
-        if (
-          !isPathInsideOrEqual(canonical(pagesDir), cleanId) &&
-          !pagesOwnedModules.has(cleanId)
-        ) {
+        if (!isInsidePagesDir(pagesDir, cleanId) && !pagesOwnedModules.has(cleanId)) {
           return null;
         }
 
         pagesOwnedModules.add(cleanId);
-        for (const specifier of moduleDependencySpecifiers(code, cleanId)) {
+        for (const specifier of cachedDependencySpecifiers(code, cleanId)) {
           const resolved = await this.resolve(specifier, id, { skipSelf: true });
           if (!resolved || resolved.external) continue;
           const resolvedFile = canonical(resolved.id);
@@ -397,8 +419,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         const cleanImporter = canonical(importer);
         const importerIsPagesOwned =
           path.isAbsolute(cleanImporter) &&
-          (isPathInsideOrEqual(canonical(pagesDir), cleanImporter) ||
-            pagesOwnedModules.has(cleanImporter));
+          (isInsidePagesDir(pagesDir, cleanImporter) || pagesOwnedModules.has(cleanImporter));
         if (!importerIsPagesOwned) {
           return null;
         }

@@ -4,6 +4,7 @@ import path from "pathslash";
 import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import type { TransformHoistInlineDirectiveMeta } from "@vitejs/plugin-rsc/transforms";
 import { parseAstAsync, type Plugin } from "vite";
+import { createOwnServerReferenceClaims } from "./own-server-reference-claims.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { withPositionedError } from "./worker-use-server.js";
 
@@ -47,6 +48,9 @@ export async function createInlineServerActionPlugin(options: {
     ]);
   const reactServerRuntime = pathToFileURL(resolve("@vitejs/plugin-rsc/react/rsc/server")).href;
   let manager: RscPluginManager | undefined;
+  // The transform drops its claim for every rsc module without an inline
+  // "use server".
+  const claims = createOwnServerReferenceClaims(PLUGIN_NAME);
 
   return {
     name: PLUGIN_NAME,
@@ -65,7 +69,7 @@ export async function createInlineServerActionPlugin(options: {
       async handler(code, id) {
         if (!manager || this.environment.name !== "rsc") return;
         if (!code.includes("use server")) {
-          manager.serverReferences.deleteClaim(PLUGIN_NAME, id);
+          claims.delete(manager, id);
           return;
         }
         const ast = await parseAstAsync(code);
@@ -73,7 +77,7 @@ export async function createInlineServerActionPlugin(options: {
           transforms.hasDirective(ast.body, "use server") ||
           transforms.findDirectives(ast, "use server").length === 0
         ) {
-          manager.serverReferences.deleteClaim(PLUGIN_NAME, id);
+          claims.delete(manager, id);
           return;
         }
 
@@ -97,7 +101,7 @@ export async function createInlineServerActionPlugin(options: {
           }),
         );
         if (!result.output.hasChanged()) {
-          manager.serverReferences.deleteClaim(PLUGIN_NAME, id);
+          claims.delete(manager, id);
           return;
         }
 
@@ -106,7 +110,7 @@ export async function createInlineServerActionPlugin(options: {
         for (const directive of directives) {
           result.output.update(directive.start, directive.end, "");
         }
-        manager.serverReferences.replaceClaim(PLUGIN_NAME, id, {
+        claims.replace(manager, id, {
           ...reference,
           exportNames: result.names,
         });

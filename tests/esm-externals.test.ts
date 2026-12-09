@@ -83,6 +83,58 @@ describe("ESM externals", () => {
     }
   });
 
+  it("follows the same Pages ownership with cached specifiers and pages-directory answers", async () => {
+    let pagesDir = "/project/pages";
+    const plugin = createPagesNodeExternalsPlugin({
+      getRoot: () => "/project",
+      getPagesDir: () => pagesDir,
+      getAliases: () => ({}),
+      getTsconfigAliases: () => ({}),
+      getTsconfigExactAliases: () => ({}),
+      getBundledPackages: () => new Set(),
+      isEnabled: () => true,
+      isCacheComponents: () => false,
+    });
+    const transform = plugin.transform as {
+      handler: (this: unknown, code: string, id: string) => Promise<unknown>;
+    };
+    const resolveId = plugin.resolveId as {
+      handler: (this: unknown, id: string, importer: string) => Promise<unknown>;
+    };
+    const buildStart = plugin.buildStart as (this: unknown) => void;
+    const resolved: string[] = [];
+    const context = (name: string) => ({
+      environment: { name },
+      resolve: async (specifier: string) => {
+        resolved.push(`${name}:${specifier}`);
+        return { id: `/project/lib/${specifier.slice(2)}.js`, external: false };
+      },
+    });
+
+    // Each server environment transforms the page and resolves its imports.
+    await transform.handler.call(context("rsc"), 'import "./a";', "/project/pages/index.js");
+    await transform.handler.call(context("ssr"), 'import "./a";', "/project/pages/index.js");
+    expect(resolved).toEqual(["rsc:./a", "ssr:./a"]);
+
+    // An edited page is read again.
+    resolved.length = 0;
+    await transform.handler.call(context("rsc"), 'import "./b";', "/project/pages/index.js");
+    expect(resolved).toEqual(["rsc:./b"]);
+
+    // A file outside the pages directory, and not imported by it, is not owned.
+    resolved.length = 0;
+    await transform.handler.call(context("rsc"), 'import "./c";', "/project/other/x.js");
+    await resolveId.handler.call(context("rsc"), "./c", "/project/other/x.js");
+    expect(resolved).toEqual([]);
+
+    // After the pages directory moves there, the same file is owned.
+    pagesDir = "/project/other";
+    buildStart.call(context("rsc"));
+    await transform.handler.call(context("rsc"), 'import "./c";', "/project/other/x.js");
+    await resolveId.handler.call(context("rsc"), "./c", "/project/other/x.js");
+    expect(resolved).toEqual(["rsc:./c", "rsc:./c"]);
+  });
+
   it("keeps native ESM dependencies inside Vite's dev module runner", async () => {
     const root = FIXTURE_ROOT;
     const server = await createServer({

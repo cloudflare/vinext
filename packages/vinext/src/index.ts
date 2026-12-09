@@ -90,7 +90,11 @@ import {
   readAppInterceptPrefetchHints,
   readAppPageRoutePrefetchHints,
 } from "./build/app-page-static-eligibility.js";
-import { rewriteOutputRootExternals } from "./build/output-root-externals.js";
+import {
+  createOutputRootExternalsPlugin,
+  OutputRootExternals,
+} from "./build/output-root-externals.js";
+import { createCanonicalPathCache } from "./utils/canonical-path-cache.js";
 
 import { installSocketErrorBackstop } from "./server/socket-error-backstop.js";
 import { installDevShellValidationChannel } from "./server/dev-shell-validation-channel.js";
@@ -2880,8 +2884,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     },
   });
   const pagesClientAssetsOutputDirs = new Set<string>();
-  // Output-root-relative path of each build environment's client assets module.
-  const pagesClientAssetsExternalTargets = new Map<string, ReadonlyMap<string, string>>();
+  // Every external import that a build points at a module emitted at the
+  // output root, rewritten in one renderChunk pass (createOutputRootExternalsPlugin).
+  const outputRootExternals = new OutputRootExternals();
+  outputRootExternals.add(OUTPUT_ROOT_SERVER_EXTERNALS);
   // Dev dependency lists behind the Pages client assets module. Each
   // environment resolves imports with its own conditions.
   const devPagesModuleDependencyStores = new Map<
@@ -2987,7 +2993,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // anything we ask the module graph for — including the separator
   // normalization (toSlash), since tryRealpathSync wraps realpathSync.native,
   // which keeps backslashes on Windows.
-  const canonicalize = (p: string): string => toSlash(tryRealpathSync(p) ?? p);
+  // Kept until the next environment build starts, a watched file changes or
+  // the config is resolved again (vinext:canonical-paths-cache).
+  const canonicalPaths = createCanonicalPathCache();
+  const canonicalize = canonicalPaths.canonicalize;
   // Owned by this vinext() instance and cleared on each config resolution
   // (an inline plugin survives server.restart()). Also used by the middleware
   // export and server-only checks, which run on every module id.
@@ -3832,6 +3841,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
 
   const plugins: PluginOption[] = [
     buildLifecyclePlugins[0],
+    {
+      // Realpaths can change between builds and while a dev server watches
+      // (a symlink retargeted, a file created behind a symlinked folder).
+      name: "vinext:canonical-paths-cache",
+      buildStart() {
+        canonicalPaths.clear();
+      },
+      watchChange() {
+        canonicalPaths.clear();
+      },
+    },
     // Like Next's SWC lint_codemod_comments transform (webpack and Turbopack),
     // an unresolved `@next-codemod-error` comment in app code (including
     // `transpilePackages`) fails the build and shows as an error in dev.
@@ -4824,6 +4844,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         middlewarePath = findMiddlewareFile(root, fileMatcher, middlewareConventionDir);
         // With resolve.preserveSymlinks the module id stays the logical path,
         // so a realpath memoized before a restart can be stale.
+        canonicalPaths.clear();
         pageTransformCanonicalPaths.clear();
         canonicalMiddlewarePath = middlewarePath ? canonicalize(middlewarePath) : null;
         if (middlewarePath) {
@@ -7983,7 +8004,8 @@ export const loadServerActionClient = ${
             environmentOutDir,
             resolveRscOutputDir(this.environment.getTopLevelConfig()),
           );
-          pagesClientAssetsExternalTargets.set(
+          // Output-root-relative path of this build environment's client assets module.
+          outputRootExternals.setEnvironment(
             this.environment.name,
             new Map([
               [
@@ -7995,15 +8017,6 @@ export const loadServerActionClient = ${
           pagesClientAssetsOutputDirs.add(sidecarDir);
           return { id: VIRTUAL_PAGES_CLIENT_ASSETS, external: true };
         },
-      },
-
-      renderChunk(code, chunk) {
-        const targets = pagesClientAssetsExternalTargets.get(this.environment.name);
-        if (!targets) return null;
-        return omitUnusedBuildSourcemap(
-          this.environment,
-          rewriteOutputRootExternals(code, chunk.fileName, targets),
-        );
       },
 
       outputOptions(output) {
@@ -8486,16 +8499,10 @@ export const loadServerActionClient = ${
         });
       },
     },
+    createOutputRootExternalsPlugin(outputRootExternals),
     {
       name: "vinext:cacheability-manifest-asset",
       apply: "build",
-
-      renderChunk(code, chunk) {
-        return omitUnusedBuildSourcemap(
-          this.environment,
-          rewriteOutputRootExternals(code, chunk.fileName, OUTPUT_ROOT_SERVER_EXTERNALS),
-        );
-      },
 
       generateBundle() {
         const isWorkerBuildEnvironment = hasAppDir
@@ -11564,6 +11571,7 @@ export const loadServerActionClient = ${
         };
       },
       ownerKeys: fontOwnerKeys,
+      outputRootExternals,
     }),
     // Google Fonts import rewrite + self-hosting — see src/plugins/fonts.ts
     createGoogleFontsPlugin(_fontGoogleShimPath, _shimsDir, fontCss),
@@ -12774,6 +12782,7 @@ export const loadServerActionClient = ${
         },
         getRoutes: () => rscActionOwnerRoutes ?? [],
         getSharedRoots: () => rscActionOwnerSharedRoots,
+        outputRootExternals,
         onComplete() {
           rscActionOwnerRoutes = null;
           rscActionOwnerSharedRoots = [];
@@ -12795,6 +12804,7 @@ export const loadServerActionClient = ${
         getRoutelessFiles: () => clientReferenceRoutelessFiles,
         getGlobalNotFoundFiles: () => fontOwnerGlobalNotFoundFiles,
         ownerKeys: fontOwnerKeys,
+        outputRootExternals,
       }),
     );
     plugins.push(createScanBuildCssPlugin());

@@ -55,6 +55,12 @@ import {
   omitUnusedBuildSourcemap,
   type MagicStringTransformResult,
 } from "./transform-result.js";
+import {
+  applySourceEdits,
+  sourcemapThroughEdits,
+  type ChunkSourceMap,
+  type SourceEdit,
+} from "../utils/sourcemap-edits.js";
 
 // ── Plugin factories ──────────────────────────────────────────────────────────
 
@@ -435,7 +441,7 @@ type RebundledChunk = {
   fileName: string;
   code: string;
   moduleIds: string[];
-  map?: unknown;
+  map?: ChunkSourceMap | null;
 };
 
 /**
@@ -459,8 +465,7 @@ export function carryOgWasmIntoRebundledOutput(
     const chunk = output as RebundledChunk;
     if (!chunk.code.includes(".wasm")) continue;
     const chunkDir = path.dirname(chunk.fileName);
-    const s = new MagicString(chunk.code);
-    let edited = false;
+    const edits: SourceEdit[] = [];
     for (const match of chunk.code.matchAll(OG_WASM_URL_RE)) {
       const [reference, quote, relPath] = match;
       const source = findReferencedFile(chunk.moduleIds ?? [], relPath);
@@ -470,16 +475,17 @@ export function carryOgWasmIntoRebundledOutput(
         emitAsset(fileName, fs.readFileSync(source));
         emitted.add(fileName);
       }
-      s.overwrite(
-        match.index,
-        match.index + reference.length,
-        `new URL(${quote}./${path.basename(source)}${quote}, import.meta.url)`,
-      );
-      edited = true;
+      edits.push({
+        start: match.index,
+        end: match.index + reference.length,
+        content: `new URL(${quote}./${path.basename(source)}${quote}, import.meta.url)`,
+      });
     }
-    if (!edited) continue;
-    chunk.code = s.toString();
-    if (chunk.map) chunk.map = s.generateMap({ hires: "boundary", source: chunk.fileName });
+    if (edits.length === 0) continue;
+    // Keep the chunk's map pointing at the original sources, not at the
+    // chunk text before this rewrite.
+    if (chunk.map) chunk.map = sourcemapThroughEdits(chunk.map, chunk.code, edits);
+    chunk.code = applySourceEdits(chunk.code, edits);
   }
 }
 
@@ -553,6 +559,10 @@ export function createOgAssetsPlugin(): Plugin {
         const chunks = Object.values(bundle).filter(
           (o): o is typeof o & { type: "chunk"; code: string } => o.type === "chunk",
         );
+        // Every base's rewrites of a chunk, applied together below so the
+        // chunk's map is moved through them once and keeps pointing at the
+        // original sources.
+        const chunkEdits = new Map<(typeof chunks)[number], SourceEdit[]>();
 
         for (const base of OG_WASM_ASSETS) {
           // Only act if some chunk references this WASM at all.
@@ -578,34 +588,21 @@ export function createOgAssetsPlugin(): Plugin {
             const rel = path.relative(chunkDir, emitted ?? base);
             const ref = rel.startsWith(".") ? rel : `./${rel}`;
 
-            // Use MagicString so the chunk's sourcemap stays in sync with the
-            // edit (offsets after the replacement shift correctly) rather than a
-            // blind string .replace() that would invalidate `chunk.map`.
-            const s = new MagicString(chunk.code);
-            let edited = false;
+            // Offsets are into the chunk as the bundler produced it: the code
+            // changes only once every base is done, and the bases' references
+            // never overlap (each names its own file).
             for (const m of chunk.code.matchAll(re)) {
               const quote = m[1];
-              const start = m.index;
-              s.overwrite(
-                start,
-                start + m[0].length,
-                `new URL(${quote}${ref}${quote}, import.meta.url)`,
-              );
-              edited = true;
-            }
-            if (!edited) continue;
-
-            chunk.code = s.toString();
-            // Only regenerate the map when the chunk already carried one (server
-            // builds usually omit sourcemaps, in which case `chunk.map` is null
-            // and we must not fabricate one). magic-string's SourceMap is
-            // structurally compatible with the bundler's (same fields +
-            // toString/toUrl) but nominally distinct, so cast it.
-            if (chunk.map) {
-              chunk.map = s.generateMap({
-                hires: "boundary",
-                source: chunk.fileName,
-              }) as typeof chunk.map;
+              let edits = chunkEdits.get(chunk);
+              if (!edits) {
+                edits = [];
+                chunkEdits.set(chunk, edits);
+              }
+              edits.push({
+                start: m.index,
+                end: m.index + m[0].length,
+                content: `new URL(${quote}${ref}${quote}, import.meta.url)`,
+              });
             }
           }
 
@@ -613,6 +610,17 @@ export function createOgAssetsPlugin(): Plugin {
           // shape), the emitted asset still satisfies the workerd loader, so the
           // root copy is redundant. Mark as deduped to avoid shipping it twice.
           if (emitted) dedupedBases.add(base);
+        }
+
+        for (const [chunk, edits] of chunkEdits) {
+          // Only a chunk that already carries a map gets one (server builds
+          // may omit sourcemaps, and then `chunk.map` stays null). magic-string's
+          // SourceMap has the bundler's fields and toString/toUrl but is
+          // nominally distinct, so cast it.
+          if (chunk.map) {
+            chunk.map = sourcemapThroughEdits(chunk.map, chunk.code, edits) as typeof chunk.map;
+          }
+          chunk.code = applySourceEdits(chunk.code, edits);
         }
       },
     },

@@ -32,34 +32,58 @@ import { getAppPageSegmentParamName } from "../server/app-page-params.js";
  * Read the segment config exports of App layout and page sources. A source MDX
  * without the MDX parser leaves the reader "unreadable".
  */
+function readSegmentConfigFromCode(code: string) {
+  const dynamic = extractExportConstString(code, "dynamic");
+  const dynamicParams = extractExportConstBoolean(code, "dynamicParams");
+  const revalidate = extractExportConstNumber(code, "revalidate");
+  const runtime = extractExportConstString(code, "runtime");
+  return {
+    ...(dynamic === null ? {} : { dynamic }),
+    ...(dynamicParams === null ? {} : { dynamicParams }),
+    ...(hasRuntimeExportedName(code, "generateStaticParams") ? { generateStaticParams() {} } : {}),
+    ...(revalidate === null ? {} : { revalidate }),
+    ...(runtime === null ? {} : { runtime }),
+  };
+}
+
+type SegmentConfigExports = ReturnType<typeof readSegmentConfigFromCode>;
+
+// Segment config exports by source text. Every route reads its layouts and
+// page, so a shared layout is read once per route below it, and a build
+// classifies each route more than once (the RSC entry's prerender list, the
+// link prefetch plan). Keyed by the text, an edited file is read anew. The
+// parsed-module cache in report.ts can't hold an app's every route file, so
+// without this each read parsed its file again. The configs are only read.
+// Bounded so a long dev session doesn't keep every version of every file.
+const SEGMENT_CONFIG_CACHE_LIMIT = 8192;
+const segmentConfigsByCode = new Map<string, SegmentConfigExports>();
+
+function readCachedSegmentConfig(code: string): SegmentConfigExports {
+  let config = segmentConfigsByCode.get(code);
+  if (config === undefined) {
+    config = readSegmentConfigFromCode(code);
+    segmentConfigsByCode.set(code, config);
+    if (segmentConfigsByCode.size > SEGMENT_CONFIG_CACHE_LIMIT) {
+      segmentConfigsByCode.delete(segmentConfigsByCode.keys().next().value!);
+    }
+  }
+  return config;
+}
+
 function createSegmentConfigReader(readMdxEsm: ((source: string) => string) | null) {
   let unreadable = false;
   const read = (filePath: string | null | undefined) => {
     if (!filePath) return null;
-    let code = fs.readFileSync(filePath, "utf8");
-    if (filePath.toLowerCase().endsWith(".mdx")) {
-      let esm: string | null = null;
-      try {
-        esm = readMdxEsm?.(code) ?? null;
-      } catch {
-        // A source MDX can't parse can't build either.
-      }
-      unreadable ||= esm === null;
-      code = esm ?? "";
+    const code = fs.readFileSync(filePath, "utf8");
+    if (!filePath.toLowerCase().endsWith(".mdx")) return readCachedSegmentConfig(code);
+    let esm: string | null = null;
+    try {
+      esm = readMdxEsm?.(code) ?? null;
+    } catch {
+      // A source MDX can't parse can't build either.
     }
-    const dynamic = extractExportConstString(code, "dynamic");
-    const dynamicParams = extractExportConstBoolean(code, "dynamicParams");
-    const revalidate = extractExportConstNumber(code, "revalidate");
-    const runtime = extractExportConstString(code, "runtime");
-    return {
-      ...(dynamic === null ? {} : { dynamic }),
-      ...(dynamicParams === null ? {} : { dynamicParams }),
-      ...(hasRuntimeExportedName(code, "generateStaticParams")
-        ? { generateStaticParams() {} }
-        : {}),
-      ...(revalidate === null ? {} : { revalidate }),
-      ...(runtime === null ? {} : { runtime }),
-    };
+    unreadable ||= esm === null;
+    return readSegmentConfigFromCode(esm ?? "");
   };
   return { isUnreadable: () => unreadable, read };
 }

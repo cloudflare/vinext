@@ -14,6 +14,7 @@ import {
 } from "../build/server-actions-encryption-key.js";
 import { EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT } from "vinext/shims/internal/empty-generate-static-params-error";
 import { parseProgramAsync, walkAst } from "./ast-utils.js";
+import { createOwnServerReferenceClaims } from "./own-server-reference-claims.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { magicStringTransformResult, serverReferenceProxyResult } from "./transform-result.js";
 
@@ -414,6 +415,8 @@ export async function createUseCacheCallablePlugin(
   // in one Vite build without making sibling exports derivable from each other.
   let referenceSecret: Buffer | undefined;
   let manager: RscPluginManager | undefined;
+  // The transform drops its claim for every module without "use cache".
+  const claims = createOwnServerReferenceClaims(PLUGIN_NAME);
   // Next.js rejects inline server functions only in the App Router's browser
   // graph, and a Pages Router shares the client and SSR environments with it.
   // So when both routers exist, a build records the modules that have them,
@@ -501,7 +504,7 @@ export async function createUseCacheCallablePlugin(
     const secret = referenceSecret;
     if (!manager || !secret) return;
     if (!code.includes("use cache")) {
-      manager.serverReferences.deleteClaim(PLUGIN_NAME, id);
+      claims.delete(manager, id);
       // Outside rsc, @vitejs/plugin-rsc compiles only module-level "use server".
       if (this.environment.name !== "rsc" && code.includes("use server")) {
         checkInlineServerFunctions(manager, this.environment, await parseProgramAsync(code), id);
@@ -515,7 +518,7 @@ export async function createUseCacheCallablePlugin(
 
     if (!isRsc) {
       if (useServerBoundary || !moduleDirective) {
-        manager.serverReferences.deleteClaim(PLUGIN_NAME, id);
+        claims.delete(manager, id);
         if (!moduleDirective) checkInlineServerFunctions(manager, this.environment, ast, id);
         return;
       }
@@ -526,11 +529,11 @@ export async function createUseCacheCallablePlugin(
           `$$ReactClient.createServerReference(${JSON.stringify(referenceId)},$$ReactClient.callServer,undefined,${this.environment.mode === "dev" ? "$$ReactClient.findSourceMapURL" : "undefined"},${JSON.stringify(name)})`,
       });
       if (!result) {
-        manager.serverReferences.deleteClaim(PLUGIN_NAME, id);
+        claims.delete(manager, id);
         return;
       }
 
-      manager.serverReferences.replaceClaim(PLUGIN_NAME, id, {
+      claims.replace(manager, id, {
         ...reference,
         exportNames: result.referenceNames,
       });
@@ -614,11 +617,11 @@ export async function createUseCacheCallablePlugin(
           decode: (value) => value,
         });
     if (!result.output.hasChanged()) {
-      manager.serverReferences.deleteClaim(PLUGIN_NAME, id);
+      claims.delete(manager, id);
       return;
     }
 
-    manager.serverReferences.replaceClaim(PLUGIN_NAME, id, {
+    claims.replace(manager, id, {
       ...reference,
       exportNames: [...secureExports],
     });

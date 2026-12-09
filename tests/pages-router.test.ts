@@ -6833,10 +6833,11 @@ export const marker = "mdx-evaluated";
 describe("Production build", () => {
   const outDir = path.resolve(FIXTURE_DIR, "dist");
 
-  afterAll(() => {
-    // Clean up build output
-    fs.rmSync(outDir, { recursive: true, force: true });
-  });
+  // The server and client builds made here are the exact builds the
+  // "Production server middleware" and "Production server next.config.js
+  // features" suites reuse ("Build if needed"), so the output stays until the
+  // last of them cleans it up. Deleting it here made the middleware suite
+  // redo both full builds inside its default 10 s beforeAll.
 
   it("produces SSR server entry via vite build --ssr", async () => {
     // Build the SSR bundle using the virtual server entry
@@ -11261,6 +11262,8 @@ describe("Production server next.config.js features (Pages Router)", () => {
     if (prodServer) {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
     }
+    // Last suite that reuses the shared Pages fixture build ("Production build").
+    fs.rmSync(outDir, { recursive: true, force: true });
   });
 
   it("server entry exports vinextConfig with correct shape", async () => {

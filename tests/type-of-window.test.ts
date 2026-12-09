@@ -675,6 +675,47 @@ if (process.env.NEXT_RUNTIME === "edge") require("global-edge")`,
     expect(run("client")?.code).not.toContain("server()");
   });
 
+  it("folds the same conditions when it skips subtrees without window, process or import.meta", () => {
+    const source = `const unrelated = { a: [1, 2, 3], b() { return this.a.map((x) => x * 2) } }
+function outer() {
+  const helper = () => ({ deep: { deeper: [unrelated, 1] } })
+  return function inner() {
+    if (typeof window === "undefined") return helper()
+    if (process.env.NEXT_RUNTIME === "edge") import("edge-only")
+    return import.meta.env.SSR ? "server" : "client"
+  }
+}
+class Unrelated { method() { return [1, 2].filter(Boolean) } }
+export { outer, Unrelated }`;
+
+    const result = replaceConsumerEnvironmentConditions(
+      source,
+      {
+        typeofWindow: "undefined",
+        nextRuntime: "nodejs",
+        importMetaEnv: { SSR: true, DEV: false, PROD: true, MODE: "production" },
+      },
+      "file.js",
+    );
+
+    expect(result?.code).toContain("{ return helper() }");
+    expect(result?.code).not.toContain("edge-only");
+    expect(result?.code).toContain('return ("server")');
+    expect(result?.code).toContain(
+      "const unrelated = { a: [1, 2, 3], b() { return this.a.map((x) => x * 2) } }",
+    );
+    expect(result?.code).toContain("class Unrelated { method() { return [1, 2].filter(Boolean) } }");
+
+    // An escaped identifier hides the word the skip looks for; the fold
+    // still happens because every node is then walked.
+    const escaped = replaceConsumerEnvironmentConditions(
+      `function f() { if (proce\\u0073s.browser) clientOnly() }`,
+      { processBrowser: false },
+      "file.js",
+    );
+    expect(escaped?.code).toBe("function f() { ; }");
+  });
+
   it("removes nested dead branches in the selected branch", () => {
     const result = replaceTypeofWindow(
       `if (typeof window === "undefined") {

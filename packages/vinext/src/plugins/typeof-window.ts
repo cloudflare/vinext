@@ -476,6 +476,15 @@ export function mayReplaceConsumerEnvironmentConditions(
   );
 }
 
+const REWRITE_ANCHOR_RE = /window|process|meta/g;
+
+/** The ascending source offsets of the words a rewrite needs, see their use. */
+function rewriteAnchorOffsets(code: string): number[] {
+  const offsets: number[] = [];
+  for (const match of code.matchAll(REWRITE_ANCHOR_RE)) offsets.push(match.index);
+  return offsets;
+}
+
 export function replaceConsumerEnvironmentConditions(
   code: string,
   replacements: ConsumerEnvironmentReplacements,
@@ -517,7 +526,27 @@ export function replaceConsumerEnvironmentConditions(
   collectDirectScopeBindings(ast, rootScope);
   collectVarScopeBindings(ast, rootScope);
 
+  // Every rewrite below needs a `window` or `process` identifier or an
+  // `import.meta` inside the node it rewrites: a condition the environment
+  // decides reads one of them, and literal-only conditions are never folded.
+  // A subtree whose source has none of those words can't change, and its
+  // bindings only matter to its own descendants, so it's skipped. An escaped
+  // identifier (`window`) hides the word, so then every node is walked.
+  const anchors = identifierEscapePattern.test(code) ? null : rewriteAnchorOffsets(code);
+  const mayRewriteWithin = (node: ESTree.Node): boolean => {
+    if (anchors === null) return true;
+    let low = 0;
+    let high = anchors.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (anchors[middle] < node.start) low = middle + 1;
+      else high = middle;
+    }
+    return low < anchors.length && anchors[low] < node.end;
+  };
+
   function visit(node: ESTree.Node, parentScope: AstScope): void {
+    if (!mayRewriteWithin(node)) return;
     if (isFunctionNode(node)) {
       const parameterScope = createAstScope(parentScope);
       collectBindingNames(node.id, parameterScope.bindings);

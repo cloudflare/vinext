@@ -246,6 +246,35 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(manager.serverReferences.metaMap.get(moduleId)).toBeUndefined();
   });
 
+  it("only asks plugin-rsc to delete a claim vinext holds", async () => {
+    const plugins = await getPlugins();
+    const manager = await configurePluginRsc(plugins);
+    const useCachePlugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    const rscContext = { environment: { name: "rsc", mode: "build" } };
+    const deleteClaim = vi.spyOn(manager.serverReferences, "deleteClaim");
+    const plainSource = `export async function getData() { return 1; }`;
+
+    try {
+      // Never claimed: plugin-rsc's reference map is left as it is.
+      await unwrapHook(useCachePlugin.transform)!.call(rscContext, plainSource, moduleId);
+      expect(deleteClaim).not.toHaveBeenCalled();
+      expect(manager.serverReferences.metaMap.get(moduleId)).toBeUndefined();
+
+      await unwrapHook(useCachePlugin.transform)!.call(rscContext, fileCacheCode, moduleId);
+      expect(manager.serverReferences.metaMap.get(moduleId)).toBeDefined();
+
+      // Claimed, then the directive goes away: the claim is deleted once.
+      await unwrapHook(useCachePlugin.transform)!.call(rscContext, plainSource, moduleId);
+      await unwrapHook(useCachePlugin.transform)!.call(rscContext, plainSource, moduleId);
+      expect(deleteClaim.mock.calls).toEqual([["vinext:server-function-directives", moduleId]]);
+      expect(manager.serverReferences.metaMap.get(moduleId)).toBeUndefined();
+    } finally {
+      deleteClaim.mockRestore();
+    }
+  });
+
   it("hands a file-level reference between vinext and rsc:use-server", async () => {
     const plugins = await getPlugins();
     const manager = await configurePluginRsc(plugins);

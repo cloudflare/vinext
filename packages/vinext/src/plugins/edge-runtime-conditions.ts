@@ -213,8 +213,14 @@ function readFile(file: string): string | null {
   }
 }
 
-/** The Edge and Node.js entry files of a project. */
-export function collectRuntimeRoots(project: EdgeRuntimeProject): {
+/**
+ * The Edge and Node.js entry files of a project. `read` lets a caller that
+ * goes on to walk the roots read each file once.
+ */
+export function collectRuntimeRoots(
+  project: EdgeRuntimeProject,
+  read: (file: string) => string | null = readFile,
+): {
   edge: string[];
   node: string[];
   /** The Edge middleware, which Next.js always compiles in the server layer. */
@@ -231,7 +237,7 @@ export function collectRuntimeRoots(project: EdgeRuntimeProject): {
     );
     const declared = new Map<string, Runtime | null>();
     for (const file of files) {
-      const code = readFile(file);
+      const code = read(file);
       declared.set(file, code === null ? null : readDeclaredRuntime(code, file, false));
     }
     // The runtime each folder's layout declares (the first such layout, in
@@ -262,7 +268,7 @@ export function collectRuntimeRoots(project: EdgeRuntimeProject): {
 
   if (project.pagesDir) {
     for (const file of listFiles(project.pagesDir, project.extensionRegex)) {
-      const code = readFile(file);
+      const code = read(file);
       const runtime = code === null ? null : readDeclaredRuntime(code, file, true);
       (runtime === "edge" ? edge : node).push(file);
     }
@@ -270,7 +276,7 @@ export function collectRuntimeRoots(project: EdgeRuntimeProject): {
 
   if (project.middlewarePath) {
     const isProxy = path.basename(project.middlewarePath).startsWith("proxy.");
-    const code = isProxy ? null : readFile(project.middlewarePath);
+    const code = isProxy ? null : read(project.middlewarePath);
     const runtime =
       code === null
         ? "nodejs"
@@ -343,6 +349,7 @@ function memoizeResolve(resolve: ResolveSpecifier): ResolveSpecifier {
 async function reachableProjectFiles(
   roots: readonly string[],
   resolve: ResolveSpecifier,
+  read: (file: string) => string | null,
 ): Promise<Set<string>> {
   const seen = new Set<string>();
   const queue = [...roots];
@@ -350,7 +357,7 @@ async function reachableProjectFiles(
     const file = queue.pop()!;
     if (seen.has(file)) continue;
     seen.add(file);
-    const code = readFile(file);
+    const code = read(file);
     if (code === null) continue;
     for (const specifier of cachedImportSpecifiers(code, file)) {
       let resolved: string | undefined;
@@ -378,14 +385,26 @@ export async function collectEdgeOnlyFiles(
   project: EdgeRuntimeProject,
   resolve: ResolveSpecifier,
 ): Promise<Map<string, boolean>> {
-  const roots = collectRuntimeRoots(project);
+  // The root scan and the three walks share most files, which don't change
+  // within one collection (the assumption memoizeResolve makes too): each is
+  // read once.
+  const texts = new Map<string, string | null>();
+  const read = (file: string): string | null => {
+    let code = texts.get(file);
+    if (code === undefined) {
+      code = readFile(file);
+      texts.set(file, code);
+    }
+    return code;
+  };
+  const roots = collectRuntimeRoots(project, read);
   const result = new Map<string, boolean>();
   if (roots.edge.length === 0 && !roots.middleware) return result;
   resolve = memoizeResolve(resolve);
-  const node = await reachableProjectFiles(roots.node, resolve);
-  const routes = await reachableProjectFiles(roots.edge, resolve);
+  const node = await reachableProjectFiles(roots.node, resolve, read);
+  const routes = await reachableProjectFiles(roots.edge, resolve, read);
   const middleware = roots.middleware
-    ? await reachableProjectFiles([roots.middleware], resolve)
+    ? await reachableProjectFiles([roots.middleware], resolve, read)
     : new Set<string>();
   for (const file of routes) if (!node.has(file)) result.set(file, false);
   for (const file of middleware) {

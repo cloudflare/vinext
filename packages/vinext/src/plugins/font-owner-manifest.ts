@@ -4,8 +4,7 @@ import path, { toSlash } from "pathslash";
 import type { DevEnvironment, Plugin, ResolvedConfig, ViteDevServer } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
-import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
-import { omitUnusedBuildSourcemap } from "./transform-result.js";
+import type { OutputRootExternals } from "../build/output-root-externals.js";
 import { memoizeByKey } from "../utils/memoize-by-key.js";
 import {
   buildFontOwnerManifest,
@@ -91,7 +90,10 @@ export function createFontOwnerManifestPlugin(options: {
   getGlobalNotFoundFiles: () => readonly string[];
   /** Keys of the modules the `vinext:font-owner` transform marked. */
   ownerKeys: ReadonlySet<string>;
+  /** Where the build's import of the manifest is pointed at the emitted file. */
+  outputRootExternals: OutputRootExternals;
 }): Plugin {
+  options.outputRootExternals.add(FONT_OWNER_MANIFEST_EXTERNALS);
   let config: ResolvedConfig;
   let server: ViteDevServer | undefined;
   // "no-owners" when no module had loaded a font by the RSC build, scans
@@ -295,12 +297,6 @@ export function createFontOwnerManifestPlugin(options: {
         };
       }
     },
-    renderChunk(code, chunk) {
-      return omitUnusedBuildSourcemap(
-        this.environment,
-        rewriteOutputRootExternals(code, chunk.fileName, FONT_OWNER_MANIFEST_EXTERNALS),
-      );
-    },
     buildApp: {
       order: "post",
       async handler(builder) {
@@ -430,7 +426,10 @@ export function createPagesFontOwnerManifestPlugin(options: {
   getRoutes: () => Promise<PagesFontRoutes>;
   /** Keys of the modules the `vinext:font-owner` transform marked. */
   ownerKeys: ReadonlySet<string>;
+  /** Where the build's import of the manifest is pointed at the emitted file. */
+  outputRootExternals: OutputRootExternals;
 }): Plugin {
+  options.outputRootExternals.add(PAGES_FONT_OWNER_MANIFEST_EXTERNALS);
   let config: ResolvedConfig;
   const isOwner = (id: string) => options.ownerKeys.has(fontOwnerKey(config.root, id));
   const ownerKey = (id: string) => fontOwnerKey(config.root, id);
@@ -494,12 +493,6 @@ export function createPagesFontOwnerManifestPlugin(options: {
         transformMissing: true,
       });
       return `export default ${JSON.stringify(owners)};`;
-    },
-    renderChunk(code, chunk) {
-      return omitUnusedBuildSourcemap(
-        this.environment,
-        rewriteOutputRootExternals(code, chunk.fileName, PAGES_FONT_OWNER_MANIFEST_EXTERNALS),
-      );
     },
     async generateBundle() {
       // Only the server build whose entry reads the manifest writes it.

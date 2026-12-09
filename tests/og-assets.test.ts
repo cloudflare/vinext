@@ -8,6 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
+import MagicString from "magic-string";
+import { decodeSourceMapMappings } from "../packages/vinext/src/utils/sourcemap-edits.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -192,11 +194,54 @@ describe("vinext:og-assets plugin", () => {
       const chunk = bundle["_next/static/index.edge-AAA.js"];
       // Code was rewritten…
       expect(chunk.code).toContain('new URL("./yoga-CCC.wasm", import.meta.url)');
-      // …and the map remains a valid, non-null v3 map (magic-string regenerated).
+      // …and the map remains a valid, non-null v3 map, moved through the edit.
       expect(chunk.map).toBeTruthy();
       expect(chunk.map.version).toBe(3);
       expect(typeof chunk.map.mappings).toBe("string");
       expect(chunk.map.mappings.length).toBeGreaterThan(0);
+    });
+
+    it("keeps the chunk sourcemap pointing at the original sources across several bases", () => {
+      const plugin = createOgAssetsPlugin();
+      const generateBundle = unwrapHook(plugin.generateBundle);
+
+      // The bundler's chunk is the original module behind a banner line, with
+      // a per-character map back to that module.
+      const source = [
+        "var a=new URL(`./resvg.wasm`,import.meta.url);var marker1=1;",
+        'var b=fileURLToPath(new URL("./yoga.wasm", import.meta.url)), marker2=2;',
+        "var marker3=3;",
+      ].join("\n");
+      const built = new MagicString(source);
+      built.prepend("/* banner */\n");
+      const bundle = makeBundle({
+        chunkCode: built.toString(),
+        resvgAsset: "_next/static/resvg-BBB.wasm",
+        yogaAsset: "_next/static/yoga-CCCCCCCC.wasm",
+      });
+      const chunk = bundle["_next/static/index.edge-AAA.js"];
+      chunk.map = built.generateMap({ hires: true, source: "src/og.js", includeContent: true });
+
+      generateBundle.call(rscCtx, {}, bundle);
+
+      expect(chunk.code).toContain("new URL(`./resvg-BBB.wasm`, import.meta.url)");
+      expect(chunk.code).toContain('new URL("./yoga-CCCCCCCC.wasm", import.meta.url)');
+      expect(chunk.map.sources).toEqual(["src/og.js"]);
+      expect(chunk.map.sourcesContent).toEqual([source]);
+
+      const mappings = decodeSourceMapMappings(chunk.map.mappings);
+      const positionIn = (text: string, offset: number) => {
+        const before = text.slice(0, offset).split("\n");
+        return { line: before.length - 1, column: before.at(-1)!.length };
+      };
+      // Each marker sits after one or both rewrites on its line (or after
+      // both lines' rewrites), so its column or line moved in the final chunk.
+      for (const marker of ["marker1", "marker2", "marker3", "fileURLToPath", "var a"]) {
+        const generated = positionIn(chunk.code, chunk.code.indexOf(marker));
+        const original = positionIn(source, source.indexOf(marker));
+        const segment = mappings[generated.line].find(([column]) => column === generated.column);
+        expect(segment, marker).toEqual([generated.column, 0, original.line, original.column]);
+      }
     });
 
     it("does NOT copy a second root copy when the asset was emitted", async () => {
