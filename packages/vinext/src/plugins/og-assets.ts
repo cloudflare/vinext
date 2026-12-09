@@ -50,7 +50,11 @@ import { createRequire } from "node:module";
 import MagicString from "magic-string";
 import { resolveHarfbuzzWasmPath } from "./og-harfbuzz.js";
 import { OgAssetOwnership } from "./og-asset-ownership.js";
-import { magicStringTransformResult, omitUnusedBuildSourcemap } from "./transform-result.js";
+import {
+  magicStringTransformResult,
+  omitUnusedBuildSourcemap,
+  type MagicStringTransformResult,
+} from "./transform-result.js";
 
 // ── Plugin factories ──────────────────────────────────────────────────────────
 
@@ -251,7 +255,8 @@ type CachedInlineResult = {
   assetRoot: string;
   moduleDir: string;
   assets: AssetStamp[];
-  result: ReturnType<typeof magicStringTransformResult> | null;
+  // `ReturnType` of the generic factory infers its map as `unknown`.
+  result: MagicStringTransformResult | null;
 };
 
 /**

@@ -2314,9 +2314,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         rewrite,
         options.basePath,
       );
-      configRewriteDestinationPathname = pathnameForResolvedUrl(
-        beforeFilesDestination.destination,
-      );
+      configRewriteDestinationPathname = pathnameForResolvedUrl(beforeFilesDestination.destination);
       resolvedUrl = mergeRewriteQuery(
         resolvedUrl,
         stripInferredLocale(cleanPathname, rewrite, beforeFilesDestination.destination),

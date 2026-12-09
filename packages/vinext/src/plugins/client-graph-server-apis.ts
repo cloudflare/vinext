@@ -1,7 +1,7 @@
 import { toSlash } from "pathslash";
-import type { ESTree, Plugin } from "vite";
+import type { Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
-import { parseModuleLazily } from "./ast-utils.js";
+import { hasDirectiveMatching, parseModuleLazily } from "./ast-utils.js";
 import { isServerEnvironment } from "./environment.js";
 
 // Ported from Next.js 16.4.6 `assert_client_graph` and its
@@ -46,20 +46,6 @@ type InvalidClientImport = {
   name: string;
   start: number;
 };
-
-type ModuleItem = ESTree.Program["body"][number];
-
-/** Directives match by decoded value, as Next.js does (`"use\u0020client"` counts). */
-function hasDirective(body: ModuleItem[], matches: (directive: string) => boolean): boolean {
-  for (const item of body) {
-    if (item.type !== "ExpressionStatement" || typeof item.directive !== "string") return false;
-    const { expression } = item;
-    if (expression.type === "Literal" && typeof expression.value === "string") {
-      if (matches(expression.value)) return true;
-    }
-  }
-  return false;
-}
 
 type ClientGraphModuleInfo = {
   /** Whether the module starts a `"use client"` boundary. */
@@ -109,11 +95,12 @@ function analyzeClientGraphModule(code: string): ClientGraphModuleInfo {
       }
     }
   }
-  const body = DIRECTIVE_CANDIDATE_RE.test(code) ? parsed.program.body : [];
+  if (!DIRECTIVE_CANDIDATE_RE.test(code)) return { ...none, invalidImports };
+  const { program } = parsed;
   return {
-    isClientBoundary: hasDirective(body, (directive) => directive === "use client"),
-    isServerModule: hasDirective(
-      body,
+    isClientBoundary: hasDirectiveMatching(program, (directive) => directive === "use client"),
+    isServerModule: hasDirectiveMatching(
+      program,
       (directive) =>
         directive === "use server" ||
         directive === "use cache" ||

@@ -226,9 +226,9 @@ describe("vinext start graceful shutdown (App Router)", () => {
   // closes the server, then removes its build output, races nothing.
   it("settles a request's after() work before close() resolves", async () => {
     const { startProdServer } = (await import(PROD_SERVER_MODULE_URL)) as {
-      startProdServer(options: Record<string, unknown>): Promise<{
+      startProdServer: (options: Record<string, unknown>) => Promise<{
         port: number;
-        close(): Promise<void>;
+        close: () => Promise<void>;
       }>;
     };
     const started = await startProdServer({

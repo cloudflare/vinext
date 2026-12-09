@@ -18,17 +18,19 @@
 import fs from "node:fs";
 import path from "pathslash";
 
+// Function properties, not methods: no implementation uses `this`, so
+// `scanFs.readDir` can be passed around on its own.
 export type ScanFs = {
   /**
    * The entries of `dir`, in the order `readdirSync` lists them. A missing
    * folder, or a path that is not a folder, lists nothing; any other read
    * error is thrown.
    */
-  readDir(dir: string): readonly fs.Dirent[];
+  readDir: (dir: string) => readonly fs.Dirent[];
   /** Whether `dir` holds an entry `name` that exists (`fs.existsSync` of the joined path). */
-  has(dir: string, name: string): boolean;
+  has: (dir: string, name: string) => boolean;
   /** `fs.existsSync(filePath)`. */
-  exists(filePath: string): boolean;
+  exists: (filePath: string) => boolean;
 };
 
 type Listing = {

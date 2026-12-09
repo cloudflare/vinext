@@ -1394,9 +1394,9 @@ describe("vinext:local-fonts preloaded font files", () => {
     expect(result.code).toContain(`import __vinext_local_font_1 from "./local.woff2?no-inline";`);
     // Each call's extracted stylesheet names its files as its imports do, so
     // the preload and the @font-face url() name the same built file.
-    const stylesheets = [...result.code.matchAll(/from "([^"]+__vinext_local_font_[^"]+)\?url"/g)].map(
-      (match) => load.call(context, match[1]) as string,
-    );
+    const stylesheets = [
+      ...result.code.matchAll(/from "([^"]+__vinext_local_font_[^"]+)\?url"/g),
+    ].map((match) => load.call(context, match[1]) as string);
     expect(stylesheets).toHaveLength(2);
     const preloadedCss = stylesheets.find((css) => css.includes("'preloaded'"));
     const notPreloadedCss = stylesheets.find((css) => css.includes("'notPreloaded'"));

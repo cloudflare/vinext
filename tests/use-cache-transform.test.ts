@@ -997,7 +997,9 @@ describe("plugin-rsc inline use-cache references", () => {
       injected!.code,
       moduleId,
     );
-    expect(result?.code ?? "").not.toMatch(/registerServerReference[^;]*__next_create_empty_gsp_error/);
+    expect(result?.code ?? "").not.toMatch(
+      /registerServerReference[^;]*__next_create_empty_gsp_error/,
+    );
   });
 
   it.each(["rsc", "ssr", "client"])(

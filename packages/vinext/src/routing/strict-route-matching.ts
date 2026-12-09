@@ -420,9 +420,7 @@ function findIncompatibleParallelRouteSlotsWithTopology(
     if (ordinaryAppPaths.length === 0) continue;
 
     for (const { parentSegments, namedSlots, hasChildrenSlot } of levelsByParent.values()) {
-      if (
-        !ordinaryAppPaths.some((appPath) => hasPathPrefix(segmentsOf(appPath), parentSegments))
-      ) {
+      if (!ordinaryAppPaths.some((appPath) => hasPathPrefix(segmentsOf(appPath), parentSegments))) {
         continue;
       }
 

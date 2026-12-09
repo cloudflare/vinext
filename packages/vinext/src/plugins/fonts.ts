@@ -1391,7 +1391,7 @@ export function createLocalFontsPlugin(
     enforce: "pre",
 
     api: {
-      isExtractedFontStylesheet(id) {
+      isExtractedFontStylesheet(id: string) {
         const file = stripViteModuleQuery(id);
         const match = EXTRACTED_LOCAL_FONT_CSS_RE.exec(file);
         return match !== null && extractedFontCss.get(match[1])?.id === file;

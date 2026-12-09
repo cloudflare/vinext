@@ -3016,7 +3016,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         undefined,
         undefined,
       );
-      options.clearRequestContext();      return applyIneligibleRouteCachePolicy(
+      options.clearRequestContext();
+      return applyIneligibleRouteCachePolicy(
         new Response("Internal Server Error", { status: 500 }),
         {
           isDraftMode,

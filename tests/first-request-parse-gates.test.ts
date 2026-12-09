@@ -10,20 +10,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-
-const parser = vi.hoisted(() => ({ calls: 0 }));
-
-vi.mock("vite", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("vite")>();
-  return {
-    ...actual,
-    parseSync: (...args: Parameters<typeof actual.parseSync>) => {
-      parser.calls++;
-      return actual.parseSync(...args);
-    },
-  };
-});
-
 import {
   extractExportConstBoolean,
   extractExportConstNumber,
@@ -44,6 +30,19 @@ import {
   createExtensionlessDynamicImportPlugin,
   mayContainTemplateDynamicImport,
 } from "../packages/vinext/src/plugins/extensionless-dynamic-import.js";
+
+const parser = vi.hoisted(() => ({ calls: 0 }));
+
+vi.mock("vite", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("vite")>();
+  return {
+    ...actual,
+    parseSync: (...args: Parameters<typeof actual.parseSync>) => {
+      parser.calls++;
+      return actual.parseSync(...args);
+    },
+  };
+});
 
 type TransformHandler = (this: unknown, code: string, id: string) => unknown;
 
@@ -171,7 +170,8 @@ describe("client-graph-server-apis analysis", () => {
   });
 
   it("reports the statement start for a module and the name start for an API", () => {
-    const code = 'import { headers } from "next/headers";\nimport { a, "after" as b } from "next/server";';
+    const code =
+      'import { headers } from "next/headers";\nimport { a, "after" as b } from "next/server";';
 
     expect(findInvalidClientImports(code)).toEqual([
       { name: "next/headers", start: 0 },

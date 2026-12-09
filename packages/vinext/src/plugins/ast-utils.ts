@@ -237,6 +237,29 @@ export function hasDirective(ast: ESTree.Program, directive: string): boolean {
 }
 
 /**
+ * Whether the module's directive prologue holds a directive whose decoded
+ * value satisfies `matches`. Unlike {@link hasDirective}, which compares the
+ * raw text, `"use client"` counts as `use client`, as Next.js compares
+ * the cooked string value
+ * (crates/next-custom-transforms/src/transforms/react_server_components.rs:426-427).
+ */
+export function hasDirectiveMatching(
+  ast: ESTree.Program,
+  matches: (directive: string) => boolean,
+): boolean {
+  for (const statement of ast.body) {
+    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") {
+      return false;
+    }
+    const { expression } = statement;
+    if (expression.type === "Literal" && typeof expression.value === "string") {
+      if (matches(expression.value)) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Offset just past a module's hashbang and directive prologue (`"use client"`,
  * `"use server"`, ...). Code injected here keeps the shebang on line 1 and the
  * directives first, so later directive detection still sees them.

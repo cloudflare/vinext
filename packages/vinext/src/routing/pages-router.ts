@@ -232,8 +232,11 @@ async function getCachedRoutes(
   const cached = routeCache.get(cacheKey);
   if (cached) return cached;
 
-  const promise: Promise<Route[]> = (async () => {
-    const scanGeneration = routeCacheGeneration;
+  const scanGeneration = routeCacheGeneration;
+  // A named function rather than an immediately invoked one: its body reads
+  // `promise` after the first await, when the constant is assigned, and
+  // TypeScript only treats reads inside a deferred function as such.
+  const scanOnce = async (): Promise<Route[]> => {
     const routes = await scan();
     if (followsInvalidatedScan || scanGeneration === routeCacheGeneration) return routes;
     // A watcher or a new config lifecycle invalidated while the scan was in
@@ -247,7 +250,8 @@ async function getCachedRoutes(
     // another one leaves this promise cached; drop it rather than await itself.
     if (routeCache.get(cacheKey) === promise) routeCache.delete(cacheKey);
     return getCachedRoutes(cacheKey, scan, true);
-  })();
+  };
+  const promise = scanOnce();
   routeCache.set(cacheKey, promise);
 
   try {

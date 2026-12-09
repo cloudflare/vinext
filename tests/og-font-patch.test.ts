@@ -260,7 +260,11 @@ describe("vinext:og-font-patch plugin", () => {
 
     function transformWith(plugin: Plugin): string {
       const transform = unwrapHook(plugin.transform);
-      const result = transform.call(plugin, edgeEntry, path.posix.join(fakeOgDistDir, "index.edge.js"));
+      const result = transform.call(
+        plugin,
+        edgeEntry,
+        path.posix.join(fakeOgDistDir, "index.edge.js"),
+      );
       if (!result) throw new Error("Expected transform to produce output, got null");
       return result.code;
     }

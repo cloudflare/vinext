@@ -2284,7 +2284,8 @@ async function renderAppPageLifecycleImpl(
         const headers = new Headers();
         mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
         headers.set("Cache-Control", NEVER_CACHE_CONTROL);
-        applyEdgeRuntimeHeader(headers, options.isEdgeRuntime);        const response = internalServerErrorResponse(undefined, { headers });
+        applyEdgeRuntimeHeader(headers, options.isEdgeRuntime);
+        const response = internalServerErrorResponse(undefined, { headers });
         applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
         // The build's prerender skips a speculative route that answers 500
         // unless the response carries the render-error marker.
@@ -2485,7 +2486,8 @@ async function renderAppPageLifecycleImpl(
         const headers = new Headers(shellResponse.headers);
         headers.delete("location");
         headers.set("Cache-Control", NEVER_CACHE_CONTROL);
-        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });        const response = new Response(shellResponse.body, { headers, status: 500 });
+        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+        const response = new Response(shellResponse.body, { headers, status: 500 });
         copyLinkHeaderProvenance(shellResponse.headers, response.headers);
         return response;
       }
@@ -2676,7 +2678,8 @@ async function renderAppPageLifecycleImpl(
     responseKind: "html",
   });
 
-  if (htmlRender.shellErrorRecovered || wholeRenderReportedError(() => dynamicUsedDuringRender)) {    const response = buildAppPageHtmlResponse(safeHtmlStream, {
+  if (htmlRender.shellErrorRecovered || wholeRenderReportedError(() => dynamicUsedDuringRender)) {
+    const response = buildAppPageHtmlResponse(safeHtmlStream, {
       cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
       draftCookie,
       linkHeader,

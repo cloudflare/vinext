@@ -59,7 +59,9 @@ describe("restorePreloadedFontFiles", () => {
       { fileName: "_next/static/media/local.D6yNGAg7.p.woff2", source: FONT_BYTES },
     ]);
     expect(server.code).toContain(`"/_next/static/media/local.D6yNGAg7.p.woff2"`);
-    expect(server.code).toContain(`const notPreloaded = "/_next/static/media/local.D6yNGAg7.woff2"`);
+    expect(server.code).toContain(
+      `const notPreloaded = "/_next/static/media/local.D6yNGAg7.woff2"`,
+    );
     expect(css.source).toContain(
       "url(/_next/static/media/local.D6yNGAg7.p.woff2?vinext_css_url_asset=local.woff2)",
     );

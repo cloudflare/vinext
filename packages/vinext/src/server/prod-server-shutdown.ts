@@ -70,9 +70,9 @@ export function createProdServerClose(server: Server): () => Promise<void> {
  * keeps Node's timing: it still means the server stopped.
  */
 export function drainBackgroundWorkOnClose(server: Server): void {
-  const close = server.close;
-  server.close = function (this: Server, callback?: (error?: Error) => void) {
-    return close.call(this, (error?: Error) => {
+  const close = server.close.bind(server);
+  server.close = function (callback?: (error?: Error) => void) {
+    return close((error?: Error) => {
       if (callback) void drainBackgroundWork().then(() => callback(error));
     });
   } as Server["close"];

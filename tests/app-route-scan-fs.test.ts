@@ -248,10 +248,12 @@ describe("createScanFs", () => {
     expect(scanFs.exists(path.join(root, "a"))).toBe(true);
     expect(scanFs.has(path.join(root, "a"), "page.tsx")).toBe(true);
     expect(scanFs.has(path.join(root, "a"), "page.ts")).toBe(false);
-    expect(scanFs.readDir(path.join(root, "a")).map((entry) => entry.name).sort()).toEqual([
-      "file.txt",
-      "page.tsx",
-    ]);
+    expect(
+      scanFs
+        .readDir(path.join(root, "a"))
+        .map((entry) => entry.name)
+        .sort(),
+    ).toEqual(["file.txt", "page.tsx"]);
     fsCalls.recording = false;
 
     expect(fsCalls.readdirSync).toEqual([root, path.join(root, "a")]);

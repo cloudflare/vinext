@@ -13,7 +13,10 @@ import { afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
-const FONT_FILE = path.resolve(import.meta.dirname, "fixtures/font-google-multiple/app/local.woff2");
+const FONT_FILE = path.resolve(
+  import.meta.dirname,
+  "fixtures/font-google-multiple/app/local.woff2",
+);
 
 describe("next/font in a Pages Router build", () => {
   const tmpDirs: string[] = [];
