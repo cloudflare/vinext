@@ -1,7 +1,7 @@
 import { toSlash } from "pathslash";
 import type { ESTree, Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
-import { parseProgram } from "./ast-utils.js";
+import { parseModuleLazily } from "./ast-utils.js";
 import { isServerEnvironment } from "./environment.js";
 
 // Ported from Next.js 16.4.6 `assert_client_graph` and its
@@ -37,6 +37,9 @@ const INVALID_CLIENT_LIB_APIS: ReadonlyMap<string, ReadonlySet<string>> = new Ma
 const SERVER_API_CANDIDATE_RE = /["']next\/|\\/;
 const USE_CLIENT_CANDIDATE_RE = /\buse client\b/;
 const CANDIDATE_MODULE_RE = /["']next\/|\\|\buse client\b/;
+// The directives `analyzeClientGraphModule` reads, spelled out or with an
+// escape (which needs a backslash): a module with neither can't have one.
+const DIRECTIVE_CANDIDATE_RE = /\buse (?:client|server|cache)\b|\\/;
 
 type InvalidClientImport = {
   /** The module specifier, or the imported API name for library APIs. */
@@ -45,17 +48,6 @@ type InvalidClientImport = {
 };
 
 type ModuleItem = ESTree.Program["body"][number];
-
-function readImportedName(specifier: unknown): string | null {
-  if (!specifier || typeof specifier !== "object") return null;
-  const node = specifier as {
-    type?: string;
-    imported?: { type?: string; name?: unknown; value?: unknown };
-  };
-  if (node.type !== "ImportSpecifier" || !node.imported) return null;
-  const name = node.imported.type === "Identifier" ? node.imported.name : node.imported.value;
-  return typeof name === "string" ? name : null;
-}
 
 /** Directives match by decoded value, as Next.js does (`"use\u0020client"` counts). */
 function hasDirective(body: ModuleItem[], matches: (directive: string) => boolean): boolean {
@@ -92,17 +84,14 @@ function analyzeClientGraphModule(code: string): ClientGraphModuleInfo {
   };
   if (!CANDIDATE_MODULE_RE.test(code)) return none;
 
-  let body: ModuleItem[];
-  try {
-    body = parseProgram(code).body;
-  } catch {
-    return none;
-  }
+  // The import declarations come from the module record, which oxc builds
+  // without deserializing the JS AST; the AST is read only for a module whose
+  // text might hold one of the directives below.
+  const parsed = parseModuleLazily(code);
+  if (!parsed) return none;
   const invalidImports: InvalidClientImport[] = [];
-  for (const item of body) {
-    if (item.type !== "ImportDeclaration") continue;
-    const source = item.source.value;
-    if (typeof source !== "string") continue;
+  for (const item of parsed.module.staticImports) {
+    const source = item.moduleRequest.value;
 
     if (INVALID_CLIENT_IMPORTS.has(source)) {
       invalidImports.push({ name: source, start: item.start });
@@ -110,13 +99,17 @@ function analyzeClientGraphModule(code: string): ClientGraphModuleInfo {
 
     const invalidApis = INVALID_CLIENT_LIB_APIS.get(source);
     if (!invalidApis) continue;
-    for (const specifier of item.specifiers) {
-      const imported = readImportedName(specifier);
-      if (imported && invalidApis.has(imported)) {
-        invalidImports.push({ name: imported, start: specifier.start });
+    for (const entry of item.entries) {
+      // Named imports only, by imported name; the name's span starts the
+      // specifier, as `ImportSpecifier.start` does.
+      const { importName } = entry;
+      if (importName.kind !== "Name" || importName.name === null) continue;
+      if (invalidApis.has(importName.name)) {
+        invalidImports.push({ name: importName.name, start: importName.start ?? item.start });
       }
     }
   }
+  const body = DIRECTIVE_CANDIDATE_RE.test(code) ? parsed.program.body : [];
   return {
     isClientBoundary: hasDirective(body, (directive) => directive === "use client"),
     isServerModule: hasDirective(

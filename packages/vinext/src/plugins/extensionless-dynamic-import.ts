@@ -117,11 +117,26 @@ type TransformResult = {
   map: ReturnType<MagicString["generateMap"]>;
 } | null;
 
+// `import(` and a template literal, with only what `isImportPrefix` allows
+// between them: whitespace, block comments, and line comments ended by a
+// newline. Every import `parseExtensionlessImport` rewrites starts this way,
+// so a module without the match has nothing to rewrite and isn't parsed. Each
+// alternative of the repeated group can match only one way (a block comment
+// ends at its first `*\/`), so it can't backtrack exponentially.
+const TEMPLATE_DYNAMIC_IMPORT_RE =
+  /\bimport\s*\((?:\s|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/|\/\/[^\n]*\n)*`/;
+
+/** Whether `code` might hold a dynamic `import()` of a template literal. */
+export function mayContainTemplateDynamicImport(code: string): boolean {
+  return TEMPLATE_DYNAMIC_IMPORT_RE.test(code);
+}
+
 function transformExtensionlessImports(
   code: string,
   id: string,
   config: TransformConfig,
 ): TransformResult {
+  if (!mayContainTemplateDynamicImport(code)) return null;
   const lang = scriptParserLanguage(id)!;
 
   let ast: ESTree.Program;

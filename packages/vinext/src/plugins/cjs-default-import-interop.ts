@@ -38,8 +38,61 @@ import { createRequire } from "node:module";
 import path from "pathslash";
 import MagicString from "magic-string";
 import type { ESTree, Plugin } from "vite";
-import { parseProgram, stringLiteralValue, walkAst } from "./ast-utils.js";
+import {
+  JAVASCRIPT_TRIVIA_PATTERN,
+  mayContainDynamicImport,
+  parseModuleLazily,
+  parseProgram,
+  stringLiteralValue,
+  walkAst,
+  type ModuleRecord,
+} from "./ast-utils.js";
 import { APP_ROUTE_SCRIPT_MODULE_ID_RE } from "./app-route-runtime.js";
+
+// `import X ...`: a default binding is the first token after `import`, an
+// identifier (or one spelled with a unicode escape). Named, namespace and
+// bare imports start with `{`, `*` or a quote instead.
+const DEFAULT_IMPORT_PRESCAN = new RegExp(
+  String.raw`\bimport(?=[\s/])${JAVASCRIPT_TRIVIA_PATTERN}[\p{ID_Start}$_\\]`,
+  "u",
+);
+// `export { default, ... } from` / `export { a, default as b } from`: a
+// re-exported `default` follows the opening brace or a comma.
+const DEFAULT_REEXPORT_PRESCAN = new RegExp(String.raw`[{,]${JAVASCRIPT_TRIVIA_PATTERN}default\b`);
+
+/**
+ * Whether `code` might hold an import {@link collectCandidates} rewrites: a
+ * default import, a `default` re-export or a dynamic `import()`. A cheap,
+ * over-inclusive gate before parsing: a false positive costs one parse, and
+ * a module it rules out has nothing to rewrite.
+ */
+export function mayImportCommonJsDefault(code: string): boolean {
+  return (
+    DEFAULT_IMPORT_PRESCAN.test(code) ||
+    DEFAULT_REEXPORT_PRESCAN.test(code) ||
+    mayContainDynamicImport(code)
+  );
+}
+
+/**
+ * Whether a module record holds anything {@link collectCandidates} could
+ * pick: a default import, a re-export of `default`, or a dynamic import. A
+ * superset of the candidates (it ignores type-only imports, attributes and
+ * non-literal sources, which `collectCandidates` then drops).
+ */
+function moduleRecordHasCandidates(record: ModuleRecord): boolean {
+  return (
+    record.dynamicImports.length > 0 ||
+    record.staticImports.some((statement) =>
+      statement.entries.some((entry) => entry.importName.kind === "Default"),
+    ) ||
+    record.staticExports.some((statement) =>
+      statement.entries.some(
+        (entry) => entry.moduleRequest !== null && entry.importName.name === "default",
+      ),
+    )
+  );
+}
 
 const IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
 const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/;
@@ -345,13 +398,12 @@ export function createCjsDefaultImportInteropPlugin(): Plugin {
       },
       async handler(code, id) {
         if (id.startsWith("\0") || !path.isAbsolute(id.split("?")[0]!)) return;
-        if (!code.includes("import") && !code.includes("export")) return;
-        let program: ESTree.Program;
-        try {
-          program = parseProgram(code);
-        } catch {
-          return;
-        }
+        if (!mayImportCommonJsDefault(code)) return;
+        // Most modules that pass the text gate still import no default; their
+        // module record says so without deserializing the JS AST.
+        const parsed = parseModuleLazily(code);
+        if (!parsed || !moduleRecordHasCandidates(parsed.module)) return;
+        const program = parsed.program;
         const candidates = collectCandidates(program);
         if (candidates.length === 0) return;
 

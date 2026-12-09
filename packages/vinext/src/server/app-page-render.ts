@@ -83,6 +83,7 @@ import {
   type AppPageStaticGenerationStatus,
 } from "./app-page-static-generation-status.js";
 import {
+  applyAppPageRequestCacheLife,
   applyClientStaleTimeHeader,
   applyEdgeRuntimeHeader,
   buildAppPageHtmlResponse,
@@ -144,8 +145,10 @@ import {
   applyPrerenderCacheTagsHeader,
   applyPrerenderLinkHeader,
 } from "./prerender-cache-life-header.js";
+import { getNextErrorDigest } from "./next-error-digest.js";
 import {
   bufferPrerenderResponse,
+  consumeUnreadSlotFallbackError,
   createPrerenderRenderErrorTracker,
   markPrerenderRenderError,
 } from "./prerender-render-error.js";
@@ -327,6 +330,18 @@ type RenderAppPageLifecycleOptionsBase = {
   isSpeculativePrerender?: boolean;
   /** Wait for the whole document before its first byte, as a prerender does. */
   renderWholeDocument?: boolean;
+  /**
+   * A Cache Components page whose `revalidate = false` lifetime only defaults
+   * from its static generation (a generated path, or a param a "blocking"
+   * `unstable_paramMatching` admits): Next.js renders it whole before it
+   * answers, and sends the Cache-Control the render's collected cacheLife
+   * gives (build/templates/app-page-runtime.ts:1278-1291 and the
+   * `getCacheControlHeader(cacheEntry.cacheControl)` it sends,
+   * server/lib/cache-control.ts, v16.4.6). So the response waits for its
+   * Flight render, which resolves every `"use cache"` scope's cacheLife,
+   * before its policy is built, unless the render turns dynamic.
+   */
+  resolvesCacheLifeBeforeHeaders?: boolean;
   isProduction: boolean;
   omitPendingDynamicCacheState?: boolean;
   isRscRequest: boolean;
@@ -462,33 +477,6 @@ function readRequestCacheLifeForCachePolicy(
     return null;
   }
   return requestCacheLife;
-}
-
-function applyRequestCacheLife(options: {
-  expireSeconds?: number;
-  requestCacheLife: AppPageRequestCacheLife | null;
-  revalidateSeconds: number | null;
-}): { expireSeconds?: number; revalidateSeconds: number | null } {
-  let revalidateSeconds = options.revalidateSeconds;
-  let expireSeconds = options.expireSeconds;
-  const requestCacheLife = options.requestCacheLife;
-
-  if (requestCacheLife?.revalidate !== undefined) {
-    revalidateSeconds =
-      revalidateSeconds === null
-        ? requestCacheLife.revalidate
-        : Math.min(revalidateSeconds, requestCacheLife.revalidate);
-  }
-  if (requestCacheLife?.expire !== undefined) {
-    // cacheLife() supplies the effective hard-expire ceiling for this render,
-    // so it replaces the config fallback instead of min-merging with it.
-    expireSeconds = requestCacheLife.expire;
-  }
-
-  // `stale` is deliberately absent: it is the client-router dimension and must
-  // not leak into `Cache-Control`. It travels on the cache entry instead (see
-  // resolveAppPageCacheControl).
-  return { expireSeconds, revalidateSeconds };
 }
 
 /**
@@ -1268,11 +1256,38 @@ async function renderAppPageLifecycleImpl(
     }
     return prerenderRenderErrors.finalize(response, isDynamic);
   };
+  // What a slot's not-found, forbidden or unauthorized file threw while this
+  // render built it ahead of time. Next.js never renders these files for a
+  // slot, so such a throw counts as a render error only once the document
+  // reads it, as Next.js's HTML render counts the errors it reads
+  // (app-render.tsx's ssrErrors).
+  const unreadSlotFallbackErrors: { error: unknown; digest: string | null }[] = [];
   const rscErrorTracker = createAppPageRscErrorTracker((error, requestInfo, errorContext) => {
     if (renderSpan) recordAppPageRenderError(renderSpan, error);
-    prerenderRenderErrors.note(error);
-    return baseOnError(error, requestInfo, errorContext);
+    const unreadSlotFallbackError = consumeUnreadSlotFallbackError(error);
+    if (!unreadSlotFallbackError) prerenderRenderErrors.note(error);
+    const result = baseOnError(error, requestInfo, errorContext);
+    if (unreadSlotFallbackError) {
+      unreadSlotFallbackErrors.push({
+        error,
+        digest: typeof result === "string" ? result : getNextErrorDigest(error),
+      });
+    }
+    return result;
   });
+  // The document reads a Flight error as a new error with its digest.
+  const withReadSlotFallbackErrors =
+    (onSsrError: (error: unknown) => unknown) =>
+    (error: unknown): unknown => {
+      if (unreadSlotFallbackErrors.length > 0) {
+        const digest = getNextErrorDigest(error);
+        const read = unreadSlotFallbackErrors.find(
+          (entry) => entry.error === error || (digest !== null && entry.digest === digest),
+        );
+        if (read) prerenderRenderErrors.note(read.error);
+      }
+      return onSsrError(error);
+    };
   // Defensive wrap for standalone callers. In the normal dispatch path this is
   // a no-op since dispatchAppPage already activated dedupe. Note that
   // renderToReadableStream returns synchronously — the actual fetch calls
@@ -1468,6 +1483,32 @@ async function renderAppPageLifecycleImpl(
     mayResolveCacheLifeAfterHeaders &&
     options.isStaticEligible &&
     options.isDynamicRscRequest !== true;
+  // A runtime render that resolves its cacheLife before its headers (see
+  // `resolvesCacheLifeBeforeHeaders`; a prerender reads it below). Peeked,
+  // not consumed: the cache write reads the same cacheLife for the entry it
+  // stores, so its lifetime and the header agree.
+  const peekRequestCacheLifeBeforeHeaders =
+    options.resolvesCacheLifeBeforeHeaders === true &&
+    options.isPrerender !== true &&
+    options.isProduction &&
+    shouldCaptureRscForCacheMetadata
+      ? options.peekRequestCacheLife
+      : undefined;
+  const resolveRequestCacheLifeBeforeHeaders = async (
+    capturedRscData: Promise<ArrayBuffer> | null,
+  ): Promise<void> => {
+    if (!peekRequestCacheLifeBeforeHeaders || !capturedRscData) return;
+    // The Flight render resolves every "use cache" scope, so its cacheLife is
+    // complete once its payload is. A render that turns dynamic stops the
+    // wait: it is never stored, and its policy is the uncacheable one.
+    await settleCapturedRscRenderForCacheMetadata(capturedRscData, peekRenderDynamicUsage);
+    if (peekRenderDynamicUsage()) return;
+    ({ expireSeconds, revalidateSeconds } = applyAppPageRequestCacheLife({
+      expireSeconds,
+      requestCacheLife: peekRequestCacheLifeBeforeHeaders(),
+      revalidateSeconds,
+    }));
+  };
   const createBufferedRscStream = (close: boolean): ReadableStream<Uint8Array> =>
     new ReadableStream<Uint8Array>({
       start(controller) {
@@ -1592,15 +1633,17 @@ async function renderAppPageLifecycleImpl(
                       options.peekRequestCacheLife?.(),
                     ),
                   mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
-                  onSsrError: createAppPageSsrErrorHandler((error, requestInfo, errorContext) => {
-                    // The document is stored beside the payload, so its errors count.
-                    prerenderRenderErrors.note(error);
-                    return options.createRscOnErrorHandler(
-                      options.cleanPathname,
-                      options.routePattern,
-                      { ...errorContextOverrides, renderSource: "server-rendering" },
-                    )(error, requestInfo, errorContext);
-                  }, rscErrorTracker.isCapturedError),
+                  onSsrError: withReadSlotFallbackErrors(
+                    createAppPageSsrErrorHandler((error, requestInfo, errorContext) => {
+                      // The document is stored beside the payload, so its errors count.
+                      prerenderRenderErrors.note(error);
+                      return options.createRscOnErrorHandler(
+                        options.cleanPathname,
+                        options.routePattern,
+                        { ...errorContextOverrides, renderSource: "server-rendering" },
+                      )(error, requestInfo, errorContext);
+                    }, rscErrorTracker.isCapturedError),
+                  ),
                   reactMaxHeadersLength: options.reactMaxHeadersLength,
                 },
               }
@@ -1620,12 +1663,13 @@ async function renderAppPageLifecycleImpl(
     }
     if (shouldReadRequestCacheLifeForPrerender) {
       requestCacheLifeForPrerender = readRequestCacheLifeForPrerender(options);
-      ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+      ({ expireSeconds, revalidateSeconds } = applyAppPageRequestCacheLife({
         expireSeconds,
         requestCacheLife: requestCacheLifeForPrerender,
         revalidateSeconds,
       }));
     }
+    await resolveRequestCacheLifeBeforeHeaders(capturedRscDataRef.value);
 
     const dynamicUsedDuringBuild = consumeRenderDynamicUsage();
     // An unverified interception context or a partial payload omits
@@ -2095,7 +2139,7 @@ async function renderAppPageLifecycleImpl(
     const body = await response.arrayBuffer();
     const { cacheTags, requestCacheLife } =
       prerendered.redirectMetadata ?? readPrerenderCacheMetadata();
-    ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+    ({ expireSeconds, revalidateSeconds } = applyAppPageRequestCacheLife({
       expireSeconds,
       requestCacheLife,
       revalidateSeconds,
@@ -2227,8 +2271,7 @@ async function renderAppPageLifecycleImpl(
         const headers = new Headers();
         mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
         headers.set("Cache-Control", NEVER_CACHE_CONTROL);
-        applyEdgeRuntimeHeader(headers, options.isEdgeRuntime);
-        const response = internalServerErrorResponse(undefined, { headers });
+        applyEdgeRuntimeHeader(headers, options.isEdgeRuntime);        const response = internalServerErrorResponse(undefined, { headers });
         applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
         // The build's prerender skips a speculative route that answers 500
         // unless the response carries the render-error marker.
@@ -2336,7 +2379,9 @@ async function renderAppPageLifecycleImpl(
         isStaticGeneration: options.isPrerender === true,
         isForceStatic: options.isForceStatic,
         isCacheCandidate: isCacheCandidateHtmlRender,
-        onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker.isCapturedError),
+        onSsrError: withReadSlotFallbackErrors(
+          createAppPageSsrErrorHandler(onSsrError, rscErrorTracker.isCapturedError),
+        ),
         // A document that streams a special error a boundary caught carries
         // Next.js's `self.__next_f` Flight transport, as the boundary's own
         // document does.
@@ -2427,8 +2472,7 @@ async function renderAppPageLifecycleImpl(
         const headers = new Headers(shellResponse.headers);
         headers.delete("location");
         headers.set("Cache-Control", NEVER_CACHE_CONTROL);
-        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
-        const response = new Response(shellResponse.body, { headers, status: 500 });
+        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });        const response = new Response(shellResponse.body, { headers, status: 500 });
         copyLinkHeaderProvenance(shellResponse.headers, response.headers);
         return response;
       }
@@ -2540,12 +2584,13 @@ async function renderAppPageLifecycleImpl(
   }
   if (shouldReadRequestCacheLifeForPrerender) {
     requestCacheLifeForPrerender = readRequestCacheLifeForPrerender(options);
-    ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+    ({ expireSeconds, revalidateSeconds } = applyAppPageRequestCacheLife({
       expireSeconds,
       requestCacheLife: requestCacheLifeForPrerender,
       revalidateSeconds,
     }));
   }
+  await resolveRequestCacheLifeBeforeHeaders(htmlRender.capturedRscData);
   dynamicUsedDuringRender = dynamicUsedDuringRender || consumeRenderDynamicUsage();
   dynamicUsedDuringHtmlRender = dynamicUsedDuringRender;
 
@@ -2618,8 +2663,7 @@ async function renderAppPageLifecycleImpl(
     responseKind: "html",
   });
 
-  if (htmlRender.shellErrorRecovered || wholeRenderReportedError(() => dynamicUsedDuringRender)) {
-    const response = buildAppPageHtmlResponse(safeHtmlStream, {
+  if (htmlRender.shellErrorRecovered || wholeRenderReportedError(() => dynamicUsedDuringRender)) {    const response = buildAppPageHtmlResponse(safeHtmlStream, {
       cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
       draftCookie,
       linkHeader,

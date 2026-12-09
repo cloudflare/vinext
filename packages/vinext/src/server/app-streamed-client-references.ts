@@ -104,6 +104,26 @@ function linkScripts(deps: AssetDeps, render: StreamedClientReferences): void {
   for (const href of deps.js) ReactDOM.preloadModule(href, options);
 }
 
+/**
+ * Preload the chunks a client reference's Flight row names, as the SSR Flight
+ * client decodes the row. Next.js's SSR preinitializes them then, rendered or
+ * not, as low-priority async scripts without integrity (React's
+ * prepareDestinationWithChunks); the chunks are modules here, so they get
+ * low-priority modulepreloads with the render's nonce and crossOrigin.
+ */
+export function preloadFlightRowChunks(hrefs: readonly string[]): void {
+  const render = renderStorage.getStore();
+  if (!render) return;
+  // React copies every option onto the link; its types leave out fetchPriority.
+  const options = {
+    as: "script",
+    crossOrigin: render.crossOrigin,
+    fetchPriority: "low",
+    nonce: render.nonce,
+  } as ReactDOM.PreloadModuleOptions;
+  for (const href of hrefs) ReactDOM.preloadModule(href, options);
+}
+
 function linkStylesheets(hrefs: readonly string[], render: StreamedClientReferences): void {
   const options: ReactDOM.PreinitOptions = {
     as: "style",

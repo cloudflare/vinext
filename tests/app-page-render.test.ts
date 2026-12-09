@@ -75,6 +75,7 @@ import {
   VINEXT_STALE_TIME_PENDING_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { extractRscCompletionMetadata } from "../packages/vinext/src/server/rsc-completion-metadata.js";
+import { markUnreadSlotFallbackError } from "../packages/vinext/src/server/prerender-render-error.js";
 import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache.js";
 import type { IsrWritePolicy } from "../packages/vinext/src/server/isr-cache.js";
 import type { InitialNavigationCacheMetadata } from "../packages/vinext/src/server/app-ssr-stream.js";
@@ -488,6 +489,59 @@ describe("app page render lifecycle", () => {
     expect(recovered.status).toBe(500);
     expect(recovered.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
     await recovered.text();
+  });
+
+  // A slot's not-found, forbidden or unauthorized file is built as its
+  // boundary's fallback before the slot calls the signal, which Next.js never
+  // does for a slot. What it throws there, such as headers() on a
+  // `dynamic = "error"` route, fails the prerender only once the document
+  // reads it, as Next.js's HTML render counts the errors it reads.
+  it("marks a prerender for a slot fallback's error only when the document reads it", async () => {
+    const renderWithSlotFallbackError = (documentReadsFallback: boolean) => {
+      const common = createCommonOptions();
+      const accessError = Object.assign(new Error('headers() on a `dynamic = "error"` route'), {
+        digest: "slot-fallback-access",
+      });
+      return renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        renderToReadableStream(_element, options) {
+          // The route wiring notes the fallback's throw as the RSC render
+          // builds it, before the render reports it.
+          markUnreadSlotFallbackError(accessError);
+          options?.onError?.(accessError, undefined, undefined);
+          return createStream(["flight-data"]);
+        },
+        loadSsrHandler: async () => {
+          const base = await common.loadSsrHandler();
+          return {
+            async handleSsr(
+              rscStream: ReadableStream<Uint8Array>,
+              navContext: unknown,
+              fontData: unknown,
+              options?: { onSsrError?: (error: unknown) => unknown },
+            ) {
+              // The document reads the Flight error as a new error with its digest.
+              if (documentReadsFallback) {
+                options?.onSsrError?.(
+                  Object.assign(new Error("redacted"), { digest: accessError.digest }),
+                );
+              }
+              return base.handleSsr(rscStream, navContext, fontData, options as never);
+            },
+          };
+        },
+      });
+    };
+
+    const unread = await renderWithSlotFallbackError(false);
+    expect(unread.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await unread.text();
+
+    const read = await renderWithSlotFallbackError(true);
+    expect(read.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await read.text();
   });
 
   // Like Next.js's `workStore.invalidDynamicUsageError` (app-render.tsx), a

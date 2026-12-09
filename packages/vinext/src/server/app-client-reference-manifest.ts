@@ -30,32 +30,51 @@ export function createClientReferenceChunksManifest(
     });
 }
 
+type SsrServerConsumerManifest = {
+  moduleMap: Record<string, Record<string, ClientManifestEntry>>;
+  moduleLoading: null;
+};
+
 /**
  * The SSR Flight client's consumer manifest. React's webpack binding loads the
  * chunks a client reference's row names before requiring the reference, which
  * only the browser can do, so SSR resolves each reference to itself without
  * them. A null `moduleLoading` keeps React from preinitializing the chunks as
- * classic scripts; SSR preloads them through @vitejs/plugin-rsc instead.
+ * classic scripts. Next.js's SSR preinitializes every chunk a decoded row
+ * names, whether the reference renders or not (React's
+ * prepareDestinationWithChunks, called from resolveModule), so `onReference`
+ * runs with each reference id as the Flight client resolves its row, for the
+ * renderer to preload those chunks as module scripts.
  */
-export const ssrServerConsumerManifest: {
-  moduleMap: Record<string, Record<string, ClientManifestEntry>>;
-  moduleLoading: null;
-} = {
-  moduleMap: new Proxy(
+export function createSsrServerConsumerManifest(
+  onReference?: (id: string) => void,
+): SsrServerConsumerManifest {
+  return {
+    moduleMap: new Proxy(
+      {},
+      {
+        get(_target, id) {
+          if (typeof id !== "string") return undefined;
+          onReference?.(id);
+          return resolveReferenceToItself(id);
+        },
+      },
+    ),
+    moduleLoading: null,
+  };
+}
+
+function resolveReferenceToItself(id: string): Record<string, ClientManifestEntry> {
+  return new Proxy<Record<string, ClientManifestEntry>>(
     {},
     {
-      get(_target, id) {
-        if (typeof id !== "string") return undefined;
-        return new Proxy(
-          {},
-          {
-            get(_exports, name) {
-              return typeof name === "string" ? { id, chunks: [], name } : undefined;
-            },
-          },
-        );
+      get(_exports, name) {
+        return typeof name === "string" ? { id, chunks: [], name } : undefined;
       },
     },
-  ),
-  moduleLoading: null,
-};
+  );
+}
+
+/** {@link createSsrServerConsumerManifest} without a row listener. */
+export const ssrServerConsumerManifest: SsrServerConsumerManifest =
+  createSsrServerConsumerManifest();

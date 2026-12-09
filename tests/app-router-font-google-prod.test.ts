@@ -320,16 +320,30 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     expect(html).toContain("Local font without preload");
 
     const fontCss = await loadFontCss(html);
-    const noPreloadHref = fontCss.match(
-      /url\(['"]?(\/_next\/static\/media\/local\.[^'")]+\.woff2)['"]?\)/,
-    )?.[1];
+    const fileOf = (family: string) =>
+      fontCss
+        .match(/@font-face\s*\{[^}]*\}/g)
+        ?.find((fontFace) => new RegExp(`font-family:\\s*'?${family}'?[;}]`).test(fontFace))
+        ?.match(/url\(['"]?(\/_next\/static\/media\/local\.[^'")]+\.woff2)['"]?\)/)?.[1];
+    const noPreloadHref = fileOf("noPreload");
     expect(noPreloadHref).toBeDefined();
+    // The root layout's `declaredFont` (app/fonts.ts) loads the same bytes and
+    // is preloaded. As next-font-loader names a preloaded font's file
+    // `[hash].p.[ext]`, it gets its own file, so its preload doesn't cover
+    // this font's.
+    const declaredHref = fileOf("declaredFont");
+    expect(declaredHref).toBeDefined();
+    expect(declaredHref).not.toBe(noPreloadHref);
+    expect(declaredHref).toMatch(/\.p\.woff2$/);
+    expect(noPreloadHref).not.toMatch(/\.p\.woff2$/);
+    expect((await fetch(`${fontBaseUrl}${noPreloadHref}`)).status).toBe(200);
 
     const preloadHrefs = [
       ...html.matchAll(/<link rel="preload"[^>]*href="([^"]+)"[^>]*as="font"/g),
     ].map((m) => m[1]);
     // The other fonts on the page are still preloaded.
     expect(preloadHrefs.length).toBeGreaterThan(0);
+    expect(preloadHrefs).toContain(declaredHref);
     expect(preloadHrefs).not.toContain(noPreloadHref);
     expect(link).toMatch(/rel=preload; as=font/);
     expect(link).not.toContain(noPreloadHref!);

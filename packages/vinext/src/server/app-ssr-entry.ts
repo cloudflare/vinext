@@ -105,6 +105,7 @@ import {
 } from "./app-client-reference-preloader.js";
 import {
   createStreamedClientReferences,
+  preloadFlightRowChunks,
   resetStreamedClientReferences,
   renderStreamedStylesheets,
   renderElementStylesheets,
@@ -113,7 +114,7 @@ import {
   wrapClientReferenceRequire,
 } from "./app-streamed-client-references.js";
 import { INLINE_FONT_HREFS_ATTRIBUTE, RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
-import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
+import { createSsrServerConsumerManifest } from "./app-client-reference-manifest.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
 import { isSuspenseAboveBodyHole } from "./app-suspense-above-body.js";
 import DefaultGlobalError from "vinext/shims/default-global-error";
@@ -150,9 +151,34 @@ type SsrRenderOptions = RenderToReadableStreamOptions & {
 const DEFAULT_REACT_MAX_HEADERS_LENGTH = 6000;
 
 /**
- * plugin-rsc's SSR `createFromReadableStream` spreads these over its own
- * options, whose type leaves out the consumer manifest.
+ * The chunk URLs each client reference's Flight row names (see
+ * `toFlightChunks`): the chunk that registers it, or the host chunk that runs
+ * it, then the chunks it preloads. Empty without chunk data (development).
  */
+const flightRowChunks = new Map<string, readonly string[]>();
+{
+  const referenceChunks = (pagesClientAssets as PagesClientAssets).appClientReferenceChunks;
+  if (referenceChunks) {
+    const moduleChunks = referenceChunks.modules.map((module) => [
+      ...new Set([module.host?.file ?? module.file, ...module.imports]),
+    ]);
+    for (const [id, index] of Object.entries(referenceChunks.references)) {
+      const chunks = moduleChunks[index];
+      if (chunks) flightRowChunks.set(id, chunks);
+    }
+  }
+}
+
+/**
+ * plugin-rsc's SSR `createFromReadableStream` spreads these over its own
+ * options, whose type leaves out the consumer manifest. As the Flight client
+ * resolves a client reference's row, the render preloads the chunks the row
+ * names, as Next.js's SSR does whether the reference renders or not.
+ */
+const ssrServerConsumerManifest = createSsrServerConsumerManifest((id) => {
+  const chunks = flightRowChunks.get(id);
+  if (chunks) preloadFlightRowChunks(chunks);
+});
 const SSR_FLIGHT_OPTIONS: NonNullable<Parameters<typeof createFromReadableStream>[1]> & {
   serverConsumerManifest: typeof ssrServerConsumerManifest;
 } = { serverConsumerManifest: ssrServerConsumerManifest };
@@ -695,6 +721,17 @@ export async function handleSsr(
       options?.scriptNonce,
       assetCrossOrigin,
     );
+    // Read the Flight stream from here on, before the wait below. The Flight
+    // server writes rows only while its stream is read, and writes a flush's
+    // import rows ahead of its model rows. Read only after a cold render's
+    // wait, it got every row completed meanwhile in one flush, a page's
+    // client reference rows ahead of the root row, and the document embedded
+    // them in another order than a warm render's.
+    const flightStream = rscStream.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, {
+        highWaterMark: Number.POSITIVE_INFINITY,
+      }),
+    );
     await clientReferencePreloader.preload(
       routeReferences?.references,
       streamedReferences?.streamed,
@@ -721,7 +758,7 @@ export async function handleSsr(
         let rscEmbed;
 
         if (options?.sideStream) {
-          ssrStream = rscStream;
+          ssrStream = flightStream;
           rscEmbed = createRscEmbedTransform(options.sideStream, {
             mirrorNextFlight: options?.mirrorNextFlight,
             scriptNonce: options?.scriptNonce,
@@ -731,7 +768,7 @@ export async function handleSsr(
             options.capturedRscDataRef.value = rscEmbed.getRawBuffer();
           }
         } else {
-          const [s1, s2] = rscStream.tee();
+          const [s1, s2] = flightStream.tee();
           ssrStream = s1;
           rscEmbed = createRscEmbedTransform(s2, {
             mirrorNextFlight: options?.mirrorNextFlight,

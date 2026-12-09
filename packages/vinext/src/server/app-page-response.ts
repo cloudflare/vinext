@@ -50,6 +50,39 @@ type AppPagePrerenderCacheLife = {
   stale?: number;
 };
 
+/**
+ * The route's lifetime lowered by the cacheLife a render collected, as Next.js
+ * folds it into the render's `cacheControl` before getCacheControlHeader
+ * formats the header (server/lib/cache-control.ts, v16.4.6). The response
+ * policy and the stored entry both read the result, so the two agree.
+ */
+export function applyAppPageRequestCacheLife(options: {
+  expireSeconds?: number;
+  requestCacheLife: AppPagePrerenderCacheLife | null;
+  revalidateSeconds: number | null;
+}): { expireSeconds?: number; revalidateSeconds: number | null } {
+  let revalidateSeconds = options.revalidateSeconds;
+  let expireSeconds = options.expireSeconds;
+  const requestCacheLife = options.requestCacheLife;
+
+  if (requestCacheLife?.revalidate !== undefined) {
+    revalidateSeconds =
+      revalidateSeconds === null
+        ? requestCacheLife.revalidate
+        : Math.min(revalidateSeconds, requestCacheLife.revalidate);
+  }
+  if (requestCacheLife?.expire !== undefined) {
+    // cacheLife() supplies the effective hard-expire ceiling for this render,
+    // so it replaces the config fallback instead of min-merging with it.
+    expireSeconds = requestCacheLife.expire;
+  }
+
+  // `stale` is deliberately absent: it is the client-router dimension and must
+  // not leak into `Cache-Control`. It travels on the cache entry instead (see
+  // resolveAppPageCacheControl).
+  return { expireSeconds, revalidateSeconds };
+}
+
 type ResolveAppPageResponsePolicyBaseOptions = {
   isDraftMode: boolean;
   isDynamicError: boolean;

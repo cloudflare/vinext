@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  applyAppPageRequestCacheLife,
   buildAppPageHtmlResponse,
   buildAppPageRscResponse,
   mergeMiddlewareResponseHeaders,
@@ -121,6 +122,55 @@ describe("app page response helpers", () => {
         revalidateSeconds: null,
       }),
     ).toEqual({});
+  });
+
+  it("sends the cacheLife a render collected instead of the static default", () => {
+    // A Cache Components page generated statically (or admitted by a
+    // "blocking" unstable_paramMatching) defaults to `revalidate = false`, and
+    // Next.js sends getCacheControlHeader of the render's collected
+    // cacheControl (server/lib/cache-control.ts, v16.4.6): `s-maxage=60,
+    // stale-while-revalidate=240` for a `cacheLife({ revalidate: 60,
+    // expire: 300 })`, not the one-year header.
+    const collected = applyAppPageRequestCacheLife({
+      expireSeconds: 31536000,
+      requestCacheLife: { expire: 300, revalidate: 60, stale: 30 },
+      revalidateSeconds: Infinity,
+    });
+    expect(collected).toEqual({ expireSeconds: 300, revalidateSeconds: 60 });
+
+    const base = {
+      isStaticEligible: true,
+      isDraftMode: false,
+      isDynamicError: false,
+      isForceDynamic: false,
+      isForceStatic: false,
+      isProduction: true,
+      ...collected,
+    };
+    expect(
+      resolveAppPageHtmlResponsePolicy({
+        ...base,
+        dynamicUsedDuringRender: false,
+        hasScriptNonce: false,
+      }),
+    ).toEqual({
+      cacheControl: "s-maxage=60, stale-while-revalidate=240",
+      cacheState: "MISS",
+      shouldWriteToCache: true,
+    });
+    expect(resolveAppPageRscResponsePolicy({ ...base, dynamicUsedDuringBuild: false })).toEqual({
+      cacheControl: "s-maxage=60, stale-while-revalidate=240",
+      cacheState: "MISS",
+    });
+
+    // Without a collected cacheLife the default stands.
+    expect(
+      applyAppPageRequestCacheLife({
+        expireSeconds: 31536000,
+        requestCacheLife: null,
+        revalidateSeconds: Infinity,
+      }),
+    ).toEqual({ expireSeconds: 31536000, revalidateSeconds: Infinity });
   });
 
   it("keeps STATIC only for RSC renders that can't turn dynamic while streaming", () => {

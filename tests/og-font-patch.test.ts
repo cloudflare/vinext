@@ -159,6 +159,76 @@ describe("vinext:og-font-patch plugin", () => {
     });
   });
 
+  // ── @vercel/og 1.x: yoga is a static `?module` import ──────
+  // 1.x dropped the yoga data URL: its edge entry imports both WASM files
+  // with `?module` and passes the compiled modules to satori and resvg.
+
+  describe("@vercel/og 1.x edge entry", () => {
+    const edgeEntry = [
+      `import yoga_wasm from "./yoga.wasm?module";`,
+      `import resvg_wasm from "./resvg.wasm?module";`,
+      ``,
+      `var initializedResvg = initWasm(resvg_wasm);`,
+      `var initializeSatori = Ad(yoga_wasm);`,
+    ].join("\n");
+
+    function transformWith(plugin: Plugin): string {
+      const transform = unwrapHook(plugin.transform);
+      const result = transform.call(plugin, edgeEntry, path.posix.join(fakeOgDistDir, "index.edge.js"));
+      if (!result) throw new Error("Expected transform to produce output, got null");
+      return result.code;
+    }
+
+    it("compiles yoga.wasm from disk when the server is not a Worker", () => {
+      // An Edge-runtime route of a Node server resolves @vercel/og to this
+      // entry too, and nothing there loads `?module` (UNLOADABLE_DEPENDENCY).
+      const code = transformWith(createOgFontPatchPlugin());
+
+      expect(code).not.toMatch(/^import\s+\w+\s+from\s+["'][^"']*\.wasm[^"']*["']\s*;?$/gm);
+      expect(code).not.toContain("yoga.wasm?module");
+      expect(code).toContain('new URL("./yoga.wasm", import.meta.url)');
+      expect(code).toContain("new WebAssembly.Module(");
+      expect(code).toContain("Ad(yoga_wasm)");
+    });
+
+    it("keeps the yoga `?module` import for a Worker build", async () => {
+      const projectDir = path.join(tmpDir, "worker-project");
+      await fsp.mkdir(path.join(projectDir, "pages"), { recursive: true });
+      await fsp.writeFile(
+        path.join(projectDir, "pages", "index.tsx"),
+        `export default function Home() { return <h1>Home</h1>; }`,
+      );
+      await fsp.symlink(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(projectDir, "node_modules"),
+        "junction",
+      );
+      const plugins = vinext() as Plugin[];
+      const configPlugin = plugins.find(
+        (p) => p.name === "vinext:config" && typeof p.config === "function",
+      );
+      if (!configPlugin) throw new Error("vinext:config plugin not found");
+      await unwrapHook(configPlugin.config).call(
+        configPlugin,
+        {
+          root: projectDir,
+          build: {},
+          plugins: [{ name: "vite-plugin-cloudflare" }],
+          optimizeDeps: {},
+        },
+        { command: "build" },
+      );
+      const fontPatch = plugins.find((p) => p.name === "vinext:og-font-patch");
+      if (!fontPatch) throw new Error("vinext:og-font-patch plugin not found");
+
+      const code = transformWith(fontPatch);
+
+      // workerd resolves `?module` natively; the Cloudflare plugin handles it.
+      expect(code).toContain('import yoga_wasm from "./yoga.wasm?module";');
+      expect(code).not.toContain('new URL("./yoga.wasm", import.meta.url)');
+    }, 15000);
+  });
+
   // ── Side effect: writes yoga.wasm to disk ──────────────────
   // Separate describe because it needs its own directory to avoid
   // conflicting with the shared transform above.

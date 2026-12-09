@@ -12631,6 +12631,27 @@ export const loadServerActionClient = ${
             result = result.replace(resvgMatch[0], resvgLoader);
           }
 
+          // ── Yoga WASM in @vercel/og 1.x: static `?module` import ────────────────────
+          // 1.x no longer embeds yoga as a data URL; the edge entry imports
+          // `./yoga.wasm?module` and hands the compiled module to satori's init.
+          // A Worker keeps that import (the Cloudflare plugin resolves it). An
+          // Edge-runtime route of a Node server also gets the edge entry, and
+          // there nothing loads `?module`: compile the same file from disk, as
+          // the Node entry reads its WASM. vinext:og-assets points this
+          // `new URL("./yoga.wasm", ...)` at the copy beside the server output.
+          const YOGA_STATIC_IMPORT_RE =
+            /import\s+yoga_wasm\s+from\s+["']\.\/yoga\.wasm\?module["']\s*;?/;
+          const yogaImportMatch = hasCloudflarePlugin ? null : YOGA_STATIC_IMPORT_RE.exec(result);
+          if (yogaImportMatch) {
+            result = result.replace(
+              yogaImportMatch[0],
+              [
+                `import { readFileSync as __vi_yoga_readFileSync } from "node:fs";`,
+                `var yoga_wasm = new WebAssembly.Module(__vi_yoga_readFileSync(new URL("./yoga.wasm", import.meta.url)));`,
+              ].join("\n"),
+            );
+          }
+
           if (result === code) return null;
           return { code: result, map: null };
         },

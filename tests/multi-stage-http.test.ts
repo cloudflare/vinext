@@ -356,9 +356,15 @@ describe("generic HTTP multi-stage transport", () => {
     expect(first.status, firstBody).toBe(200);
     expect(first.headers.get("x-http-stage-cache")).toBe("MISS");
     expect(first.headers.get("x-http-stage-visitor")).toBe("visitor-a");
+    // The page's lifetime is its token's `cacheLife({ revalidate: 60 })`, not
+    // the one-year static default: Next.js sends getCacheControlHeader of the
+    // render's collected cacheControl (server/lib/cache-control.ts, v16.4.6).
+    const firstPolicy = first.headers.get("cdn-cache-control");
+    expect(firstPolicy).toMatch(/^s-maxage=60(?:,|$)/);
     expect(second.status, secondBody).toBe(200);
     expect(second.headers.get("x-http-stage-cache")).toBe("HIT");
     expect(second.headers.get("x-http-stage-visitor")).toBe("visitor-b");
+    expect(second.headers.get("cdn-cache-control")).toBe(firstPolicy);
     expect(renderToken(secondBody)).toBe(renderToken(firstBody));
   });
 

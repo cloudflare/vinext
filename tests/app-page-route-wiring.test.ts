@@ -41,6 +41,7 @@ import {
   buildAppPageElements,
   createAppPageLayoutEntries,
   createInterceptLayoutSlotProps,
+  getAppPageSlotFallbackComponent,
   probeAppPageLayout,
   resolveAppPageChildSegments,
   resolveAppPageLoadingModuleAtOrAbove,
@@ -54,6 +55,7 @@ import {
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
+import { consumeUnreadSlotFallbackError } from "../packages/vinext/src/server/prerender-render-error.js";
 import {
   createMountedSlotToken,
   normalizeMountedSlotsHeader,
@@ -152,7 +154,7 @@ function containsElementType(node: unknown, type: unknown): boolean {
   }
 
   return (
-    node.type === type ||
+    getAppPageSlotFallbackComponent(node.type) === type ||
     containsElementType(node.props.children, type) ||
     containsElementType(node.props.fallback, type)
   );
@@ -4203,7 +4205,7 @@ describe("app page route wiring helpers", () => {
       });
     const fallbackType = (boundary: React.ReactElement<Record<string, unknown>> | null) => {
       const fallback = boundary?.props.fallback;
-      return isValidElement(fallback) ? fallback.type : null;
+      return isValidElement(fallback) ? getAppPageSlotFallbackComponent(fallback.type) : null;
     };
 
     // Each boundary sits inside its own segment's layout, so the slot root's
@@ -4340,6 +4342,85 @@ describe("app page route wiring helpers", () => {
       findElementByTypeName(interceptErrorForbidden?.props.children, "MetadataOutletProbe"),
     ).not.toBeNull();
   });
+
+  // The RSC render builds a slot's forbidden and unauthorized files as their
+  // boundaries' fallbacks before the slot calls the signal, which Next.js
+  // never does for a slot. A request API error such a file throws there, as
+  // headers() on a `dynamic = "error"` route does, is noted as unread, so the
+  // render counts it only if the document shows the fallback.
+  it.each(["forbidden", "unauthorized"] as const)(
+    "notes what a slot's %s file throws while the RSC render builds its fallback as unread",
+    async (kind) => {
+      const accessError = new Error('headers() on a `dynamic = "error"` route');
+      async function SlotAccessFile(): Promise<ReactNode> {
+        throw accessError;
+      }
+      const elements = buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(value) {
+          return Promise.resolve(value);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [null],
+          layoutTreePositions: [],
+          layouts: [],
+          loading: null,
+          notFound: null,
+          notFounds: [null],
+          routeSegments: [],
+          slots: {
+            modal: {
+              default: null,
+              error: null,
+              layout: null,
+              layoutIndex: -1,
+              loading: null,
+              name: "modal",
+              page: { default: SlotPage },
+              routeSegments: [],
+            },
+          },
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/",
+        rootNotFoundModule: null,
+        slotOverrides: {
+          modal: {
+            branchSegments: ["(.)photo", "[id]"],
+            layoutModules: [],
+            layoutSegments: [],
+            pageModule: { default: SlotPage },
+            params: { id: "1" },
+            ...(kind === "forbidden"
+              ? { forbiddenModules: [{ default: SlotAccessFile }], forbiddenTreePositions: [2] }
+              : {
+                  unauthorizedModules: [{ default: SlotAccessFile }],
+                  unauthorizedTreePositions: [2],
+                }),
+          },
+        },
+      });
+      const boundary = findElementByTypeName(
+        elements[AppElementsWire.encodeSlotId("modal", "/")],
+        kind === "forbidden" ? "ForbiddenBoundary" : "UnauthorizedBoundary",
+      );
+      const fallback = boundary?.props.fallback;
+      if (!isValidElement(fallback)) throw new Error(`Expected the slot's ${kind} fallback`);
+      expect(getAppPageSlotFallbackComponent(fallback.type)).toBe(SlotAccessFile);
+
+      // Nothing is noted until the RSC render builds the fallback.
+      expect(consumeUnreadSlotFallbackError(accessError)).toBe(false);
+      const rendered = (fallback.type as () => unknown)();
+      await expect(rendered).rejects.toBe(accessError);
+      // One note answers the RSC render's one report of the throw, so the
+      // same error reported again, as the page's own access, still counts.
+      expect(consumeUnreadSlotFallbackError(accessError)).toBe(true);
+      expect(consumeUnreadSlotFallbackError(accessError)).toBe(false);
+    },
+  );
 
   it("renders a slot's metadata outlet beside its default.tsx when no slot page matches", () => {
     // Next.js renders a MetadataOutlet in a `__DEFAULT__` segment as in a page

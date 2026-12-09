@@ -96,8 +96,31 @@ function parseRouteModuleWithLang(code: string, lang: "ts" | "tsx"): Program | n
   }
 }
 
+// Parsed route modules by source text. One route file is read by several
+// helpers in a row (each segment-config export, the runtime export, the
+// static-eligibility checks), and each used to parse it again; keyed by the
+// text, an edited file parses anew. The programs are only read, never
+// mutated, so callers can share one. Bounded so a long dev session over a
+// large app doesn't keep every version of every file alive.
+const PARSED_ROUTE_MODULE_LIMIT = 512;
+const parsedRouteModules = new Map<string, Program | null>();
+
 function parseRouteModule(code: string): Program | null {
-  return parseRouteModuleWithLang(code, "tsx") ?? parseRouteModuleWithLang(code, "ts");
+  // A stored `null` (unparseable text) reads back as null, not undefined.
+  const cached = parsedRouteModules.get(code);
+  if (cached !== undefined) {
+    // Map iteration order is insertion order: re-inserting keeps the most
+    // recently used text last, so eviction drops the least recently used.
+    parsedRouteModules.delete(code);
+    parsedRouteModules.set(code, cached);
+    return cached;
+  }
+  const program = parseRouteModuleWithLang(code, "tsx") ?? parseRouteModuleWithLang(code, "ts");
+  parsedRouteModules.set(code, program);
+  if (parsedRouteModules.size > PARSED_ROUTE_MODULE_LIMIT) {
+    parsedRouteModules.delete(parsedRouteModules.keys().next().value!);
+  }
+  return program;
 }
 
 function moduleExportNameValue(name: ModuleExportName): string | null {

@@ -7053,10 +7053,10 @@ describe("createAppRscHandler", () => {
         return new Request(`https://example.test${url}`, { headers });
       }
 
-      const rejected = await handler(await treeRequest("/products/rejected"), null);
+      const rejected = await handler(await treeRequest("/docs/products/rejected"), null);
       expect(rejected.status).toBe(404);
 
-      const allowed = await handler(await treeRequest("/products/allowed"), null);
+      const allowed = await handler(await treeRequest("/docs/products/allowed"), null);
       expect(allowed.status).toBe(200);
       const body = await allowed.text();
       expect(body).toContain('"tree"');
@@ -7083,7 +7083,7 @@ describe("createAppRscHandler", () => {
         const headers = createRscRequestHeaders();
         headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
         headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_tree");
-        const url = await createRscRequestUrl("/products/allowed", headers);
+        const url = await createRscRequestUrl("/docs/products/allowed", headers);
 
         const tree = await handler(new Request(`https://example.test${url}`, { headers }), null);
 
@@ -7304,7 +7304,10 @@ describe("createAppRscHandler", () => {
         matchRoute: matchOverlap,
       });
 
-      const response = await handler(new Request("https://example.test/overlap/unlisted"), null);
+      const response = await handler(
+        new Request("https://example.test/docs/overlap/unlisted"),
+        null,
+      );
 
       expect(await response.text()).toBe("catch-all unlisted");
       expect(dispatchMatchedPage).toHaveBeenCalledTimes(2);

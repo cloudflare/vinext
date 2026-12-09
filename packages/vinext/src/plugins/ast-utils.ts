@@ -124,6 +124,21 @@ export function parseModuleRecord(code: string, lang: ParserOptions["lang"]): Mo
 }
 
 /**
+ * Parse `code` as {@link parseProgram} does, or return `null` on syntax
+ * errors, handing back the module record at once and the ESTree program only
+ * when `program` is read: oxc deserializes the JS AST lazily, on first read
+ * (oxc-parser src-js/wrap.js), and that deserialization is most of a parse's
+ * cost. For a caller that needs the program only for some modules.
+ */
+export function parseModuleLazily(
+  code: string,
+  options?: ParserOptions,
+): { readonly module: ModuleRecord; readonly program: ESTree.Program } | null {
+  const result = parseSync(PARSE_FILENAME, code, { ...PROGRAM_PARSER_DEFAULTS, ...options });
+  return result.errors.length > 0 ? null : result;
+}
+
+/**
  * One whitespace character or comment. Each alternative can only match one
  * way (a block comment stops at the first `*\/`, a line comment runs to the
  * line end), so repeating it cannot backtrack exponentially.

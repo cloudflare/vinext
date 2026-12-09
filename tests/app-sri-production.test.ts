@@ -68,6 +68,13 @@ describe.each([
     readClientEntryManifest(path.join(fixtureDir, "dist", "client"));
 
   /**
+   * The served pathname of a file the client entry manifest names. Its paths
+   * are relative to the client output directory, which already holds the
+   * basePath (`base/_next/static/...`), so they map to URLs as they are.
+   */
+  const servedPath = (file: string) => `/${file}`;
+
+  /**
    * The chunks the Flight runtime loads for client references. As in Next.js,
    * which can't pass integrity through Flight, these carry no hash.
    */
@@ -75,7 +82,7 @@ describe.each([
     const urls = new Set<string>();
     for (const module of readBuiltClientEntryManifest()?.appClientReferenceChunks?.modules ?? []) {
       for (const file of [module.file, ...module.imports, module.host?.file]) {
-        if (file) urls.add(`${basePath}/${file}`);
+        if (file) urls.add(servedPath(file));
       }
     }
     return urls;
@@ -128,7 +135,7 @@ describe.each([
       expect(hashed.size).toBeGreaterThanOrEqual(2);
       const routeManifest = readBuiltClientEntryManifest()?.appRouteManifest;
       expect(routeManifest).toBeDefined();
-      expect(hashed).toContain(`${basePath}/${routeManifest}`);
+      expect(hashed).toContain(servedPath(routeManifest!));
     });
   }
 

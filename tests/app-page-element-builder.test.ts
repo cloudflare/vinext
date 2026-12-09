@@ -11,10 +11,11 @@ import {
   AppElementsWire,
   type AppElements,
 } from "../packages/vinext/src/server/app-elements.js";
-import type {
-  AppPageErrorModule,
-  AppPageModule,
-  AppPageRouteHead,
+import {
+  getAppPageSlotFallbackComponent,
+  type AppPageErrorModule,
+  type AppPageModule,
+  type AppPageRouteHead,
 } from "../packages/vinext/src/server/app-page-route-wiring.js";
 import {
   resolveAppPageRouteHeadRef,
@@ -1307,7 +1308,9 @@ describe("buildPageElements", () => {
       const boundary = findElementOfType(pageEntry, NotFoundBoundary);
       const layout = findElementOfType(pageEntry, InterceptLayout);
       if (!boundary || !layout) throw new Error("Expected the boundary and the intercept layout");
-      expect((boundary.props.fallback as React.ReactElement).type).toBe(InterceptNotFound);
+      expect(
+        getAppPageSlotFallbackComponent((boundary.props.fallback as React.ReactElement).type),
+      ).toBe(InterceptNotFound);
       // The head's error outlet renders beside the intercepting page, so the
       // boundary also catches its generateMetadata() notFound(), and the
       // source route's boundaries don't see it.
@@ -1379,13 +1382,19 @@ describe("buildPageElements", () => {
     if (!layout) throw new Error("Expected the intercept layout");
     const unauthorized = findElementOfType(layout.props.children, UnauthorizedBoundary);
     if (!unauthorized) throw new Error("Expected the unauthorized boundary inside the layout");
-    expect((unauthorized.props.fallback as React.ReactElement).type).toBe(InterceptUnauthorized);
+    expect(
+      getAppPageSlotFallbackComponent((unauthorized.props.fallback as React.ReactElement).type),
+    ).toBe(InterceptUnauthorized);
     const forbidden = findElementOfType(unauthorized.props.children, ForbiddenBoundary);
     if (!forbidden) throw new Error("Expected the forbidden boundary inside unauthorized");
-    expect((forbidden.props.fallback as React.ReactElement).type).toBe(InterceptForbidden);
+    expect(
+      getAppPageSlotFallbackComponent((forbidden.props.fallback as React.ReactElement).type),
+    ).toBe(InterceptForbidden);
     const notFound = findElementOfType(forbidden.props.children, NotFoundBoundary);
     if (!notFound) throw new Error("Expected the not-found boundary inside forbidden");
-    expect((notFound.props.fallback as React.ReactElement).type).toBe(InterceptNotFound);
+    expect(
+      getAppPageSlotFallbackComponent((notFound.props.fallback as React.ReactElement).type),
+    ).toBe(InterceptNotFound);
   });
 
   // Next.js merges app/feed/(.)photo/opengraph-image.png with the (.)photo
@@ -5650,7 +5659,7 @@ describe("buildPageElements", () => {
         if (!React.isValidElement(node)) return;
         const props = node.props as Record<string, unknown>;
         if (React.isValidElement(props.fallback)) {
-          fallbackTypes.add(props.fallback.type);
+          fallbackTypes.add(getAppPageSlotFallbackComponent(props.fallback.type));
           if (props.fallback.type === HttpAccessFallbackSlot) {
             fallbackSlotIds.push((props.fallback.props as { id: string }).id);
           }
@@ -5761,7 +5770,9 @@ describe("buildPageElements", () => {
         const props = node.props as Record<string, unknown>;
         if (node.type === React.Suspense && React.isValidElement(props.fallback))
           loadingFallbacks++;
-        if (React.isValidElement(props.fallback)) fallbackTypes.add(props.fallback.type);
+        if (React.isValidElement(props.fallback)) {
+          fallbackTypes.add(getAppPageSlotFallbackComponent(props.fallback.type));
+        }
         for (const value of Object.values(props)) visit(value);
       };
       visit((elements as Record<string, unknown>)["route:/members/7"]);
@@ -5876,7 +5887,9 @@ describe("buildPageElements", () => {
         }
         if (!React.isValidElement(node)) return;
         const props = node.props as Record<string, unknown>;
-        if (React.isValidElement(props.fallback)) fallbackTypes.add(props.fallback.type);
+        if (React.isValidElement(props.fallback)) {
+          fallbackTypes.add(getAppPageSlotFallbackComponent(props.fallback.type));
+        }
         for (const value of Object.values(props)) visit(value);
       };
       const record = elements as Record<string, unknown>;

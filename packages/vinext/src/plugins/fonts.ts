@@ -67,6 +67,10 @@ import { getGoogleFontCss, type FontLoaderOptions } from "vinext/shims/font-goog
 import { getLocalFontCss, type LocalFontOptions } from "vinext/shims/font-local";
 import { fontOwnerKey } from "../build/font-owner-manifest.js";
 import {
+  FONT_PRELOAD_QUERY_PARAM,
+  restorePreloadedFontFiles,
+} from "../build/font-preload-files.js";
+import {
   canUseFontCssModule,
   fontCssOwnerFile,
   fontCssRegistration,
@@ -453,6 +457,18 @@ function propertyInsertion(
 function hasPropertyNamed(object: ObjectExpressionNode, name: string): boolean {
   return object.properties.some(
     (prop) => prop.type === "Property" && !prop.computed && getAstName(prop.key) === name,
+  );
+}
+
+/** Whether an options object opts out of preloading with `preload: false`. */
+function disablesPreload(object: ObjectExpressionNode): boolean {
+  return object.properties.some(
+    (prop) =>
+      prop.type === "Property" &&
+      !prop.computed &&
+      getAstName(prop.key) === "preload" &&
+      prop.value.type === "Literal" &&
+      prop.value.value === false,
   );
 }
 
@@ -1336,6 +1352,9 @@ export function createLocalFontsPlugin(
   // Extracted `@font-face` stylesheets, keyed by basename: the module id the
   // transform imports and the CSS it loads as.
   const extractedFontCss = new Map<string, { id: string; css: string }>();
+  // The `.p` font files (see build/font-preload-files.ts) the server builds
+  // emitted, which the client build, built after them, emits for serving.
+  const serverPreloadedFontFiles = new Map<string, string | Uint8Array>();
 
   function readFontMetrics(
     context: Rollup.TransformPluginContext,
@@ -1406,6 +1425,31 @@ export function createLocalFontsPlugin(
         const match = EXTRACTED_LOCAL_FONT_CSS_RE.exec(id);
         const entry = match && extractedFontCss.get(match[1]);
         return entry ? entry.css : null;
+      },
+    },
+
+    // After vinext:css-url-assets-restore, which unmarks the same url()s.
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        const isClient = this.environment?.name === "client";
+        const emitted = new Set<string>();
+        restorePreloadedFontFiles(bundle, (asset) => {
+          emitted.add(asset.fileName);
+          this.emitFile({ type: "asset", fileName: asset.fileName, source: asset.source });
+          if (!isClient) serverPreloadedFontFiles.set(asset.fileName, asset.source);
+        });
+        if (!isClient) return;
+        // A server component's font files are served from the client output,
+        // where @vitejs/plugin-rsc copies the RSC build's assets. It copies
+        // those of the bundle the RSC build's `generateBundle` saw, which a
+        // file emitted there isn't part of, so the client build emits the
+        // server builds' `.p` files itself.
+        for (const [fileName, source] of serverPreloadedFontFiles) {
+          if (emitted.has(fileName) || fileName in bundle) continue;
+          this.emitFile({ type: "asset", fileName, source });
+        }
+        serverPreloadedFontFiles.clear();
       },
     },
 
@@ -1492,8 +1536,26 @@ export function createLocalFontsPlugin(
         // the extracted stylesheet and the CSS module. Vite drops the query
         // from the built URL; dev serves files anyway.
         const noInlineQuery = this.environment?.config?.command === "build" ? "?no-inline" : "";
+        // Like next-font-loader, a build gives the files of a preloaded font
+        // their own `.p` file, so a `preload: false` font sharing their bytes
+        // keeps a file nothing preloads (see build/font-preload-files.ts).
+        // The marker is the query's first param after `no-inline`, which Vite
+        // drops from the built URL.
+        const preloadQuery = noInlineQuery && `${noInlineQuery}&${FONT_PRELOAD_QUERY_PARAM}`;
+        // The options objects (and the source objects inside them) of the
+        // calls with `preload: false`. The walk reaches an object before its
+        // properties.
+        const noPreloadRanges: [number, number][] = [];
+        const fileQueryAt = (position: number) =>
+          noPreloadRanges.some(([start, end]) => position >= start && position < end)
+            ? noInlineQuery
+            : preloadQuery;
 
         walkAst(program, (node) => {
+          if (node.type === "ObjectExpression") {
+            if (disablesPreload(node)) noPreloadRanges.push([node.start, node.end]);
+            return;
+          }
           // `path: "./font.woff2"` / `src: "./font.woff2"` — anywhere in the
           // module, so options declared in a variable and passed to
           // localFont() are covered too. Only real properties count: a path in
@@ -1508,7 +1570,9 @@ export function createLocalFontsPlugin(
             // Import the font file — Vite resolves it as a static asset and
             // returns the correct URL for both dev and prod.
             const varName = `__vinext_local_font_${fontImportCounter++}`;
-            imports.push(`import ${varName} from ${JSON.stringify(fontPath + noInlineQuery)};`);
+            imports.push(
+              `import ${varName} from ${JSON.stringify(fontPath + fileQueryAt(node.start))};`,
+            );
             // Replace: path: "./font.woff2" -> path: __vinext_local_font_0
             s.overwrite(node.value.start, node.value.end, varName);
             hasChanges = true;
@@ -1525,6 +1589,9 @@ export function createLocalFontsPlugin(
           if (!options || hasPropertyNamed(options, "_vinext")) return;
 
           const bindingName = node.id.name;
+          // The query of the call's font files in its stylesheets, matching
+          // their imports (the walk reaches `options` only after this).
+          const fileQuery = disablesPreload(options) ? noInlineQuery : preloadQuery;
           // The exact source text of the options object, for the static
           // readers below (`parseStaticObjectLiteral`).
           const optionsStr = code.slice(options.start, options.end);
@@ -1589,7 +1656,7 @@ export function createLocalFontsPlugin(
                     },
                   },
                 }),
-                noInlineQuery,
+                fileQuery,
               ),
             );
             cssModuleOwnerKey = ownerKey;
@@ -1599,7 +1666,7 @@ export function createLocalFontsPlugin(
             const cssId = path.join(path.dirname(stripViteModuleQuery(id)), basename);
             extractedFontCss.set(basename, {
               id: cssId,
-              css: withLocalFontUrlQuery(extractedCSS, noInlineQuery),
+              css: withLocalFontUrlQuery(extractedCSS, fileQuery),
             });
             // Imported by URL rather than for its side effect: the shim
             // links it from the document head like the Google font

@@ -690,8 +690,7 @@ function _getOrCreateDecoratedRequestApiPromise<T extends object>(
 }
 
 function _decorateRejectedRequestApiPromise<T extends object>(error: unknown): Promise<T> & T {
-  const normalizedError = error instanceof Error ? error : new Error(String(error));
-  const promise = Promise.reject(normalizedError) as Promise<T>;
+  const normalizedError = error instanceof Error ? error : new Error(String(error));  const promise = Promise.reject(normalizedError) as Promise<T>;
   // Mark the rejection as handled so legacy sync access does not trigger
   // spurious unhandled rejection noise before callers await/catch it.
   promise.catch(() => {});

@@ -1489,10 +1489,19 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   const basePathState = { basePath: options.basePath, hadBasePath };
   let cleanPathnameIsRequestPathname = true;
   const matchCleanPathname = (excludedRoutes?: ReadonlySet<TRoute>) => {
-    const match =
-      cleanPathnameIsRequestPathname && options.matchRequestRoute
-        ? options.matchRequestRoute(requestPathname, excludedRoutes)
-        : options.matchRoute(cleanPathname, excludedRoutes);
+    // The matchers take an exclusion only when routing resumed past a route;
+    // ordinary matching keeps their one-argument form.
+    const exclusion = excludedRoutes && excludedRoutes.size > 0 ? excludedRoutes : undefined;
+    let match: AppRscRouteMatch<TRoute> | null;
+    if (cleanPathnameIsRequestPathname && options.matchRequestRoute) {
+      match = exclusion
+        ? options.matchRequestRoute(requestPathname, exclusion)
+        : options.matchRequestRoute(requestPathname);
+    } else {
+      match = exclusion
+        ? options.matchRoute(cleanPathname, exclusion)
+        : options.matchRoute(cleanPathname);
+    }
     // Routing that resumes after a miss ends only because each resume
     // excludes one more route. A matcher that ignores the exclusion would
     // hand the rejected route back and resume forever, so an excluded route
@@ -4054,7 +4063,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       (!isInterceptionMatch || requestPathnameDiffersFromCachePath) &&
       options.matchRequestRoute
     ) {
-      const cachePathMatch = options.matchRoute(escapeDecodedPathnamePercents(cleanPathname));
+      // Only the request's own pathname is decoded. A rewrite destination
+      // keeps the request's raw captures, so it is matched as routing matched
+      // it; escaping its percents would read `%21` as a literal `%` and see a
+      // param mismatch that isn't there.
+      const cachePathMatch = options.matchRoute(
+        cleanPathnameIsRequestPathname
+          ? escapeDecodedPathnamePercents(cleanPathname)
+          : cleanPathname,
+      );
       if (
         (requestPathnameDiffersFromCachePath && rawRequestPathnameIsObservable) ||
         !cachePathMatch ||

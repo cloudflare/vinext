@@ -33,6 +33,43 @@ export function isPrerenderBuildFailingError(error: unknown): boolean {
   );
 }
 
+// Throws of a slot's not-found, forbidden or unauthorized file that the RSC
+// render reports before anything shows it, counted per error: a render's
+// request API errors are one object, so a throw elsewhere in the same render
+// must still count.
+const unreadSlotFallbackErrors = new WeakMap<object, number>();
+
+/**
+ * Notes that a slot's not-found, forbidden or unauthorized file threw while
+ * the RSC render built it ahead of time. vinext renders these files as their
+ * boundaries' fallbacks before the slot calls `notFound()`, `forbidden()` or
+ * `unauthorized()`; the layout that owns a slot in Next.js passes these
+ * elements only to its `children` parallel route, never to the slot. Such a
+ * throw fails a static render only if the document reads it, when the slot
+ * did call the signal.
+ *
+ * Ported from Next.js 16.4.6: packages/next/src/server/app-render/create-component-tree.tsx
+ * (notFoundComponent, forbiddenComponent and unauthorizedComponent, set only
+ * when `isChildrenRouteKey`)
+ */
+export function markUnreadSlotFallbackError(error: unknown): void {
+  if (typeof error !== "object" || error === null) return;
+  unreadSlotFallbackErrors.set(error, (unreadSlotFallbackErrors.get(error) ?? 0) + 1);
+}
+
+/**
+ * Whether this report of an error is a slot fallback file's throw that
+ * `markUnreadSlotFallbackError` noted. Each note answers one report.
+ */
+export function consumeUnreadSlotFallbackError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const count = unreadSlotFallbackErrors.get(error) ?? 0;
+  if (count === 0) return false;
+  if (count === 1) unreadSlotFallbackErrors.delete(error);
+  else unreadSlotFallbackErrors.set(error, count - 1);
+  return true;
+}
+
 /**
  * Marks a prerender response whose render reported a build-failing error, as
  * the not-found page's own render with `isNotFoundPage`.

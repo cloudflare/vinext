@@ -1364,3 +1364,60 @@ describe("vinext:font-owner plugin", () => {
     expect(applies({ config: { consumer: "server" } })).toBe(true);
   });
 });
+
+describe("vinext:local-fonts preloaded font files", () => {
+  // Next.js emits a preloaded font's file as `[hash].p.[ext]` and a
+  // `preload: false` font's as `[hash].[ext]`, and preloads only `.p` files,
+  // so two declarations sharing one file's bytes get two files:
+  // packages/next/src/build/webpack/loaders/next-font-loader/index.ts
+  // packages/next/src/build/webpack/plugins/next-font-manifest-plugin.ts
+  it("marks a preloaded font's files and not a preload: false font's in a build", () => {
+    const plugin = getLocalFontsPlugin();
+    const transform = unwrapHook(plugin.transform);
+    const load = unwrapHook(plugin.load);
+    const context = {
+      ...plugin,
+      environment: { name: "client", config: { command: "build", root: "/app" } },
+      warn() {},
+    };
+    const code = [
+      `import localFont from "next/font/local";`,
+      `const preloaded = localFont({ src: "./local.woff2" });`,
+      `const notPreloaded = localFont({ src: [{ path: "./local.woff2" }], preload: false });`,
+    ].join("\n");
+
+    const result = transform.call(context, code, "/app/fonts.ts");
+
+    expect(result.code).toContain(
+      `import __vinext_local_font_0 from "./local.woff2?no-inline&vinext_font_preload";`,
+    );
+    expect(result.code).toContain(`import __vinext_local_font_1 from "./local.woff2?no-inline";`);
+    // Each call's extracted stylesheet names its files as its imports do, so
+    // the preload and the @font-face url() name the same built file.
+    const stylesheets = [...result.code.matchAll(/from "([^"]+__vinext_local_font_[^"]+)\?url"/g)].map(
+      (match) => load.call(context, match[1]) as string,
+    );
+    expect(stylesheets).toHaveLength(2);
+    const preloadedCss = stylesheets.find((css) => css.includes("'preloaded'"));
+    const notPreloadedCss = stylesheets.find((css) => css.includes("'notPreloaded'"));
+    expect(preloadedCss).toContain("url('./local.woff2?no-inline&vinext_font_preload')");
+    expect(notPreloadedCss).toContain("url('./local.woff2?no-inline')");
+    expect(notPreloadedCss).not.toContain("vinext_font_preload");
+  });
+
+  it("leaves the font file imports unmarked in development", () => {
+    const plugin = getLocalFontsPlugin();
+    const transform = unwrapHook(plugin.transform);
+    const context = {
+      ...plugin,
+      environment: { name: "client", config: { command: "serve", root: "/app" } },
+      warn() {},
+    };
+    const result = transform.call(
+      context,
+      `import localFont from "next/font/local";\nconst font = localFont({ src: "./local.woff2" });`,
+      "/app/fonts.ts",
+    );
+    expect(result.code).toContain(`import __vinext_local_font_0 from "./local.woff2";`);
+  });
+});

@@ -107,7 +107,11 @@ function defineCanonicalPathnameTests(target: Target): void {
       for (const source of ["/members/photo.png", "/%6Dembers/photo.png", "/members/photo%2Epng"]) {
         expect((await get(source)).status).toBe(403);
         const response = await image(source);
-        expect({ source, status: response.status }).toEqual({ source, status: 400 });
+        // Next.js 16.4.6's fetchInternalImage rejects a non-2xx internal
+        // response with that status (packages/next/src/server/image-optimizer.ts:975-987,
+        // vercel/next.js#97957), so middleware's 403 reaches the optimizer's
+        // answer. Next.js 16.2 read the denial's body as an image and gave 400.
+        expect({ source, status: response.status }).toEqual({ source, status: 403 });
       }
     },
   );

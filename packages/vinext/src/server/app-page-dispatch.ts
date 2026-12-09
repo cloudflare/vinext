@@ -2142,9 +2142,24 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // cacheComponents fallback shells read.
   const hasStaticRevalidateDefault =
     options.isProduction && options.pprRuntime === undefined && isNextStaticEligible;
+  // Under Cache Components, a param an `unstable_paramMatching` "blocking"
+  // mode admits takes Next.js's BLOCKING_STATIC_RENDER: no fallback shell, a
+  // static render of the whole page, stored under its path like a generated
+  // one (build/templates/app-page-runtime.ts:1278-1291, v16.4.6;
+  // build/static-paths/param-matching.ts:206-207). So it takes the same
+  // `revalidate = false` default a generated path does, which a cacheLife can
+  // still lower. The admission is memoized per request; the rejection below
+  // reads the same result.
+  const isParamMatchingBlockingRender =
+    options.pprRuntime !== undefined &&
+    (await getAppPageParamMatchingAdmission(options))?.fallbackMode === "blocking";
   const currentRevalidateSeconds =
     options.revalidateSeconds ??
-    (hasStaticRevalidateDefault || options.hasAnyGenerateStaticParams ? Infinity : null);
+    (hasStaticRevalidateDefault ||
+    options.hasAnyGenerateStaticParams ||
+    isParamMatchingBlockingRender
+      ? Infinity
+      : null);
   if (isRouteCacheabilityProbe()) {
     // A route that isn't static or SSG is never stored, so its probe reports
     // the whole pattern dynamic, whichever of its paths discovery listed.
@@ -3001,8 +3016,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         undefined,
         undefined,
       );
-      options.clearRequestContext();
-      return applyIneligibleRouteCachePolicy(
+      options.clearRequestContext();      return applyIneligibleRouteCachePolicy(
         new Response("Internal Server Error", { status: 500 }),
         {
           isDraftMode,
@@ -3564,6 +3578,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     isSpeculativePrerender,
     // An RSC payload streams either way; only a document waits for SSR.
     renderWholeDocument: options.renderWholeDocument === true && !options.isRscRequest,
+    // A Cache Components page whose lifetime is only the static-generation
+    // default above sends the one its render's cacheLife gives, as Next.js
+    // does (see the option). A request resuming a stored shell streams its
+    // holes instead.
+    resolvesCacheLifeBeforeHeaders:
+      options.pprRuntime !== undefined &&
+      pprShellResume === undefined &&
+      (options.revalidateSeconds ?? null) === null &&
+      currentRevalidateSeconds === Infinity,
     isProduction: options.isProduction,
     isRscRequest: options.isRscRequest,
     traceOperation,

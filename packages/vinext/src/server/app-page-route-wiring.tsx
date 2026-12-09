@@ -80,6 +80,7 @@ import {
 } from "./app-page-execution.js";
 import { createAppPageLayoutGate, registerAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { keepsMountedSlot, type MountedSlots } from "./app-mounted-slots-header.js";
+import { markUnreadSlotFallbackError } from "./prerender-render-error.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { probeReactServerSubtree } from "./app-page-probe.js";
 import {
@@ -503,6 +504,41 @@ function createRouteLayoutElement(
     invokeAppComponentMappingErrors(LayoutComponent, props, mapError, onSettled);
   RouteLayoutInvoker.displayName = LayoutComponent.displayName ?? LayoutComponent.name;
   return <RouteLayoutInvoker />;
+}
+
+// One invoker per fallback file, so a file's fallback keeps one element type.
+const slotFallbackInvokers = new WeakMap<AppPageComponent, ComponentType>();
+const slotFallbackComponents = new WeakMap<ComponentType, AppPageComponent>();
+
+/**
+ * A slot's not-found, forbidden or unauthorized file as its boundary's
+ * fallback. The RSC render builds it before the slot calls the signal, so what
+ * it throws is noted as unread: it fails a static render only once the
+ * document shows the fallback.
+ */
+function createSlotFallbackElement(FallbackComponent: AppPageComponent): ReactNode {
+  if (isReactOwnedAppComponent(FallbackComponent)) return <FallbackComponent />;
+  let SlotFallbackInvoker = slotFallbackInvokers.get(FallbackComponent);
+  if (!SlotFallbackInvoker) {
+    const invoker = () =>
+      invokeAppComponentMappingErrors(FallbackComponent, {}, (error) => {
+        markUnreadSlotFallbackError(error);
+        return error;
+      });
+    invoker.displayName = FallbackComponent.displayName ?? FallbackComponent.name;
+    slotFallbackInvokers.set(FallbackComponent, invoker);
+    slotFallbackComponents.set(invoker, FallbackComponent);
+    SlotFallbackInvoker = invoker;
+  }
+  return <SlotFallbackInvoker />;
+}
+
+/**
+ * The file a slot fallback element renders: its own type, or the file behind
+ * the invoker `createSlotFallbackElement` built for it.
+ */
+export function getAppPageSlotFallbackComponent(type: unknown): unknown {
+  return (typeof type === "function" && slotFallbackComponents.get(type as ComponentType)) || type;
 }
 
 /**
@@ -2444,7 +2480,7 @@ export function buildAppPageElements<
         slotElement = (
           <NotFoundBoundary
             resetKey={resolveAppPageTemplateStateKey(branchSegments, treePosition, slotParams)}
-            fallback={<SlotNotFoundComponent />}
+            fallback={createSlotFallbackElement(SlotNotFoundComponent)}
             caughtId={`${slotId}:${treePosition}`}
           >
             {slotElement}
@@ -2458,7 +2494,7 @@ export function buildAppPageElements<
         slotElement = (
           <Boundary
             resetKey={resolveAppPageTemplateStateKey(branchSegments, treePosition, slotParams)}
-            fallback={<AccessComponent />}
+            fallback={createSlotFallbackElement(AccessComponent)}
           >
             {slotElement}
           </Boundary>

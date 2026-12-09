@@ -283,6 +283,22 @@ export function collectRuntimeRoots(project: EdgeRuntimeProject): {
 
 type ResolveSpecifier = (specifier: string, importer: string) => Promise<string | undefined>;
 
+// The import specifiers of each project file, by the text they were read
+// from. The node, Edge and middleware walks share most files, and a refresh
+// after a file event walks the whole graph again, so without it every file was
+// parsed up to three times per walk and again on each refresh. Keyed by the
+// full text, an edited file is parsed again; comparing the text costs far
+// less than parsing it.
+const importSpecifiersByFile = new Map<string, { code: string; specifiers: readonly string[] }>();
+
+function cachedImportSpecifiers(code: string, file: string): readonly string[] {
+  const cached = importSpecifiersByFile.get(file);
+  if (cached && cached.code === code) return cached.specifiers;
+  const specifiers = importSpecifiers(code, file);
+  importSpecifiersByFile.set(file, { code, specifiers });
+  return specifiers;
+}
+
 /** The import specifiers of a source file: static, re-exported and literal dynamic. */
 function importSpecifiers(code: string, file: string): string[] {
   const lang = scriptParserLanguage(file);
@@ -303,6 +319,24 @@ function importSpecifiers(code: string, file: string): string[] {
   return [...specifiers];
 }
 
+/**
+ * `resolve` answering each (specifier, importer) pair once: the three walks of
+ * one collection share most imports, and the project's files don't change
+ * resolution within one collection. A rejected resolution stays rejected.
+ */
+function memoizeResolve(resolve: ResolveSpecifier): ResolveSpecifier {
+  const resolved = new Map<string, Promise<string | undefined>>();
+  return (specifier, importer) => {
+    const key = `${importer}\0${specifier}`;
+    let pending = resolved.get(key);
+    if (!pending) {
+      pending = resolve(specifier, importer);
+      resolved.set(key, pending);
+    }
+    return pending;
+  };
+}
+
 /** Every project source file (outside node_modules) the roots import, roots included. */
 async function reachableProjectFiles(
   roots: readonly string[],
@@ -316,7 +350,7 @@ async function reachableProjectFiles(
     seen.add(file);
     const code = readFile(file);
     if (code === null) continue;
-    for (const specifier of importSpecifiers(code, file)) {
+    for (const specifier of cachedImportSpecifiers(code, file)) {
       let resolved: string | undefined;
       try {
         resolved = await resolve(specifier, file);
@@ -345,6 +379,7 @@ export async function collectEdgeOnlyFiles(
   const roots = collectRuntimeRoots(project);
   const result = new Map<string, boolean>();
   if (roots.edge.length === 0 && !roots.middleware) return result;
+  resolve = memoizeResolve(resolve);
   const node = await reachableProjectFiles(roots.node, resolve);
   const routes = await reachableProjectFiles(roots.edge, resolve);
   const middleware = roots.middleware
