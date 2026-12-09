@@ -78,6 +78,7 @@ import {
   hasMiddlewareRequestHeaderOverrides,
 } from "../utils/middleware-request-headers.js";
 import { isPossibleAppRouteActionRequest } from "./app-action-request.js";
+import { isPrivateAppRoute } from "./app-route-handler-runtime.js";
 import type { AppMiddlewareContext, ApplyAppMiddlewareResult } from "./app-middleware.js";
 import { mergeMiddlewareResponseHeaders } from "./app-page-response.js";
 import {
@@ -1623,6 +1624,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
                 // Next.js lets an explicit next.config public policy cache a
                 // force-dynamic route, so only bypass when no such policy matched.
                 (props.forceDynamic === true && responseStagePolicy === null))) ||
+            // A Route Handler whose last response read the request and set
+            // no CDN policy of its own: no shared cache could keep this one
+            // either, so a shared lookup could only miss.
+            (props.kind === "app-route-handler" &&
+              responseStagePolicy === null &&
+              isPrivateAppRoute(props.routePattern)) ||
             // An interception context never selects a metadata or not-found
             // render, but its raw value stays in the stage's request headers
             // and RSC URL hash, so it would only split their shared entries.
