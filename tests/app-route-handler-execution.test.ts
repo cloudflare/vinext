@@ -16,6 +16,7 @@ import { isKnownDynamicAppRoute } from "../packages/vinext/src/server/app-route-
 import {
   isKnownSharedUncacheableAppRoute,
   recordAppRouteSharedCacheability,
+  SHARED_UNCACHEABLE_TTL_MS,
 } from "../packages/vinext/src/server/app-route-handler-shared-cacheability.js";
 import {
   executeAppRouteHandler,
@@ -1935,6 +1936,8 @@ describe("app route handler shared cacheability record", () => {
     routePattern: string;
     /** The key the response stage passes; `null` for none, as for a regeneration. */
     sharedCacheabilityKey?: string | null;
+    /** Whether the dispatch's shared lookup missed (default) or it was bypassed. */
+    lookedUp?: boolean;
     sharedStageBypassedByRecord?: boolean;
     status?: number;
     special?: "notFound" | "permanentRedirect";
@@ -1991,13 +1994,21 @@ describe("app route handler shared cacheability record", () => {
       setHeadersAccessPhase() {
         return "render";
       },
-      sharedStageBypassedByRecord: options.sharedStageBypassedByRecord,
-      sharedCacheabilityKey:
+      sharedCacheability:
         options.sharedCacheabilityKey === null
           ? undefined
-          : (options.sharedCacheabilityKey ?? keyFor(options.method ?? "GET", pathname)),
+          : {
+              key: options.sharedCacheabilityKey ?? keyFor(options.method ?? "GET", pathname),
+              lookedUp: options.lookedUp ?? true,
+              bypassedByRecord: options.sharedStageBypassedByRecord === true,
+            },
     });
   }
+  const dispatchOf = (key: string, lookedUp = true) => ({
+    key,
+    lookedUp,
+    bypassedByRecord: false,
+  });
   // The response stage keys a dispatch by its shared identity; any string
   // stands in for it here.
   const keyFor = (method: string, pathname: string) => `${method} ${pathname}`;
@@ -2056,17 +2067,17 @@ describe("app route handler shared cacheability record", () => {
       const routePattern = `/api/shared-record/${name.replaceAll(" ", "-")}`;
       await execute({ cacheControl, dynamic, readsRequest, routePattern });
       expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
-      // A bypassed request records what a shared one would have.
-      recordAppRouteSharedCacheability(keyFor("GET", routePattern), !sharedUncacheable);
+      // A bypassed execution of the same answer leaves the record as it was.
       await execute({
         bypassSharedCache: true,
         cacheControl,
         dynamic,
+        lookedUp: false,
         readsRequest,
         routePattern,
       });
       expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
-      recordAppRouteSharedCacheability(keyFor("GET", routePattern), true);
+      recordAppRouteSharedCacheability(dispatchOf(keyFor("GET", routePattern)), true);
     },
   );
 
@@ -2159,15 +2170,48 @@ describe("app route handler shared cacheability record", () => {
     expect(response.headers.get("cache-control")).toBe("public, max-age=60");
   });
 
+  it("marks a dispatch only from an execution whose shared lookup missed", async () => {
+    // A bypassed execution saw nothing of the shared store, which another
+    // isolate may have filled, so it can't say the store holds no entry.
+    const routePattern = "/api/shared-record/bypassed-only";
+    await execute({ lookedUp: false, readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+    await execute({
+      lookedUp: false,
+      readsRequest: true,
+      routePattern,
+      special: "permanentRedirect",
+    });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+    // Clearing only costs a lookup, so a bypassed execution may clear a mark.
+    await execute({ readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
+    await execute({ lookedUp: false, readsRequest: false, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(false);
+  });
+
+  it("forgets a mark once it expires, so a lookup checks the shared store again", () => {
+    vi.useFakeTimers();
+    try {
+      recordAppRouteSharedCacheability(dispatchOf("expiring"), false);
+      vi.advanceTimersByTime(SHARED_UNCACHEABLE_TTL_MS - 1);
+      expect(isKnownSharedUncacheableAppRoute("expiring")).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(isKnownSharedUncacheableAppRoute("expiring")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("forgets the oldest request once the record is full", () => {
-    recordAppRouteSharedCacheability("oldest", false);
+    recordAppRouteSharedCacheability(dispatchOf("oldest"), false);
     for (let i = 0; i < 1000; i++) {
-      recordAppRouteSharedCacheability(`bulk/${i}`, false);
+      recordAppRouteSharedCacheability(dispatchOf(`bulk/${i}`), false);
     }
     expect(isKnownSharedUncacheableAppRoute("oldest")).toBe(false);
     expect(isKnownSharedUncacheableAppRoute("bulk/999")).toBe(true);
     for (let i = 0; i < 1000; i++) {
-      recordAppRouteSharedCacheability(`bulk/${i}`, true);
+      recordAppRouteSharedCacheability(dispatchOf(`bulk/${i}`), true);
     }
   });
 });

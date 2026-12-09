@@ -120,7 +120,10 @@ import type { RouteHandlerRuntime } from "./config-headers.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
 import { normalizeRscRequest } from "./app-rsc-request-normalization.js";
 import { isAppRouteHandlerRoute } from "./app-rsc-route-matching.js";
-import { isKnownSharedUncacheableAppRoute } from "./app-route-handler-shared-cacheability.js";
+import {
+  isKnownSharedUncacheableAppRoute,
+  type AppRouteSharedCacheabilityDispatch,
+} from "./app-route-handler-shared-cacheability.js";
 import {
   resolveAppPageNavigationParams,
   type AppPageNavigationParamSlot,
@@ -670,15 +673,10 @@ type DispatchMatchedRouteHandlerOptions<TRoute> = {
   cleanPathname: string;
   middlewareContext: AppRscMiddlewareContext;
   /**
-   * The dispatch's key in the Route Handler shared-cacheability record. Set
+   * The dispatch's place in the Route Handler shared-cacheability record. Set
    * only by the response stage, and never for a regeneration of a stored entry.
    */
-  sharedCacheabilityKey?: string;
-  /**
-   * The request stage sent this dispatch around the shared stage because of
-   * that record, so no admission runs for its response.
-   */
-  sharedStageBypassedByRecord?: boolean;
+  sharedCacheability?: AppRouteSharedCacheabilityDispatch;
   /**
    * `null` for non-dynamic routes. Mirrors Next.js' route handler context
    * shape: user code that does `params ? await params : null` resolves to

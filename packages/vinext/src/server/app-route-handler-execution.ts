@@ -46,7 +46,10 @@ import {
   createTrackedAppRouteRequest,
   markKnownDynamicAppRoute,
 } from "./app-route-handler-runtime.js";
-import { recordAppRouteSharedCacheability } from "./app-route-handler-shared-cacheability.js";
+import {
+  recordAppRouteSharedCacheability,
+  type AppRouteSharedCacheabilityDispatch,
+} from "./app-route-handler-shared-cacheability.js";
 import {
   getRouteCacheabilityCaptureOptions,
   getRouteCacheabilityDynamicReason,
@@ -235,20 +238,17 @@ type ExecuteAppRouteHandlerOptions = {
   buildPageCacheTags: (pathname: string, extraTags: string[]) => string[];
   bypassSharedCache?: boolean;
   /**
-   * The dispatch's key in the shared-cacheability record, set by the response
-   * stage. Absent outside a response stage and for a regeneration of a stored
-   * entry, which the store discards when it isn't cacheable and keeps serving
-   * the entry, so it must never send later requests around it.
+   * The dispatch's place in the shared-cacheability record, set by the
+   * response stage. Absent outside a response stage and for a regeneration of
+   * a stored entry, which the store discards when it isn't cacheable and keeps
+   * serving the entry, so it must never send later requests around it.
+   *
+   * When `bypassedByRecord` is set, no admission runs, so a response with no
+   * policy of its own takes the never-cache policy admission would give it,
+   * rather than leaving with none, which lets a client keep a 404 or 308
+   * heuristically.
    */
-  sharedCacheabilityKey?: string;
-  /**
-   * The request stage sent this dispatch around the shared stage because the
-   * record says no shared cache keeps it, so no admission runs. A response
-   * with no policy of its own then takes the never-cache policy admission
-   * would give it, rather than leaving with none, which lets a client keep a
-   * 404 or 308 heuristically.
-   */
-  sharedStageBypassedByRecord?: boolean;
+  sharedCacheability?: AppRouteSharedCacheabilityDispatch;
   clearRequestContext: () => void;
   cleanPathname: string;
   executionContext: ExecutionContextLike | null;
@@ -495,20 +495,20 @@ async function executeAppRouteHandlerImpl(
       markKnownDynamicAppRoute(options.routePattern);
     }
     if (
-      options.sharedCacheabilityKey !== undefined &&
+      options.sharedCacheability !== undefined &&
       (options.method === "GET" || options.method === "HEAD")
     ) {
       // Whether a shared response stage could have kept this response, for the
-      // request stage to skip a lookup that can only miss. Only vinext's own
+      // request stage to skip a lookup that would only miss. Only vinext's own
       // never-cache answer counts: a handler that read the request and set no
       // policy. A handler's own policy, even `private` or `no-store`, can
       // still be stored (its `Cache-Control` is the browser's, and a provider
       // header or the route's revalidate config may admit it), so it never
-      // marks the route. Neither input depends on `bypassSharedCache`, so a
-      // bypassed request records what a shared one would have, and a handler
-      // goes back to the shared stage after a response that allows it.
+      // marks the dispatch. Only an execution whose shared lookup missed marks
+      // it (see the record), and any response that allows a shared cache
+      // clears the mark.
       recordAppRouteSharedCacheability(
-        options.sharedCacheabilityKey,
+        options.sharedCacheability,
         handlerSetCachePolicy ||
           !(dynamicUsedInHandler || options.handler.dynamic === "force-dynamic"),
       );
@@ -657,7 +657,8 @@ async function executeAppRouteHandlerImpl(
     if (
       options.bypassSharedCache === true ||
       (responseMustStayPrivate && !preserveHandlerPolicy) ||
-      (options.sharedStageBypassedByRecord === true && !hasCdnResponsePolicy(finalized.headers))
+      (options.sharedCacheability?.bypassedByRecord === true &&
+        !hasCdnResponsePolicy(finalized.headers))
     ) {
       const headers = new Headers(finalized.headers);
       applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
@@ -707,13 +708,13 @@ async function executeAppRouteHandlerImpl(
       const specialResponseMustStayPrivate =
         dynamicUsedBeforeSpecialError || options.handler.dynamic === "force-dynamic";
       if (
-        options.sharedCacheabilityKey !== undefined &&
+        options.sharedCacheability !== undefined &&
         (options.method === "GET" || options.method === "HEAD")
       ) {
         // A special response sets no policy of its own, so it is recorded as
         // the normal path records a handler that set none.
         recordAppRouteSharedCacheability(
-          options.sharedCacheabilityKey,
+          options.sharedCacheability,
           !specialResponseMustStayPrivate,
         );
       }
@@ -751,7 +752,7 @@ async function executeAppRouteHandlerImpl(
       if (
         options.bypassSharedCache === true ||
         specialResponseMustStayPrivate ||
-        (options.sharedStageBypassedByRecord === true &&
+        (options.sharedCacheability?.bypassedByRecord === true &&
           !hasCdnResponsePolicy(specialResponse.headers))
       ) {
         const headers = new Headers(specialResponse.headers);

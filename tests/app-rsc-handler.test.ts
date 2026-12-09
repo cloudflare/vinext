@@ -3242,7 +3242,10 @@ describe("createAppRscHandler", () => {
     const first = await dispatch(`${privatePath}?view=a`);
     expect(first.cache).toBe("shared");
     try {
-      recordAppRouteSharedCacheability(first.key, false);
+      recordAppRouteSharedCacheability(
+        { key: first.key, lookedUp: true, bypassedByRecord: false },
+        false,
+      );
       expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("bypass");
       // The query-free identity keys every query of the path to one entry.
       expect((await dispatch(`${privatePath}?view=b`)).cache).toBe("bypass");
@@ -3275,10 +3278,16 @@ describe("createAppRscHandler", () => {
       expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
       // A later response a shared cache could keep sends it back.
       useIdentityAdapter("query-free");
-      recordAppRouteSharedCacheability(first.key, true);
+      recordAppRouteSharedCacheability(
+        { key: first.key, lookedUp: true, bypassedByRecord: false },
+        true,
+      );
       expect((await dispatch(`${privatePath}?view=a`)).cache).toBe("shared");
     } finally {
-      recordAppRouteSharedCacheability(first.key, true);
+      recordAppRouteSharedCacheability(
+        { key: first.key, lookedUp: true, bypassedByRecord: false },
+        true,
+      );
     }
   });
 

@@ -415,12 +415,16 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
             // Keyed by the dispatch as it reached this stage, which is how the
             // request stage keys its read. A regeneration of a stored entry
             // records nothing: the store keeps serving the entry when the
-            // replacement isn't cacheable.
-            sharedCacheabilityKey:
+            // replacement isn't cacheable. A handler runs on the shared stage
+            // only after its lookup missed.
+            sharedCacheability:
               stageOptions?.regeneratesStoredEntry === true
                 ? undefined
-                : sharedAppRouteCacheabilityKey(rawRequest, props),
-            sharedStageBypassedByRecord: props.knownSharedUncacheable === true,
+                : {
+                    key: sharedAppRouteCacheabilityKey(rawRequest, props),
+                    lookedUp: stageOptions?.cache === "shared",
+                    bypassedByRecord: props.knownSharedUncacheable === true,
+                  },
           });
         }
 

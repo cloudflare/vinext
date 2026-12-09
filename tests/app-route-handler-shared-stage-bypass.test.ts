@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { createAppRscHandler } from "../packages/vinext/src/server/app-rsc-combined-handler.js";
 import { dispatchAppRouteHandler } from "../packages/vinext/src/server/app-route-handler-dispatch.js";
 import { isKnownDynamicAppRoute } from "../packages/vinext/src/server/app-route-handler-runtime.js";
+import { SHARED_UNCACHEABLE_TTL_MS } from "../packages/vinext/src/server/app-route-handler-shared-cacheability.js";
 import type {
   AppWorkerResponseStageProps,
   DispatchAppWorkerResponseStage,
@@ -47,13 +48,11 @@ function createHandler(route: TestRoute) {
       request,
       route: matched,
       searchParams,
-      sharedCacheabilityKey,
-      sharedStageBypassedByRecord,
+      sharedCacheability,
     }) =>
       dispatchAppRouteHandler({
         bypassSharedCache: bypassInterceptionContextCache,
-        sharedCacheabilityKey,
-        sharedStageBypassedByRecord,
+        sharedCacheability,
         cleanPathname,
         clearRequestContext() {},
         draftModeSecret: "test-draft-secret",
@@ -122,8 +121,8 @@ describe("shared response stage for request-reading Route Handlers", () => {
     };
     const handler = createHandler(route);
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
-      (stageRequest: Request, props: AppWorkerResponseStageProps) =>
-        handler.handleResponseStage(stageRequest, null, props),
+      (stageRequest: Request, props: AppWorkerResponseStageProps, options) =>
+        handler.handleResponseStage(stageRequest, null, props, options),
     );
     const request = () =>
       new Request("https://example.test/api/inbox", { headers: { Cookie: "session=abc" } });
@@ -167,8 +166,8 @@ describe("shared response stage for request-reading Route Handlers", () => {
     };
     const handler = createHandler(route);
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
-      (stageRequest: Request, props: AppWorkerResponseStageProps) =>
-        handler.handleResponseStage(stageRequest, null, props),
+      (stageRequest: Request, props: AppWorkerResponseStageProps, options) =>
+        handler.handleResponseStage(stageRequest, null, props, options),
     );
     const request = () =>
       new Request("https://example.test/api/host-redirect", { headers: { "x-tenant": "acme" } });
@@ -205,14 +204,14 @@ describe("shared response stage for request-reading Route Handlers", () => {
     const handler = createHandler(route);
     let regenerate: (() => Promise<Response>) | undefined;
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
-      (stageRequest: Request, props: AppWorkerResponseStageProps) => {
+      (stageRequest: Request, props: AppWorkerResponseStageProps, options) => {
         // The store replays the stored dispatch, as its regenerate callback does.
         regenerate = () =>
           handler.handleResponseStage(stageRequest.clone(), null, props, {
             cache: "shared",
             regeneratesStoredEntry: true,
           });
-        return handler.handleResponseStage(stageRequest, null, props);
+        return handler.handleResponseStage(stageRequest, null, props, options);
       },
     );
     const request = () => new Request("https://example.test/api/regenerated");
@@ -247,8 +246,8 @@ describe("shared response stage for request-reading Route Handlers", () => {
     };
     const handler = createHandler(route);
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
-      (stageRequest: Request, props: AppWorkerResponseStageProps) =>
-        handler.handleResponseStage(stageRequest, null, props),
+      (stageRequest: Request, props: AppWorkerResponseStageProps, options) =>
+        handler.handleResponseStage(stageRequest, null, props, options),
     );
     const request = () => new Request("https://example.test/api/branching");
     const answerAfterDynamic = async (next: typeof answer) => {
@@ -280,5 +279,45 @@ describe("shared response stage for request-reading Route Handlers", () => {
     expect(dispatchResponseStage.mock.calls.at(-1)?.[1]).not.toHaveProperty(
       "knownSharedUncacheable",
     );
+  });
+  it("looks a marked dispatch up again once its mark expires", async () => {
+    const route: TestRoute = {
+      isDynamic: false,
+      page: null,
+      pattern: "/api/expiring",
+      routeHandler: {
+        async GET() {
+          return Response.json({ session: (await cookies()).get("session")?.value ?? null });
+        },
+      },
+      routeSegments: ["api", "expiring"],
+    };
+    const handler = createHandler(route);
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+      (stageRequest: Request, props: AppWorkerResponseStageProps, options) =>
+        handler.handleResponseStage(stageRequest, null, props, options),
+    );
+    const request = () => new Request("https://example.test/api/expiring");
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await handler(request(), null, false, dispatchResponseStage);
+      await handler(request(), null, false, dispatchResponseStage);
+      // Another isolate may have stored an entry meanwhile: the mark is one
+      // isolate's view of the store, so it holds only for a while.
+      clock.mockReturnValue(now + SHARED_UNCACHEABLE_TTL_MS);
+      await handler(request(), null, false, dispatchResponseStage);
+      await handler(request(), null, false, dispatchResponseStage);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(dispatchResponseStage.mock.calls.map((call) => call[2]?.cache)).toEqual([
+      "shared",
+      "bypass",
+      // The bypassed answer didn't extend the mark; the lookup that missed
+      // after it expired sets it again.
+      "shared",
+      "bypass",
+    ]);
   });
 });
