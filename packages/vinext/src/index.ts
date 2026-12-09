@@ -6879,19 +6879,21 @@ export const loadServerActionClient = ${
               const environment = builder.environments[environmentName];
               if (!environment) continue;
               const artifactDirs = [
-                path.resolve(buildRoot, environment.config.build.outDir),
-                ...outputDirs,
+                ...new Set([
+                  path.resolve(buildRoot, environment.config.build.outDir),
+                  ...outputDirs,
+                ]),
               ].filter((dir) => entryWorkerDirs.has(dir));
               if (artifactDirs.length === 0) continue;
-              const manifestPaths = [...new Set([...outputDirs, ...artifactDirs])].map((dir) =>
+              // The deploy reads the manifest next to the entry Worker's
+              // artifact, so a manifest in any other output does not count.
+              const manifestPaths = artifactDirs.map((dir) =>
                 path.join(dir, ".vite", "manifest.json"),
               );
               if (manifestPaths.some((manifestPath) => fs.existsSync(manifestPath))) continue;
-              // Where Vite would have written it: the last output's directory.
-              const viteManifestPath = path.join(outputDirs.at(-1)!, ".vite", "manifest.json");
               console.warn(
                 `[vinext] The ${environmentName} Worker build did not emit its Vite manifest at ` +
-                  `${path.relative(buildRoot, viteManifestPath)}. \`vinext-cloudflare deploy --warm-cache\` ` +
+                  `${path.relative(buildRoot, manifestPaths[0]!)}. \`vinext-cloudflare deploy --warm-cache\` ` +
                   `needs it, and fails without it after uploading the probe version. Set ` +
                   `\`environments.${environmentName}.build.manifest\` to \`true\` (a custom manifest ` +
                   `path is not read) and make sure no plugin removes the file.`,

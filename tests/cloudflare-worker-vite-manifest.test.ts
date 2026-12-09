@@ -216,17 +216,22 @@ describe("Cloudflare Worker Vite manifest", () => {
     );
   }, 240_000);
 
-  it("does not warn when the Worker writes its output to a custom output dir", async () => {
+  it("warns when only an output the deploy does not read keeps the Worker manifest", async () => {
     const { root, warnings } = await buildCollectingManifestWarnings(CF_APP_FIXTURE_DIR, {
       cloudflareOptions: { viteEnvironment: APP_ROUTER_WORKER },
       extraPlugins: [
         {
-          name: "test:worker-output-dir",
+          name: "test:worker-output-dirs",
           config: (config) => ({
             environments: {
               rsc: {
                 build: {
-                  rolldownOptions: { output: { dir: path.join(config.root!, "dist/worker") } },
+                  rolldownOptions: {
+                    output: [
+                      { dir: path.join(config.root!, "dist/worker-a") },
+                      { dir: path.join(config.root!, "dist/worker-b") },
+                    ],
+                  },
                 },
               },
             },
@@ -236,9 +241,26 @@ describe("Cloudflare Worker Vite manifest", () => {
     });
     roots.push(root);
 
-    expect(fs.existsSync(path.join(root, "dist/server/.vite/manifest.json"))).toBe(false);
-    expect(fs.existsSync(path.join(root, "dist/worker/.vite/manifest.json"))).toBe(true);
-    expect(warnings).toEqual([]);
+    const redirect = JSON.parse(
+      fs.readFileSync(path.join(root, ".wrangler/deploy/config.json"), "utf8"),
+    ) as { configPath: string };
+    const serverDir = path.dirname(path.resolve(root, ".wrangler/deploy", redirect.configPath));
+    const manifestPath = path.relative(root, path.join(serverDir, ".vite", "manifest.json"));
+    expect(fs.existsSync(path.join(root, manifestPath))).toBe(false);
+    // Vite keeps the manifest only in the last output, which the deploy does not read.
+    expect(fs.existsSync(path.join(root, "dist/worker-b/.vite/manifest.json"))).toBe(true);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      `The rsc Worker build did not emit its Vite manifest at ${toSlash(manifestPath)}`,
+    );
+    expect(() =>
+      writeCacheabilityManifestArtifact(
+        root,
+        undefined,
+        { buildId: "test", routes: {}, version: 1 },
+        "wrangler",
+      ),
+    ).toThrow(`Two-stage CDN warming requires the Worker's Vite manifest at ${manifestPath},`);
   }, 240_000);
 
   it("warns only about the Pages Router entry Worker, not an auxiliary Worker", async () => {
