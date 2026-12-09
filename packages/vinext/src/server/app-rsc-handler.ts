@@ -1623,6 +1623,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
                 // Next.js lets an explicit next.config public policy cache a
                 // force-dynamic route, so only bypass when no such policy matched.
                 (props.forceDynamic === true && responseStagePolicy === null))) ||
+            // An unmatched route's 404 has no route to admit it, so without a
+            // next.config policy no shared cache keeps it and a shared lookup
+            // could only miss. A Pages `fallback: false` page's 404 has one.
+            (props.kind === "app-not-found" &&
+              props.noFallbackOwner === undefined &&
+              responseStagePolicy === null) ||
             // An interception context never selects a metadata or not-found
             // render, but its raw value stays in the stage's request headers
             // and RSC URL hash, so it would only split their shared entries.
