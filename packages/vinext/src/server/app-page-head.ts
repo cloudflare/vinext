@@ -19,7 +19,11 @@ import { createAppMetadataWarnings } from "./app-metadata-warnings.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
 import type { AppPageSegmentFileRange, FileMetadataHeadDataCache } from "./file-based-metadata.js";
-import { filterMetadataRoutesForSegments, routeSegmentsApply } from "./metadata-route-segments.js";
+import {
+  filterMetadataRoutesForSegments,
+  routeSegmentsApply,
+  routeSegmentsApplyThroughChildren,
+} from "./metadata-route-segments.js";
 import type { MetadataFileRoute } from "./metadata-routes.js";
 import { extractRawRoutePatternParams, routePatternParts } from "../routing/route-pattern.js";
 import { isInvisibleSegment, splitPathSegments } from "../routing/utils.js";
@@ -862,6 +866,14 @@ function resolveParallelLayoutParams(
   return resolveAppPageBranchParams(routeSegments, treePosition, params);
 }
 
+/** The metadata file types Next.js's resolveStaticMetadata runs as image modules. */
+const DYNAMIC_IMAGE_FILE_TYPES: ReadonlySet<string> = new Set([
+  "icon",
+  "apple-icon",
+  "opengraph-image",
+  "twitter-image",
+]);
+
 function hasGenerateMetadata(module: AppPageHeadModule | null | undefined): boolean {
   return typeof module?.generateMetadata === "function";
 }
@@ -893,6 +905,46 @@ function createMetadataSources(
   }
 
   return metadataSources;
+}
+
+/**
+ * Start resolving the image files of the head's branch into `headDataCache`,
+ * or `null` when none can reject. Next.js's resolveMetadataItems resolves
+ * every loader-tree segment's image files, in order, before accumulateMetadata
+ * calls any generateMetadata(), so each metadata resolver waits for this: a
+ * file that rejects fails the head first, and no generateMetadata() runs.
+ * Only a dynamic file can reject. Error-boundary heads, which fall back on a
+ * file's failure, don't wait.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
+ */
+function startBranchImageFiles(
+  options: AppPageMetadataOutputOptions,
+  headDataCache: FileMetadataHeadDataCache,
+): Promise<unknown> | null {
+  const { applyFileBasedMetadata } = options;
+  if (!applyFileBasedMetadata || options.fallbackOnFileMetadataError) return null;
+  const fileSegments = options.fileMetadataRouteSegments ?? options.routeSegments ?? [];
+  const hasDynamicImageFile = options.metadataRoutes.some(
+    (file) =>
+      file.isDynamic &&
+      DYNAMIC_IMAGE_FILE_TYPES.has(file.type) &&
+      (!file.routeSegments ||
+        routeSegmentsApplyThroughChildren(
+          fileSegments,
+          file.routeSegments,
+          file.childrenFolderHasPage,
+        )),
+  );
+  if (!hasDynamicImageFile) return null;
+  const branchFiles = applyFileBasedMetadata(
+    null,
+    options.routePath,
+    options.fileMetadataParams ?? options.params,
+    options.metadataRoutes,
+    { branchFiles: true, headDataCache, routeSegments: fileSegments },
+  );
+  void branchFiles.catch(() => null);
+  return branchFiles;
 }
 
 async function finalizeAppPageMetadata(
@@ -1353,6 +1405,8 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
   return runWithFetchDedupe(async () => {
     const metadataPromises: Promise<Metadata | null>[] = [];
     let accumulatedEntriesPromise = Promise.resolve<MetadataMergeEntry[]>([]);
+    const headDataCache: FileMetadataHeadDataCache = new Map();
+    const branchFiles = startBranchImageFiles(options, headDataCache);
 
     for (const source of options.sources) {
       const parentPromise = accumulatedEntriesPromise.then((entries) =>
@@ -1362,14 +1416,20 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       // failure before it would otherwise reject this promise unhandled. The
       // failure is still reported through `accumulatedEntriesPromise`.
       void parentPromise.catch(() => null);
-      const metadataPromise = resolveModuleMetadata(
-        source.moduleRoute,
-        source.module,
-        source.params,
-        source.searchParams,
-        parentPromise,
-        source.searchParamsObserver,
-      );
+      const resolveSource = () =>
+        resolveModuleMetadata(
+          source.moduleRoute,
+          source.module,
+          source.params,
+          source.searchParams,
+          parentPromise,
+          source.searchParamsObserver,
+        );
+      // When a file rejects, the head fails with its error (below), and no
+      // source resolves.
+      const metadataPromise = branchFiles
+        ? branchFiles.then(resolveSource, () => null)
+        : resolveSource();
       metadataPromises.push(metadataPromise);
       void metadataPromise.catch(() => null);
 
@@ -1383,6 +1443,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
       accumulatedEntriesPromise,
       Promise.all(metadataPromises),
     ]);
+    await branchFiles;
     const metadataSources = options.sources.flatMap((source, index) => {
       const metadata = metadataResults[index] ?? null;
       return metadata || source.includeWhenEmpty
@@ -1413,6 +1474,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
         : null,
       metadataSources,
       options,
+      headDataCache,
     );
     warnings.log();
     return finalized;
@@ -1487,6 +1549,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   // is applied once, at the end (finalizeAppPageMetadata), from the same
   // resolved files.
   const headDataCache: FileMetadataHeadDataCache = new Map();
+  const branchFiles = startBranchImageFiles(options, headDataCache);
   if (hasDynamicMetadata && applyFileBasedMetadata) {
     placeRouteSegmentFiles(
       route,
@@ -1540,33 +1603,44 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
         }
       },
       // A file that fails here leaves `parent` as it was; the head fails with
-      // the same cached rejection where it applies the file, at the end.
-      mergeFiles: (resolved, range, own) =>
-        applyFileBasedMetadata
-          ? applyFileBasedMetadata(
-              resolved,
-              options.routePath,
-              options.fileMetadataParams ?? options.params,
-              options.metadataRoutes,
-              {
-                basePath: options.basePath ?? "",
-                headDataCache,
-                segment: { ...range, metadata: own },
-              },
-            ).then(
-              (merged) => merged ?? resolved,
-              () => resolved,
-            )
-          : Promise.resolve(resolved),
-      resolve: (segment, parent) =>
-        resolveModuleMetadata(
-          segment.moduleRoute,
-          segment.module,
-          segment.params,
-          segmentSearchParams(segment),
-          parent,
-          segmentSearchParamsObserver(segment),
-        ),
+      // the same cached rejection where it applies the file, at the end. A
+      // range can span several directories, so it waits for the branch's
+      // files too: none of them runs after an ancestor's rejects.
+      mergeFiles: (resolved, range, own) => {
+        if (!applyFileBasedMetadata) return Promise.resolve(resolved);
+        const mergeSegmentFiles = () =>
+          applyFileBasedMetadata(
+            resolved,
+            options.routePath,
+            options.fileMetadataParams ?? options.params,
+            options.metadataRoutes,
+            {
+              basePath: options.basePath ?? "",
+              headDataCache,
+              segment: { ...range, metadata: own },
+            },
+          ).then(
+            (merged) => merged ?? resolved,
+            () => resolved,
+          );
+        return branchFiles
+          ? branchFiles.then(mergeSegmentFiles, () => resolved)
+          : mergeSegmentFiles();
+      },
+      resolve: (segment, parent) => {
+        const resolveSegment = () =>
+          resolveModuleMetadata(
+            segment.moduleRoute,
+            segment.module,
+            segment.params,
+            segmentSearchParams(segment),
+            parent,
+            segmentSearchParamsObserver(segment),
+          );
+        // When a file rejects, the head fails with its error (below), and no
+        // segment resolves.
+        return branchFiles ? branchFiles.then(resolveSegment, () => null) : resolveSegment();
+      },
     },
     route,
     slots,
@@ -1593,6 +1667,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   );
 
   const metadata = metadataWalk.resolved.then(async (accumulated) => {
+    await branchFiles;
     const [routeResults, slotResults] = await Promise.all([
       Promise.all(metadataWalk.route),
       Promise.all(metadataWalk.slots.map((results) => Promise.all(results))),
