@@ -144,33 +144,36 @@ export function trackStreamCompletion(stream: ReadableStream<Uint8Array>): {
   isComplete: () => boolean;
 } {
   let complete = false;
+  let canceled = false;
   const reader = stream.getReader();
-  const tracked = new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        void (async () => {
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) {
-                complete = true;
-                controller.close();
-                return;
-              }
-              controller.enqueue(value);
+  // The loop buffers what the render produced before anything reads it: it
+  // enqueues without waiting for demand, so the default strategy serves. An
+  // unbounded `highWaterMark` would throw in workerd, which accepts only an
+  // integer there, and prerenders run in workerd for Cloudflare builds.
+  const tracked = new ReadableStream<Uint8Array>({
+    start(controller) {
+      void (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) {
+              complete = true;
+              // A canceled stream can't be closed.
+              if (!canceled) controller.close();
+              return;
             }
-          } catch (error) {
-            complete = true;
-            controller.error(error);
+            if (!canceled) controller.enqueue(value);
           }
-        })();
-      },
-      cancel(reason) {
-        return reader.cancel(reason);
-      },
+        } catch (error) {
+          complete = true;
+          if (!canceled) controller.error(error);
+        }
+      })();
     },
-    // Buffers what the render produced before anything reads it.
-    { highWaterMark: Number.POSITIVE_INFINITY },
-  );
+    cancel(reason) {
+      canceled = true;
+      return reader.cancel(reason);
+    },
+  });
   return { stream: tracked, isComplete: () => complete };
 }

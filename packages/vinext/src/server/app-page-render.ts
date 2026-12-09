@@ -76,6 +76,7 @@ import {
   type AppPageFontPreload,
   type AppPageSpecialError,
 } from "./app-page-execution.js";
+import { readFlightAhead } from "./flight-read-ahead.js";
 import { createAppPageRscRenderStatusResolver } from "./app-page-rsc-render-status.js";
 import {
   applyAppPageShellSpecialErrorStatus,
@@ -1486,7 +1487,9 @@ async function renderAppPageLifecycleImpl(
   // A runtime render that resolves its cacheLife before its headers (see
   // `resolvesCacheLifeBeforeHeaders`; a prerender reads it below). Peeked,
   // not consumed: the cache write reads the same cacheLife for the entry it
-  // stores, so its lifetime and the header agree.
+  // stores, so its lifetime and the header agree. Callers await it only when
+  // set: an await yields to the render, and a render that reaches a dynamic
+  // API meanwhile is known dynamic before its headers, which changes them.
   const peekRequestCacheLifeBeforeHeaders =
     options.resolvesCacheLifeBeforeHeaders === true &&
     options.isPrerender !== true &&
@@ -1537,11 +1540,7 @@ async function renderAppPageLifecycleImpl(
   // another order than a warm render's.
   const rscForResponse = options.isRscRequest
     ? rscCapture.ssrStream
-    : rscCapture.ssrStream.pipeThrough(
-        new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, {
-          highWaterMark: Number.POSITIVE_INFINITY,
-        }),
-      );
+    : readFlightAhead(rscCapture.ssrStream);
 
   // When the fused tee (#981) is active, the sideStream carries both the embed
   // transform AND the raw RSC byte accumulation. For RSC requests, we consume
@@ -1682,7 +1681,9 @@ async function renderAppPageLifecycleImpl(
         revalidateSeconds,
       }));
     }
-    await resolveRequestCacheLifeBeforeHeaders(capturedRscDataRef.value);
+    if (peekRequestCacheLifeBeforeHeaders) {
+      await resolveRequestCacheLifeBeforeHeaders(capturedRscDataRef.value);
+    }
 
     const dynamicUsedDuringBuild = consumeRenderDynamicUsage();
     // An unverified interception context or a partial payload omits
@@ -2605,7 +2606,9 @@ async function renderAppPageLifecycleImpl(
       revalidateSeconds,
     }));
   }
-  await resolveRequestCacheLifeBeforeHeaders(htmlRender.capturedRscData);
+  if (peekRequestCacheLifeBeforeHeaders) {
+    await resolveRequestCacheLifeBeforeHeaders(htmlRender.capturedRscData);
+  }
   dynamicUsedDuringRender = dynamicUsedDuringRender || consumeRenderDynamicUsage();
   dynamicUsedDuringHtmlRender = dynamicUsedDuringRender;
 

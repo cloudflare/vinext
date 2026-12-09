@@ -115,6 +115,7 @@ import {
 } from "./app-streamed-client-references.js";
 import { INLINE_FONT_HREFS_ATTRIBUTE, RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
 import { createSsrServerConsumerManifest } from "./app-client-reference-manifest.js";
+import { readFlightAhead } from "./flight-read-ahead.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
 import { isSuspenseAboveBodyHole } from "./app-suspense-above-body.js";
 import DefaultGlobalError from "vinext/shims/default-global-error";
@@ -727,11 +728,7 @@ export async function handleSsr(
     // wait, it got every row completed meanwhile in one flush, a page's
     // client reference rows ahead of the root row, and the document embedded
     // them in another order than a warm render's.
-    const flightStream = rscStream.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, {
-        highWaterMark: Number.POSITIVE_INFINITY,
-      }),
-    );
+    const flightStream = readFlightAhead(rscStream);
     await clientReferencePreloader.preload(
       routeReferences?.references,
       streamedReferences?.streamed,

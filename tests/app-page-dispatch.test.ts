@@ -4307,6 +4307,11 @@ describe("app page dispatch", () => {
 
   it("does not reuse loading-boundary RSC when the page reads searchParams", async () => {
     async function Page(props: Record<string, unknown>): Promise<React.ReactNode> {
+      // The read lands after the response's headers, as a page inside its
+      // loading boundary reads it while the payload streams. Read before them,
+      // the render is known dynamic and its header carries the stale-time
+      // bound instead of a completion footer.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       const query = isPromiseLike(props.searchParams) ? await props.searchParams : {};
       return React.createElement(
         "h1",
