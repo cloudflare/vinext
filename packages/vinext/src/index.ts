@@ -99,6 +99,7 @@ import {
   VIRTUAL_CACHE_ADAPTERS,
   generateCdnCacheAdapterModule,
   generateCacheAdaptersModule,
+  requiresRouteCacheabilityProbeManifest,
   VINEXT_CACHE_CONFIG_PLUGIN_PROPERTY,
   type VinextCacheConfig,
 } from "./cache/cache-adapters-virtual.js";
@@ -6793,6 +6794,36 @@ export const loadServerActionClient = ${
         if (hasAppDir && name !== "rsc") return null;
         if (config.build?.manifest !== undefined) return null;
         return { build: { manifest: true } };
+      },
+
+      // `--warm-cache` only reads this manifest after it has uploaded the probe
+      // version, so say at build time when it is missing. Only a warning: the
+      // build cannot tell whether the app will be deployed with `--warm-cache`.
+      writeBundle: {
+        sequential: true,
+        order: "post",
+        handler(outputOptions) {
+          if (!hasCloudflarePlugin || !this.environment) return;
+          if (!requiresRouteCacheabilityProbeManifest(options.cache)) return;
+          const isWorkerBuildEnvironment = hasAppDir
+            ? this.environment.name === "rsc"
+            : isServerEnvironment(this.environment);
+          if (!isWorkerBuildEnvironment || !outputOptions.dir) return;
+          const viteManifestPath = path.join(
+            path.resolve(root, outputOptions.dir),
+            ".vite",
+            "manifest.json",
+          );
+          if (fs.existsSync(viteManifestPath)) return;
+          const environmentName = this.environment.name;
+          console.warn(
+            `[vinext] The ${environmentName} Worker build did not emit its Vite manifest at ` +
+              `${path.relative(root, viteManifestPath)}. \`vinext-cloudflare deploy --warm-cache\` ` +
+              `needs it, and fails without it after uploading the probe version. It is emitted by ` +
+              `\`environments.${environmentName}.build.manifest\`: leave that setting on and make ` +
+              `sure no plugin removes the file.`,
+          );
+        },
       },
     },
     {

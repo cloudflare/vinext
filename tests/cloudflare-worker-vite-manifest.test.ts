@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createBuilder, type Plugin } from "vite";
-import { afterAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
 import { writeCacheabilityManifestArtifact } from "../packages/cloudflare/src/cacheability-artifact.js";
 import vinext from "../packages/vinext/src/index.js";
@@ -64,6 +64,7 @@ function withoutPluginWorkerManifest(plugins: Plugin | Plugin[]): Plugin[] {
 async function buildCloudflareFixture(
   sourceDir: string,
   viteEnvironment?: { name: string; childEnvironments?: string[] },
+  extraPlugins: Plugin[] = [],
 ): Promise<string> {
   const root = await createIsolatedFixture(
     sourceDir,
@@ -80,6 +81,7 @@ async function buildCloudflareFixture(
     plugins: [
       vinext({ appDir: root, cache: { cdn: workersCacheCdnAdapter() } }),
       withoutPluginWorkerManifest(cloudflare({ inspectorPort: false, viteEnvironment })),
+      ...extraPlugins,
     ],
     logLevel: "silent",
   });
@@ -113,6 +115,58 @@ describe("Cloudflare Worker Vite manifest", () => {
         "wrangler",
       ),
     ).not.toThrow();
+  }, 240_000);
+
+  it("warns at build time and names the setting at deploy time when the Worker turns it off", async () => {
+    const warnings: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    });
+    let root: string;
+    try {
+      root = await buildCloudflareFixture(
+        CF_APP_FIXTURE_DIR,
+        { name: "rsc", childEnvironments: ["ssr"] },
+        [
+          {
+            name: "test:worker-manifest-off",
+            config: () => ({ environments: { rsc: { build: { manifest: false } } } }),
+          },
+        ],
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    roots.push(root);
+
+    const manifestPath = path.join("dist", "server", ".vite", "manifest.json");
+    expect(fs.existsSync(path.join(root, manifestPath))).toBe(false);
+    const buildWarnings = warnings.filter((message) => message.includes("Vite manifest"));
+    expect(buildWarnings).toHaveLength(1);
+    expect(buildWarnings[0]).toContain(
+      `The rsc Worker build did not emit its Vite manifest at ${manifestPath}`,
+    );
+    expect(buildWarnings[0]).toContain("`environments.rsc.build.manifest`");
+    expect(buildWarnings[0]).toContain("--warm-cache");
+
+    expect(() =>
+      writeCacheabilityManifestArtifact(
+        root,
+        undefined,
+        { buildId: "test", routes: {}, version: 1 },
+        "wrangler",
+      ),
+    ).toThrow(
+      `Two-stage CDN warming requires the Worker's Vite manifest at ${manifestPath}, which the build did not emit.`,
+    );
+    expect(() =>
+      writeCacheabilityManifestArtifact(
+        root,
+        undefined,
+        { buildId: "test", routes: {}, version: 1 },
+        "wrangler",
+      ),
+    ).toThrow("`environments.rsc.build.manifest`");
   }, 240_000);
 
   it("is emitted for the Pages Router Worker when the Cloudflare plugin does not enable it", async () => {

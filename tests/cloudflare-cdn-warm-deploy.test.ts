@@ -531,6 +531,64 @@ describe("Cloudflare CDN warmup deploy flow", () => {
     ).toThrow(`Worker graph to statically import ${CACHEABILITY_MANIFEST_MODULE}`);
   });
 
+  it("names the missing Worker Vite manifest and the setting that emits it", () => {
+    writeTwoStageWorkerArtifact();
+    fs.rmSync(path.join(tmpDir, "dist/server/.vite/manifest.json"));
+
+    let error: unknown;
+    try {
+      writeCacheabilityManifestArtifact(tmpDir, "dist/server/wrangler.json", {
+        buildId: "build-a",
+        routes: {},
+        version: 1,
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const { message, cause } = error as Error;
+    expect(message).toContain(
+      `Two-stage CDN warming requires the Worker's Vite manifest at ${path.normalize("dist/server/.vite/manifest.json")}, which the build did not emit.`,
+    );
+    expect(message).toContain("`environments.rsc.build.manifest`");
+    expect(message).toContain("`environments.<worker>.build.manifest`");
+    expect(message).toContain("rebuild the app before deploying");
+    expect((cause as NodeJS.ErrnoException).code).toBe("ENOENT");
+  });
+
+  it("names the Build Output's Worker Vite manifest when it is missing", () => {
+    writeBuildOutputWorkerArtifact();
+    fs.rmSync(
+      path.join(tmpDir, ".cloudflare/output/v0/workers/default/bundle/.vite/manifest.json"),
+    );
+
+    expect(() =>
+      writeCacheabilityManifestArtifact(
+        tmpDir,
+        "wrangler.jsonc",
+        { buildId: "build-a", routes: {}, version: 1 },
+        "cf",
+      ),
+    ).toThrow(
+      `Worker's Vite manifest at ${path.normalize(".cloudflare/output/v0/workers/default/bundle/.vite/manifest.json")}, which the build did not emit.`,
+    );
+  });
+
+  it("tells an unparsable Worker Vite manifest apart from a missing one", () => {
+    writeTwoStageWorkerArtifact();
+    writeFile("dist/server/.vite/manifest.json", "{ not json");
+
+    expect(() =>
+      writeCacheabilityManifestArtifact(tmpDir, "dist/server/wrangler.json", {
+        buildId: "build-a",
+        routes: {},
+        version: 1,
+      }),
+    ).toThrow(
+      `Two-stage CDN warming could not parse the Worker's Vite manifest at ${path.normalize("dist/server/.vite/manifest.json")}. Rebuild the app before deploying.`,
+    );
+  });
+
   it("writes a cacheability manifest into a custom build.outDir's generated config", () => {
     writeTwoStageWorkerArtifact();
     fs.renameSync(path.join(tmpDir, "dist"), path.join(tmpDir, "out"));

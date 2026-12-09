@@ -219,20 +219,47 @@ function resolveBuildOutputArtifact(root: string): GeneratedWorkerArtifact {
   return { configPath, main, serverDirectory: path.join(path.dirname(configPath), "bundle") };
 }
 
-function assertModuleReachable(artifact: GeneratedWorkerArtifact, moduleName: string): void {
+/**
+ * Where to look when the Worker's Vite manifest is missing. vinext enables
+ * `build.manifest` on the Worker environment unless the user or a plugin set
+ * it, so a missing file means it was turned off or removed.
+ */
+const WORKER_VITE_MANIFEST_HINT =
+  "It is emitted by `build.manifest` on the Worker environment (`environments.rsc.build.manifest` for the App Router, `environments.<worker>.build.manifest` for the Worker environment the Cloudflare plugin names for the Pages Router). Leave that setting on, make sure no plugin removes the file, and rebuild the app before deploying.";
+
+function assertModuleReachable(
+  root: string,
+  artifact: GeneratedWorkerArtifact,
+  moduleName: string,
+): void {
   const { main, serverDirectory } = artifact;
   const mainPath = path.resolve(serverDirectory, main);
   if (!fs.existsSync(mainPath) || !fs.lstatSync(mainPath).isFile()) {
     throw new Error("Two-stage CDN warming could not find the generated Worker main module.");
   }
   const viteManifestPath = path.join(serverDirectory, ".vite", "manifest.json");
+  const shownViteManifestPath = path.relative(root, viteManifestPath);
+  let viteManifestSource: string;
+  try {
+    viteManifestSource = fs.readFileSync(viteManifestPath, "utf8");
+  } catch (cause) {
+    const missing =
+      cause !== null && typeof cause === "object" && "code" in cause && cause.code === "ENOENT";
+    throw new Error(
+      missing
+        ? `Two-stage CDN warming requires the Worker's Vite manifest at ${shownViteManifestPath}, which the build did not emit. ${WORKER_VITE_MANIFEST_HINT}`
+        : `Two-stage CDN warming could not read the Worker's Vite manifest at ${shownViteManifestPath}.`,
+      { cause },
+    );
+  }
   let viteManifest: Record<string, { dynamicImports?: unknown; file?: unknown; imports?: unknown }>;
   try {
-    viteManifest = JSON.parse(fs.readFileSync(viteManifestPath, "utf8"));
+    viteManifest = JSON.parse(viteManifestSource);
   } catch (cause) {
-    throw new Error("Two-stage CDN warming could not read the generated Vite manifest.", {
-      cause,
-    });
+    throw new Error(
+      `Two-stage CDN warming could not parse the Worker's Vite manifest at ${shownViteManifestPath}. Rebuild the app before deploying.`,
+      { cause },
+    );
   }
   const normalizedMain = main.replace(/^\.\//, "");
   const entryKey = Object.entries(viteManifest).find(
@@ -302,7 +329,7 @@ export function writeCacheabilityManifestArtifact(
     deploymentTool === "cf"
       ? resolveBuildOutputArtifact(root)
       : resolveGeneratedWranglerArtifact(root, configuredPath, outDir);
-  assertModuleReachable(artifact, CACHEABILITY_MANIFEST_MODULE);
+  assertModuleReachable(root, artifact, CACHEABILITY_MANIFEST_MODULE);
   const { configPath, serverDirectory } = artifact;
   const manifestPath = path.join(serverDirectory, CACHEABILITY_MANIFEST_MODULE);
   if (!fs.existsSync(manifestPath) || !fs.lstatSync(manifestPath).isFile()) {
@@ -327,7 +354,7 @@ export function writeCacheabilityManifestArtifact(
         `Two-stage CDN warming requires ${CACHEABILITY_REQUEST_PROJECTION_MODULE} in the generated Worker artifact. Rebuild the app before deploying.`,
       );
     }
-    assertModuleReachable(artifact, CACHEABILITY_REQUEST_PROJECTION_MODULE);
+    assertModuleReachable(root, artifact, CACHEABILITY_REQUEST_PROJECTION_MODULE);
   }
 
   writeStringModule(manifestPath, serializedManifest);
