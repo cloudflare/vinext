@@ -583,6 +583,7 @@ import __cacheabilityRequestProjection from "virtual:vinext-cacheability-request
 import { createAppRscRouteMatcher as __createAppRscRouteMatcher } from ${JSON.stringify(appRscRouteMatchingPath)};
 import { dispatchAppRequestStage as __dispatchAppRequestStage } from ${JSON.stringify(appRequestStageDispatchPath)};
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cdn-cache-adapter";
+import { configureUseCacheMemorySize as __configureUseCacheMemorySize } from "vinext/shims/cache-handler";
 import { clearAppRequestStageContext as __clearRequestContext, setAppRequestStageNavigationContext as setNavigationContext } from ${JSON.stringify(appRequestStageContextPath)};
 import { matchRoutePattern as __matchRoutePattern } from ${JSON.stringify(routePatternPath)};
 import { initPregeneratedPathsFromGlobals as __initPregeneratedPathsFromGlobals } from ${JSON.stringify(pregeneratedConcretePathsPath)};
@@ -651,6 +652,8 @@ export const __imageConfig = ${JSON.stringify({
     maximumResponseBody: config?.imageConfig?.maximumResponseBody,
   })};
 export const __clientBuildFiles = __pagesClientAssets.clientBuildFiles ?? [];
+// Middleware and instrumentation can run plain "use cache" in this stage.
+__configureUseCacheMemorySize({ cacheMaxMemorySize: ${JSON.stringify(config?.cacheMaxMemorySize)} });
 // The matcher reads recorded prerenders, and this stage can run without the
 // response entry that also loads them.
 __initPregeneratedPathsFromGlobals();

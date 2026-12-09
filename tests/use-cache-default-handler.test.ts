@@ -1,0 +1,550 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  MemoryCacheHandler,
+  NoOpCacheHandler,
+  configureMemoryCacheHandler,
+  configureUseCacheMemorySize,
+  getDataCacheHandler,
+  getUseCacheHandler,
+  getUseCacheHandlers,
+  setDataCacheHandler,
+  type CacheHandler,
+  type CacheHandlerValue,
+  type IncrementalCacheValue,
+} from "../packages/vinext/src/shims/cache-handler.js";
+import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
+import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
+import {
+  createRequestContext,
+  runWithRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
+
+// Stands in for a configured, non-isolate-local data cache adapter such as
+// responseStoreAdapter() or kvDataAdapter(): every call is a network round trip.
+class RemoteAdapter implements CacheHandler {
+  readonly calls: string[] = [];
+  readonly revalidatedTags: string[] = [];
+  private readonly store = new Map<string, CacheHandlerValue>();
+  async get(key: string): Promise<CacheHandlerValue | null> {
+    this.calls.push(`get ${key}`);
+    return this.store.get(key) ?? null;
+  }
+  async set(key: string, data: IncrementalCacheValue | null): Promise<void> {
+    this.calls.push(`set ${key}`);
+    if (data) this.store.set(key, { lastModified: Date.now(), value: data });
+  }
+  async revalidateTag(tags: string | string[]): Promise<void> {
+    this.revalidatedTags.push(...(Array.isArray(tags) ? tags : [tags]));
+  }
+}
+
+const inRequest = <T>(fn: () => Promise<T>) => runWithRequestContext(createRequestContext(), fn);
+
+// A dynamic App render, which would serve a stale entry and regenerate it in
+// the background.
+const inDynamicRender = <T>(fn: () => Promise<T>) =>
+  runWithRequestContext(createRequestContext({ unstableCacheRevalidation: "background" }), fn);
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+// Lets a call started concurrently get as far as it can without the one it waits for.
+const settleMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+// Next.js (server/use-cache/handlers.ts): `cacheHandlers.default` is the
+// in-memory handler sized by `cacheMaxMemorySize`; only `remote` (and other
+// named kinds) go to the configured/platform handler, and `remote` falls back
+// to `default` when there is none. Configuring the incremental/data cache never
+// moves plain "use cache".
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/handlers.ts
+describe('"use cache" handler routing with a configured data cache adapter', () => {
+  let adapter: RemoteAdapter;
+  beforeEach(() => {
+    configureMemoryCacheHandler({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    adapter = new RemoteAdapter();
+    setDataCacheHandler(adapter);
+  });
+  afterEach(() => {
+    setDataCacheHandler(new MemoryCacheHandler());
+  });
+
+  it('keeps plain "use cache" in instance memory, off the adapter', async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(async (id: string) => {
+      runs++;
+      return `row:${id}`;
+    }, "test:plain-default-kind");
+
+    expect(await cached("a")).toBe("row:a");
+    expect(await cached("a")).toBe("row:a");
+    expect(runs).toBe(1);
+    expect(adapter.calls).toEqual([]);
+  });
+
+  it('keeps "use cache: default" in instance memory too', async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async (id: string) => `row:${id}:${++runs}`,
+      "test:explicit-default-kind",
+      "default",
+    );
+
+    expect(await cached("a")).toBe("row:a:1");
+    expect(await cached("a")).toBe("row:a:1");
+    expect(adapter.calls).toEqual([]);
+  });
+
+  it('sends "use cache: remote" to the adapter', async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async (id: string) => `row:${id}:${++runs}`,
+      "test:remote-kind",
+      "remote",
+    );
+    expect(await cached("a")).toBe("row:a:1");
+    expect(await cached("a")).toBe("row:a:1");
+    expect(adapter.calls.filter((call) => call.startsWith("set "))).toHaveLength(1);
+    expect(adapter.calls.filter((call) => call.startsWith("get ")).length).toBeGreaterThan(1);
+  });
+
+  it('doesn\'t make concurrent "use cache: remote" misses wait on each other in an adapter', async () => {
+    // An adapter is shared by other isolates, which this isolate's pending
+    // generations can't account for.
+    const release = deferred();
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        ++runs;
+        await release.promise;
+        return "value";
+      },
+      "test:remote-kind-adapter-concurrent",
+      "remote",
+    );
+    const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+    await settleMicrotasks();
+    expect(runs).toBe(2);
+    release.resolve();
+    await Promise.all(calls);
+  });
+
+  it("revalidateTag invalidates both the adapter and the default kind's memory", async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(async () => {
+      cacheTag("default-kind-tag");
+      return `value-${++runs}`;
+    }, "test:default-kind-revalidate");
+
+    const first = await inRequest(() => cached());
+    expect(await inRequest(() => cached())).toBe(first);
+
+    await inRequest(async () => revalidateTag("default-kind-tag", "max"));
+
+    expect(adapter.revalidatedTags).toContain("default-kind-tag");
+    const fresh = await inRequest(() => cached());
+    // Stale-while-revalidate may serve the old value once while it refreshes.
+    expect(fresh === first || fresh === "value-2").toBe(true);
+    expect(runs).toBe(2);
+    expect(adapter.calls).toEqual([]);
+  });
+
+  // Next.js's default "use cache" handler treats an entry past its revalidate
+  // time as missing instead of serving it stale, but still serves an entry with
+  // a stale tag: https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/server/lib/cache-handlers/default.ts
+  describe("past its revalidate time", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const entry = (tags: string[] = []): IncrementalCacheValue => ({
+      kind: "FETCH",
+      data: { headers: {}, body: "cached", url: "" },
+      tags,
+      revalidate: 1,
+    });
+
+    it("is a miss in the default kind's handler", async () => {
+      const handler = getUseCacheHandler("");
+      await handler.set("past-revalidate", entry(), { revalidate: 1, expire: 60 });
+      expect((await handler.get("past-revalidate"))?.cacheState).toBeUndefined();
+
+      vi.setSystemTime(Date.now() + 1_500);
+      expect(await handler.get("past-revalidate")).toBeNull();
+    });
+
+    it("is still served stale when only a tag is stale", async () => {
+      const handler = getUseCacheHandler("");
+      await handler.set("stale-tag", entry(["stale-tag"]), { revalidate: 60, expire: 600 });
+      vi.setSystemTime(Date.now() + 10);
+      await handler.revalidateTag("stale-tag", { expire: 600 });
+      vi.setSystemTime(Date.now() + 10);
+      expect((await handler.get("stale-tag"))?.cacheState).toBe("stale");
+    });
+
+    it("keeps stale-while-revalidate in the shared memory handler without an adapter", async () => {
+      const memory = new MemoryCacheHandler();
+      setDataCacheHandler(memory);
+      expect(getUseCacheHandler("")).toBe(memory);
+      await memory.set("shared", entry(), { revalidate: 1, expire: 60 });
+      vi.setSystemTime(Date.now() + 1_500);
+      expect((await memory.get("shared"))?.cacheState).toBe("stale");
+    });
+
+    it('reruns a plain "use cache" function in a request that serves stale entries', async () => {
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 60 });
+        return `value-${++runs}`;
+      }, "test:default-kind-past-revalidate");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 1_500);
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(runs).toBe(2);
+      expect(adapter.calls).toEqual([]);
+    });
+
+    // Next.js's default handler makes a `get()` wait for a pending `set()` of
+    // the same key (its `pendingSets`), so an expired entry is regenerated once.
+    it("regenerates once for concurrent misses, which wait for the pending write", async () => {
+      const regeneration = deferred();
+      const started = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 60 });
+        const run = ++runs;
+        if (run === 2) {
+          started.resolve();
+          await regeneration.promise;
+        }
+        return `value-${run}`;
+      }, "test:default-kind-concurrent-miss");
+
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 1_500);
+      const first = inDynamicRender(() => cached());
+      await started.promise;
+      const second = inDynamicRender(() => cached());
+      await settleMicrotasks();
+      expect(runs).toBe(2);
+
+      regeneration.resolve();
+      expect(await first).toBe("value-2");
+      expect(await second).toBe("value-2");
+      expect(runs).toBe(2);
+      expect(adapter.calls).toEqual([]);
+    });
+
+    it("generates once when two misses read the key at the same time", async () => {
+      const regeneration = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        const run = ++runs;
+        await regeneration.promise;
+        return `value-${run}`;
+      }, "test:default-kind-simultaneous-miss");
+
+      // Both read before either claims the generation.
+      const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      regeneration.resolve();
+      expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
+      expect(runs).toBe(1);
+    });
+
+    it("releases every waiting miss at once when the holder stores nothing", async () => {
+      const holder = deferred();
+      const started = deferred();
+      const waiters = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        // No-store: the memory handler keeps nothing at revalidate 0.
+        cacheLife({ revalidate: 0, expire: 600 });
+        const run = ++runs;
+        if (run === 1) {
+          started.resolve();
+          await holder.promise;
+        } else {
+          await waiters.promise;
+        }
+        return `value-${run}`;
+      }, "test:default-kind-no-store-waiters");
+
+      const first = inDynamicRender(() => cached());
+      await started.promise;
+      const rest = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      // Both waiters read a miss again and run together, not one after another.
+      holder.resolve();
+      await settleMicrotasks();
+      expect(runs).toBe(3);
+      waiters.resolve();
+      expect(await first).toBe("value-1");
+      expect((await Promise.all(rest)).sort()).toEqual(["value-2", "value-3"]);
+    });
+
+    it("generates different root params concurrently once the redirect is stored", async () => {
+      const coarse = deferred();
+      const started = deferred();
+      const specific = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        const lang = await getRootParam("lang");
+        const run = ++runs;
+        if (run === 1) {
+          started.resolve();
+          await coarse.promise;
+        } else {
+          await specific.promise;
+        }
+        return `${String(lang)}-${run}`;
+      }, "test:default-kind-root-param-misses");
+      const withLang = (lang: string) =>
+        inDynamicRender(() => runWithRootParamsScope({ lang }, () => cached()));
+
+      // A cold isolate: every call reads the coarse key, and waits on "en".
+      const en = withLang("en");
+      await started.promise;
+      const others = [withLang("fr"), withLang("fr"), withLang("de")];
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      // Through the redirect, "fr" and "de" each claim their own entry: they run
+      // together, and the second "fr" waits for the first.
+      coarse.resolve();
+      expect(await en).toBe("en-1");
+      await settleMicrotasks();
+      expect(runs).toBe(3);
+      specific.resolve();
+      const [fr, frAgain, de] = await Promise.all(others);
+      expect(frAgain).toBe(fr);
+      expect(fr).toMatch(/^fr-[23]$/);
+      expect(de).toMatch(/^de-[23]$/);
+      expect(runs).toBe(3);
+    });
+
+    it("refreshes a tag-stale entry once, and later reads wait for the refresh", async () => {
+      const refresh = deferred();
+      const started = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheTag("default-kind-stale-refresh");
+        cacheLife({ revalidate: 60, expire: 600 });
+        const run = ++runs;
+        if (run === 2) {
+          started.resolve();
+          await refresh.promise;
+        }
+        return `value-${run}`;
+      }, "test:default-kind-stale-refresh");
+
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 10);
+      await inRequest(async () => revalidateTag("default-kind-stale-refresh", { expire: 600 }));
+      vi.setSystemTime(Date.now() + 10);
+
+      // Served stale, refreshing in the background.
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      await started.promise;
+      // A later read waits for that refresh instead of starting another.
+      const later = inDynamicRender(() => cached());
+      await settleMicrotasks();
+      expect(runs).toBe(2);
+
+      refresh.resolve();
+      expect(await later).toBe("value-2");
+      expect(runs).toBe(2);
+    });
+
+    it("lets a waiting miss generate the entry when the pending generation fails", async () => {
+      const regeneration = deferred();
+      const started = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 60 });
+        const run = ++runs;
+        if (run === 1) {
+          started.resolve();
+          await regeneration.promise;
+          throw new Error("generation failed");
+        }
+        return `value-${run}`;
+      }, "test:default-kind-concurrent-miss-failure");
+
+      const first = inDynamicRender(() => cached());
+      await started.promise;
+      const second = inDynamicRender(() => cached());
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      regeneration.resolve();
+      await expect(first).rejects.toThrow("generation failed");
+      expect(await second).toBe("value-2");
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(runs).toBe(2);
+    });
+  });
+
+  it("sizes the default kind's memory handler from cacheMaxMemorySize", async () => {
+    let runs = 0;
+    const cached = registerCachedFunction(async () => `value-${++runs}`, "test:default-kind-sized");
+    expect(await cached()).toBe("value-1");
+
+    // Configuring the same size again (both entries do at load) keeps entries.
+    const before = getUseCacheHandler("");
+    configureMemoryCacheHandler({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    expect(getUseCacheHandler("")).toBe(before);
+    expect(await cached()).toBe("value-1");
+
+    // `cacheMaxMemorySize: 0` disables the in-memory cache, as in Next.js; the
+    // default kind still does not fall back to the adapter.
+    configureMemoryCacheHandler({ cacheMaxMemorySize: 0 });
+    expect(getUseCacheHandler("")).not.toBe(before);
+    expect(await cached()).toBe("value-2");
+    expect(await cached()).toBe("value-3");
+    expect(adapter.calls).toEqual([]);
+
+    // The request-only stages size the default kind without touching the data handler.
+    configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    expect(getDataCacheHandler()).toBe(adapter);
+    expect(getUseCacheHandler("")).not.toBe(before);
+    configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });
+
+    // Nothing is stored at size zero, so a concurrent call doesn't wait on another.
+    const release = deferred();
+    const started = deferred();
+    let blockingRuns = 0;
+    const blocking = registerCachedFunction(async () => {
+      blockingRuns++;
+      started.resolve();
+      await release.promise;
+      return blockingRuns;
+    }, "test:default-kind-sized-zero-concurrent");
+    const first = blocking();
+    await started.promise;
+    const second = blocking();
+    await settleMicrotasks();
+    expect(blockingRuns).toBe(2);
+    release.resolve();
+    await Promise.all([first, second]);
+  });
+});
+
+describe('"use cache" handler routing without an adapter', () => {
+  afterEach(() => {
+    setDataCacheHandler(new MemoryCacheHandler());
+  });
+
+  it("shares the one memory handler between the default and remote kinds", () => {
+    const memory = new MemoryCacheHandler();
+    setDataCacheHandler(memory);
+    expect(getUseCacheHandler("")).toBe(memory);
+    expect(getUseCacheHandler("remote")).toBe(memory);
+    expect(getUseCacheHandlers()[0]).toBe(memory);
+  });
+
+  it("disables every kind while the no-op handler is installed (prerendering)", async () => {
+    const noop = new NoOpCacheHandler();
+    setDataCacheHandler(noop);
+    expect(getUseCacheHandler("")).toBe(noop);
+    expect(getUseCacheHandler("remote")).toBe(noop);
+
+    let runs = 0;
+    const cached = registerCachedFunction(async () => ++runs, "test:default-kind-noop");
+    await cached();
+    await cached();
+    expect(runs).toBe(2);
+
+    // Nothing is stored for a concurrent miss to read, so it doesn't wait.
+    const release = deferred();
+    const blocking = registerCachedFunction(async () => {
+      await release.promise;
+      return ++runs;
+    }, "test:default-kind-noop-concurrent");
+    const calls = [blocking(), blocking()];
+    await settleMicrotasks();
+    release.resolve();
+    expect(new Set(await Promise.all(calls)).size).toBe(2);
+  });
+
+  // Next.js maps `remote` to its default handler when none is configured, and
+  // that handler's pending sets apply whichever kind reached it.
+  it('shares one generation among concurrent "use cache: remote" misses in the fallback memory', async () => {
+    setDataCacheHandler(new MemoryCacheHandler());
+    const release = deferred();
+    let runs = 0;
+    const cached = registerCachedFunction(
+      async () => {
+        const run = ++runs;
+        await release.promise;
+        return `value-${run}`;
+      },
+      "test:remote-kind-fallback-concurrent",
+      "remote",
+    );
+
+    const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+    await settleMicrotasks();
+    expect(runs).toBe(1);
+    release.resolve();
+    expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
+  });
+
+  it("sizes the fallback memory handler in a stage that never configures it", async () => {
+    // A request-only stage (middleware, instrumentation) with no adapter: only
+    // configureUseCacheMemorySize ran, and no data handler is registered yet.
+    const handlerKey = Symbol.for("vinext.cacheHandler");
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = globals[handlerKey];
+    delete globals[handlerKey];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });
+      let runs = 0;
+      const cached = registerCachedFunction(async () => ++runs, "test:request-stage-sized-zero");
+      await cached();
+      await cached();
+      expect(runs).toBe(2);
+      expect(getUseCacheHandler("")).toBe(getDataCacheHandler());
+
+      // A registered handler is kept.
+      const registered = new MemoryCacheHandler();
+      setDataCacheHandler(registered);
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      expect(getDataCacheHandler()).toBe(registered);
+    } finally {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      globals[handlerKey] = previous;
+    }
+  });
+
+  it("recognises isolate-local handlers from another copy of the module", () => {
+    // Duplicated stage modules (and the prerender process) each have their own
+    // handler classes, so `instanceof` fails; the shared brand still matches.
+    const foreign: CacheHandler = Object.assign(
+      {
+        get: async () => null,
+        set: async () => {},
+        revalidateTag: async () => {},
+      },
+      { [Symbol.for("vinext.isolateLocalCacheHandler")]: "none" },
+    );
+    expect(foreign instanceof NoOpCacheHandler).toBe(false);
+    setDataCacheHandler(foreign);
+    expect(getDataCacheHandler()).toBe(foreign);
+    expect(getUseCacheHandler("")).toBe(foreign);
+  });
+});

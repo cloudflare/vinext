@@ -109,7 +109,18 @@ export type CacheHandler = {
   resetRequestCache?(): void;
 };
 
+/**
+ * Marks a handler whose entries stay in this isolate (or that keeps none). A
+ * `Symbol.for` brand rather than `instanceof`, because duplicated stage modules
+ * (and the prerender process's own copy) each have their own copy of a class.
+ * The value says whether it keeps entries in memory or keeps none.
+ */
+const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
+type IsolateLocalStorage = "memory" | "none";
+
 export class NoOpCacheHandler implements CacheHandler {
+  readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "none";
+
   async get(_key: string, _ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     return null;
   }
@@ -213,13 +224,22 @@ type TagManifestEntry = {
 };
 
 export class MemoryCacheHandler implements CacheHandler {
+  readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage;
   private store = new Map<string, MemoryEntry>();
   private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
   private currentMemoryCacheSize = 0;
+  /**
+   * Whether an entry past its time-based revalidate (or expire) is a miss
+   * instead of a stale hit. Tag-stale entries are still served stale.
+   */
+  protected readonly missOnTimeRevalidate: boolean = false;
 
   constructor(options?: number | MemoryCacheHandlerOptions) {
     this.maxMemoryCacheSize = resolveMemoryCacheMaxSize(options);
+    // At size zero nothing is stored, so it is a no-op store, as Next.js's
+    // `createDefaultCacheHandler(0)` is.
+    this[ISOLATE_LOCAL_HANDLER] = this.maxMemoryCacheSize === 0 ? "none" : "memory";
   }
 
   private estimateEntrySize(entry: MemoryEntry): number {
@@ -269,6 +289,19 @@ export class MemoryCacheHandler implements CacheHandler {
       hasStaleTag ||= this.isTagStale(tag, entry.lastModified);
     }
 
+    const requestedRevalidate = readPositiveNumberField(ctx, "revalidate");
+    const requestedRevalidateAt =
+      requestedRevalidate === undefined ? null : entry.lastModified + requestedRevalidate * 1000;
+    const isPastRevalidate =
+      (entry.revalidateAt !== null && now > entry.revalidateAt) ||
+      (requestedRevalidateAt !== null && now > requestedRevalidateAt) ||
+      (entry.expireAt !== null && now > entry.expireAt);
+    if (this.missOnTimeRevalidate && isPastRevalidate) {
+      // Not worth serving stale and warming in a store likely to evict it.
+      this.deleteEntry(key);
+      return null;
+    }
+
     this.touchEntry(key, entry);
 
     if (entry.expireAt !== null && now > entry.expireAt) {
@@ -280,9 +313,6 @@ export class MemoryCacheHandler implements CacheHandler {
       };
     }
 
-    const requestedRevalidate = readPositiveNumberField(ctx, "revalidate");
-    const requestedRevalidateAt =
-      requestedRevalidate === undefined ? null : entry.lastModified + requestedRevalidate * 1000;
     const isStale =
       hasStaleTag ||
       (entry.revalidateAt !== null && now > entry.revalidateAt) ||
@@ -413,6 +443,18 @@ const CONFIGURED_HANDLER_KEY = Symbol.for("vinext.configuredCacheHandler");
 const EXPLICIT_HANDLER_KEY = Symbol.for("vinext.explicitCacheHandler");
 const LAZY_HANDLER_KEY = Symbol.for("vinext.lazyCacheHandler");
 const globalHandlers = globalThis as unknown as Record<PropertyKey, CacheHandler>;
+// `cacheMaxMemorySize`, as the entries configured it at load.
+const DEFAULT_KIND_MAX_SIZE_KEY = Symbol.for("vinext.useCacheDefaultHandlerMaxSize");
+const globalSizes = globalThis as unknown as Record<PropertyKey, number | undefined>;
+
+/**
+ * The memory handler used when no data cache adapter is registered, sized from
+ * `cacheMaxMemorySize` even in a stage that never calls
+ * `configureMemoryCacheHandler` (the request-only stages).
+ */
+function createFallbackMemoryHandler(): MemoryCacheHandler {
+  return new MemoryCacheHandler(globalSizes[DEFAULT_KIND_MAX_SIZE_KEY]);
+}
 
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
@@ -429,7 +471,7 @@ class LazyDataCacheHandler implements CacheHandler {
           return registered;
         }
 
-        const fallback = new MemoryCacheHandler();
+        const fallback = createFallbackMemoryHandler();
         globalHandlers[HANDLER_KEY] = fallback;
         globalHandlers[CONFIGURED_HANDLER_KEY] = fallback;
         delete globalHandlers[LAZY_HANDLER_KEY];
@@ -461,10 +503,156 @@ class LazyDataCacheHandler implements CacheHandler {
 }
 
 function getActiveHandler(): CacheHandler {
-  return globalHandlers[HANDLER_KEY] ?? (globalHandlers[HANDLER_KEY] = new MemoryCacheHandler());
+  return (
+    globalHandlers[HANDLER_KEY] ?? (globalHandlers[HANDLER_KEY] = createFallbackMemoryHandler())
+  );
+}
+
+// Plain "use cache" (Next's `cacheHandlers.default`) keeps its entries in this
+// isolate's memory, sized by `cacheMaxMemorySize`, whatever data cache adapter is
+// configured. Stored on globalThis so duplicated stage modules share it.
+const DEFAULT_KIND_HANDLER_KEY = Symbol.for("vinext.useCacheDefaultHandler");
+
+/**
+ * Whether a handler already keeps its entries in this isolate (or keeps none),
+ * so plain "use cache" can share it instead of a memory handler of its own.
+ */
+function isolateLocalStorage(handler: CacheHandler): IsolateLocalStorage | undefined {
+  const storage = (handler as Partial<Record<typeof ISOLATE_LOCAL_HANDLER, unknown>>)[
+    ISOLATE_LOCAL_HANDLER
+  ];
+  return storage === "memory" || storage === "none" ? storage : undefined;
+}
+
+function isIsolateLocalHandler(handler: CacheHandler): boolean {
+  return isolateLocalStorage(handler) !== undefined;
+}
+
+// In-flight "use cache" generations per memory handler and key, like the `pendingSets`
+// of Next.js's default handler: a miss on a key being generated waits for that
+// write and reads again, instead of running the function a second time.
+const PENDING_GENERATIONS_KEY = Symbol.for("vinext.useCacheDefaultPendingGenerations");
+const globalPending = globalThis as unknown as Record<
+  PropertyKey,
+  WeakMap<CacheHandler, Map<string, Promise<void>>> | undefined
+>;
+
+function getPendingGenerations(
+  handler: CacheHandler,
+  create: boolean,
+): Map<string, Promise<void>> | undefined {
+  // Only in an isolate-local memory store, whichever kind reaches it (without an
+  // adapter, "use cache: remote" too, as Next's `remote` falls back to its
+  // default handler): there a waiting miss reads the pending entry. A no-op
+  // store would only serialize the misses, and an adapter is shared by other
+  // isolates this map can't see.
+  if (isolateLocalStorage(handler) !== "memory") return undefined;
+  const byHandler = (globalPending[PENDING_GENERATIONS_KEY] ??= new WeakMap());
+  let pending = byHandler.get(handler);
+  if (!pending && create) byHandler.set(handler, (pending = new Map()));
+  return pending;
+}
+
+/**
+ * The write of a `"use cache"` entry another call is generating for this key,
+ * in an isolate-local memory store, to wait for before reading it.
+ */
+export function getPendingUseCacheGeneration(
+  handler: CacheHandler,
+  key: string,
+): Promise<void> | undefined {
+  return getPendingGenerations(handler, false)?.get(key);
+}
+
+/**
+ * Claim the generation of a `"use cache"` entry for this key until `settled`
+ * settles, so concurrent misses wait for its write. Returns the pending write
+ * of the call that already holds the claim, for a losing miss to wait for and
+ * read again, or `undefined` when the caller may generate: it holds the claim,
+ * or the handler isn't an isolate-local memory store.
+ */
+export function claimPendingUseCacheGeneration(
+  handler: CacheHandler,
+  key: string,
+  settled: Promise<unknown>,
+): Promise<void> | undefined {
+  const pending = getPendingGenerations(handler, true);
+  if (!pending) return undefined;
+  const holder = pending.get(key);
+  if (holder) return holder;
+  const done = settled.then(
+    () => undefined,
+    () => undefined,
+  );
+  pending.set(key, done);
+  void done.then(() => {
+    if (pending.get(key) === done) pending.delete(key);
+  });
+  return undefined;
+}
+
+/**
+ * The default kind's own memory store, like Next.js's default "use cache"
+ * handler (server/lib/cache-handlers/default.ts): an entry past its revalidate
+ * time is a miss rather than served stale and regenerated in the background,
+ * while an entry with a stale tag is still served stale.
+ */
+class DefaultUseCacheMemoryHandler extends MemoryCacheHandler {
+  protected override readonly missOnTimeRevalidate = true;
+}
+
+function getDefaultKindMemoryHandler(): CacheHandler {
+  return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??= new DefaultUseCacheMemoryHandler(
+    globalSizes[DEFAULT_KIND_MAX_SIZE_KEY],
+  ));
+}
+
+/**
+ * The handler for a `"use cache"` kind, as Next.js's `getCacheHandler(kind)`
+ * (server/use-cache/handlers.ts) picks it:
+ *
+ * - plain `"use cache"` (kind `""`) and `"use cache: default"` are in-memory
+ *   per isolate. They share the data handler when that is itself isolate-local
+ *   (the default memory handler, or the no-op handler prerendering installs),
+ *   and otherwise use a memory handler of their own.
+ * - `"use cache: remote"` and other named kinds use the configured data cache
+ *   adapter, which without one is the same memory handler, as Next's `remote`
+ *   falls back to `default`.
+ */
+export function getUseCacheHandler(kind: string): CacheHandler {
+  const dataHandler = getActiveHandler();
+  const isDefaultKind = kind === "" || kind === "default";
+  if (!isDefaultKind || isIsolateLocalHandler(dataHandler)) return dataHandler;
+  return getDefaultKindMemoryHandler();
+}
+
+/**
+ * Every distinct handler `"use cache"` entries may be stored in, for tag
+ * invalidation, as Next.js's `getCacheHandlers()` revalidates each of them.
+ */
+export function getUseCacheHandlers(): CacheHandler[] {
+  const handlers = [getActiveHandler()];
+  const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  if (defaultKind && defaultKind !== handlers[0]) handlers.push(defaultKind);
+  return handlers;
+}
+
+/**
+ * Size plain `"use cache"`'s memory store from `cacheMaxMemorySize`, leaving the
+ * data cache handler alone. Every entry that can run a `"use cache"` function
+ * calls it at load, the request-only stages (middleware, instrumentation) too.
+ */
+export function configureUseCacheMemorySize(options?: MemoryCacheHandlerOptions): void {
+  const maxSize = resolveMemoryCacheMaxSize(options);
+  // Keep the default kind's entries unless the size changes.
+  if (globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] !== maxSize) {
+    globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] = maxSize;
+    delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  }
 }
 
 export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions): void {
+  configureUseCacheMemorySize(options);
   const current = globalHandlers[HANDLER_KEY];
   if (current && !(current instanceof MemoryCacheHandler)) return;
   globalHandlers[HANDLER_KEY] = new MemoryCacheHandler(options);

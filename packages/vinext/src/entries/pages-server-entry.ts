@@ -220,6 +220,7 @@ import { resolvePagesI18nRequest } from ${JSON.stringify(_pagesI18nPath)};
 import { normalizePagesDataRequest as __normalizePagesDataRequest, shouldAddTrailingSlashToPagesDataPath as __shouldAddTrailingSlashToPagesDataPath } from ${JSON.stringify(_pagesDataRoutePath)};
 import { isOnDemandRevalidateRequest as __isOnDemandRevalidateRequest } from ${JSON.stringify(_revalidationRequestPath)};
 import __pagesClientAssets from "virtual:vinext-pages-client-assets";
+import { configureUseCacheMemorySize as __configureUseCacheMemorySize } from "vinext/shims/cache-handler";
 ${instrumentationImportCode}
 
 ${instrumentationInitCode}
@@ -234,6 +235,8 @@ export const hasRequestAwareDocument = ${JSON.stringify(hasRequestAwareDocument)
 export const vinextConfig = ${vinextConfigJson};
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
+// Middleware and instrumentation can run plain "use cache" in this stage.
+__configureUseCacheMemorySize({ cacheMaxMemorySize: vinextConfig.cacheMaxMemorySize });
 
 // The Worker request stage strips basePath before calling this, so the data
 // path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
