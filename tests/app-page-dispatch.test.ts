@@ -8869,6 +8869,33 @@ describe("app page dispatch", () => {
     expect(buildPageElement).toHaveBeenCalled();
   });
 
+  it("renders fresh instead of serving fallback shell HTML when the request has a script nonce", async () => {
+    // The shell HTML is built once without a nonce, so a nonce-bearing request
+    // renders per request and every script gets the request's nonce.
+    const buildPageElement = createParamTextPageElement("fresh");
+    const isrGet = createPprBlogFallbackShellGetter(false);
+    let ssrScriptNonce: string | undefined;
+    const { options } = createPprBlogDispatchOptions({
+      buildPageElement,
+      isrGet,
+      loadSsrHandler: async () => ({
+        async handleSsr(_rscStream, _navigationContext, _fontData, ssrOptions) {
+          ssrScriptNonce = ssrOptions?.scriptNonce;
+          return createStream(["<html><head></head><body>fresh render</body></html>"]);
+        },
+      }),
+    });
+
+    const response = await dispatchAppPage({ ...options, scriptNonce: "request-nonce" });
+
+    expect(isrGet).not.toHaveBeenCalledWith("shell:/en/blog/[slug]");
+    const body = await response.text();
+    expect(body).toContain("fresh render");
+    expect(body).not.toContain("Locale: en");
+    expect(buildPageElement).toHaveBeenCalled();
+    expect(ssrScriptNonce).toBe("request-nonce");
+  });
+
   it("serves stale static PPR fallback-shell HTML without regenerating the shell key", async () => {
     const buildPageElement = createParamTextPageElement();
     const isrGet = createPprBlogFallbackShellGetter(true);
