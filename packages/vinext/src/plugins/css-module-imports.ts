@@ -68,3 +68,39 @@ export function createCssModuleImportCompatibilityPlugin(
     },
   };
 }
+
+// A CSS Module request without a query, or with only Vite's internal
+// `?used` / `?direct` markers. `?inline`, `?raw` and `?url` requests are
+// strings, not stylesheets, so they keep Vite's tree-shakeable result.
+const CSS_MODULE_STYLESHEET_ID_RE = /\.module\.(?:css|scss|sass)(?:\?(?:used|direct)\b.*)?$/i;
+const CSS_MODULE_STRING_QUERY_RE = /[?&](?:inline|raw|url)(?:&|=|$)/;
+
+/**
+ * Keeps a CSS Module's stylesheet in the build when the module is imported
+ * only for its side effect (`import "./x.module.css"`, or a module that does
+ * that and is itself imported for its side effect).
+ *
+ * Next.js marks CSS Modules `sideEffects: true` in both the Pages layer and
+ * the App layer (build/webpack/config/blocks/css/index.ts:263-264 and
+ * 283-284), and all CSS on the server (index.ts:373-374), so webpack never
+ * drops an unused CSS Module and its stylesheet is emitted and linked.
+ * Vite's vite:css-post instead returns `moduleSideEffects: false` for a CSS
+ * Module (only global CSS gets "no-treeshake"), so Rolldown tree-shakes an
+ * unused CSS Module, vite:css-post never sees it in a rendered chunk, and the
+ * stylesheet disappears from the build. This post transform runs after
+ * vite:css-post and restores Next.js's "CSS Modules have side effects".
+ */
+export function createCssModuleSideEffectsPlugin(): Plugin {
+  return {
+    name: "vinext:css-module-side-effects",
+    apply: "build",
+    enforce: "post",
+    transform: {
+      filter: { id: CSS_MODULE_STYLESHEET_ID_RE },
+      handler(code, id) {
+        if (CSS_MODULE_STRING_QUERY_RE.test(id)) return null;
+        return { code, map: null, moduleSideEffects: "no-treeshake" };
+      },
+    },
+  };
+}

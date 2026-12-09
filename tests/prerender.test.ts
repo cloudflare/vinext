@@ -2568,17 +2568,22 @@ describe("prerenderApp — default mode (app-basic)", () => {
     },
   );
 
-  // ── API routes — always skipped ────────────────────────────────────────────
+  // ── API routes — through static generation, like `next build` ─────────────
 
-  it("skips all API route handlers", () => {
+  it("runs Route Handlers through static generation and skips a mutating one as dynamic", () => {
+    // Outside a static export, `next build` sends every Route Handler path
+    // through static generation (export/routes/app-route.ts), so none is
+    // skipped up front for being an API route.
     const apiSkipped = results.filter(
       (r) => r.status === "skipped" && "reason" in r && r.reason === "api",
     );
-    expect(apiSkipped.length).toBeGreaterThan(0);
+    expect(apiSkipped).toEqual([]);
 
-    // Known API routes
+    // /api/hello exports POST, so Next.js's executePrerender throws a
+    // DynamicServerError for it (server/route-modules/app-route/module.ts,
+    // `prepared.hasNonStaticMethods`) and nothing is stored.
     const hello = findRoute(results, "/api/hello");
-    expect(hello).toMatchObject({ status: "skipped", reason: "api" });
+    expect(hello).toMatchObject({ status: "skipped", reason: "dynamic" });
   });
 
   // ── Written files ──────────────────────────────────────────────────────────
@@ -5089,27 +5094,57 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
     expect(fallbackPostponed).not.toContain("replayNodes");
   });
 
-  it.each([
-    ["no generateStaticParams", null],
-    ["an empty generateStaticParams", []],
-  ])(
-    "keeps the layout's root params in the fallback shells of a page with %s",
-    async (_label, pageStaticParams) => {
-      const { parseAppPprShellState } =
-        await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
-      const { fallbackHtml, fallbackPostponed, renderedPaths } =
-        await prerenderDynamicRootParamRoute(true, undefined, undefined, (pattern) =>
-          pattern === "layouts:[locale]" ? [{ locale: "en" }] : pageStaticParams,
-        );
+  it("keeps the layout's root params in the fallback shells of a page without generateStaticParams", async () => {
+    const { parseAppPprShellState } =
+      await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const { fallbackHtml, fallbackPostponed, renderedPaths } =
+      await prerenderDynamicRootParamRoute(true, undefined, undefined, (pattern) =>
+        pattern === "layouts:[locale]" ? [{ locale: "en" }] : null,
+      );
 
-      expect(renderedPaths).toContain("/en/blog/[slug]");
-      expect(fallbackHtml).toContain("<!--vinext-ppr-dynamic-fallback-shell-->");
-      // The shell records the layout's params, so a request under `en` uses it.
-      expect(parseAppPprShellState(fallbackPostponed ?? undefined)?.generated).toEqual([
-        { locale: "en" },
-      ]);
-    },
-  );
+    expect(renderedPaths).toContain("/en/blog/[slug]");
+    expect(fallbackHtml).toContain("<!--vinext-ppr-dynamic-fallback-shell-->");
+    // The shell records the layout's params, so a request under `en` uses it.
+    expect(parseAppPprShellState(fallbackPostponed ?? undefined)?.generated).toEqual([
+      { locale: "en" },
+    ]);
+  });
+
+  // Under Cache Components, Next.js fails a page whose generateStaticParams,
+  // its own after a layout's or a layout's, returns no params, instead of
+  // passing the parent sets through (build/static-paths/app.ts:794-813,
+  // throwEmptyGenerateStaticParamsError, v16.4.6). The stand-in server
+  // answers the empty result, so the build fails with Next.js's message.
+  it.each([
+    [
+      "the page's own, after its layout's",
+      (pattern: string | null) => (pattern === "layouts:[locale]" ? [{ locale: "en" }] : []),
+    ],
+    [
+      "its layout's",
+      (pattern: string | null) =>
+        pattern === "layouts:[locale]" ? [] : [{ locale: "en", slug: "hello" }],
+    ],
+  ])("fails the build when %s generateStaticParams returns no params", async (_label, staticParamsFor) => {
+    const { EMPTY_GENERATE_STATIC_PARAMS_MESSAGE } =
+      await import("../packages/vinext/src/shims/internal/empty-generate-static-params-error.js");
+    const { renderedPaths, routes } = await prerenderDynamicRootParamRoute(
+      true,
+      undefined,
+      undefined,
+      staticParamsFor,
+    );
+
+    expect(routes).toContainEqual(
+      expect.objectContaining({
+        error: expect.stringContaining(EMPTY_GENERATE_STATIC_PARAMS_MESSAGE),
+        fatal: true,
+        route: "/:locale/blog/:slug",
+        status: "error",
+      }),
+    );
+    expect(renderedPaths.filter((pathname) => pathname.includes("blog"))).toEqual([]);
+  });
 
   // Ported from Next.js: test/e2e/app-dir/ensure-static-navigation and
   // test/e2e/app-dir/ensure-static-navigation-runtime

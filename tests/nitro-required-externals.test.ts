@@ -182,8 +182,9 @@ exports.created = require("node:module").createRequire(__filename)("cjs-lib-crea
       "feature.js": `module.exports = { value: "deep-created-ext feature" };\n`,
     }),
     writeDualPackage(root, "created-dual-ext"),
-    // An ESM dependency that loads externals with `createRequire`. The Pages
-    // Router server environment bundles it; for the App Router, Nitro does.
+    // An ESM dependency that loads externals with `createRequire`. Both
+    // routers' server environments bundle it (the App Router's under Nitro
+    // since #3219), following its static `createRequire` calls like webpack.
     writePackage(
       root,
       "esm-lib",
@@ -203,8 +204,9 @@ export const value = () => [
   nested,
 ];
 `,
-        // Only `esm-lib` resolves this copy. Nitro traces it when it bundles
-        // `esm-lib`; vinext's bundled `createRequire` can't load it.
+        // Only `esm-lib` resolves this copy, so the call is bundled from
+        // esm-lib's file rather than left to a runtime `require` that would
+        // look from the output directory.
         "node_modules/nested-ext/package.json": JSON.stringify({ name: "nested-ext" }),
         "node_modules/nested-ext/index.js": `module.exports = { value: "nested-ext loaded" };\n`,
       },
@@ -449,7 +451,13 @@ describe.each(["pages", "app"] as const)("Nitro output server externals (%s rout
         "created-dual-ext cjs",
         "deep-created-ext feature",
         "resolved-created-ext resolved",
-        router === "app" ? "nested-ext loaded" : "nested-ext missing",
+        // Both routers bundle esm-lib, and its `createRequire(import.meta.url)`
+        // call is followed as a require from esm-lib's own file, as webpack's
+        // Node parser does for `next build` (CommonJsImportsParserPlugin,
+        // `javascript.createRequire` on for Node targets). Next then bundles the
+        // copy only esm-lib resolves (build/handle-externals.ts, the
+        // transitive-externals check), so the nested copy loads.
+        "nested-ext loaded",
         "resolved-lib-ext resolved",
         "cjs-lib-created-ext loaded",
         "shadowed-ext,shadowed-load-ext,function",

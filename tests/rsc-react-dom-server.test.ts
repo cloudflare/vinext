@@ -63,8 +63,10 @@ describe("vinext:rsc-react-dom-server", () => {
     expect(code).toContain('import.meta.viteRsc.loadModule("ssr", "index")');
     expect(code).toContain("export async function renderToReadableStream");
     expect(code).toContain('export const renderToString = legacyApi("renderToString")');
+    // The server's own Fizz build, condition-resolved (server.node on Node).
     expect(generateSsrEntry()).toContain(
-      'export const __vinextReactDomServerEdge = () => import("react-dom/server.edge");',
+      'export const __vinextReactDomServer = () => import("react-dom/server");',
     );
+    expect(generateSsrEntry()).not.toContain("react-dom/server.edge");
   });
 });

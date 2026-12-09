@@ -35,8 +35,8 @@ import type { Plugin } from "vite";
 export const RSC_REACT_DOM_SERVER_ID = "virtual:vinext-rsc-react-dom-server";
 const RESOLVED_RSC_REACT_DOM_SERVER_ID = "\0" + RSC_REACT_DOM_SERVER_ID;
 
-/** The SSR entry's export that imports the SSR environment's `react-dom/server.edge`. */
-export const SSR_REACT_DOM_SERVER_EXPORT = "__vinextReactDomServerEdge";
+/** The SSR entry's export that imports the SSR environment's `react-dom/server`. */
+export const SSR_REACT_DOM_SERVER_EXPORT = "__vinextReactDomServer";
 
 // The error Next.js's server-graph transform raises for `react-dom/server` in
 // app code: crates/next-custom-transforms/src/transforms/react_server_components.rs

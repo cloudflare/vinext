@@ -39,10 +39,13 @@ export function generateSsrEntry(
   return `
 export * from ${JSON.stringify(entryPath)};
 // The Fizz build route handlers and server components reach through
-// \`react-dom/server.edge\` (plugins/rsc-react-dom-server.ts): it renders here,
-// with the client React the SSR environment loads. Imported on first use, so
+// \`react-dom/server*\` (plugins/rsc-react-dom-server.ts): it renders here,
+// with the client React the SSR environment loads. The condition-resolved
+// entry is the server's own Fizz build, the one its HTML renders with: Node's
+// on Node, the edge build on workerd. Next.js's alias picks the same by
+// runtime (build/webpack/alias/react-dom-server.js). Imported on first use, so
 // an app that never renders with it doesn't load it.
-export const ${SSR_REACT_DOM_SERVER_EXPORT} = () => import("react-dom/server.edge");
+export const ${SSR_REACT_DOM_SERVER_EXPORT} = () => import("react-dom/server");
 ${
   defaultExport !== "ssrEntry"
     ? `

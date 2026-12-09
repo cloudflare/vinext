@@ -445,8 +445,9 @@ try {
   filenameReadable = fs.statSync(filename).isFile();
 } catch {}
 try {
-  // Next/Webpack's source identity can resolve dependency-local packages.
-  // Portable emitted identity deliberately cannot once output is relocated.
+  // A static call on a createRequire(import.meta.url) binding is followed at
+  // build time, as webpack's Node parser does: Node builds bundle this
+  // dependency-local package. Workers have no such require.
   requireNestedPackage = require("esm-nested-require-target").value === "nested-package";
 } catch {}
 try {
@@ -1063,7 +1064,7 @@ describe("bundled module identity on the hybrid Node production runtime", () => 
     expect(htmlValue(html, "nested-runtime-path")).toContain(
       path.join(canonicalRoot, "dist/server"),
     );
-    expectFunctionalIdentity(html, { requireNestedPackage: false, requirePackage: true });
+    expectFunctionalIdentity(html, { requireNestedPackage: true, requirePackage: true });
     const filenames = expectDirectModuleIdentity(html, {
       siblingReadable: true,
       siblingResourceReadable: true,
@@ -1088,7 +1089,7 @@ describe("bundled module identity on the hybrid Node production runtime", () => 
     expect(staticResponse.status).toBe(200);
     const staticHtml = await staticResponse.text();
     expectFunctionalIdentity(staticHtml, {
-      requireNestedPackage: false,
+      requireNestedPackage: true,
       requirePackage: true,
     });
     const staticFilenames = expectDirectModuleIdentity(staticHtml, {
@@ -1107,7 +1108,7 @@ describe("bundled module identity on the hybrid Node production runtime", () => 
     const appResponse = await fetch(`${baseUrl}/`);
     expect(appResponse.status).toBe(200);
     const appHtml = await appResponse.text();
-    expectFunctionalIdentity(appHtml, { requireNestedPackage: false, requirePackage: true });
+    expectFunctionalIdentity(appHtml, { requireNestedPackage: true, requirePackage: true });
     const appFilenames = expectDirectModuleIdentity(appHtml, {
       siblingReadable: true,
       siblingResourceReadable: true,
@@ -1115,7 +1116,7 @@ describe("bundled module identity on the hybrid Node production runtime", () => 
     });
     expectEmittedModuleIdentity(appFilenames, emittedIdentityFiles, serverDir, "filesystem", "rsc");
     const appIdentity = expectAppEsmIdentity(appHtml, {
-      requireNestedPackage: false,
+      requireNestedPackage: true,
       requirePackage: true,
     });
     expect(appIdentity.filename).toContain(path.join(canonicalRoot, "dist/server"));
@@ -1541,7 +1542,7 @@ describe("bundled module identity on the Nitro Node runtime", () => {
     expect(htmlValue(html, "nested-runtime-path")).toContain(
       path.join(canonicalRoot, ".output/server"),
     );
-    expectFunctionalIdentity(html, { requireNestedPackage: false, requirePackage: true });
+    expectFunctionalIdentity(html, { requireNestedPackage: true, requirePackage: true });
     const filenames = expectDirectModuleIdentity(html, {
       siblingReadable: true,
       siblingResourceReadable: true,
@@ -1580,7 +1581,7 @@ describe("bundled module identity on the Nitro Node runtime", () => {
     const staticResponse = await fetch(`${baseUrl}/cjs-dependency-globals-static`);
     expect(staticResponse.status).toBe(200);
     const staticHtml = await staticResponse.text();
-    expectFunctionalIdentity(staticHtml, { requireNestedPackage: false, requirePackage: true });
+    expectFunctionalIdentity(staticHtml, { requireNestedPackage: true, requirePackage: true });
     const staticFilenames = expectDirectModuleIdentity(staticHtml, {
       siblingReadable: true,
       siblingResourceReadable: true,
@@ -1607,7 +1608,7 @@ describe("bundled module identity on the Nitro Node runtime", () => {
     const appResponse = await fetch(`${baseUrl}/`);
     expect(appResponse.status).toBe(200);
     const appHtml = await appResponse.text();
-    expectFunctionalIdentity(appHtml, { requireNestedPackage: false, requirePackage: true });
+    expectFunctionalIdentity(appHtml, { requireNestedPackage: true, requirePackage: true });
     const appFilenames = expectDirectModuleIdentity(appHtml, {
       siblingReadable: true,
       siblingResourceReadable: true,
@@ -1623,7 +1624,7 @@ describe("bundled module identity on the Nitro Node runtime", () => {
       "nitro-ssr",
     );
     const appIdentity = expectAppEsmIdentity(appHtml, {
-      requireNestedPackage: false,
+      requireNestedPackage: true,
       requirePackage: true,
     });
     expect(appIdentity.filename).toContain(path.join(canonicalRoot, ".output/server"));

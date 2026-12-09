@@ -1293,6 +1293,84 @@ describe("optimizeDeps.exclude for vinext", () => {
     }
   }, 15000);
 
+  // The App Router Worker's request path imports vinext's image server modules
+  // and through the image-config shim ipaddr.js, which a cold start otherwise
+  // discovers on the first request, re-optimizing the rsc deps under it.
+  it("pre-bundles ipaddr.js for the App Router Cloudflare rsc environment in dev", async () => {
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const plugins = vinext();
+    const mainPlugin = plugins.find(
+      (p: any) =>
+        p.name === "vinext:config" &&
+        typeof p.config === "function" &&
+        typeof p.configEnvironment === "function",
+    );
+    expect(mainPlugin).toBeDefined();
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-cf-app-dev-optdeps-"));
+    const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+    await fsp.symlink(rootNodeModules, path.join(tmpDir, "node_modules"), "junction");
+    await fsp.mkdir(path.join(tmpDir, "app"), { recursive: true });
+    await fsp.writeFile(
+      path.join(tmpDir, "app", "layout.tsx"),
+      `export default function Layout({ children }: { children: React.ReactNode }) { return <html><body>{children}</body></html>; }`,
+    );
+    await fsp.writeFile(
+      path.join(tmpDir, "app", "page.tsx"),
+      `export default function Home() { return <h1>Home</h1>; }`,
+    );
+    await fsp.writeFile(path.join(tmpDir, "next.config.mjs"), `export default {};`);
+
+    try {
+      await (mainPlugin as any).config(
+        {
+          root: tmpDir,
+          build: {},
+          plugins: [{ name: "vite-plugin-cloudflare" }],
+        },
+        { command: "serve" },
+      );
+
+      const environment = () => ({
+        optimizeDeps: { include: [] as string[], exclude: [] as string[] },
+        resolve: { preserveSymlinks: false },
+      });
+      const rsc = environment();
+      const rscNoDiscovery = {
+        ...environment(),
+        optimizeDeps: { include: ["react"], exclude: [] as string[], noDiscovery: true },
+      };
+      await (mainPlugin as any).configResolved({
+        root: tmpDir,
+        cacheDir: path.join(tmpDir, ".vite"),
+        command: "serve",
+        configFile: false,
+        resolve: { alias: [] },
+        server: {},
+        environments: { rsc },
+        logger: createLogger("silent"),
+        plugins: [],
+      });
+      expect(rsc.optimizeDeps.include).toContain("vinext > ipaddr.js");
+
+      // An app that turns discovery off keeps only its own includes.
+      await (mainPlugin as any).configResolved({
+        root: tmpDir,
+        cacheDir: path.join(tmpDir, ".vite"),
+        command: "serve",
+        configFile: false,
+        resolve: { alias: [] },
+        server: {},
+        environments: { rsc: rscNoDiscovery },
+        logger: createLogger("silent"),
+        plugins: [],
+      });
+      expect(rscNoDiscovery.optimizeDeps.include).not.toContain("vinext > ipaddr.js");
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 15000);
+
   it("drops shim specifiers from explicit dev optimizer includes", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
     const plugins = vinext();

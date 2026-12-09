@@ -1886,6 +1886,12 @@ export async function prerenderApp({
 
   let rscHandler: (request: Request) => Promise<Response>;
   let staticParamsMap: StaticParamsMap = {};
+  // Set for each route before its generators run (the route loop is
+  // sequential): under Cache Components, Next.js fails an App Page whose
+  // generateStaticParams, its own or a layout's, returns no params
+  // (build/static-paths/app.ts:794-813, v16.4.6). A Route Handler has no
+  // partial prerendering, so it may return none.
+  let rejectEmptyStaticParams = false;
   // ownedProdServer: a prod server we started ourselves and must close in finally.
   // When the caller passes options._prodServer we use that and do NOT close it.
   let ownedProdServerHandle = null as PrerenderProdServer | null;
@@ -1996,9 +2002,12 @@ export async function prerenderApp({
           params: Record<string, string | string[]>;
           route?: string;
         }) => {
+          // Under Cache Components every empty result fails the page, so a
+          // composed resolver must not pass parents through one.
+          const rejectEmptyResults = rejectEmptyStaticParams;
           // Keeps a parent's own undefined param, which Next.js passes through.
           const parentParamsJson = JSON.stringify(paramsToJson(params));
-          const cacheKey = `${pattern}\0${parentParamsJson}`;
+          const cacheKey = `${pattern}\0${parentParamsJson}\0${rejectEmptyResults}`;
           const cached = staticParamsCache.get(cacheKey);
           if (cached !== undefined) return cached;
           const request = (async () => {
@@ -2011,7 +2020,11 @@ export async function prerenderApp({
             if (route !== undefined) search.set("route", route);
             // Next.js fails an export on any empty generateStaticParams result,
             // so a composed resolver must not pass parents through one.
-            if (mode === "export") search.set("rejectEmptyResults", "1");
+            if (mode === "export" || rejectEmptyResults) search.set("rejectEmptyResults", "1");
+            // The server throws the module's anchored error itself
+            // (shims/internal/empty-generate-static-params-error.ts), which
+            // comes back as the 500 below.
+            if (rejectEmptyResults) search.set("throwOnEmptyResults", "1");
             const res = await fetch(`${baseUrl}/__vinext/prerender/static-params?${search}`, {
               headers: secretHeaders,
             });
@@ -2034,7 +2047,17 @@ export async function prerenderApp({
               return null;
             }
             if (res.status === 204 || text === "null") return null;
-            return staticParamsFromJson(JSON.parse(text)) as Record<string, string | string[]>[];
+            const value = staticParamsFromJson(JSON.parse(text)) as Record<
+              string,
+              string | string[]
+            >[];
+            // A server that predates `throwOnEmptyResults` answers the empty
+            // result instead, so it fails here with Next.js's message and no
+            // user frame (empty-generate-static-params-error.ts).
+            if (rejectEmptyResults && Array.isArray(value) && value.length === 0) {
+              throw new PrerenderUserFunctionError(createEmptyStaticParamsError().message);
+            }
+            return value;
           })();
           // Only cache on success — a rejected or error promise must not poison
           // subsequent lookups for the same route/params combo.
@@ -2196,8 +2219,15 @@ export async function prerenderApp({
     const blockingAllowedPatterns = new Set<string>();
     for (const route of routes) {
       const renderEntryPath = getAppRouteRenderEntryPath(route);
+      // Only an App Page has partial prerendering under Cache Components, so
+      // only its generators must return params (build/static-paths/app.ts:
+      // 794-813, `isRoutePPREnabled`). A static export rejects empty results
+      // with its own message.
+      const isRouteHandler = !renderEntryPath && Boolean(route.routePath);
+      rejectEmptyStaticParams =
+        config.cacheComponents === true && mode !== "export" && !isRouteHandler;
 
-      if (!renderEntryPath && route.routePath) {
+      if (isRouteHandler) {
         // Like `next build`, every Route Handler path goes through static
         // generation (export/routes/app-route.ts); the prerender server
         // decides from the handler's module and run which ones are stored.
@@ -2384,11 +2414,14 @@ export async function prerenderApp({
 
           // Check: no function at all (Node build where map is populated from bundle exports)
           if (typeof generateStaticParamsFn !== "function") {
-            if (rejectMissingRootParams([])) continue;
+            // Next.js rejects an `ensureStatic` route without params
+            // (build/static-paths/app.ts:1136-1141) before validateParams
+            // checks its root params (app.ts:1325-1333, v16.4.6).
             if (ensureStaticNavigation) {
               results.push(ensureStaticParamsError(createMissingGspErrorInStaticRoute(nextPage)));
               continue;
             }
+            if (rejectMissingRootParams([])) continue;
             if (mode === "export") {
               results.push({
                 route: route.pattern,
@@ -2451,20 +2484,31 @@ export async function prerenderApp({
               });
             }
           } else {
-            const results = await generateStaticParamsFn({ params: {} });
-            if (mode === "export" && Array.isArray(results) && results.length === 0) {
+            const ownParamSets = await generateStaticParamsFn({ params: {} });
+            if (mode === "export" && Array.isArray(ownParamSets) && ownParamSets.length === 0) {
               throw emptyStaticExportParamsError(route.pattern);
             }
-            if (rejectMissingRootParams(Array.isArray(results) ? results : [])) continue;
-            if (rejectDynamicParamsFalseMissingParam(Array.isArray(results) ? results : [])) {
+            // Next.js rejects an `ensureStatic` route without params
+            // (build/static-paths/app.ts:1136-1141) before validateParams
+            // checks its root params (app.ts:1325-1333, v16.4.6). An empty
+            // result already failed in the static params map above, as it
+            // fails while the params are generated (app.ts:808-813).
+            if (ensureStaticNavigation && ownParamSets === null) {
+              results.push(ensureStaticParamsError(createMissingGspErrorInStaticRoute(nextPage)));
+              continue;
+            }
+            if (rejectMissingRootParams(Array.isArray(ownParamSets) ? ownParamSets : [])) continue;
+            if (
+              rejectDynamicParamsFalseMissingParam(Array.isArray(ownParamSets) ? ownParamSets : [])
+            ) {
               continue;
             }
             // The resolver can reach the page after an empty layout result at
             // the same pattern, so check these sets against the route too.
             paramSets =
-              results === null
+              ownParamSets === null
                 ? null
-                : routeStaticParamSets(route, Array.isArray(results) ? results : [], {
+                : routeStaticParamSets(route, Array.isArray(ownParamSets) ? ownParamSets : [], {
                     ensureStaticNavigation,
                     partialPrerender: config.cacheComponents === true,
                     staticExport: mode === "export",
@@ -2877,12 +2921,15 @@ export async function prerenderApp({
             // A dynamic Cache Components page is not stored, but Next.js still
             // measures its segment prefetch hints from the cached data it
             // rendered (export/routes/app-page.ts collects them for every
-            // prerendered page), so its document is read for its payload.
+            // prerendered page), so its document is read for its payload. Its
+            // static shell's segments are collected after it too. Neither
+            // depends on prefetchInlining: without it the hint tree carries the
+            // base hints only (collect-segment-data.tsx, `inlining === false`),
+            // and the segments of a postponed page are written all the same
+            // (export/routes/app-page.ts:190-205, v16.4.6).
             const hasCacheComponentData = responseCacheLife !== null || cacheTags.length > 0;
             const measuresDynamicRender =
-              Boolean(config.prefetchInlining) &&
-              config.cacheComponents === true &&
-              hasCacheComponentData;
+              config.cacheComponents === true && hasCacheComponentData;
             if (!ok || (cacheControl.includes("no-store") && !measuresDynamicRender)) {
               await response.body?.cancel();
               return {

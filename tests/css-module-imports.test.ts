@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   createCssModuleImportCompatibilityPlugin,
+  createCssModuleSideEffectsPlugin,
   rewriteCssModuleNamespaceImports,
 } from "../packages/vinext/src/plugins/css-module-imports.js";
 
@@ -135,5 +136,48 @@ describe("CSS Module import compatibility", () => {
     ].join("\n");
 
     expect(rewriteCssModuleNamespaceImports(source)).toBeNull();
+  });
+});
+
+// Next.js marks CSS Modules `sideEffects: true` in the Pages and App layers
+// (build/webpack/config/blocks/css/index.ts:263-264, 283-284).
+describe("CSS Module side effects", () => {
+  const plugin = createCssModuleSideEffectsPlugin();
+  const hook = plugin.transform;
+  const handler = typeof hook === "function" ? hook : hook?.handler;
+  const filter = typeof hook === "object" ? (hook.filter?.id as RegExp) : undefined;
+  const run = (id: string) =>
+    filter?.test(id) ? handler?.call({} as never, "export default {};", id) : null;
+
+  it("runs after vite:css-post, in builds only", () => {
+    expect(plugin.enforce).toBe("post");
+    expect(plugin.apply).toBe("build");
+  });
+
+  it("marks CSS Module stylesheets no-treeshake", () => {
+    for (const id of [
+      "/project/pages/bare.module.css",
+      "/project/styles/theme.module.scss",
+      "/project/styles/theme.module.sass",
+      "/project/pages/bare.module.css?used",
+    ]) {
+      expect(run(id)).toEqual({
+        code: "export default {};",
+        map: null,
+        moduleSideEffects: "no-treeshake",
+      });
+    }
+  });
+
+  it("leaves global CSS and string CSS Module requests to Vite", () => {
+    for (const id of [
+      "/project/styles/global.css",
+      "/project/pages/bare.module.css?inline",
+      "/project/pages/bare.module.css?raw",
+      "/project/pages/bare.module.css?url",
+      "/project/pages/bare.module.less",
+    ]) {
+      expect(run(id) ?? null).toBeNull();
+    }
   });
 });

@@ -352,7 +352,10 @@ import { createNitroDevDepsOptimizerGatePlugin } from "./plugins/nitro-dev-deps-
 import { createClientCompileHintsPlugin } from "./plugins/client-compile-hints.js";
 import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js";
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
-import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
+import {
+  createCssModuleImportCompatibilityPlugin,
+  createCssModuleSideEffectsPlugin,
+} from "./plugins/css-module-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
 import {
   createRouteClientReferencesFallbackPlugin,
@@ -437,6 +440,7 @@ import {
 } from "./plugins/rsc-client-shim-excludes.js";
 import { createServerExternalsManifestPlugin } from "./plugins/server-externals-manifest.js";
 import { createNitroRequiredExternalsPlugin } from "./plugins/nitro-required-externals.js";
+import { createCreateRequireCallsPlugin } from "./plugins/create-require-calls.js";
 import { createTransitiveExternalsPlugin } from "./plugins/transitive-externals.js";
 import { createExternalNextShimsPlugin } from "./plugins/external-next-shims.js";
 import { registerNitroExternalNextShims } from "./build/nitro-external-next-shims.js";
@@ -796,6 +800,16 @@ const PAGES_CLOUDFLARE_WORKER_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
   "vinext > @unpic/react",
   "vinext > ipaddr.js",
 ]);
+
+// The App Router Worker's request path loads vinext's image server modules
+// (server/image-optimization, worker-remote-image), which import the
+// image-config shim and through it ipaddr.js. The shims stay out of the
+// optimizer and the Worker scan never crawls vinext's server modules, so on a
+// cold start the first request discovered ipaddr.js, re-optimized the rsc
+// deps and reloaded while workerd was still importing the old deps files
+// ("The file does not exist at .../deps_rsc/react.react-server-*.js"), and
+// that request hung. Nested through vinext: apps need not depend on it.
+const APP_CLOUDFLARE_WORKER_OPTIONAL_OPTIMIZE_DEPS_INCLUDE = Object.freeze(["vinext > ipaddr.js"]);
 
 // In dev, @vitejs/plugin-rsc can serve "use client" modules nested inside a
 // package straight from node_modules, and Vite does not discover new deps from
@@ -4380,6 +4394,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // `css-modules-data-urls` fixture. See plugins/css-data-url.ts.
     dataUrlCssPlugin(),
     createCssModuleImportCompatibilityPlugin(),
+    // CSS Modules keep their stylesheet when imported only for a side
+    // effect, as in Next.js. See plugins/css-module-imports.ts.
+    createCssModuleSideEffectsPlugin(),
     // Pins `build.cssTarget` where the app leaves it unset. See plugins/css-target.ts.
     createCssTargetPlugin(),
     createDevServerLifecyclePlugin(
@@ -6807,7 +6824,16 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 ]
               : !hasAppDir && hasCloudflarePlugin && hasPagesDir
                 ? PAGES_CLOUDFLARE_WORKER_OPTIONAL_OPTIMIZE_DEPS_INCLUDE
-                : (hostEntryIncludes ?? []);
+                : [
+                    ...(hostEntryIncludes ?? []),
+                    ...(hasAppDir &&
+                    name === "rsc" &&
+                    hasCloudflarePlugin &&
+                    optimizerActive &&
+                    !optimizer.noDiscovery
+                      ? APP_CLOUDFLARE_WORKER_OPTIONAL_OPTIMIZE_DEPS_INCLUDE
+                      : []),
+                  ];
             for (const id of optionalIncludes) {
               const depId = id.slice(id.lastIndexOf(">") + 1).trim();
               if (
@@ -11611,6 +11637,17 @@ export const loadServerActionClient = ${
       isNitroServiceOutput: (id) =>
         !!nitroBuildDir &&
         isPathInside(path.join(canonicalize(nitroBuildDir), "vite/services"), canonicalize(id)),
+    }),
+    // Static `require("x")` calls through `createRequire(import.meta.url)`
+    // resolve and bundle like any require, as webpack's Node parser does, so
+    // the transitive-externals rule below applies to them too. Only builds
+    // that run on Node: workerd bundles everything and has no such require.
+    createCreateRequireCallsPlugin({
+      getRoot: () => root,
+      isNodeServerEnvironment: (environment) =>
+        (environment.name === "rsc" || environment.name === "ssr") &&
+        !hasCloudflarePlugin &&
+        !(hasNitroPlugin && nitroHostRuntime === "worker"),
     }),
     // Preserve importer-relative package identity for nested copies of
     // serverExternalPackages. Next.js refuses to externalize these requests

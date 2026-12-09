@@ -366,6 +366,47 @@ export function walkAst(node: ESTree.Node, visitor: (node: ESTree.Node) => boole
   forEachAstChild(node, (child) => walkAst(child, visitor));
 }
 
+/**
+ * How many declarations in the module bind each name, in any scope. A name
+ * declared once is safe to follow without scope analysis: nothing shadows it.
+ */
+export function declarationCounts(program: ESTree.Program): Map<string, number> {
+  const counts = new Map<string, number>();
+  const declare = (node: ESTree.Node | null | undefined) => {
+    const names = new Set<string>();
+    collectBindingNames(node, names);
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  };
+  walkAst(program, (node) => {
+    // Only declarations can bind a name.
+    // oxlint-disable-next-line typescript/switch-exhaustiveness-check
+    switch (node.type) {
+      case "VariableDeclarator":
+        declare(node.id);
+        break;
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression":
+        if ("id" in node) declare(node.id);
+        for (const param of node.params) declare(param);
+        break;
+      case "ClassDeclaration":
+      case "ClassExpression":
+        declare(node.id);
+        break;
+      case "CatchClause":
+        declare(node.param);
+        break;
+      case "ImportDeclaration":
+        for (const specifier of node.specifiers) declare(specifier.local);
+        break;
+      default:
+        break;
+    }
+  });
+  return counts;
+}
+
 export function collectBindingNames(
   node: ESTree.Node | null | undefined,
   target: Set<string>,

@@ -52,6 +52,14 @@ function isDescendantPath(filePath: string, directory: string): boolean {
   return relative === "" || (!relative.startsWith("../") && relative !== "..");
 }
 
+/**
+ * A folder as isDescendantPath compares it: path.relative ignores case on
+ * Windows, so an ancestor lookup must too.
+ */
+function directoryKey(directory: string): string {
+  return process.platform === "win32" ? directory.toLowerCase() : directory;
+}
+
 function sourceModuleLang(modulePath: string): "js" | "jsx" | "ts" | "tsx" {
   if (/\.(?:mts|cts|ts)$/i.test(modulePath)) return "ts";
   if (/\.tsx$/i.test(modulePath)) return "tsx";
@@ -217,6 +225,14 @@ export function createLayoutOwnedGlobalCssPlugin(
   // plugin-rsc builds RSC and server environments before the client environment.
   // Client deduplication depends on those earlier builds populating the ownership graph.
   const ownerDirectories = new Map<string, Set<string>>();
+  // Every folder that owns a global stylesheet (the union of
+  // ownerDirectories' values), so the client gate looks up an importer's own
+  // owners and ancestor folders instead of scanning every stylesheet's owners.
+  // owningDirectoryNames holds them as stored (an inherited owner matches
+  // exactly); owningDirectories by directoryKey (ancestry, which
+  // path.relative compares case-insensitively on Windows).
+  const owningDirectoryNames = new Set<string>();
+  const owningDirectories = new Set<string>();
   const moduleOwners = new Map<string, Set<string>>();
   const moduleImports = new Map<string, Set<string>>();
   const moduleImporters = new Map<string, Set<string>>();
@@ -273,7 +289,11 @@ export function createLayoutOwnedGlobalCssPlugin(
         stylesheetOwners = new Set();
         ownerDirectories.set(moduleId, stylesheetOwners);
       }
-      for (const owner of addedOwners) stylesheetOwners.add(owner);
+      for (const owner of addedOwners) {
+        stylesheetOwners.add(owner);
+        owningDirectoryNames.add(owner);
+        owningDirectories.add(directoryKey(owner));
+      }
     }
 
     for (const importedId of moduleImports.get(moduleId) ?? []) {
@@ -572,15 +592,18 @@ export function createLayoutOwnedGlobalCssPlugin(
    * one, no import of the importer is owned (see the client resolveId).
    */
   function mayOwnImport(importer: string, importerPath: string): boolean {
-    const importerOwners = moduleOwners.get(graphModuleId(importer));
-    for (const owners of ownerDirectories.values()) {
-      for (const owner of owners) {
-        if (importerOwners?.has(owner) === true || isDescendantPath(importerPath, owner)) {
-          return true;
-        }
-      }
+    if (owningDirectories.size === 0) return false;
+    for (const owner of moduleOwners.get(graphModuleId(importer)) ?? []) {
+      if (owningDirectoryNames.has(owner)) return true;
     }
-    return false;
+    // isDescendantPath(importerPath, owner) holds exactly when the owner is
+    // the importer's path or one of its ancestor folders.
+    for (let directory = importerPath; ; ) {
+      if (owningDirectories.has(directoryKey(directory))) return true;
+      const parent = path.dirname(directory);
+      if (parent === directory) return false;
+      directory = parent;
+    }
   }
 
   return {

@@ -8,7 +8,7 @@ import { installedPackageDir } from "../utils/installed-package.js";
 import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
 import { escapeRegExp } from "../utils/regex.js";
 import {
-  collectBindingNames,
+  declarationCounts,
   getAstName,
   isIdentifierNamed,
   parseProgram,
@@ -25,44 +25,6 @@ const TRACE_QUERY = "?vinext-nitro-trace=";
 const TRACE_MODULE_RE = /\?vinext-nitro-trace=/;
 
 const isNodeModuleSource = (value: unknown) => value === "module" || value === "node:module";
-
-// How many declarations in the module bind each name, in any scope.
-function declarationCounts(program: ESTree.Program): Map<string, number> {
-  const counts = new Map<string, number>();
-  const declare = (node: ESTree.Node | null | undefined) => {
-    const names = new Set<string>();
-    collectBindingNames(node, names);
-    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
-  };
-  walkAst(program, (node) => {
-    // Only declarations can bind a name.
-    // oxlint-disable-next-line typescript/switch-exhaustiveness-check
-    switch (node.type) {
-      case "VariableDeclarator":
-        declare(node.id);
-        break;
-      case "FunctionDeclaration":
-      case "FunctionExpression":
-      case "ArrowFunctionExpression":
-        if ("id" in node) declare(node.id);
-        for (const param of node.params) declare(param);
-        break;
-      case "ClassDeclaration":
-      case "ClassExpression":
-        declare(node.id);
-        break;
-      case "CatchClause":
-        declare(node.param);
-        break;
-      case "ImportDeclaration":
-        for (const specifier of node.specifiers) declare(specifier.local);
-        break;
-      default:
-        break;
-    }
-  });
-  return counts;
-}
 
 // Static specifiers loaded or resolved by a `require` the bundler doesn't follow:
 // - calls on a `require` made with `node:module`'s `createRequire()`, inline or

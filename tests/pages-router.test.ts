@@ -270,7 +270,9 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
   // but the custom App in a Pages-only build (regexCssGlobal in
   // build/webpack/config/blocks/css/index.ts:23, messages.ts), which
   // vinext:pages-global-css-imports enforces. The page still pulls it in
-  // only for its side effect, through lib/side-effect.ts.
+  // only for its side effect, through lib/side-effect.ts, and its CSS must
+  // still ship: Next.js marks Pages-layer CSS Modules `sideEffects: true`
+  // (index.ts:283-284), which vinext:css-module-side-effects mirrors.
   fs.writeFileSync(
     path.join(stylesDir, "side-effect.module.css"),
     ".sideEffectText { margin-bottom: 37px; }\n",
@@ -12576,9 +12578,9 @@ describe("Pages production asset manifest reuse", () => {
         await fsp.writeFile(
           path.join(root, "pages", "index.tsx"),
           `
-import "./style.module.css";
+import styles from "./style.module.css";
 export const getServerSideProps = () => ({ props: {} });
-export default function Page() { return <p>manifest reuse</p>; }
+export default function Page() { return <p className={styles.text}>manifest reuse</p>; }
 `,
         );
         await fsp.writeFile(path.join(root, "pages", "style.module.css"), ".text { color: red }");
@@ -12669,6 +12671,71 @@ export default function Page() { return <p>manifest reuse</p>; }
     },
     120000,
   );
+});
+
+// Next.js marks Pages-layer CSS Modules `sideEffects: true`
+// (build/webpack/config/blocks/css/index.ts:283-284), so a CSS Module imported
+// only for its side effect still ships its stylesheet. Vite's vite:css-post
+// marks CSS Modules `moduleSideEffects: false`, which would tree-shake it;
+// vinext:css-module-side-effects restores Next's behaviour.
+describe("Pages side-effect-only CSS Module import", () => {
+  it("emits and links the stylesheet of a bare CSS Module import in a production build", async () => {
+    const root = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-pages-bare-css-module-")),
+    );
+    try {
+      await fsp.symlink(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(root, "node_modules"),
+        "junction",
+      );
+      await fsp.mkdir(path.join(root, "pages"));
+      await fsp.writeFile(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
+      await fsp.writeFile(path.join(root, "pages", "_app.tsx"), PAGES_APP_COMPONENT);
+      await fsp.writeFile(
+        path.join(root, "pages", "index.tsx"),
+        `
+import "./bare.module.css";
+export const getServerSideProps = () => ({ props: {} });
+export default function Page() { return <p>bare css module</p>; }
+`,
+      );
+      await fsp.writeFile(
+        path.join(root, "pages", "bare.module.css"),
+        ".bareText { padding-bottom: 47px; }\n",
+      );
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [vinext({ disableAppRouter: true })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const clientDir = path.join(root, "dist", "client");
+      const cssFiles = (await fsp.readdir(clientDir, { recursive: true }))
+        .map(String)
+        .filter((file) => file.endsWith(".css"));
+      const cssWithMarker: string[] = [];
+      for (const file of cssFiles) {
+        const text = await fsp.readFile(path.join(clientDir, file), "utf-8");
+        if (text.replace(/\s+/g, "").includes("padding-bottom:47px")) cssWithMarker.push(file);
+      }
+      expect(cssWithMarker).toHaveLength(1);
+
+      const entry = await import(pathToFileURL(path.join(root, "dist/server/entry.js")).href);
+      const response = await entry.renderPage(new Request("http://localhost/"), "/", null);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain("bare css module");
+      const cssBasename = path.basename(cssWithMarker[0]);
+      expect(getStylesheetHrefs(html).some((href) => href.endsWith(`/${cssBasename}`))).toBe(
+        true,
+      );
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  }, 120000);
 });
 
 // Ported from Next.js: test/e2e/404-page/404-page.test.ts (declaration files
