@@ -676,7 +676,7 @@ describe("vinext init", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(fs.existsSync(path.join(root, "vite.config.ts"))).toBe(true);
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf-8"));
-    expect(pkg.devDependencies).toMatchObject({ vite: "latest", "@vitejs/plugin-react": "latest" });
+    expect(pkg.devDependencies).toMatchObject({ vite: "^8", "@vitejs/plugin-react": "latest" });
     expect(fs.existsSync(path.join(root, "node_modules"))).toBe(false);
   });
 });
