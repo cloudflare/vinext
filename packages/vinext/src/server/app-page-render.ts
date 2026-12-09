@@ -1528,7 +1528,20 @@ async function renderAppPageLifecycleImpl(
         ...(shouldCaptureRscForCacheMetadata ? { sideStream: createBufferedRscStream(true) } : {}),
       }
     : teeAppPageRscStreamForCapture(rscStream, shouldCaptureRscForCacheMetadata);
-  const rscForResponse = rscCapture.ssrStream;
+  // A document reads the Flight stream from here on, not once the SSR handler
+  // has loaded. The Flight server writes rows only while its stream is read,
+  // and writes a flush's import rows ahead of its model rows. The first
+  // request after a start waits for the SSR bundle to import, and with no
+  // reader meanwhile its render got every row in one flush, the page's client
+  // reference rows ahead of the root row, so the document embedded them in
+  // another order than a warm render's.
+  const rscForResponse = options.isRscRequest
+    ? rscCapture.ssrStream
+    : rscCapture.ssrStream.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, {
+          highWaterMark: Number.POSITIVE_INFINITY,
+        }),
+      );
 
   // When the fused tee (#981) is active, the sideStream carries both the embed
   // transform AND the raw RSC byte accumulation. For RSC requests, we consume
