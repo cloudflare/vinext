@@ -54,6 +54,17 @@ Every fix comes with a test written for it. Tests ported from Next.js name the s
 | Buffered ISR MISS gate       | A MISS is buffered only for routes the policy stores (cc3d726e1). Being changed to gate on the build prerender manifest, as Next's `isSSG` does (`app-page-runtime.ts:614-619`); without a manifest the policy gate stays.                                                      |
 | PPR fallback shell writes    | Response Store and MemoryCacheHandler write the shell only if their read still holds (cc3d726e1). Known gap: a custom cache handler without conditional writes can let a shell overwrite a page stored in between.                                                              |
 
+## vinext's own tests (09/12/2026, 75be1583d)
+
+Run as CI runs them: `pnpm build`, unit in three shards (`--shard=k/3 --maxWorkers=4`), then the integration
+project.
+
+| Project     | Result                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unit        | Every file passes, in all three shards.                                                                                                                                                                                                                                                                                                                                                        |
+| Integration | 152 of 154 files pass in the full run. The other two, `cjs-globals-runtime` (workerd case) and `next-intl-cloudflare`, time out on the first cold request to the Cloudflare dev runtime while the machine is loaded by the rest of the suite; both pass when run alone (the workerd case took 25 s against its 30 s limit). Upstream `main` shows the same cold-start profile on this machine. |
+| `vp check`  | Clean: no format, lint or type errors.                                                                                                                                                                                                                                                                                                                                                         |
+
 ## Baselines
 
 - Next.js: v16.4.6. The deploy suite runs `scripts/run-nextjs-deploy-suite.sh` against that tag.
