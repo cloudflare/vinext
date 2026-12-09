@@ -2324,6 +2324,15 @@ describe("prerenderApp — default mode (app-basic)", () => {
     expect(r).toMatchObject({ status: "skipped", reason: "dynamic" });
   });
 
+  // A layout's segment config applies to the pages under it: static generation
+  // bails out at a `force-dynamic` layout (server/app-render/
+  // create-component-tree.tsx:317-336 in Next.js 16.4.6), so a root layout's
+  // keeps every page out of the build (Next.js's test/e2e/app-dir/hooks).
+  it("skips a page under a force-dynamic layout", () => {
+    const r = findRoute(results, "/layout-segment-config/force-dynamic");
+    expect(r).toMatchObject({ status: "skipped", reason: "dynamic" });
+  });
+
   // ── Dynamic routes with generateStaticParams ───────────────────────────────
 
   it("renders /blog/[slug] expanded paths", () => {

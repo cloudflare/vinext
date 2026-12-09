@@ -19,6 +19,7 @@ import {
   classifyPagesRoute,
   classifyAppRoute,
   classifyAppRouteHandler,
+  classifyAppRouteWithSegments,
   buildReportRows,
   detectRequestTimeApiUsage,
   formatBuildReport,
@@ -527,6 +528,99 @@ describe("classifyAppRoute", () => {
     // revalidate = false means "cache indefinitely".
     const pagePath = path.join(FIXTURES_APP, "revalidate-false-test", "page.tsx");
     expect(classifyAppRoute(pagePath, null, false)).toEqual({ type: "static" });
+  });
+
+  // Next.js reads every segment's config on the page's path, not the page's
+  // alone: a `force-dynamic` segment anywhere bails static generation out when
+  // it renders (server/app-render/create-component-tree.tsx:317-336, v16.4.6),
+  // the nested-most `dynamic` wins otherwise (build/utils.ts reduceAppConfig),
+  // the shortest `revalidate` applies, and a `revalidate = 0` segment bails out
+  // unless a segment at or above it set `force-static`
+  // (create-component-tree.tsx:347-378). Next.js's test/e2e/app-dir/hooks sets
+  // `force-dynamic` on its root layout alone.
+  describe("with the config of the page's layouts", () => {
+    let root: string;
+    afterEach(async () => {
+      if (root) await fs.rm(root, { recursive: true, force: true });
+    });
+
+    async function classify(
+      layouts: string[],
+      page: string,
+      parallel: string[] = [],
+    ): Promise<ReturnType<typeof classifyAppRoute>> {
+      root = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-app-segment-config-"));
+      const write = async (name: string, source: string) => {
+        const filePath = path.join(root, name);
+        await fs.writeFile(filePath, `${source}\nexport default function C() { return null; }\n`);
+        return filePath;
+      };
+      const layoutPaths = await Promise.all(
+        layouts.map((source, index) => write(`layout-${index}.tsx`, source)),
+      );
+      const parallelPaths = await Promise.all(
+        parallel.map((source, index) => write(`slot-${index}.tsx`, source)),
+      );
+      const pagePath = await write("page.tsx", page);
+      return classifyAppRoute(pagePath, null, false, layoutPaths, parallelPaths);
+    }
+
+    it("classifies a page under a force-dynamic root layout as ssr", async () => {
+      await expect(classify(['export const dynamic = "force-dynamic";'], "")).resolves.toEqual({
+        type: "ssr",
+      });
+    });
+
+    it("keeps a layout's force-dynamic over a nested page's force-static", async () => {
+      await expect(
+        classify(
+          ['export const dynamic = "force-dynamic";'],
+          'export const dynamic = "force-static";',
+        ),
+      ).resolves.toEqual({ type: "ssr" });
+    });
+
+    it("lets a nested page's force-static win over a layout's error", async () => {
+      await expect(
+        classify(
+          ['export const dynamic = "error";', "export const revalidate = 60;"],
+          'export const dynamic = "force-static";',
+        ),
+      ).resolves.toEqual({ type: "static" });
+    });
+
+    it("takes the shortest revalidate of the path", async () => {
+      await expect(
+        classify(["export const revalidate = 30;"], "export const revalidate = 60;"),
+      ).resolves.toEqual({ type: "isr", revalidate: 30 });
+    });
+
+    it("classifies a layout's revalidate = 0 as ssr unless force-static is set above it", async () => {
+      await expect(
+        classify(["export const revalidate = 0;"], 'export const dynamic = "force-static";'),
+      ).resolves.toEqual({ type: "ssr" });
+      await expect(
+        classify(['export const dynamic = "force-static";'], "export const revalidate = 0;"),
+      ).resolves.toEqual({ type: "static" });
+    });
+
+    it("classifies a page whose parallel slot is force-dynamic as ssr", async () => {
+      await expect(
+        classify([], "export const revalidate = 60;", ['export const dynamic = "force-dynamic";']),
+      ).resolves.toEqual({ type: "ssr" });
+    });
+
+    it("reads a scanned route's layouts", async () => {
+      const appDir = path.resolve("tests/fixtures/app-basic/app");
+      const routes = await appRouter(appDir);
+      const route = routes.find(
+        (candidate) => candidate.pattern === "/layout-segment-config/force-dynamic",
+      );
+      expect(route).toBeDefined();
+      expect(classifyAppRouteWithSegments(route!, route!.pagePath, false)).toEqual({
+        type: "ssr",
+      });
+    });
   });
 });
 

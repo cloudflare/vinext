@@ -31,7 +31,7 @@ import {
 } from "../server/prerender-static-params-json.js";
 import { BLOCKED_PAGES } from "vinext/shims/constants";
 import {
-  classifyAppRoute,
+  classifyAppRouteWithSegments,
   classifyPagesRouteFromBuild,
   definesOwnGetInitialProps,
   getAppRouteRenderEntryPath,
@@ -2312,10 +2312,12 @@ export async function prerenderApp({
       // Classify from the segment config alone. Passing isDynamic would also
       // report 'ssr' for a dynamic URL with no explicit config, which only
       // means "unknown — could have generateStaticParams" and is handled by
-      // the route.isDynamic branch below.
-      const { type, revalidate: classifiedRevalidate } = classifyAppRoute(
+      // the route.isDynamic branch below. The layouts' and parallel slots'
+      // config applies too, as Next.js reads every segment's (a root
+      // layout's `force-dynamic` keeps all its pages out of the build).
+      const { type, revalidate: classifiedRevalidate } = classifyAppRouteWithSegments(
+        route,
         renderEntryPath,
-        route.routePath,
         false,
       );
       if (type === "api") {

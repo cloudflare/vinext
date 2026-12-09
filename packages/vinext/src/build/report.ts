@@ -802,11 +802,30 @@ export function classifyPagesRouteFromBuild(
  * @param pagePath   Absolute path to the page.tsx (null for API-only routes)
  * @param routePath  Absolute path to the route.ts handler (null for page routes)
  * @param isDynamic  Whether the URL pattern contains dynamic segments
+ * @param layoutPaths   The page's layouts, root first. Their segment config
+ *   applies to the page as its own does.
+ * @param parallelPaths The layouts, pages and defaults of the page's parallel
+ *   slots, which render in the same tree.
+ *
+ * Next.js reads the config of every segment on the page's path, layouts
+ * included, not the page's alone:
+ * - `dynamic`: the nested-most value wins (build/utils.ts reduceAppConfig), but
+ *   a `force-dynamic` segment anywhere makes the page dynamic, as static
+ *   generation bails out when it renders that segment
+ *   (server/app-render/create-component-tree.tsx:317-336, v16.4.6). A root
+ *   layout's `force-dynamic` keeps every page under it out of the build.
+ * - `revalidate`: the shortest interval of the path's segments (the
+ *   prerender store's `revalidate` takes each segment's lower value,
+ *   create-component-tree.tsx:347-357), and a segment's `revalidate = 0`
+ *   bails out the same way unless a segment at or above it set
+ *   `force-static` (create-component-tree.tsx:373-378).
  */
 export function classifyAppRoute(
   pagePath: string | null,
   routePath: string | null,
   isDynamic: boolean,
+  layoutPaths: readonly string[] = [],
+  parallelPaths: readonly string[] = [],
 ): { type: RouteType; revalidate?: number } {
   // Route handlers with no page component → API
   if (routePath !== null && pagePath === null) {
@@ -823,23 +842,55 @@ export function classifyAppRoute(
     return { type: "unknown" };
   }
 
-  const program = parseRouteModule(code);
+  type SegmentConfig = { dynamic: string | null; revalidate: number | null };
+  const readConfig = (program: ReturnType<typeof parseRouteModule>): SegmentConfig => ({
+    dynamic: program ? extractExportConstStringFromProgram(program, "dynamic") : null,
+    revalidate: program ? extractExportConstNumberFromProgram(program, "revalidate") : null,
+  });
+  // A layout that can't be read contributes no config.
+  const readFileConfigs = (segmentPaths: readonly string[]): SegmentConfig[] => {
+    const configs: SegmentConfig[] = [];
+    for (const segmentPath of segmentPaths) {
+      const source = readSource(segmentPath);
+      if (source !== null) configs.push(readConfig(parseRouteModule(source)));
+    }
+    return configs;
+  };
+  // The page's path in render order: its layouts, root first, then the page.
+  const pathConfigs = [...readFileConfigs(layoutPaths), readConfig(parseRouteModule(code))];
+  const parallelConfigs = readFileConfigs(parallelPaths);
 
-  // Check `export const dynamic`
-  const dynamicValue = program ? extractExportConstStringFromProgram(program, "dynamic") : null;
-  if (dynamicValue === "force-dynamic") {
-    return { type: "ssr" };
+  let dynamicValue: string | null = null;
+  let forceStatic = false;
+  let revalidateValue: number | null = null;
+  // Parallel slots render in the same tree. As the runtime resolves the
+  // route's `dynamic` (server/app-segment-config.ts), theirs applies only
+  // when the page's path sets none, except `force-dynamic`, which always does.
+  const segments = [
+    ...pathConfigs.map((config) => ({ config, parallel: false })),
+    ...parallelConfigs.map((config) => ({ config, parallel: true })),
+  ];
+  for (const { config, parallel } of segments) {
+    if (config.dynamic === "force-dynamic") return { type: "ssr" };
+    // A segment's `dynamic` applies before its own `revalidate`, and the
+    // nested-most one wins. `error` leaves `force-static` as it was.
+    if (config.dynamic !== null && (!parallel || dynamicValue === null)) {
+      dynamicValue = config.dynamic;
+      if (config.dynamic !== "error") forceStatic = config.dynamic === "force-static";
+    }
+    if (config.revalidate !== null) {
+      if (config.revalidate === 0 && !forceStatic) return { type: "ssr" };
+      revalidateValue =
+        revalidateValue === null ? config.revalidate : Math.min(revalidateValue, config.revalidate);
+    }
   }
+
   if (dynamicValue === "force-static" || dynamicValue === "error") {
     // "error" enforces static rendering — it throws if dynamic APIs are used,
     // so the page is statically rendered (same as force-static for classification).
     return { type: "static" };
   }
 
-  // Check `export const revalidate`
-  const revalidateValue = program
-    ? extractExportConstNumberFromProgram(program, "revalidate")
-    : null;
   if (revalidateValue !== null) {
     if (revalidateValue === Infinity) return { type: "static" };
     if (revalidateValue === 0) return { type: "ssr" };
@@ -853,6 +904,31 @@ export function classifyAppRoute(
   // without running the build (dynamic API calls like headers() are invisible
   // to static analysis). Report as unknown rather than falsely claiming static.
   return { type: "unknown" };
+}
+
+/**
+ * `classifyAppRoute` for a scanned route: its page (or Route Handler) with the
+ * segment config of its layouts and parallel slots. A Route Handler inherits
+ * no layout config.
+ */
+export function classifyAppRouteWithSegments(
+  route: Pick<AppRoute, "layouts" | "parallelSlots" | "routePath">,
+  renderEntryPath: string | null,
+  isDynamic: boolean,
+): { type: RouteType; revalidate?: number } {
+  // Without a render entry, a Route Handler classifies as "api" first.
+  const parallelPaths = route.parallelSlots.flatMap((slot) =>
+    [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath ?? slot.defaultPath].filter(
+      (filePath): filePath is string => typeof filePath === "string",
+    ),
+  );
+  return classifyAppRoute(
+    renderEntryPath,
+    route.routePath,
+    isDynamic,
+    route.layouts,
+    parallelPaths,
+  );
 }
 
 /**
@@ -1272,7 +1348,7 @@ function classifyAppRouteFromSource(
   // Classified as if the URL had no dynamic segment, so `ssr` means the
   // segment config (force-dynamic, revalidate 0) and not the URL: a dynamic
   // route that generates its paths is still prerendered.
-  const { type, revalidate } = classifyAppRoute(renderEntryPath, route.routePath, false);
+  const { type, revalidate } = classifyAppRouteWithSegments(route, renderEntryPath, false);
   const generatesPaths =
     code !== null && hasRuntimeExportedName(code, "generateStaticParams") && route.isDynamic;
   const readsRequest = [...route.layouts, renderEntryPath].some(
