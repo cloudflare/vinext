@@ -731,7 +731,7 @@ describe("isDepInstalled", () => {
     expect(isDepInstalled(tmpDir, "vite")).toBe(false);
   });
 
-  it.each(["^8.4.0", "~8.3.2", "8.3.0", ">=8.1", "8.x"])(
+  it.each(["^8.4.0", "~8.3.2", "8.3.0", "8.x", "8"])(
     "treats declared vite %s as meeting vite@^8",
     (declared) => {
       setupProject(tmpDir, { router: "app", extraPkg: { devDependencies: { vite: declared } } });
@@ -743,6 +743,7 @@ describe("isDepInstalled", () => {
     "^7.0.0",
     "7.3.1",
     "^9.0.0",
+    ">=8.1",
     "<8",
     "<=7.3.1",
     ">=7 <8",
