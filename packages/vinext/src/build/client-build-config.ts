@@ -591,15 +591,25 @@ export function createMultiStageCodeSplittingConfig(
 }
 
 /**
- * Keep router stage chunks beside the server entry so their generated
- * `./vinext-client-assets.js` and deploy-filled cacheability externals continue
- * to resolve. Other chunks keep
- * the host's existing output pattern (or vinext's server-assets default).
+ * Name chunks of a multi-stage server output.
+ *
+ * Router stage and entry chunks stay in the server output root, beside the
+ * server entry, where deploy steps find them and the files they import
+ * (`vinext-client-assets.js`, the deploy-filled cacheability manifest) live.
+ * The host's `chunkFileNames` (a pattern or a function) still names them, but
+ * any directory it adds is dropped; without one they are `[name]-[hash].js`.
+ * Other chunks keep the host's output pattern (or vinext's server-assets
+ * default) unchanged.
  */
 export function createMultiStageChunkFileNames(
   assetsDir: string,
   existing: VinextBuildOutput["chunkFileNames"],
 ): ChunkFileNameFunction {
+  const hostFileName = (chunk: Parameters<ChunkFileNameFunction>[0], name: string) => {
+    if (typeof existing === "function") return existing({ ...chunk, name });
+    const pattern = existing ?? joinAssetFileNamePattern(assetsDir, "[name]-[hash].js");
+    return pattern.replaceAll("[name]", name);
+  };
   return (chunk) => {
     const name = sanitizeRscChunkFileName(chunk.name);
     if (
@@ -617,11 +627,10 @@ export function createMultiStageChunkFileNames(
         "virtual_vinext-response-stage",
       ].some((entryName) => name.includes(entryName))
     ) {
-      return `${name}-[hash].js`;
+      if (existing === undefined) return `${name}-[hash].js`;
+      return path.posix.basename(hostFileName(chunk, name));
     }
-    if (typeof existing === "function") return existing({ ...chunk, name });
-    const pattern = existing ?? joinAssetFileNamePattern(assetsDir, "[name]-[hash].js");
-    return pattern.replaceAll("[name]", name);
+    return hostFileName(chunk, name);
   };
 }
 

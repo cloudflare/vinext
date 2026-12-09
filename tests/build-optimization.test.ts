@@ -6864,6 +6864,48 @@ describe("createMultiStageChunkFileNames", () => {
     expect(calls).toBe(2);
   });
 
+  it("names router stage chunks with a host function, keeping them in the output root", () => {
+    const seen: unknown[] = [];
+    const existing = (chunk: { name: string }) => {
+      seen.push(chunk);
+      return `workers/stable/${chunk.name}.js`;
+    };
+    const fileName = createMultiStageChunkFileNames("_next/static", existing as never);
+    const moduleIds = ["/repo/packages/vinext/src/server/app-ssr-entry.ts"];
+    expect(fileName({ name: "app-router-entry" } as never)).toBe("app-router-entry.js");
+    expect(fileName({ name: "_virtual_vinext-request-stage" } as never)).toBe(
+      "_virtual_vinext-request-stage.js",
+    );
+    expect(
+      fileName({ name: "vinext-stage-runtime~\\0virtual_vinext-response-stage" } as never),
+    ).toBe("vinext-stage-runtime~virtual_vinext-response-stage.js");
+    expect(fileName({ moduleIds, name: "vinext-stage-runtime~index" } as never)).toBe(
+      "vinext-stage-runtime~index.js",
+    );
+    expect(fileName({ name: "ordinary" } as never)).toBe("workers/stable/ordinary.js");
+    // The host sees the sanitized name and the rest of the chunk.
+    expect(seen[2]).toEqual({ name: "vinext-stage-runtime~virtual_vinext-response-stage" });
+    expect(seen[3]).toEqual({ moduleIds, name: "vinext-stage-runtime~index" });
+    expect(seen).toHaveLength(5);
+  });
+
+  it("names router stage chunks with a host pattern, keeping them in the output root", () => {
+    const fileName = createMultiStageChunkFileNames("_next/static", "chunks/[name].[hash].mjs");
+    expect(fileName({ name: "app-response-stage-entry" } as never)).toBe(
+      "app-response-stage-entry.[hash].mjs",
+    );
+    expect(fileName({ name: "_virtual_vinext-rsc-entry" } as never)).toBe(
+      "_virtual_vinext-rsc-entry.[hash].mjs",
+    );
+    expect(fileName({ name: "ordinary" } as never)).toBe("chunks/ordinary.[hash].mjs");
+
+    // A root-level pattern is used as is.
+    const rootFileName = createMultiStageChunkFileNames("_next/static", "[name].js");
+    expect(rootFileName({ name: "pages-request-stage-entry" } as never)).toBe(
+      "pages-request-stage-entry.js",
+    );
+  });
+
   it("emits independent stages without renaming resolved host inputs", async () => {
     const vinext = (await import("../packages/vinext/src/index.js")).default;
 
@@ -7415,9 +7457,7 @@ describe("createMultiStageChunkFileNames", () => {
         expect(output.entryFileNames).toBe(`${directory}/entry-[name].js`);
         expect(output.codeSplitting.groups).toContain(hostGroup);
         expect(output.chunkFileNames({ name: "ordinary" })).toBe(`${directory}/ordinary.js`);
-        expect(output.chunkFileNames({ name: "app-router-entry" })).toBe(
-          "app-router-entry-[hash].js",
-        );
+        expect(output.chunkFileNames({ name: "app-router-entry" })).toBe("app-router-entry.js");
       }
     } finally {
       await fsp.rm(root, { recursive: true, force: true });
