@@ -788,6 +788,30 @@ describe("vinext:google-fonts plugin", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }, 15000); // Network timeout
 
+  it("generates a size-adjusted fallback face for Google Sans", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-google-sans");
+    initPlugin(plugin, { command: "build", root });
+    mockGoogleFontsCSS(
+      "@font-face { font-family: 'Google Sans'; src: url(https://fonts.gstatic.com/s/googlesans/latin.woff2) format('woff2'); }",
+    );
+    mockGoogleFontFiles();
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const result = await transform.call(
+        plugin,
+        `import { Google_Sans } from 'next/font/google';
+         const font = Google_Sans({ weight: 'variable', subsets: ['latin'] });`,
+        "/app/layout.tsx",
+      );
+      expect(result?.code).toContain("font-family: 'Google Sans Fallback'");
+      expect(result?.code).toContain("size-adjust:");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("injects validated single-face metadata for italic-only Google fonts", async () => {
     const plugin = getGoogleFontsPlugin();
     const root = path.join(import.meta.dirname, ".test-font-root-italic-only");
