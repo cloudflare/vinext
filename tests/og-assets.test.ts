@@ -8,8 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
-import MagicString from "magic-string";
 import { decodeSourceMapMappings } from "../packages/vinext/src/utils/sourcemap-edits.js";
+import { perCharacterMappings } from "./sourcemap-test-utils.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -212,15 +212,20 @@ describe("vinext:og-assets plugin", () => {
         'var b=fileURLToPath(new URL("./yoga.wasm", import.meta.url)), marker2=2;',
         "var marker3=3;",
       ].join("\n");
-      const built = new MagicString(source);
-      built.prepend("/* banner */\n");
       const bundle = makeBundle({
-        chunkCode: built.toString(),
+        chunkCode: `/* banner */\n${source}`,
         resvgAsset: "_next/static/resvg-BBB.wasm",
         yogaAsset: "_next/static/yoga-CCCCCCCC.wasm",
       });
       const chunk = bundle["_next/static/index.edge-AAA.js"];
-      chunk.map = built.generateMap({ hires: true, source: "src/og.js", includeContent: true });
+      chunk.map = {
+        version: 3,
+        file: "index.edge-AAA.js",
+        sources: ["src/og.js"],
+        sourcesContent: [source],
+        names: [],
+        mappings: perCharacterMappings(source, 1),
+      };
 
       generateBundle.call(rscCtx, {}, bundle);
 

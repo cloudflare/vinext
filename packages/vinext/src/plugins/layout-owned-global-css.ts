@@ -727,9 +727,14 @@ export function createLayoutOwnedGlobalCssPlugin(
       return `${EMPTY_LAYOUT_CSS_PREFIX}${fnv1a64(resolved.id)}.css`;
     },
 
-    load(id) {
-      if (id.startsWith(EMPTY_LAYOUT_CSS_PREFIX)) return "";
-      return null;
+    load: {
+      // EMPTY_LAYOUT_CSS_PREFIX. Without a native filter every module load of
+      // the build calls into JS.
+      filter: { id: /^\0vinext:layout-owned-global-css\// },
+      handler(id) {
+        if (id.startsWith(EMPTY_LAYOUT_CSS_PREFIX)) return "";
+        return null;
+      },
     },
   };
 }

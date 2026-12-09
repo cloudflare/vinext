@@ -100,6 +100,26 @@ module.exports = createRequire(__filename)("x");
     ).toBeNull();
   });
 
+  it("ignores a module that imports createRequire but never reads import.meta", () => {
+    expect(
+      specifiers(`import { createRequire } from "node:module";
+export const load = createRequire(process.cwd() + "/")("x");
+`),
+    ).toBeNull();
+  });
+
+  it("finds a call through a binding declared later in the source", () => {
+    expect(
+      specifiers(`import { createRequire } from "node:module";
+export function early() {
+  return load("late-ext");
+}
+export const inline = createRequire(import.meta.url)("inline-ext");
+const load = createRequire(import.meta.url);
+`),
+    ).toEqual(["late-ext", "inline-ext"]);
+  });
+
   it("inserts after the directive prologue", () => {
     const code = `"use server";
 import { createRequire } from "node:module";

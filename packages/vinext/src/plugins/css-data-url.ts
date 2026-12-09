@@ -176,10 +176,15 @@ export function dataUrlCssPlugin(): Plugin {
       },
     },
 
-    load(id) {
-      const entry = entries.get(id);
-      if (!entry) return null;
-      return entry.css;
+    load: {
+      // The synthetic ids all start with VIRTUAL_PREFIX. Without a native
+      // filter every module load of the build calls into JS.
+      filter: { id: /^\0vinext-data-css\// },
+      handler(id) {
+        const entry = entries.get(id);
+        if (!entry) return null;
+        return entry.css;
+      },
     },
   };
 }

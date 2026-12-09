@@ -21,6 +21,7 @@ import {
   mayImportCommonJsDefault,
 } from "../packages/vinext/src/plugins/cjs-default-import-interop.js";
 import { findInvalidClientImports } from "../packages/vinext/src/plugins/client-graph-server-apis.js";
+import { createCreateRequireCallsPlugin } from "../packages/vinext/src/plugins/create-require-calls.js";
 import {
   createDevReexportFollowingPlugin,
   mayImportBindings,
@@ -252,6 +253,38 @@ describe("edge-runtime-conditions import walk", () => {
     fs.writeFileSync(util, "export const y = 2;\n");
     parser.calls = 0;
     await collectEdgeOnlyFiles(project, resolve);
+    expect(parser.calls).toBe(2);
+  });
+});
+
+describe("create-require-calls parse", () => {
+  const id = "/app/node_modules/esm-lib/index.js";
+  const transformIn = async (plugin: { transform?: unknown }, environment: string, code: string) =>
+    transformHandler(plugin).call(
+      {
+        environment: { name: environment, config: { resolve: { external: [] } } },
+        resolve: async () => ({ id: "/app/node_modules/nested-ext/index.js", external: false }),
+      },
+      code,
+      id,
+    ) as Promise<{ code: string } | null>;
+
+  it("parses a module once for every server environment, and again once edited", async () => {
+    const plugin = createCreateRequireCallsPlugin({
+      isNodeServerEnvironment: () => true,
+      getRoot: () => "/app",
+    });
+    const code = unique(
+      'import { createRequire } from "node:module";\nconst load = createRequire(import.meta.url);\nexport const x = load("nested-ext");\n',
+    );
+
+    const rsc = await transformIn(plugin, "rsc", code);
+    const ssr = await transformIn(plugin, "ssr", code);
+    expect(parser.calls).toBe(1);
+    expect(rsc?.code).toContain('from "virtual:vinext-create-require/rsc/0"');
+    expect(ssr?.code).toContain('from "virtual:vinext-create-require/ssr/1"');
+
+    await transformIn(plugin, "rsc", `${code}// edited\n`);
     expect(parser.calls).toBe(2);
   });
 });

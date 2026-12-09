@@ -470,7 +470,9 @@ describe("React for Pages Router externals", () => {
       getEnvironmentSpecifiers: (name) =>
         name === "ssr" ? bundledReactSpecifiers(["react", "react-dom"]) : [],
     });
-    const load = plugin.load as (this: unknown, id: string) => Promise<string | undefined>;
+    const load = (
+      plugin.load as { handler: (this: unknown, id: string) => Promise<string | undefined> }
+    ).handler;
     const context = (name: string) => ({
       environment: { name },
       resolve: async (id: string) => ({ id: `/bundle/${id}.js`, external: false }),
@@ -534,7 +536,9 @@ describe("next/* imports of Pages Router externals", () => {
       runtimeModule: "/vinext/server/external-next-shims.js",
       getEnvironmentExternalPackages: (name) => (name === "ssr" ? ["seo-link"] : []),
     });
-    const load = plugin.load as (this: unknown, id: string) => Promise<string | undefined>;
+    const load = (
+      plugin.load as { handler: (this: unknown, id: string) => Promise<string | undefined> }
+    ).handler;
     const context = (name: string) => ({
       environment: { name },
       resolve: async (id: string) => ({ id: `/shims/${id}.js`, external: false }),

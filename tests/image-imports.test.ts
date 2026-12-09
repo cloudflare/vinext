@@ -58,7 +58,7 @@ describe("vinext:image-imports — load", () => {
 
   it("returns dimensions for a PNG file", async () => {
     const plugin = getImagePlugin();
-    const load = plugin.load as Function;
+    const load = (plugin.load as { handler: Function }).handler;
     const { context, watched } = createLoadContext(plugin);
     const result = await load.call(context, `\0vinext-image-meta:${PNG_PATH}`);
     expect(watched).toEqual([PNG_PATH]);
@@ -73,7 +73,7 @@ describe("vinext:image-imports — load", () => {
 
   it("returns dimensions for a JPEG file", async () => {
     const plugin = getImagePlugin();
-    const load = plugin.load as Function;
+    const load = (plugin.load as { handler: Function }).handler;
     const { context, watched } = createLoadContext(plugin);
     const result = await load.call(context, `\0vinext-image-meta:${JPG_PATH}`);
     expect(watched).toEqual([JPG_PATH]);
@@ -85,7 +85,7 @@ describe("vinext:image-imports — load", () => {
 
   it("returns 0x0 for non-existent file", async () => {
     const plugin = getImagePlugin();
-    const load = plugin.load as Function;
+    const load = (plugin.load as { handler: Function }).handler;
     const { context, watched } = createLoadContext(plugin);
     const result = await load.call(context, "\0vinext-image-meta:/no/such/file.png");
     expect(watched).toEqual(["/no/such/file.png"]);
@@ -97,7 +97,7 @@ describe("vinext:image-imports — load", () => {
 
   it("returns null for non-image-meta IDs", async () => {
     const plugin = getImagePlugin();
-    const load = plugin.load as Function;
+    const load = (plugin.load as { handler: Function }).handler;
     expect(await load.call(plugin, "./hero.jpg")).toBeNull();
     expect(await load.call(plugin, "react")).toBeNull();
   });
@@ -105,7 +105,7 @@ describe("vinext:image-imports — load", () => {
   it("caches dimensions on second call", async () => {
     const plugin = getImagePlugin();
     plugin._dimCache.clear();
-    const load = plugin.load as Function;
+    const load = (plugin.load as { handler: Function }).handler;
     const { context } = createLoadContext(plugin);
     await load.call(context, `\0vinext-image-meta:${PNG_PATH}`);
     expect(plugin._dimCache.has(PNG_PATH)).toBe(true);

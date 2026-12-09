@@ -61,8 +61,13 @@ export function createActionOwnerManifestPlugin(options: {
           : RESOLVED_ACTION_OWNER_MANIFEST_ID;
       },
     },
-    load(id) {
-      if (id === RESOLVED_ACTION_OWNER_MANIFEST_ID) return "export default null";
+    load: {
+      // RESOLVED_ACTION_OWNER_MANIFEST_ID. Without a native filter every module
+      // load of the build calls into JS.
+      filter: { id: /^\0virtual:vinext-action-owner-manifest$/ },
+      handler(id) {
+        if (id === RESOLVED_ACTION_OWNER_MANIFEST_ID) return "export default null";
+      },
     },
     outputOptions(output) {
       if (this.environment.name === "rsc" && output.dir) {

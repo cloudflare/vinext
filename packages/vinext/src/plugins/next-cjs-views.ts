@@ -162,14 +162,19 @@ export function createNextCjsViewsPlugin(
         if (source.startsWith(VIEW_PREFIX)) return `\0${source}`;
       },
     },
-    load(id) {
-      if (!id.startsWith(RESOLVED_VIEW_PREFIX)) return;
-      const entry = id.slice(RESOLVED_VIEW_PREFIX.length);
-      if (!Object.hasOwn(NEXT_CJS_VIEW_SHAPES, entry)) return;
-      return nextCjsViewModule(
-        entry,
-        nextCjsViewShape(entry, isReactServerEnvironment(this.environment)),
-      );
+    load: {
+      // RESOLVED_VIEW_PREFIX. Without a native filter every module load of the
+      // build calls into JS.
+      filter: { id: /^\0virtual:next-cjs-view:/ },
+      handler(id) {
+        if (!id.startsWith(RESOLVED_VIEW_PREFIX)) return;
+        const entry = id.slice(RESOLVED_VIEW_PREFIX.length);
+        if (!Object.hasOwn(NEXT_CJS_VIEW_SHAPES, entry)) return;
+        return nextCjsViewModule(
+          entry,
+          nextCjsViewShape(entry, isReactServerEnvironment(this.environment)),
+        );
+      },
     },
     transform: {
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },

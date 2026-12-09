@@ -196,7 +196,10 @@ export function createRequireConditionResolutionPlugin(
         if (virtualTargets.has(source)) return source;
       },
     },
-    async load(id) {
+    load: {
+      // As resolveId: only the `.vinext-require.<moduleType>` ids.
+      filter: { id: /\.vinext-require\.\w+$/ },
+      async handler(id) {
       const target = virtualTargets.get(id);
       if (!target) return;
       this.addWatchFile(target.file);
@@ -215,6 +218,7 @@ export function createRequireConditionResolutionPlugin(
         if (code === "ENOENT" || code === "EISDIR") return;
         throw error;
       }
+      },
     },
     transform: {
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },

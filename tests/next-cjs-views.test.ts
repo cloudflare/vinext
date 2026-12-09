@@ -134,10 +134,10 @@ describe("next/* CommonJS views", () => {
 
   it("picks the react-server view by the layer's condition, not the environment name", () => {
     const plugin = createNextCjsViewsPlugin() as Plugin & {
-      load: (this: { environment: object }, id: string) => string | undefined;
+      load: { handler: (this: { environment: object }, id: string) => string | undefined };
     };
     const load = (conditions: string[]) =>
-      plugin.load.call(
+      plugin.load.handler.call(
         { environment: { name: "rsc", config: { resolve: { conditions } } } },
         "\0virtual:next-cjs-view:script",
       );

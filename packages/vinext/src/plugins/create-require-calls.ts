@@ -38,7 +38,7 @@ import {
   findDirectivePrologueEnd,
   getAstName,
   isImportMetaUrlNode,
-  parseProgram,
+  parseModuleLazily,
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
   staticStringValue,
@@ -174,7 +174,7 @@ export type CreateRequireCall = {
  * `load.resolve(...)` (a path, not a module load) and any argument webpack
  * wouldn't evaluate to a string. `insertAt` is where an import can go: after
  * any directive prologue and hashbang. Null when the code isn't an ES module
- * that imports `createRequire` this way.
+ * that imports `createRequire` this way, or never reads `import.meta`.
  */
 export function findCreateRequireCalls(
   code: string,
@@ -182,12 +182,22 @@ export function findCreateRequireCalls(
 ): { calls: CreateRequireCall[]; insertAt: number } | null {
   const lang = scriptParserLanguage(id);
   if (!lang) return null;
-  let program: ESTree.Program;
-  try {
-    program = parseProgram(code, { lang });
-  } catch {
+  // Every call this finds has an `import.meta.url` argument and goes through
+  // an import from `module` / `node:module`, and the parser's module record
+  // lists each `import.meta` and each static import (type-only and bare ones
+  // too, so it never says no where the AST would say yes). Reading the record
+  // first skips building the JS AST, most of a parse's cost, for the modules
+  // that name createRequire without both; the program comes from the same
+  // parse when they have them.
+  const parsed = parseModuleLazily(code, { lang });
+  if (
+    !parsed ||
+    parsed.module.importMetas.length === 0 ||
+    !parsed.module.staticImports.some((entry) => isNodeModuleSource(entry.moduleRequest.value))
+  ) {
     return null;
   }
+  const program = parsed.program;
 
   const createRequireNames = new Set<string>();
   const moduleNames = new Set<string>();
@@ -226,7 +236,11 @@ export function findCreateRequireCalls(
     );
   };
 
+  // One walk: the require bindings and the calls that may use them. A call
+  // through a binding is only known to be one once every binding is, so the
+  // candidates are kept in source order and checked after the walk.
   const requireNames = new Set<string>();
+  const candidates: ESTree.CallExpression[] = [];
   walkAst(program, (node) => {
     if (
       node.type === "VariableDeclarator" &&
@@ -235,21 +249,22 @@ export function findCreateRequireCalls(
       isCreateRequireCall(node.init)
     ) {
       requireNames.add(node.id.name);
+    } else if (node.type === "CallExpression" && !node.optional && node.arguments.length === 1) {
+      candidates.push(node);
     }
   });
 
   const calls: CreateRequireCall[] = [];
-  walkAst(program, (node) => {
-    if (node.type !== "CallExpression" || node.optional) return;
+  for (const node of candidates) {
     const callee = unwrapExpression(node.callee);
     const isRequire =
       isCreateRequireCall(callee) ||
       (callee?.type === "Identifier" && requireNames.has(callee.name));
-    if (!isRequire || node.arguments.length !== 1) return;
+    if (!isRequire) continue;
     const specifier = staticStringValue(node.arguments[0] as ESTree.Node);
-    if (specifier === null) return;
+    if (specifier === null) continue;
     calls.push({ start: node.start, end: node.end, specifier });
-  });
+  }
   return { calls, insertAt: findDirectivePrologueEnd(program) };
 }
 
@@ -284,6 +299,22 @@ export function createCreateRequireCallsPlugin(options: {
       nativePackages.set(packageDir, ships);
     }
     return ships;
+  };
+  // findCreateRequireCalls by module id, for the text it was read from. Each
+  // server environment transforms the same module, and the one that reaches
+  // the AST in practice is large (@vercel/og's 3 MB Node bundle, four times a
+  // build). The result depends only on the text and the id's language, so an
+  // unchanged module is parsed once; an edited one is parsed again.
+  const foundCalls = new Map<
+    string,
+    { code: string; found: ReturnType<typeof findCreateRequireCalls> }
+  >();
+  const cachedCreateRequireCalls = (code: string, id: string) => {
+    const cached = foundCalls.get(id);
+    if (cached?.code === code) return cached.found;
+    const found = findCreateRequireCalls(code, id);
+    foundCalls.set(id, { code, found });
+    return found;
   };
 
   return {
@@ -320,7 +351,7 @@ export function createCreateRequireCallsPlugin(options: {
         if (file.startsWith(VIRTUAL_PREFIX)) return null;
         const external = this.environment.config.resolve.external;
         if (isFileOfExternalPackage(file, external)) return null;
-        const found = findCreateRequireCalls(code, id);
+        const found = cachedCreateRequireCalls(code, id);
         if (!found?.calls.length) return null;
         const output = new MagicString(code);
         const imports: string[] = [];

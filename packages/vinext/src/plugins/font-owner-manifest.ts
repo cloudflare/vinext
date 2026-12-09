@@ -182,7 +182,11 @@ export function createFontOwnerManifestPlugin(options: {
         if (source.startsWith(`${DEV_FONT_OWNERS_ID}?`)) return `\0${source}`;
       },
     },
-    async load(id) {
+    load: {
+      // RESOLVED_FONT_OWNER_MANIFEST_ID or RESOLVED_DEV_FONT_OWNERS_PREFIX.
+      // Without a native filter every module load of the build calls into JS.
+      filter: { id: /^\0virtual:vinext-font-owner(?:-manifest$|s\?)/ },
+      async handler(id) {
       if (id === RESOLVED_FONT_OWNER_MANIFEST_ID) return "export default null";
       if (!id.startsWith(RESOLVED_DEV_FONT_OWNERS_PREFIX) || !server) return;
       const query = new URLSearchParams(id.slice(RESOLVED_DEV_FONT_OWNERS_PREFIX.length));
@@ -233,6 +237,7 @@ export function createFontOwnerManifestPlugin(options: {
         intercepts,
       };
       return `export default ${JSON.stringify(owners)};`;
+      },
     },
     outputOptions(output) {
       if (this.environment.name === "rsc" && output.dir) {
@@ -470,7 +475,10 @@ export function createPagesFontOwnerManifestPlugin(options: {
         if (source.startsWith(`${DEV_PAGES_FONT_OWNERS_ID}?`)) return `\0${source}`;
       },
     },
-    async load(id) {
+    load: {
+      // RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID or RESOLVED_DEV_PAGES_FONT_OWNERS_PREFIX.
+      filter: { id: /^\0virtual:vinext-pages-font-owner(?:-manifest$|s\?)/ },
+      async handler(id) {
       if (id === RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID) return "export default null";
       if (!id.startsWith(RESOLVED_DEV_PAGES_FONT_OWNERS_PREFIX)) return;
       const pattern = new URLSearchParams(
@@ -493,6 +501,7 @@ export function createPagesFontOwnerManifestPlugin(options: {
         transformMissing: true,
       });
       return `export default ${JSON.stringify(owners)};`;
+      },
     },
     async generateBundle() {
       // Only the server build whose entry reads the manifest writes it.

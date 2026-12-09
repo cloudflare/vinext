@@ -11340,7 +11340,10 @@ export const loadServerActionClient = ${
         },
       },
 
-      async load(id) {
+      load: {
+        // A hook without a filter runs in JS for every module load of the build.
+        filter: { id: /^\0vinext-image-(?:url|meta):/ },
+        async handler(id) {
         if (id.startsWith("\0vinext-image-url:")) {
           const imagePath = id.replace("\0vinext-image-url:", "");
           this.addWatchFile(imagePath);
@@ -11395,6 +11398,7 @@ export const loadServerActionClient = ${
           ].join("\n");
         }
         return `export default ${JSON.stringify(meta)};`;
+        },
       },
 
       transform: {

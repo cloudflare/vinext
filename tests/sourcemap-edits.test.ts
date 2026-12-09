@@ -1,28 +1,55 @@
-import MagicString, { SourceMap, type SourceMapSegment } from "magic-string";
 import { describe, expect, it } from "vite-plus/test";
 import {
   applySourceEdits,
   decodeSourceMapMappings,
   sourcemapThroughEdits,
 } from "../packages/vinext/src/utils/sourcemap-edits.js";
+import { encodeMappings, perCharacterMappings } from "./sourcemap-test-utils.js";
+
+const mapOf = (mappings: string) => ({
+  file: "x.js",
+  sources: ["a", "b"],
+  names: ["n", "m", "o"],
+  mappings,
+});
 
 describe("decodeSourceMapMappings", () => {
-  it("decodes what magic-string encodes, with negative and multi-digit deltas", () => {
-    const mappings: SourceMapSegment[][] = [
-      [[0, 0, 5, 3], [17, 1, 0, 0, 2], [600, 0, 4000, 70000]],
+  const segments = [
+    [
+      [0, 0, 5, 3],
+      [17, 1, 0, 0, 2],
+      [600, 0, 4000, 70000],
+    ],
+    [],
+    [[3], [4, 1, 2, 1, 0]],
+    [],
+  ];
+
+  it("decodes negative and multi-digit deltas", () => {
+    // Hand-checked: "AAKG" is [0, 0, +5, +3]; "C" is +1, "D" is -1.
+    expect(decodeSourceMapMappings("AAKG;;GAAC,CDAD")).toEqual([
+      [[0, 0, 5, 3]],
       [],
-      [[3], [4, 1, 2, 1, 0]],
-      [],
-    ];
-    const encoded = new SourceMap({ file: "x.js", sources: ["a", "b"], names: ["n", "m", "o"], mappings });
-    expect(decodeSourceMapMappings(encoded.mappings)).toEqual(mappings);
+      [
+        [3, 0, 5, 4],
+        [4, -1, 5, 3],
+      ],
+    ]);
+    expect(decodeSourceMapMappings(encodeMappings(segments))).toEqual(segments);
+  });
+
+  it("round-trips through magic-string's encoder when nothing is edited", () => {
+    // Lines long enough that every column stays on its own line.
+    const code = Array.from({ length: 4 }, () => "x".repeat(700)).join("\n");
+    const mappings = encodeMappings(segments);
+    expect(sourcemapThroughEdits(mapOf(mappings), code, []).mappings).toBe(mappings);
   });
 });
 
 describe("sourcemapThroughEdits", () => {
   it("moves segments past each edit and drops the ones inside replaced text", () => {
     const code = "aaa REPLACED bbb\nccc GONE ddd";
-    const map = new MagicString(code).generateMap({ hires: true, source: "src.js", includeContent: true });
+    const map = { ...mapOf(perCharacterMappings(code)), sources: ["src.js"] };
     const edits = [
       { start: 4, end: 12, content: "X" },
       { start: 21, end: 25, content: "LONGER\nLINE" },
