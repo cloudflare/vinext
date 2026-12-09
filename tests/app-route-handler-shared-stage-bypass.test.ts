@@ -226,7 +226,7 @@ describe("shared response stage for request-reading Route Handlers", () => {
     expect(dispatchResponseStage.mock.calls[1]?.[2]?.cache).toBe("shared");
   });
   it("gives a bypassed response without a policy of its own the never-cache policy admission would", async () => {
-    let answer: "dynamic" | "notFound" | "own-policy" | "redirect" = "dynamic";
+    let answer: "dynamic" | "notFound" | "own-policy" | "redirect" | "throws" = "dynamic";
     const route: TestRoute = {
       isDynamic: false,
       page: null,
@@ -239,6 +239,7 @@ describe("shared response stage for request-reading Route Handlers", () => {
           // These branches read nothing and set no policy.
           if (answer === "redirect") permanentRedirect("/moved");
           if (answer === "notFound") return new Response(null, { status: 404 });
+          if (answer === "throws") throw new Error("handler failed");
           return Response.json({}, { headers: { "Cache-Control": "public, max-age=60" } });
         },
       },
@@ -270,6 +271,15 @@ describe("shared response stage for request-reading Route Handlers", () => {
     const notFound = await answerAfterDynamic("notFound");
     expect(notFound.status).toBe(404);
     expect(notFound.headers.get("cache-control")).toBe(never);
+    // So does the 500 of a handler that throws.
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const failed = await answerAfterDynamic("throws");
+      expect(failed.status).toBe(500);
+      expect(failed.headers.get("cache-control")).toBe(never);
+    } finally {
+      errorSpy.mockRestore();
+    }
     // A handler's own policy is the browser's, and it keeps it.
     const ownPolicy = await answerAfterDynamic("own-policy");
     expect(ownPolicy.headers.get("cache-control")).toBe("public, max-age=60");

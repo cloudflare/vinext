@@ -782,7 +782,7 @@ async function executeAppRouteHandlerImpl(
       },
     );
 
-    return applyDraftModeCachePolicy(
+    const errorResponse = applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(
         new Response(null, { status: 500 }),
         options.middlewareContext,
@@ -790,6 +790,22 @@ async function executeAppRouteHandlerImpl(
       ),
       shouldApplyDraftPolicy,
     );
+    // No admission runs for a dispatch the record sent around the shared
+    // stage, and middleware may turn the 500 into a cacheable status, so it
+    // carries the never-cache policy unless middleware set a policy.
+    if (
+      options.sharedCacheability?.bypassedByRecord === true &&
+      !hasCdnResponsePolicy(errorResponse.headers)
+    ) {
+      const headers = new Headers(errorResponse.headers);
+      applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+      return new Response(errorResponse.body, {
+        headers,
+        status: errorResponse.status,
+        statusText: errorResponse.statusText,
+      });
+    }
+    return errorResponse;
   } finally {
     if (!cleanupDeferredToBody) options.setHeadersAccessPhase(previousHeadersPhase);
   }

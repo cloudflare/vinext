@@ -1940,7 +1940,8 @@ describe("app route handler shared cacheability record", () => {
     lookedUp?: boolean;
     sharedStageBypassedByRecord?: boolean;
     status?: number;
-    special?: "notFound" | "permanentRedirect";
+    special?: "notFound" | "permanentRedirect" | "throws";
+    middlewareContext?: { headers: Headers | null; status: number | null };
   }): Promise<Response> {
     const dynamicUsage = createDynamicUsageState();
     const pathname = options.pathname ?? options.routePattern;
@@ -1970,6 +1971,7 @@ describe("app route handler shared cacheability record", () => {
           throw { digest: "NEXT_REDIRECT;replace;%2Ftarget;308" };
         }
         if (options.special === "notFound") throw { digest: "NEXT_NOT_FOUND" };
+        if (options.special === "throws") throw new Error("handler failed");
         return new Response("body", {
           headers: options.cacheControl ? { "Cache-Control": options.cacheControl } : {},
           status: options.status ?? 200,
@@ -1983,7 +1985,7 @@ describe("app route handler shared cacheability record", () => {
       async isrSet() {},
       markDynamicUsage: dynamicUsage.markDynamicUsage,
       method: options.method ?? "GET",
-      middlewareContext: { headers: null, status: null },
+      middlewareContext: options.middlewareContext ?? { headers: null, status: null },
       params: {},
       reportRequestError() {},
       request: new Request(`https://example.com${pathname}`, {
@@ -2159,6 +2161,49 @@ describe("app route handler shared cacheability record", () => {
       );
     },
   );
+
+  it.each([
+    { name: "its 500", middlewareContext: undefined, status: 500 },
+    // Middleware may set the status, which makes the error look like a success.
+    {
+      name: "the 200 middleware gives it",
+      middlewareContext: { headers: null, status: 200 },
+      status: 200,
+    },
+  ])(
+    "gives a handler that throws $name the never-cache policy when the record bypassed the shared stage",
+    async ({ middlewareContext, status }) => {
+      const options = {
+        middlewareContext,
+        readsRequest: false,
+        routePattern: `/api/shared-record/bypassed-throws-${status}`,
+        special: "throws" as const,
+      };
+      const shared = await execute(options);
+      expect(shared.status).toBe(status);
+      expect(shared.headers.get("cache-control")).toBeNull();
+      const bypassed = await execute({ ...options, sharedStageBypassedByRecord: true });
+      expect(bypassed.status).toBe(status);
+      expect(bypassed.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+    },
+  );
+
+  it("keeps a middleware policy on a handler's error when the record bypassed the shared stage", async () => {
+    const response = await execute({
+      middlewareContext: {
+        headers: new Headers({ "Cache-Control": "public, max-age=5" }),
+        status: null,
+      },
+      readsRequest: false,
+      routePattern: "/api/shared-record/bypassed-throws-middleware-policy",
+      sharedStageBypassedByRecord: true,
+      special: "throws",
+    });
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe("public, max-age=5");
+  });
 
   it("keeps a handler's own policy when the record bypassed the shared stage", async () => {
     const response = await execute({

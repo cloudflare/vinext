@@ -2016,6 +2016,13 @@ describe("Cloudflare Workers Response Store adapter", () => {
 
   test("keeps serving a stored Route Handler entry whose regeneration reads the request", async () => {
     const pathname = "/api/regeneration-reads-request";
+    const requestReadingRenders = async () =>
+      (
+        (await (await request(pathname, { method: "PUT" })).json()) as {
+          requestReadingRenders: number;
+        }
+      ).requestReadingRenders;
+    const rendersBefore = await requestReadingRenders();
     const prepared = await request(pathname, { method: "POST" });
     assert.equal(prepared.status, 204);
     const seeded = await request(pathname);
@@ -2028,11 +2035,20 @@ describe("Cloudflare Workers Response Store adapter", () => {
     // The stale entry is served while it regenerates. The regeneration reads
     // the request without a policy, so the store discards it.
     assert.equal(await (await request(pathname)).text(), seededBody);
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    // That regeneration never sends requests around the entry the store kept.
-    const later = await request(pathname);
-    assert.notEqual(later.headers.get("x-vinext-cache"), "BYPASS");
-    assert.equal(await later.text(), seededBody);
+    // Wait for the regeneration's handler to have run, not for a delay.
+    const deadline = Date.now() + 10_000;
+    while ((await requestReadingRenders()) === rendersBefore) {
+      assert.ok(Date.now() < deadline, "the stale entry was never regenerated");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    // That regeneration never sends requests around the entry the store kept,
+    // however soon after it they arrive.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const later = await request(pathname);
+      assert.notEqual(later.headers.get("x-vinext-cache"), "BYPASS");
+      assert.equal(await later.text(), seededBody);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   });
 
   test("recomputes expired use-cache values whose getter arguments Flight replays", async () => {
