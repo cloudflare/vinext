@@ -11,14 +11,14 @@ const input = {
 };
 
 async function getFirst(value: { id: string }): Promise<string> {
-  "use cache";
+  "use cache: remote";
   cacheLife({ revalidate: 1, expire: 2 });
   cacheTag("getter-args-first");
   return `first:${value.id}:${crypto.randomUUID()}`;
 }
 
 async function getSecond(value: { id: string }): Promise<string> {
-  "use cache";
+  "use cache: remote";
   cacheLife({ revalidate: 1, expire: 2 });
   return `second:${value.id}:${crypto.randomUUID()}`;
 }
