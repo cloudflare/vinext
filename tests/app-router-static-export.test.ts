@@ -84,12 +84,13 @@ describe("App Router Static export", () => {
     const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
 
     const appDir = path.resolve(APP_FIXTURE_DIR, "app");
-    // app-basic also holds interception routes, which a static export rejects.
-    const routes = (await appRouter(appDir)).filter(
-      (route) =>
-        route.siblingIntercepts.length === 0 &&
-        route.parallelSlots.every((slot) => slot.interceptingRoutes.length === 0),
-    );
+    // Only the home page: what this case checks is the 404 document, which the
+    // export renders from the not-found boundary whatever routes it exports.
+    // Next.js checks it against its small app-dir-export app; exporting all of
+    // app-basic (500+ pages, some of them sleeping seconds on purpose to test
+    // streaming) is the first case's job, and took this one to its timeout.
+    const routes = (await appRouter(appDir)).filter((route) => route.pattern === "/");
+    expect(routes).toHaveLength(1);
     const config = await resolveNextConfig({ ...trailingConfig, output: "export" });
     const trailingDir = path.resolve(APP_FIXTURE_DIR, "out-trailing-app");
 
