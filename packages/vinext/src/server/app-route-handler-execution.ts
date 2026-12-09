@@ -481,15 +481,18 @@ async function executeAppRouteHandlerImpl(
     }
     if (options.method === "GET" || options.method === "HEAD") {
       // Whether a shared response stage could have kept this response, for the
-      // request stage to skip a lookup that can only miss. Neither input
-      // depends on `bypassSharedCache`, so a bypassed request records what a
-      // shared one would have, and a handler goes back to the shared stage
-      // after a response that allows it.
+      // request stage to skip a lookup that can only miss. Only vinext's own
+      // never-cache answer counts: a handler that read the request and set no
+      // policy. A handler's own policy, even `private` or `no-store`, can
+      // still be stored (its `Cache-Control` is the browser's, and a provider
+      // header or the route's revalidate config may admit it), so it never
+      // marks the route. Neither input depends on `bypassSharedCache`, so a
+      // bypassed request records what a shared one would have, and a handler
+      // goes back to the shared stage after a response that allows it.
       recordAppRouteSharedCacheability(
         options.routePattern,
-        handlerSetCachePolicy
-          ? !hasExplicitNonCacheableResponsePolicy(response.headers)
-          : !(dynamicUsedInHandler || options.handler.dynamic === "force-dynamic"),
+        handlerSetCachePolicy ||
+          !(dynamicUsedInHandler || options.handler.dynamic === "force-dynamic"),
       );
     }
 

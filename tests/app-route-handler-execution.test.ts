@@ -1928,6 +1928,7 @@ describe("app route handler shared cacheability record", () => {
   async function execute(options: {
     bypassSharedCache?: boolean;
     cacheControl?: string;
+    dynamic?: "auto" | "force-dynamic";
     method?: string;
     readsRequest: boolean;
     routePattern: string;
@@ -1951,7 +1952,7 @@ describe("app route handler shared cacheability record", () => {
       getDraftModeCookieHeader() {
         return null;
       },
-      handler: { dynamic: "auto" },
+      handler: { dynamic: options.dynamic ?? "auto" },
       handlerFn() {
         // What `cookies()` or `headers()` report when a handler reads them.
         if (options.readsRequest) dynamicUsage.markDynamicUsage();
@@ -1981,10 +1982,21 @@ describe("app route handler shared cacheability record", () => {
     });
   }
 
+  // Only vinext's own never-cache answer marks a route. A handler's own
+  // policy, even `private` or `no-store`, can still be stored: its
+  // `Cache-Control` is the browser's, and a provider header or the route's
+  // revalidate config may admit the response.
   it.each([
     {
       name: "reads the request and sets no policy",
       readsRequest: true,
+      cacheControl: undefined,
+      sharedUncacheable: true,
+    },
+    {
+      name: "is force-dynamic and sets no policy",
+      dynamic: "force-dynamic" as const,
+      readsRequest: false,
       cacheControl: undefined,
       sharedUncacheable: true,
     },
@@ -1995,16 +2007,22 @@ describe("app route handler shared cacheability record", () => {
       sharedUncacheable: false,
     },
     {
+      name: "reads the request and sets a private policy",
+      readsRequest: true,
+      cacheControl: "private, max-age=60",
+      sharedUncacheable: false,
+    },
+    {
       name: "sets a private policy without reading the request",
       readsRequest: false,
       cacheControl: "private, max-age=60",
-      sharedUncacheable: true,
+      sharedUncacheable: false,
     },
     {
       name: "sets a no-store policy without reading the request",
       readsRequest: false,
       cacheControl: "no-store",
-      sharedUncacheable: true,
+      sharedUncacheable: false,
     },
     {
       name: "neither reads the request nor sets a policy",
@@ -2014,13 +2032,19 @@ describe("app route handler shared cacheability record", () => {
     },
   ])(
     "records a GET handler that $name",
-    async ({ name, readsRequest, cacheControl, sharedUncacheable }) => {
+    async ({ name, dynamic, readsRequest, cacheControl, sharedUncacheable }) => {
       const routePattern = `/api/shared-record/${name.replaceAll(" ", "-")}`;
-      await execute({ cacheControl, readsRequest, routePattern });
+      await execute({ cacheControl, dynamic, readsRequest, routePattern });
       expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(sharedUncacheable);
       // A bypassed request records what a shared one would have.
       recordAppRouteSharedCacheability(routePattern, !sharedUncacheable);
-      await execute({ bypassSharedCache: true, cacheControl, readsRequest, routePattern });
+      await execute({
+        bypassSharedCache: true,
+        cacheControl,
+        dynamic,
+        readsRequest,
+        routePattern,
+      });
       expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(sharedUncacheable);
       recordAppRouteSharedCacheability(routePattern, true);
     },
@@ -2033,6 +2057,14 @@ describe("app route handler shared cacheability record", () => {
     expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(true);
     // Its policy depends on the request: this time it allows a shared cache.
     await execute({ cacheControl: "public, s-maxage=60", readsRequest: true, routePattern });
+    expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(false);
+  });
+
+  it("keeps a pattern shared when one of its params answers with a private policy", async () => {
+    // One pattern can answer each param with a different policy, and a
+    // private one may still be stored for its own path's key.
+    const routePattern = "/api/shared-record/[policy]";
+    await execute({ cacheControl: "private, max-age=10", readsRequest: false, routePattern });
     expect(isKnownSharedUncacheableAppRoute(routePattern)).toBe(false);
   });
 
