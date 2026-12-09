@@ -20,7 +20,7 @@ export function peekSettledPrefetchResponseForNavigation(options: {
     options.targetPathAndSearch,
     options.interceptionContext,
     options.mountedSlotsHeader,
-    { additionalRscUrls: options.additionalRscUrls },
+    { additionalRscUrls: options.additionalRscUrls, allowEmptySearchFallback: true },
   );
 }
 

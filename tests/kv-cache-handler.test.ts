@@ -10,6 +10,7 @@
 
 import { describe, it, expect, beforeEach, vi } from "vite-plus/test";
 import { KVCacheHandler } from "../packages/cloudflare/src/cache/kv-data-adapter.runtime.js";
+import { createKvCacheEntryWrite } from "../packages/cloudflare/src/cache/kv-entry.js";
 import {
   revalidatePath,
   revalidateTag,
@@ -527,6 +528,194 @@ describe("KVCacheHandler", () => {
       const result = await handler.get("bad-b64-page");
       expect(result).toBeNull();
       expect(kv.delete).toHaveBeenCalledWith("cache:bad-b64-page");
+      consoleSpy.mockRestore();
+    });
+
+    // A page's segment responses ride in its one KV record as a base64 map, so
+    // a revalidation replaces them together with the page.
+    it("round-trips an APP_PAGE entry's segmentData as a base64 map", async () => {
+      const bytes = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
+      const write = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: bytes("shell payload"),
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentData: {
+            "/_tree": bytes("tree"),
+            "/_index": bytes("root"),
+            "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__": bytes("page"),
+            "/_head": new ArrayBuffer(0),
+          },
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      const stored = JSON.parse(write!.value);
+      expect(stored.value.segmentData).toEqual({
+        "/_tree": Buffer.from("tree").toString("base64"),
+        "/_index": Buffer.from("root").toString("base64"),
+        "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__": Buffer.from("page").toString("base64"),
+        "/_head": "",
+      });
+      store.set("cache:segments", write!.value);
+
+      const value = (await handler.get("segments"))!.value as {
+        rscData: ArrayBuffer;
+        segmentData: Record<string, ArrayBuffer>;
+      };
+      expect(new TextDecoder().decode(value.rscData)).toBe("shell payload");
+      expect(
+        Object.fromEntries(
+          Object.entries(value.segmentData).map(([key, buffer]) => {
+            expect(buffer).toBeInstanceOf(ArrayBuffer);
+            return [key, new TextDecoder().decode(buffer)];
+          }),
+        ),
+      ).toEqual({
+        "/_tree": "tree",
+        "/_index": "root",
+        "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__": "page",
+        "/_head": "",
+      });
+    });
+
+    // Next.js's collectSegmentData stores the whole payload as `/_full`
+    // (collect-segment-data.tsx), which is the entry's rscData.
+    it("stores a `/_full` segment that is the payload once, and restores it on read", async () => {
+      const bytes = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
+      const write = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: bytes("shell payload"),
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentData: { "/_tree": bytes("tree"), "/_full": bytes("shell payload") },
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      const stored = JSON.parse(write!.value);
+      expect(stored.value.segmentData).toEqual({
+        "/_tree": Buffer.from("tree").toString("base64"),
+      });
+      expect(stored.value.segmentFullIsRscData).toBe(true);
+      store.set("cache:segments-full", write!.value);
+
+      const value = (await handler.get("segments-full"))!.value as Record<string, unknown> & {
+        segmentData: Record<string, ArrayBuffer>;
+      };
+      expect(new TextDecoder().decode(value.segmentData["/_full"])).toBe("shell payload");
+      expect(new TextDecoder().decode(value.segmentData["/_tree"])).toBe("tree");
+      expect(value).not.toHaveProperty("segmentFullIsRscData");
+
+      // A `/_full` that differs from the payload is stored as it is.
+      const other = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: bytes("shell payload"),
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentData: { "/_full": bytes("other") },
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      expect(JSON.parse(other!.value).value).toMatchObject({
+        segmentData: { "/_full": Buffer.from("other").toString("base64") },
+      });
+      expect(JSON.parse(other!.value).value).not.toHaveProperty("segmentFullIsRscData");
+    });
+
+    // An entry read from an adapter that stores segments apart carries the
+    // mark; written back to KV (a previous entry kept, a mirror), the record
+    // holds no segments of its own to read apart, so the mark is dropped.
+    it("drops the stored-apart mark of a read entry written back", async () => {
+      const write = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new TextEncoder().encode("shell payload").buffer as ArrayBuffer,
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentDataStoredApart: true,
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      expect(JSON.parse(write!.value).value).not.toHaveProperty("segmentDataStoredApart");
+      store.set("cache:segments-apart", write!.value);
+
+      const value = (await handler.get("segments-apart"))!.value as Record<string, unknown>;
+      expect(value).not.toHaveProperty("segmentDataStoredApart");
+      expect(new TextDecoder().decode(value.rscData as ArrayBuffer)).toBe("shell payload");
+    });
+
+    // KV caps a value at 25 MiB; segments roughly double an entry, so one they
+    // push past it is stored as it was before them.
+    it("stores an entry its segments push past KV's value limit without them", () => {
+      const write = createKvCacheEntryWrite(
+        {
+          kind: "APP_PAGE",
+          html: "",
+          rscData: new TextEncoder().encode("payload").buffer as ArrayBuffer,
+          headers: undefined,
+          postponed: undefined,
+          status: undefined,
+          segmentData: { "/_tree": new ArrayBuffer(20 * 1024 * 1024) },
+        },
+        { revalidate: 60 },
+        86_400,
+      );
+      expect(Buffer.byteLength(write!.value)).toBeLessThan(25 * 1024 * 1024);
+      const stored = JSON.parse(write!.value);
+      expect(stored.value.rscData).toBe(Buffer.from("payload").toString("base64"));
+      expect(stored.value).not.toHaveProperty("segmentData");
+    });
+
+    it("keeps segmentData on an APP_PAGE entry without rscData", async () => {
+      store.set(
+        "cache:segments-no-rsc",
+        validEntry({
+          kind: "APP_PAGE",
+          html: "<html></html>",
+          rscData: undefined,
+          headers: undefined,
+          postponed: undefined,
+          status: 200,
+          segmentData: { "/_tree": "dHJlZQ==" },
+        }),
+      );
+      const value = (await handler.get("segments-no-rsc"))!.value as {
+        segmentData: Record<string, ArrayBuffer>;
+      };
+      expect(new TextDecoder().decode(value.segmentData["/_tree"])).toBe("tree");
+    });
+
+    it("treats invalid base64 in an APP_PAGE segment as cache miss", async () => {
+      store.set(
+        "cache:bad-b64-segment",
+        validEntry({
+          kind: "APP_PAGE",
+          html: "",
+          rscData: "aGVsbG8=",
+          headers: undefined,
+          postponed: undefined,
+          status: 200,
+          segmentData: { "/_tree": "dHJlZQ==", "/_index": "%%%garbage%%%" },
+        }),
+      );
+      const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const result = await handler.get("bad-b64-segment");
+      expect(result).toBeNull();
+      expect(kv.delete).toHaveBeenCalledWith("cache:bad-b64-segment");
       consoleSpy.mockRestore();
     });
 
@@ -1273,6 +1462,31 @@ describe("KVCacheHandler", () => {
 
       expect(withoutSoftTags).not.toBeNull();
       expect(withSoftTags).toBeNull();
+      expect(kv.delete).not.toHaveBeenCalledWith("cache:fetch-entry");
+    });
+
+    // Like Next.js's IncrementalCache: another fetch of the same URL may have
+    // stored the entry under different tags.
+    it("checks a FETCH read's own tags, not only the ones its entry carries", async () => {
+      store.set(
+        "cache:fetch-entry",
+        JSON.stringify({
+          value: {
+            kind: "FETCH",
+            data: { headers: {}, body: "cached", url: "https://example.test/data" },
+            tags: ["other"],
+            revalidate: 3600,
+          },
+          tags: ["other"],
+          lastModified: 1000,
+          revalidateAt: null,
+        }),
+      );
+      store.set("__tag:mine", "2000");
+
+      expect(await handler.get("fetch-entry", { kind: "FETCH", tags: ["other"] })).not.toBeNull();
+      expect(await handler.get("fetch-entry", { kind: "APP_PAGE", tags: ["mine"] })).not.toBeNull();
+      expect(await handler.get("fetch-entry", { kind: "FETCH", tags: ["mine"] })).toBeNull();
       expect(kv.delete).not.toHaveBeenCalledWith("cache:fetch-entry");
     });
 

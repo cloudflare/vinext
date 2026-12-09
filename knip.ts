@@ -82,6 +82,7 @@ export default {
         "src/client/canonical-location.ts",
         "src/client/react-instance-bootstrap.ts",
         "src/client/route-announcer.ts",
+        "src/server/app-font-css.ts",
         "src/server/app-middleware.ts",
         "src/server/app-page-dispatch.ts",
         "src/server/app-page-head.ts",
@@ -89,6 +90,7 @@ export default {
         "src/server/app-prerender-static-params.ts",
         "src/server/app-route-handler-dispatch.ts",
         "src/server/app-route-module-loader.ts",
+        "src/server/app-route-tree-prefetch.ts",
         "src/server/nitro-public-files.ts",
         "src/server/nitro-public-files-plugin.ts",
         // Client-side instrumentation bundle: loaded as a side-effect module

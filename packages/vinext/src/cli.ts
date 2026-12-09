@@ -15,7 +15,6 @@
 import path, { toSlash } from "pathslash";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
 import {
   detectPackageManager,
@@ -28,7 +27,10 @@ import { resolveInitOptions } from "./init-platform.js";
 import { loadDotenv } from "./config/dotenv.js";
 import { loadNextConfig, resolveNextConfig, PHASE_PRODUCTION_BUILD } from "./config/next-config.js";
 import { parseArgs } from "./cli-args.js";
+import { warnNonStandardNodeEnv } from "./utils/non-standard-node-env.js";
 import { generateRouteTypes } from "./typegen.js";
+import { findWorkersBuildConfig } from "./utils/workers-build-output.js";
+import { resolveInstalledPackage } from "./utils/installed-package.js";
 import {
   findViteRoot,
   getViteCliInvocation,
@@ -98,14 +100,14 @@ function resolveProjectViteCli(root: string): string {
   const cwd = process.cwd();
   const candidates = new Set([root, cwd]);
   for (const candidate of candidates) {
-    const require = createRequire(path.join(candidate, "package.json"));
+    // Only a Vite the project installed counts: pnpm's bin shims, which run
+    // `vinext`, put every hoisted workspace package on NODE_PATH.
     let packagePath: string;
     try {
-      packagePath = require.resolve("vite/package.json");
+      packagePath = resolveInstalledPackage(candidate, "vite/package.json");
     } catch {
       continue;
     }
-
     const packageRoot = path.dirname(packagePath);
     const packageJson = JSON.parse(fs.readFileSync(packagePath, "utf-8")) as {
       bin?: string | Record<string, string>;
@@ -113,7 +115,7 @@ function resolveProjectViteCli(root: string): string {
     const bin = typeof packageJson.bin === "string" ? packageJson.bin : packageJson.bin?.vite;
     const cliPath = bin
       ? path.resolve(packageRoot, bin)
-      : path.join(path.dirname(require.resolve("vite")), "cli.js");
+      : path.join(path.dirname(resolveInstalledPackage(candidate, "vite")), "cli.js");
     if (fs.existsSync(cliPath)) return cliPath;
   }
 
@@ -162,6 +164,9 @@ async function start() {
   const parsed = parseArgs(rawArgs);
   if (parsed.help) return printHelp("start");
 
+  // Like `next start` (bin/next.ts), warn about a NODE_ENV the user set before
+  // the default below fills it in.
+  warnNonStandardNodeEnv("start");
   // Like `next start`, default to production so React and other packages
   // load their production builds, which omit dev-only error details.
   if (!process.env.NODE_ENV) Reflect.set(process.env, "NODE_ENV", "production");
@@ -173,6 +178,33 @@ async function start() {
 
   const port = parsed.port ?? parseInt(process.env.PORT ?? "3000", 10);
   const host = parsed.hostname ?? "0.0.0.0";
+  const outDir = path.resolve(process.cwd(), parsed.outDir ?? "dist");
+
+  // A Cloudflare build is a Worker bundle for workerd, not something the Node
+  // production server can load: its entry is missing from where the server
+  // looks (Pages Router, or a Worker in dist/<worker-name>/), or it is the
+  // Worker's own dist/server/index.js (App Router). Run it the way the
+  // generated `start` script does, with `vite preview`, which
+  // @cloudflare/vite-plugin serves from the built Worker on workerd (#2966).
+  const workerConfig = findWorkersBuildConfig(outDir);
+  if (workerConfig) {
+    console.log(
+      `\n  vinext start  (port ${port}, Cloudflare Workers build ${toSlash(path.relative(process.cwd(), workerConfig))}: running vite preview)\n`,
+    );
+    const cliPath = resolveProjectViteCli(process.cwd());
+    process.argv = [
+      process.execPath,
+      cliPath,
+      "preview",
+      "--port",
+      String(port),
+      "--host",
+      host,
+      ...(parsed.outDir ? ["--outDir", parsed.outDir] : []),
+    ];
+    await import(/* @vite-ignore */ pathToFileURL(cliPath).href);
+    return;
+  }
 
   console.log(`\n  vinext start  (port ${port})\n`);
 
@@ -183,7 +215,7 @@ async function start() {
   await startProdServer({
     port,
     host,
-    outDir: path.resolve(process.cwd(), parsed.outDir ?? "dist"),
+    outDir,
   });
 }
 
@@ -270,6 +302,9 @@ async function typegen() {
   const parsed = parseArgs(rawArgs);
   if (parsed.help) return printHelp("typegen");
 
+  // Like `next typegen` (bin/next.ts), warn about a NODE_ENV the user set
+  // before the default below fills it in.
+  warnNonStandardNodeEnv("typegen");
   // Like `next typegen`, default to production so next.config and its
   // callbacks take their production paths.
   if (!process.env.NODE_ENV) Reflect.set(process.env, "NODE_ENV", "production");
@@ -286,6 +321,10 @@ async function typegen() {
   const result = await generateRouteTypes({
     root,
     pageExtensions: resolvedNextConfig.pageExtensions,
+    cacheLife: resolvedNextConfig.cacheLife,
+    typedRoutes: resolvedNextConfig.typedRoutes,
+    redirects: resolvedNextConfig.redirects,
+    rewrites: resolvedNextConfig.rewrites,
   });
   const nextEnvMessage =
     result.nextEnvStatus === "unchanged"
@@ -330,6 +369,7 @@ function printHelp(cmd?: string) {
 
   Serves the output from \`vinext build\`. Supports SSR, static files,
   compression, and all middleware.
+  A Cloudflare Workers build is run on workerd with \`vite preview\` instead.
   For output: "standalone", you can also run: node dist/standalone/server.js
   (<build.outDir>/standalone/server.js when Vite's build.outDir is set)
 

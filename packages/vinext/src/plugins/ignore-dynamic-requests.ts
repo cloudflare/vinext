@@ -15,7 +15,12 @@ import {
   unwrapExpression,
 } from "./ast-utils.js";
 import { createTransformCache } from "./transform-cache.js";
-import { magicStringTransformResult, omitUnusedBuildSourcemap } from "./transform-result.js";
+import { runPureTransform, type PureTransformOutput } from "./transform-offload.js";
+import {
+  buildDiscardsSourcemap,
+  magicStringTransformResult,
+  omitUnusedBuildSourcemap,
+} from "./transform-result.js";
 import {
   collectDirectScopeBindings,
   collectLoopScopeBindings,
@@ -27,6 +32,7 @@ import {
 } from "./ast-scope.js";
 import { isForeignNodeModule } from "../utils/package-name.js";
 import { stripViteModuleQuery } from "../utils/path.js";
+import { mapMaybePromise } from "../utils/promise.js";
 import { DYNAMIC_REQUEST_ERROR } from "../utils/dynamic-request-error.js";
 
 const REQUIRE_PRESCAN =
@@ -774,16 +780,26 @@ function mayContainVeryDynamicRequest(code: string): boolean {
   return false;
 }
 
-function transformVeryDynamicRequests(code: string, id: string) {
-  // Pre-parse gate. `require` stays a broad substring check (it also covers
-  // aliasing and comment-separated `require/* … */(`), but the `import` side is
-  // narrowed to dynamic-call syntax via the shared `mayContainDynamicImport`:
-  // bare `import` (static ESM) otherwise matched ~every module, so this plugin
-  // parsed the whole graph. See DYNAMIC_IMPORT_PRESCAN for the rationale.
-  if (!REQUIRE_PRESCAN.test(code) && !mayContainDynamicImport(code)) return null;
+/**
+ * Pre-parse gate for `transformVeryDynamicRequests`: `false` means the
+ * transform returns `null` without parsing. The plugin runs it on the main
+ * thread before the transform may be offloaded to a worker.
+ */
+function mayTransformVeryDynamicRequests(code: string): boolean {
+  // `require` stays a broad substring check (it also covers aliasing and
+  // comment-separated `require/* … */(`), but the `import` side is narrowed to
+  // dynamic-call syntax via the shared `mayContainDynamicImport`: bare `import`
+  // (static ESM) otherwise matched ~every module, so this plugin parsed the
+  // whole graph. See DYNAMIC_IMPORT_PRESCAN for the rationale.
+  if (!REQUIRE_PRESCAN.test(code) && !mayContainDynamicImport(code)) return false;
   // Most modules that pass that gate only contain `require("literal")`,
   // `__require`, or static imports, which this transform never changes.
-  if (!mayContainVeryDynamicRequest(code)) return null;
+  return mayContainVeryDynamicRequest(code);
+}
+
+// Exported for the transform-offload worker registry and tests.
+export function transformVeryDynamicRequests(code: string, id: string) {
+  if (!mayTransformVeryDynamicRequests(code)) return null;
 
   const lang = scriptParserLanguage(id) ?? "js";
   let ast: ESTree.Program;
@@ -914,7 +930,7 @@ function transformVeryDynamicRequests(code: string, id: string) {
 export function createIgnoreDynamicRequestsPlugin(
   getTranspiledPackages: () => readonly string[] = () => [],
 ): Plugin {
-  const cached = createTransformCache<undefined, ReturnType<typeof transformVeryDynamicRequests>>();
+  const cached = createTransformCache<undefined, PureTransformOutput>();
 
   return {
     name: "vinext:ignore-dynamic-requests",
@@ -946,9 +962,17 @@ export function createIgnoreDynamicRequestsPlugin(
         ) {
           return null;
         }
-        return omitUnusedBuildSourcemap(
-          this.environment,
-          cached(id, code, undefined, () => transformVeryDynamicRequests(code, id)),
+        // Gate on the main thread so only modules that will be parsed can be
+        // sent to a worker.
+        if (!mayTransformVeryDynamicRequests(code)) return null;
+        const environment = this.environment;
+        return mapMaybePromise(
+          cached(id, code, undefined, () =>
+            runPureTransform("ignore-dynamic-requests", transformVeryDynamicRequests, [code, id], {
+              sourcemap: !buildDiscardsSourcemap(environment),
+            }),
+          ),
+          (result) => omitUnusedBuildSourcemap(environment, result),
         );
       },
     },
@@ -964,5 +988,4 @@ function shouldTransformVeryDynamicRequests(
   return isForeignNodeModule(id, transpiledPackages);
 }
 
-export const _transformVeryDynamicRequests = transformVeryDynamicRequests;
 export const _mayContainVeryDynamicRequest = mayContainVeryDynamicRequest;

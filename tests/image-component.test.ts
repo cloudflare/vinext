@@ -13,6 +13,9 @@ import React from "react";
 import ReactDOMServer from "react-dom/server";
 import Image, { getImageProps, type StaticImageData } from "../packages/vinext/src/shims/image.js";
 
+const BLUR_SVG_400x300 =
+  "data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 300'%3E%3Cfilter id='b' color-interpolation-filters='sRGB'%3E%3CfeGaussianBlur stdDeviation='20'/%3E%3CfeColorMatrix values='1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 100 -1' result='s'/%3E%3CfeFlood x='0' y='0' width='100%25' height='100%25'/%3E%3CfeComposite operator='out' in='s'/%3E%3CfeComposite in2='SourceGraphic'/%3E%3CfeGaussianBlur stdDeviation='20'/%3E%3C/filter%3E%3Cimage width='100%25' height='100%25' x='0' y='0' preserveAspectRatio='none' style='filter: url(%23b);' href='data:image/png;base64,abc123'/%3E%3C/svg%3E";
+
 /** Helper: expected optimization URL matching what the image shim produces. */
 function optUrl(src: string, w: number, q = 75): string {
   return `/_next/image?url=${encodeURIComponent(src)}&w=${w}&q=${q}`;
@@ -57,9 +60,56 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     );
   });
 
-  async function importWithRouterEnv(basePath: string, trailingSlash: boolean) {
+  // Next.js inlines images.localPatterns into browser bundles only in dev, so a
+  // production browser render builds the URL (getImageConfig in
+  // build/define-env.ts, prepareImageConfig in shared/lib/image-config.ts).
+  it("builds a local URL with a query string in a production browser", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubGlobal("window", {});
+    vi.resetModules();
+    try {
+      const { imageOptimizationUrl } = await import("../packages/vinext/src/shims/image-props.js");
+      expect(imageOptimizationUrl("/test.png?v=1", 828)).toBe(optUrl("/test.png?v=1", 828));
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
+  // Next.js's default loader removes `dpl` before it rejects a query string
+  // that images.localPatterns (unset here) does not allow.
+  it("rejects the query left once the deployment ID is removed", async () => {
+    const { imageOptimizationUrl } = await import("../packages/vinext/src/shims/image.js");
+    expect(() => imageOptimizationUrl("/test.png?dpl=deploy-1&v=1", 828)).toThrow(
+      'Image with src "/test.png?v=1" is using a query string which is not configured in images.localPatterns.',
+    );
+  });
+
+  // A dev static import's URL carries vinext's content-hash version, where
+  // Next.js serves a hashed /_next/static/media name with no query, so the
+  // query string check skips it.
+  it("builds a static import's URL despite its dev version query", () => {
+    const staticImage: StaticImageData = {
+      src: "/photo.png?no-inline&v=abcd1234",
+      width: 400,
+      height: 300,
+    };
+    expect(() =>
+      ReactDOMServer.renderToString(React.createElement(Image, { src: staticImage, alt: "" })),
+    ).not.toThrow();
+    expect(getImageProps({ src: staticImage, alt: "" }).props.src).toBe(
+      optUrl("/photo.png?no-inline&v=abcd1234", 828),
+    );
+    expect(() =>
+      getImageProps({ src: "/photo.png?v=1", alt: "", width: 400, height: 300 }),
+    ).toThrow("is using a query string which is not configured in images.localPatterns.");
+  });
+
+  async function importWithRouterEnv(basePath: string, trailingSlash: boolean, imagePath = "") {
     vi.stubEnv("__NEXT_ROUTER_BASEPATH", basePath);
     vi.stubEnv("__VINEXT_TRAILING_SLASH", String(trailingSlash));
+    vi.stubEnv("__VINEXT_IMAGE_PATH", imagePath);
     vi.resetModules();
     return import("../packages/vinext/src/shims/image.js");
   }
@@ -96,6 +146,37 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     }
   });
 
+  // Next.js normalizes images.path in packages/next/src/server/config.ts:
+  // only the default path gains basePath, and trailingSlash appends one slash.
+  // The optimizer itself stays at /_next/image (cloudflare/vinext#4769).
+  // Based on cloudflare/vinext#4777 by @Duo-ee.
+  it.each([
+    ["/media/image", false, "/media/image?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+    ["/media/image", true, "/media/image/?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+    ["/media/image/", true, "/media/image/?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+    [
+      "https://cdn.example.com/img",
+      false,
+      "https://cdn.example.com/img?url=%2Fdocs%2Ftest.jpg&w=828&q=75",
+    ],
+    ["/_next/image", false, "/docs/_next/image?url=%2Fdocs%2Ftest.jpg&w=828&q=75"],
+  ] as const)(
+    "emits images.path %s (trailingSlash %s) without basePath unless it is the default",
+    async (imagePath, trailingSlash, expected) => {
+      try {
+        const { imageOptimizationUrl } = await importWithRouterEnv(
+          "/docs",
+          trailingSlash,
+          imagePath,
+        );
+        expect(imageOptimizationUrl("/docs/test.jpg", 828)).toBe(expected);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    },
+  );
+
   it("Image SSR src starts with /_next/image, not /_vinext/image", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Image, {
@@ -107,6 +188,186 @@ describe("default loader emits /_next/image URLs (issue #1513)", () => {
     );
     expect(html).toMatch(/src="\/_next\/image\?/);
     expect(html).not.toContain("/_vinext/image");
+  });
+});
+
+// ─── trailingSlash: the image optimizer's own path obeys the config ────
+//
+// Ported from Next.js e2e fixtures:
+//   test/e2e/next-image-new/trailing-slash/trailing-slash.test.ts
+//   test/e2e/next-image-legacy/trailing-slash/trailing-slash.test.ts
+// Both expect /_next/image/?url=... (trailing slash before the query
+// string) once next.config.js sets `trailingSlash: true`. imageOptimizationUrl
+// is shared by the legacy Image shim (shims/legacy-image.tsx wraps this
+// component), so fixing it here fixes both fixtures.
+
+describe("imageOptimizationUrl honors trailingSlash", () => {
+  afterEach(() => {
+    delete process.env.__VINEXT_TRAILING_SLASH;
+    vi.resetModules();
+  });
+
+  it("adds a trailing slash before the query string when trailingSlash is set", async () => {
+    process.env.__VINEXT_TRAILING_SLASH = "true";
+    vi.resetModules();
+    const { imageOptimizationUrl: imageOptimizationUrlWithTrailingSlash } =
+      await import("../packages/vinext/src/shims/image.js");
+    expect(imageOptimizationUrlWithTrailingSlash("/test.jpg", 828, 75)).toBe(
+      "/_next/image/?url=%2Ftest.jpg&w=828&q=75",
+    );
+  });
+
+  it("does not add a trailing slash when trailingSlash is unset", async () => {
+    delete process.env.__VINEXT_TRAILING_SLASH;
+    vi.resetModules();
+    const { imageOptimizationUrl: imageOptimizationUrlDefault } =
+      await import("../packages/vinext/src/shims/image.js");
+    expect(imageOptimizationUrlDefault("/test.jpg", 828, 75)).toBe(
+      "/_next/image?url=%2Ftest.jpg&w=828&q=75",
+    );
+  });
+
+  it("the Image component's SSR src carries the trailing slash", async () => {
+    process.env.__VINEXT_TRAILING_SLASH = "true";
+    vi.resetModules();
+    const { default: TrailingSlashImage } = await import("../packages/vinext/src/shims/image.js");
+    const html = ReactDOMServer.renderToString(
+      React.createElement(TrailingSlashImage, {
+        id: "test1",
+        alt: "test",
+        src: "/_next/static/media/test.hash.jpg",
+        width: 400,
+        height: 300,
+      }),
+    );
+    expect(html).toMatch(/src="\/_next\/image\/\?url=/);
+  });
+});
+
+// ─── images.loader / images.loaderFile validation ──────────────────────
+//
+// Ported from the loader checks at the top of Next.js's getImgProps
+// (packages/next/src/shared/lib/get-img-props.ts).
+
+describe("images.loader config validation", () => {
+  afterEach(() => {
+    delete process.env.__VINEXT_IMAGE_CUSTOM_LOADER;
+    delete process.env.__VINEXT_IMAGE_LOADER;
+    delete process.env.__VINEXT_IMAGE_LOADER_FILE;
+    vi.resetModules();
+  });
+
+  it('throws for an image without a loader prop when images.loader is "custom"', async () => {
+    process.env.__VINEXT_IMAGE_CUSTOM_LOADER = "true";
+    vi.resetModules();
+    const shim = await import("../packages/vinext/src/shims/image.js");
+    const imageProps = { alt: "a", src: "/photo.jpg", width: 100, height: 100 };
+    const message = 'Image with src "/photo.jpg" is missing "loader" prop.';
+
+    expect(() =>
+      ReactDOMServer.renderToString(React.createElement(shim.default, imageProps)),
+    ).toThrow(message);
+    expect(() => shim.getImageProps({ ...imageProps, unoptimized: true })).toThrow(message);
+    expect(
+      shim.getImageProps({ ...imageProps, loader: ({ src, width }) => `${src}?w=${width}` }).props
+        .src,
+    ).toBe("/photo.jpg?w=256");
+  });
+
+  it("throws when images.loaderFile has no default export", async () => {
+    process.env.__VINEXT_IMAGE_LOADER_FILE = "true";
+    vi.resetModules();
+    const shim = await import("../packages/vinext/src/shims/image.js");
+
+    expect(() =>
+      shim.getImageProps({ alt: "a", src: "/photo.jpg", width: 100, height: 100 }),
+    ).toThrow("images.loaderFile detected but the file is missing default export.");
+  });
+
+  // Next.js's next/legacy/image ignores the loaderFile, and its "custom" loader
+  // only throws when it has to build a URL (client/legacy/image.tsx).
+  it("keeps next/legacy/image off loaderFile and lets unoptimized images through", async () => {
+    // index.ts defines both flags from `images.loader: "custom"`; the legacy
+    // shim picks its loader by name (__VINEXT_IMAGE_LOADER), as Next.js's
+    // legacy Image picks from `loaders` by `config.loader`.
+    process.env.__VINEXT_IMAGE_CUSTOM_LOADER = "true";
+    process.env.__VINEXT_IMAGE_LOADER = "custom";
+    process.env.__VINEXT_IMAGE_LOADER_FILE = "true";
+    vi.resetModules();
+    vi.doMock("vinext/shims/image-loader-file", () => ({ default: undefined }));
+    try {
+      const { default: LegacyImage } = await import("../packages/vinext/src/shims/legacy-image.js");
+      const imageProps = { alt: "a", src: "/photo.jpg", width: 100, height: 100 };
+
+      expect(
+        ReactDOMServer.renderToString(
+          React.createElement(LegacyImage, { ...imageProps, unoptimized: true }),
+        ),
+      ).toContain('src="/photo.jpg"');
+      expect(() =>
+        ReactDOMServer.renderToString(React.createElement(LegacyImage, imageProps)),
+      ).toThrow('Image with src "/photo.jpg" is missing "loader" prop.');
+    } finally {
+      vi.doUnmock("vinext/shims/image-loader-file");
+    }
+  });
+
+  // Next.js's legacy image marks data: and blob: sources unoptimized before
+  // it builds a URL, so its "custom" loader neither throws nor runs for them.
+  it("renders inline next/legacy/image sources as-is when images.loader is custom", async () => {
+    process.env.__VINEXT_IMAGE_CUSTOM_LOADER = "true";
+    process.env.__VINEXT_IMAGE_LOADER = "custom";
+    vi.resetModules();
+    const { default: LegacyImage } = await import("../packages/vinext/src/shims/legacy-image.js");
+
+    for (const src of ["data:image/png;base64,iVBORw0KGgo=", "blob:https://example.com/id"]) {
+      const html = ReactDOMServer.renderToString(
+        React.createElement(LegacyImage, { alt: "a", src, width: 100, height: 100 }),
+      );
+      expect(html).toContain(`src="${src}"`);
+      expect(html).not.toContain("/_next/image");
+    }
+  });
+});
+
+// Ported from getWidths() in Next.js's client/legacy/image.tsx: a responsive
+// legacy image gets every device width with `w` descriptors and sizes=100vw,
+// while fixed/intrinsic images keep 1x/2x candidates even when given `sizes`.
+describe("next/legacy/image layout semantics with a loader prop", () => {
+  const loader = ({ src, width }: { src: string; width: number }) => `${src}?w=${width}`;
+
+  async function renderLegacy(props: Record<string, unknown>): Promise<string> {
+    const { default: LegacyImage } = await import("../packages/vinext/src/shims/legacy-image.js");
+    return ReactDOMServer.renderToString(
+      React.createElement(LegacyImage, {
+        alt: "a",
+        src: "/photo.jpg",
+        width: 100,
+        height: 100,
+        loader,
+        ...props,
+      }),
+    );
+  }
+
+  it('uses every device width and sizes="100vw" for layout="responsive"', async () => {
+    const html = await renderLegacy({ layout: "responsive" });
+    expect(html).toContain(
+      'srcSet="/photo.jpg?w=640 640w, /photo.jpg?w=750 750w, /photo.jpg?w=828 828w, ' +
+        "/photo.jpg?w=1080 1080w, /photo.jpg?w=1200 1200w, /photo.jpg?w=1920 1920w, " +
+        '/photo.jpg?w=2048 2048w, /photo.jpg?w=3840 3840w"',
+    );
+    expect(html).toContain('sizes="100vw"');
+    expect(html).toContain('src="/photo.jpg?w=3840"');
+  });
+
+  it("keeps 1x/2x candidates for fixed and intrinsic layouts given sizes", async () => {
+    for (const layout of ["fixed", "intrinsic"]) {
+      const html = await renderLegacy({ layout, sizes: "50vw" });
+      expect(html).toContain('srcSet="/photo.jpg?w=128 1x, /photo.jpg?w=256 2x"');
+      expect(html).toContain('sizes="50vw"');
+      expect(html).toContain('src="/photo.jpg?w=256"');
+    }
   });
 });
 
@@ -242,8 +503,49 @@ describe("Image SSR rendering", () => {
         blurDataURL,
       }),
     );
-    expect(html).toContain(`url(${blurDataURL})`);
-    expect(html).toContain("background-size:cover");
+    // Ported from Next.js: test/e2e/next-image-new/default/default-static.test.ts
+    // ("should add a blur placeholder a statically imported jpg"), which pins
+    // the style getImgProps gives a blur placeholder.
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/next-image-new/default/default-static.test.ts
+    expect(html.replaceAll("&#x27;", "'")).toContain(
+      `background-size:cover;background-position:50% 50%;background-repeat:no-repeat;` +
+        `background-image:url(&quot;${BLUR_SVG_400x300}&quot;)`,
+    );
+  });
+
+  it("sizes the blur SVG from a static import's blur size", () => {
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Image, {
+        alt: "static",
+        src: {
+          src: "/_next/static/media/photo.0a1b2c3d.jpg",
+          width: 320,
+          height: 240,
+          blurDataURL: "data:image/jpeg;base64,abc",
+          blurWidth: 8,
+          blurHeight: 6,
+        },
+        placeholder: "blur",
+      }),
+    );
+    expect(html.replaceAll("&#x27;", "'")).toContain("viewBox='0 0 320 240'");
+    expect(html.replaceAll("&#x27;", "'")).toContain("href='data:image/jpeg;base64,abc'");
+  });
+
+  it("keeps a data:image placeholder as-is and follows object-fit", () => {
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Image, {
+        alt: "inline",
+        src: "/photo.jpg",
+        width: 400,
+        height: 300,
+        placeholder: "data:image/png;base64,xyz",
+        style: { objectFit: "contain", objectPosition: "top" },
+      }),
+    );
+    expect(html).toContain(
+      "background-size:contain;background-position:top;background-repeat:no-repeat;background-image:url(&quot;data:image/png;base64,xyz&quot;)",
+    );
   });
 
   it("renders with custom loader", () => {
@@ -259,7 +561,135 @@ describe("Image SSR rendering", () => {
         loader,
       }),
     );
-    expect(html).toContain('src="https://cdn.example.com/photo.jpg?w=200&amp;q=75"');
+    // A custom loader gets the same per-width srcSet treatment as the
+    // built-in loader: src is the 2x (larger) breakpoint, srcSet carries
+    // both the 1x and 2x breakpoints rounded up from [200, 400].
+    expect(html).toContain('src="https://cdn.example.com/photo.jpg?w=640&amp;q=75"');
+    expect(html).toContain(
+      'srcSet="https://cdn.example.com/photo.jpg?w=256&amp;q=75 1x, https://cdn.example.com/photo.jpg?w=640&amp;q=75 2x"',
+    );
+  });
+
+  // Next.js getWidths(config, undefined, sizes): a width-less (fill) image
+  // offers every device size and defaults sizes to 100vw.
+  it("gives a fill image's custom loader every device width and sizes=100vw", () => {
+    const loader = ({ src, width }: { src: string; width: number }) =>
+      `https://cdn.example.com${src}?w=${width}`;
+    const deviceSizes = [640, 750, 828, 1080, 1200, 1920, 2048, 3840];
+    const expectedSrcSet = deviceSizes
+      .map((w) => `https://cdn.example.com/photo.jpg?w=${w} ${w}w`)
+      .join(", ");
+
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Image, { alt: "fill", src: "/photo.jpg", fill: true, loader }),
+    );
+    expect(html).toContain('src="https://cdn.example.com/photo.jpg?w=3840"');
+    expect(html).toContain(`srcSet="${expectedSrcSet}"`);
+    expect(html).toContain('sizes="100vw"');
+
+    const { props } = getImageProps({ alt: "fill", src: "/photo.jpg", fill: true, loader });
+    expect(props.src).toBe("https://cdn.example.com/photo.jpg?w=3840");
+    expect(props.srcSet).toBe(expectedSrcSet);
+    expect(props.sizes).toBe("100vw");
+  });
+
+  // Next.js: `src: overrideSrc || imgAttributes.src`, keeping the loader srcSet.
+  it("applies overrideSrc on top of custom loader attributes", () => {
+    const loader = ({ src, width }: { src: string; width: number }) =>
+      `https://cdn.example.com${src}?w=${width}`;
+    const imageProps = {
+      alt: "override",
+      src: "/photo.jpg",
+      width: 200,
+      height: 150,
+      loader,
+      overrideSrc: "/override.jpg",
+    };
+    const srcSet =
+      "https://cdn.example.com/photo.jpg?w=256 1x, https://cdn.example.com/photo.jpg?w=640 2x";
+
+    const html = ReactDOMServer.renderToString(React.createElement(Image, imageProps));
+    expect(html).toContain('src="/override.jpg"');
+    expect(html).toContain(`srcSet="${srcSet}"`);
+
+    const { props } = getImageProps(imageProps);
+    expect(props.src).toBe("/override.jpg");
+    expect(props.srcSet).toBe(srcSet);
+  });
+
+  // Next.js marks data:/blob: sources unoptimized before generateImgAttrs.
+  it("never passes data:, blob: or empty sources to a custom loader or /_next/image", () => {
+    const loader = vi.fn(({ src, width }: { src: string; width: number }) => `${src}?w=${width}`);
+    for (const src of ["data:image/png;base64,iVBORw0KGgo=", "blob:https://example.com/uuid", ""]) {
+      for (const imageProps of [
+        { alt: "inline", src, width: 100, height: 100, loader },
+        { alt: "inline", src, width: 100, height: 100 },
+      ]) {
+        const html = ReactDOMServer.renderToString(React.createElement(Image, imageProps));
+        // React omits an empty src attribute entirely.
+        if (src) expect(html).toContain(`src="${src}"`);
+        expect(html).not.toContain("srcSet");
+        expect(html).not.toContain("/_next/image");
+
+        const { props } = getImageProps(imageProps);
+        expect(props.src).toBe(src);
+        expect(props.srcSet).toBeUndefined();
+      }
+    }
+    expect(loader).not.toHaveBeenCalled();
+  });
+
+  // Next.js deletes a caller-provided srcSet before building the attributes.
+  it("ignores a caller-provided srcSet", () => {
+    const loader = ({ src, width }: { src: string; width: number }) => `${src}?w=${width}`;
+    const imageProps = {
+      alt: "srcset",
+      src: "/photo.jpg",
+      width: 100,
+      height: 100,
+      loader,
+      srcSet: "/evil.jpg 1x",
+    } as Parameters<typeof getImageProps>[0];
+    const srcSet = "/photo.jpg?w=128 1x, /photo.jpg?w=256 2x";
+
+    const html = ReactDOMServer.renderToString(React.createElement(Image, imageProps));
+    expect(html).toContain(`srcSet="${srcSet}"`);
+    expect(html).not.toContain("/evil.jpg");
+    expect(getImageProps(imageProps).props.srcSet).toBe(srcSet);
+  });
+
+  // Next.js applies these attributes regardless of which loader built the URL.
+  it("keeps priority, data-nimg and blur placeholder styles for custom loaders", () => {
+    const loader = ({ src, width }: { src: string; width: number }) => `${src}?w=${width}`;
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Image, {
+        alt: "blur",
+        src: "/photo.jpg",
+        width: 100,
+        height: 100,
+        loader,
+        priority: true,
+        placeholder: "blur",
+        blurDataURL: "data:image/png;base64,iVBORw0KGgo=",
+      }),
+    );
+    const img = html.match(/<img\b[^>]*>/)?.[0] ?? "";
+    expect(img).toContain('fetchPriority="high"');
+    expect(img).toContain('data-nimg="1"');
+    expect(img.replaceAll("&#x27;", "'")).toContain("href='data:image/png;base64,iVBORw0KGgo='");
+  });
+
+  // Next.js keeps `src` after `sizes`/`srcSet` so Safari doesn't fetch it early.
+  it("orders src after srcSet and sizes for custom loaders", () => {
+    const loader = ({ src, width }: { src: string; width: number }) => `${src}?w=${width}`;
+    const imageProps = { alt: "order", src: "/photo.jpg", width: 100, height: 100, loader };
+
+    const html = ReactDOMServer.renderToString(React.createElement(Image, imageProps));
+    expect(html.indexOf(" src=")).toBeGreaterThan(html.indexOf(" srcSet="));
+
+    const keys = Object.keys(getImageProps(imageProps).props);
+    expect(keys.indexOf("src")).toBeGreaterThan(keys.indexOf("srcSet"));
+    expect(keys.indexOf("src")).toBeGreaterThan(keys.indexOf("sizes"));
   });
 
   it("renders StaticImageData (import result)", () => {
@@ -536,7 +966,12 @@ describe("getImageProps", () => {
       loader,
     });
 
-    expect(props.src).toBe("https://cdn.example.com/photo.jpg?w=300");
+    // Same per-width srcSet treatment as the built-in loader: [300, 600]
+    // round up to the nearest configured breakpoints, 384 and 640.
+    expect(props.src).toBe("https://cdn.example.com/photo.jpg?w=640");
+    expect(props.srcSet).toBe(
+      "https://cdn.example.com/photo.jpg?w=384 1x, https://cdn.example.com/photo.jpg?w=640 2x",
+    );
   });
 
   it("returns blur placeholder styles", () => {
@@ -549,7 +984,9 @@ describe("getImageProps", () => {
       blurDataURL: "data:image/png;base64,test",
     });
 
-    expect((props.style as any)?.backgroundImage).toBe("url(data:image/png;base64,test)");
+    expect((props.style as any)?.backgroundImage).toBe(
+      `url("${BLUR_SVG_400x300.replace("abc123", "test")}")`,
+    );
     expect((props.style as any)?.backgroundSize).toBe("cover");
   });
 
@@ -841,7 +1278,7 @@ describe("unoptimized remote images", () => {
     expect(html).toContain('height="100"');
     expect(html).toContain('loading="lazy"');
     expect(html).toContain('data-nimg="1"');
-    expect(html).toContain("background-image:url(data:image/png;base64,test)");
+    expect(html.replaceAll("&#x27;", "'")).toContain("href='data:image/png;base64,test'");
     expect(html).toContain("border-radius:8px");
     expect(html).not.toContain("public=undefined");
     expect(html).not.toContain("srcSet");
@@ -861,7 +1298,7 @@ describe("unoptimized remote images", () => {
     expect(props.srcSet).toBeUndefined();
     expect(props.sizes).toBeUndefined();
     expect(props.style).toMatchObject({
-      backgroundImage: "url(data:image/png;base64,test)",
+      backgroundImage: expect.stringContaining("href='data:image/png;base64,test'"),
       borderRadius: 8,
     });
   });
@@ -1308,5 +1745,53 @@ describe("dangerouslyAllowLocalIP private-IP guard", () => {
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("resolved to private IP"));
 
     warnSpy.mockRestore();
+  });
+});
+
+// Ported from Next.js: the default loader in packages/next/src/shared/lib/image-loader.ts
+// sends an absolute src through /_next/image, as checked by
+// test/e2e/next-image-new/default/default.test.ts ("should work with remote images").
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/image-loader.ts
+describe("remote images on the Node.js server", () => {
+  afterEach(() => {
+    delete process.env.__VINEXT_IMAGE_REMOTE_PATTERNS;
+    delete process.env.__VINEXT_IMAGE_REMOTE_OPTIMIZATION;
+    vi.resetModules();
+  });
+
+  async function load(optimized: boolean) {
+    process.env.__VINEXT_IMAGE_REMOTE_PATTERNS = JSON.stringify([
+      { protocol: "https", hostname: "images.example.com" },
+    ]);
+    process.env.__VINEXT_IMAGE_REMOTE_OPTIMIZATION = String(optimized);
+    vi.resetModules();
+    return import("../packages/vinext/src/shims/image.js");
+  }
+
+  it("routes an allowed remote src through /_next/image with a srcSet", async () => {
+    const { default: RemoteImage, getImageProps: getRemoteImageProps } = await load(true);
+    const src = "https://images.example.com/photo.jpg";
+    const encoded = encodeURIComponent(src);
+    const html = ReactDOMServer.renderToString(
+      React.createElement(RemoteImage, { alt: "remote", src, width: 300, height: 200 }),
+    );
+    expect(html).toContain(`src="/_next/image?url=${encoded}&amp;w=640&amp;q=75"`);
+    expect(html).toContain(`/_next/image?url=${encoded}&amp;w=384&amp;q=75 1x`);
+    const { props } = getRemoteImageProps({ alt: "remote", src, width: 300, height: 200 });
+    expect(props.src).toBe(`/_next/image?url=${encoded}&w=640&q=75`);
+    expect(props.srcSet).toContain(`/_next/image?url=${encoded}&w=384&q=75 1x`);
+  });
+
+  it("keeps an unmatched remote src, and every remote src on Workers, as-is", async () => {
+    const node = await load(true);
+    const other = "https://elsewhere.example.com/photo.jpg";
+    expect(
+      node.getImageProps({ alt: "remote", src: other, width: 300, height: 200 }).props.src,
+    ).toBe(other);
+    const workers = await load(false);
+    const allowed = "https://images.example.com/photo.jpg";
+    expect(
+      workers.getImageProps({ alt: "remote", src: allowed, width: 300, height: 200 }).props.src,
+    ).toBe(allowed);
   });
 });

@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import React from "react";
 import ReactDOMServer from "react-dom/server";
-import { createAppFallbackRenderer } from "../packages/vinext/src/server/app-fallback-renderer.js";
+import {
+  createAppFallbackRenderer,
+  GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID,
+} from "../packages/vinext/src/server/app-fallback-renderer.js";
 import type { AppElements } from "../packages/vinext/src/server/app-elements.js";
 import { cookies, headersContextFromRequest } from "../packages/vinext/src/shims/headers.js";
 import {
@@ -9,6 +12,7 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { VINEXT_PRERENDER_RENDER_ERROR_HEADER } from "../packages/vinext/src/server/headers.js";
 
 function createStreamFromMarkup(markup: string): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -306,7 +310,7 @@ describe("app fallback renderer factory", () => {
     );
 
     const payload = JSON.parse((await response?.text()) ?? "{}") as Record<string, unknown>;
-    expect(payload.__srcPage).toEqual(["foo", "bar", "(..)(..)hoge", "page"]);
+    expect(payload.__srcPage).toEqual(["foo", "bar", "!KC4uKSguLilob2dl", "page"]);
   });
 
   it("passes request to createRscOnErrorHandler at call time", async () => {
@@ -457,7 +461,7 @@ describe("app fallback renderer factory", () => {
     );
 
     const payload = JSON.parse((await response?.text()) ?? "{}") as Record<string, unknown>;
-    expect(payload.__srcPage).toEqual(["foo", "bar", "(..)(..)hoge", "page"]);
+    expect(payload.__srcPage).toEqual(["foo", "bar", "!KC4uKSguLilob2dl", "page"]);
   });
 
   it("uses opts.layouts override instead of route.layouts", async () => {
@@ -488,6 +492,36 @@ describe("app fallback renderer factory", () => {
     expect(html).toContain('data-layout="override"');
     expect(html).not.toContain("data-params-slug");
     expect(html).toContain('data-boundary="not-found"');
+  });
+
+  it("passes the prerender's render error tracking to a matched route's fallback", async () => {
+    const { renderer } = createRenderer({
+      rscRenderer(element, options) {
+        options.onError(new Error("boom"), undefined, undefined);
+        return renderElementToStream(element);
+      },
+    });
+    const renderNotFound = (tracksPrerenderRenderErrors?: boolean) =>
+      renderer.renderHttpAccessFallback(
+        { notFound: notFoundModule, params: {}, pattern: "/posts" },
+        404,
+        false,
+        new Request("https://example.com/posts"),
+        { tracksPrerenderRenderErrors },
+        undefined,
+        { headers: null, status: null },
+      );
+
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    try {
+      const tracked = await renderNotFound(true);
+      expect(tracked?.status).toBe(404);
+      expect(tracked?.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      const untracked = await renderNotFound();
+      expect(untracked?.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
@@ -927,6 +961,40 @@ describe("app fallback renderer with globalNotFoundModule", () => {
     expect(html).toContain('data-boundary="not-found"');
     expect(html).toContain('lang="en"');
   });
+
+  // Regression: cloudflare/vinext#4233 (vercel/next.js 4007b6bce). The
+  // global-not-found document shares no root layout with app routes, so its
+  // payload must name a root boundary of its own. A null one reads as
+  // "unknown" in the browser, and a <Link> to / soft-committed the root
+  // layout's payload inside global-not-found's <html>.
+  it.each([
+    ["a user global-not-found", globalNotFoundModule],
+    ["the built-in global-not-found", null],
+  ] as const)(
+    "gives the route-miss payload of %s its own root boundary",
+    async (_label, moduleOverride) => {
+      const { renderer } = createRenderer({
+        globalNotFoundEnabled: true,
+        globalNotFoundModule: moduleOverride,
+        rootLayoutModules: [rootLayoutModule],
+        rscRenderer(element) {
+          return createStreamFromMarkup(JSON.stringify(element));
+        },
+      });
+
+      const response = await renderer.renderNotFound(
+        null,
+        true,
+        new Request("https://example.com/does-not-exist"),
+        undefined,
+        undefined,
+        { headers: null, status: null },
+      );
+
+      const payload = JSON.parse((await response?.text()) ?? "{}") as Record<string, unknown>;
+      expect(payload.__rootLayout).toBe(GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID);
+    },
+  );
 
   it("does not use global-not-found for non-404 access fallbacks (403, 401)", async () => {
     // global-not-found only applies to 404. Other HTTP access fallbacks

@@ -4,13 +4,19 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { revalidatePath } from "../packages/vinext/src/shims/cache.js";
 import { resolveAppPageSpecialError } from "../packages/vinext/src/server/app-page-execution.js";
 import {
+  assertAppPageStaticParamsNotEmpty,
   buildAppPageElement,
   resolveAppPageActionRerenderTarget,
   resolveAppPageIntercept,
   resolveAppPageInterceptionRerenderTarget,
+  isAppPageParamsGenerated,
   resolveAppPageGenerateStaticParamsSources,
+  resolveAppPageGeneratedStaticParams,
+  resolveAppPageGeneratedStaticParamsFor,
   validateAppPageDynamicParams,
+  type GeneratedStaticParamsMemo,
   checkAppPageRouteDynamicParams,
+  resolveAppPageClosedParamNames,
   validateAppPageRouteDynamicParams,
 } from "../packages/vinext/src/server/app-page-request.js";
 import {
@@ -22,6 +28,7 @@ import {
   createRequestContext,
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
+import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
 
 describe("app page request helpers", () => {
   it("keeps an on-demand revalidation from refreshing generateStaticParams' cached data", async () => {
@@ -219,9 +226,15 @@ describe("app page request helpers", () => {
     }
   });
 
-  // Next.js runs every slot's generators in one chain, where a later slot's
-  // generator can leave a row without a param that vinext's separate chains
-  // never see, so vinext doesn't store such a route.
+  // Next.js 16.4.6 runs every slot's generators in one chain, and a parent a
+  // later generator returns nothing for passes through without that param
+  // (build/static-paths/app.ts `generateRouteStaticParams`, 789-799). A row
+  // missing a param means not every param was generated
+  // (`hadAllParamsGenerated`, 1122-1124), so no path is built, and with no
+  // generator on the last dynamic segment `prerenderedRoutes` stays undefined
+  // (1425-1433): the route isn't SSG, has no prerender-manifest entry, and
+  // its `fallback: false` never applies (build/index.ts 2710-2721,
+  // templates/app-page-runtime.ts 1229-1240). Any params render.
   it("never confirms a route whose parallel route slots export generators", async () => {
     const check = (params: { a: string; b: string }) =>
       runWithRequestContext(createRequestContext(), () =>
@@ -257,7 +270,12 @@ describe("app page request helpers", () => {
       response: null,
       generatesEveryParam: false,
     });
-    expect((await check({ a: "x", b: "2" })).response?.status).toBe(404);
+    // `{ a: "y" }` comes out without `b`, so the route builds no paths and
+    // an ungenerated `b` renders too.
+    expect(await check({ a: "x", b: "2" })).toEqual({
+      response: null,
+      generatesEveryParam: false,
+    });
   });
 
   it("decides a miss under a parent no generator gives from every parent's rows", async () => {
@@ -552,7 +570,7 @@ describe("app page request helpers", () => {
     expect(response?.status).toBe(404);
   });
 
-  it("allows matching static params, including nested parent params", async () => {
+  it("rejects generated params that omit a route param", async () => {
     const response = await validateAppPageDynamicParams({
       enforceStaticParamsOnly: true,
       async generateStaticParams() {
@@ -562,7 +580,7 @@ describe("app page request helpers", () => {
       params: { category: "fashion", item: "shoe" },
     });
 
-    expect(response).toBeNull();
+    expect(response?.status).toBe(404);
   });
 
   it("allows canonical encoded App Page params from generateStaticParams", async () => {
@@ -641,6 +659,175 @@ describe("app page request helpers", () => {
     expect(response).toBeNull();
     expect(categoryGenerateStaticParams).toHaveBeenCalledWith({ params: {} });
     expect(itemGenerateStaticParams).toHaveBeenCalledWith({ params: { category: "docs" } });
+  });
+
+  it("resolves the generated params agreeing with a fallback shell's kept params", async () => {
+    const localeGenerateStaticParams = vi.fn(() => [{ locale: "en" }, { locale: "de" }]);
+    const slugGenerateStaticParams = vi.fn(({ params }: { params: Record<string, unknown> }) => [
+      { slug: `${String(params.locale)}-post` },
+    ]);
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [{ generateStaticParams: localeGenerateStaticParams }],
+      layoutTreePositions: [1],
+      page: { generateStaticParams: slugGenerateStaticParams },
+      routeSegments: ["[locale]", "blog", "[slug]"],
+    });
+
+    await expect(
+      resolveAppPageGeneratedStaticParamsFor({
+        generateStaticParams,
+        params: { locale: "de" },
+        paramNames: ["locale"],
+      }),
+    ).resolves.toEqual([{ locale: "de", slug: "de-post" }]);
+    // Only the kept locale's slugs are generated.
+    expect(slugGenerateStaticParams).toHaveBeenCalledTimes(1);
+    await expect(
+      resolveAppPageGeneratedStaticParamsFor({
+        generateStaticParams,
+        params: { locale: "fr" },
+        paramNames: ["locale"],
+      }),
+    ).resolves.toEqual([]);
+    // A plain generator isn't known to be the route's whole chain.
+    await expect(
+      resolveAppPageGeneratedStaticParamsFor({
+        generateStaticParams: () => [{ locale: "en", slug: "a" }],
+        params: {},
+        paramNames: [],
+      }),
+    ).resolves.toBeNull();
+  });
+
+  // Next.js runs each generator with its parent params as root params
+  // (build/static-paths/app.ts), so a page generator under a [lang] root
+  // layout reads the layout's lang. Parameter matching, ensureStatic and the
+  // fallback shells resolve generated params through these helpers too.
+  it("gives generators their parent params as root params when resolving generated params", async () => {
+    const seen: unknown[] = [];
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [{ generateStaticParams: () => [{ lang: "fr" }] }],
+      layoutTreePositions: [1],
+      page: {
+        async generateStaticParams() {
+          seen.push(await getRootParam("lang"));
+          return [{ slug: "a" }];
+        },
+      },
+      routeSegments: ["[lang]", "[slug]"],
+    });
+
+    await expect(
+      resolveAppPageGeneratedStaticParams({
+        generateStaticParams,
+        params: { lang: "fr", slug: "a" },
+        rootParamNames: ["lang"],
+      }),
+    ).resolves.toEqual({ isGenerated: true, staticParams: [{ lang: "fr", slug: "a" }] });
+    await expect(
+      resolveAppPageGeneratedStaticParamsFor({
+        generateStaticParams,
+        params: { lang: "fr" },
+        paramNames: ["lang"],
+        rootParamNames: ["lang"],
+      }),
+    ).resolves.toEqual([{ lang: "fr", slug: "a" }]);
+    expect(seen).toEqual(["fr", "fr"]);
+  });
+
+  it("matches a request leaving an optional catch-all out only against an empty generated value", async () => {
+    const routeParamNames = { optionalCatchAllParamNames: ["path"], paramNames: ["path"] };
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      page: { generateStaticParams: () => [{ path: ["generated"] }] },
+      routeSegments: ["shop", "[[...path]]"],
+    });
+
+    await expect(
+      resolveAppPageGeneratedStaticParams({ generateStaticParams, params: {}, routeParamNames }),
+    ).resolves.toMatchObject({ isGenerated: false });
+    // A generator outside the route's chain, as a parallel route's is.
+    await expect(
+      resolveAppPageGeneratedStaticParams({
+        generateStaticParams: () => [{ path: ["generated"] }],
+        params: {},
+        routeParamNames,
+      }),
+    ).resolves.toMatchObject({ isGenerated: false });
+    expect(isAppPageParamsGenerated({}, [{ path: ["generated"] }], routeParamNames)).toBe(false);
+    expect(isAppPageParamsGenerated({}, [{ path: [] }], routeParamNames)).toBe(true);
+    expect(
+      isAppPageParamsGenerated({ path: ["generated"] }, [{ path: ["generated"] }], routeParamNames),
+    ).toBe(true);
+  });
+
+  it("calls each generator once per parent across concurrent lookups sharing a memo", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    const localeGenerateStaticParams = vi.fn(async () => {
+      await settle();
+      return [{ locale: "en" }, { locale: "de" }];
+    });
+    const slugGenerateStaticParams = vi.fn(
+      async ({ params }: { params: Record<string, unknown> }) => {
+        await settle();
+        return [{ slug: `${String(params.locale)}-post` }];
+      },
+    );
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [{ generateStaticParams: localeGenerateStaticParams }],
+      layoutTreePositions: [1],
+      page: { generateStaticParams: slugGenerateStaticParams },
+      routeSegments: ["[locale]", "blog", "[slug]"],
+    });
+    const memo: GeneratedStaticParamsMemo = new Map();
+
+    const [request, shell] = await Promise.all([
+      resolveAppPageGeneratedStaticParams({
+        generateStaticParams,
+        memo,
+        params: { locale: "de", slug: "de-post" },
+      }),
+      resolveAppPageGeneratedStaticParamsFor({
+        generateStaticParams,
+        memo,
+        params: { locale: "de" },
+        paramNames: ["locale"],
+      }),
+    ]);
+
+    expect(request?.isGenerated).toBe(true);
+    expect(shell).toEqual([{ locale: "de", slug: "de-post" }]);
+    expect(localeGenerateStaticParams).toHaveBeenCalledTimes(1);
+    expect(slugGenerateStaticParams.mock.calls).toEqual([[{ params: { locale: "de" } }]]);
+  });
+
+  it("calls a generator that throws synchronously once across concurrent lookups sharing a memo", async () => {
+    const localeGenerateStaticParams = vi.fn((): Record<string, unknown>[] => {
+      throw new Error("generator failed");
+    });
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [{ generateStaticParams: localeGenerateStaticParams }],
+      layoutTreePositions: [1],
+      page: { generateStaticParams: () => [{ slug: "post" }] },
+      routeSegments: ["[locale]", "blog", "[slug]"],
+    });
+    const memo: GeneratedStaticParamsMemo = new Map();
+
+    const results = await Promise.allSettled([
+      resolveAppPageGeneratedStaticParams({
+        generateStaticParams,
+        memo,
+        params: { locale: "de", slug: "post" },
+      }),
+      resolveAppPageGeneratedStaticParamsFor({
+        generateStaticParams,
+        memo,
+        params: { locale: "de" },
+        paramNames: ["locale"],
+      }),
+    ]);
+
+    expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    expect(localeGenerateStaticParams).toHaveBeenCalledTimes(1);
   });
 
   it("ignores route groups when finding a layout generateStaticParams boundary", async () => {
@@ -983,6 +1170,86 @@ describe("app page request helpers", () => {
 
     await expect(validate("main")).resolves.toBeNull();
     await expect(validate("other")).resolves.toMatchObject({ status: 404 });
+  });
+
+  it("rejects a parallel result that omits a param an empty ancestor generator owns", async () => {
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [null, { generateStaticParams: () => [] }],
+      layoutTreePositions: [0, 1],
+      parallelBranches: [
+        {
+          page: { generateStaticParams: () => [{ slug: "public" }] },
+          paramNames: ["team", "slug"],
+          patternParts: [":team", ":slug"],
+          routeSegments: ["[slug]"],
+        },
+      ],
+      routePatternParts: [":team", ":slug"],
+      routeSegments: ["[team]", "[slug]"],
+    });
+
+    await expect(
+      validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams,
+        isDynamicRoute: true,
+        params: { team: "acme", slug: "public" },
+      }),
+    ).resolves.toMatchObject({ status: 404 });
+  });
+
+  it("accepts parallel results that supply the params of an empty primary generator", async () => {
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [null, { generateStaticParams: () => [] }],
+      layoutTreePositions: [0, 1],
+      parallelBranches: [
+        {
+          page: { generateStaticParams: () => [{ team: "acme", slug: "public" }] },
+          paramNames: ["team", "slug"],
+          patternParts: [":team", ":slug"],
+          routeSegments: ["[slug]"],
+        },
+      ],
+      routePatternParts: [":team", ":slug"],
+      routeSegments: ["[team]", "[slug]"],
+    });
+    const validate = (team: string) =>
+      validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams,
+        isDynamicRoute: true,
+        params: { team, slug: "public" },
+      });
+
+    await expect(validate("acme")).resolves.toBeNull();
+    await expect(validate("other")).resolves.toMatchObject({ status: 404 });
+  });
+
+  it("feeds each parallel branch's results to the next branch", async () => {
+    const slot = (generateStaticParams: () => Record<string, string>[]) => ({
+      page: { generateStaticParams },
+      paramNames: ["team", "slug"],
+      patternParts: [":team", ":slug"],
+      routeSegments: ["[slug]"],
+    });
+    const generateStaticParams = resolveAppPageGenerateStaticParamsSources({
+      layouts: [null, { generateStaticParams: () => [] }],
+      layoutTreePositions: [0, 1],
+      parallelBranches: [slot(() => [{ team: "acme", slug: "x" }]), slot(() => [{ slug: "x" }])],
+      routePatternParts: [":team", ":slug"],
+      routeSegments: ["[team]", "[slug]"],
+    });
+    const validate = (team: string, slug: string) =>
+      validateAppPageDynamicParams({
+        enforceStaticParamsOnly: true,
+        generateStaticParams,
+        isDynamicRoute: true,
+        params: { team, slug },
+      });
+
+    await expect(validate("acme", "x")).resolves.toBeNull();
+    await expect(validate("other", "x")).resolves.toMatchObject({ status: 404 });
+    await expect(validate("acme", "y")).resolves.toMatchObject({ status: 404 });
   });
 
   it("chains multiple generators within one parallel branch", async () => {
@@ -1713,5 +1980,179 @@ describe("resolveAppPageActionRerenderTarget", () => {
       params: { locale: "en", tab: "recent" },
       route: descendantSourceRoute,
     });
+  });
+});
+
+// Next.js stamps PrefetchHint.IsClosedParam on every param of a route its
+// build gives `fallback: false`, and on each `not-found` param matching
+// closes (vercel/next.js#98889). Cases from
+// test/e2e/app-dir/segment-cache-dynamic-params and
+// segment-cache-closed-params, v16.4.6.
+describe("resolveAppPageClosedParamNames", () => {
+  const base = { isProduction: true, routeParamNames: ["lang", "slug"] };
+
+  it("closes every param of a dynamicParams = false route", () => {
+    expect(resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: false })).toEqual([
+      "lang",
+      "slug",
+    ]);
+    // Dev advertises them too.
+    expect(
+      resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: false, isProduction: false }),
+    ).toEqual(["lang", "slug"]);
+  });
+
+  it("leaves an open route's params open", () => {
+    expect(resolveAppPageClosedParamNames(base)).toEqual([]);
+    expect(resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: true })).toEqual([]);
+  });
+
+  it("closes only the params a not-found param matching closes", () => {
+    expect(resolveAppPageClosedParamNames({ ...base, paramMatchingClosedNames: ["slug"] })).toEqual(
+      ["slug"],
+    );
+  });
+
+  it.each([
+    { label: "production force-dynamic", dynamicConfig: "force-dynamic" },
+    { label: "production revalidate = 0", revalidateSeconds: 0 },
+    { label: "edge runtime", isStaticGenerationEdgeRuntime: true },
+  ])("leaves a $label route open, as its params are never enforced", (config) => {
+    expect(
+      resolveAppPageClosedParamNames({ ...base, dynamicParamsConfig: false, ...config }),
+    ).toEqual([]);
+  });
+});
+
+// Ported from Next.js: test/e2e/app-dir/empty-generate-static-params (dev
+// redbox) and build/static-paths/app.ts:739-819, which throws the
+// compiler-injected `__next_create_empty_gsp_error` of the first generator
+// that returns no result for a parent combination.
+describe("assertAppPageStaticParamsNotEmpty", () => {
+  const anchored = (name: string) => () => {
+    const error = new Error("When using Cache Components");
+    error.name = name;
+    return error;
+  };
+  const check = (options: Parameters<typeof resolveAppPageGenerateStaticParamsSources>[0]) =>
+    assertAppPageStaticParamsNotEmpty({
+      generateStaticParams: resolveAppPageGenerateStaticParamsSources(options),
+      routePattern: "/:lang/:slug",
+    });
+
+  it("throws the page's own anchored error for an empty result", async () => {
+    await expect(
+      check({
+        page: {
+          generateStaticParams: async () => [],
+          __next_create_empty_gsp_error: anchored("PageError"),
+        } as never,
+        routeSegments: ["[slug]"],
+      }),
+    ).rejects.toMatchObject({ name: "PageError" });
+  });
+
+  it("names the child whose result is empty for one of its parents", async () => {
+    await expect(
+      check({
+        layouts: [
+          {
+            generateStaticParams: async () => [{ lang: "en" }, { lang: "de" }],
+            __next_create_empty_gsp_error: anchored("LayoutError"),
+          } as never,
+        ],
+        layoutTreePositions: [1],
+        page: {
+          generateStaticParams: async ({ params }: { params: Record<string, unknown> }) =>
+            params.lang === "de" ? [] : [{ slug: "a" }],
+          __next_create_empty_gsp_error: anchored("PageError"),
+        } as never,
+        routeSegments: ["[lang]", "[slug]"],
+      }),
+    ).rejects.toMatchObject({ name: "PageError" });
+  });
+
+  it("throws Next.js's message when the segment has no factory", async () => {
+    await expect(
+      check({ page: { generateStaticParams: async () => [] }, routeSegments: ["[slug]"] }),
+    ).rejects.toThrow(
+      "When using Cache Components, all `generateStaticParams` functions must return at least one result.",
+    );
+  });
+
+  it("passes generators that each return a result", async () => {
+    await expect(
+      check({
+        page: { generateStaticParams: async () => [{ slug: "a" }] },
+        routeSegments: ["[slug]"],
+      }),
+    ).resolves.toBeUndefined();
+  });
+});
+
+// Ported from Next.js: test/e2e/app-dir/next-after-app-static/
+// generate-static-params-error (dev). Next.js's dev server generates a
+// dynamic App route's static paths on each request (next-dev-server.ts
+// getStaticPaths), so an after() that throws in generateStaticParams fails
+// the first request, which the overlay shows.
+describe("dev static paths", () => {
+  it("fails a dev request whose generateStaticParams after() task throws", async () => {
+    const { after } = await import("../packages/vinext/src/shims/server.js");
+    const message = 'My cool error thrown inside after on route "/callback/[myParam]"';
+    const check = runWithRequestContext(createRequestContext({}), () =>
+      checkAppPageRouteDynamicParams({
+        hasGenerateStaticParams: true,
+        async generateStaticParams() {
+          after(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            throw new Error(message);
+          });
+          return [{ myParam: "a" }, { myParam: "b" }];
+        },
+        isDynamicRoute: true,
+        isProduction: false,
+        params: { myParam: "1" },
+        pathname: "/callback/1",
+        routePattern: "/callback/:myParam/dev-after-error",
+      }),
+    );
+    await expect(check).rejects.toThrow(message);
+  });
+
+  it("awaits the first run, then refreshes in the background and only logs a failure", async () => {
+    const { runDevStaticPaths } = await import("../packages/vinext/src/server/app-page-request.js");
+    const route = "/posts/:slug/dev-refresh";
+    let calls = 0;
+    await runDevStaticPaths(route, async () => {
+      calls += 1;
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let rejectRefresh!: (error: Error) => void;
+      const refresh = runDevStaticPaths(
+        route,
+        () =>
+          new Promise((_resolve, reject) => {
+            calls += 1;
+            rejectRefresh = reject;
+          }),
+      );
+      // A run already succeeded, so the request doesn't wait for this one.
+      await expect(refresh).resolves.toBeUndefined();
+      rejectRefresh(new Error("refresh failed"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(error).toHaveBeenCalledWith(
+        "Failed to generate static paths for /posts/[slug]/dev-refresh:",
+      );
+      expect(calls).toBe(2);
+      // The failure cleared the generated state: the next run is awaited again.
+      await expect(
+        runDevStaticPaths(route, async () => {
+          throw new Error("first again");
+        }),
+      ).rejects.toThrow("first again");
+    } finally {
+      error.mockRestore();
+    }
   });
 });

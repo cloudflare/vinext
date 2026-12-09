@@ -6,6 +6,7 @@ import {
 } from "../packages/vinext/src/build/client-reference-chunks.js";
 import {
   createClientReferenceChunksManifest,
+  createSsrServerConsumerManifest,
   ssrServerConsumerManifest,
 } from "../packages/vinext/src/server/app-client-reference-manifest.js";
 import {
@@ -323,5 +324,22 @@ describe("ssrServerConsumerManifest", () => {
     });
     // React skips preinitializing a row's chunks only for a null moduleLoading.
     expect(ssrServerConsumerManifest.moduleLoading).toBeNull();
+  });
+
+  it("reports each reference as the Flight client resolves its row", () => {
+    // Next.js's SSR preinitializes the chunks of every row it decodes, whether
+    // the reference renders or not (React's resolveModule ->
+    // prepareDestinationWithChunks), so the renderer preloads them here.
+    const resolved: string[] = [];
+    const manifest = createSsrServerConsumerManifest((id) => resolved.push(id));
+
+    // React's resolveClientReference reads `moduleMap[id][exportName]`.
+    expect(manifest.moduleMap["aaa"]!["NotFoundNote"]).toEqual({
+      id: "aaa",
+      chunks: [],
+      name: "NotFoundNote",
+    });
+    expect(resolved).toEqual(["aaa"]);
+    expect(manifest.moduleLoading).toBeNull();
   });
 });

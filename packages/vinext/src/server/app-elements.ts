@@ -2,6 +2,15 @@ import { createMountedSlotToken, normalizeMountedSlotsHeader } from "./app-mount
 import { AppElementsWire, UNMATCHED_SLOT, type AppElements } from "./app-elements-wire.js";
 
 export const APP_PREFETCH_LOADING_SHELL_MARKER_KEY = "__prefetchLoadingShell";
+// Tree position of the children loading boundary a loading-shell prefetch
+// stops at, so the client can tell whether that boundary is already mounted.
+export const APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY = "__prefetchLoadingShellTreePosition";
+// The route state key a loading shell that mirrors the route's own boundaries
+// keys them by.
+export const APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY = "__prefetchLoadingShellRouteState";
+// The slot entries in which such a shell renders the route's own loading
+// boundary, without the slot.
+export const APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY = "__prefetchLoadingShellSlotIds";
 /**
  * An optimistic shell's rebinder from the learned URL's segment state keys to
  * the target's. Only the browser sets it, on the elements it builds a shell
@@ -51,6 +60,7 @@ export {
   buildOutgoingAppPayload,
   compareAppElementsSlotIds,
   isAppElementsRecord,
+  isSameOriginRefreshPath,
   isSameOriginRefreshPathname,
   normalizeAppElementsSlotBindings,
   normalizeAppElements,

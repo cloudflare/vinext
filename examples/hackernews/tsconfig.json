@@ -10,12 +10,30 @@
     "allowJs": true,
     "baseUrl": ".",
     "noEmit": true,
-    "types": ["vinext/types", "@cloudflare/workers-types"]
+    "types": ["vinext/types", "@cloudflare/workers-types"],
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "incremental": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ]
   },
   "include": [
     "app",
     "components",
     "lib",
-    "worker"
+    "worker",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules"
   ]
 }

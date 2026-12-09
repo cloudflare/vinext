@@ -31,7 +31,11 @@ import type {
 import { withResponseStageCacheability } from "./response-stage-cacheability.js";
 import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "./headers.js";
 import { attachRequestCfMetadata } from "./request-pipeline.js";
-import { serializeResponseStageLinkProvenance } from "./app-response-header-provenance.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
+import {
+  serializeResponseStageLinkProvenance,
+  serializeResponseStageRouteHandlerCachePolicy,
+} from "./app-response-header-provenance.js";
 import {
   attachFrameworkRequestError,
   attachFrameworkRequestRoute,
@@ -67,19 +71,48 @@ export async function invokeCacheFunction(
     rootParams: invocation.rootParams,
   });
   // Like Next.js, which restores the work store before regenerating a cache
-  // entry, the replay runs in the work store scope.
-  await runWithRequestContext(context, () =>
-    runInWorkStoreScope(() => invokeRegisteredCacheFunction(invocation, loadServerAction)),
+  // entry, the replay runs in the work store scope. A replay has no request,
+  // so getCloudflareContext() gives it the bindings and ctx with `cf`
+  // undefined, as OpenNext's does anywhere inside its Worker
+  // (@opennextjs/cloudflare, src/api/cloudflare-context.ts).
+  await withCloudflarePlatform(
+    undefined,
+    env,
+    platformCtx,
+    () =>
+      runWithRequestContext(context, () =>
+        runInWorkStoreScope(() => invokeRegisteredCacheFunction(invocation, loadServerAction)),
+      ),
+    "node",
   );
 }
 
-export async function handleResponseStage(
+export function handleResponseStage(
   request: Request,
   env: AppResponseStageEnv | undefined,
   platformCtx: ExecutionContextLike | undefined,
   props: AppWorkerResponseStageProps,
   dispatchRequestStage: VinextRequestStageTransport,
   options: VinextResponseStageDispatchOptions = { cache: "bypass" },
+): Promise<Response> {
+  // The adapter restored the client's `cf` on this request, so
+  // getCloudflareContext() in the render reads it as a single-stage Worker's does.
+  return withCloudflarePlatform(
+    request,
+    env,
+    platformCtx,
+    () => renderResponseStage(request, env, platformCtx, props, dispatchRequestStage, options),
+    "node",
+  );
+}
+
+async function renderResponseStage(
+  request: Request,
+  env: AppResponseStageEnv | undefined,
+  platformCtx: ExecutionContextLike | undefined,
+  props: AppWorkerResponseStageProps,
+  dispatchRequestStage: VinextRequestStageTransport,
+  options: VinextResponseStageDispatchOptions,
 ): Promise<Response> {
   // Props from another build or protocol, such as a stored replay that
   // outlived its deploy, are incompatible rather than invalid: check them
@@ -196,7 +229,9 @@ export async function handleResponseStage(
       const render = () =>
         rscHandler.handleResponseStage(request, cacheabilityContext, props, options);
       return serializeResponseStageLinkProvenance(
-        await runWithExecutionContext(cacheabilityContext, render),
+        serializeResponseStageRouteHandlerCachePolicy(
+          await runWithExecutionContext(cacheabilityContext, render),
+        ),
       );
     },
   );

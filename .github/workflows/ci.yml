@@ -505,6 +505,10 @@ jobs:
             label: app-router-bfcache-prod
             shardIndex: 1
             shardTotal: 1
+          - project: app-router-ppr-resume
+            label: app-router-ppr-resume
+            shardIndex: 1
+            shardTotal: 1
           - project: app-router-prefetch-searchparams
             label: app-router-prefetch-searchparams
             shardIndex: 1
@@ -663,6 +667,10 @@ jobs:
             shardTotal: 1
           - project: root-layout-redirect
             label: root-layout-redirect
+            shardIndex: 1
+            shardTotal: 1
+          - project: app-ssr-external
+            label: app-ssr-external
             shardIndex: 1
             shardTotal: 1
           - project: ppr-impact-demo

@@ -7,6 +7,7 @@
     "@vinext/cloudflare": "workspace:*",
     "@vitejs/plugin-react": "catalog:",
     "@vitejs/plugin-rsc": "catalog:",
+    "fake-node-first-barrel": "file:./__test_packages__/fake-node-first-barrel",
     "react": "catalog:",
     "react-dom": "catalog:",
     "react-server-dom-webpack": "catalog:",
@@ -15,6 +16,10 @@
     "wrangler": "catalog:"
   },
   "devDependencies": {
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "typescript": "catalog:",
     "vite-plus": "catalog:"
   }
 }

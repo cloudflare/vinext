@@ -43,6 +43,7 @@ import {
   isAbsoluteUrl,
   normalizePathTrailingSlash,
   resolveRelativeHref,
+  finishInterpolatedDoubleSlashPath,
   toBrowserNavigationHref,
   toSameOriginAppPath,
   toSameOriginPath,
@@ -463,6 +464,17 @@ describe("Link App Router prefetch mode", () => {
     expect(resolveLinkPrefetchMode(true, true)).toBe("disabled");
   });
 
+  // Ported from Next.js: navigation-stage Link prefetching. Without Partial
+  // Prefetching, "navigation" behaves like `true`; "shell" and "prefetch" are
+  // aliases for the automatic and full stages.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/app-dir/link.tsx
+  it("maps the stage aliases onto the automatic and full prefetch modes", () => {
+    expect(resolveLinkPrefetchMode("shell", false)).toBe("auto");
+    expect(resolveLinkPrefetchMode("prefetch", false)).toBe("full");
+    expect(resolveLinkPrefetchMode("navigation", false)).toBe("navigation");
+    expect(resolveLinkPrefetchMode("navigation", true)).toBe("disabled");
+  });
+
   it("allows automatic full RSC prefetch for routes that do not require fresh navigation", () => {
     const originalWindow = globalThis.window;
     (globalThis as any).window = {
@@ -819,6 +831,50 @@ describe("Link App Router prefetch mode", () => {
     }
   });
 
+  it("does not auto-prefetch App route handlers", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: {
+        href: "http://localhost/en/blog",
+        origin: "http://localhost",
+      },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        { canPrefetchLoadingShell: false, patternParts: [":locale", "blog"], isDynamic: true },
+        {
+          canPrefetchLoadingShell: false,
+          documentOnly: true,
+          patternParts: [":locale", "feed", ":feed"],
+          isDynamic: true,
+        },
+        {
+          canPrefetchLoadingShell: false,
+          documentOnly: true,
+          patternParts: ["rss.xml"],
+          isDynamic: false,
+        },
+      ],
+    };
+
+    try {
+      expect(resolveAutoAppRoutePrefetch("/en/blog").shouldPrefetch).toBe(true);
+      expect(resolveAutoAppRoutePrefetch("/en/feed/blog.xml")).toEqual({
+        cacheForNavigation: false,
+        dynamicStaleTime: "verbatim",
+        fallbackTtl: "static",
+        prefetchShellFirst: false,
+        shouldPrefetch: false,
+      });
+      expect(resolveAutoAppRoutePrefetch("/rss.xml").shouldPrefetch).toBe(false);
+      expect(canAutoPrefetchFullAppRoute("/rss.xml")).toBe(false);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+    }
+  });
+
   it("keeps root-param loading routes shell-only without Cache Components", () => {
     const originalWindow = globalThis.window;
     vi.stubEnv("__NEXT_CACHE_COMPONENTS", "false");
@@ -845,6 +901,87 @@ describe("Link App Router prefetch mode", () => {
         prefetchShellFirst: false,
         shouldPrefetch: true,
       });
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // A rewrite can map an href no manifest route matches onto a page. With
+  // Cache Components, Next.js prefetches that page's static shell, so the
+  // prefetch carries its Suspense fallbacks; a loading shell carries no page
+  // without a loading.tsx. Ported from Next.js test/e2e/app-dir/segment-cache/
+  // optimistic-routing-rewrite-detection-regression ("does not predict from a
+  // rewrite that shortens the URL"), v16.4.6.
+  it("prefetches the static shell of an unmatched href with Cache Components", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: { href: "http://localhost/", origin: "http://localhost" },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        { canPrefetchLoadingShell: false, patternParts: [":teamSlug"], isDynamic: true },
+      ],
+    };
+    const unmatched = {
+      cacheForNavigation: false,
+      dynamicStaleTime: "ignore",
+      fallbackTtl: "static",
+      prefetchShellFirst: false,
+      shouldPrefetch: true,
+    };
+    try {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      expect(resolveAutoAppRoutePrefetch("/myteam/garbage")).toEqual({
+        ...unmatched,
+        staticShell: true,
+      });
+      // An intercepted prefetch has no static shell.
+      expect(resolveAutoAppRoutePrefetch("/myteam/garbage", "/feed")).toEqual(unmatched);
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "false");
+      expect(resolveAutoAppRoutePrefetch("/myteam/garbage")).toEqual(unmatched);
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      vi.stubEnv("NODE_ENV", "development");
+      expect(resolveAutoAppRoutePrefetch("/myteam/garbage")).toEqual(unmatched);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = originalWindow;
+      }
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Ported from Next.js:
+  // test/e2e/app-dir/segment-cache/optimistic-routing-rewrite-detection-regression
+  // (v16.4.6). /featured and /myteam/garbage are rewritten to the root-level
+  // /[teamSlug] page, whose prefetch must carry the page's Suspense fallback.
+  it("prefetches the static shell of a root-level dynamic route with Cache Components", () => {
+    const originalWindow = globalThis.window;
+    (globalThis as any).window = {
+      location: { href: "http://localhost/", origin: "http://localhost" },
+      __VINEXT_LINK_PREFETCH_ROUTES__: [
+        { canPrefetchLoadingShell: false, patternParts: [":teamSlug"], isDynamic: true },
+      ],
+    };
+    try {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      const rootDynamic = resolveAutoAppRoutePrefetch("/some-team");
+      expect(rootDynamic.staticShell).toBe(true);
+      // The shell is never the page a navigation reuses.
+      expect(rootDynamic.cacheForNavigation).toBe(false);
+      // An encoded delimiter keeps the shell out as well: its key would differ
+      // from the server's decoded param.
+      expect(resolveAutoAppRoutePrefetch("/foo%2Fbar").staticShell).toBeUndefined();
+      // Without a static shell, the route stays learning-only.
+      vi.stubEnv("NODE_ENV", "development");
+      expect(resolveAutoAppRoutePrefetch("/some-team").cacheForNavigation).toBe(false);
+      expect(resolveAutoAppRoutePrefetch("/some-team").staticShell).toBeUndefined();
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as any).window;
@@ -1410,6 +1547,26 @@ describe("Link locale handling", () => {
     expect(html).toContain('href="/fr/about#hash"');
   });
 
+  it("prefixes an empty root catch-all segment with the locale as a plain string", () => {
+    // Next.js renders `addLocale(as)` for the interpolated `//...` path, so the
+    // href stays on the app origin; only an unprefixed one is protocol-relative.
+    const render = (slug: string[], locale: string | false) =>
+      ReactDOMServer.renderToString(
+        React.createElement(
+          RouterContext.Provider,
+          { value: { pathname: "/[...slug]", asPath: "/a/b" } as never },
+          React.createElement(
+            Link,
+            { href: { pathname: "/[...slug]", query: { slug } }, locale } as any,
+            "x",
+          ),
+        ),
+      );
+    expect(render(["", "attacker.example", "x"], "fr")).toContain('href="/fr//attacker.example/x"');
+    expect(render(["", "fr", "x"], "fr")).toContain('href="/fr//fr/x"');
+    expect(render(["", "attacker.example", "x"], false)).toContain('href="//attacker.example/x"');
+  });
+
   it("locale string does not double-prefix", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Link, { href: "/fr/about", locale: "fr" } as any, "x"),
@@ -1959,11 +2116,40 @@ describe("resolveRelativeHref", () => {
   });
 });
 
+describe("finishInterpolatedDoubleSlashPath", () => {
+  // Next.js normalizes the joined `addBasePath(addLocale(as))` path before
+  // attaching a domain-locale origin, so the trailing slash applies there too.
+  it.each([
+    ["/docs/.//attacker.example/x", false, "/docs//attacker.example/x"],
+    ["/docs/.//attacker.example/x", true, "/docs//attacker.example/x/"],
+    ["/fr/.//attacker.example/x?q=1#h", true, "/fr//attacker.example/x/?q=1#h"],
+    ["/.//attacker.example/x", true, "//attacker.example/x/"],
+    [
+      "https://example.fr/docs/fr/.//attacker.example/x",
+      true,
+      "https://example.fr/docs/fr//attacker.example/x/",
+    ],
+    ["https://example.fr/.//attacker.example/x", false, "https://example.fr//attacker.example/x"],
+    ["/docs/.//", false, "/docs/"],
+  ] as const)("finishes %s (trailingSlash: %s)", (url, trailingSlash, expected) => {
+    expect(finishInterpolatedDoubleSlashPath(url, trailingSlash)).toBe(expected);
+  });
+});
+
 describe("toBrowserNavigationHref", () => {
   it("keeps relative hrefs aligned with basePath and locale-prefixed browser URLs", () => {
     expect(
       toBrowserNavigationHref("?page=2", "http://localhost:3000/base/fr/posts/1", "/base"),
     ).toBe("/base/fr/posts/1?page=2");
+  });
+
+  it("keeps a relative href resolved on a basePath // page behind the basePath", () => {
+    // `/base//host/x` is the app path `//host/x`, not a protocol-relative URL.
+    const current = "http://localhost:3000/base//host/x";
+    expect(toBrowserNavigationHref("#h", current, "/base")).toBe("/base//host/x#h");
+    expect(toBrowserNavigationHref("?q=1", current, "/base")).toBe("/base//host/x?q=1");
+    expect(toBrowserNavigationHref("y", current, "/base")).toBe("/base//host/y");
+    expect(toBrowserNavigationHref("//host/x", current, "/base")).toBe("//host/x");
   });
 
   it("does not add a trailing slash for query/hash-only navigations from the bare basePath root", () => {

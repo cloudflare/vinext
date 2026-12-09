@@ -15,6 +15,7 @@ import {
   MIDDLEWARE_SET_COOKIE_HEADER,
 } from "../server/headers.js";
 import { encodeMiddlewareRequestHeaders } from "../utils/middleware-request-headers.js";
+import { headersProxyTarget } from "./internal/headers-proxy-target.js";
 import { validateCookieAttributeValue, validateCookieName } from "./internal/cookie-serialize.js";
 import { parseEdgeRequestCookieHeader } from "../utils/parse-cookie.js";
 import { getRequestExecutionContext } from "./request-context.js";
@@ -26,8 +27,12 @@ import {
   queueAfterCallback,
   trackAfterPromise,
 } from "./unified-request-context.js";
+import { createPprFallbackShellSuspensePromise } from "./ppr-fallback-shell.js";
 import { assertSafeNavigationUrl } from "./url-safety.js";
 import { hasBasePath, removeTrailingSlash, stripBasePath } from "../utils/base-path.js";
+import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
+import { RenderStage } from "./internal/staged-rendering.js";
+import { workUnitAsyncStorage } from "./internal/work-unit-async-storage.js";
 import { trustProxy } from "../server/proxy-trust.js";
 
 /** @deprecated Import ImageResponse from `next/og` instead. */
@@ -1010,16 +1015,21 @@ class ReadonlyRequestHeadersError extends Error {
 }
 
 export function sealRequestHeaders(headers: Headers): Headers {
-  return new Proxy<Headers>(headers, {
-    get(target, prop) {
-      if (typeof prop === "string" && REQUEST_HEADERS_MUTATING_METHODS.has(prop)) {
-        return ReadonlyRequestHeadersError.callable;
-      }
+  // The target is not `headers` itself so util.inspect doesn't hit undici's
+  // brand check; see headersProxyTarget.
+  return new Proxy<Headers>(
+    headersProxyTarget(() => headers),
+    {
+      get(_target, prop) {
+        if (typeof prop === "string" && REQUEST_HEADERS_MUTATING_METHODS.has(prop)) {
+          return ReadonlyRequestHeadersError.callable;
+        }
 
-      const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+        const value = Reflect.get(headers, prop, headers);
+        return typeof value === "function" ? value.bind(headers) : value;
+      },
     },
-  });
+  );
 }
 
 export function sealRequestCookies(cookies: RequestCookies): RequestCookies {
@@ -1466,6 +1476,11 @@ export function after<T>(task: Promise<T> | (() => T | Promise<T>)): void {
  * (not a static/cached response). Opts the page out of ISR caching
  * and sets Cache-Control: no-store on the response.
  */
+// Still a dynamic import, for the reason above; only its promise is cached, so
+// a request doesn't re-run module resolution (a synchronous hooks-thread round
+// trip with ESM loader hooks registered). cloudflare/vinext#2663 (@jlucaso1).
+const loadHeadersShim = memoizeModuleLoader(() => import("./headers.js"));
+
 export async function connection(): Promise<void> {
   const {
     getHeadersContext,
@@ -1473,7 +1488,7 @@ export async function connection(): Promise<void> {
     markRenderRequestApiUsage,
     suspendConnectionProbe,
     throwIfInsideCacheScope,
-  } = await import("./headers.js");
+  } = await loadHeadersShim();
   const headersContext = getHeadersContext();
   if (headersContext?.staticParamsRoute !== undefined && headersContext.accessError) {
     // A cache scope still fails to store what it computed after the error.
@@ -1485,26 +1500,51 @@ export async function connection(): Promise<void> {
   }
   markRenderRequestApiUsage("connection");
   throwIfInsideCacheScope("connection()");
+  // Like Next.js's prerender, a shell render leaves what follows
+  // `connection()` to its Suspense fallback, a hole each request resumes, so
+  // it doesn't make the shell itself dynamic.
+  const fallbackShellPromise = createPprFallbackShellSuspensePromise<void>("`connection()`");
+  if (fallbackShellPromise) {
+    await fallbackShellPromise;
+  }
   markDynamicUsage();
   const pendingProbe = suspendConnectionProbe();
   if (pendingProbe) {
     await pendingProbe;
   }
+  // In a staged navigation render, what follows `connection()` belongs to the
+  // Dynamic stage, after the static stage the client caches, as Next.js's
+  // `requestStore.asyncApiPromises.connection` (createAsyncApiPromises,
+  // app-render.tsx:6527-6531, v16.4.6).
+  const store = workUnitAsyncStorage.getStore();
+  const stagedRendering = store?.type === "request" ? store.stagedRendering : null;
+  if (stagedRendering) {
+    await stagedRendering.delayUntilStage(RenderStage.Dynamic, "connection", undefined);
+  }
 }
 
 /**
  * URLPattern re-export — used in middleware for route matching.
- * Available natively in Node 20+, Cloudflare Workers, Deno.
- * Falls back to urlpattern-polyfill if the global is not available.
+ *
+ * Like Next.js, this re-exports the runtime's global URLPattern. It is native
+ * in Cloudflare Workers, Deno and Node.js >= 23.8. On older Node (vinext
+ * supports Node 22) there is no global, so the fallback is a class whose
+ * constructor throws an actionable error. It must be a class: an arrow
+ * function fallback makes `new URLPattern()` fail with the opaque
+ * "URLPattern is not a constructor" before any message can be shown.
  */
-export const URLPattern: typeof globalThis.URLPattern =
-  globalThis.URLPattern ??
-  (() => {
+class MissingURLPattern {
+  constructor() {
     throw new Error(
-      "URLPattern is not available in this runtime. " +
-        "Install the `urlpattern-polyfill` package or upgrade to Node 20+.",
+      "URLPattern is not available in this runtime. It is built into Node.js >= 23.8 " +
+        "and Cloudflare Workers; on older Node.js, load a polyfill such as " +
+        "`urlpattern-polyfill` before your middleware runs.",
     );
-  });
+  }
+}
+
+export const URLPattern: typeof globalThis.URLPattern =
+  globalThis.URLPattern ?? (MissingURLPattern as unknown as typeof globalThis.URLPattern);
 
 // `next/server` is CommonJS in Next.js, so a default import receives its
 // `module.exports`: the entry's public API (packages/next/server.js).

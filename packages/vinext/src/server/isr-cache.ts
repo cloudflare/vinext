@@ -21,7 +21,8 @@ import {
   type CachedPagesValue,
   type CachedAppPageValue,
 } from "vinext/shims/cache-handler";
-import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
+import { cdnCacheAdapterReadsDataCache, getCdnCacheAdapter } from "vinext/shims/cdn-cache";
+import { getExplicitCdnCacheAdapter } from "vinext/shims/cdn-cache-state";
 import { normalizePathnameForRouteMatch } from "../routing/utils.js";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { reportRequestError, type OnRequestErrorContext } from "./instrumentation.js";
@@ -91,7 +92,160 @@ export type ISRCacheEntry = {
 export async function isrGet(key: string): Promise<ISRCacheEntry | null> {
   // Page-level reads go through the CDN cache adapter. The default adapter
   // reads the data cache; an edge adapter may return null so the CDN serves.
-  const result = await getCdnCacheAdapter().get(key);
+  return toIsrCacheEntry(await getCdnCacheAdapter().get(key));
+}
+
+/**
+ * Read a PPR fallback shell. A shell is never a response by itself, so an edge
+ * can't serve it: like Next.js's fallback entries, shells live in the data
+ * cache on every backend. An adapter that packages the build's shells, such
+ * as Static Assets, is read when the data cache has none.
+ */
+export async function isrGetFallbackShell(
+  key: string,
+  part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
+): Promise<ISRCacheEntry | null> {
+  const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
+  const context = {
+    ...(part === undefined ? {} : { appPageShellPart: part }),
+    ...(guard?.cacheRead === undefined ? {} : { cacheRead: guard.cacheRead }),
+  };
+  const stored = await getDataCacheHandler().get(
+    key,
+    Object.keys(context).length === 0 ? undefined : context,
+  );
+  // An adapter whose page reads are the data cache's has no packaged shell to
+  // add: it would only read the data cache again.
+  if (stored || isrGetReadsFallbackShells()) return toIsrCacheEntry(stored);
+  const packaged = await getExplicitCdnCacheAdapter()?.get(key);
+  return toIsrCacheEntry(packaged ? withPackagedCacheState(packaged) : null);
+}
+
+/**
+ * One segment response of an entry {@link isrGet} returned marked
+ * `segmentDataStoredApart`, read from the same source: its bytes, or null
+ * when the entry has no such segment. Throws when the read fails.
+ */
+export async function isrGetSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
+  const adapter = getCdnCacheAdapter();
+  return adapter.getSegment ? adapter.getSegment(key, segmentKey) : null;
+}
+
+/**
+ * One segment response of a shell {@link isrGetFallbackShell} returned marked
+ * `segmentDataStoredApart`, asked of the sources in the order the shell was
+ * read from: the data cache, then the adapter that packages the build's
+ * shells. Null when neither has it; throws when a read fails.
+ */
+export async function isrGetFallbackShellSegment(
+  key: string,
+  segmentKey: string,
+): Promise<ArrayBuffer | null> {
+  const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
+  const handler = getDataCacheHandler();
+  const stored = handler.getSegment ? await handler.getSegment(key, segmentKey) : null;
+  if (stored || isrGetReadsFallbackShells()) return stored;
+  const packaged = getExplicitCdnCacheAdapter();
+  return packaged?.getSegment ? packaged.getSegment(key, segmentKey) : null;
+}
+
+/**
+ * The route skeleton stored with a page's entry, its `/_tree` segment, which
+ * the route tree prefetch sends after the tree: from a static shell under
+ * Cache Components (`fallbackShell`), else from the page's RSC entry. A store
+ * that keeps segments apart is asked for `/_tree` alone, from the source the
+ * entry was read from. Null without a live entry or a stored skeleton.
+ */
+export async function isrReadRouteTreeSkeleton(
+  key: string,
+  fallbackShell: boolean,
+): Promise<ArrayBuffer | null> {
+  const cached = fallbackShell ? await isrGetFallbackShell(key) : await isrGet(key);
+  const value = cached?.value.value;
+  if (!cached || cached.isExpired === true || value?.kind !== "APP_PAGE") return null;
+  if (value.segmentData) return value.segmentData["/_tree"] ?? null;
+  if (value.segmentDataStoredApart !== true) return null;
+  return fallbackShell ? isrGetFallbackShellSegment(key, "/_tree") : isrGetSegment(key, "/_tree");
+}
+
+/**
+ * Which of its page's parts a path's own shell is stored under: the document,
+ * or the RSC payload, beside which it holds the values the shell was built
+ * with. Data cache handlers receive it as the `appPageShellPart` context
+ * field; `@vinext/cloudflare`'s Response Store handler keeps its own copy of
+ * this union in sync.
+ */
+export type AppPageShellPart = "document" | "rsc";
+
+/**
+ * Ties a path's own shell write to the read that found its page's key free,
+ * so a handler that can write conditionally drops the write when a page was
+ * stored in between: `cacheRead` is the CacheHandler token a fill passes to
+ * its read and its write, `staleEntry` the stale shell the write refreshes.
+ */
+export type AppPageShellWriteGuard = {
+  cacheRead?: object;
+  staleEntry?: CacheHandlerValue;
+};
+
+/**
+ * Whether {@link isrGet} reads the data cache, where {@link isrGetFallbackShell}
+ * reads first. Like Next.js, which stores a path's prerender, its shell
+ * included, under the path (`ssgCacheKey`, an APP_PAGE entry with
+ * `postponed`), a path's own shell is stored under its page's keys, so then
+ * the page read finds it too and the request reads the cache once.
+ */
+export function isrGetReadsFallbackShells(): boolean {
+  // A data adapter that provides build identity registers the default
+  // adapter explicitly.
+  const adapter = getExplicitCdnCacheAdapter();
+  return adapter === null || cdnCacheAdapterReadsDataCache(adapter);
+}
+
+/**
+ * Whether a page read finds the path's own shell under its page's keys: that
+ * of {@link isrGet} when it reads the data cache, or an edge's that hands the
+ * render the shell it found (`CdnCacheAdapter.pageReadsOwnShells`). The shell
+ * then stores its RSC part too, which an RSC navigation's page read finds.
+ */
+export function isrPageReadsFindOwnShells(): boolean {
+  return isrGetReadsFallbackShells() || getExplicitCdnCacheAdapter()?.pageReadsOwnShells === true;
+}
+
+/**
+ * A packaged shell can't see `revalidatePath()` or `revalidateTag()`, so it is
+ * served stale: reading it stores a replacement in the data cache, where they
+ * act, and an invalidation that drops that replacement serves the packaged
+ * shell stale again instead of fresh. Past its expire it is a miss.
+ */
+function withPackagedCacheState(entry: CacheHandlerValue): CacheHandlerValue {
+  if (entry.cacheState !== undefined) return entry;
+  const expire = entry.cacheControl?.expire;
+  const isExpired = typeof expire === "number" && Date.now() - entry.lastModified > expire * 1000;
+  return { ...entry, cacheState: isExpired ? "expired" : "stale" };
+}
+
+/** Store a PPR fallback shell in the data cache, where {@link isrGetFallbackShell} reads it. */
+export async function isrSetFallbackShell(
+  key: string,
+  data: CachedAppPageValue,
+  policy: IsrWritePolicy,
+  part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
+): Promise<void> {
+  const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
+  await getDataCacheHandler().set(key, data, {
+    ...(part === undefined ? {} : { appPageShellPart: part }),
+    ...(guard?.cacheRead === undefined ? {} : { cacheRead: guard.cacheRead }),
+    ...(guard?.staleEntry === undefined ? {} : { staleEntry: guard.staleEntry }),
+    cacheControl: policy.cacheControl,
+    revalidate: policy.cacheControl.revalidate,
+    tags: policy.tags ?? [],
+  });
+}
+
+function toIsrCacheEntry(result: CacheHandlerValue | null): ISRCacheEntry | null {
   if (!result) return null;
   const isExpired = result.cacheState === "expired";
 
@@ -150,14 +304,19 @@ export async function isrSet(
   data: IncrementalCacheValue | null,
   policy: IsrWritePolicy,
 ): Promise<void> {
-  await getCdnCacheAdapter().set(key, data, {
+  await getCdnCacheAdapter().set(key, data, isrWritePolicyContext(policy));
+}
+
+/** The CacheHandler `set()` context an ISR write passes for `policy`. */
+export function isrWritePolicyContext(policy: IsrWritePolicy): Record<string, unknown> {
+  return {
     cacheControl: policy.cacheControl,
     // `revalidate` is the legacy vinext CacheHandler context field. `expire`
     // and `stale` are newer metadata and intentionally only live inside
     // cacheControl.
     revalidate: policy.cacheControl.revalidate,
     tags: policy.tags ?? [],
-  });
+  };
 }
 
 export type AppPageCacheSetter = (
@@ -166,33 +325,47 @@ export type AppPageCacheSetter = (
   policy: IsrWritePolicy,
 ) => Promise<void>;
 
-export async function isrSetPrerenderedAppPage(
+/** Read a shell, naming the page part a path's own shell is stored under. */
+export type AppPageShellGetter = (
+  key: string,
+  part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
+) => Promise<ISRCacheEntry | null>;
+
+/** Store a shell, naming the page part a path's own shell is stored under. */
+export type AppPageShellSetter = (
   key: string,
   data: CachedAppPageValue,
-  metadata: {
-    expireSeconds?: number;
-    revalidateSeconds?: number;
-    /** Client reuse bound from the prerender's `cacheLife`. */
-    staleSeconds?: number;
-    /**
-     * Implicit/path tags to attach to the seeded entry. Required so that
-     * `revalidatePath()` (and `revalidateTag()`) can invalidate prerender-seeded
-     * cache entries — without tags the entry is unreachable by tag-based
-     * invalidation and remains stale until natural `revalidateAt` expiry.
-     * See cloudflare/vinext#1486.
-     */
-    tags?: string[];
-  },
-): Promise<void> {
+  policy: IsrWritePolicy,
+  part?: AppPageShellPart,
+  guard?: AppPageShellWriteGuard,
+) => Promise<void>;
+
+export type PrerenderedAppPageMetadata = {
+  expireSeconds?: number;
+  revalidateSeconds?: number;
+  /** Client reuse bound from the prerender's `cacheLife`. */
+  staleSeconds?: number;
+  /**
+   * Implicit/path tags to attach to the seeded entry. Required so that
+   * `revalidatePath()` (and `revalidateTag()`) can invalidate prerender-seeded
+   * cache entries — without tags the entry is unreachable by tag-based
+   * invalidation and remains stale until natural `revalidateAt` expiry.
+   * See cloudflare/vinext#1486.
+   */
+  tags?: string[];
+};
+
+/** The CacheHandler `set()` context a prerendered App Router page is seeded with. */
+export function prerenderedAppPageContext(
+  key: string,
+  metadata: PrerenderedAppPageMetadata,
+): Record<string, unknown> {
   const revalidateSeconds = metadata.revalidateSeconds;
   const tags = metadata.tags;
   if (process.env.NEXT_PRIVATE_DEBUG_CACHE) {
     console.debug("[vinext] ISR: seed", key);
   }
-  // Route page-level seeding through the CDN cache adapter (default adapter
-  // writes the data cache; edge adapters no-op). Merge in main's tag support
-  // (cloudflare/vinext#1486) so prerender-seeded entries are reachable by
-  // revalidatePath()/revalidateTag().
   const ctx: Record<string, unknown> = {};
   if (revalidateSeconds !== undefined) {
     ctx.revalidate = revalidateSeconds;
@@ -201,7 +374,29 @@ export async function isrSetPrerenderedAppPage(
   if (tags && tags.length > 0) {
     ctx.tags = tags;
   }
-  await getCdnCacheAdapter().set(key, data, ctx);
+  return ctx;
+}
+
+export async function isrSetPrerenderedAppPage(
+  key: string,
+  data: CachedAppPageValue,
+  metadata: PrerenderedAppPageMetadata,
+): Promise<void> {
+  // Route page-level seeding through the CDN cache adapter (default adapter
+  // writes the data cache; edge adapters no-op). Merge in main's tag support
+  // (cloudflare/vinext#1486) so prerender-seeded entries are reachable by
+  // revalidatePath()/revalidateTag().
+  await getCdnCacheAdapter().set(key, data, prerenderedAppPageContext(key, metadata));
+}
+
+/** Seed a prerendered fallback shell where {@link isrGetFallbackShell} reads it. */
+export async function isrSetPrerenderedFallbackShell(
+  key: string,
+  data: CachedAppPageValue,
+  metadata: PrerenderedAppPageMetadata,
+): Promise<void> {
+  const { getDataCacheHandler } = await import("vinext/shims/cache-handler");
+  await getDataCacheHandler().set(key, data, prerenderedAppPageContext(key, metadata));
 }
 
 // ---------------------------------------------------------------------------
@@ -227,12 +422,36 @@ const pendingOnDemandRegenerations = (_g[_PENDING_ON_DEMAND_REGEN_KEY] ??= new M
   Promise<unknown>
 >()) as Map<string, Promise<unknown>>;
 
+// Like Next.js ResponseCache, requests that find no fallback shell share one
+// blocking render of it.
+const _PENDING_FALLBACK_SHELL_KEY = Symbol.for("vinext.isrCache.pendingFallbackShellProductions");
+const pendingFallbackShellProductions = (_g[_PENDING_FALLBACK_SHELL_KEY] ??= new Map<
+  string,
+  Promise<unknown>
+>()) as Map<string, Promise<unknown>>;
+
 /** Coalesce same-key synchronous on-demand revalidations. */
 export function coalesceOnDemandRevalidation<T>(
   key: string,
   renderFn: () => Promise<T>,
 ): Promise<T> {
-  const pending = pendingOnDemandRegenerations.get(key) as Promise<T> | undefined;
+  return coalesceRender(pendingOnDemandRegenerations, key, renderFn);
+}
+
+/** Coalesce same-key blocking renders of a missing fallback shell. */
+export function coalesceFallbackShellProduction<T>(
+  key: string,
+  renderFn: () => Promise<T>,
+): Promise<T> {
+  return coalesceRender(pendingFallbackShellProductions, key, renderFn);
+}
+
+function coalesceRender<T>(
+  pendingRenders: Map<string, Promise<unknown>>,
+  key: string,
+  renderFn: () => Promise<T>,
+): Promise<T> {
+  const pending = pendingRenders.get(key) as Promise<T> | undefined;
   if (pending) return pending;
 
   // Defer invocation until after the promise is registered, matching Next.js's
@@ -241,12 +460,12 @@ export function coalesceOnDemandRevalidation<T>(
     Promise.resolve()
       .then(renderFn)
       .finally(() => {
-        if (pendingOnDemandRegenerations.get(key) === promise) {
-          pendingOnDemandRegenerations.delete(key);
+        if (pendingRenders.get(key) === promise) {
+          pendingRenders.delete(key);
         }
       }),
   );
-  pendingOnDemandRegenerations.set(key, promise);
+  pendingRenders.set(key, promise);
   return promise;
 }
 
@@ -269,7 +488,10 @@ export async function coalesceOnDemandResponse<R extends Response | null>(
       response.status !== 205 &&
       response.status !== 304;
     // An omitted body is released rather than held until it's collected.
-    if (!hasBody) await response.body?.cancel();
+    // Releasing it is best-effort: a render stream that already errored
+    // rejects cancel(), and that must not replace the status and headers of
+    // a response that has no body to read (HEAD, 204, 205, 304).
+    if (!hasBody) await response.body?.cancel().catch(() => {});
     return {
       body: hasBody ? new Uint8Array(await response.arrayBuffer()) : null,
       headers: [...response.headers.entries()] as Array<[string, string]>,
@@ -303,16 +525,39 @@ export async function coalesceOnDemandResponse<R extends Response | null>(
 export function triggerBackgroundRegeneration(
   key: string,
   renderFn: () => Promise<void>,
-  errorContext?: {
-    routerKind: OnRequestErrorContext["routerKind"];
-    routePath: string;
-    routeType: OnRequestErrorContext["routeType"];
-    shouldReport?: (error: unknown) => boolean;
-  },
+  errorContext?: BackgroundRegenerationErrorContext,
 ): void {
   // Edge-managed CDN adapters revalidate by re-requesting the origin, so the
   // origin must not also run in-process regeneration.
   if (!getCdnCacheAdapter().ownsBackgroundRevalidation) return;
+  runBackgroundRegeneration(key, renderFn, errorContext);
+}
+
+/**
+ * Regenerate a PPR fallback shell in the background. Shells live in the data
+ * cache, which no edge revalidates, so the origin regenerates them on every
+ * backend.
+ */
+export function triggerFallbackShellRegeneration(
+  key: string,
+  renderFn: () => Promise<void>,
+  errorContext?: BackgroundRegenerationErrorContext,
+): void {
+  runBackgroundRegeneration(key, renderFn, errorContext);
+}
+
+type BackgroundRegenerationErrorContext = {
+  routerKind: OnRequestErrorContext["routerKind"];
+  routePath: string;
+  routeType: OnRequestErrorContext["routeType"];
+  shouldReport?: (error: unknown) => boolean;
+};
+
+function runBackgroundRegeneration(
+  key: string,
+  renderFn: () => Promise<void>,
+  errorContext?: BackgroundRegenerationErrorContext,
+): void {
   if (pendingRegenerations.has(key)) return;
 
   const promise = renderFn()
@@ -449,7 +694,13 @@ export function appIsrCacheKey(
   buildId = process.env.__VINEXT_BUILD_ID,
 ): string {
   // Keep incompatible App cache identities unreachable even when generateBuildId is stable.
-  const prefix = buildId ? `app:v2:${buildId}` : "app:v2";
+  // Page v3: a Cache Components page's own PPR shell is stored under its page's
+  // HTML and RSC keys (Next.js's `ssgCacheKey` APP_PAGE entry with `postponed`),
+  // where a v2 reader would serve the shell as the finished page. Route-handler
+  // entries didn't change, so they keep v2 and survive a deploy.
+  const isRouteHandler = suffix === "route" || suffix.startsWith("route:");
+  const version = isRouteHandler ? "app:v2" : "app:v3";
+  const prefix = buildId ? `${version}:${buildId}` : version;
   return buildCacheKey(prefix, pathname, suffix);
 }
 
@@ -468,6 +719,37 @@ export function appIsrFallbackShellKey(
 ): string {
   const prefix = buildId ? `app-fallback-shell:v1:${buildId}` : "app-fallback-shell:v1";
   return buildCacheKey(prefix, pathname, suffix);
+}
+
+/** The data cache key of a Cache Components page's static-shell prefetch payload. */
+export function appIsrStaticShellRscKey(
+  pathname: string,
+  buildId = process.env.__VINEXT_BUILD_ID,
+): string {
+  const prefix = buildId ? `app-static-shell:v1:${buildId}` : "app-static-shell:v1";
+  return buildCacheKey(prefix, pathname, "rsc");
+}
+
+/** A Partial Prefetching page's App Shell, stored beside its static shell. */
+export function appIsrAppShellRscKey(
+  pathname: string,
+  buildId = process.env.__VINEXT_BUILD_ID,
+): string {
+  const prefix = buildId ? `app-app-shell:v1:${buildId}` : "app-app-shell:v1";
+  return buildCacheKey(prefix, pathname, "rsc");
+}
+
+/**
+ * A Partial Prefetching page's static prefetch (through its `prefetch` stage),
+ * stored beside its static shell for the static attempt of a prefetch past the
+ * App Shell (Next.js's `ShouldAttemptStaticPrefetch`).
+ */
+export function appIsrPrefetchShellRscKey(
+  pathname: string,
+  buildId = process.env.__VINEXT_BUILD_ID,
+): string {
+  const prefix = buildId ? `app-prefetch-shell:v1:${buildId}` : "app-prefetch-shell:v1";
+  return buildCacheKey(prefix, pathname, "rsc");
 }
 
 export function appIsrHtmlKey(pathname: string): string {

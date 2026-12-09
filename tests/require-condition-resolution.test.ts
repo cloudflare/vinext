@@ -33,6 +33,14 @@ function createPlugin(
   return plugin;
 }
 
+/** A hook's handler, whether the hook is a function or a filtered object. */
+function hookHandler(hook: unknown): Function {
+  const handler =
+    typeof hook === "function" ? hook : (hook as { handler?: Function } | undefined)?.handler;
+  if (typeof handler !== "function") throw new Error("missing hook handler");
+  return handler;
+}
+
 function createTransform(resolve: TestResolve, filter?: TestFilter) {
   const hook = createPlugin(resolve, filter).transform;
   const handler = typeof hook === "function" ? hook : hook?.handler;
@@ -185,14 +193,12 @@ describe("vinext:require-condition-resolution", () => {
       const virtualId = `${target}.vinext-require.js`;
       expect(transformed.code).toContain(JSON.stringify(virtualId));
 
-      const resolveId = plugin.resolveId;
-      expect(typeof resolveId).toBe("function");
-      expect(await (resolveId as Function).call({} as never, virtualId)).toBe(virtualId);
+      const resolveId = hookHandler(plugin.resolveId);
+      expect(await resolveId.call({} as never, virtualId)).toBe(virtualId);
 
       const addWatchFile = vi.fn();
-      const load = plugin.load;
-      expect(typeof load).toBe("function");
-      expect(await (load as Function).call({ addWatchFile } as never, virtualId)).toEqual({
+      const load = hookHandler(plugin.load);
+      expect(await load.call({ addWatchFile } as never, virtualId)).toEqual({
         code: `"use client"; module.exports = () => "cjs";\n`,
         moduleType: "js",
       });
@@ -244,9 +250,8 @@ describe("vinext:require-condition-resolution", () => {
         typeof transformed === "string" ? transformed : (transformed?.code ?? "");
       expect(transformedCode).toContain(JSON.stringify(virtualId));
 
-      const load = plugin.load;
-      expect(typeof load).toBe("function");
-      expect(await (load as Function).call({ addWatchFile: vi.fn() } as never, virtualId)).toEqual({
+      const load = hookHandler(plugin.load);
+      expect(await load.call({ addWatchFile: vi.fn() } as never, virtualId)).toEqual({
         code: `{"condition":"require"}\n`,
         moduleType: "json",
       });
@@ -274,13 +279,9 @@ describe("vinext:require-condition-resolution", () => {
         path.join(root, "page.tsx"),
       );
 
-      const load = plugin.load;
-      expect(typeof load).toBe("function");
+      const load = hookHandler(plugin.load);
       expect(
-        await (load as Function).call(
-          { addWatchFile: vi.fn() } as never,
-          `${target}.vinext-require.js`,
-        ),
+        await load.call({ addWatchFile: vi.fn() } as never, `${target}.vinext-require.js`),
       ).toBeUndefined();
     } finally {
       await rm(root, { recursive: true, force: true });

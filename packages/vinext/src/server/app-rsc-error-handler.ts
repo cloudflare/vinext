@@ -1,3 +1,4 @@
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
 import { createRscOnErrorHandler } from "./app-rsc-errors.js";
 import { RSC_HEADER } from "./app-rsc-vary.js";
 import {
@@ -73,7 +74,17 @@ export function createAppRscOnErrorHandler(
     errorContext,
     loggedErrors,
     reportRequestError(error, info, context) {
-      void reportRequestError(error, info, context);
+      // React calls onError synchronously inside the render, so the active
+      // work unit (often a prerender store) would leak into the reporter and
+      // every async continuation it starts: an instrumentation hook calling
+      // headers() or io() would see a prerender scope and hang or bail out.
+      // So the reporter starts with no work unit (cloudflare/vinext#4710), as
+      // Next.js does since vercel/next.js#101597 (after 16.4.6; regression
+      // test/e2e/app-dir/on-request-error-render-scope). In 16.4.6
+      // onRequestError still runs inside the render's work unit, and only
+      // tracer spans leave it
+      // (server/lib/router-utils/instrumentation-node-extensions.ts:93,138).
+      void workUnitAsyncStorage.exit(reportRequestError, error, info, context);
     },
     requestInfo,
   });

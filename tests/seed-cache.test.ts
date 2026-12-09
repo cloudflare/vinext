@@ -18,9 +18,21 @@ import {
   type CacheHandlerValue,
   type IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache.js";
-import { appIsrCacheKey, appIsrFallbackShellKey } from "../packages/vinext/src/server/isr-cache.js";
-import { getRenderedConcreteUrlPathsForRoute } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
+import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache-handler.js";
+import { _drainPendingRevalidations } from "../packages/vinext/src/shims/cache-request-state.js";
+import {
+  appIsrCacheKey,
+  appIsrFallbackShellKey,
+  appIsrStaticShellRscKey,
+  pagesIsrCacheKey,
+} from "../packages/vinext/src/server/isr-cache.js";
+import {
+  getRenderedConcreteUrlPathsForRoute,
+  isPrerenderedAppRoutePattern,
+  setPrerenderedAppRoutePatterns,
+} from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { seedMemoryCacheFromPrerender } from "../packages/vinext/src/server/seed-cache.js";
+import { hasSeededPrerenderedPages } from "../packages/vinext/src/server/seeded-prerendered-pages.js";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -70,6 +82,7 @@ describe("seedMemoryCacheFromPrerender", () => {
 
   afterEach(() => {
     fs.rmSync(serverDir, { recursive: true, force: true });
+    setPrerenderedAppRoutePatterns(null);
   });
 
   // ── App Router ISR routes ─────────────────────────────────────────────────
@@ -254,6 +267,32 @@ describe("seedMemoryCacheFromPrerender", () => {
         "metadata-user-tag",
       ]),
     );
+  });
+
+  // A build prerender that reads the query is skipped as dynamic, so Next.js
+  // serves a seeded page to every query. The seeded entries say so, as the
+  // Cloudflare Static Assets adapter's do, since they carry no render
+  // observation to prove it (app-page-cache.ts reads either).
+  it("marks seeded App Router entries as prerendered, so they serve every query", async () => {
+    const buildId = "test-build-prerendered";
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        routes: [{ route: "/static", status: "rendered", revalidate: false, router: "app" }],
+      },
+      {
+        "static.html": "<html><body>Static</body></html>",
+        "static.rsc": "RSC payload",
+      },
+    );
+
+    await seedMemoryCacheFromPrerender(serverDir);
+
+    for (const kind of ["html", "rsc"] as const) {
+      const entry = await getCacheHandler().get(appIsrCacheKey("/static", kind, buildId));
+      expect(entry?.value).toMatchObject({ kind: "APP_PAGE", prerendered: true });
+    }
   });
 
   it("replays prerendered App Router Link headers", async () => {
@@ -729,6 +768,109 @@ describe("seedMemoryCacheFromPrerender", () => {
     expect(await getCacheHandler().get(aboutKey)).not.toBeNull();
   });
 
+  // Next.js buffers a MISS only for a route its prerender manifest lists, by
+  // route pattern (`isSSG`), so seeding records the App routes the build
+  // generated statically, and forgets them without a manifest.
+  // Like Next.js, which stores a partially static route's HTML and `postponed`
+  // state, a dynamic Cache Components path's own shell is seeded under its own
+  // key, where a request finds and resumes a path's own shell, with the
+  // status of the special error it renders.
+  it.each([
+    { name: "a dynamic path", responseStatus: undefined },
+    { name: "a notFound() shell with a dynamic hole", responseStatus: 404 },
+  ])("seeds $name's own shell with its postponed state", async ({ responseStatus }) => {
+    const {
+      formatAppPprShellState,
+      isAppPprDynamicFallbackShellHtml,
+      markAppPprDynamicFallbackShellHtml,
+      parseAppPprShellState,
+    } = await import("../packages/vinext/src/server/app-ppr-fallback-shell.js");
+    const shellHtml = markAppPprDynamicFallbackShellHtml(
+      "<!DOCTYPE html><html><body>shell</body></html>",
+    );
+    const postponed = formatAppPprShellState({
+      prelude: true,
+      postponed: { replayNodes: [] },
+      resumeDataCache: null,
+      generated: null,
+    });
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId: "test-build-own-shell",
+        routes: [
+          {
+            route: "/live/:id",
+            path: "/live/1",
+            status: "skipped",
+            reason: "dynamic",
+            postponedShell: {
+              revalidate: 60,
+              ...(responseStatus ? { responseStatus } : {}),
+            },
+          },
+        ],
+      },
+      { "live/1.html": shellHtml, "live/1.postponed": postponed },
+    );
+    const shellWrites: Array<[string, CachedAppPageValue]> = [];
+    const pageWrites: string[] = [];
+
+    const count = await seedMemoryCacheFromPrerender(serverDir, {
+      writeAppPageEntry: async (key) => {
+        pageWrites.push(key);
+      },
+      writeAppPageFallbackShellEntry: async (key, value) => {
+        shellWrites.push([key, value]);
+      },
+    });
+
+    expect(count).toBe(1);
+    // Never a complete page: its requests resume the shell.
+    expect(pageWrites).toEqual([]);
+    expect(shellWrites).toHaveLength(1);
+    const [key, value] = shellWrites[0]!;
+    expect(key).toBe(appIsrCacheKey("/live/1", "html", "test-build-own-shell"));
+    expect(value).toMatchObject({ html: shellHtml, postponed, status: responseStatus });
+    expect(isAppPprDynamicFallbackShellHtml(value.html)).toBe(true);
+    expect(parseAppPprShellState(value.postponed)?.postponed).toEqual({ replayNodes: [] });
+  });
+
+  it("records the App route patterns the build generated statically", async () => {
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId: "test-build-static-routes",
+        routes: [
+          { route: "/about", status: "rendered", revalidate: 60, router: "app" },
+          {
+            route: "/blog/:slug",
+            path: "/blog/post-a",
+            status: "rendered",
+            revalidate: 60,
+            router: "app",
+          },
+          { route: "/feed", status: "skipped", reason: "dynamic" },
+          { route: "/empty/:id", status: "skipped", reason: "empty-static-params" },
+        ],
+      },
+      {
+        "about.html": "<html><body>About</body></html>",
+        "blog/post-a.html": "<html><body>Post A</body></html>",
+      },
+    );
+
+    await seedMemoryCacheFromPrerender(serverDir);
+    expect(isPrerenderedAppRoutePattern("/about")).toBe(true);
+    expect(isPrerenderedAppRoutePattern("/blog/:slug")).toBe(true);
+    expect(isPrerenderedAppRoutePattern("/empty/:id")).toBe(true);
+    expect(isPrerenderedAppRoutePattern("/feed")).toBe(false);
+
+    fs.rmSync(path.join(serverDir, "vinext-prerender.json"));
+    await seedMemoryCacheFromPrerender(serverDir);
+    expect(isPrerenderedAppRoutePattern("/about")).toBeUndefined();
+  });
+
   it("does not seed errored routes", async () => {
     const buildId = "test-build-006";
     setupPrerenderFixture(
@@ -1021,6 +1163,7 @@ describe("seedMemoryCacheFromPrerender", () => {
       {
         "en/blog/[slug].html": "<html>shell</html>",
         "en/blog/[slug].rsc": "shell-flight-data",
+        "en/blog/[slug].postponed": '{"cache":{},"fetch":{}}',
       },
     );
     await seedMemoryCacheFromPrerender(serverDir);
@@ -1030,7 +1173,12 @@ describe("seedMemoryCacheFromPrerender", () => {
     const shellEntry = await getCacheHandler().get(
       appIsrFallbackShellKey("/en/blog/[slug]", "html", buildId),
     );
-    expect(shellEntry?.value).toMatchObject({ kind: "APP_PAGE", html: "<html>shell</html>" });
+    // With the resume data cache its build render collected.
+    expect(shellEntry?.value).toMatchObject({
+      kind: "APP_PAGE",
+      html: "<html>shell</html>",
+      postponed: '{"cache":{},"fetch":{}}',
+    });
     const shellRscEntry = await getCacheHandler().get(
       appIsrFallbackShellKey("/en/blog/[slug]", "rsc", buildId),
     );
@@ -1041,6 +1189,182 @@ describe("seedMemoryCacheFromPrerender", () => {
     await expect(
       getCacheHandler().get(appIsrCacheKey("/en/blog/[slug]", "rsc", buildId)),
     ).resolves.toBeNull();
+  });
+
+  // The build writes each segment response as `<route>.segments<key>.segment.rsc`
+  // and lists the keys, so seeding reads them without listing directories.
+  describe("segment prefetch data", () => {
+    const pageKey = "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__";
+    const segmentText = (value: CacheHandlerValue["value"] | undefined) =>
+      value?.kind === "APP_PAGE"
+        ? Object.fromEntries(
+            Object.entries(value.segmentData ?? {}).map(([key, bytes]) => [
+              key,
+              new TextDecoder().decode(bytes),
+            ]),
+          )
+        : null;
+
+    it("seeds a page's segments onto its RSC entry", async () => {
+      const buildId = "segments-rsc";
+      setupPrerenderFixture(
+        serverDir,
+        {
+          buildId,
+          routes: [
+            {
+              route: "/[teamSlug]/(domains)/dashboard",
+              path: "/acme/dashboard",
+              status: "rendered",
+              revalidate: 60,
+              router: "app",
+              fallback: false,
+              segments: { entry: "rsc", keys: ["/_tree", "/_index", pageKey] },
+            },
+          ],
+        },
+        {
+          "acme/dashboard.html": "<html>acme</html>",
+          "acme/dashboard.rsc": "acme payload",
+          "acme/dashboard.segments/_tree.segment.rsc": "tree",
+          "acme/dashboard.segments/_index.segment.rsc": "root",
+          [`acme/dashboard.segments${pageKey}.segment.rsc`]: "page",
+        },
+      );
+      await seedMemoryCacheFromPrerender(serverDir);
+
+      const rsc = await getCacheHandler().get(appIsrCacheKey("/acme/dashboard", "rsc", buildId));
+      expect(segmentText(rsc?.value)).toEqual({
+        "/_tree": "tree",
+        "/_index": "root",
+        [pageKey]: "page",
+      });
+      const html = await getCacheHandler().get(appIsrCacheKey("/acme/dashboard", "html", buildId));
+      expect(html?.value).not.toHaveProperty("segmentData");
+    });
+
+    // Two paths of one route share its segment keys; each keeps its own.
+    it("keeps two paths of one route apart", async () => {
+      const buildId = "segments-two-paths";
+      const keys = ["/_tree", "/$d$teamSlug/__PAGE__", "/!IWJhbmfpbmc"];
+      const files: Record<string, string> = {};
+      for (const team of ["acme", "globex"]) {
+        files[`${team}/dashboard.html`] = `<html>${team}</html>`;
+        files[`${team}/dashboard.rsc`] = `${team} payload`;
+        for (const key of keys)
+          files[`${team}/dashboard.segments${key}.segment.rsc`] = `${team} ${key}`;
+      }
+      // Each path's `/_full` is its payload, left out as Nitro's output leaves
+      // it (build/nitro-prerender-output.ts): each is restored from its own.
+      setupPrerenderFixture(
+        serverDir,
+        {
+          buildId,
+          routes: ["acme", "globex"].map((team) => ({
+            route: "/[teamSlug]/dashboard",
+            path: `/${team}/dashboard`,
+            status: "rendered",
+            revalidate: 60,
+            router: "app",
+            fallback: false,
+            segments: { entry: "rsc", keys: [...keys, "/_full"] },
+          })),
+        },
+        files,
+      );
+      await seedMemoryCacheFromPrerender(serverDir);
+
+      for (const team of ["acme", "globex"]) {
+        const rsc = await getCacheHandler().get(
+          appIsrCacheKey(`/${team}/dashboard`, "rsc", buildId),
+        );
+        expect(segmentText(rsc?.value)).toEqual({
+          ...Object.fromEntries(keys.map((key) => [key, `${team} ${key}`])),
+          "/_full": `${team} payload`,
+        });
+      }
+    });
+
+    it("seeds a Cache Components page's static shell with its segments, a dynamic page's too", async () => {
+      const buildId = "segments-shell";
+      setupPrerenderFixture(
+        serverDir,
+        {
+          buildId,
+          routes: [
+            {
+              route: "/[teamSlug]/(domains)/portal",
+              path: "/globex/portal",
+              status: "skipped",
+              reason: "dynamic",
+              segments: {
+                entry: "static-shell",
+                keys: ["/_tree", "/_head"],
+                revalidate: 30,
+                expire: 300,
+                tags: ["team"],
+                headers: { "x-shell": "1" },
+              },
+            },
+          ],
+        },
+        {
+          "globex/portal.static-shell.rsc": "shell payload",
+          "globex/portal.segments/_tree.segment.rsc": "tree",
+          "globex/portal.segments/_head.segment.rsc": "",
+        },
+      );
+      expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(1);
+
+      const shell = await getCacheHandler().get(appIsrStaticShellRscKey("/globex/portal", buildId));
+      expect(shell?.value).toMatchObject({
+        kind: "APP_PAGE",
+        html: "",
+        headers: { "x-shell": "1" },
+        prerendered: true,
+      });
+      if (shell?.value?.kind !== "APP_PAGE") throw new Error("expected APP_PAGE");
+      expect(new TextDecoder().decode(shell.value.rscData!)).toBe("shell payload");
+      expect(segmentText(shell.value)).toEqual({ "/_tree": "tree", "/_head": "" });
+      // The dynamic page itself is not seeded.
+      expect(
+        await getCacheHandler().get(appIsrCacheKey("/globex/portal", "rsc", buildId)),
+      ).toBeNull();
+      // Its tags reach it, so revalidateTag and revalidatePath drop it.
+      revalidatePath("/globex/portal");
+      await _drainPendingRevalidations();
+      expect(
+        await getCacheHandler().get(appIsrStaticShellRscKey("/globex/portal", buildId)),
+      ).toBeNull();
+    });
+
+    it("seeds none of a path's segments when one of its files is missing", async () => {
+      const buildId = "segments-missing";
+      setupPrerenderFixture(
+        serverDir,
+        {
+          buildId,
+          routes: [
+            {
+              route: "/about",
+              status: "rendered",
+              revalidate: 60,
+              router: "app",
+              segments: { entry: "rsc", keys: ["/_tree", "/_index"] },
+            },
+          ],
+        },
+        {
+          "about.html": "<html>about</html>",
+          "about.rsc": "about payload",
+          "about.segments/_tree.segment.rsc": "tree",
+        },
+      );
+      await seedMemoryCacheFromPrerender(serverDir);
+      const rsc = await getCacheHandler().get(appIsrCacheKey("/about", "rsc", buildId));
+      expect(rsc?.value).toMatchObject({ kind: "APP_PAGE" });
+      expect(rsc?.value).not.toHaveProperty("segmentData");
+    });
   });
 
   it("retains empty static-param route markers without seeding an artifact", async () => {
@@ -1087,5 +1411,120 @@ describe("seedMemoryCacheFromPrerender", () => {
     await seedMemoryCacheFromPrerender(serverDir);
 
     expect(getRenderedConcreteUrlPathsForRoute("/en/blog/:slug")).toBeUndefined();
+  });
+  // ── Pages Router routes (#4389) ───────────────────────────────────────────
+
+  // The Node production server served every prerendered Pages route by
+  // rendering it again, as only App Router entries were seeded. They are
+  // seeded under the Pages handler's own keys and values now.
+  it("seeds prerendered Pages Router pages, redirects and notFound results", async () => {
+    const buildId = "test-build-pages";
+    const props = { pageProps: { slug: "first" }, __N_SSG: true };
+    const nextData = JSON.stringify({ props, gsp: true });
+    const html = `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`;
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        routes: [
+          {
+            route: "/posts/:slug",
+            path: "/posts/first",
+            status: "rendered",
+            revalidate: 30,
+            router: "pages",
+          },
+          {
+            route: "/posts/:slug",
+            path: "/posts/gone",
+            status: "rendered",
+            revalidate: 30,
+            router: "pages",
+            notFound: true,
+          },
+          {
+            route: "/posts/:slug",
+            path: "/posts/moved",
+            status: "rendered",
+            revalidate: false,
+            router: "pages",
+            redirectProps: { __N_REDIRECT: "/posts/first", __N_REDIRECT_STATUS: 307 },
+          },
+        ],
+      },
+      {
+        "posts/first.html": html,
+        "posts/gone.html": "<html>404</html>",
+        "posts/moved.html": "<html></html>",
+      },
+    );
+
+    expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(3);
+
+    const page = await getCacheHandler().get(pagesIsrCacheKey("/posts/first", buildId));
+    expect(page?.value).toMatchObject({ kind: "PAGES", html, pageData: props, status: 200 });
+    expect(page?.cacheControl).toMatchObject({ revalidate: 30 });
+
+    const redirect = await getCacheHandler().get(pagesIsrCacheKey("/posts/moved", buildId));
+    expect(redirect?.value).toEqual({
+      kind: "REDIRECT",
+      props: { __N_REDIRECT: "/posts/first", __N_REDIRECT_STATUS: 307 },
+    });
+
+    const notFound = await getCacheHandler().get(pagesIsrCacheKey("/posts/gone", buildId));
+    expect(notFound).not.toBeNull();
+    expect(notFound?.value).toBeNull();
+  });
+
+  it("leaves Pages routes that getServerSideProps renders out of the cache", async () => {
+    const buildId = "test-build-gssp";
+    const nextData = JSON.stringify({ props: { pageProps: {} }, gssp: true });
+    setupPrerenderFixture(
+      serverDir,
+      {
+        buildId,
+        routes: [{ route: "/dashboard", status: "rendered", router: "pages" }],
+      },
+      {
+        "dashboard.html": `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`,
+      },
+    );
+
+    expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(0);
+    expect(await getCacheHandler().get(pagesIsrCacheKey("/dashboard", buildId))).toBeNull();
+    expect(hasSeededPrerenderedPages()).toBe(false);
+  });
+
+  // Next.js serves an automatically static page from the HTML its build
+  // exported, so the page renders once (test/e2e/react-current-version
+  // "should only render once in SSR"). The Pages handler reads the cache for
+  // such a page only when its adapter can hold the build's document, which
+  // the seeded cache now reports.
+  it("reports seeded automatically static Pages documents to the Pages handler", async () => {
+    const buildId = "test-build-auto-export";
+    const nextData = JSON.stringify({ props: { pageProps: {} }, autoExport: true });
+    const html = `<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`;
+    const manifest = {
+      buildId,
+      routes: [{ route: "/", status: "rendered", router: "pages" }],
+    };
+    setupPrerenderFixture(serverDir, manifest, { "index.html": html });
+
+    expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(1);
+    expect(hasSeededPrerenderedPages()).toBe(true);
+
+    // Entries written somewhere else (a deploy-time KV package) are not in
+    // this process's cache.
+    expect(await seedMemoryCacheFromPrerender(serverDir, { writePagesEntry: async () => {} })).toBe(
+      1,
+    );
+    expect(hasSeededPrerenderedPages()).toBe(false);
+
+    // A build without prerender output fails closed.
+    await seedMemoryCacheFromPrerender(serverDir);
+    expect(hasSeededPrerenderedPages()).toBe(true);
+    fs.rmSync(path.join(serverDir, "vinext-prerender.json"));
+    expect(await seedMemoryCacheFromPrerender(serverDir)).toBe(0);
+    expect(hasSeededPrerenderedPages()).toBe(false);
   });
 });

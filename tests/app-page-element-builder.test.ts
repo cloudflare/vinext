@@ -11,10 +11,11 @@ import {
   AppElementsWire,
   type AppElements,
 } from "../packages/vinext/src/server/app-elements.js";
-import type {
-  AppPageErrorModule,
-  AppPageModule,
-  AppPageRouteHead,
+import {
+  getAppPageSlotFallbackComponent,
+  type AppPageErrorModule,
+  type AppPageModule,
+  type AppPageRouteHead,
 } from "../packages/vinext/src/server/app-page-route-wiring.js";
 import {
   resolveAppPageRouteHeadRef,
@@ -42,6 +43,8 @@ import {
   buildPageElements,
   resolveInterceptedSlotIdentitySegments,
   resolveInterceptedSlotSegments,
+  resolveInterceptedSlotLayoutSegmentMaps,
+  resolveInterceptedSlotSelectedSegments,
   resolveSiblingInterceptSegmentKeys,
   type AppPageBuildRoute,
 } from "../packages/vinext/src/server/app-page-element-builder.js";
@@ -159,6 +162,7 @@ function createBaseOptions(overrides?: {
   opts?: Record<string, unknown> | null;
   searchParams?: URLSearchParams | null;
   mountedSlotsHeader?: string | null;
+  isProduction?: boolean;
 }) {
   return {
     route:
@@ -171,6 +175,7 @@ function createBaseOptions(overrides?: {
       isRscRequest: false,
       request: new Request("http://localhost/test"),
       mountedSlotsHeader: overrides?.mountedSlotsHeader ?? null,
+      ...(overrides?.isProduction === undefined ? {} : { isProduction: overrides.isProduction }),
     },
     globalErrorModule: null,
     rootNotFoundModule: null,
@@ -441,6 +446,7 @@ describe("buildPageElements", () => {
 
     await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route: createSyntheticRoute({
           page: createSyntheticPageModule(Component),
           layouts: [createSyntheticPageModule(Component), createSyntheticPageModule(Component)],
@@ -533,6 +539,7 @@ describe("buildPageElements", () => {
   it("retains ancestor layout spans when a page has no default export", async () => {
     await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route: createSyntheticRoute({
           layouts: [
             createSyntheticPageModule(() => null),
@@ -761,44 +768,51 @@ describe("buildPageElements", () => {
     expect(html).not.toContain("layout:en");
   });
 
-  it("waits for a sync use() page before a synchronous layout without loading UI", async () => {
-    let resolveLocale!: (locale: string) => void;
-    const localePromise = new Promise<string>((resolve) => {
-      resolveLocale = resolve;
+  // Ported from Next.js: test/e2e/app-dir/app-rendering/rendering.test.ts
+  // ("should run data fetch in parallel", app/ssr-only/slow, no loading UI).
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/app-rendering/rendering.test.ts
+  it("renders a layout while its sync use() page suspends without loading UI", async () => {
+    let resolvePageData!: (message: string) => void;
+    const pageData = new Promise<string>((resolve) => {
+      resolvePageData = resolve;
     });
-    let requestLocale = "en";
+    let resolveLayoutData!: (message: string) => void;
+    let layoutData: Promise<string> | undefined;
 
-    function LocalePage() {
-      requestLocale = React.use(localePromise);
-      return React.createElement("main", null, `page:${requestLocale}`);
+    function SlowPage() {
+      return React.createElement("main", null, React.use(pageData));
     }
 
-    function LocaleLayout(props: Record<string, unknown>) {
+    function SlowLayout(props: Record<string, unknown>) {
+      layoutData ??= new Promise<string>((resolve) => {
+        resolveLayoutData = resolve;
+      });
       return React.createElement(
         "section",
         null,
-        `layout:${requestLocale}`,
+        React.use(layoutData),
         props.children as React.ReactNode,
       );
     }
 
     const route = createSyntheticRoute({
-      page: createSyntheticPageModule(LocalePage),
-      layouts: [createSyntheticPageModule(LocaleLayout)],
+      page: createSyntheticPageModule(SlowPage),
+      layouts: [createSyntheticPageModule(SlowLayout)],
       layoutTreePositions: [0],
-      routeSegments: ["sync-use"],
-      pattern: "/sync-use",
+      routeSegments: ["slow"],
+      pattern: "/slow",
     });
 
-    const result = await buildPageElements(createBaseOptions({ route, routePath: "/sync-use" }));
+    const result = await buildPageElements(createBaseOptions({ route, routePath: "/slow" }));
     const htmlPromise = renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
-    await Promise.resolve();
-    resolveLocale("de");
+    // The layout starts its data while the page's is still pending.
+    await vi.waitFor(() => expect(layoutData).toBeDefined());
+    resolveLayoutData("hello from slow layout");
+    resolvePageData("hello from slow page");
     const html = await htmlPromise;
 
-    expect(html).toContain("layout:de");
-    expect(html).toContain("page:de");
-    expect(html).not.toContain("layout:en");
+    expect(html).toContain("hello from slow layout");
+    expect(html).toContain("hello from slow page");
   });
 
   it("does not wait for an omitted page during loading-shell prefetches", async () => {
@@ -826,9 +840,24 @@ describe("buildPageElements", () => {
     });
     const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
 
-    expect(html).toContain("Loading shell");
     expect(html).not.toContain("Page content");
     expect(Page).not.toHaveBeenCalled();
+    // The shell mirrors the full render's loading boundary without the page
+    // (cloudflare/vinext#4075), so the browser's optimistic commit suspends
+    // inside it and shows its fallback, as Next.js's shell and page share one
+    // LoadingBoundary (layout-router.tsx).
+    const findSuspenseFallback = (node: unknown): React.ReactNode => {
+      if (!React.isValidElement<{ children?: unknown; fallback?: React.ReactNode }>(node)) {
+        return null;
+      }
+      if (node.type === React.Suspense) return node.props.fallback ?? null;
+      return findSuspenseFallback(node.props.children);
+    };
+    const pageEntry = (result as Record<string, unknown>)["page:/slow"];
+    const { renderToString } = await import("react-dom/server");
+    expect(
+      renderToString(React.createElement(React.Fragment, null, findSuspenseFallback(pageEntry))),
+    ).toContain("Loading shell");
   });
 
   it("returns an error element record when a page module has no default export", async () => {
@@ -839,7 +868,7 @@ describe("buildPageElements", () => {
       pattern: "/test",
     });
 
-    const result = await buildPageElements(createBaseOptions({ route }));
+    const result = await buildPageElements(createBaseOptions({ route, isProduction: true }));
 
     const record = result as Record<string, unknown>;
     // The error payload uses the AppElementsWire route-id encoder for both
@@ -849,6 +878,178 @@ describe("buildPageElements", () => {
     expect(Object.prototype.hasOwnProperty.call(record, APP_ROOT_LAYOUT_KEY)).toBe(true);
     // The element itself is stored under the route ID key.
     expect(record["route:/test"]).toBeDefined();
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/undefined-default-export/undefined-default-export.test.ts
+  // Next.js checks every file of the rendered tree in development and while
+  // prerendering, and names the page's path and the file
+  // (packages/next/src/server/app-render/create-component-tree.tsx:113-120, :428-461).
+  describe("files whose default export isn't a component", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    function Layout({ children }: { children?: React.ReactNode }): React.ReactNode {
+      return children;
+    }
+
+    function Page(): React.ReactNode {
+      return React.createElement("div", null, "Hello");
+    }
+
+    const namedExportOnly = (): AppPageModule =>
+      ({ Component: () => React.createElement("div", null, "hello") }) as AppPageModule;
+
+    it("fails a page without a default export, under its route's path without route groups", async () => {
+      const route = createSyntheticRoute({
+        layouts: [createSyntheticPageModule(Layout)],
+        layoutTreePositions: [0],
+        page: namedExportOnly(),
+        pattern: "/specific-path/1",
+        routeSegments: ["(group)", "specific-path", "1"],
+      });
+
+      await expect(buildPageElements(createBaseOptions({ route }))).rejects.toThrow(
+        'The default export is not a React Component in "/specific-path/1/page"',
+      );
+    });
+
+    it("fails a layout without a default export, under the page's path", async () => {
+      const route = createSyntheticRoute({
+        layouts: [createSyntheticPageModule(Layout), { a: 123 } as AppPageModule],
+        layoutTreePositions: [0, 3],
+        page: createSyntheticPageModule(Page),
+        pattern: "/specific-path/2",
+        routeSegments: ["(group)", "specific-path", "2"],
+      });
+
+      await expect(buildPageElements(createBaseOptions({ route }))).rejects.toThrow(
+        'The default export is not a React Component in "/specific-path/2/layout"',
+      );
+    });
+
+    it("fails a not-found file without a default export before the page calls notFound()", async () => {
+      const notFoundModule = { NotFound: () => null } as AppPageModule;
+      const route = createSyntheticRoute({
+        layouts: [createSyntheticPageModule(Layout)],
+        layoutTreePositions: [0],
+        notFound: notFoundModule,
+        notFoundTreePosition: 1,
+        notFounds: [null],
+        page: createSyntheticPageModule(() => notFound()),
+        pattern: "/will-not-found",
+        routeSegments: ["will-not-found"],
+      });
+
+      await expect(buildPageElements(createBaseOptions({ route }))).rejects.toThrow(
+        'The default export is not a React Component in "/will-not-found/not-found"',
+      );
+    });
+
+    it.each([
+      ["error", { errors: [namedExportOnly()], errorTreePositions: [0] }],
+      ["loading", { loadings: [namedExportOnly()], loadingTreePositions: [0] }],
+      ["forbidden", { forbiddens: [namedExportOnly()] }],
+      ["unauthorized", { unauthorizeds: [namedExportOnly()] }],
+    ] as const)("fails a %s file without a default export", async (convention, files) => {
+      const route = createSyntheticRoute({
+        ...(files as Partial<AppPageBuildRoute>),
+        layouts: [createSyntheticPageModule(Layout)],
+        layoutTreePositions: [0],
+        page: createSyntheticPageModule(Page),
+        pattern: "/blog/:slug",
+        routeSegments: ["blog", "[slug]"],
+      });
+
+      await expect(
+        buildPageElements(createBaseOptions({ route, params: { slug: "a" } })),
+      ).rejects.toThrow(
+        `The default export is not a React Component in "/blog/[slug]/${convention}"`,
+      );
+    });
+
+    it("names the root route's files without a leading path", async () => {
+      const route = createSyntheticRoute({
+        page: namedExportOnly(),
+        pattern: "/",
+      });
+
+      await expect(buildPageElements(createBaseOptions({ route, routePath: "/" }))).rejects.toThrow(
+        'The default export is not a React Component in "/page"',
+      );
+    });
+
+    it("fails a sibling intercepting page without a default export", async () => {
+      const route = createSyntheticRoute({
+        page: createSyntheticPageModule(Page),
+        pattern: "/photo/:id",
+        routeSegments: ["photo", "[id]"],
+      });
+
+      await expect(
+        buildPageElements(
+          createBaseOptions({
+            route,
+            routePath: "/photo/42",
+            opts: {
+              interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+              interceptPage: createSyntheticPageModuleWithoutDefault(),
+              interceptParams: { id: "42" },
+            } as Record<string, unknown>,
+          }),
+        ),
+      ).rejects.toThrow('The default export is not a React Component in "/photo/[id]/page"');
+    });
+
+    it("fails the build's prerender, which runs in production", async () => {
+      vi.stubEnv("VINEXT_PRERENDER", "1");
+      const route = createSyntheticRoute({
+        page: namedExportOnly(),
+        pattern: "/specific-path/1",
+        routeSegments: ["specific-path", "1"],
+      });
+
+      await expect(
+        buildPageElements(createBaseOptions({ route, isProduction: true })),
+      ).rejects.toThrow('The default export is not a React Component in "/specific-path/1/page"');
+    });
+
+    it("leaves a production request to its fallback, as Next.js skips the check there", async () => {
+      const route = createSyntheticRoute({
+        layouts: [{ a: 123 } as AppPageModule],
+        layoutTreePositions: [0],
+        page: namedExportOnly(),
+        pattern: "/specific-path/1",
+      });
+
+      await expect(
+        buildPageElements(createBaseOptions({ route, isProduction: true })),
+      ).resolves.toBeDefined();
+    });
+
+    it("accepts every element type React renders as a component", async () => {
+      class ClassPage extends React.Component {
+        render(): React.ReactNode {
+          return null;
+        }
+      }
+      for (const component of [
+        Page,
+        ClassPage,
+        React.memo(Page),
+        React.forwardRef(() => null),
+        React.lazy(async () => ({ default: Page })),
+        { $$typeof: Symbol.for("react.client.reference"), $$id: "page#default" },
+      ]) {
+        const route = createSyntheticRoute({
+          layouts: [createSyntheticPageModule(Layout)],
+          layoutTreePositions: [0],
+          page: createSyntheticPageModule(component),
+        });
+        await expect(buildPageElements(createBaseOptions({ route }))).resolves.toBeDefined();
+      }
+    });
   });
 
   it("includes active parallel slot params in navigation params", () => {
@@ -1007,6 +1208,7 @@ describe("buildPageElements", () => {
 
     const result = await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route,
         routePath: "/photo/42",
         opts: {
@@ -1055,10 +1257,13 @@ describe("buildPageElements", () => {
       }),
     );
 
+    // Each folder travels as its segment request key part, as Next.js encodes
+    // a segment (segment-value-encoding.ts:64-75): `(..)(..)hoge` isn't
+    // URL-safe, so it's `!` + base64url.
     expect((result as Record<string, unknown>)[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual([
       "foo",
       "bar",
-      "(..)(..)hoge",
+      "!KC4uKSguLilob2dl",
       "page",
     ]);
   });
@@ -1103,7 +1308,9 @@ describe("buildPageElements", () => {
       const boundary = findElementOfType(pageEntry, NotFoundBoundary);
       const layout = findElementOfType(pageEntry, InterceptLayout);
       if (!boundary || !layout) throw new Error("Expected the boundary and the intercept layout");
-      expect((boundary.props.fallback as React.ReactElement).type).toBe(InterceptNotFound);
+      expect(
+        getAppPageSlotFallbackComponent((boundary.props.fallback as React.ReactElement).type),
+      ).toBe(InterceptNotFound);
       // The head's error outlet renders beside the intercepting page, so the
       // boundary also catches its generateMetadata() notFound(), and the
       // source route's boundaries don't see it.
@@ -1175,13 +1382,19 @@ describe("buildPageElements", () => {
     if (!layout) throw new Error("Expected the intercept layout");
     const unauthorized = findElementOfType(layout.props.children, UnauthorizedBoundary);
     if (!unauthorized) throw new Error("Expected the unauthorized boundary inside the layout");
-    expect((unauthorized.props.fallback as React.ReactElement).type).toBe(InterceptUnauthorized);
+    expect(
+      getAppPageSlotFallbackComponent((unauthorized.props.fallback as React.ReactElement).type),
+    ).toBe(InterceptUnauthorized);
     const forbidden = findElementOfType(unauthorized.props.children, ForbiddenBoundary);
     if (!forbidden) throw new Error("Expected the forbidden boundary inside unauthorized");
-    expect((forbidden.props.fallback as React.ReactElement).type).toBe(InterceptForbidden);
+    expect(
+      getAppPageSlotFallbackComponent((forbidden.props.fallback as React.ReactElement).type),
+    ).toBe(InterceptForbidden);
     const notFound = findElementOfType(forbidden.props.children, NotFoundBoundary);
     if (!notFound) throw new Error("Expected the not-found boundary inside forbidden");
-    expect((notFound.props.fallback as React.ReactElement).type).toBe(InterceptNotFound);
+    expect(
+      getAppPageSlotFallbackComponent((notFound.props.fallback as React.ReactElement).type),
+    ).toBe(InterceptNotFound);
   });
 
   // Next.js merges app/feed/(.)photo/opengraph-image.png with the (.)photo
@@ -1715,6 +1928,7 @@ describe("buildPageElements", () => {
 
     const result = await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route,
         routePath: "/intercepted",
         opts: { interceptionContext: "ctx-abc" } as Record<string, unknown>,
@@ -1735,7 +1949,7 @@ describe("buildPageElements", () => {
       pattern: "/dashboard/settings",
     });
 
-    const result = await buildPageElements(createBaseOptions({ route }));
+    const result = await buildPageElements(createBaseOptions({ route, isProduction: true }));
 
     const record = result as Record<string, unknown>;
     expect(record[APP_ROOT_LAYOUT_KEY]).toBe("/");
@@ -2361,7 +2575,12 @@ describe("buildPageElements", () => {
       "modal@(shell)/@outer/sub/@modal",
     );
     const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
-    expect(html).toContain('data-modal-segments="before|foo|1"');
+    // As Next.js 16.4.6's loader tree names the slot's directories: the
+    // groups stay, the dynamic marker segment reads its value, and the nested
+    // @nested slot is a `(__SLOT__)` segment of its own (shared/lib/segment.ts).
+    expect(html).toContain(
+      'data-modal-segments="(__SLOT__)|before|(group)|foo|(__SLOT__)|(nested)|1"',
+    );
     expect(interceptedSegments).toEqual(["before", "[username]", "[id]"]);
     expect(
       resolveInterceptedSlotIdentitySegments(
@@ -2400,6 +2619,282 @@ describe("buildPageElements", () => {
       { marker: null, paramSource: "slot", segment: "[id]" },
     ]);
     expect(resolveInterceptedSlotSegments(sourceSegments, slotKey)).toEqual(["comments", "[id]"]);
+  });
+
+  // Next.js 16.4.6's useSelectedLayoutSegments(slot) reads the slot's loader
+  // tree, which names the intercepting route's directories as they are
+  // (probed with `next build` + `next start`, webpack and Turbopack, in
+  // cloudflare/vinext#4998).
+  it.each([
+    {
+      name: "a static segment keeps its interception marker",
+      sourceSegments: ["@modal", "sub", "(.)target", "[id]"],
+      expected: ["sub", "(.)target", "[id]"],
+    },
+    {
+      name: "a dynamic marker segment reads its param",
+      sourceSegments: ["@modal", "(.)[username]", "[id]"],
+      expected: ["[username]", "[id]"],
+    },
+    {
+      name: "a slot nested inside the slot is its own (__SLOT__) segment",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar"],
+      expected: ["(.)test-nested", "(__SLOT__)"],
+    },
+    {
+      name: "(..) climbs no levels and a route group stays",
+      sourceSegments: ["feed", "@modal", "(g)", "(..)photos", "[id]"],
+      expected: ["(g)", "(..)photos", "[id]"],
+      slotKey: "modal@feed/@modal",
+    },
+  ])("resolves an intercepted slot's selected segments: $name", (testCase) => {
+    expect(
+      resolveInterceptedSlotSelectedSegments(
+        testCase.sourceSegments,
+        testCase.slotKey ?? "modal@@modal",
+      ),
+    ).toEqual(testCase.expected);
+  });
+
+  // A layout of the intercepting route renders its page in @sidebar. Below
+  // it, Next.js's getSelectedLayoutSegmentPath takes the node's `children`
+  // when the layout declares ordinary route content, else its first parallel
+  // route, which is the slot of the page being rendered
+  // (shared/lib/segment.ts, next-app-loader's resolveParallelSegments).
+  const sidebarLayout = (otherSlots: { isDefault: boolean; name: string }[]) => ({
+    layoutPageSlots: ["sidebar"],
+    layoutSegments: [["test-nested"]],
+    layoutSlots: otherSlots.map((slot) => ({ ...slot, layoutIndex: 0, segmentCount: 0 })),
+  });
+  it.each([
+    {
+      name: "children declared with a page goes into children",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar"],
+      otherSlots: [{ isDefault: false, name: "children" }],
+      expected: ["(.)test-nested"],
+    },
+    {
+      name: "children declared with a page below goes into its segments",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      otherSlots: [{ isDefault: false, name: "children" }],
+      expected: ["(.)test-nested", "deeper"],
+    },
+    {
+      name: "children rendering their default is __DEFAULT__",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar"],
+      otherSlots: [{ isDefault: true, name: "children" }],
+      expected: ["(.)test-nested", "__DEFAULT__"],
+    },
+    {
+      name: "without children it follows the page's slot, not another one",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      otherSlots: [{ isDefault: true, name: "panel" }],
+      expected: ["(.)test-nested", "(__SLOT__)", "deeper"],
+    },
+  ])("walks an intercepting layout's branch like Next.js: $name", (testCase) => {
+    expect(
+      resolveInterceptedSlotSelectedSegments(
+        testCase.sourceSegments,
+        "modal@@modal",
+        sidebarLayout(testCase.otherSlots),
+      ),
+    ).toEqual(testCase.expected);
+  });
+
+  // A folder without a layout still has a `children` parallel route in
+  // Next.js's loader tree when it declares one, and getSelectedLayoutSegmentPath
+  // (shared/lib/segment.ts:36-69) takes it before the page's own slot.
+  it.each([
+    {
+      name: "children with a page below goes into its segments",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      branchChildren: [{ depth: 1, isDefault: false }],
+      expected: ["(.)test-nested", "deeper"],
+    },
+    {
+      name: "children rendering their default is __DEFAULT__",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      branchChildren: [{ depth: 1, isDefault: true }],
+      expected: ["(.)test-nested", "__DEFAULT__"],
+    },
+    {
+      name: "an undeclared children follows the page's slot",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      branchChildren: [],
+      expected: ["(.)test-nested", "(__SLOT__)", "deeper"],
+    },
+  ])("walks a layout-less folder's children like Next.js: $name", (testCase) => {
+    expect(
+      resolveInterceptedSlotSelectedSegments(testCase.sourceSegments, "modal@@modal", {
+        branchChildren: testCase.branchChildren,
+        layoutPageSlots: [],
+        layoutSegments: [],
+        layoutSlots: [],
+      }),
+    ).toEqual(testCase.expected);
+  });
+
+  // Next.js's layout-router gives each layout the tree below its segment.
+  it.each([
+    {
+      name: "the page's slot, a missing children and a default slot",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar"],
+      otherSlots: [{ isDefault: true, name: "panel" }],
+      expected: { sidebar: ["(__SLOT__)"], children: [], panel: ["__DEFAULT__"] },
+    },
+    {
+      name: "a slot with its own page at the path below",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      otherSlots: [{ isDefault: false, name: "panel" }],
+      expected: {
+        sidebar: ["(__SLOT__)", "deeper"],
+        children: [],
+        panel: ["(__SLOT__)", "deeper"],
+      },
+    },
+    {
+      name: "declared children beside the page's slot",
+      sourceSegments: ["@modal", "(.)test-nested", "@sidebar", "deeper"],
+      otherSlots: [{ isDefault: false, name: "children" }],
+      expected: { sidebar: ["(__SLOT__)", "deeper"], children: ["deeper"] },
+    },
+  ])("gives an intercepting layout the segments below it: $name", (testCase) => {
+    expect(
+      resolveInterceptedSlotLayoutSegmentMaps(
+        testCase.sourceSegments,
+        "modal@@modal",
+        sidebarLayout(testCase.otherSlots),
+      ),
+    ).toEqual([testCase.expected]);
+  });
+
+  it("gives an intercepting layout rendering its page in children the segments below it", () => {
+    expect(
+      resolveInterceptedSlotLayoutSegmentMaps(["@modal", "(.)photos", "[id]"], "modal@@modal", {
+        layoutPageSlots: ["children"],
+        layoutSegments: [["photos"]],
+        layoutSlots: [],
+      }),
+    ).toEqual([{ children: ["[id]"] }]);
+  });
+
+  it("renders an intercepting layout's own segments", async () => {
+    function TestPage() {
+      return React.createElement("div", null, "Page");
+    }
+    function RootLayout({
+      children,
+      modal,
+    }: {
+      children?: React.ReactNode;
+      modal?: React.ReactNode;
+    }) {
+      return React.createElement("div", null, children, modal);
+    }
+    function PhotosLayout({ children }: { children?: React.ReactNode }) {
+      const segments = useSelectedLayoutSegments();
+      return React.createElement(
+        "section",
+        { "data-photos-layout-segments": segments.join("|") },
+        children,
+      );
+    }
+    const route = createSyntheticRoute({
+      page: createSyntheticPageModule(TestPage),
+      layouts: [createSyntheticPageModule(RootLayout)],
+      layoutTreePositions: [0],
+      routeSegments: [],
+      pattern: "/",
+      slots: {
+        "modal@@modal": {
+          id: "slot:modal:/",
+          name: "modal",
+          default: createSyntheticPageModule(() => null),
+          layoutIndex: 0,
+          routeSegments: null,
+        },
+      },
+    });
+
+    const result = await buildPageElements(
+      createBaseOptions({
+        route,
+        routePath: "/photos/7",
+        opts: {
+          interceptionContext: "/",
+          interceptSlotKey: "modal@@modal",
+          interceptPage: createSyntheticPageModule(() =>
+            React.createElement("div", null, "Intercepted photo"),
+          ),
+          interceptParams: { id: "7" },
+          interceptSourcePageSegments: ["@modal", "(.)photos", "[id]"],
+          interceptBranchSegments: ["photos", "[id]"],
+          interceptLayouts: [createSyntheticPageModule(PhotosLayout)],
+          interceptLayoutSegments: [["photos"]],
+          interceptLayoutPageSlots: ["children"],
+          interceptLayoutSlots: [],
+        } as Record<string, unknown>,
+      }),
+    );
+
+    const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
+    expect(html).toContain('data-photos-layout-segments="7"');
+  });
+
+  it("renders an intercepted static segment's marker in the slot's selected segments", async () => {
+    function TestPage() {
+      return React.createElement("div", null, "Page");
+    }
+    function TestLayout({
+      children,
+      modal,
+    }: {
+      children?: React.ReactNode;
+      modal?: React.ReactNode;
+    }) {
+      const modalSegments = useSelectedLayoutSegments("modal");
+      return React.createElement(
+        "div",
+        { "data-modal-segments": modalSegments.join("|") },
+        children,
+        modal,
+      );
+    }
+    const route = createSyntheticRoute({
+      page: createSyntheticPageModule(TestPage),
+      layouts: [createSyntheticPageModule(TestLayout)],
+      layoutTreePositions: [0],
+      routeSegments: ["sub"],
+      pattern: "/sub",
+      slots: {
+        "modal@@modal": {
+          id: "slot:modal:/",
+          name: "modal",
+          default: createSyntheticPageModule(() => null),
+          layoutIndex: 0,
+          routeSegments: null,
+        },
+      },
+    });
+
+    const result = await buildPageElements(
+      createBaseOptions({
+        route,
+        routePath: "/sub/target/42",
+        opts: {
+          interceptionContext: "/sub",
+          interceptSlotKey: "modal@@modal",
+          interceptPage: createSyntheticPageModule(() =>
+            React.createElement("div", null, "Intercepted sub target"),
+          ),
+          interceptParams: { id: "42" },
+          interceptSourcePageSegments: ["@modal", "sub", "(.)target", "[id]"],
+        } as Record<string, unknown>,
+      }),
+    );
+
+    const html = await renderRouteEntry(result, result[APP_ROUTE_KEY] as string);
+    expect(html).toContain('data-modal-segments="(__SLOT__)|sub|(.)target|42"');
   });
 
   it.each([
@@ -2513,7 +3008,7 @@ describe("buildPageElements", () => {
       pattern: "/café",
       slots: {
         "modal@café/@modal": {
-          id: "slot:modal:/café",
+          id: "slot:modal:/!Y2Fm6Q",
           name: "modal",
           default: createSyntheticPageModule(() => null),
           layoutIndex: 1,
@@ -2529,7 +3024,7 @@ describe("buildPageElements", () => {
         opts: {
           interceptionContext: "/caf%C3%A9",
           interceptSourceMatchedUrl: "/caf%C3%A9",
-          interceptSlotId: "slot:modal:/café",
+          interceptSlotId: "slot:modal:/!Y2Fm6Q",
           interceptSlotKey: "modal@café/@modal",
           interceptPage: createSyntheticPageModule(() =>
             React.createElement("div", null, "Intercepted"),
@@ -2543,7 +3038,7 @@ describe("buildPageElements", () => {
     expect(record[APP_INTERCEPTION_KEY]).toEqual({
       sourceMatchedUrl: "/café",
       sourceRouteId: "route:/café",
-      slotId: "slot:modal:/café",
+      slotId: "slot:modal:/!Y2Fm6Q",
       targetMatchedUrl: "/photos/café",
       targetRouteId: "route:/photos/café",
     });
@@ -3053,14 +3548,20 @@ describe("buildPageElements", () => {
       slots: {
         "@root": {
           name: "root",
-          layout: { metadata: { description: "Root slot description" } } as AppPageModule,
+          layout: {
+            default: ({ children }: { children?: React.ReactNode }) => children,
+            metadata: { description: "Root slot description" },
+          } as AppPageModule,
           page: createSyntheticPageModule(() => React.createElement("aside", null, "root slot")),
           layoutIndex: 0,
           routeSegments: ["[locale]", "posts", "[slug]"],
         },
         "@sidebar": {
           name: "sidebar",
-          layout: { metadata: { description: "Slot description" } } as AppPageModule,
+          layout: {
+            default: ({ children }: { children?: React.ReactNode }) => children,
+            metadata: { description: "Slot description" },
+          } as AppPageModule,
           page: {
             default: () => React.createElement("aside", null, "sidebar"),
             generateMetadata: slotGenerateMetadata,
@@ -3098,6 +3599,224 @@ describe("buildPageElements", () => {
       expect(props).not.toHaveProperty("searchParams");
       await expect(props.params).resolves.toEqual({ locale: "en" });
     }
+  });
+
+  describe("with experimental.parallelRouteMetadata", () => {
+    // Next.js resolves an access fallback's head along the shown branch alone
+    // (metadata-parallel.tsx passes `resolution.selectedKeyPath`), with the
+    // nearest not-found file on that path.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/lib/metadata/metadata-parallel.tsx
+    beforeEach(() => {
+      vi.stubEnv("__NEXT_PARALLEL_ROUTE_METADATA", "true");
+    });
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+    const layout = () =>
+      createSyntheticPageModule(({ children }: { children: React.ReactNode }) => children);
+    const notFoundTitled = (title: string) =>
+      ({
+        default: () => React.createElement("div", null, title),
+        metadata: { title },
+      }) as AppPageModule;
+
+    it("throws a slot's branch error from that slot's own metadata outlet only", async () => {
+      // Next.js renders a MetadataOutlet in every slot's page segment, which
+      // throws that branch's errors there, so children's stays clean.
+      // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/create-component-tree.tsx
+      const route = createSyntheticRoute({
+        page: {
+          default: () => React.createElement("div", null, "page"),
+          metadata: { title: "Children" },
+        } as AppPageModule,
+        layouts: [
+          layout(),
+          createSyntheticPageModule(
+            (props: {
+              children: React.ReactNode;
+              failing: React.ReactNode;
+              healthy: React.ReactNode;
+            }) =>
+              React.createElement(
+                React.Fragment,
+                null,
+                props.children,
+                props.failing,
+                props.healthy,
+              ),
+          ),
+        ],
+        layoutTreePositions: [0, 1],
+        routeSegments: ["dash"],
+        pattern: "/dash",
+        slots: {
+          "@failing": {
+            name: "failing",
+            page: {
+              default: () => React.createElement("aside", null, "failing"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+          "@healthy": {
+            name: "healthy",
+            page: {
+              default: () => React.createElement("aside", null, "healthy"),
+              metadata: { title: "Healthy" },
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: {}, routePath: "/dash" }),
+      );
+      // Render the route as Flight does, and collect what React reports instead
+      // of failing on the first error. The outlet's Suspense boundary returns
+      // the digest, which React records beside the slot it failed in.
+      const errors: unknown[] = [];
+      const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+      const { renderToReadableStream } = await import("react-dom/server.edge");
+      const stream = await renderToReadableStream(
+        React.createElement(
+          ElementsContext.Provider,
+          { value: result },
+          (result as Record<string, React.ReactNode>)["page:/dash"],
+          React.createElement(Slot, { id: "route:/dash" }),
+        ),
+        {
+          onError(error: unknown) {
+            errors.push(error);
+            return (error as { digest?: string }).digest;
+          },
+        },
+      );
+      const html = await readStreamAsText(stream);
+      expect(errors).toEqual([expect.objectContaining({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" })]);
+      const failingAt = html.indexOf("<aside>failing</aside>");
+      const healthyAt = html.indexOf("<aside>healthy</aside>");
+      const digestAt = html.indexOf('data-dgst="NEXT_HTTP_ERROR_FALLBACK;404"');
+      expect(failingAt).toBeGreaterThan(-1);
+      expect(healthyAt).toBeGreaterThan(failingAt);
+      // The failed outlet sits in the failing slot, after its page and before
+      // the healthy slot's, and the pages around it still render.
+      expect(digestAt).toBeGreaterThan(failingAt);
+      expect(digestAt).toBeLessThan(healthyAt);
+      const head = resolveEntryHead(result, "__vinext_streaming_metadata_body:");
+      await expect(head.outlet).resolves.toBeNull();
+      await expect(head.metadata).resolves.toMatchObject({ title: "Children" });
+    });
+
+    it("recovers children's not-found head without a slot's not-found", async () => {
+      const childrenNotFound = notFoundTitled("Children not found");
+      const route = createSyntheticRoute({
+        page: {
+          default: () => React.createElement("div", null, "page"),
+          generateMetadata: () => notFound(),
+        } as AppPageModule,
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        notFound: childrenNotFound,
+        notFounds: [null, childrenNotFound],
+        notFoundTreePosition: 1,
+        routeSegments: ["dash"],
+        pattern: "/dash",
+        slots: {
+          "@side": {
+            name: "side",
+            notFound: notFoundTitled("Slot not found"),
+            page: {
+              default: () => React.createElement("aside", null, "side"),
+              metadata: { title: "Side" },
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: {}, routePath: "/dash" }),
+      );
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Children not found" });
+    });
+
+    it("recovers a shown slot's not-found head from the not-found files at or above its owner", async () => {
+      const rootNotFound = notFoundTitled("Root not found");
+      const route = createSyntheticRoute({
+        page: createSyntheticPageModule(() => React.createElement("div", null, "item")),
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        // Only children's `[id]` directory has one below the slot's owner.
+        notFound: notFoundTitled("Item not found"),
+        notFounds: [rootNotFound, null],
+        notFoundTreePosition: 2,
+        routeSegments: ["dash", "[id]"],
+        pattern: "/dash/[id]",
+        slots: {
+          "@side": {
+            name: "side",
+            page: {
+              default: () => React.createElement("aside", null, "side"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: [],
+          },
+        },
+      });
+      const result = await buildPageElements(
+        createBaseOptions({ route, params: { id: "1" }, routePath: "/dash/1" }),
+      );
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Root not found" });
+    });
+
+    it("recovers a shown slot's not-found head with the slot's own files and params", async () => {
+      // The slot branch's files apply along its own directories and fill its
+      // own params, not children's `[post]`.
+      const slotIcon: MetadataFileRoute = {
+        contentType: "image/png",
+        filePath: "/app/dash/@panel/[member]/icon.png",
+        headData: { href: "/dash/alice/icon.png", kind: "icon", type: "image/png" },
+        isDynamic: false,
+        routePrefix: "/dash/[member]",
+        routeSegments: ["dash", "@panel", "[member]"],
+        servedUrl: "/dash/[member]/icon.png",
+        type: "icon",
+      };
+      const route = createSyntheticRoute({
+        page: createSyntheticPageModule(() => React.createElement("div", null, "post")),
+        layouts: [layout(), layout()],
+        layoutTreePositions: [0, 1],
+        notFounds: [notFoundTitled("Root not found"), null],
+        routeSegments: ["dash", "[post]"],
+        pattern: "/dash/[post]",
+        slots: {
+          "@panel": {
+            name: "panel",
+            page: {
+              default: () => React.createElement("aside", null, "panel"),
+              generateMetadata: () => notFound(),
+            } as AppPageModule,
+            layoutIndex: 1,
+            routeSegments: ["[member]"],
+            slotParamNames: ["member"],
+            slotPatternParts: ["dash", ":member"],
+          },
+        },
+      });
+      const result = await buildPageElements({
+        ...createBaseOptions({ route, params: { post: "alice" }, routePath: "/dash/alice" }),
+        applyFileBasedMetadata,
+        metadataRoutes: [slotIcon],
+      });
+      const metadata = await resolveEntryHead(result, "__vinext_streaming_metadata_body:").metadata;
+      expect(metadata).toMatchObject({ title: "Root not found" });
+      expect(JSON.stringify(metadata?.icons)).toContain("/dash/alice/icon.png");
+    });
   });
 
   it("routes html-limited bot metadata errors through an unsuspended outlet", async () => {
@@ -3350,7 +4069,14 @@ describe("buildPageElements", () => {
         route,
         routePath: "/photo/42",
         opts: {
-          interceptLayouts: [{ metadata: { description: "Intercept layout" } }],
+          // A layout is a component, as Next.js's default export check needs
+          // (app-page-default-exports.ts).
+          interceptLayouts: [
+            {
+              default: ({ children }: { children?: React.ReactNode }) => children,
+              metadata: { description: "Intercept layout" },
+            },
+          ],
           interceptPage,
           interceptParams: {},
           interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
@@ -3687,7 +4413,14 @@ describe("buildPageElements", () => {
       routeSegments: ["first"],
     };
     const titles: unknown[] = [];
-    for (const alphaPage of [null, { metadata: { applicationName: "Alpha" } }]) {
+    for (const alphaPage of [
+      null,
+      // A page is a component, as Next.js's default export check needs.
+      {
+        default: () => React.createElement("p", null, "alpha"),
+        metadata: { applicationName: "Alpha" },
+      },
+    ]) {
       const route = createSyntheticRoute({
         childrenSlot: { id: "children:/nc", ownerTreePath: "/nc", state: "unmatched" },
         layouts: [
@@ -3878,7 +4611,7 @@ describe("buildPageElements", () => {
               generateMetadata: () => ({ title: "Pic modal" }),
             } as AppPageModule,
             interceptParams: { id: "1", slug: "static" },
-            interceptSlotId: "slot:modal:/club/[slug]",
+            interceptSlotId: "slot:modal:/club/$d$slug",
             interceptSlotKey: "modal",
             interceptSourceMatchedUrl: "/club/static",
             interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -3997,7 +4730,7 @@ describe("buildPageElements", () => {
             generateMetadata: () => ({ description: "Pic modal" }),
           } as AppPageModule,
           interceptParams: { id: "1", slug: "static" },
-          interceptSlotId: "slot:modal:/club/[slug]",
+          interceptSlotId: "slot:modal:/club/$d$slug",
           interceptSlotKey: "modal",
           interceptSourceMatchedUrl: "/club/static",
           interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4204,7 +4937,7 @@ describe("buildPageElements", () => {
               React.createElement("div", null, "pic modal"),
             ),
             interceptParams: { id: "1", slug: "static" },
-            interceptSlotId: "slot:modal:/club/[slug]",
+            interceptSlotId: "slot:modal:/club/$d$slug",
             interceptSlotKey: "modal",
             interceptSourceMatchedUrl: "/club/static",
             interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4220,13 +4953,13 @@ describe("buildPageElements", () => {
       React.createElement("div", null, "club default"),
     );
     expect(await bindingsFor(ownerDefault)).toContainEqual({
-      ownerLayoutId: "layout:/club/[slug]",
-      slotId: "slot:children:/club/[slug]",
+      ownerLayoutId: "layout:/club/$d$slug",
+      slotId: "slot:children:/club/$d$slug",
       state: "default",
     });
     expect(await bindingsFor(null)).toContainEqual({
-      ownerLayoutId: "layout:/club/[slug]",
-      slotId: "slot:children:/club/[slug]",
+      ownerLayoutId: "layout:/club/$d$slug",
+      slotId: "slot:children:/club/$d$slug",
       state: "unmatched",
     });
   });
@@ -4234,12 +4967,17 @@ describe("buildPageElements", () => {
   // A children slot of an ancestor layout, whose own slot has URL subroutes,
   // holds the owner's tree, which the whole intercepting route renders anew.
   it("keeps an ancestor's children slot of the whole intercepting route active", async () => {
+    const segmentsLayout = (name: string) =>
+      createSyntheticPageModule(({ children }: { children?: React.ReactNode }) =>
+        React.createElement(
+          "div",
+          { [`data-${name}-children`]: useSelectedLayoutSegments().join("|") },
+          children,
+        ),
+      );
     const route = createSyntheticRoute({
       childrenSlot: { id: "children:/", ownerTreePath: "/", state: "active" },
-      layouts: [
-        createSyntheticPageModule(({ children }: { children?: React.ReactNode }) => children),
-        createSyntheticPageModule(({ children }: { children?: React.ReactNode }) => children),
-      ],
+      layouts: [segmentsLayout("root"), segmentsLayout("club")],
       layoutTreePositions: [0, 2],
       page: createSyntheticPageModule(() => React.createElement("div", null, "club page")),
       pattern: "/club/:slug",
@@ -4269,7 +5007,7 @@ describe("buildPageElements", () => {
             React.createElement("div", null, "pic modal"),
           ),
           interceptParams: { id: "1", slug: "static" },
-          interceptSlotId: "slot:modal:/club/[slug]",
+          interceptSlotId: "slot:modal:/club/$d$slug",
           interceptSlotKey: "modal",
           interceptSourceMatchedUrl: "/club/static",
           interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4282,6 +5020,25 @@ describe("buildPageElements", () => {
     expect((elements as Record<string, unknown>)[APP_SLOT_BINDINGS_KEY]).toContainEqual(
       expect.objectContaining({ slotId: "slot:children:/", state: "active" }),
     );
+    // The owner's default renders in the owner layout's children, Next.js's
+    // `__DEFAULT__` segment, though the root layout owns the children slot.
+    // Production Flight starts every flat entry. The whole intercepting route
+    // has no page entry, so start the children slot that holds its page.
+    const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+    const html = await renderNode(
+      React.createElement(
+        ElementsContext.Provider,
+        { value: elements },
+        React.createElement(
+          React.Fragment,
+          null,
+          (elements as Record<string, React.ReactNode>)["slot:children:/"],
+          React.createElement(Slot, { id: elements[APP_ROUTE_KEY] as string }),
+        ),
+      ),
+    );
+    expect(html).toContain('data-club-children="__DEFAULT__"');
+    expect(html).toContain('data-root-children="club|static|__DEFAULT__"');
   });
 
   // club/(children)/page.tsx beside club/@modal: Next.js's whole intercepting
@@ -4367,7 +5124,7 @@ describe("buildPageElements", () => {
       (record[APP_SLOT_BINDINGS_KEY] as unknown as { slotId: string }[]).map(
         (binding) => binding.slotId,
       ),
-    ).not.toContain("slot:side:/club/(children)");
+    ).not.toContain("slot:side:/club/!KGNoaWxkcmVuKQ");
     const head = await resolveEntryHead(elements, "__vinext_streaming_metadata_body:").metadata;
     expect(head).toMatchObject({ title: "Pic modal" });
     expect(head?.description).toBeUndefined();
@@ -4579,6 +5336,7 @@ describe("buildPageElements", () => {
     });
     const elements = await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route,
         params: { slug: "static" },
         routePath: "/club/static/pics/1",
@@ -4589,7 +5347,7 @@ describe("buildPageElements", () => {
             React.createElement("div", null, "pic modal"),
           ),
           interceptParams: { id: "1", slug: "static" },
-          interceptSlotId: "slot:modal:/club/[slug]",
+          interceptSlotId: "slot:modal:/club/$d$slug",
           interceptSlotKey: "modal",
           interceptSourceMatchedUrl: "/club/static",
           interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4629,6 +5387,7 @@ describe("buildPageElements", () => {
     });
     const elements = await buildPageElements(
       createBaseOptions({
+        isProduction: true,
         route,
         params: { slug: "static" },
         routePath: "/club/static/pics/1",
@@ -4639,7 +5398,7 @@ describe("buildPageElements", () => {
           ),
           interceptPage: createSyntheticPageModuleWithoutDefault(),
           interceptParams: { id: "1", slug: "static" },
-          interceptSlotId: "slot:modal:/club/[slug]",
+          interceptSlotId: "slot:modal:/club/$d$slug",
           interceptSlotKey: "modal",
           interceptSourceMatchedUrl: "/club/static",
           interceptSourcePageSegments: ["club", "[slug]", "@modal", "(.)pics", "[id]"],
@@ -4816,10 +5575,10 @@ describe("buildPageElements", () => {
       const metadata = AppElementsWire.readMetadata(elements);
       const retained = [
         "page:/members/7",
-        "layout:/members/[id]",
+        "layout:/members/$d$id",
         // The slot owner's template wraps only its children, not the slot.
         "template:/members",
-        "template:/members/[id]",
+        "template:/members/$d$id",
         "slot:sidebar:/members",
         "__vinext_route_head:route:/members/7",
         "__vinext_streaming_metadata_body:route:/members/7",
@@ -4900,7 +5659,7 @@ describe("buildPageElements", () => {
         if (!React.isValidElement(node)) return;
         const props = node.props as Record<string, unknown>;
         if (React.isValidElement(props.fallback)) {
-          fallbackTypes.add(props.fallback.type);
+          fallbackTypes.add(getAppPageSlotFallbackComponent(props.fallback.type));
           if (props.fallback.type === HttpAccessFallbackSlot) {
             fallbackSlotIds.push((props.fallback.props as { id: string }).id);
           }
@@ -5011,7 +5770,9 @@ describe("buildPageElements", () => {
         const props = node.props as Record<string, unknown>;
         if (node.type === React.Suspense && React.isValidElement(props.fallback))
           loadingFallbacks++;
-        if (React.isValidElement(props.fallback)) fallbackTypes.add(props.fallback.type);
+        if (React.isValidElement(props.fallback)) {
+          fallbackTypes.add(getAppPageSlotFallbackComponent(props.fallback.type));
+        }
         for (const value of Object.values(props)) visit(value);
       };
       visit((elements as Record<string, unknown>)["route:/members/7"]);
@@ -5051,7 +5812,7 @@ describe("buildPageElements", () => {
       const pageNotFound = notFoundModule("Member page not found");
       const { options } = createSourceFixture({
         interceptPage: { generateMetadata: () => notFound() },
-        interceptSlotId: "slot:modal:/(shell)/members",
+        interceptSlotId: "slot:modal:/!KHNoZWxsKQ/members",
         route: {
           // app/(shell)/not-found.tsx sits above the members layout that owns
           // the slot, on a segment without a layout of its own.
@@ -5126,7 +5887,9 @@ describe("buildPageElements", () => {
         }
         if (!React.isValidElement(node)) return;
         const props = node.props as Record<string, unknown>;
-        if (React.isValidElement(props.fallback)) fallbackTypes.add(props.fallback.type);
+        if (React.isValidElement(props.fallback)) {
+          fallbackTypes.add(getAppPageSlotFallbackComponent(props.fallback.type));
+        }
         for (const value of Object.values(props)) visit(value);
       };
       const record = elements as Record<string, unknown>;
@@ -5432,7 +6195,7 @@ describe("buildPageElements", () => {
         {
           kind: "slot",
           opts: {
-            interceptSlotId: "slot:modal:/[lang]/feed",
+            interceptSlotId: "slot:modal:/$d$lang/feed",
             interceptSlotKey: "modal",
             interceptSourcePageSegments: ["[lang]", "feed", "@modal", "(..)photos", "[id]"],
             rendersInterceptionSource: true,
@@ -5612,9 +6375,9 @@ describe("buildPageElements", () => {
       expect(AppElementsWire.readMetadata(elements).retainedElementIds).toEqual([]);
       for (const id of [
         "page:/members/7",
-        "layout:/members/[id]",
+        "layout:/members/$d$id",
         "template:/members",
-        "template:/members/[id]",
+        "template:/members/$d$id",
         "slot:sidebar:/members",
         "__vinext_route_head:route:/members/7",
       ]) {

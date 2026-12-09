@@ -10,14 +10,16 @@ import os from "node:os";
 import vm from "node:vm";
 import { toSlash } from "pathslash";
 import { parseAst } from "vite";
-import { describe, it, expect } from "vite-plus/test";
+import { describe, it, expect, vi } from "vite-plus/test";
 import {
   generateBrowserEntry,
   generateBrowserRouteManifestModule,
+  toClientRouterFilterInterceptPrefixes,
   toLinkPrefetchRoute,
   toLinkPrefetchRoutes,
 } from "../packages/vinext/src/entries/app-browser-entry.js";
 import {
+  appLayoutRouteMissFiles,
   buildAppRscManifestCode,
   rootBoundaryFiles,
   rootBoundaryRouteFiles,
@@ -26,6 +28,11 @@ import {
   classifyAppPageRouteStaticEligibility,
   isAppInterceptRenderedDynamically,
   isAppPageRouteRenderedDynamically,
+  readAppInterceptInstantConfig,
+  readAppInterceptPrefetchHints,
+  readAppPageRouteHasPartialPrefetching,
+  readAppPageRouteInstantConfig,
+  readAppPageRoutePrefetchHints,
 } from "../packages/vinext/src/build/app-page-static-eligibility.js";
 import {
   generateAppRequestRscEntry,
@@ -175,6 +182,9 @@ function pickBrowserRouteManifest(routeManifest: RouteManifest) {
   ): Map<string, Picked> => new Map(Array.from(map, ([key, value]) => [key, pick(value)]));
   const pickInterception = (interception: RouteManifestInterception) => ({
     id: interception.id,
+    ...(interception.sourcePagePath === undefined
+      ? {}
+      : { sourcePagePath: interception.sourcePagePath }),
     sourcePatternParts: interception.sourcePatternParts,
     targetPatternParts: interception.targetPatternParts,
     slotId: interception.slotId,
@@ -187,6 +197,7 @@ function pickBrowserRouteManifest(routeManifest: RouteManifest) {
       routes: pickMap(graph.routes, (route) => ({
         id: route.id,
         patternParts: route.patternParts,
+        treeSegments: route.treeSegments,
         isDynamic: route.isDynamic,
         paramNames: route.paramNames,
         rootBoundaryId: route.rootBoundaryId,
@@ -224,6 +235,74 @@ function pickBrowserRouteManifest(routeManifest: RouteManifest) {
 // ── App Router manifest construction ─────────────────────────────────
 
 describe("App Router generated manifest construction", () => {
+  // Ported from cloudflare/vinext#2935 (@james-elicx).
+  it("isolates edge route modules with an edge runtime module graph", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-app-route-runtime-"));
+    const rootLayout = path.join(root, "app/layout.tsx");
+    const rootNotFound = path.join(root, "app/not-found.tsx");
+    const edgeLayout = path.join(root, "app/edge/layout.tsx");
+    const sharedPage = path.join(root, "app/shared/page.tsx");
+    fs.mkdirSync(path.dirname(edgeLayout), { recursive: true });
+    fs.mkdirSync(path.dirname(sharedPage), { recursive: true });
+    fs.writeFileSync(
+      rootLayout,
+      `export default function Layout({ children }) { return children }`,
+    );
+    fs.writeFileSync(rootNotFound, `export default function NotFound() { return null }`);
+    fs.writeFileSync(
+      edgeLayout,
+      `export const runtime = "edge"; export { default } from "../layout"`,
+    );
+    fs.writeFileSync(
+      sharedPage,
+      `export default function Page() { return process.env.NEXT_RUNTIME }`,
+    );
+
+    const base = minimalAppRoutes[0]!;
+    try {
+      const manifest = buildAppRscManifestCode({
+        routes: [
+          {
+            ...base,
+            pattern: "/node",
+            pagePath: sharedPage,
+            layouts: [rootLayout],
+            notFoundPath: rootNotFound,
+            notFoundPaths: [rootNotFound],
+          },
+          {
+            ...base,
+            pattern: "/edge",
+            pagePath: sharedPage,
+            layouts: [rootLayout, edgeLayout],
+            layoutErrorPaths: [null, null],
+            notFoundPath: rootNotFound,
+            notFoundPaths: [rootNotFound, null],
+            forbiddenPaths: [null, null],
+            unauthorizedPaths: [null, null],
+            layoutTreePositions: [0, 1],
+          },
+        ],
+      });
+      const imports = manifest.imports.join("\n");
+      expect(imports).toContain(`import(${JSON.stringify(sharedPage)})`);
+      expect(imports).toContain(
+        `import(${JSON.stringify(`${sharedPage}?__vinext_app_runtime=edge`)})`,
+      );
+      expect(imports).toContain(
+        `import(${JSON.stringify(`${edgeLayout}?__vinext_app_runtime=edge`)})`,
+      );
+      expect(imports).toContain(
+        `import(${JSON.stringify(`${rootLayout}?__vinext_app_runtime=edge`)})`,
+      );
+      expect(imports).toContain(
+        `import(${JSON.stringify(`${rootNotFound}?__vinext_app_runtime=edge`)})`,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("registers the host React instance before the App Router browser runtime", () => {
     const code = generateBrowserEntry();
     const reactBootstrapIndex = code.indexOf("react-instance-bootstrap");
@@ -290,9 +369,16 @@ describe("App Router generated manifest construction", () => {
   });
 
   it("embeds i18n locales used by hybrid App and Pages route ownership", () => {
-    const code = generateBrowserEntry([], [], undefined, ["en", "fr"]);
+    const code = generateBrowserEntry([], [], undefined, {
+      locales: ["en", "fr"],
+      defaultLocale: "en",
+      domains: [{ domain: "example.fr", defaultLocale: "fr", locales: ["fr"], http: true }],
+    });
 
     expect(code).toContain('window.__VINEXT_LOCALES__ = ["en","fr"]');
+    expect(code).toContain(
+      'window.__VINEXT_CONFIG_DEFAULT_LOCALE__ = {"defaultLocale":"en","domains":[{"domain":"example.fr","defaultLocale":"fr","http":true}]}',
+    );
   });
 
   it("embeds the Link auto-prefetch route manifest in the browser entry", () => {
@@ -665,9 +751,214 @@ describe("App Router generated manifest construction", () => {
       };
       expect(classifyAppPageRouteStaticEligibility(withSlotGenerator, null)).toBe("ineligible");
       expect(classifyAppPageRouteStaticEligibility(langRoute(page), null)).toBe("ineligible");
+
+      // Segment configs are cached by source text: editing a shared layout
+      // reclassifies every route below it, and the edit can be undone.
+      const about = routes[2]!;
+      expect(classifyAppPageRouteStaticEligibility(about, null)).toBe("eligible");
+      const rootLayout = fs.readFileSync(layoutPath, "utf8");
+      fs.writeFileSync(layoutPath, `export const dynamic = "force-dynamic";\n${rootLayout}`);
+      expect(classifyAppPageRouteStaticEligibility(about, null)).toBe("ineligible");
+      expect(isAppPageRouteRenderedDynamically(routes[0]!, null)).toBe(true);
+      fs.writeFileSync(layoutPath, rootLayout);
+      expect(classifyAppPageRouteStaticEligibility(about, null)).toBe("eligible");
     } finally {
       fs.rmSync(appDir, { force: true, recursive: true });
     }
+  });
+
+  it("records each route's unstable_instant config, parallel slots' and intercepts' included", async () => {
+    const graph = await buildAppRouteGraph(
+      path.resolve(import.meta.dirname, "fixtures/app-instant-config/app"),
+      createValidFileMatcher(),
+    );
+    const prefetchRoutes = toLinkPrefetchRoutes(graph.routes, undefined, {
+      route: (route) => readAppPageRouteInstantConfig(route, null),
+      intercept: (intercept, layoutPaths) =>
+        readAppInterceptInstantConfig(intercept, layoutPaths, null),
+    });
+    const instantByPattern = Object.fromEntries(
+      prefetchRoutes.map((route) => [route.patternParts.join("/"), route.instant]),
+    );
+    expect(instantByPattern).toEqual({
+      "": undefined,
+      feed: undefined,
+      "opted-out": undefined,
+      "photos/:id": undefined,
+      "runtime/:id": "runtime",
+      slot: "runtime",
+      static: "static",
+    });
+    // The intercepting page's config applies under its interception context.
+    expect(
+      prefetchRoutes.find((route) => route.patternParts.join("/") === "photos/:id")?.intercepts,
+    ).toEqual([
+      { instant: "static", sourcePatternParts: ["feed"], targetPatternParts: ["photos", ":id"] },
+    ]);
+  });
+
+  // Next.js's `SubtreeHasPartialPrefetching` route tree hint
+  // (vercel/next.js#94448, #94655): any segment's `prefetch = "partial"` opts
+  // the route in, and the document's own route tree carries it.
+  it("records which routes opt into Partial Prefetching", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-partial-prefetching-"));
+    const appDir = path.join(tmpDir, "app");
+    const page = "export default function Page() { return null; }\n";
+    const layout = "export default function Layout({ children }) { return children; }\n";
+    const write = (relativePath: string, source: string) => {
+      fs.mkdirSync(path.dirname(path.join(appDir, relativePath)), { recursive: true });
+      fs.writeFileSync(path.join(appDir, relativePath), source);
+    };
+    try {
+      write("layout.tsx", layout);
+      write("page.tsx", page);
+      write("partial/page.tsx", `export const prefetch = "partial";\n${page}`);
+      write("legacy/layout.tsx", `export const unstable_prefetch = "partial";\n${layout}`);
+      write("legacy/page.tsx", page);
+      write("slot/layout.tsx", layout);
+      write("slot/page.tsx", page);
+      write("slot/@panel/page.tsx", `export const prefetch = "partial";\n${page}`);
+      write("auto/page.tsx", `export const prefetch = "auto";\n${page}`);
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const hasPartialPrefetching = (route: AppRoute) =>
+        readAppPageRouteHasPartialPrefetching(route, null);
+      const prefetchRoutes = toLinkPrefetchRoutes(
+        graph.routes,
+        undefined,
+        undefined,
+        hasPartialPrefetching,
+      );
+      expect(
+        Object.fromEntries(
+          prefetchRoutes.map((route) => [route.patternParts.join("/"), route.partialPrefetching]),
+        ),
+      ).toEqual({
+        "": undefined,
+        auto: undefined,
+        legacy: true,
+        partial: true,
+        slot: true,
+      });
+      const entryCode = generateBrowserEntry(
+        graph.routes,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        hasPartialPrefetching,
+      );
+      expect(entryCode).toContain('"partialPrefetching":true');
+    } finally {
+      fs.rmSync(tmpDir, { force: true, recursive: true });
+    }
+  });
+
+  // Next.js's `PrefetchHint.PrefetchDisabled` (a segment's own
+  // `prefetch = "force-disabled"`) and `SubtreeHasInstantFalse` (any segment's
+  // `instant = false`) route tree hints.
+  it("records which pages disable prefetching and which routes set instant = false", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-prefetch-hints-"));
+    const appDir = path.join(tmpDir, "app");
+    const page = "export default function Page() { return null; }\n";
+    const layout = "export default function Layout({ children }) { return children; }\n";
+    const write = (relativePath: string, source: string) => {
+      fs.mkdirSync(path.dirname(path.join(appDir, relativePath)), { recursive: true });
+      fs.writeFileSync(path.join(appDir, relativePath), source);
+    };
+    try {
+      write("layout.tsx", layout);
+      write("page.tsx", page);
+      write("disabled/page.tsx", `export const prefetch = "force-disabled";\n${page}`);
+      // A layout's opt-out is its own: the page below still prefetches.
+      write("layout-disabled/layout.tsx", `export const prefetch = "force-disabled";\n${layout}`);
+      write("layout-disabled/page.tsx", page);
+      write("opted-out/layout.tsx", `export const instant = false;\n${layout}`);
+      write("opted-out/page.tsx", page);
+      write("slot/layout.tsx", layout);
+      write("slot/page.tsx", page);
+      write("slot/@panel/page.tsx", `export const instant = false;\n${page}`);
+      write("feed/page.tsx", page);
+      write("photos/[id]/page.tsx", page);
+      write(
+        "feed/(..)photos/[id]/page.tsx",
+        `export const prefetch = "force-disabled";\nexport const instant = false;\n${page}`,
+      );
+      const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
+      const prefetchHintsReader = {
+        route: (route: AppRoute) => readAppPageRoutePrefetchHints(route, null),
+        intercept: (
+          intercept: AppRoute["siblingIntercepts"][number],
+          layoutPaths: readonly string[],
+        ) => readAppInterceptPrefetchHints(intercept, layoutPaths, null),
+      };
+      const prefetchRoutes = toLinkPrefetchRoutes(
+        graph.routes,
+        undefined,
+        undefined,
+        undefined,
+        prefetchHintsReader,
+      );
+      expect(
+        Object.fromEntries(
+          prefetchRoutes.map((route) => [
+            route.patternParts.join("/"),
+            { prefetchDisabled: route.prefetchDisabled, instantFalse: route.instantFalse },
+          ]),
+        ),
+      ).toEqual({
+        "": { prefetchDisabled: undefined, instantFalse: undefined },
+        disabled: { prefetchDisabled: true, instantFalse: undefined },
+        feed: { prefetchDisabled: undefined, instantFalse: undefined },
+        "layout-disabled": { prefetchDisabled: undefined, instantFalse: undefined },
+        "opted-out": { prefetchDisabled: undefined, instantFalse: true },
+        "photos/:id": { prefetchDisabled: undefined, instantFalse: undefined },
+        slot: { prefetchDisabled: undefined, instantFalse: true },
+      });
+      expect(
+        prefetchRoutes.find((route) => route.patternParts.join("/") === "photos/:id")?.intercepts,
+      ).toEqual([
+        {
+          instantFalse: true,
+          prefetchDisabled: true,
+          sourcePatternParts: ["feed"],
+          targetPatternParts: ["photos", ":id"],
+        },
+      ]);
+      const entryCode = generateBrowserEntry(
+        graph.routes,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        prefetchHintsReader,
+      );
+      expect(entryCode).toContain('"prefetchDisabled":true');
+      expect(entryCode).toContain('"instantFalse":true');
+    } finally {
+      fs.rmSync(tmpDir, { force: true, recursive: true });
+    }
+  });
+
+  it("reads an intercepting page's unstable_instant config from its own layouts only", () => {
+    const appDir = path.resolve(import.meta.dirname, "fixtures/app-instant-config/app");
+    const intercept = {
+      convention: "..",
+      targetPattern: "/photos/:id",
+      sourceMatchPattern: "/feed",
+      pagePath: path.join(appDir, "feed/@modal/(..)photos/[id]/page.tsx"),
+      layoutPaths: [],
+      loadingPaths: [],
+      loadingTreePositions: [],
+      params: ["id"],
+    } satisfies AppRoute["siblingIntercepts"][number];
+    // `runtime/layout.tsx` opts into runtime prefetches but isn't above the page.
+    const layoutPaths = ["layout.tsx", "feed/layout.tsx", "runtime/layout.tsx"].map((file) =>
+      path.join(appDir, file),
+    );
+    expect(readAppInterceptInstantConfig(intercept, layoutPaths, null)).toBe("static");
   });
 
   it("classifies each intercepting page as its own route for its target", async () => {
@@ -751,6 +1042,23 @@ describe("App Router generated manifest construction", () => {
       write("dock/@modal/default.tsx");
       write("dock/@modal/(..)boats/[id]/page.tsx");
       write("boats/[id]/page.tsx", gsp);
+      // A slot is a prop of the layout in its own folder; without one, Next.js
+      // renders only `children` and the slot never renders.
+      for (const owner of [
+        "feed",
+        "board",
+        "deck",
+        "shelf",
+        "rack",
+        "tray",
+        "vault/[vid]",
+        "dock",
+      ]) {
+        write(
+          `${owner}/layout.tsx`,
+          "export default function Layout({ children }) { return children; }\n",
+        );
+      }
 
       const graph = await buildAppRouteGraph(appDir, createValidFileMatcher());
       const classifier = {
@@ -919,9 +1227,12 @@ describe("App Router generated manifest construction", () => {
       ]);
       expect(decoded.segmentGraph.routes.get("route:/admin/:id")?.layoutIds).toEqual([
         "layout:/",
-        "layout:/(protected)/admin",
+        "layout:/!KHByb3RlY3RlZCk/admin",
       ]);
       expect(decoded.segmentGraph.interceptionsBySlotId.size).toBe(1);
+      expect([...decoded.segmentGraph.interceptions.values()][0]?.sourcePagePath).toBe(
+        "/feed/@modal/(..)photos/[photoId]",
+      );
       expect(generateBrowserRouteManifestModule(null)).toBe("export default null;");
 
       // A route id that is not `route:` plus its pattern travels explicitly.
@@ -1636,6 +1947,12 @@ describe("App Router generated manifest construction", () => {
       "/tmp/test/app/layout.tsx",
       "/tmp/test/app/not-found.tsx",
     ]);
+    // A route miss renders these at any URL, so their server actions are
+    // owned everywhere, as in Next.js's /_not-found entry.
+    expect(appLayoutRouteMissFiles(routes)).toEqual([
+      "/tmp/test/app/layout.tsx",
+      "/tmp/test/app/not-found.tsx",
+    ]);
     expect(manifest.rootLayoutVars).toHaveLength(1);
     expect(imports).toContain(
       `import * as ${manifest.rootLayoutVars[0]} from "/tmp/test/app/layout.tsx";`,
@@ -1696,6 +2013,8 @@ describe("App Router generated manifest construction", () => {
     ]);
     // Nor does any render load a route group's boundaries outside its routes.
     expect(rootBoundaryFiles(routes)).toEqual([]);
+    // Without app/layout, app/not-found alone owns route-miss actions.
+    expect(appLayoutRouteMissFiles(routes)).toEqual([]);
   });
 
   it("renders app/not-found in an app with only route handlers, also below a nearer not-found", () => {
@@ -1740,6 +2059,73 @@ describe("App Router generated manifest construction", () => {
     expect(manifest.imports.join("\n")).toContain(
       `import * as ${manifest.appNotFoundVar} from "/tmp/test/app/not-found.tsx";`,
     );
+  });
+
+  // #3787: app/layout with no App page. No route reveals the layout, but
+  // Next.js's /_not-found page still holds it, so a route miss renders
+  // app/not-found inside app/layout, not in the default layout.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+  it("renders app/not-found in app/layout when no route reveals the layout", () => {
+    const routes = [
+      {
+        pattern: "/api",
+        patternParts: ["api"],
+        pagePath: null,
+        routePath: "/tmp/test/app/api/route.ts",
+        layouts: [],
+        templates: [],
+        parallelSlots: [],
+        loadingPath: null,
+        errorPath: null,
+        layoutErrorPaths: [],
+        notFoundPath: null,
+        notFoundPaths: [],
+        segmentNotFoundPaths: [],
+        segmentNotFoundTreePositions: [],
+        forbiddenPath: null,
+        forbiddenPaths: [],
+        unauthorizedPath: null,
+        unauthorizedPaths: [],
+        routeSegments: ["api"],
+        templateTreePositions: [],
+        layoutTreePositions: [],
+        isDynamic: false,
+        params: [],
+        siblingIntercepts: [],
+      },
+    ] satisfies AppRoute[];
+    const appLayoutPath = "/tmp/test/app/layout.tsx";
+    const appNotFoundPath = "/tmp/test/app/not-found.tsx";
+
+    for (const testRoutes of [[], routes]) {
+      const manifest = buildAppRscManifestCode({
+        routes: testRoutes,
+        metadataRoutes: [],
+        globalErrorPath: null,
+        appNotFoundPath,
+        appLayoutPath,
+      });
+
+      expect(manifest.hasAppRootLayout).toBe(true);
+      expect(manifest.appNotFoundVar).toBeNull();
+      expect(manifest.rootLayoutVars).toHaveLength(1);
+      const imports = manifest.imports.join("\n");
+      expect(imports).toContain(
+        `import * as ${manifest.rootLayoutVars[0]} from "/tmp/test/app/layout.tsx";`,
+      );
+      expect(imports).toContain(
+        `import * as ${manifest.rootNotFoundVar} from "/tmp/test/app/not-found.tsx";`,
+      );
+      // A route miss renders both, so both own its client references and actions.
+      expect(rootBoundaryRouteFiles(testRoutes, appNotFoundPath, appLayoutPath)).toEqual([
+        appLayoutPath,
+        appNotFoundPath,
+      ]);
+      expect(appLayoutRouteMissFiles(testRoutes, { appLayoutPath, appNotFoundPath })).toEqual([
+        appLayoutPath,
+        appNotFoundPath,
+      ]);
+    }
   });
 
   it("derives route-miss root boundaries when the app has no root page", () => {
@@ -2124,12 +2510,12 @@ describe("App Router generated manifest construction", () => {
       expect(routeEntry).not.toContain(appDir);
       expect(routeEntry).toContain('"route":"route:/blog/:slug"');
       expect(routeEntry).toContain('"page":"page:/blog/:slug"');
-      expect(routeEntry).toContain('"layout:/(marketing)/blog/[slug]"');
-      expect(routeEntry).toContain('"template:/(marketing)/blog/[slug]"');
+      expect(routeEntry).toContain('"layout:/!KG1hcmtldGluZyk/blog/$d$slug"');
+      expect(routeEntry).toContain('"template:/!KG1hcmtldGluZyk/blog/$d$slug"');
       expect(routeEntry).toContain(
-        '"modal@(marketing)/blog/[slug]/@modal":"slot:modal:/(marketing)/blog/[slug]"',
+        '"modal@(marketing)/blog/[slug]/@modal":"slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug"',
       );
-      expect(routeEntry).toContain('id: "slot:modal:/(marketing)/blog/[slug]"');
+      expect(routeEntry).toContain('id: "slot:modal:/!KG1hcmtldGluZyk/blog/$d$slug"');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -2622,6 +3008,49 @@ describe("App Router entry templates", () => {
     );
   });
 
+  it("guards a Node server build against loading in workerd, before any other import (#3185)", async () => {
+    const guarded = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      nodeServerBuild: true,
+    });
+    const guardImport = guarded.indexOf("/node-build-workerd-guard.js");
+    expect(guardImport).toBeGreaterThanOrEqual(0);
+    expect(guardImport).toBeLessThan(guarded.indexOf("/server-globals.js"));
+    // Nothing is imported above the guard's own `import "…/node-build-workerd-guard.js"`
+    // line, which starts where the line holding its path does.
+    const guardLineStart = guarded.lastIndexOf("\n", guardImport) + 1;
+    expect(guarded.slice(guardLineStart, guardImport)).toMatch(/^import "/);
+    expect(guarded.slice(0, guardLineStart).match(/^import /gm)).toBeNull();
+
+    for (const code of [
+      generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false),
+      generateRscEntry(
+        "/tmp/test/app",
+        minimalAppRoutes,
+        null,
+        [],
+        null,
+        "",
+        false,
+        { nodeServerBuild: true },
+        null,
+        true,
+      ),
+    ]) {
+      expect(code).not.toContain("node-build-workerd-guard");
+    }
+
+    // The guard names the fix in workerd, and stays inert on Node.
+    const guard = await import("../packages/vinext/src/server/node-build-workerd-guard.js");
+    expect(guard.isRunningInWorkerd()).toBe(false);
+    vi.stubGlobal("navigator", { userAgent: "Cloudflare-Workers" });
+    try {
+      expect(guard.isRunningInWorkerd()).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(guard.NODE_BUILD_IN_WORKERD_MESSAGE).toContain("add cloudflare() to vite.config");
+  });
+
   it("installs server globals before App Router user modules are imported", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
@@ -2750,6 +3179,13 @@ describe("App Router entry templates", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("generateRscEntry passes the ISR cache's shell reads to App page dispatch", () => {
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
+
+    expect(code).toContain("isrGetReadsFallbackShells: __isrGetReadsFallbackShells(),");
+    expect(code).toContain("isrPageReadsFindOwnShells: __isrPageReadsFindOwnShells(),");
   });
 
   it("generateRscEntry delegates App Router request handling to the typed helper", () => {
@@ -2965,8 +3401,15 @@ describe("App Router entry templates", () => {
     expect(routeCode.indexOf("app-route-request-built-ins.js")).toBeLessThan(
       routeCode.indexOf("/tmp/test/app/api/route.ts"),
     );
-    expect(code).toContain('const __loadAppRouteHandlerDispatch = () => import("');
-    expect(code).toContain('const __loadAppServerActionExecution = () => import("');
+    // Loaders are memoized so a hot route does not re-run module resolution on
+    // every request (cloudflare/vinext#2663).
+    expect(code).toContain(
+      'const __loadAppRouteHandlerDispatch = __memoizeModuleLoader(() => import("',
+    );
+    expect(code).toContain(
+      'const __loadAppServerActionExecution = __memoizeModuleLoader(() => import("',
+    );
+    expect(code).toContain("/utils/memoize-module-loader.js");
     expect(code).toContain("/server/app-server-action-execution.js");
     expect(code).toContain("/server/app-action-forwarding.js");
     expect(code).not.toContain('import("vinext/internal/server/');
@@ -2978,10 +3421,38 @@ describe("App Router entry templates", () => {
     );
   });
 
+  it("generateRscEntry memoizes the SSR entry load in production builds only", () => {
+    // Ported from cloudflare/vinext#2663. The SSR entry bundles user code, so
+    // dev must keep the module runner's re-import for HMR; production memoizes it.
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
+
+    expect(code).toContain(
+      "const __loadSsrModuleInProduction = __memoizeModuleLoader(() => __loadSsrEntry());",
+    );
+    expect(code).toContain("if (!import.meta.env.PROD) return __loadSsrEntry();");
+    expect(code).toContain("return __loadSsrModule();");
+    expect(code).not.toMatch(/return __loadSsrEntry\(\);\n\s+\},/);
+  });
+
+  it("generateRscEntry leaves plugin-rsc's loadModule call to a module of its own", () => {
+    // plugin-rsc tokenizes and source-maps every module that names
+    // `import.meta.viteRsc.loadModule`; the generated entry, which grows with
+    // the app's routes, must not be one of them.
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      hasPagesDir: true,
+    });
+
+    expect(code).not.toContain("import.meta.viteRsc.loadModule");
+    expect(code).toMatch(
+      /import \{ loadSsrEntry as __loadSsrEntry \} from "[^"]*\/server\/app-rsc-load-ssr-entry\.(?:js|ts)";/,
+    );
+    expect(code).toContain("const __pagesEntry = await __loadSsrEntry();");
+  });
+
   it("generateRscEntry delegates action forwarding to the typed runtime", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false);
 
-    expect(code).toContain("const __loadAppActionForwarding = () => import(");
+    expect(code).toContain("const __loadAppActionForwarding = __memoizeModuleLoader(() => import(");
     expect(code).toContain("forwardServerActionIfNeeded: __forwardServerActionIfNeeded");
     expect(code).toContain("await __forwardServerActionIfNeeded({");
     expect(code).toContain(
@@ -3002,12 +3473,30 @@ describe("App Router entry templates", () => {
     expect(code).not.toContain("virtual:vinext-action-owner-manifest");
   });
 
+  // Ported from cloudflare/vinext#2935 (@james-elicx).
+  it("maps canonical client action ids to the matched edge route runtime", () => {
+    const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
+      serverActionRuntimeMap: { "canonical-reference": "edge-reference" },
+    });
+
+    expect(code).toContain(
+      'const __serverActionRuntimeMap = {"canonical-reference":"edge-reference"}',
+    );
+    expect(code).toContain(
+      "__resolveServerActionRuntimeId(\n            actionReferenceId,\n            __actionIsEdgeRuntime,",
+    );
+    expect(code).toContain("__serverActionRuntimeMap,\n            import.meta.env.DEV,");
+  });
+
   it("generateRscEntry omits server action imports when no server references were found", () => {
     const code = generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false, {
       hasServerActions: false,
     });
 
     expect(code).not.toContain('"@vitejs/plugin-rsc/rsc"');
+    // Segment data collection still decodes client references through the
+    // server require, which only that import would install.
+    expect(code).toContain("__setRequireModule({");
     expect(code).not.toContain("app-server-action-execution.js");
     expect(code).not.toContain("decodeAction,");
     expect(code).not.toContain("decodeFormState,");
@@ -3249,6 +3738,62 @@ describe("Pages Router entry template", () => {
     }
   });
 
+  // Ported from Next.js: test/e2e/app-dir/pages-prefetch-as-app-route-i18n/pages-prefetch-as-app-route-i18n.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/pages-prefetch-as-app-route-i18n/pages-prefetch-as-app-route-i18n.test.ts
+  it("publishes client router filter redirects only with experimental.clientRouterFilterRedirects", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-filter-redirects-"));
+    const pagesDir = path.join(tmpDir, "pages");
+
+    try {
+      fs.mkdirSync(pagesDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pagesDir, "index.tsx"),
+        "export default function Page() { return null; }",
+      );
+      const redirects = async () => [
+        { source: "/fr/legacy", destination: "/fr", permanent: false, locale: false as const },
+      ];
+      const i18n = { locales: ["en", "fr"], defaultLocale: "en" };
+
+      const enabled = await generateClientEntry(
+        pagesDir,
+        await resolveNextConfig({
+          i18n,
+          experimental: { clientRouterFilterRedirects: true },
+          redirects,
+        }),
+        createValidFileMatcher(),
+      );
+      expect(enabled).toContain(
+        'window.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__ = ["/fr/legacy"];\n',
+      );
+
+      const disabled = await generateClientEntry(
+        pagesDir,
+        await resolveNextConfig({ i18n, redirects }),
+        createValidFileMatcher(),
+      );
+      expect(disabled).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__");
+      expect(disabled).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_DISABLED__");
+
+      // `experimental.clientRouterFilter: false` turns the whole filter off,
+      // redirect sources included (Next.js build/define-env.ts:245).
+      const filterOff = await generateClientEntry(
+        pagesDir,
+        await resolveNextConfig({
+          i18n,
+          experimental: { clientRouterFilter: false, clientRouterFilterRedirects: true },
+          redirects,
+        }),
+        createValidFileMatcher(),
+      );
+      expect(filterOff).toContain("window.__VINEXT_CLIENT_ROUTER_FILTER_DISABLED__ = true;\n");
+      expect(filterOff).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("embeds the build-time public-file inventory", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-public-entry-"));
     const pagesDir = path.join(tmpDir, "pages");
@@ -3354,6 +3899,53 @@ describe("Pages Router entry template", () => {
       expect(globalsImportIndex).toBeGreaterThanOrEqual(0);
       expect(firstUserImportIndex).toBeGreaterThanOrEqual(0);
       expect(globalsImportIndex).toBeLessThan(firstUserImportIndex);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("imports Pages root components in _document > _app > page order", async () => {
+    // Ported from cloudflare/vinext#2560 and Next.js:
+    // test/e2e/app-document-import-order/app-document-import-order.test.ts
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-import-order-entry-"));
+    const pagesDir = path.join(tmpDir, "pages");
+
+    try {
+      fs.mkdirSync(pagesDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pagesDir, "_document.tsx"),
+        "export default function Document() { return null; }",
+      );
+      fs.writeFileSync(
+        path.join(pagesDir, "_app.tsx"),
+        "export default function App() { return null; }",
+      );
+      fs.writeFileSync(
+        path.join(pagesDir, "index.tsx"),
+        "export default function Page() { return null; }",
+      );
+
+      const code = await generateServerEntry(
+        pagesDir,
+        await resolveNextConfig({}),
+        createValidFileMatcher(),
+        null,
+        null,
+      );
+
+      const documentImportIndex = code.indexOf(
+        `import { default as DocumentComponent } from ${JSON.stringify(path.join(pagesDir, "_document.tsx"))}`,
+      );
+      const appImportIndex = code.indexOf(
+        `import { default as AppComponent } from ${JSON.stringify(path.join(pagesDir, "_app.tsx"))}`,
+      );
+      const pageImportIndex = code.indexOf(
+        `import * as page_0 from ${JSON.stringify(path.join(pagesDir, "index.tsx"))}`,
+      );
+
+      expect(documentImportIndex).toBeGreaterThanOrEqual(0);
+      expect(appImportIndex).toBeGreaterThan(documentImportIndex);
+      expect(pageImportIndex).toBeGreaterThan(appImportIndex);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -3599,6 +4191,43 @@ describe("Pages Router entry template", () => {
     }
   });
 
+  // Next.js adds the static prefix of the route a dynamic interception path
+  // intercepts to the client router filter:
+  // packages/next/src/lib/create-client-router-filter.ts
+  it("publishes the client router filter prefixes of dynamic interception routes", async () => {
+    const fixturesDir = path.resolve(import.meta.dirname, "fixtures");
+    const graph = await buildAppRouteGraph(
+      path.join(fixturesDir, "app-basic", "app"),
+      createValidFileMatcher(),
+    );
+    const prefixes = toClientRouterFilterInterceptPrefixes(graph.routes);
+    // top/@modal/(..)film/[imdbId]
+    expect(prefixes).toContain("/film");
+    // admin/@modal/(...)photos/[id]
+    expect(prefixes).toContain("/photos");
+    // interception-dyn-single/@modal/(.)[a]/[b]
+    expect(prefixes).toContain("/interception-dyn-single");
+    // slow-intercept/@modal/(.)photo: a static interception path
+    expect(prefixes).not.toContain("/slow-intercept/photo");
+
+    const pagesDir = path.join(fixturesDir, "pages-basic", "pages");
+    const withIntercepts = await generateClientEntry(
+      pagesDir,
+      await resolveNextConfig({}),
+      createValidFileMatcher(),
+      { clientRouterFilterIntercepts: ["/film"] },
+    );
+    expect(withIntercepts).toContain(
+      'window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__ = ["/film"];',
+    );
+    const withoutIntercepts = await generateClientEntry(
+      pagesDir,
+      await resolveNextConfig({}),
+      createValidFileMatcher(),
+    );
+    expect(withoutIntercepts).not.toContain("__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__");
+  });
+
   it("leaves Pages API routes out of the client entry", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-api-client-entry-"));
     const pagesDir = path.join(tmpDir, "pages");
@@ -3756,6 +4385,12 @@ describe("Pages Router entry template", () => {
     expect(reactBootstrapIndex).toBeLessThan(instrumentationIndex);
     expect(reactBootstrapIndex).toBeLessThan(pageImportIndex);
     expect(reactBootstrapIndex).toBeLessThan(hydrateRootIndex);
+
+    const preloadReadyIndex = code.indexOf(
+      "await window.__NEXT_PRELOADREADY?.(nextData.dynamicIds);",
+    );
+    expect(preloadReadyIndex).toBeGreaterThan(pageImportIndex);
+    expect(preloadReadyIndex).toBeLessThan(hydrateRootIndex);
     const canonicalLocationIndex = code.indexOf("canonical-location");
     expect(canonicalLocationIndex).toBeGreaterThan(reactBootstrapIndex);
     expect(canonicalLocationIndex).toBeLessThan(instrumentationIndex);
@@ -3914,14 +4549,30 @@ describe("Pages Router entry template", () => {
       expect(code).toContain(
         'const pageProps = rawPageProps && typeof rawPageProps === "object" ? rawPageProps : {};',
       );
-      expect(code).toContain("import Router, {");
+      // next/router is the public facade: the entry's hooks ride on its
+      // default, the module instance the app's own next/router imports share.
+      expect(code).toContain('import Router from "next/router";');
       expect(code).toContain("wrapWithRouterContext,");
       expect(code).toContain("_initializePagesRouterReadyFromNextData,");
-      expect(code).toContain('} from "next/router";');
+      expect(code).toContain('} = Router[Symbol.for("vinext.pagesClientEntryHooks")];');
       expect(code).toContain("_initializePagesRouterReadyFromNextData(nextData);");
       expect(code).toContain("router: Router,");
       expect(code).not.toContain("pageProps: rawPageProps,");
       expect(code).toContain("element = wrapWithRouterContext(element, resolveHydrationCommit);");
+      // Like Next.js's client/index.tsx, preload the server-rendered dynamic()
+      // modules before hydrating.
+      const preloadReadyIndex = code.indexOf(
+        "await window.__NEXT_PRELOADREADY?.(nextData.dynamicIds);",
+      );
+      // After _app loads, so its module-scope dynamic() calls are registered.
+      expect(code).toContain("await appLoader()");
+      expect(preloadReadyIndex).toBeGreaterThan(code.indexOf("await appLoader()"));
+      expect(preloadReadyIndex).toBeLessThan(code.indexOf("hydrateRoot("));
+      // _app loads before the page, as in Next.js's hydrate()
+      // (client/index.tsx:836), so _app's CSS is inserted first.
+      expect(code.indexOf("await appLoader()")).toBeLessThan(
+        code.indexOf("const pageModule = await loader()"),
+      );
       expect(code).toContain("await hydrationCommitted;");
       expect(code).toContain("const shouldHydrateQuery =");
       expect(code).toContain("const initialMatchesMiddleware =");

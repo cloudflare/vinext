@@ -106,14 +106,26 @@ export function serverDefinesWithBuildValues(plugins: readonly unknown[]): Serve
   };
 }
 
-const testCacheDirs = new Map<string, string>();
-let testCacheRoot: string | undefined;
+// The cache state lives on globalThis, not in module scope: a test that calls
+// vi.resetModules() and imports this file again gets a second module instance
+// in the same process. With module-scoped state that instance starts with no
+// root, creates `.vite-vitest-<pid>` and leaves the first instance to mkdir
+// the same path (EEXIST), and its afterAll, registered mid-test, may never
+// remove it. One shared state keeps one root per process and file.
+type TestCacheState = { root: string | undefined; dirs: Map<string, string> };
+const TEST_CACHE_STATE = Symbol.for("vinext.tests.testCacheState");
+const testCacheState: TestCacheState = ((globalThis as Record<symbol, unknown>)[
+  TEST_CACHE_STATE
+] as TestCacheState | undefined) ?? { root: undefined, dirs: new Map() };
+(globalThis as Record<symbol, unknown>)[TEST_CACHE_STATE] = testCacheState;
 
 if (process.env.VINEXT_PARALLEL_INTEGRATION === "true") {
   afterAll(() => {
-    if (testCacheRoot) fsSync.rmSync(testCacheRoot, { recursive: true, force: true });
-    testCacheDirs.clear();
-    testCacheRoot = undefined;
+    if (testCacheState.root) {
+      fsSync.rmSync(testCacheState.root, { recursive: true, force: true });
+    }
+    testCacheState.dirs.clear();
+    testCacheState.root = undefined;
   });
 }
 
@@ -121,17 +133,20 @@ export function testCacheDir(fixtureDir: string): string | undefined {
   if (process.env.VINEXT_PARALLEL_INTEGRATION !== "true") return undefined;
 
   const fixture = path.resolve(fixtureDir);
-  let cacheDir = testCacheDirs.get(fixture);
+  let cacheDir = testCacheState.dirs.get(fixture);
   if (!cacheDir) {
-    if (!testCacheRoot) {
-      testCacheRoot = path.resolve(
+    if (!testCacheState.root) {
+      testCacheState.root = path.resolve(
         import.meta.dirname,
         `../node_modules/.vite-vitest-${process.pid}`,
       );
-      fsSync.mkdirSync(testCacheRoot);
+      // A worker that died before its afterAll ran can leave this pid's root
+      // behind for a reused pid; start from an empty directory either way.
+      fsSync.rmSync(testCacheState.root, { recursive: true, force: true });
+      fsSync.mkdirSync(testCacheState.root, { recursive: true });
     }
-    cacheDir = path.join(testCacheRoot, String(testCacheDirs.size));
-    testCacheDirs.set(fixture, cacheDir);
+    cacheDir = path.join(testCacheState.root, String(testCacheState.dirs.size));
+    testCacheState.dirs.set(fixture, cacheDir);
   }
   return cacheDir;
 }
@@ -361,6 +376,15 @@ export const SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
 export function sourceVinextWorkerDeps(): Plugin {
   return {
     name: "test:source-vinext-worker-deps",
+    config() {
+      // These temporary apps link to vinext outside their root. Vite 8.4 checks
+      // file access separately when SSR loads client references from source.
+      return {
+        server: {
+          fs: { allow: [".", path.resolve(import.meta.dirname, "../packages/vinext/src")] },
+        },
+      };
+    },
     configEnvironment(name, config) {
       if ((config.consumer ?? name) === "client") return;
       return { optimizeDeps: { include: [...SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE] } };
@@ -625,6 +649,17 @@ export async function buildPagesFixture(
 }
 
 /**
+ * Close a server `startProdServer` returned, before its build output is
+ * removed. Its close callback runs once the server stopped and the requests'
+ * background work (segment data collection, cache writes, after()) settled,
+ * so nothing still loads a module from the output a caller is about to delete.
+ */
+export async function closeProdServer(server: http.Server | null | undefined): Promise<void> {
+  if (!server) return;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+/**
  * Build an App Router fixture's RSC/SSR/client bundles into a fresh isolated
  * output directory. The fixture source stays in place — only the output lands
  * in a per-call tmpdir so sequential test suites never clobber each other.
@@ -647,6 +682,12 @@ export async function buildAppFixture(
     cacheDir: testCacheDir(fixtureDir),
     configFile: false,
     plugins: [vinext({ appDir: fixtureDir, rscOutDir, ssrOutDir, clientOutDir, nextConfig })],
+    // The build's metadata (BUILD_ID, vinext-server.json, prerender output)
+    // goes to `<build.outDir>/server`, like Next.js's `<distDir>/BUILD_ID`,
+    // wherever the bundles go. Rooting it in the temp dir keeps every file of
+    // this build together, so two test files building the same fixture at
+    // once never overwrite each other's `<fixture>/dist`.
+    build: { outDir },
     logLevel: "silent",
   });
   await builder.buildApp();

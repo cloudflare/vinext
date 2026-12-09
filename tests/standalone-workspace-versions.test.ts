@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 const CLI_PATH = path.resolve(import.meta.dirname, "../packages/vinext/dist/cli.js");
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/standalone-output");
 const FIXTURE_NODE_MODULES = path.join(FIXTURE_DIR, "node_modules");
+const REPO_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 const NESTED_REACT_VERSION = "19.2.5";
 
 function writeFile(root: string, relativePath: string, content: string): void {
@@ -107,6 +108,20 @@ export default function Workspace() {
       "junction",
     );
   }
+  // The fixture is a TypeScript app (tsconfig.json, .tsx pages), which the
+  // build type-checks as `next build` does; in the repo it reaches these from
+  // the root node_modules, so the copied app installs them the same way.
+  // Without them the build fails like Next.js in CI
+  // (lib/verify-typescript-setup.ts:174-194).
+  for (const typeScriptPackage of ["typescript", "@types/react", "@types/node"]) {
+    const target = path.join(appNodeModules, typeScriptPackage);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.symlinkSync(
+      fs.realpathSync(path.join(REPO_NODE_MODULES, typeScriptPackage)),
+      target,
+      "junction",
+    );
+  }
   writeDepX(path.join(appNodeModules, "dep-x"), "1.0.0", "one");
   fs.symlinkSync(wsUiRoot, path.join(appNodeModules, "ws-ui"), "junction");
 
@@ -118,9 +133,14 @@ export default function Workspace() {
       version: "1.0.0",
       type: "module",
       main: "index.js",
+      types: "index.d.ts",
       dependencies: { "dep-x": "2.0.0", react: NESTED_REACT_VERSION },
     }),
   );
+  // The build's type check reads the page's `ws-ui` import; TypeScript doesn't
+  // read JavaScript in node_modules, so the package ships its declaration. It
+  // names no React type: the pinned react stub carries none.
+  writeFile(wsUiRoot, "index.d.ts", "export declare function Badge(): any;\n");
   writeFile(
     wsUiRoot,
     "index.js",

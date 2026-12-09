@@ -86,6 +86,11 @@ export type CacheAdapterBuildOutput = {
     clientOutDir: string;
     /** Holds vinext-prerender.json and prerendered-routes/. */
     serverDir: string;
+    /**
+     * Whether a CDN adapter is configured. It then stores pages and route
+     * responses, and the data cache keeps only fallback shells and data.
+     */
+    hasCdnAdapter: boolean;
   }) => Promise<void> | void;
 };
 
@@ -107,6 +112,12 @@ export type CacheAdapterDescriptor<O extends Record<string, unknown> = Record<st
   output?: CacheAdapterBuildOutput | VinextMultiStageOutput;
   /** Build-time cache semantics used by shared request protocol code. */
   capabilities?: CdnCacheAdapterCapabilities;
+  /**
+   * The adapter can only be constructed from a platform `env` (e.g. a Workers
+   * binding). Runtimes that supply no env (the Node.js prerender and
+   * production server) keep the default handler without a warning.
+   */
+  requiresEnv?: boolean;
 };
 
 export function hasVerbatimResponseVary(cache?: VinextCacheConfig | null): boolean {
@@ -144,6 +155,21 @@ export function hasCacheAdapterPrerenderOutput(cache?: VinextCacheConfig | null)
   return prerenderOutputFinalizers(cache).length > 0;
 }
 
+/**
+ * Whether the configured adapters' prerender output holds the build's pages,
+ * so a deploy that prerenders locally starts with every page cached. Pages
+ * belong to the CDN adapter when one is configured, and to the data adapter
+ * otherwise: KV alone and Static Assets package them, while a data adapter
+ * beside a CDN adapter (Response Store, KV with Workers Cache) packages only
+ * fallback shells, leaving pages to warming.
+ */
+export function cacheAdapterPrerenderOutputHoldsPages(cache?: VinextCacheConfig | null): boolean {
+  const pagesOutput = cache?.cdn?.adapter ? cache.cdn.output : cache?.data?.output;
+  return Boolean(
+    pagesOutput && "finalizePrerenderOutput" in pagesOutput && pagesOutput.finalizePrerenderOutput,
+  );
+}
+
 /** Let configured adapters package locally prerendered build artifacts. */
 export async function finalizeCacheAdapterPrerenderOutput(
   cache: VinextCacheConfig | null | undefined,
@@ -157,6 +183,7 @@ export async function finalizeCacheAdapterPrerenderOutput(
       root,
       clientOutDir: path.resolve(root, output.clientOutDir ?? path.join(outDir, "client")),
       serverDir: path.join(outDir, "server"),
+      hasCdnAdapter: Boolean(cache?.cdn?.adapter),
     });
   }
 }
@@ -259,15 +286,96 @@ function inlineOptions(adapter: string, options: Record<string, unknown> | undef
   }
 }
 
+/** next.config's `cacheHandler`: the handler module's filesystem path. */
+export type NextConfigCacheHandler = {
+  path: string;
+  /** next.config's `cacheMaxMemorySize`. */
+  maxMemoryCacheSize?: number;
+  /**
+   * Load the module with Node's own `require` instead of a module import.
+   * Set in dev for a JavaScript handler: Next.js imports `cacheHandler`
+   * natively (next-server.ts `dynamicImportEsmDefault`), and Vite's module
+   * runner has no `module` / `exports` for a CommonJS file. A build bundles
+   * the module, which handles both formats.
+   */
+  loadNatively?: boolean;
+};
+
+/** JavaScript the running Node.js loads itself; TypeScript stays with Vite. */
+export function canLoadCacheHandlerNatively(filePath: string): boolean {
+  return /\.(?:c|m)?js$/.test(filePath);
+}
+
+/**
+ * Registers next.config's `cacheHandler` as the data cache handler. Like
+ * Next.js, which loads the module with `interopDefault` and constructs it with
+ * the incremental cache's options (server/lib/incremental-cache/index.ts),
+ * the class may be the module's default export, a CommonJS `module.exports`,
+ * or a CommonJS `exports.default`.
+ */
+function generateNextConfigCacheHandlerRegistration(handler: NextConfigCacheHandler): string {
+  return [
+    "// vinext: next.config `cacheHandler`.",
+    ...(handler.loadNatively
+      ? [
+          // Node's require loads CommonJS and, since Node 22.12, ES modules too.
+          `import { createRequire as __vinextCreateRequire } from "node:module";`,
+          `const __vinextNextCacheHandlerModule = __vinextCreateRequire(${JSON.stringify(handler.path)})(${JSON.stringify(handler.path)});`,
+        ]
+      : [`import * as __vinextNextCacheHandlerModule from ${JSON.stringify(handler.path)};`]),
+    `import { registerDataCacheHandler as __vinextRegisterDataCacheHandler } from "vinext/shims/cache-handler";`,
+    "",
+    "function __vinextNextCacheHandlerClass() {",
+    "  let value = __vinextNextCacheHandlerModule.default ?? __vinextNextCacheHandlerModule;",
+    "  if (typeof value !== 'function' && value && typeof value.default === 'function') value = value.default;",
+    "  if (typeof value !== 'function') {",
+    `    throw new Error(${JSON.stringify(`[vinext] next.config cacheHandler ${handler.path} must export a cache handler class.`)});`,
+    "  }",
+    "  return value;",
+    "}",
+    "",
+    "function __vinextRegisterNextConfigCacheHandler() {",
+    "  if (typeof process !== 'undefined' && process.env?.__VINEXT_PRERENDER_PATH_DISCOVERY === '1') return;",
+    "  __vinextRegisterDataCacheHandler(() => {",
+    "    const CacheHandler = __vinextNextCacheHandlerClass();",
+    "    return new CacheHandler({",
+    "      dev: process.env.NODE_ENV !== 'production',",
+    "      flushToDisk: false,",
+    "      revalidatedTags: [],",
+    `      maxMemoryCacheSize: ${JSON.stringify(handler.maxMemoryCacheSize)},`,
+    "    });",
+    "  });",
+    "}",
+    "",
+  ].join("\n");
+}
+
 /**
  * Generate the source of the `virtual:vinext-cache-adapters` module for the
  * given config. Always exports `registerConfiguredCacheAdapters(env)`.
  */
-export function generateCacheAdaptersModule(cache?: VinextCacheConfig): string {
+export function generateCacheAdaptersModule(
+  cache?: VinextCacheConfig,
+  nextCacheHandler?: NextConfigCacheHandler,
+): string {
   const data = cache?.data;
   const cdn = cache?.cdn;
   const dataProvidesBuildIdentity =
     !cdn?.adapter && data?.capabilities?.buildIdentity === "response-header";
+
+  // A `cache.data` adapter is vinext's own declaration of the data cache, so
+  // it takes the slot; otherwise next.config's `cacheHandler` fills it.
+  if (!data?.adapter && nextCacheHandler) {
+    return [
+      generateNextConfigCacheHandlerRegistration(nextCacheHandler),
+      cdn?.adapter
+        ? generateCacheAdaptersModule({ cdn }).replace(
+            "export function registerConfiguredCacheAdapters(env) {",
+            "export function registerConfiguredCacheAdapters(env) {\n  __vinextRegisterNextConfigCacheHandler();",
+          )
+        : "export function registerConfiguredCacheAdapters() {\n  __vinextRegisterNextConfigCacheHandler();\n}\n",
+    ].join("\n");
+  }
 
   // Nothing configured → a no-op so the unconditional import in the server
   // entries stays valid and tree-shakes to almost nothing.
@@ -312,14 +420,17 @@ export function generateCacheAdaptersModule(cache?: VinextCacheConfig): string {
     "}",
     "",
     "let __vinextCacheAdaptersRegistered = false;",
+  );
+  const dataRequiresEnv = Boolean(data?.adapter && data.requiresEnv);
+  if (dataRequiresEnv) lines.push("let __vinextDataCacheAdapterRegistered = false;");
+  lines.push(
     "",
     "export function registerConfiguredCacheAdapters(env) {",
     "  if (typeof process !== 'undefined' && process.env?.__VINEXT_PRERENDER_PATH_DISCOVERY === '1') return;",
-    "  if (__vinextCacheAdaptersRegistered) return;",
-    "  __vinextCacheAdaptersRegistered = true;",
   );
+  const dataLines: string[] = [];
   if (data?.adapter) {
-    lines.push(
+    dataLines.push(
       "  try {",
       `    registerDataCacheHandler(() => instantiateCacheAdapter(__vinextDataAdapterFactory, { env, options: ${inlineOptions(
         data.adapter,
@@ -327,19 +438,36 @@ export function generateCacheAdaptersModule(cache?: VinextCacheConfig): string {
       )} }, "data"));`,
     );
     if (dataProvidesBuildIdentity) {
-      lines.push(
+      dataLines.push(
         "    registerCdnCacheAdapter(() => new DefaultCdnCacheAdapter(",
         "      process.env.__VINEXT_RSC_BUILD_IDENTITY || process.env.__VINEXT_BUILD_ID,",
         "    ));",
       );
     }
-    lines.push(
+    dataLines.push(
       "  } catch (error) {",
       '    console.warn("[vinext] failed to initialize the configured data cache adapter; ' +
         'using the default handler.\\n" + __vinextFormatAdapterError(error));',
       "  }",
     );
   }
+  if (dataRequiresEnv) {
+    // Node.js runs (build prerender, `vinext start`) call without env, where a
+    // binding-backed adapter cannot exist, so they keep the default handler
+    // silently. The slot latches on its own so an env-less call that happens
+    // first does not block the Workers call that supplies env.
+    lines.push(
+      "  if (env != null && !__vinextDataCacheAdapterRegistered) {",
+      "    __vinextDataCacheAdapterRegistered = true;",
+      ...dataLines.map((line) => `  ${line}`),
+      "  }",
+    );
+  }
+  lines.push(
+    "  if (__vinextCacheAdaptersRegistered) return;",
+    "  __vinextCacheAdaptersRegistered = true;",
+  );
+  if (!dataRequiresEnv) lines.push(...dataLines);
   if (cdn?.adapter) {
     lines.push(
       "  try {",

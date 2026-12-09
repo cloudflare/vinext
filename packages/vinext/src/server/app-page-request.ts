@@ -25,6 +25,9 @@ import {
 } from "vinext/shims/root-params";
 import { isUnknownRecord } from "../utils/record.js";
 import { isRouteSegmentFetchCache } from "./app-segment-config.js";
+import { runWithStaticParamsAfterTasks } from "./static-params-generation.js";
+import { readEmptyGenerateStaticParamsErrorFactory } from "vinext/shims/internal/empty-generate-static-params-error";
+import { createEmptyStaticParamsError } from "./app-ensure-static.js";
 import {
   loadAppInterceptLayouts,
   loadAppInterceptNotFound,
@@ -47,6 +50,12 @@ export type GenerateStaticParamsSource = {
    * receives the complete params object produced by the sources before it.
    */
   chained?: true;
+  /**
+   * The compiler-injected factory whose error points at the user's
+   * generateStaticParams, thrown when it returns no result under Cache
+   * Components (Next.js build/segment-config/app/app-segments.ts:102-109).
+   */
+  createEmptyParamsError?: () => Error;
   /** The `fetchCache` of the segment that exports the generator. */
   fetchCache?: FetchCacheMode;
   generateStaticParams: GenerateStaticParams;
@@ -411,17 +420,24 @@ export function resolveAppPageGenerateStaticParamsSources(
   options: ResolveAppPageGenerateStaticParamsSourcesOptions,
 ): GenerateStaticParamsSource[] {
   const sources: GenerateStaticParamsSource[] = [];
-  const segmentFetchCache = (module: GenerateStaticParamsModule): { fetchCache?: FetchCacheMode } =>
-    options.fetchCachePerSource && isRouteSegmentFetchCache(module.fetchCache)
-      ? { fetchCache: module.fetchCache }
-      : {};
+  const segmentSourceFields = (
+    module: GenerateStaticParamsModule,
+  ): { createEmptyParamsError?: () => Error; fetchCache?: FetchCacheMode } => {
+    const createEmptyParamsError = readEmptyGenerateStaticParamsErrorFactory(module);
+    return {
+      ...(createEmptyParamsError ? { createEmptyParamsError } : {}),
+      ...(options.fetchCachePerSource && isRouteSegmentFetchCache(module.fetchCache)
+        ? { fetchCache: module.fetchCache }
+        : {}),
+    };
+  };
 
   options.layouts?.forEach((layout, index) => {
     if (typeof layout?.generateStaticParams !== "function") return;
 
     sources.push({
       chained: true,
-      ...segmentFetchCache(layout),
+      ...segmentSourceFields(layout),
       generateStaticParams: layout.generateStaticParams,
       parentParamNames: collectParentParamNames(
         options.routeSegments,
@@ -436,7 +452,7 @@ export function resolveAppPageGenerateStaticParamsSources(
   if (typeof options.page?.generateStaticParams === "function") {
     sources.push({
       chained: true,
-      ...segmentFetchCache(options.page),
+      ...segmentSourceFields(options.page),
       generateStaticParams: options.page.generateStaticParams,
       parentParamNames: collectParentParamNames(
         options.routeSegments,
@@ -466,7 +482,7 @@ export function resolveAppPageGenerateStaticParamsSources(
     ) => {
       if (typeof module?.generateStaticParams !== "function") return;
       sources.push({
-        ...segmentFetchCache(module),
+        ...segmentSourceFields(module),
         generateStaticParams: module.generateStaticParams,
         independentChain,
         ...(Object.keys(paramAliases).length > 0 ? { paramAliases } : {}),
@@ -502,7 +518,6 @@ export function resolveAppPageGenerateStaticParamsSources(
 function areStaticParamsAllowed(
   params: AppPageParams,
   staticParams: readonly Record<string, unknown>[],
-  allowMissingValues = false,
   paramKeys: readonly string[] = Object.keys(params),
   optionalCatchAllParamNames: readonly string[] = [],
 ): boolean {
@@ -520,8 +535,12 @@ function areStaticParamsAllowed(
       const value = params[key];
       const staticValue = staticParamSet[key];
 
+      // Next.js builds paths only from combinations that supply every route
+      // param (build/static-paths/app.ts hadAllParamsGenerated), so a
+      // combination missing one never admits a request, even one from a
+      // parallel slot's generator.
       if (!Object.hasOwn(staticParamSet, key)) {
-        return allowMissingValues;
+        return false;
       }
 
       if (value === undefined) {
@@ -584,6 +603,19 @@ function remapStaticParamsToRouteParams(
 /** The route's root param names, and the route their errors name. */
 type GenerateStaticParamsRootParams = { names: readonly string[]; route: string };
 
+/**
+ * Next.js runs every generator in a generate-static-params work unit, so a
+ * root param getter fails there even for a route without root params.
+ */
+function toGenerateStaticParamsRootParams(
+  options: Pick<ValidateAppPageDynamicParamsOptions, "rootParamNames" | "routePattern">,
+): GenerateStaticParamsRootParams {
+  return {
+    names: options.rootParamNames ?? [],
+    route: patternToNextRoute(options.routePattern ?? ""),
+  };
+}
+
 // Next.js runs each generateStaticParams with its parent params as the root
 // params, whatever the request's are.
 // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
@@ -593,7 +625,13 @@ function callGenerateStaticParams(
   parentParams: Record<string, unknown>,
   rootParams: GenerateStaticParamsRootParams,
 ): Promise<unknown> {
-  const call = async () => runWithFetchDedupe(() => source.generateStaticParams({ params }));
+  // Like Next.js' AfterRunner (build/static-paths/app.ts:959-1086), the
+  // generator's after() work finishes before its params are used, and a task
+  // that throws fails the call: in dev, the error the overlay shows.
+  const call = () =>
+    runWithStaticParamsAfterTasks(async () =>
+      runWithFetchDedupe(() => source.generateStaticParams({ params })),
+    );
   return runWithGenerateStaticParamsRootParams(
     rootParams.route,
     parentParams,
@@ -655,12 +693,97 @@ async function generateIndependentStaticParams(
   return { staticParams: rows.map((row) => row.params), validated };
 }
 
+/**
+ * Like Next.js's static paths of a Cache Components route, every generator
+ * must give each parent combination at least one result. The first that
+ * returns none throws its segment's error, which the compiler points at the
+ * user's generateStaticParams (build/static-paths/app.ts:739-819, throwing at
+ * :795 and :812). The build checks this as it collects paths. Dev checks each
+ * request, as Next.js's dev server builds a route's static paths for it, so
+ * the error reaches the overlay with the user's code frame.
+ *
+ * The primary chain runs as `generateChainedStaticParams` does and a parallel
+ * branch as `generateIndependentStaticParams` does, over every combination.
+ */
+export async function assertAppPageStaticParamsNotEmpty(
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    "generateStaticParams" | "rootParamNames" | "routePattern"
+  >,
+): Promise<void> {
+  const sources = normalizeGenerateStaticParams(options.generateStaticParams);
+  const rootParams = toGenerateStaticParamsRootParams(options);
+  const resultsOf = (source: GenerateStaticParamsSource, result: unknown) => {
+    if (Array.isArray(result) && result.length === 0) {
+      throw createEmptyStaticParamsError(source.createEmptyParamsError);
+    }
+    return Array.isArray(result)
+      ? result.filter(
+          (item): item is Record<string, unknown> =>
+            item !== null && typeof item === "object" && !Array.isArray(item),
+        )
+      : [];
+  };
+
+  let primaryRows: Record<string, unknown>[] = [{}];
+  for (const source of sources) {
+    if (source.independentChain !== undefined) continue;
+    applySourceFetchCache(source);
+    const nextRows: Record<string, unknown>[] = [];
+    for (const parent of primaryRows) {
+      const result = await callGenerateStaticParams(
+        source,
+        parent as AppPageParams,
+        parent,
+        rootParams,
+      );
+      for (const item of resultsOf(source, result)) nextRows.push({ ...parent, ...item });
+    }
+    primaryRows = nextRows;
+  }
+
+  const branches = new Map<number, GenerateStaticParamsSource[]>();
+  for (const source of sources) {
+    if (source.independentChain === undefined) continue;
+    const branch = branches.get(source.independentChain) ?? [];
+    branch.push(source);
+    branches.set(source.independentChain, branch);
+  }
+  for (const branch of branches.values()) {
+    let rows = primaryRows.map((params) => ({ params, branchParams: {} }));
+    for (const source of branch) {
+      applySourceFetchCache(source);
+      const nextRows: typeof rows = [];
+      for (const parent of rows) {
+        const sourceParams = remapRouteParams(parent.params as AppPageParams, source);
+        const branchParams = remapRouteParams(parent.branchParams as AppPageParams, source);
+        const result = await callGenerateStaticParams(
+          source,
+          { ...pickRouteParams(sourceParams, source.parentParamNames), ...branchParams },
+          parent.params,
+          rootParams,
+        );
+        resultsOf(source, result);
+        for (const routeResult of Array.isArray(result)
+          ? remapStaticParamsToRouteParams(result, source)
+          : []) {
+          nextRows.push({
+            params: { ...parent.params, ...routeResult },
+            branchParams: { ...parent.branchParams, ...routeResult },
+          });
+        }
+      }
+      rows = nextRows;
+    }
+  }
+}
+
 function isStaticParamsRowConsistentWithRequest(
   row: Record<string, unknown>,
   requestParams: AppPageParams,
 ): boolean {
   const sharedKeys = Object.keys(row).filter((key) => requestParams[key] !== undefined);
-  return areStaticParamsAllowed(requestParams, [row], false, sharedKeys);
+  return areStaticParamsAllowed(requestParams, [row], sharedKeys);
 }
 
 function rewritesParentParams(
@@ -673,6 +796,13 @@ function rewritesParentParams(
       JSON.stringify(item[key]) !== JSON.stringify(parentParams[key]),
   );
 }
+
+/**
+ * The results each generator returns, by the generator and the parent row it
+ * ran for. Sharing one across a request's lookups, which may run at once,
+ * calls each generator once per parent.
+ */
+export type GeneratedStaticParamsMemo = Map<unknown, Map<string, Promise<unknown>>>;
 
 type GeneratedStaticParamsRow = {
   params: Record<string, unknown>;
@@ -695,8 +825,9 @@ async function generateChainedStaticParams(
   // The mode each pass starts from, when the caller sets one.
   initialFetchCache: FetchCacheMode | null | undefined,
   // A rerun over every combination reuses the results each generator already
-  // returned, so it calls generators only for the parents it skipped.
-  results = new Map<GenerateStaticParamsSource, Map<string, unknown>>(),
+  // returned, so it calls generators only for the parents it skipped. Keyed by
+  // the generator, as each lookup normalizes the route's sources afresh.
+  results: GeneratedStaticParamsMemo = new Map(),
   // Where no parent agrees with the request, run every parent instead of one,
   // for a caller that reads whether the rows have every param.
   everyUnmatchedParent = false,
@@ -708,10 +839,10 @@ async function generateChainedStaticParams(
 
   for (const source of sources) {
     applySourceFetchCache(source);
-    let sourceResults = results.get(source);
+    let sourceResults = results.get(source.generateStaticParams);
     if (!sourceResults) {
       sourceResults = new Map();
-      results.set(source, sourceResults);
+      results.set(source.generateStaticParams, sourceResults);
     }
     const hasParentParams = generatedRows.length > 0;
     let parents = hasParentParams ? generatedRows : [{ params: {}, lineage: "" }];
@@ -732,16 +863,23 @@ async function generateChainedStaticParams(
     if (hasParentParams && parents.length < generatedRows.length) skippedParents = true;
 
     for (const parent of parents) {
-      let result = sourceResults.get(parent.lineage);
-      if (!sourceResults.has(parent.lineage)) {
-        result = await callGenerateStaticParams(
-          source,
-          parent.params as AppPageParams,
-          parent.params,
-          rootParams,
+      let pendingResult = sourceResults.get(parent.lineage);
+      if (!pendingResult) {
+        // A generator that throws synchronously still settles the shared
+        // promise, so concurrent lookups don't call it again.
+        pendingResult = new Promise((resolve) =>
+          resolve(
+            callGenerateStaticParams(
+              source,
+              parent.params as AppPageParams,
+              parent.params,
+              rootParams,
+            ),
+          ),
         );
-        sourceResults.set(parent.lineage, result);
+        sourceResults.set(parent.lineage, pendingResult);
       }
+      const result = await pendingResult;
       if (Array.isArray(result) && result.length > 0) {
         result.forEach((item, index) => {
           if (item === null || typeof item !== "object" || Array.isArray(item)) return;
@@ -830,18 +968,13 @@ export async function checkAppPageDynamicParams(
     rows.length > 0 &&
     rows.every((row) => (everyParamNames ?? []).every((name) => Object.hasOwn(row, name)));
 
-  // Next.js runs every generator in a generate-static-params work unit, so
-  // a root param getter fails there even for a route without root params.
-  const rootParams: GenerateStaticParamsRootParams = {
-    names: options.rootParamNames ?? [],
-    route: patternToNextRoute(options.routePattern ?? ""),
-  };
+  const rootParams = toGenerateStaticParamsRootParams(options);
   const chainedSources = generateStaticParamsSources.filter((source) => source.chained);
   const hasIndependentSources = generateStaticParamsSources.some((source) => !source.chained);
   let chainedStaticParams: Record<string, unknown>[] | null = null;
   // Shared by a confirming pass over every parent, so it calls generators only
   // for the parents the request's pass skipped.
-  const chainedResults = new Map<GenerateStaticParamsSource, Map<string, unknown>>();
+  const chainedResults: GeneratedStaticParamsMemo = new Map();
   if (chainedSources.length > 0) {
     // Next walks the loader-tree segments top-down. Route groups are real
     // loader-tree segments even though they do not appear in the URL, so a
@@ -899,47 +1032,41 @@ export async function checkAppPageDynamicParams(
     independentChains.set(source.independentChain ?? source, chain);
   }
 
-  const isAllowedByParallelRows = (rows: readonly Record<string, unknown>[]) =>
-    areStaticParamsAllowed(
-      options.params,
-      rows,
-      options.requiredParamNames === undefined,
-      options.requiredParamNames,
-      options.optionalCatchAllParamNames,
-    );
-  const independentRowSets: Record<string, unknown>[][] = [];
+  // Next.js walks every parallel branch in the same top-down pass, merging
+  // each generated result into its parent combination, so one branch's rows
+  // are the parent combinations of the next, and only the final combinations
+  // become paths (build/static-paths/app.ts buildAppStaticPaths).
+  let independentRows = chainedStaticParams;
+  let validatedIndependentResults = false;
   for (const sources of independentChains.values()) {
     const result = await generateIndependentStaticParams(
       sources,
-      chainedStaticParams,
+      independentRows,
       options.params,
       rootParams,
     );
     if (!result.validated) continue;
-    independentRowSets.push(result.staticParams);
-    // A miss rejects at once, unless every chain's rows decide whether the
-    // route enforces at all.
-    if (!everyParamNames && !isAllowedByParallelRows(result.staticParams)) {
+    validatedIndependentResults = true;
+    independentRows = result.staticParams;
+  }
+
+  if (validatedIndependentResults) {
+    const rows = independentRows ?? [];
+    // Without every param in every final row, Next.js builds no paths for
+    // the route, and any params render.
+    if (everyParamNames && !rowsHaveEveryParam(rows)) return renderCheck;
+    if (
+      !areStaticParamsAllowed(
+        options.params,
+        rows,
+        options.requiredParamNames,
+        options.optionalCatchAllParamNames,
+      )
+    ) {
       return notFoundCheck();
     }
-  }
-  const validatedIndependentResults = independentRowSets.length > 0;
-
-  if (everyParamNames) {
-    // A parallel chain's rows extend the primary chain's. Next.js runs every
-    // slot's generators in one chain, so a param that one chain gives each of
-    // its rows reaches every final row.
-    const rowSets = validatedIndependentResults ? independentRowSets : [chainedStaticParams ?? []];
-    const hasEveryParam =
-      rowSets.some((rows) => rows.length > 0) &&
-      everyParamNames.every((name) =>
-        rowSets.some((rows) => rows.length > 0 && rows.every((row) => Object.hasOwn(row, name))),
-      );
-    if (!hasEveryParam) return renderCheck;
-    // An empty result keeps the rows before it, so only chains with rows
-    // decide the match.
-    const filledRowSets = independentRowSets.filter((rows) => rows.length > 0);
-    if (!filledRowSets.every(isAllowedByParallelRows)) return notFoundCheck();
+  } else if (everyParamNames && !rowsHaveEveryParam(chainedStaticParams ?? [])) {
+    return renderCheck;
   }
 
   if (options.requiredParamNames && !validatedIndependentResults) {
@@ -956,10 +1083,206 @@ export async function checkAppPageDynamicParams(
     }
   }
 
-  // vinext checks each parallel route slot's chain on its own, where Next.js
-  // runs every slot's generators in one chain, so it can't show that a route
-  // with a slot generator has every param, and never stores one.
+  // The slot chains above run with the request's params rather than every
+  // parent's, so they can't show that every parent's rows have every param:
+  // a route with a slot generator never reports generatesEveryParam, and is
+  // never stored.
   return renderCheck;
+}
+
+/**
+ * A route's params, which a generated path matches each of: an optional
+ * catch-all the request leaves out matches only an empty generated value.
+ */
+export type AppPageRouteParamNames = {
+  optionalCatchAllParamNames: readonly string[];
+  paramNames: readonly string[];
+};
+
+/**
+ * Whether generateStaticParams produces the request's params, and the params it
+ * generated on the way, with the same rules as `dynamicParams = false`. Null
+ * when the route has no generateStaticParams.
+ */
+export async function resolveAppPageGeneratedStaticParams(
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    "generateStaticParams" | "params" | "rootParamNames" | "routePattern"
+  > & {
+    memo?: GeneratedStaticParamsMemo;
+    routeParamNames?: AppPageRouteParamNames;
+  },
+): Promise<{ isGenerated: boolean; staticParams: Record<string, unknown>[] } | null> {
+  const generateStaticParamsSources = normalizeGenerateStaticParams(options.generateStaticParams);
+  if (generateStaticParamsSources.length === 0) return null;
+  const staticParams: Record<string, unknown>[] = [];
+  const isGenerated = await matchGeneratedStaticParams(
+    generateStaticParamsSources,
+    options,
+    staticParams,
+    options.memo,
+  );
+  return { isGenerated, staticParams };
+}
+
+/**
+ * The params generateStaticParams produces that agree with `params` on
+ * `paramNames`, as a fallback shell keeping those params records them. Null
+ * when the route's generators aren't one top-down chain, as a parallel
+ * route's are, so its requests ask generateStaticParams themselves.
+ */
+export async function resolveAppPageGeneratedStaticParamsFor(
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    "generateStaticParams" | "params" | "rootParamNames" | "routePattern"
+  > & {
+    paramNames: readonly string[];
+    memo?: GeneratedStaticParamsMemo;
+  },
+): Promise<Record<string, unknown>[] | null> {
+  const generateStaticParamsSources = normalizeGenerateStaticParams(options.generateStaticParams);
+  if (generateStaticParamsSources.length === 0) return [];
+  if (generateStaticParamsSources.some((source) => !source.chained)) return null;
+  const staticParams = await generateChainedStaticParams(
+    generateStaticParamsSources,
+    options.params,
+    toGenerateStaticParamsRootParams(options),
+    undefined,
+    options.memo,
+  );
+  return staticParams.filter((staticParamSet) =>
+    areStaticParamsAllowed(options.params, [staticParamSet], options.paramNames),
+  );
+}
+
+/**
+ * Whether the request's params are among those generateStaticParams produced,
+ * with the rules `resolveAppPageGeneratedStaticParams` applies to a chain.
+ */
+export function isAppPageParamsGenerated(
+  params: AppPageParams,
+  staticParams: readonly Record<string, unknown>[],
+  routeParamNames: AppPageRouteParamNames,
+): boolean {
+  return areStaticParamsAllowed(
+    params,
+    staticParams,
+    routeParamNames.paramNames,
+    routeParamNames.optionalCatchAllParamNames,
+  );
+}
+
+/** Whether a generated params set agrees with the request on `paramNames`. */
+export function hasGeneratedStaticParamsFor(
+  params: AppPageParams,
+  staticParams: readonly Record<string, unknown>[],
+  paramNames: readonly string[],
+): boolean {
+  return areStaticParamsAllowed(params, staticParams, paramNames);
+}
+
+/**
+ * Runs the route's generators and matches the request against their results.
+ * With `collectedStaticParams`, every generator runs and its results are
+ * collected; otherwise matching stops at the first generator that rules the
+ * request out.
+ */
+async function matchGeneratedStaticParams(
+  generateStaticParamsSources: readonly GenerateStaticParamsSource[],
+  options: Pick<
+    ValidateAppPageDynamicParamsOptions,
+    | "optionalCatchAllParamNames"
+    | "params"
+    | "requiredParamNames"
+    | "rootParamNames"
+    | "routePattern"
+  > & { routeParamNames?: AppPageRouteParamNames },
+  collectedStaticParams?: Record<string, unknown>[],
+  memo?: GeneratedStaticParamsMemo,
+): Promise<boolean> {
+  const chainedSources = generateStaticParamsSources.filter((source) => source.chained);
+  let chainedStaticParams: Record<string, unknown>[] | null = null;
+  if (chainedSources.length > 0) {
+    // Next walks the loader-tree segments top-down. Route groups are real
+    // loader-tree segments even though they do not appear in the URL, so a
+    // generateStaticParams exported by a grouped layout receives everything
+    // generated by its parent layouts.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
+    //
+    // Parallel generators merge their results over each primary combination
+    // and may rewrite primary params, so they receive every combination.
+    const hasIndependentSources = generateStaticParamsSources.some((source) => !source.chained);
+    chainedStaticParams = await generateChainedStaticParams(
+      chainedSources,
+      hasIndependentSources ? null : options.params,
+      toGenerateStaticParamsRootParams(options),
+      undefined,
+      memo,
+    );
+    collectedStaticParams?.push(...chainedStaticParams);
+  }
+
+  const independentChains = new Map<unknown, GenerateStaticParamsSource[]>();
+  for (const source of generateStaticParamsSources.filter((source) => !source.chained)) {
+    const chain = independentChains.get(source.independentChain ?? source) ?? [];
+    chain.push(source);
+    independentChains.set(source.independentChain ?? source, chain);
+  }
+
+  // As in checkAppPageDynamicParams, each parallel branch's rows are the
+  // parent combinations of the next, and only the final ones are matched.
+  let isGenerated = true;
+  let validatedIndependentResults = false;
+  let independentRows = chainedStaticParams;
+  for (const sources of independentChains.values()) {
+    const result = await generateIndependentStaticParams(
+      sources,
+      independentRows,
+      options.params,
+      toGenerateStaticParamsRootParams(options),
+    );
+    if (result.validated) {
+      validatedIndependentResults = true;
+      independentRows = result.staticParams;
+    }
+  }
+  if (validatedIndependentResults) {
+    collectedStaticParams?.push(...(independentRows ?? []));
+    if (
+      !areStaticParamsAllowed(
+        options.params,
+        independentRows ?? [],
+        options.routeParamNames?.paramNames ?? options.requiredParamNames,
+        options.routeParamNames?.optionalCatchAllParamNames ?? options.optionalCatchAllParamNames,
+      )
+    ) {
+      if (!collectedStaticParams) return false;
+      isGenerated = false;
+    }
+  }
+
+  if (options.requiredParamNames && !validatedIndependentResults) {
+    return false;
+  }
+
+  if (chainedStaticParams && !validatedIndependentResults) {
+    // Next merges each generated result into its parent combination. Parallel
+    // results are validated against those combinations above; without a
+    // parallel result, the primary chain itself must match exactly.
+    // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/static-paths/app.ts
+    if (
+      !areStaticParamsAllowed(
+        options.params,
+        chainedStaticParams,
+        options.routeParamNames?.paramNames,
+        options.routeParamNames?.optionalCatchAllParamNames,
+      )
+    ) {
+      return false;
+    }
+  }
+
+  return isGenerated;
 }
 
 type ValidateAppPageRouteDynamicParamsOptions = {
@@ -1004,6 +1327,41 @@ export function isAppPageStaticParamsOnly(
 ): boolean {
   if (dynamicParamsConfig === false) return true;
   return isProduction && process.env.__NEXT_CONFIG_OUTPUT === "export";
+}
+
+/**
+ * The route params a payload advertises as closed: their values decide
+ * whether the route exists, even when no segment reads them. Next.js marks
+ * every param of a route its build gives `fallback: false` with
+ * `PrefetchHint.IsClosedParam` (vercel/next.js#98889), and every param a
+ * `not-found` param matching closes. The client then never predicts the route
+ * for another value of one of them, and asks the server, which 404s it.
+ *
+ * A `dynamicParams = false` route closes its params where the dynamic params
+ * check enforces them: not on the edge runtime, and not for a production
+ * `force-dynamic` or `revalidate = 0` route, which Next.js never prerenders
+ * (see `checkAppPageRouteDynamicParams`).
+ */
+export function resolveAppPageClosedParamNames(options: {
+  dynamicConfig?: string;
+  dynamicParamsConfig?: boolean;
+  isProduction: boolean;
+  isStaticGenerationEdgeRuntime?: boolean;
+  /** The params a resolved `not-found` param matching closes. */
+  paramMatchingClosedNames?: readonly string[];
+  revalidateSeconds?: number | null;
+  routeParamNames: readonly string[];
+}): readonly string[] {
+  const closesEveryParam =
+    options.dynamicParamsConfig === false &&
+    options.isStaticGenerationEdgeRuntime !== true &&
+    !(
+      options.isProduction &&
+      (options.dynamicConfig === "force-dynamic" || options.revalidateSeconds === 0)
+    );
+  if (closesEveryParam) return options.routeParamNames;
+  const matchingClosed = new Set(options.paramMatchingClosedNames ?? []);
+  return options.routeParamNames.filter((name) => matchingClosed.has(name));
 }
 
 /**
@@ -1078,7 +1436,7 @@ export function checkAppPageRouteDynamicParams(
   setCurrentFetchSoftTags(buildAppStaticParamsTags(options.routeSegments ?? []));
   setCurrentFetchRevalidate(null);
   setCurrentForceDynamicFetchDefault(false);
-  return checkAppPageDynamicParams({
+  const checkOptions: ValidateAppPageDynamicParamsOptions = {
     enforceStaticParamsOnly: enforcesDynamicParams || isExport,
     ...(alwaysBuildsPaths
       ? {}
@@ -1095,7 +1453,58 @@ export function checkAppPageRouteDynamicParams(
     params: options.params,
     rootParamNames: options.rootParamNames,
     routePattern: options.staticParamsRoutePattern ?? options.routePattern,
-  });
+  };
+  // Where this check calls no generator, dev still runs them as Next.js's dev
+  // server does for every dynamic App route (see runDevStaticPaths).
+  if (
+    !options.isProduction &&
+    options.isDynamicRoute &&
+    options.hasGenerateStaticParams &&
+    !checkOptions.enforceStaticParamsOnly &&
+    alwaysBuildsPaths
+  ) {
+    return runDevStaticPaths(checkOptions.routePattern ?? "", () =>
+      checkAppPageDynamicParams({ ...checkOptions, enforceStaticParamsOnly: true }),
+    ).then(() => checkAppPageDynamicParams(checkOptions));
+  }
+  return checkAppPageDynamicParams(checkOptions);
+}
+
+/** Routes whose dev static paths have been generated once. */
+const devStaticPathsGenerated = new Set<string>();
+const devStaticPathsInFlight = new Map<string, Promise<unknown>>();
+
+/**
+ * Next.js's dev server generates a dynamic App route's static paths on each
+ * request (base-server.ts:2796-2813 → next-dev-server.ts:727-930,
+ * `getStaticPaths`), one run at a time per route. The first run is awaited,
+ * so a generator that throws, or whose after() task throws, fails the
+ * request: the dev overlay shows it. Once a run succeeded, later runs refresh
+ * in the background, and a failure is only logged, as Next.js logs it.
+ */
+export function runDevStaticPaths(route: string, generate: () => Promise<unknown>): Promise<void> {
+  let run = devStaticPathsInFlight.get(route);
+  if (!run) {
+    run = generate().finally(() => devStaticPathsInFlight.delete(route));
+    devStaticPathsInFlight.set(route, run);
+  }
+  const wasGenerated = devStaticPathsGenerated.has(route);
+  const settled = run.then(
+    () => {
+      devStaticPathsGenerated.add(route);
+    },
+    (error: unknown) => {
+      if (!wasGenerated) throw error;
+      devStaticPathsGenerated.delete(route);
+      console.error(`Failed to generate static paths for ${patternToNextRoute(route)}:`);
+      console.error(error);
+    },
+  );
+  if (wasGenerated) {
+    void settled;
+    return Promise.resolve();
+  }
+  return settled;
 }
 
 /** The URL params a route's segments name, an interception's included. */

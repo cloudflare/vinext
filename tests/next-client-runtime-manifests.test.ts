@@ -84,6 +84,7 @@ describe("Next.js runtime build manifest (production)", () => {
       "/api/edge-url",
       "/form-search",
       "/form-source",
+      "/href-interpolation",
       "/pages-dir/[dynamic]",
       "/skip-trailing-slash",
       "/skip-trailing-slash/another",

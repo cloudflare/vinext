@@ -4,20 +4,23 @@ import "./server-globals.js";
 import type { ReactElement, ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import {
+  preinit,
   preinitModule,
   preloadModule,
   type PreinitModuleOptions,
   type PreloadModuleOptions,
 } from "react-dom";
-import { Fragment, createElement as createReactElement, use } from "react";
+import { Fragment, captureOwnerStack, createElement as createReactElement, use } from "react";
 import { createFromReadableStream } from "@vitejs/plugin-rsc/ssr";
 // Resolved per environment: React's Node build on Node and the edge build under
 // workerd/edge-light, matching how Next.js loads `react-dom/server`.
 import {
   renderToReadableStream,
   renderToStaticMarkup,
+  resume,
   type RenderToReadableStreamOptions,
 } from "react-dom/server";
+import type { PostponedState } from "react-dom/static";
 import clientReferences, { routeClientReferences } from "virtual:vite-rsc/client-references";
 import type { NavigationContext } from "vinext/shims/navigation-server";
 import {
@@ -26,11 +29,17 @@ import {
   getBfcacheIdMapContext,
   registerServerInsertedHTMLCallback,
   renderServerInsertedHTML,
+  renderServerInsertedHTMLEntries,
   setNavigationContext,
 } from "vinext/shims/navigation-server";
 import { runWithNavigationContext } from "vinext/shims/navigation-state";
-import { startCandidateSearchParamsGate } from "./app-ssr-search-params-gate.js";
-import { onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
+import {
+  createClientPageSearchParamsHang,
+  resolveClientPageSearchParamsGate,
+  resolveSsrSearchParams,
+  startCandidateSearchParamsGate,
+} from "./app-ssr-search-params-gate.js";
+import { markDynamicUsage, onRenderDynamicLatched } from "vinext/shims/internal/headers-state";
 import { createClientPageSsrSearchParamsSource } from "./app-page-search-params-observation.js";
 import { runWithRootParamsScope, type RootParams } from "vinext/shims/root-params";
 import { isOpenRedirectShaped, repeatedSlashRedirectResponse } from "./open-redirect.js";
@@ -49,6 +58,7 @@ import {
 import {
   BeforeInteractiveContext,
   type BeforeInteractiveInlineScript,
+  type BeforeInteractiveRegistration,
 } from "vinext/shims/before-interactive-context";
 import {
   createInlineScriptTag,
@@ -63,11 +73,19 @@ import {
   createNavigationRuntimeRscMetadataScript,
   createRscEmbedTransform,
   createTickBufferedTransform,
+  getInlineCss,
+  removeStylesheetPrecedenceAnchorLink,
   rewriteInlineCssStylesheetLinks,
+  STYLESHEET_PRECEDENCE_ANCHOR,
+  STYLESHEET_PRECEDENCE_ANCHOR_LINK_LENGTH,
   waitAtLeastOneReactRenderTask,
   type InitialNavigationCacheMetadata,
 } from "./app-ssr-stream.js";
-import type { AppSsrRenderResult } from "./app-page-stream.js";
+import type {
+  AppPagePprShellResume,
+  AppPprShellPrelude,
+  AppSsrRenderResult,
+} from "./app-page-stream.js";
 import { trackQueuedFlightRuns } from "./queued-flight-runs.js";
 import { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
 import { createSsrErrorMetaRenderer } from "./app-ssr-error-meta.js";
@@ -79,7 +97,7 @@ import {
 import { AppElementsWire, type AppWireElements } from "./app-elements.js";
 import { createInitialBfcacheMaps } from "./app-bfcache-identity.js";
 import { createAppRouteTree } from "./app-route-tree.js";
-import { BfcacheIdentityMapContext } from "vinext/shims/slot";
+import { BfcacheIdentityMapContext, ElementStylesheetsContext } from "vinext/shims/slot";
 import { AppRouterContext } from "vinext/shims/internal/app-router-context";
 import {
   createClientReferencePreloader,
@@ -87,21 +105,34 @@ import {
 } from "./app-client-reference-preloader.js";
 import {
   createStreamedClientReferences,
+  preloadFlightRowChunks,
   resetStreamedClientReferences,
   renderStreamedStylesheets,
+  renderElementStylesheets,
   runWithStreamedClientReferences,
+  setPayloadElements,
   wrapClientReferenceRequire,
 } from "./app-streamed-client-references.js";
-import { RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
-import { ssrServerConsumerManifest } from "./app-client-reference-manifest.js";
+import { INLINE_FONT_HREFS_ATTRIBUTE, RSC_FORM_STATE_GLOBAL } from "../client/browser-globals.js";
+import { createSsrServerConsumerManifest } from "./app-client-reference-manifest.js";
+import { readFlightAhead } from "./flight-read-ahead.js";
 import { isPprFallbackShellAbortError } from "vinext/shims/ppr-fallback-shell";
+import { isSuspenseAboveBodyHole } from "./app-suspense-above-body.js";
 import DefaultGlobalError from "vinext/shims/default-global-error";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
 import { ssrAppRouterInstance } from "./app-ssr-router-instance.js";
 import { createRenderStreamCancellation, isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getNextErrorDigest, parseNextHttpErrorDigest } from "./next-error-digest.js";
-import { isBailoutToCSRError, isDynamicServerError } from "vinext/shims/navigation-errors";
+import { anyAbortSignal } from "../utils/any-abort-signal.js";
+import {
+  BailoutToCSRError,
+  isBailoutToCSRError,
+  isDynamicServerError,
+} from "vinext/shims/navigation-errors";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
+import { isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
+import { isClientSyncIOTracked, runWithClientSyncIOTracking } from "./app-ssr-sync-io.js";
+import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
 // @ts-expect-error — resolved by the vinext Vite plugin in SSR environments.
 import pagesClientAssets from "virtual:vinext-pages-client-assets";
 import { setPagesClientAssets, type PagesClientAssets } from "./pages-client-assets.js";
@@ -126,9 +157,34 @@ type SsrRenderOptions = RenderToReadableStreamOptions & {
 const DEFAULT_REACT_MAX_HEADERS_LENGTH = 6000;
 
 /**
- * plugin-rsc's SSR `createFromReadableStream` spreads these over its own
- * options, whose type leaves out the consumer manifest.
+ * The chunk URLs each client reference's Flight row names (see
+ * `toFlightChunks`): the chunk that registers it, or the host chunk that runs
+ * it, then the chunks it preloads. Empty without chunk data (development).
  */
+const flightRowChunks = new Map<string, readonly string[]>();
+{
+  const referenceChunks = (pagesClientAssets as PagesClientAssets).appClientReferenceChunks;
+  if (referenceChunks) {
+    const moduleChunks = referenceChunks.modules.map((module) => [
+      ...new Set([module.host?.file ?? module.file, ...module.imports]),
+    ]);
+    for (const [id, index] of Object.entries(referenceChunks.references)) {
+      const chunks = moduleChunks[index];
+      if (chunks) flightRowChunks.set(id, chunks);
+    }
+  }
+}
+
+/**
+ * plugin-rsc's SSR `createFromReadableStream` spreads these over its own
+ * options, whose type leaves out the consumer manifest. As the Flight client
+ * resolves a client reference's row, the render preloads the chunks the row
+ * names, as Next.js's SSR does whether the reference renders or not.
+ */
+const ssrServerConsumerManifest = createSsrServerConsumerManifest((id) => {
+  const chunks = flightRowChunks.get(id);
+  if (chunks) preloadFlightRowChunks(chunks);
+});
 const SSR_FLIGHT_OPTIONS: NonNullable<Parameters<typeof createFromReadableStream>[1]> & {
   serverConsumerManifest: typeof ssrServerConsumerManifest;
 } = { serverConsumerManifest: ssrServerConsumerManifest };
@@ -155,7 +211,10 @@ function isStaticPrerenderModule(value: unknown): value is { prerender: StaticPr
   );
 }
 
-async function loadStaticPrerender(): Promise<StaticPrerender> {
+// Memoized: resolved once, not on every static render (cloudflare/vinext#2663).
+const loadStaticPrerender = memoizeModuleLoader(loadStaticPrerenderImpl);
+
+async function loadStaticPrerenderImpl(): Promise<StaticPrerender> {
   // Every react-dom/static build exports prerender() from React 19.3, the
   // minimum vinext supports.
   const staticRenderer: unknown = await import("react-dom/static");
@@ -163,6 +222,36 @@ async function loadStaticPrerender(): Promise<StaticPrerender> {
     return staticRenderer.prerender;
   }
   throw new Error("[vinext] react-dom/static did not expose prerender().");
+}
+
+/**
+ * Next.js's `resumeAndAbort` (app-render.tsx) for a static prerender whose
+ * boundaries only postponed on hanging client input: resumes the render with
+ * an already aborted signal, whose `BailoutToCSRError` reason makes React
+ * leave each postponed boundary to the browser ($RX), and appends that output
+ * to the prelude in place of its closing `</body></html>`, as Next.js's
+ * `continueStaticPrerender` moves the suffix after the chained streams.
+ */
+async function renderPostponedInBrowser(
+  prelude: ReadableStream<Uint8Array>,
+  root: ReactElement,
+  postponed: PostponedState,
+  nonce: string | undefined,
+): Promise<ReadableStream<Uint8Array>> {
+  const controller = new AbortController();
+  controller.abort(new BailoutToCSRError("Render in Browser"));
+  const resumed = await resume(root, JSON.parse(JSON.stringify(postponed)) as PostponedState, {
+    nonce,
+    signal: controller.signal,
+    onError: (error: unknown) => getNextErrorDigest(error) ?? undefined,
+  });
+  const [preludeHtml, resumedHtml] = await Promise.all([
+    new Response(prelude).text(),
+    new Response(resumed).text(),
+  ]);
+  const suffix = "</body></html>";
+  const head = preludeHtml.endsWith(suffix) ? preludeHtml.slice(0, -suffix.length) : preludeHtml;
+  return createUtf8Stream(head + resumedHtml);
 }
 
 function createUtf8Stream(html: string): ReadableStream<Uint8Array> {
@@ -173,6 +262,36 @@ function createUtf8Stream(html: string): ReadableStream<Uint8Array> {
       controller.close();
     },
   });
+}
+
+/** `stream`, after `html`. */
+function prependUtf8(html: string, stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = stream.getReader();
+  let sentHtml = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (!sentHtml) {
+        sentHtml = true;
+        controller.enqueue(new TextEncoder().encode(html));
+        return;
+      }
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+}
+
+/**
+ * `integrity` attribute for a bootstrap chunk URL when `experimental.sri`
+ * recorded a hash for it at build time (production only, as in Next.js).
+ */
+function createIntegrityAttribute(url: string): string {
+  const integrity = pagesClientAssets.integrity?.[url];
+  return integrity ? ` integrity="${escapeHtmlAttr(integrity)}"` : "";
 }
 
 function buildBootstrapModuleScript(
@@ -189,7 +308,7 @@ function buildBootstrapModuleScript(
   return (
     `<script type="module"${createNonceAttribute(nonce)} src="` +
     escapeHtmlAttr(bootstrapModuleUrl) +
-    `"${crossOriginAttribute} id="_R_" async="" fetchPriority="low"></script>`
+    `"${crossOriginAttribute}${createIntegrityAttribute(bootstrapModuleUrl)} id="_R_" async="" fetchPriority="low"></script>`
   );
 }
 
@@ -265,26 +384,30 @@ function getErrorMessage(error: unknown): string {
   return Object.prototype.toString.call(error);
 }
 
-function renderInsertedHtml(insertedElements: readonly unknown[]): string {
-  let insertedHTML = "";
+/**
+ * React's owner stack, which only its development build has, as Next.js's
+ * addErrorContext reads it (dynamic-rendering-validation.ts:794-798). The
+ * production build doesn't export it, so it's checked, as the dev overlay
+ * checks it (client/dev-error-overlay.tsx).
+ */
+function captureReactOwnerStack(): string | null {
+  return typeof captureOwnerStack === "function" ? captureOwnerStack() : null;
+}
 
-  for (const element of insertedElements) {
-    try {
-      insertedHTML += renderToStaticMarkup(
-        createReactElement(Fragment, null, element as ReactNode),
-      );
-    } catch {
-      // Ignore individual callback failures so the rest of the page can render.
-    }
+function renderInsertedHtml(element: unknown): string {
+  try {
+    return renderToStaticMarkup(createReactElement(Fragment, null, element as ReactNode));
+  } catch {
+    // Ignore an individual callback's output if React cannot render it, so the
+    // rest of the page can render.
+    return "";
   }
-
-  return insertedHTML;
 }
 
 function renderFontHtml(
   fontData?: FontData,
   nonce?: string,
-  options: { includeStyles?: boolean } = {},
+  options: { includeStyles?: boolean; inlinedFontHrefs?: string } = {},
 ): string {
   if (!fontData) return "";
 
@@ -304,14 +427,43 @@ function renderFontHtml(
   }
 
   if (includeStyles && fontData.styles && fontData.styles.length > 0) {
-    fontHTML += `<style data-vinext-fonts${nonceAttr}>${fontData.styles.join("\n")}</style>\n`;
+    const fontHrefsAttr = options.inlinedFontHrefs
+      ? ` ${INLINE_FONT_HREFS_ATTRIBUTE}="${escapeHtmlAttr(options.inlinedFontHrefs)}"`
+      : "";
+    fontHTML += `<style data-vinext-fonts${nonceAttr}${fontHrefsAttr}>${fontData.styles.join("\n")}</style>\n`;
   }
 
   return fontHTML;
 }
 
-function hasInlineCssManifest(manifest: Record<string, string> | undefined): boolean {
+function hasInlineCssManifest(
+  manifest: Record<string, string> | undefined,
+): manifest is Record<string, string> {
   return manifest !== undefined && Object.keys(manifest).length > 0;
+}
+
+/**
+ * With `experimental.inlineCss`, Next.js inlines every stylesheet, the
+ * next/font CSS included. The font stylesheets (the extracted
+ * next/font/local rules and the self-hosted Google CSS) are linked from the
+ * head by the font collector, not rendered as React stylesheet resources, so
+ * the Fizz link rewrite never sees them. Swap each one the inline manifest
+ * knows for its CSS, which then joins the font styles merged into the first
+ * inline `<style>`. Links the manifest doesn't know stay links.
+ */
+function inlineFontStylesheets(
+  fontData: FontData | undefined,
+  manifest: Record<string, string> | undefined,
+): FontData | undefined {
+  if (!fontData?.links?.length || !hasInlineCssManifest(manifest)) return fontData;
+  const links: string[] = [];
+  const styles: string[] = [];
+  for (const url of fontData.links) {
+    const css = getInlineCss(manifest, url);
+    if (css === null) links.push(url);
+    else styles.push(css);
+  }
+  return { ...fontData, links, styles: [...styles, ...(fontData.styles ?? [])] };
 }
 
 /**
@@ -340,7 +492,26 @@ function extractBootstrapModuleUrl(bootstrapScriptContent?: string): string | un
 
 function buildModulePreloadHtml(bootstrapModuleUrl?: string, nonce?: string): string {
   if (!bootstrapModuleUrl) return "";
-  return `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(bootstrapModuleUrl)}" crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`;
+  const urls = [bootstrapModuleUrl];
+  // With experimental.sri, the error shell also preloads the chunks the
+  // replaced React render preinitialised, with their hashes: a module's
+  // static imports do not inherit its integrity check, so without these the
+  // browser would fetch them unverified.
+  if (pagesClientAssets.integrity) {
+    urls.push(
+      ...(pagesClientAssets.appBootstrapPreinitModules ?? []),
+      ...(pagesClientAssets.appBootstrapPreloadModules ?? []),
+    );
+    if (pagesClientAssets.appRouteManifestModule) {
+      urls.push(pagesClientAssets.appRouteManifestModule);
+    }
+  }
+  return urls
+    .map(
+      (url) =>
+        `<link rel="modulepreload"${createNonceAttribute(nonce)} href="${escapeHtmlAttr(url)}"${createIntegrityAttribute(url)} crossorigin="${pagesClientAssets.crossOrigin ?? ""}" fetchPriority="low" />\n`,
+    )
+    .join("");
 }
 
 function buildHeadInjectionHtml(
@@ -413,6 +584,16 @@ export async function handleSsr(
     /** Out-parameter: filled with accumulated raw RSC bytes when sideStream is consumed. */
     capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
     pprFallbackShellSignal?: AbortSignal;
+    /**
+     * Whether the fallback shell's payload left holes, so that its document is
+     * a prelude even where React completed its HTML.
+     */
+    isPprFallbackShellPartial?: () => boolean;
+    /**
+     * A stored shell this render resumes: its prelude is sent first, then the
+     * HTML of its holes, the payload and the document's end.
+     */
+    pprShellResume?: AppPagePprShellResume;
     /** Aborts a streaming render whose document is given up. */
     signal?: AbortSignal;
     /**
@@ -519,21 +700,46 @@ export async function handleSsr(
         })
       : null;
     const requiredNavigationContext = requireNavigationContext(navContext);
+    // A resumed shell's holes read the query its head told the browser to.
+    const { searchParams, gate } = resolveSsrSearchParams(
+      requiredNavigationContext.searchParams,
+      options?.pprShellResume?.browserSearch,
+      searchParamsGate?.gate,
+    );
+    // With Cache Components, a client page's searchParams wait on the gate
+    // like useSearchParams(), as Next.js's prerender stores a route whose
+    // only query read is a client page's as static.
+    const clientPageSearchParamsGate =
+      String(process.env.__NEXT_CACHE_COMPONENTS) === "true"
+        ? resolveClientPageSearchParamsGate(gate, options?.isStaticGeneration === true)
+        : undefined;
+    // A fallback shell and force-static never hand a client page the gate.
+    const clientPageSearchParamsHang =
+      clientPageSearchParamsGate &&
+      options?.pprFallbackShellSignal === undefined &&
+      options?.isForceStatic !== true
+        ? createClientPageSearchParamsHang(
+            options?.signal,
+            options?.preloadRoutePattern ?? requiredNavigationContext.pathname,
+          )
+        : null;
     const ssrNavigationContext = {
       ...requiredNavigationContext,
+      searchParams,
       isStaticGeneration: options?.isStaticGeneration,
       isForceStatic: options?.isForceStatic,
-      searchParamsGate: searchParamsGate?.gate,
+      searchParamsGate: gate,
       // A client page reading this marks the render dynamic, like a server
-      // page's searchParams.
-      getClientPageSearchParams: createClientPageSsrSearchParamsSource(
-        requiredNavigationContext.searchParams,
-        {
-          isForceStatic: options?.isForceStatic,
-          isPprFallbackShell: options?.pprFallbackShellSignal !== undefined,
-        },
-      ),
+      // page's searchParams. With Cache Components, awaiting it waits on the
+      // gate, and hangs once a static render settles.
+      getClientPageSearchParams: createClientPageSsrSearchParamsSource(searchParams, {
+        isForceStatic: options?.isForceStatic,
+        isPprFallbackShell: options?.pprFallbackShellSignal !== undefined,
+        searchParamsGate: clientPageSearchParamsGate,
+        onSearchParamsHang: clientPageSearchParamsHang?.onHang,
+      }),
     };
+    const renderSignal = clientPageSearchParamsHang?.signal ?? options?.signal;
 
     // A render waits for its route's client references, so a cold render
     // shows the same document as a warm one, except for those whose modules
@@ -551,6 +757,13 @@ export async function handleSsr(
       options?.scriptNonce,
       assetCrossOrigin,
     );
+    // Read the Flight stream from here on, before the wait below. The Flight
+    // server writes rows only while its stream is read, and writes a flush's
+    // import rows ahead of its model rows. Read only after a cold render's
+    // wait, it got every row completed meanwhile in one flush, a page's
+    // client reference rows ahead of the root row, and the document embedded
+    // them in another order than a warm render's.
+    const flightStream = readFlightAhead(rscStream);
     await clientReferencePreloader.preload(
       routeReferences?.references,
       streamedReferences?.streamed,
@@ -562,6 +775,7 @@ export async function handleSsr(
 
     const cleanup = (): void => {
       stopWatchingDynamic?.();
+      clientPageSearchParamsHang?.dispose();
       setNavigationContext(null);
       clearServerInsertedHTML();
     };
@@ -576,7 +790,7 @@ export async function handleSsr(
         let rscEmbed;
 
         if (options?.sideStream) {
-          ssrStream = rscStream;
+          ssrStream = flightStream;
           rscEmbed = createRscEmbedTransform(options.sideStream, {
             mirrorNextFlight: options?.mirrorNextFlight,
             scriptNonce: options?.scriptNonce,
@@ -586,7 +800,7 @@ export async function handleSsr(
             options.capturedRscDataRef.value = rscEmbed.getRawBuffer();
           }
         } else {
-          const [s1, s2] = rscStream.tee();
+          const [s1, s2] = flightStream.tee();
           ssrStream = s1;
           rscEmbed = createRscEmbedTransform(s2, {
             mirrorNextFlight: options?.mirrorNextFlight,
@@ -598,20 +812,36 @@ export async function handleSsr(
         if (searchParamsGate) {
           ssrStream = searchParamsGate.settleWhenConsumed(ssrStream);
         }
+        if (clientPageSearchParamsHang) {
+          ssrStream = clientPageSearchParamsHang.trackFlightConsumed(ssrStream);
+        }
 
         let flightRoot: PromiseLike<AppWireElements> | null = null;
+        // The inline CSS manifest is set before any request (see below).
+        const renderStylesheetsForElement = (elementId: string): ReactNode =>
+          renderElementStylesheets(streamedReferences, elementId, globalThis.__VINEXT_INLINE_CSS__);
 
         function VinextFlightRoot(): ReactNode {
+          // Before the payload's client references link any stylesheet, so the
+          // layouts' link ahead of them (see STYLESHEET_PRECEDENCE_ANCHOR).
+          preinit(STYLESHEET_PRECEDENCE_ANCHOR.href, {
+            as: "style",
+            precedence: STYLESHEET_PRECEDENCE_ANCHOR.precedence,
+          });
           // Browsers fetch module scripts at high priority, ahead of the
           // document's own content. Next.js loads these chunks with classic
           // async scripts, which they fetch at low priority, and React
           // already preloads the bootstrap module at low priority.
           for (const moduleUrl of pagesClientAssets.appBootstrapPreinitModules ?? []) {
             // React forwards fetchPriority; its types leave it out.
+            // `integrity` is the experimental.sri hash recorded at build
+            // time, or undefined when the option is off (Next.js's
+            // required-scripts.tsx preinits its root main files the same way).
             preinitModule(moduleUrl, {
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: pagesClientAssets.integrity?.[moduleUrl],
               nonce: options?.scriptNonce,
             } as PreinitModuleOptions);
           }
@@ -623,6 +853,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: pagesClientAssets.integrity?.[moduleUrl],
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -636,6 +867,7 @@ export async function handleSsr(
               as: "script",
               crossOrigin: assetCrossOrigin,
               fetchPriority: "low",
+              integrity: pagesClientAssets.integrity?.[pagesClientAssets.appRouteManifestModule],
               nonce: options?.scriptNonce,
             } as PreloadModuleOptions);
           }
@@ -650,6 +882,7 @@ export async function handleSsr(
           }
           const wireElements = use(flightRoot);
           const elements = AppElementsWire.decode(wireElements);
+          setPayloadElements(streamedReferences, Object.keys(elements));
           const metadata = AppElementsWire.readMetadata(elements);
           const bfcacheMaps = createInitialBfcacheMaps({
             elements,
@@ -664,7 +897,11 @@ export async function handleSsr(
           const identityMapTree = createReactElement(
             BfcacheIdentityMapContext.Provider,
             { value: bfcacheMaps.identities },
-            routeTree,
+            createReactElement(
+              ElementStylesheetsContext.Provider,
+              { value: renderStylesheetsForElement },
+              routeTree,
+            ),
           );
           // During SSR we only provide the id *map*, seeded entirely with the
           // INITIAL_BFCACHE_ID sentinel. BfcacheSlotBoundary may still publish a
@@ -706,10 +943,16 @@ export async function handleSsr(
         // hoisted stylesheets/modulepreloads). See
         // packages/vinext/src/shims/script.tsx for the capture side.
         const beforeInteractiveInlineScripts: BeforeInteractiveInlineScript[] = [];
+        // Set once the shell's head snapshot is taken (see
+        // getBeforeInteractiveHeadHTML). A Script registering after that can't
+        // be hoisted, so the shim renders its queue record in place instead.
+        let beforeInteractiveHeadSent = false;
         const registerBeforeInteractiveInlineScript = (
           script: BeforeInteractiveInlineScript,
-        ): void => {
+        ): BeforeInteractiveRegistration => {
+          if (beforeInteractiveHeadSent) return "app-runtime";
           beforeInteractiveInlineScripts.push(script);
+          return "hoisted";
         };
         const treeWithBeforeInteractive = createReactElement(
           BeforeInteractiveContext.Provider,
@@ -785,47 +1028,64 @@ export async function handleSsr(
           //    `<script type="module" src=…>` tag, so nonce-based CSP
           //    (`script-src 'nonce-…' 'strict-dynamic'`) keeps working.
           bootstrapModules: bootstrapModuleUrl
-            ? [{ src: bootstrapModuleUrl, crossOrigin: assetCrossOrigin }]
+            ? [
+                {
+                  src: bootstrapModuleUrl,
+                  crossOrigin: assetCrossOrigin,
+                  integrity: pagesClientAssets.integrity?.[bootstrapModuleUrl],
+                },
+              ]
             : undefined,
           formState: options?.formState ?? null,
           nonce: options?.scriptNonce,
           onHeaders: captureHeaders
             ? (headers: Headers) => {
-                const link = headers.get("Link");
+                const link = removeStylesheetPrecedenceAnchorLink(
+                  headers.get("Link") ?? "",
+                  maxHeadersLength,
+                );
                 if (link) {
                   reactLinkHeader = link;
                 }
               }
             : undefined,
-          maxHeadersLength: captureHeaders ? maxHeadersLength : undefined,
-          signal: options?.signal,
-          onError(error: unknown) {
-            if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
-              return undefined;
-            }
-            if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
-              return undefined;
-            }
-
-            errorMetaRenderer.capture(error);
-
-            const instrumentationDigest = options?.onSsrError?.(error);
-            if (typeof instrumentationDigest === "string") {
-              return instrumentationDigest;
-            }
-
-            const existingDigest = getNextErrorDigest(error);
-            if (existingDigest !== null) return existingDigest;
-
-            if (process.env.NODE_ENV === "production" && error) {
-              const message = getErrorMessage(error);
-              const stack = error instanceof Error ? (error.stack ?? "") : "";
-              return ssrErrorDigest(message + stack);
-            }
-
-            return undefined;
-          },
+          // Room for the anchor's preload, which onHeaders drops, so the real
+          // preloads keep all of `maxHeadersLength`.
+          maxHeadersLength: captureHeaders
+            ? maxHeadersLength + STYLESHEET_PRECEDENCE_ANCHOR_LINK_LENGTH
+            : undefined,
+          signal: renderSignal,
+          onError: handleRenderError,
         };
+        function handleRenderError(renderError: unknown): string | undefined {
+          const error = clientPageSearchParamsHang?.reportedError(renderError) ?? renderError;
+          if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
+            return undefined;
+          }
+          if (isAppRenderAbortError(error) || htmlCancellation.isReason(error)) {
+            return undefined;
+          }
+          // Sync IO's abort of a prerender is the render's own, not a failure.
+          if (isPrerenderInterruptedError(error)) return undefined;
+
+          errorMetaRenderer.capture(error);
+
+          const instrumentationDigest = options?.onSsrError?.(error);
+          if (typeof instrumentationDigest === "string") {
+            return instrumentationDigest;
+          }
+
+          const existingDigest = getNextErrorDigest(error);
+          if (existingDigest !== null) return existingDigest;
+
+          if (process.env.NODE_ENV === "production" && error) {
+            const message = getErrorMessage(error);
+            const stack = error instanceof Error ? (error.stack ?? "") : "";
+            return ssrErrorDigest(message + stack);
+          }
+
+          return undefined;
+        }
 
         let htmlStream: ReadableStream<Uint8Array>;
         let renderComplete = Promise.resolve();
@@ -908,6 +1168,17 @@ export async function handleSsr(
           caughtBoundaries = boundaries;
           return withCaughtNotFoundBoundaries(boundaries, ssrRoot);
         };
+        // React's postponed state for a fallback shell's prelude.
+        let pprPostponed: PostponedState | null = null;
+        // Whether a hole the shell's prerender left sits below a Suspense
+        // above the body, Next.js's `hasSuspenseAboveBody`.
+        let pprSuspenseAboveBody = false;
+        // Each hole the shell's abort left, which dev's shell validation reads
+        // (server/app-page-dev-shell-validation.ts), and the error of a
+        // Client Component's sync IO that aborted it.
+        let pprHoles: NonNullable<AppPprShellPrelude["holes"]> = [];
+        let pprSyncIOError: Error | undefined;
+        const pprShellResume = options?.pprShellResume;
         // A caught document that can't render answers by how it failed. A
         // notFound(), forbidden() or unauthorized() outside the caught
         // boundaries leaves the shell's own error to its fallback document,
@@ -969,11 +1240,51 @@ export async function handleSsr(
             root: ReactElement,
           ): Promise<ReadableStream<Uint8Array>> => {
             const htmlAbortController = new AbortController();
-            const pendingHtml = runWithStreamedClientReferences(streamedReferences, () =>
-              prerender(root, {
-                ...renderOptions,
-                signal: htmlAbortController.signal,
-              }),
+            pprSuspenseAboveBody = false;
+            pprHoles = [];
+            pprSyncIOError = undefined;
+            // Like Next.js's client prerender, sync IO in a Client Component
+            // aborts the shell, leaving its boundary to the browser.
+            const recordSyncIO = (error: Error) => {
+              pprSyncIOError ??= error;
+            };
+            const pendingHtml = runWithClientSyncIOTracking(
+              htmlAbortController,
+              undefined,
+              () =>
+                runWithStreamedClientReferences(streamedReferences, () =>
+                  prerender(root, {
+                    ...renderOptions,
+                    signal: htmlAbortController.signal,
+                    // Like Next.js's final HTML prerender (app-render.tsx:9990-10014),
+                    // each hole the abort leaves is read for a Suspense above the
+                    // body, which lets the route's static shell be empty
+                    // (dynamic-rendering-validation.ts:869).
+                    onError: (
+                      renderError: unknown,
+                      errorInfo?: { componentStack?: string | null },
+                    ) => {
+                      if (
+                        (htmlAbortController.signal.aborted ||
+                          isPprFallbackShellAbortError(renderError)) &&
+                        typeof errorInfo?.componentStack === "string"
+                      ) {
+                        if (isSuspenseAboveBodyHole(errorInfo.componentStack)) {
+                          pprSuspenseAboveBody = true;
+                        }
+                        // Dev's shell validation reads each hole, and reports it
+                        // with its owner stack where React has one, as Next.js's
+                        // addErrorContext (dynamic-rendering-validation.ts:790-809).
+                        pprHoles.push({
+                          componentStack: errorInfo.componentStack,
+                          ownerStack: captureReactOwnerStack(),
+                        });
+                      }
+                      return handleRenderError(renderError);
+                    },
+                  }),
+                ),
+              recordSyncIO,
             );
             // Known limitation: unlike Next.js, nothing waits for modules that
             // are still loading. A next/dynamic() without `loading` whose import
@@ -981,7 +1292,9 @@ export async function handleSsr(
             // suspends to the nearest one; with no loading.js above it, the
             // shell is empty.
             setTimeout(() => htmlAbortController.abort(), 0);
-            return (await pendingHtml).prelude;
+            const result = await pendingHtml;
+            pprPostponed = result.postponed;
+            return result.prelude;
           };
           try {
             htmlStream = await prerenderFallbackShell(ssrRoot);
@@ -1003,23 +1316,115 @@ export async function handleSsr(
               break;
             }
           }
+        } else if (pprShellResume) {
+          // Like Next.js, only the shell's holes render: React replays the
+          // tree to them from the shell's postponed state. A shell whose
+          // holes are all in its payload has no HTML left to render.
+          if (pprShellResume.postponed === null) {
+            htmlStream = createUtf8Stream("");
+          } else {
+            const resumedHtmlStream = await runWithStreamedClientReferences(
+              streamedReferences,
+              () =>
+                resume(ssrRoot, pprShellResume.postponed as PostponedState, {
+                  nonce: options?.scriptNonce,
+                  onError: handleRenderError,
+                  signal: renderSignal,
+                }),
+            );
+            renderComplete = resumedHtmlStream.allReady;
+            if (options?.waitForAllReady === true) await resumedHtmlStream.allReady;
+            htmlStream = resumedHtmlStream;
+          }
         } else {
           let streamingHtmlStream: Awaited<ReturnType<typeof renderToReadableStream>> | undefined;
           try {
-            streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
-              renderToReadableStream(ssrRoot, {
-                ...renderOptions,
-              }),
-            );
-            renderComplete = streamingHtmlStream.allReady;
-
-            if (options?.waitForAllReady === true) {
-              await streamingHtmlStream.allReady;
+            // A Cache Components prerender's document is Next.js's final
+            // client prerender (app-render.tsx, `prerender-client`): React's
+            // static `prerender`, which sync IO in a Client Component halts
+            // (io-utils.tsx:40-56 → abortOnSynchronousPlatformIOAccess). A
+            // halt keeps the prelude and postpones the boundaries still
+            // rendering instead of rendering them in the browser.
+            const clientSyncIOController =
+              options?.isStaticGeneration === true &&
+              options.waitForAllReady === true &&
+              isClientSyncIOTracked()
+                ? new AbortController()
+                : null;
+            if (clientSyncIOController) {
+              const prerender = await loadStaticPrerender();
+              // Input a Client Component waits on that never settles
+              // (`use(io())`) ends the render on the next task, as Next.js
+              // aborts its final client prerender after the task it started
+              // in (app-render.tsx, `runInSequentialTasks`). Without it, the
+              // render, and the build, would wait forever.
+              const hangingInputController = new AbortController();
+              let hangingInputTimer: ReturnType<typeof setTimeout> | undefined;
+              const onHangingInput = (): void => {
+                hangingInputTimer ??= setTimeout(() => hangingInputController.abort(), 0);
+              };
+              const prerenderSignal = renderSignal
+                ? anyAbortSignal(renderSignal, hangingInputController.signal)
+                : hangingInputController.signal;
+              let result: Awaited<ReturnType<StaticPrerender>>;
+              try {
+                result = await runWithClientSyncIOTracking(
+                  clientSyncIOController,
+                  prerenderSignal,
+                  (signal) =>
+                    runWithStreamedClientReferences(streamedReferences, () =>
+                      prerender(ssrRoot, { ...renderOptions, signal }),
+                    ),
+                  undefined,
+                  onHangingInput,
+                );
+              } finally {
+                clearTimeout(hangingInputTimer);
+              }
+              if (
+                !clientSyncIOController.signal.aborted &&
+                renderSignal?.aborted !== true &&
+                hangingInputController.signal.aborted &&
+                result.postponed !== null
+              ) {
+                // Only hanging client input postponed boundaries: the page is
+                // still static. Like Next.js ("We postponed but nothing dynamic
+                // was used", app-render.tsx), resume the render already aborted,
+                // so each postponed boundary renders in the browser, and store
+                // the prelude followed by the resume's output.
+                htmlStream = await renderPostponedInBrowser(
+                  result.prelude,
+                  ssrRoot,
+                  result.postponed,
+                  options?.scriptNonce,
+                );
+              } else {
+                // Postponed boundaries make the document a prelude, which only
+                // the shell render stores with its postponed state: the page is
+                // dynamic here, as a request API read in SSR makes it, and the
+                // lifecycle prerenders its shell instead.
+                if (clientSyncIOController.signal.aborted || result.postponed !== null) {
+                  markDynamicUsage();
+                }
+                htmlStream = result.prelude;
+              }
             } else {
-              shouldDelayInitialHtmlPull = true;
-            }
+              streamingHtmlStream = await runWithStreamedClientReferences(streamedReferences, () =>
+                renderToReadableStream(ssrRoot, {
+                  ...renderOptions,
+                  signal: renderSignal,
+                }),
+              );
+              renderComplete = streamingHtmlStream.allReady;
 
-            htmlStream = streamingHtmlStream;
+              if (options?.waitForAllReady === true) {
+                await streamingHtmlStream.allReady;
+              } else {
+                shouldDelayInitialHtmlPull = true;
+              }
+
+              htmlStream = streamingHtmlStream;
+            }
           } catch (error) {
             void streamingHtmlStream?.cancel().catch(() => {});
             let caughtRoot = prepareCaughtNotFoundRoot(error);
@@ -1082,14 +1487,19 @@ export async function handleSsr(
         // (prod-server.ts) or via build-time bundle injection (index.ts). Left
         // undefined in dev, which naturally disables inline CSS there.
         const inlineCssManifest = globalThis.__VINEXT_INLINE_CSS__;
-        const fontStyles = fontData?.styles ?? [];
+        const pageFontData = inlineFontStylesheets(fontData, inlineCssManifest);
+        const fontStyles = pageFontData?.styles ?? [];
         const mergeFontStylesIntoInlineCss =
           fontStyles.length > 0 && hasInlineCssManifest(inlineCssManifest);
         const inlineCssFontStyles = mergeFontStylesIntoInlineCss ? fontStyles.join("\n") : "";
-        const inlineCssFontStyleFallbackHTML = mergeFontStylesIntoInlineCss
-          ? renderFontHtml({ styles: fontStyles }, options?.scriptNonce)
+        // The font stylesheets whose CSS the inline styles now hold.
+        const inlinedFontHrefs = mergeFontStylesIntoInlineCss
+          ? (fontData?.links ?? []).filter((url) => !pageFontData?.links?.includes(url)).join(" ")
           : "";
-        const fontHTML = renderFontHtml(fontData, options?.scriptNonce, {
+        const inlineCssFontStyleFallbackHTML = mergeFontStylesIntoInlineCss
+          ? renderFontHtml({ styles: fontStyles }, options?.scriptNonce, { inlinedFontHrefs })
+          : "";
+        const fontHTML = renderFontHtml(pageFontData, options?.scriptNonce, {
           includeStyles: !mergeFontStylesIntoInlineCss,
         });
         // Trace meta tags only need to land in the document head once.
@@ -1106,7 +1516,13 @@ export async function handleSsr(
           }
           return traceMetaHTML;
         };
-        let didInjectHeadHTML = false;
+        // A fallback shell whose payload or HTML left holes is a prelude. It
+        // keeps no payload and no end, which a request resuming it sends.
+        const isPprShellPrelude =
+          pprFallbackShellSignal !== undefined &&
+          (pprPostponed !== null || options?.isPprFallbackShellPartial?.() === true);
+        // A resumed shell's prelude already holds the head.
+        let didInjectHeadHTML = pprShellResume !== undefined;
         let headHidQuery = false;
         let didSendRenderedSearch = false;
         // A render that turns dynamic after the head hid its query won't be
@@ -1121,8 +1537,32 @@ export async function handleSsr(
             options?.scriptNonce,
           );
         };
+        // Next.js prerenders the document as one prelude, so each
+        // useServerInsertedHTML callback is polled once into the stored HTML
+        // (app-render.tsx prerenderToStream → continueStaticPrerender). This
+        // stream flushes the prerender several times, and a callback that
+        // returns the same style on every poll would land in the stored
+        // document once per flush (cloudflare/vinext#4741). During static
+        // generation, keep polling every callback but drop output identical to
+        // what the same callback already emitted. Request-time renders keep
+        // Next.js's per-flush polling.
+        const prerenderedInsertions =
+          options?.isStaticGeneration === true ? new WeakMap<() => unknown, string>() : undefined;
+        const getServerInsertedMarkup = (): string => {
+          if (!prerenderedInsertions) {
+            return renderServerInsertedHTML().map(renderInsertedHtml).join("");
+          }
+          let insertedHTML = "";
+          for (const { element, callback } of renderServerInsertedHTMLEntries()) {
+            const html = renderInsertedHtml(element);
+            if (!html || prerenderedInsertions.get(callback) === html) continue;
+            prerenderedInsertions.set(callback, html);
+            insertedHTML += html;
+          }
+          return insertedHTML;
+        };
         const getInsertedHTML = (): string => {
-          const insertedHTML = renderInsertedHtml(renderServerInsertedHTML());
+          const insertedHTML = getServerInsertedMarkup();
           const errorMetaHTML = errorMetaRenderer.flush();
           const initialDevServerErrorHTML = createInitialDevServerErrorScript(
             options?.initialDevServerError ?? ssrOnlyShellError,
@@ -1178,30 +1618,44 @@ export async function handleSsr(
         // populated. We deliberately return a snapshot — `flushBuffered` will
         // not re-invoke us. A beforeInteractive Script that renders after this
         // snapshot (for example inside a Suspense boundary that resolves
-        // later) still registers and returns null, so it is never emitted. A render that
-        // waits for `allReady` first registers every such Script before this
-        // runs. Next.js renders a late Script's queue push in place, but its
-        // bootstrap has usually drained the queue by then, so it doesn't run
-        // there either; Next.js documents these scripts for the root layout.
-        const getBeforeInteractiveHeadHTML = (): string =>
-          renderBeforeInteractiveInlineScripts(beforeInteractiveInlineScripts);
+        // later) is told so by the registrar and renders Next.js's
+        // `(self.__next_s=...).push(...)` record in place, which the App
+        // Router bootstrap loads in order, before hydrating when the record
+        // arrived first (server/app-before-interactive-runtime.ts, like
+        // Next.js's client/app-bootstrap.ts). A render that waits for
+        // `allReady` first registers every such Script before this runs. A
+        // resume, whose prelude already sent the head, calls this before each
+        // batch for the scripts its holes registered since, so it keeps
+        // hoisting them.
+        const getBeforeInteractiveHeadHTML = (): string => {
+          if (pprShellResume) {
+            return renderBeforeInteractiveInlineScripts(beforeInteractiveInlineScripts.splice(0));
+          }
+          beforeInteractiveHeadSent = true;
+          return renderBeforeInteractiveInlineScripts(beforeInteractiveInlineScripts);
+        };
 
         if (shouldDelayInitialHtmlPull) {
           await waitAtLeastOneReactRenderTask();
         }
 
-        const finalStream = deferUntilStreamConsumed(
-          htmlStream.pipeThrough(
-            createTickBufferedTransform(
-              rscEmbed,
-              getInsertedHTML,
-              getBeforeInteractiveHeadHTML,
-              inlineCssManifest,
-              inlineCssFontStyles,
-              inlineCssFontStyleFallbackHTML,
-              options?.scriptNonce,
-            ),
+        const transformedStream = htmlStream.pipeThrough(
+          createTickBufferedTransform(
+            rscEmbed,
+            getInsertedHTML,
+            getBeforeInteractiveHeadHTML,
+            inlineCssManifest,
+            inlineCssFontStyles,
+            inlineCssFontStyleFallbackHTML,
+            options?.scriptNonce,
+            isPprShellPrelude ? "prelude" : pprShellResume ? "resume" : "document",
+            inlinedFontHrefs,
           ),
+        );
+        const finalStream = deferUntilStreamConsumed(
+          pprShellResume
+            ? prependUtf8(pprShellResume.prelude, transformedStream)
+            : transformedStream,
           cleanup,
           undefined,
           htmlCancellation.record,
@@ -1222,6 +1676,16 @@ export async function handleSsr(
           capturedRscData: options?.capturedRscDataRef?.value ?? null,
           shellErrorRecovered,
           ...(caughtShellError === undefined ? {} : { caughtShellError }),
+          ...(isPprShellPrelude
+            ? {
+                pprShellPrelude: {
+                  postponed: pprPostponed,
+                  ...(pprSuspenseAboveBody ? { suspenseAboveBody: true } : {}),
+                  ...(pprHoles.length > 0 ? { holes: pprHoles } : {}),
+                  ...(pprSyncIOError ? { syncIOError: pprSyncIOError } : {}),
+                },
+              }
+            : {}),
           linkHeader: reactLinkHeader,
         };
       } catch (error) {
@@ -1230,6 +1694,28 @@ export async function handleSsr(
       }
     });
   }) as Promise<AppSsrRenderResult>;
+}
+
+type RscEntryModule = {
+  default(request: Request): Promise<Response | string | null | undefined>;
+};
+
+const loadRscModuleInProduction = memoizeModuleLoader(() =>
+  import.meta.viteRsc.loadModule<RscEntryModule>("rsc", "index"),
+);
+
+function loadRscModule(): Promise<RscEntryModule> {
+  // In dev the module runner must re-import, so HMR invalidations of the RSC
+  // entry (which bundles user code) are picked up. In a build the module never
+  // changes, so it's loaded once instead of on every request, each of which
+  // re-runs module resolution (a synchronous hooks-thread round trip with ESM
+  // loader hooks registered). Gated on Vite's build mode rather than NODE_ENV,
+  // which a project may define as "production" under vite dev.
+  // cloudflare/vinext#2663 (@jlucaso1).
+  if (!import.meta.env.PROD) {
+    return import.meta.viteRsc.loadModule<RscEntryModule>("rsc", "index");
+  }
+  return loadRscModuleInProduction();
 }
 
 export default {
@@ -1247,9 +1733,7 @@ export default {
       return notFoundResponse();
     }
 
-    const rscModule = await import.meta.viteRsc.loadModule<{
-      default(request: Request): Promise<Response | string | null | undefined>;
-    }>("rsc", "index");
+    const rscModule = await loadRscModule();
     const result = await rscModule.default(request);
 
     if (result instanceof Response) {

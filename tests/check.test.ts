@@ -52,11 +52,11 @@ describe("scanImports", () => {
   });
 
   it("detects partial imports", () => {
-    writeFile("app/page.tsx", `import { useOffline } from "next/offline";`);
+    writeFile("app/page.tsx", `import getConfig from "next/config";`);
 
     const items = scanImports(tmpDir);
     expect(items).toHaveLength(1);
-    expect(items[0].name).toBe("next/offline");
+    expect(items[0].name).toBe("next/config");
     expect(items[0].status).toBe("partial");
   });
 
@@ -228,7 +228,7 @@ describe("scanImports", () => {
       "app/page.tsx",
       `
       import Link from "next/link";
-      import { useOffline } from "next/offline";
+      import getConfig from "next/config";
       import { useAmp } from "next/amp";
     `,
     );
@@ -378,10 +378,7 @@ describe("analyzeConfig", () => {
     const items = analyzeConfig(tmpDir);
     expect(items.find((i) => i.name === "basePath")?.status).toBe("supported");
     expect(items.find((i) => i.name === "trailingSlash")?.status).toBe("supported");
-    // reactStrictMode is enforced for the Pages Router (client root wrapped in
-    // `<React.StrictMode>` when `true`) but the App Router is not yet wrapped,
-    // so the status is `partial`. See `packages/vinext/src/check.ts`.
-    expect(items.find((i) => i.name === "reactStrictMode")?.status).toBe("partial");
+    expect(items.find((i) => i.name === "reactStrictMode")?.status).toBe("supported");
   });
 
   it("detects partially supported webpack config", () => {
@@ -619,6 +616,22 @@ describe("analyzeConfig", () => {
 
     const items = analyzeConfig(tmpDir);
     expect(items.find((i) => i.name === "experimental.cachedNavigations")?.status).toBe("partial");
+  });
+
+  it("detects experimental.sri as supported", () => {
+    writeFile(
+      "next.config.mjs",
+      `export default {
+        experimental: {
+          sri: { algorithm: "sha256" },
+        },
+      };`,
+    );
+
+    const items = analyzeConfig(tmpDir);
+    const item = items.find((i) => i.name === "experimental.sri");
+    expect(item?.status).toBe("supported");
+    expect(item?.detail).toContain("integrity");
   });
 
   it("detects experimental.swcEnvOptions as unsupported", () => {
@@ -932,14 +945,14 @@ describe("analyzeConfig", () => {
         reactCompiler: true,
         modularizeImports: {},
         typedRoutes: true,
-        compiler: { relay: { src: "./" }, styledComponents: true, emotion: true },
+        compiler: { relay: { src: "./" }, styledComponents: true },
         experimental: { dynamicIO: true, reactCompiler: true },
       };`,
     );
 
     const items = analyzeConfig(tmpDir);
     const status = (name: string) => items.find((i) => i.name === name)?.status;
-    expect(status("cacheHandler")).toBe("unsupported");
+    expect(status("cacheHandler")).toBe("supported");
     expect(status("cacheHandlers")).toBe("unsupported");
     expect(status("compiler.relay")).toBe("unsupported");
     expect(status("experimental.dynamicIO")).toBe("unsupported");
@@ -947,9 +960,8 @@ describe("analyzeConfig", () => {
     expect(status("reactCompiler")).toBe("partial");
     expect(status("experimental.reactCompiler")).toBe("partial");
     expect(status("modularizeImports")).toBe("partial");
-    expect(status("typedRoutes")).toBe("partial");
+    expect(status("typedRoutes")).toBe("supported");
     expect(status("compiler.styledComponents")).toBe("partial");
-    expect(status("compiler.emotion")).toBe("partial");
     // A parent object without its own entry is not reported.
     expect(status("compiler")).toBeUndefined();
   });
@@ -970,9 +982,10 @@ describe("analyzeConfig", () => {
         reactMaxHeadersLength: 1000,
         turbopack: { resolveAlias: {} },
         instrumentationClientInject: ["./lib/rum.ts"],
-        compiler: { removeConsole: true, define: {} },
+        compiler: { removeConsole: true, define: {}, emotion: true },
         experimental: {
           cacheLife: {},
+          emotion: true,
           optimizePackageImports: ["my-lib"],
           staleTimes: { dynamic: 30 },
           turbo: { resolveAlias: {} },
@@ -990,6 +1003,8 @@ describe("analyzeConfig", () => {
     expect(status("generateBuildId")).toBe("supported");
     expect(status("deploymentId")).toBe("supported");
     expect(status("compiler.removeConsole")).toBe("supported");
+    expect(status("compiler.emotion")).toBe("supported");
+    expect(status("experimental.emotion")).toBe("supported");
     expect(status("cacheMaxMemorySize")).toBe("supported");
     expect(status("cacheLife")).toBe("supported");
     expect(status("experimental.cacheLife")).toBe("supported");
@@ -1007,13 +1022,13 @@ describe("analyzeConfig", () => {
       "next.config.mjs",
       `export default {
         basePath: "/app",
-        cacheHandler: "./cache-handler.js",
+        cacheHandlers: { default: "./handler.js" },
         images: { domains: [] },
       };`,
     );
 
     const items = analyzeConfig(tmpDir);
-    expect(items[0].status).toBe("unsupported"); // cacheHandler
+    expect(items[0].status).toBe("unsupported"); // cacheHandlers
     expect(items[items.length - 1].status).toBe("supported"); // basePath
   });
 });
@@ -1036,6 +1051,38 @@ describe("checkLibraries", () => {
 
     const items = checkLibraries(tmpDir);
     expect(items).toHaveLength(0);
+  });
+
+  it("flags an installed React below the supported minimum", () => {
+    writeFile("package.json", JSON.stringify({ dependencies: { react: "19.1.5" } }));
+    writeFile(
+      "node_modules/react/package.json",
+      JSON.stringify({ name: "react", version: "19.1.5", main: "index.js" }),
+    );
+    writeFile("node_modules/react/index.js", "module.exports = {};");
+    writeFile(
+      "node_modules/react-dom/package.json",
+      JSON.stringify({ name: "react-dom", version: "19.1.5", main: "index.js" }),
+    );
+    writeFile("node_modules/react-dom/index.js", "module.exports = {};");
+
+    const items = checkLibraries(tmpDir);
+    const react = items.find((i) => i.name === "react");
+    expect(react?.status).toBe("unsupported");
+    expect(react?.detail).toContain("react 19.1.5");
+    expect(react?.detail).toContain("react-dom 19.1.5");
+    expect(react?.detail).toContain("19.3.1");
+  });
+
+  it("does not flag an installed React at the supported minimum", () => {
+    writeFile("package.json", JSON.stringify({ dependencies: { react: "19.3.1" } }));
+    writeFile(
+      "node_modules/react/package.json",
+      JSON.stringify({ name: "react", version: "19.3.1", main: "index.js" }),
+    );
+    writeFile("node_modules/react/index.js", "module.exports = {};");
+
+    expect(checkLibraries(tmpDir).find((i) => i.name === "react")).toBeUndefined();
   });
 
   it("detects supported libraries", () => {
@@ -1076,6 +1123,8 @@ describe("checkLibraries", () => {
     expect(items).toHaveLength(1);
     expect(items[0].status).toBe("supported");
     expect(items[0].detail).toContain("clerkMiddleware");
+    // cloudflare/vinext#4221: dev needs the plugin-rsc require() lowering.
+    expect(items[0].detail).toContain("vitejs/vite-plugin-react#1591");
   });
 
   it("reports next-intl as supported and names the experimental option that doesn't work", () => {
@@ -1654,8 +1703,8 @@ describe("checkConventions", () => {
     const items = checkConventions(tmpDir);
     const vt = items.find((i) => i.name.includes("ViewTransition"));
     expect(vt).toBeDefined();
-    expect(vt?.status).toBe("partial");
-    expect(vt?.detail).toContain("passthrough fallback");
+    expect(vt?.status).toBe("supported");
+    expect(vt?.detail).toContain("React 19.3");
     expect(vt?.files).toHaveLength(1);
   });
 
@@ -2139,12 +2188,12 @@ describe("runCheck", () => {
   });
 
   it("calculates score correctly — partial items count 50%", () => {
-    // 1 supported import (next/link) + 1 partial import (next/offline) + no-config (supported) + 2 conventions (App Router + 1 page)
+    // 1 supported import (next/link) + 1 partial import (next/config) + no-config (supported) + 2 conventions (App Router + 1 page)
     writeFile(
       "app/page.tsx",
       `
       import Link from "next/link";
-      import { useOffline } from "next/offline";
+      import getConfig from "next/config";
     `,
     );
 
@@ -2219,7 +2268,7 @@ describe("formatReport", () => {
       "app/page.tsx",
       `
       import Link from "next/link";
-      import { useOffline } from "next/offline";
+      import getConfig from "next/config";
     `,
     );
     writeFile(
@@ -2260,8 +2309,9 @@ describe("formatReport", () => {
     expect(report).toContain("app/page.tsx");
   });
 
+  // ViewTransition is fully supported now, so a partial import stands in.
   it("lists affected files under partial items", () => {
-    writeFile("components/Fade.tsx", `import { ViewTransition } from "react";`);
+    writeFile("components/Status.tsx", `import getConfig from "next/config";`);
     writeFile("app/page.tsx", `export default function Home() { return <div/>; }`);
     writeFile("package.json", JSON.stringify({ type: "module", dependencies: {} }));
 
@@ -2269,19 +2319,19 @@ describe("formatReport", () => {
     const report = formatReport(result);
 
     expect(report).toContain("Partial support");
-    expect(report).toContain("ViewTransition");
-    expect(report).toContain("components/Fade.tsx");
+    expect(report).toContain("next/config");
+    expect(report).toContain("components/Status.tsx");
   });
 
   it("shows partial support section when there are partial items", () => {
-    writeFile("app/page.tsx", `import { useOffline } from "next/offline";`);
+    writeFile("app/page.tsx", `import getConfig from "next/config";`);
     writeFile("package.json", JSON.stringify({ type: "module", dependencies: {} }));
 
     const result = runCheck(tmpDir);
     const report = formatReport(result);
 
     expect(report).toContain("Partial support");
-    expect(report).toContain("next/offline");
+    expect(report).toContain("next/config");
   });
 
   it("does not show issues section when everything is supported", () => {

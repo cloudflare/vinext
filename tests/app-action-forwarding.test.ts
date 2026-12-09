@@ -328,10 +328,15 @@ describe("server action forwarding", () => {
       }),
     );
 
-    expect(unknown?.status).toBe(404);
-    expect(await forwarded?.text()).toBe("{}");
+    expect(unknown?.status).toBe(409);
+    // Ported from Next.js 16.4.6: test/e2e/app-dir/action-forward-loop.
+    // A forwarded request that reaches a route without the action is not
+    // forwarded again; it answers that the action wasn't found.
+    expect(forwarded?.status).toBe(409);
+    expect(forwarded?.headers.get("x-nextjs-action-not-found")).toBe("1");
+    expect(await forwarded?.text()).toBe("Server Action unavailable.");
     expect(clearRequestContext).toHaveBeenCalledTimes(2);
-    expect(warning).toHaveBeenCalledTimes(1);
+    expect(warning).toHaveBeenCalledTimes(2);
     warning.mockRestore();
   });
 
@@ -339,7 +344,11 @@ describe("server action forwarding", () => {
     const response = await forwardServerActionIfNeeded(
       options({
         async dispatch() {
-          return createServerActionNotFoundResponse();
+          // The route that answered may carry its own middleware's headers.
+          const notFound = createServerActionNotFoundResponse();
+          notFound.headers.append("set-cookie", "target=1");
+          notFound.headers.set("x-target", "dropped");
+          return notFound;
         },
         middlewareContext: {
           headers: new Headers({ "set-cookie": "source=1", "x-source": "kept" }),
@@ -349,11 +358,12 @@ describe("server action forwarding", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("x-source")).toBe("kept");
+    expect(response?.headers.get("x-target")).toBeNull();
     expect(response?.headers.getSetCookie()).toEqual(["source=1"]);
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
   });
 
   it("preserves marked action redirects from the owner", async () => {
@@ -361,7 +371,7 @@ describe("server action forwarding", () => {
       options({
         async dispatch() {
           return new Response(null, {
-            status: 303,
+            status: 200,
             headers: {
               [ACTION_REDIRECT_HEADER]: "https://other.example/path",
               [ACTION_REDIRECT_STATUS_HEADER]: "307",
@@ -377,7 +387,7 @@ describe("server action forwarding", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get(ACTION_REDIRECT_HEADER)).toBe("https://other.example/path");
     expect(response?.headers.get(ACTION_REDIRECT_STATUS_HEADER)).toBe("307");
     expect(response?.headers.get(ACTION_REDIRECT_TYPE_HEADER)).toBe("push");
@@ -415,7 +425,7 @@ describe("server action forwarding", () => {
       const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
       const response = await forwardServerActionIfNeeded(options({ actionId }));
 
-      expect(response?.status).toBe(404);
+      expect(response?.status).toBe(409);
       warning.mockRestore();
     },
   );
@@ -476,5 +486,49 @@ describe("server action forwarding", () => {
 
     expect(cancelCalled).toBe(true);
     expect(await response?.json()).toEqual({});
+  });
+});
+
+// Ported from Next.js test/e2e/app-dir/actions-unrecognized (vercel/next.js#98123):
+// a malformed action id is a 400, a well-formed unknown one a 409.
+describe("unrecognized Server Action responses", () => {
+  it("answers a malformed id with 400 Invalid Server Action request.", async () => {
+    const { createServerActionNotFoundResponse } =
+      await import("../packages/vinext/src/server/server-action-not-found.js");
+    const response = createServerActionNotFoundResponse("not-an-action-id");
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe("Invalid Server Action request.");
+    expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
+  });
+
+  it("answers a well-formed unknown id with 409 Server Action unavailable.", async () => {
+    const { createServerActionNotFoundResponse } =
+      await import("../packages/vinext/src/server/server-action-not-found.js");
+    const response = createServerActionNotFoundResponse("/app/actions.ts#missing");
+    expect(response.status).toBe(409);
+    expect(await response.text()).toBe("Server Action unavailable.");
+  });
+
+  it.each(["", "#name", "/app/a.ts#", "/app/a.ts#1bad", "/app/a b.ts#x", "/app/a.ts#x y"])(
+    "treats %j as malformed",
+    async (actionId) => {
+      const { isMalformedServerActionId } =
+        await import("../packages/vinext/src/server/server-action-not-found.js");
+      expect(isMalformedServerActionId(actionId)).toBe(true);
+    },
+  );
+
+  it.each([
+    "/app/actions.ts#submit",
+    "000000000000#missing",
+    "c1a2b3#default",
+    "x#$$hoist_0",
+    // Next.js's own id length: a client of the app's earlier Next.js
+    // deployment, ported from test/e2e/app-dir/actions-unrecognized.
+    "7f".padEnd(42, "0"),
+  ])("treats %j as well-formed", async (actionId) => {
+    const { isMalformedServerActionId } =
+      await import("../packages/vinext/src/server/server-action-not-found.js");
+    expect(isMalformedServerActionId(actionId)).toBe(false);
   });
 });

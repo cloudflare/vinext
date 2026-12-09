@@ -179,6 +179,9 @@ export function registerConfiguredCacheAdapters(env) {
   };
 }
 
+// Each server below loads modules once and never reacts to file changes, so
+// it runs without a watcher. Its root is the repo, and a watcher would crawl
+// every nested checkout (worktrees included) for no benefit.
 describe("App Router Production server worker entry compatibility", () => {
   it("loads the configured data adapter only when request-stage middleware uses it", async () => {
     const globals = globalThis as unknown as Record<PropertyKey, unknown>;
@@ -206,7 +209,7 @@ describe("App Router Production server worker entry compatibility", () => {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const entry = (await server.ssrLoadModule(
         path.resolve(
@@ -256,7 +259,7 @@ describe("App Router Production server worker entry compatibility", () => {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const entry = (await server.ssrLoadModule(
         path.resolve(
@@ -332,7 +335,7 @@ describe("App Router Production server worker entry compatibility", () => {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const entry = (await server.ssrLoadModule(
         path.resolve(
@@ -494,7 +497,7 @@ describe("App Router Production server worker entry compatibility", () => {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const entry = (await server.ssrLoadModule(
         path.resolve(
@@ -606,7 +609,7 @@ describe("App Router Production server worker entry compatibility", () => {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const entry = (await server.ssrLoadModule(
         path.resolve(
@@ -676,7 +679,7 @@ describe("App Router Production server worker entry compatibility", () => {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const entry = (await server.ssrLoadModule(
         path.resolve(
@@ -704,8 +707,8 @@ describe("App Router Production server worker entry compatibility", () => {
         );
 
       const denied = await requestImage("/members.png");
-      expect(denied.status).toBe(400);
-      expect(await denied.text()).toBe("The requested resource isn't a valid image.");
+      expect(denied.status).toBe(403);
+      expect(await denied.text()).toBe('"url" parameter is valid but internal response is invalid');
       expect(sourceRequests).toHaveLength(1);
       expect(sourceRequests[0].method).toBe("GET");
       expect(sourceRequests[0].headers.has("cookie")).toBe(false);
@@ -774,7 +777,7 @@ describe("App Router Production server worker entry compatibility", () => {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const entry = (await server.ssrLoadModule(
         path.resolve(import.meta.dirname, "../packages/vinext/src/server/app-router-entry.ts"),
@@ -1003,6 +1006,86 @@ export default {
     }
   });
 
+  it("honors next.config generateEtags for static files", async () => {
+    // Next.js serves static files with `etag: config.generateEtags`
+    // (server/lib/router-server.ts), so `generateEtags: false` gives them none.
+    const outDirs: string[] = [];
+    function writeWorkerEntry(manifest: Record<string, unknown>): string {
+      const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-prod-worker-etags-"));
+      outDirs.push(outDir);
+      const serverDir = path.join(outDir, "server");
+      fs.mkdirSync(serverDir, { recursive: true });
+      fs.mkdirSync(path.join(outDir, "client"), { recursive: true });
+      fs.mkdirSync(path.join(outDir, "client", "_next", "static"), { recursive: true });
+      fs.writeFileSync(path.join(outDir, "client", "_next", "static", "app.js"), "app();\n");
+      fs.writeFileSync(path.join(outDir, "package.json"), JSON.stringify({ type: "module" }));
+      fs.writeFileSync(path.join(serverDir, "vinext-server.json"), JSON.stringify(manifest));
+      fs.writeFileSync(
+        path.join(serverDir, "index.js"),
+        `export default { async fetch() { return new Response("page"); } };\n`,
+      );
+      return outDir;
+    }
+
+    // fetch() sends a conditional request with Cache-Control: no-cache otherwise.
+    const servers: import("node:http").Server[] = [];
+    try {
+      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+      const started = await startProdServer({
+        port: 0,
+        outDir: writeWorkerEntry({ prerenderSecret: "secret" }),
+      });
+      servers.push(started.server);
+      const withEtag = await fetch(`http://localhost:${started.port}/_next/static/app.js`);
+      const etag = withEtag.headers.get("etag");
+      expect(etag).toBeTruthy();
+      expect(
+        (
+          await fetch(`http://localhost:${started.port}/_next/static/app.js`, {
+            headers: { "Cache-Control": "max-age=0", "If-None-Match": etag! },
+          })
+        ).status,
+      ).toBe(304);
+
+      const disabled = await startProdServer({
+        port: 0,
+        outDir: writeWorkerEntry({ prerenderSecret: "secret", generateEtags: false }),
+      });
+      servers.push(disabled.server);
+      const res = await fetch(`http://localhost:${disabled.port}/_next/static/app.js`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("etag")).toBeNull();
+      expect(await res.text()).toBe("app();\n");
+      const lastModified = res.headers.get("last-modified");
+      expect(lastModified).toBeTruthy();
+      const conditional = await fetch(`http://localhost:${disabled.port}/_next/static/app.js`, {
+        headers: { "Cache-Control": "max-age=0", "If-None-Match": etag! },
+      });
+      expect(conditional.status).toBe(200);
+      expect(conditional.headers.get("etag")).toBeNull();
+      // Next.js's `send` fails every If-Match on a file without an ETag.
+      const ifMatch = await fetch(`http://localhost:${disabled.port}/_next/static/app.js`, {
+        headers: { "If-Match": "*" },
+      });
+      expect(ifMatch.status).toBe(412);
+      await ifMatch.arrayBuffer();
+      const ifRange = await fetch(`http://localhost:${disabled.port}/_next/static/app.js`, {
+        headers: { "If-Range": '""', Range: "bytes=0-1" },
+      });
+      expect(ifRange.status).toBe(200);
+      expect(await ifRange.text()).toBe("app();\n");
+      // Its Last-Modified still validates it.
+      const notModified = await fetch(`http://localhost:${disabled.port}/_next/static/app.js`, {
+        headers: { "Cache-Control": "max-age=0", "If-Modified-Since": lastModified! },
+      });
+      expect(notModified.status).toBe(304);
+      expect(notModified.headers.get("etag")).toBeNull();
+    } finally {
+      for (const server of servers) server.close();
+      for (const outDir of outDirs) fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
   it("reports a clear error for unsupported app router entry shapes", async () => {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-prod-worker-invalid-"));
     const serverDir = path.join(outDir, "server");
@@ -1054,7 +1137,7 @@ export default {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const entry = (await server.ssrLoadModule(
         path.resolve(import.meta.dirname, "../packages/vinext/src/server/app-router-entry.ts"),
@@ -1084,19 +1167,22 @@ export default {
 
       const image = await get("/open.png");
       expect(image.status).toBe(200);
-      // Format negotiation reads the request headers after middleware.
-      expect(image.headers.get("content-type")).toBe("image/avif");
+      // Format negotiation reads the request headers after middleware, whose
+      // Accept names no default images.formats entry, so the PNG stays PNG.
+      expect(image.headers.get("content-type")).toBe("image/png");
       expect(fetchedAssetHeaders).toEqual(["1"]);
       expect(image.headers.get("x-mw")).toBe("1");
       expect(image.headers.getSetCookie()).toEqual(["mw=1"]);
       await expect(image.text()).resolves.toBe("/open.png");
 
       const denied = await get("/protected/private.png");
-      expect(denied.status).toBe(400);
+      expect(denied.status).toBe(403);
       expect(denied.headers.get("x-mw")).toBe("1");
       // Only an image replaces the Content-Type middleware or config set.
       expect(denied.headers.get("content-type")).toBe("text/plain");
-      await expect(denied.text()).resolves.toBe("The requested resource isn't a valid image.");
+      await expect(denied.text()).resolves.toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
       expect(fetchedAssets).toEqual(["/open.png"]);
     } finally {
       setImageOptimizer(null);
@@ -1124,7 +1210,7 @@ export default {
             "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
           },
         },
-        server: { middlewareMode: true },
+        server: { middlewareMode: true, watch: null },
       });
       const workerEntry = (await server.ssrLoadModule(
         path.resolve(import.meta.dirname, entryPaths[0]),

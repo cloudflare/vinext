@@ -27,9 +27,21 @@ const nextConfig = {
       { pathname: "/heart.png", search: "?v=listed" },
       { pathname: "/logo.svg", search: "?.png" },
     ],
+    // Small enough for a checked-in source to pass it; too-large-svg.png
+    // does. Coverage: tests/e2e/pages-router-prod/image-middleware.spec.ts
+    maximumResponseBody: 2_000_000,
   },
   async redirects() {
     return [
+      // Used by E2E: external-redirect-host-capture.spec.ts. A request-controlled
+      // capture in an external redirect host must not move the Location to
+      // another host.
+      {
+        source: "/redirect-external-host-capture",
+        has: [{ type: "query", key: "host", value: "(?<redirectHost>.*)" }],
+        destination: "https://:redirectHost.example.com/landing",
+        permanent: false,
+      },
       {
         source: "/old-about",
         destination: "/about",
@@ -284,6 +296,12 @@ const nextConfig = {
         source: "/vinext-image.jxl",
         headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
       },
+      // Used by Vitest: pages-router.test.ts. An unmatched path's 404 keeps
+      // its never-cache policy over this rule.
+      {
+        source: "/subresource-404/:path*",
+        headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
+      },
       {
         source: "/storage-policy/short-browser",
         headers: [{ key: "Cache-Control", value: "public, max-age=1" }],
@@ -341,6 +359,18 @@ const nextConfig = {
       {
         source: "/headers-before-middleware-rewrite",
         headers: [{ key: "X-Rewrite-Source-Header", value: "1" }],
+      },
+      // Used by Vitest: pages-router.test.ts — a handler's res.setHeader
+      // replaces a config Set-Cookie, unlike a middleware cookie.
+      {
+        source: "/gssp-set-cookie",
+        has: [{ type: "query", key: "cfgcookie" }],
+        headers: [{ key: "Set-Cookie", value: "cfg=1; Path=/" }],
+      },
+      {
+        source: "/api/set-cookie-header",
+        has: [{ type: "query", key: "cfgcookie" }],
+        headers: [{ key: "Set-Cookie", value: "cfg=1; Path=/" }],
       },
     ];
   },

@@ -7,12 +7,18 @@
 
 import { detectPackageManager, findDir, findViteConfigPath } from "./utils/project.js";
 import { normalizePageExtensions } from "./routing/file-matcher.js";
+import {
+  findPackageVersion,
+  isVersionBelow,
+  MINIMUM_REACT_VERSION,
+} from "./utils/react-version.js";
 import { POSTCSS_CONFIG_FILES } from "./plugins/postcss.js";
 import { parseProgram, unwrapExpression } from "./plugins/ast-utils.js";
 import type { ESTree } from "vite";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import ignore, { type Ignore } from "ignore";
-import path from "pathslash";
+import path, { toSlash } from "pathslash";
 
 // ── Support status definitions ─────────────────────────────────────────────
 
@@ -115,7 +121,7 @@ const IMPORT_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "next/cache": {
     status: "supported",
     detail:
-      "revalidateTag, revalidatePath, updateTag, refresh, unstable_cache, unstable_noStore, io, cacheLife, cacheTag",
+      "revalidateTag, revalidatePath, updateTag, refresh, unstable_cache, unstable_noStore, io, cacheLife, cacheTag, prefetch, navigation",
   },
   "next/dynamic": { status: "supported" },
   "next/head": { status: "supported" },
@@ -128,7 +134,7 @@ const IMPORT_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "next/font/local": {
     status: "supported",
     detail:
-      "className and variable modes both work; @font-face is generated at runtime; no adjusted fallback metrics (adjustFontFallback is ignored)",
+      "className and variable modes both work; for statically analyzable relative src paths, @font-face and adjusted fallback metrics (adjustFontFallback) are extracted into a stylesheet at build time; other src forms get @font-face at runtime",
   },
   "next/og": { status: "supported", detail: "ImageResponse via @vercel/og" },
   "next/config": {
@@ -138,8 +144,9 @@ const IMPORT_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   },
   "next/amp": { status: "unsupported", detail: "AMP is not supported" },
   "next/offline": {
-    status: "partial",
-    detail: "useOffline() hook available; offline retry behavior deferred",
+    status: "supported",
+    detail:
+      "useOffline() and offline retry of navigations, Server Actions and prefetches (with experimental.useOffline)",
   },
   "next/document": { status: "supported", detail: "custom _document.tsx" },
   "next/app": { status: "supported", detail: "custom _app.tsx" },
@@ -230,7 +237,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   images: {
     status: "partial",
     detail:
-      "remotePatterns, deviceSizes/imageSizes, qualities, localPatterns (production only) and SVG/CSP options honoured; resizing needs an optimizer via vinext({ images: { optimizer } }), images are served as-is otherwise; loader/loaderFile are ignored",
+      "remotePatterns, deviceSizes/imageSizes, qualities, localPatterns (production only), SVG/CSP options and loaderFile honoured; resizing needs an optimizer via vinext({ images: { optimizer } }), images are served as-is otherwise; the imgix/cloudinary/akamai loader presets are ignored",
   },
   allowedDevOrigins: { status: "supported", detail: "dev server cross-origin allowlist" },
   output: {
@@ -260,17 +267,18 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "typescript.tsconfigPath": { status: "supported" },
   turbopack: {
     status: "partial",
-    detail: "resolveAlias and resolveExtensions are honoured; rules (loaders) are ignored",
+    detail:
+      "resolveAlias, resolveExtensions and rules (webpack loaders and module types) are honoured; the css, css-module, wasm and node rule types are not supported",
   },
   instrumentationClientInject: { status: "supported" },
   webpack: {
     status: "partial",
     detail:
-      "resolve.alias, resolve.extensions and MDX loader options are carried over; other webpack loaders and plugins are ignored — migrate them to Vite plugins",
+      "resolve.alias, resolve.extensions, MDX loader options and module.rules loaders (only without a turbopack config, as with next build --webpack) are carried over; webpack plugins and asset module types are ignored — migrate them to Vite plugins",
   },
   cacheHandler: {
-    status: "unsupported",
-    detail: "ignored; configure cache adapters with vinext({ cache }) in vite.config",
+    status: "supported",
+    detail: "used as the data cache handler unless vinext({ cache: { data } }) configures one",
   },
   cacheHandlers: {
     status: "unsupported",
@@ -300,8 +308,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "ignored, so imports resolve unoptimized; experimental.optimizePackageImports is supported",
   },
   typedRoutes: {
-    status: "partial",
-    detail: "typed Link hrefs are not generated; vinext typegen provides PageProps/LayoutProps",
+    status: "supported",
+    detail: "vinext typegen writes typed links (.next/types/link.d.ts) like Next.js",
   },
   "compiler.define": { status: "supported" },
   "compiler.defineServer": { status: "supported" },
@@ -322,7 +330,9 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "experimental.lightningCssFeatures": { status: "supported" },
   "experimental.disableOptimizedLoading": { status: "supported" },
   "experimental.gestureTransition": { status: "supported" },
+  "experimental.useOffline": { status: "supported" },
   "experimental.appNavFailHandling": { status: "supported" },
+  "experimental.instrumentationClientRouterTransitionEvents": { status: "supported" },
   "experimental.rootParams": {
     status: "supported",
     detail: "no longer needed; root params are always available",
@@ -337,9 +347,9 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
       "SWC transform not applied; styled-components still work at runtime, without displayName or css prop support",
   },
   "compiler.emotion": {
-    status: "partial",
+    status: "supported",
     detail:
-      "SWC transform not applied; @emotion/react still works at runtime, but component selectors need the transform",
+      "Next.js's emotion SWC transform and the @emotion/react JSX runtime outside RSC; requires the next package installed, whose SWC compiler vinext runs",
   },
   "compiler.relay": {
     status: "unsupported",
@@ -357,6 +367,16 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "partial",
     detail: "experimental support; behavior is incomplete",
   },
+  partialPrefetching: {
+    status: "partial",
+    detail:
+      "App Shell and partial prefetches for <Link> and router.prefetch() in production builds; per-segment prefetch requests are one request per page",
+  },
+  "experimental.emotion": {
+    status: "supported",
+    detail:
+      "legacy alias of compiler.emotion; requires the next package installed, whose SWC compiler vinext runs",
+  },
   "experimental.cacheComponents": {
     status: "partial",
     detail: "legacy alias of cacheComponents; experimental support, behavior is incomplete",
@@ -370,8 +390,8 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     detail: "renamed to cacheComponents in Next.js 16 and ignored; use cacheComponents",
   },
   "experimental.typedRoutes": {
-    status: "partial",
-    detail: "typed Link hrefs are not generated; vinext typegen provides PageProps/LayoutProps",
+    status: "supported",
+    detail: "moved to the top-level typedRoutes in Next.js 16; read as an alias",
   },
   "experimental.serverActions": {
     status: "supported",
@@ -390,6 +410,11 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "supported",
     detail: "salt mixed into output content hashes for cache-busting",
   },
+  "experimental.sri": {
+    status: "supported",
+    detail:
+      "integrity attributes on App Router bootstrap script and modulepreload tags in production; chunks loaded later by the client runtime, and Pages Router scripts, are not hashed, as in Next.js",
+  },
   "experimental.swcEnvOptions": {
     status: "unsupported",
     detail:
@@ -404,6 +429,26 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     status: "supported",
     detail:
       "App Router production HTML inlines stylesheet links as <style> in <head>; next/font CSS is merged into the first inline style",
+  },
+  "experimental.cpus": {
+    status: "supported",
+    detail: "number of prerender render servers",
+  },
+  "experimental.memoryBasedWorkersCount": {
+    status: "supported",
+    detail: "prerender render servers sized by free memory",
+  },
+  "experimental.staticGenerationMaxConcurrency": {
+    status: "supported",
+    detail: "routes each prerender render server renders at once",
+  },
+  "experimental.staticGenerationMinPagesPerWorker": {
+    status: "supported",
+    detail: "minimum routes per prerender render server",
+  },
+  "experimental.staticGenerationRetryCount": {
+    status: "supported",
+    detail: "attempts per prerendered route, with Next.js's backoff",
   },
   "experimental.varyParams": {
     status: "partial",
@@ -458,13 +503,18 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
     detail: "supported for Pages Router; App Router unchanged",
   },
   reactStrictMode: {
-    status: "partial",
+    status: "supported",
     detail:
-      "enforced for the Pages Router (client root wrapped in <React.StrictMode> when true); App Router is not yet wrapped (Next.js defaults App Router strict mode on)",
+      "client root wrapped in <React.StrictMode>: Pages Router when true, App Router unless false (matching Next.js defaults)",
   },
   poweredByHeader: {
     status: "supported",
     detail: "vinext never sends an X-Powered-By header",
+  },
+  generateEtags: {
+    status: "partial",
+    detail:
+      "false gives pages and the Node production server's static files no ETag; Cloudflare Workers static assets and the Vite dev server's files keep theirs",
   },
 };
 
@@ -486,7 +536,12 @@ const LIBRARY_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   "@clerk/nextjs": {
     status: "supported",
     detail:
-      "clerkMiddleware, auth()/auth.protect in Server Components, ClerkProvider and client hooks work",
+      // cloudflare/vinext#4221: @vitejs/plugin-rsc keeps Clerk out of the server
+      // dep optimizer and doesn't lower the bare require() calls in its ESM
+      // build, so they reach the dev module runner. Fixed upstream in
+      // vitejs/vite-plugin-react#1591; drop this note once vinext's
+      // @vitejs/plugin-rsc includes it.
+      "clerkMiddleware, auth()/auth.protect in Server Components, ClerkProvider and client hooks work; in `vite dev` the server fails with `require is not defined` until @vitejs/plugin-rsc lowers require() in ESM dependencies (vitejs/vite-plugin-react#1591), builds are unaffected",
   },
   "@auth/nextjs": {
     status: "unsupported",
@@ -1331,6 +1386,30 @@ export function analyzeConfig(root: string): CheckItem[] {
   return items;
 }
 
+/** Flag an installed react or react-dom below the version vinext supports. */
+function checkInstalledReact(root: string): CheckItem | null {
+  const req = createRequire(path.join(root, "package.json"));
+  const installed: string[] = [];
+  let tooOld = false;
+  for (const name of ["react", "react-dom"]) {
+    let version: string | null;
+    try {
+      version = findPackageVersion(req.resolve(name), name);
+    } catch {
+      continue;
+    }
+    if (!version) continue;
+    installed.push(`${name} ${version}`);
+    if (isVersionBelow(version, MINIMUM_REACT_VERSION)) tooOld = true;
+  }
+  if (!tooOld) return null;
+  return {
+    name: "react",
+    status: "unsupported",
+    detail: `installed ${installed.join(", ")}; vinext requires ${MINIMUM_REACT_VERSION.join(".")} or later, upgrade react and react-dom`,
+  };
+}
+
 /**
  * Check package.json dependencies for known libraries.
  */
@@ -1351,6 +1430,9 @@ export function checkLibraries(root: string): CheckItem[] {
       });
     }
   }
+
+  const reactItem = checkInstalledReact(root);
+  if (reactItem) items.push(reactItem);
 
   // Sort: unsupported first
   items.sort(compareByStatus);
@@ -1380,9 +1462,11 @@ export function checkConventions(root: string): CheckItem[] {
   const sourceFiles = findSourceFiles(root, scanExts);
   // The project scan doesn't follow symlinks, so rescan a route directory
   // reached through one (the directory itself or a symlinked src/).
-  const realRoot = fs.realpathSync(root);
+  // realpathSync returns native separators; pathslash joins with "/", so
+  // compare slash paths or every route directory looks symlinked on Windows.
+  const realRoot = toSlash(fs.realpathSync(root));
   const isThroughSymlink = (dir: string) =>
-    fs.realpathSync(dir) !== path.join(realRoot, path.relative(root, dir));
+    toSlash(fs.realpathSync(dir)) !== path.join(realRoot, path.relative(root, dir));
   const routeFiles = (dir: string) => {
     const files = sourceFiles.filter((file) => file.startsWith(`${dir}/`));
     if (files.length || !isThroughSymlink(dir)) return files;
@@ -1564,9 +1648,10 @@ export function checkConventions(root: string): CheckItem[] {
   // Emit items for the combined scan results
   if (viewTransitionFiles.length > 0) {
     items.push({
-      name: "ViewTransition (React canary API)",
-      status: "partial",
-      detail: "vinext auto-shims with a passthrough fallback, view transitions won't animate",
+      name: "ViewTransition",
+      status: "supported",
+      detail:
+        "stable in React 19.3, which vinext requires; <Link transitionTypes> and router.push/replace transitionTypes are supported",
       files: viewTransitionFiles,
     });
   }

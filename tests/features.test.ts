@@ -585,7 +585,7 @@ describe("ISR (Pages Router)", () => {
   function expectDevCacheHeaders(response: Response): void {
     expect(response.headers.get("x-nextjs-cache")).toBe("HIT");
     expect(response.headers.get("x-vinext-cache")).toBeNull();
-    expect(response.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(response.headers.get("cache-control")).toBe("no-store");
   }
 
   beforeAll(async () => {
@@ -668,7 +668,7 @@ describe("ISR (Pages Router)", () => {
     const res = await fetch(`${baseUrl}/about`);
     expect(res.status).toBe(200);
     expect(res.headers.get("x-vinext-cache")).toBeNull();
-    expect(res.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 });
 
@@ -695,14 +695,13 @@ describe("ISR (App Router)", () => {
   // covered by Playwright E2E tests. These integration tests verify dev-mode
   // behavior: correct headers emitted, no ISR cache reads/writes.
 
-  it("dev: renders ISR page and emits Cache-Control header", async () => {
+  it("dev: renders ISR page with the development no-store Cache-Control", async () => {
     const res = await fetch(`${baseUrl}/isr-test`);
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain("App Router ISR Test");
     expect(html).toContain("Hello from ISR");
-    expect(res.headers.get("cache-control")).toContain("s-maxage=1");
-    expect(res.headers.get("cache-control")).toContain("stale-while-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("dev: does NOT write to or read from ISR cache (no X-Vinext-Cache header)", async () => {
@@ -722,8 +721,7 @@ describe("ISR (App Router)", () => {
     // ISR cache reads/writes are prod-only, so no X-Vinext-Cache in dev
     expect(res.headers.get("x-vinext-cache")).toBeNull();
     // Cache-Control IS still emitted for RSC responses on ISR pages
-    expect(res.headers.get("cache-control")).toContain("s-maxage=1");
-    expect(res.headers.get("cache-control")).toContain("stale-while-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("dev: RSC prefetch requests (Next-Router-Prefetch header) return RSC stream with Cache-Control", async () => {
@@ -733,7 +731,7 @@ describe("ISR (App Router)", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/x-component");
     // Prefetch RSC requests should also get Cache-Control (no X-Vinext-Cache in dev)
-    expect(res.headers.get("cache-control")).toContain("s-maxage=1");
+    expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("x-vinext-cache")).toBeNull();
   });
 
@@ -892,6 +890,43 @@ describe("ISR cache internals", () => {
         const entry = await handler.get(key);
         expect(entry?.cacheState, key).toBeUndefined();
       }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Like Next.js's IncrementalCache: another fetch of the same URL may have
+  // stored the entry under different tags.
+  it("MemoryCacheHandler checks a fetch read's own tags, not only the ones its entry carries", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const { MemoryCacheHandler } = await import("../packages/vinext/src/shims/cache.js");
+      const handler = new MemoryCacheHandler();
+      const value = {
+        kind: "FETCH" as const,
+        data: { headers: {}, body: "test", url: "" },
+        tags: ["other"],
+        revalidate: 3600,
+      };
+      await handler.set("shared", value, { revalidate: 3600, tags: ["other"] });
+      await handler.set("expired", value, { revalidate: 3600, tags: ["other"] });
+
+      vi.advanceTimersByTime(1000);
+      await handler.revalidateTag("mine", { expire: 60 });
+      await expect(handler.get("shared", { kind: "FETCH", tags: ["mine"] })).resolves.toMatchObject(
+        { cacheState: "stale" },
+      );
+      // Only a fetch read checks its own tags.
+      await expect(handler.get("shared", { tags: ["mine"] })).resolves.not.toMatchObject({
+        cacheState: "stale",
+      });
+
+      await handler.revalidateTag("gone");
+      await expect(handler.get("expired", { kind: "FETCH", tags: ["gone"] })).resolves.toBeNull();
+      // The entry stays for a read whose tags weren't revalidated.
+      await expect(
+        handler.get("expired", { kind: "FETCH", tags: ["other"] }),
+      ).resolves.not.toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -1593,7 +1628,7 @@ describe("i18n domain routing (Pages Router)", () => {
       "example.com",
     );
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
     expect(res.headers["x-nextjs-matched-path"]).toBe("/fr/missing");
     expect(JSON.parse(res.body)).toEqual({});
   });
@@ -1607,7 +1642,7 @@ describe("i18n domain routing (Pages Router)", () => {
       "example.com",
     );
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
     expect(res.headers["x-nextjs-matched-path"]).toBe("/en/missing");
     expect(JSON.parse(res.body)).toEqual({});
   });
@@ -1999,8 +2034,45 @@ describe("build-time defines (Pages Router)", () => {
     );
   });
 
+  // packages/next/src/build/define-env.ts:263: the useOffline gate.
+  it("useOffline define defaults to false", () => {
+    expect(server.config.define?.["process.env.__NEXT_USE_OFFLINE"]).toBe(JSON.stringify(false));
+  });
+
   it("Next.js test mode defaults to false", () => {
     expect(server.config.define?.["process.env.__NEXT_TEST_MODE"]).toBe(JSON.stringify(false));
+  });
+
+  // Ported from Next.js packages/next/src/build/define-env.ts: an unset
+  // `reactStrictMode` turns StrictMode on for the App Router.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/define-env.ts
+  it("App Router strict mode defaults to true when reactStrictMode is unset", () => {
+    expect(server.config.define?.["process.env.__NEXT_STRICT_MODE_APP"]).toBe(JSON.stringify(true));
+  });
+});
+
+describe("App Router strict mode define", () => {
+  async function defineFor(reactStrictMode: boolean): Promise<unknown> {
+    const server = await createServer({
+      root: PAGES_FIXTURE_DIR,
+      configFile: false,
+      plugins: [vinext({ nextConfig: { reactStrictMode } })],
+      server: { port: 0 },
+      logLevel: "silent",
+    });
+    try {
+      return server.config.define?.["process.env.__NEXT_STRICT_MODE_APP"];
+    } finally {
+      await server.close();
+    }
+  }
+
+  it("follows an explicit reactStrictMode: false", async () => {
+    expect(await defineFor(false)).toBe(JSON.stringify(false));
+  });
+
+  it("follows an explicit reactStrictMode: true", async () => {
+    expect(await defineFor(true)).toBe(JSON.stringify(true));
   });
 });
 
@@ -2133,20 +2205,37 @@ export default function Home() {
     expect(define).toBe(JSON.stringify("/app"));
   });
 
-  it("GET /app/ serves the index page", async () => {
-    const res = await fetch(`${bpBaseUrl}/app/`);
+  it("GET /app serves the index page", async () => {
+    // Without trailingSlash the bare basePath is the canonical root, even
+    // though Vite's base is /app/.
+    const res = await fetch(`${bpBaseUrl}/app`, { redirect: "manual" });
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain("BasePath Home");
   });
 
-  it("GET /app (without trailing slash) returns 404 — Vite base requires trailing slash", async () => {
-    // With Vite's base set to /app/, a bare /app request doesn't match the
-    // base and Vite returns 404. This matches how Vite handles base paths.
-    // Users would typically configure a reverse proxy or Vite's server.origin
-    // to redirect /app → /app/ in production.
-    const res = await fetch(`${bpBaseUrl}/app`, { redirect: "manual" });
-    expect(res.status).toBe(404);
+  it("GET /app/ redirects to /app like Next.js", async () => {
+    const res = await fetch(`${bpBaseUrl}/app/?q=1`, { redirect: "manual" });
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toBe("/app?q=1");
+  });
+
+  it("redirects a dot-segment spelling of /app/ to /app like the production adapters", async () => {
+    // URL parsing canonicalizes the path client-side, so send it raw.
+    const http = await import("node:http");
+    const { hostname, port } = new URL(bpBaseUrl);
+    const { status, location } = await new Promise<{ status?: number; location?: string }>(
+      (resolve, reject) => {
+        http
+          .get({ hostname, port, path: "/app/%2e?q=1" }, (res) => {
+            res.resume();
+            resolve({ status: res.statusCode, location: res.headers.location });
+          })
+          .on("error", reject);
+      },
+    );
+    expect(status).toBe(308);
+    expect(location).toBe("/app?q=1");
   });
 
   it("GET /app/about serves the about page", async () => {
@@ -2200,7 +2289,7 @@ export default function Home() {
   });
 
   it("Link component renders href with basePath prefix in SSR", async () => {
-    const res = await fetch(`${bpBaseUrl}/app/`);
+    const res = await fetch(`${bpBaseUrl}/app`);
     const html = await res.text();
     // The Link component should render <a href="/app/about">
     expect(html).toContain('href="/app/about"');
@@ -2385,6 +2474,19 @@ describe("basePath + trailingSlash interaction", () => {
     expect(res.status).toBe(308);
     const location = res.headers.get("location");
     expect(location).toBe("/app/about/");
+  });
+
+  // Next.js adds a built-in basePath -> basePath + "/" redirect for
+  // trailingSlash: true (load-custom-routes.ts).
+  it("GET /app redirects to /app/ with trailingSlash:true", async () => {
+    for (const [pathname, expected] of [
+      ["/app", "/app/"],
+      ["/app?x=1", "/app/?x=1"],
+    ]) {
+      const res = await fetch(`${tsBaseUrl}${pathname}`, { redirect: "manual" });
+      expect(res.status, pathname).toBe(308);
+      expect(res.headers.get("location"), pathname).toBe(expected);
+    }
   });
 
   it("GET /app/about/ serves the about page with trailingSlash:true", async () => {
@@ -3029,6 +3131,38 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('<meta name="format-detection" content="date=no"/>');
   });
 
+  it("builds robots directives like Next.js resolveRobotsValue", () => {
+    // Ported from Next.js: packages/next/src/lib/metadata/resolvers/resolve-basics.ts
+    // index and follow come first, the other directives follow in a fixed
+    // order, and a directive set to false is left out.
+    const html = renderMetadataToHtml({
+      robots: {
+        "max-snippet": 10,
+        notranslate: true,
+        nosnippet: false,
+        noarchive: true,
+        follow: false,
+        index: true,
+        unavailable_after: "25 Jun 2027 15:00:00 PST",
+        "max-video-preview": "standard",
+        googleBot: { index: false, follow: false, noarchive: false, nocache: true },
+      },
+    });
+    expect(html).toBe(
+      '<meta name="robots" content="index, nofollow, noarchive, notranslate, unavailable_after:25 Jun 2027 15:00:00 PST, max-video-preview:standard, max-snippet:10">' +
+        '<meta name="googlebot" content="noindex, nofollow, nocache">',
+    );
+  });
+
+  it("leaves out robots directives without a `no` form and unknown keys", () => {
+    // `snippet: false` is not a Next.js robots key, so it renders nothing
+    // (vinext used to render `nosnippet` for it).
+    const html = renderMetadataToHtml({
+      robots: { snippet: false, archive: false, googleBot: { custom: true } },
+    });
+    expect(html).toBe("");
+  });
+
   it("renders googlebot meta tag separately from robots", () => {
     const html = renderToStaticMarkup(
       React.createElement(MetadataHead, {
@@ -3118,6 +3252,26 @@ describe("MetadataHead rendering", () => {
     expect(html).toContain('type="image/svg+xml"');
     expect(html).toContain('rel="apple-touch-icon-precomposed"');
     expect(html).toContain('href="/apple.png"');
+  });
+
+  // https://github.com/cloudflare/vinext/issues/3066: Next.js resolves an
+  // absolute metadata URL with `new URL()`, which percent-encodes it. That
+  // happens when a segment's images resolve (the merge, as Next.js's
+  // resolveOpenGraph/resolveTwitter); the head renders resolved values as-is.
+  it("percent-encodes absolute og:image and twitter:image URLs", () => {
+    const html = renderMetadataToHtml(
+      mergeMetadataEntries([
+        {
+          metadata: {
+            openGraph: { images: ["https://cdn.example.com/og image.png"] },
+            twitter: { images: ["https://cdn.example.com/tw image.png"] },
+          },
+        },
+      ]),
+    );
+    expect(html).toContain('content="https://cdn.example.com/og%20image.png"');
+    expect(html).toContain('content="https://cdn.example.com/tw%20image.png"');
+    expect(html).not.toContain("og image.png");
   });
 
   it("serializes rich metadata for the streaming body outlet", () => {
@@ -3271,6 +3425,173 @@ describe("MetadataHead rendering", () => {
     );
     expect(html).toContain('type="application/rss+xml"');
     expect(html).toContain('href="https://example.com/rss"');
+  });
+
+  // Expected tags are what Next.js 16.4.6 renders for the same metadata
+  // (createMetadataElements in packages/next/src/lib/metadata/metadata-elements.tsx).
+  type OpenGraphInput = NonNullable<Metadata["openGraph"]>;
+  const openGraphTypeCases: [name: string, openGraph: OpenGraphInput, expected: string][] = [
+    [
+      "article",
+      {
+        type: "article",
+        publishedTime: "2026-01-01T00:00:00.000Z",
+        modifiedTime: "2026-01-02T00:00:00.000Z",
+        expirationTime: "2027-01-01T00:00:00.000Z",
+        authors: ["Seb", "https://a.example/josh"],
+        section: "sec",
+        tags: ["t1", "t2"],
+      },
+      "og:type=article article:published_time=2026-01-01T00:00:00.000Z article:modified_time=2026-01-02T00:00:00.000Z article:expiration_time=2027-01-01T00:00:00.000Z article:author=Seb article:author=https://a.example/josh article:section=sec article:tag=t1 article:tag=t2",
+    ],
+    [
+      "article with a single author and tag",
+      { type: "article", authors: new URL("https://au/url"), section: "S", tags: "solo-tag" },
+      "og:type=article article:author=https://au/url article:section=S article:tag=solo-tag",
+    ],
+    [
+      "book",
+      {
+        type: "book",
+        isbn: "978",
+        releaseDate: "2026-05-06",
+        authors: "https://au/solo",
+        tags: "bt",
+      },
+      "og:type=book book:isbn=978 book:release_date=2026-05-06 book:author=https://au/solo book:tag=bt",
+    ],
+    [
+      "profile",
+      { type: "profile", firstName: "F", lastName: "L", username: "u", gender: "g" },
+      "og:type=profile profile:first_name=F profile:last_name=L profile:username=u profile:gender=g",
+    ],
+    [
+      "music.song",
+      {
+        type: "music.song",
+        duration: 0,
+        albums: [
+          "https://al/1",
+          { url: "https://al/2", disc: 1, track: 2 },
+          { url: new URL("https://al/3") },
+        ],
+        musicians: "https://mu/solo",
+      },
+      "og:type=music.song music:duration=0 music:album=https://al/1 music:album=https://al/2 music:album:disc=1 music:album:track=2 music:album=https://al/3 music:musician=https://mu/solo",
+    ],
+    [
+      "music.album",
+      {
+        type: "music.album",
+        songs: ["https://so/1", { url: "https://so/2", disc: 0, track: 3 }],
+        musicians: ["https://mu/1", new URL("https://mu/2")],
+        releaseDate: "2026-02-03",
+      },
+      "og:type=music.album music:song=https://so/1 music:song=https://so/2 music:song:disc=0 music:song:track=3 music:musician=https://mu/1 music:musician=https://mu/2 music:release_date=2026-02-03",
+    ],
+    [
+      "music.playlist",
+      { type: "music.playlist", songs: ["https://so/1"], creators: ["https://cr/1"] },
+      "og:type=music.playlist music:song=https://so/1 music:creator=https://cr/1",
+    ],
+    [
+      "music.radio_station",
+      { type: "music.radio_station", creators: "https://cr/solo" },
+      "og:type=music.radio_station music:creator=https://cr/solo",
+    ],
+    [
+      "video.movie",
+      {
+        type: "video.movie",
+        actors: { url: "https://ac/obj", role: "r" },
+        directors: ["https://di/1", "https://di/2"],
+        writers: "https://wr/solo",
+        duration: 0,
+        releaseDate: "2026",
+        tags: ["t1", "t2"],
+      },
+      "og:type=video.movie video:actor=https://ac/obj video:actor:role=r video:director=https://di/1 video:director=https://di/2 video:writer=https://wr/solo video:duration=0 video:release_date=2026 video:tag=t1 video:tag=t2",
+    ],
+    [
+      "video.episode",
+      {
+        type: "video.episode",
+        actors: ["https://ac/1", { url: "https://ac/2", role: "lead" }],
+        directors: "https://di/1",
+        writers: ["https://wr/1"],
+        duration: 42,
+        releaseDate: "2026-03-04",
+        tags: "one-tag",
+        series: "https://se/1",
+      },
+      "og:type=video.episode video:actor=https://ac/1 video:actor=https://ac/2 video:actor:role=lead video:director=https://di/1 video:writer=https://wr/1 video:duration=42 video:release_date=2026-03-04 video:tag=one-tag video:series=https://se/1",
+    ],
+    ["website", { type: "website" }, "og:type=website"],
+    ["video.tv_show", { type: "video.tv_show" }, "og:type=video.tv_show"],
+    ["video.other", { type: "video.other" }, "og:type=video.other"],
+    [
+      "none, where the article fields render nothing",
+      { publishedTime: "2026-01-01T00:00:00.000Z", authors: ["Seb"], tags: ["t1"] },
+      "",
+    ],
+  ];
+  function openGraphTagList(html: string): string {
+    return [...html.matchAll(/<meta property="([^"]*)" content="([^"]*)">/g)]
+      .map(([, property, content]) => `${property}=${content}`)
+      .join(" ");
+  }
+  it.each(openGraphTypeCases)(
+    "renders the Open Graph tags of type %s",
+    (_name, openGraph, expected) => {
+      expect(openGraphTagList(renderMetadataToHtml({ openGraph }))).toBe(expected);
+    },
+  );
+
+  it("renders og:determiner, og:country_name and og:ttl", () => {
+    const html = renderMetadataToHtml({
+      openGraph: { determiner: "auto", countryName: "JP", ttl: 0 },
+    });
+    expect(html).toContain('<meta property="og:determiner" content="auto">');
+    expect(html).toContain('<meta property="og:country_name" content="JP">');
+    expect(html).toContain('<meta property="og:ttl" content="0">');
+  });
+
+  it("renders og:type and its tags after the rest of the Open Graph block, like Next.js", () => {
+    const html = renderMetadataToHtml({
+      openGraph: {
+        determiner: "the",
+        title: "T",
+        siteName: "S",
+        type: "article",
+        locale: "en_US",
+        countryName: "BR",
+        publishedTime: "2026-01-01",
+        images: "https://img.example/og.png",
+        emails: "a@example.com",
+        alternateLocale: "pt_BR",
+      },
+    });
+    expect(openGraphTagList(html)).toBe(
+      "og:determiner=the og:title=T og:site_name=S og:locale=en_US og:country_name=BR og:image=https://img.example/og.png og:email=a@example.com og:locale:alternate=pt_BR og:type=article article:published_time=2026-01-01",
+    );
+  });
+
+  it("throws on an unknown Open Graph type, like Next.js", () => {
+    const openGraph = { type: "product" } as unknown as OpenGraphInput;
+    expect(() => renderMetadataToHtml({ openGraph })).toThrow("Invalid OpenGraph type: product");
+  });
+
+  // Next.js tests `'type' in og`, so an explicit `type: undefined` is an
+  // invalid type, and it renders every item of a list field, an empty one
+  // included (metadata-elements.tsx:660, 712-716, 1155-1157).
+  it("throws on an explicit undefined Open Graph type and keeps empty list items", () => {
+    const openGraph = { type: undefined } as unknown as OpenGraphInput;
+    expect(() => renderMetadataToHtml({ openGraph })).toThrow("Invalid OpenGraph type: undefined");
+    expect(renderMetadataToHtml({ openGraph: { title: "T" } })).not.toContain("og:type");
+    const html = renderMetadataToHtml({
+      openGraph: { type: "article", tags: ["", "t2"], section: "" } as OpenGraphInput,
+    });
+    expect(openGraphTagList(html)).toBe("og:type=article article:tag= article:tag=t2");
   });
 
   it("renders twitter:site and twitter:creator:id", () => {
@@ -3746,11 +4067,9 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
       "body",
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
-    // Body branch wraps the metadata HTML in a hidden div (htmlLimitedBots
-    // / streamed-body path used when metadata can't be flushed into <head>
-    // before the first shell chunk).
-    expect(html).toContain("<div hidden");
-    expect(html).toContain('href="http://trailingslash.com/a/"');
+    // The body branch returns the tags as elements, which the caller renders
+    // inside its hidden body container, as Next.js's MetadataWrapper does.
+    expect(html).toContain('<link rel="canonical" href="http://trailingslash.com/a/"/>');
   });
 
   it("body placement: no slash inserted before query string", () => {
@@ -3806,26 +4125,26 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
     const html = renderToStaticMarkup(node as React.ReactElement);
 
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="icon" href="\/favicon\.ico">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="icon" href="\/favicon\.ico"\/>/,
     );
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="apple-touch-icon" href="\/apple-touch-icon\.png">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="apple-touch-icon" href="\/apple-touch-icon\.png"\/>/,
     );
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="shortcut icon" href="\/shortcut\.png">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="shortcut icon" href="\/shortcut\.png"\/>/,
     );
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="apple-touch-icon-precomposed" href="\/precomposed\.png">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="apple-touch-icon-precomposed" href="\/precomposed\.png"\/>/,
     );
     expect(html).toMatch(
-      /<link data-vinext-streamed-icon="[^"]+" rel="mask-icon" href="\/mask\.svg">/,
+      /<link data-vinext-streamed-icon="[^"]+" rel="mask-icon" href="\/mask\.svg"\/>/,
     );
     expect(html).toContain(
       `document.querySelectorAll('body link[rel="icon"], body link[rel="apple-touch-icon"]').forEach(el => document.head.appendChild(el))`,
     );
     expect(html).toContain(`const a='data-vinext-streamed-icon'`);
     expect(html).toContain(`.sort((l,r)=>o(l)-o(r)).forEach(el=>document.head.appendChild(el))`);
-    expect(html).toMatch(/<script>document\.querySelectorAll[\s\S]*<\/script><\/div>$/);
+    expect(html).toMatch(/<script>document\.querySelectorAll[^<]*<\/script>/);
   });
 
   it("body placement: uses opaque icon keys that vary with pathname and metadata", () => {
@@ -3891,7 +4210,8 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
     // type check and once for the value. A second serialization would read it
     // four times.
     expect(titleReads).toBe(2);
-    expect(html).toContain(`<title>${title}</title>`);
+    // The marker-looking title is text, so it keeps the placeholder.
+    expect(html).toContain(`<title>${title.replaceAll('"', "&quot;")}</title>`);
     expect(html).not.toContain(' data-injected="true"');
     expect(html).not.toContain("/icons");
   });
@@ -3912,7 +4232,71 @@ describe("createAppPageRouteBodyMetadata (body-placement canonical)", () => {
     );
     const html = renderToStaticMarkup(node as React.ReactElement);
 
-    expect(html).toMatch(/<script nonce="test-nonce">[\s\S]*<\/script><\/div>$/);
+    expect(html).toMatch(/<script nonce="test-nonce">document\.querySelectorAll[^<]*<\/script>/);
+  });
+
+  it("body placement: the document holds one <title>, and the inline Flight carries no tag markup", async () => {
+    // metadata-streaming-cache-components-default-bots: dynamic generateMetadata
+    // streams into the hidden body container. The node travels twice: rendered
+    // as HTML, and in the Flight payload inlined into `.rsc.push(...)` scripts,
+    // which escape only `<!--` and `<script` (#4243). An HTML string prop
+    // would put a second literal `<title>` into the document.
+    const { renderToReadableStream } = await import("react-dom/server.edge");
+    const { createRscEmbedTransform } =
+      await import("../packages/vinext/src/server/app-ssr-stream.js");
+    const node = createAppPageRouteBodyMetadata(
+      { title: "Streamed title", description: "Streamed description" },
+      "/fully-dynamic",
+      "body",
+    );
+
+    // Flight encodes an element as ["$", type, key, props], with its props as
+    // JSON; components become references.
+    const toFlightRow = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(toFlightRow);
+      if (_React.isValidElement<Record<string, unknown>>(value)) {
+        const props = Object.fromEntries(
+          Object.entries(value.props).map(([name, prop]) => [name, toFlightRow(prop)]),
+        );
+        if (value.type === _React.Fragment) return props.children ?? null;
+        return ["$", typeof value.type === "string" ? value.type : "$L1", value.key, props];
+      }
+      return value;
+    };
+    const flight = `0:${JSON.stringify(toFlightRow(node))}\n`;
+    const embed = createRscEmbedTransform(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(flight));
+          controller.close();
+        },
+      }),
+    );
+    const embedScripts = new TextDecoder().decode(await embed.finalize());
+
+    const stream = await renderToReadableStream(
+      _React.createElement(
+        "html",
+        null,
+        _React.createElement("head"),
+        _React.createElement(
+          "body",
+          null,
+          _React.createElement(
+            "div",
+            { hidden: true },
+            _React.createElement(_React.Suspense, { fallback: null }, node),
+          ),
+        ),
+      ),
+    );
+    await stream.allReady;
+    const html = (await new Response(stream).text()) + embedScripts;
+
+    expect(html.split("<title>")).toHaveLength(2);
+    expect(html).toContain("<title>Streamed title</title>");
+    expect(embedScripts).toContain(".rsc.push(");
+    expect(embedScripts).not.toMatch(/<(title|meta|link)\b/);
   });
 });
 
@@ -4160,6 +4544,8 @@ describe("fetch cache (extended fetch with next options)", () => {
     const { withFetchCache } = await import("../packages/vinext/src/shims/fetch-cache.js");
     const { setCacheHandler, MemoryCacheHandler } =
       await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
 
     // Fresh cache handler for isolation
     setCacheHandler(new MemoryCacheHandler());
@@ -4172,43 +4558,51 @@ describe("fetch cache (extended fetch with next options)", () => {
 
     const cleanup = withFetchCache();
     try {
-      const resp1 = await fetch(`${mockServerUrl}/swr`, {
-        next: { revalidate: 1 },
-      });
-      const data1 = await resp1.json();
-      expect(data1.count).toBe(1);
-      expect(fetchCallCount).toBe(1);
+      // An ordinary App Router request serves the stale entry and refetches
+      // it in the background, like Next.js's patch-fetch. Outside any request
+      // scope vinext refreshes in the foreground, as the function caches do.
+      await runWithRequestContext(
+        createRequestContext({ unstableCacheRevalidation: "background" }),
+        async () => {
+          const resp1 = await fetch(`${mockServerUrl}/swr`, {
+            next: { revalidate: 1 },
+          });
+          const data1 = await resp1.json();
+          expect(data1.count).toBe(1);
+          expect(fetchCallCount).toBe(1);
 
-      // Advance time past the revalidate window so the entry becomes stale.
-      now += 2000;
+          // Advance time past the revalidate window so the entry becomes stale.
+          now += 2000;
 
-      // Second fetch returns stale cached value but triggers background refetch.
-      const resp2 = await fetch(`${mockServerUrl}/swr`, {
-        next: { revalidate: 1 },
-      });
-      const data2 = await resp2.json();
-      expect(data2.count).toBe(1);
+          // Second fetch returns stale cached value but triggers background refetch.
+          const resp2 = await fetch(`${mockServerUrl}/swr`, {
+            next: { revalidate: 1 },
+          });
+          const data2 = await resp2.json();
+          expect(data2.count).toBe(1);
 
-      // Wait for the background revalidation fetch to hit the network.
-      await new Promise<void>((resolve, reject) => {
-        const start = originalNow();
-        const tick = () => {
-          if (fetchCallCount >= 2) return resolve();
-          if (originalNow() - start > 1000) {
-            return reject(new Error("timed out waiting for background revalidation"));
-          }
-          setTimeout(tick, 10);
-        };
-        tick();
-      });
+          // Wait for the background revalidation fetch to hit the network.
+          await new Promise<void>((resolve, reject) => {
+            const start = originalNow();
+            const tick = () => {
+              if (fetchCallCount >= 2) return resolve();
+              if (originalNow() - start > 1000) {
+                return reject(new Error("timed out waiting for background revalidation"));
+              }
+              setTimeout(tick, 10);
+            };
+            tick();
+          });
 
-      // Third fetch should read the refreshed cache value.
-      const resp3 = await fetch(`${mockServerUrl}/swr`, {
-        next: { revalidate: 1 },
-      });
-      const data3 = await resp3.json();
-      expect(data3.count).toBe(2);
-      expect(fetchCallCount).toBe(2);
+          // Third fetch should read the refreshed cache value.
+          const resp3 = await fetch(`${mockServerUrl}/swr`, {
+            next: { revalidate: 1 },
+          });
+          const data3 = await resp3.json();
+          expect(data3.count).toBe(2);
+          expect(fetchCallCount).toBe(2);
+        },
+      );
     } finally {
       cleanup();
       setCacheHandler(new MemoryCacheHandler());

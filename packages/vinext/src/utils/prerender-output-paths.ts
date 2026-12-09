@@ -73,6 +73,59 @@ export function getRscOutputPath(
   return toOutputUrlPath(urlPath).replace(/^\//, "") + ".rsc";
 }
 
+/**
+ * Determine the private resume data cache path for a prerendered fallback
+ * shell, which the shell entry's `postponed` value is seeded from.
+ */
+export function getPostponedOutputPath(urlPath: string): string {
+  if (urlPath === "/") return "index.postponed";
+  return toOutputUrlPath(urlPath).replace(/^\//, "") + ".postponed";
+}
+
+/**
+ * Determine the payload path of a Cache Components page's static shell, the
+ * RSC payload its per-segment responses were split from. It is seeded as the
+ * static shell entry's `rscData` (`appIsrStaticShellRscKey`).
+ */
+export function getStaticShellRscOutputPath(urlPath: string): string {
+  if (urlPath === "/") return "index.static-shell.rsc";
+  return toOutputUrlPath(urlPath).replace(/^\//, "") + ".static-shell.rsc";
+}
+
+/**
+ * Determine the file of one per-segment prefetch response, Next.js's
+ * `<route>.segments<key>.segment.rsc` layout beside the route's `.rsc`
+ * (the deploy suite's `vary-params-base-dynamic` derives it from the request). The route
+ * part goes through the same mapping as the `.rsc` file, so `/index` and `/`
+ * never share a directory. `segmentKey` is the `Next-Router-Segment-Prefetch`
+ * value (`/_tree`, `/_index`, `/$d$slug/__PAGE__`, ...); a key with a `.` or
+ * `..` part throws a {@link PagePathMismatchError}.
+ */
+export function getSegmentOutputPath(urlPath: string, segmentKey: string): string {
+  const base = urlPath === "/" ? "/index" : toOutputUrlPath(urlPath);
+  const filePath = `${base}.segments${segmentKey}.segment.rsc`;
+  toOutputUrlPath(filePath);
+  return filePath.replace(/^\//, "");
+}
+
+/**
+ * Determine the file of one per-segment prefetch response in `output:
+ * "export"`, which a static host serves by URL: Next.js's
+ * `<route>/__next<key with "/" as ".">.txt` (export/index.ts, beside
+ * `convertSegmentPathToStaticExportFilename`), the URL its client requests in
+ * export mode (segment-cache/cache.ts, `addSegmentPathToUrlInOutputExportMode`).
+ * Like Next.js it uses the route as requested, so neither trailingSlash nor
+ * the `/index` mapping applies, and the key, having no `/` left, stays in the
+ * route's directory. A route with a dot segment throws a
+ * {@link PagePathMismatchError}.
+ */
+export function getStaticExportSegmentOutputPath(urlPath: string, segmentKey: string): string {
+  toOutputUrlPath(urlPath);
+  const routeDir = urlPath.replace(/^\/+|\/+$/g, "");
+  const fileName = `__next${segmentKey.replace(/\//g, ".")}.txt`;
+  return routeDir === "" ? fileName : `${routeDir}/${fileName}`;
+}
+
 /** Determine the binary artifact path for a prerendered App Route response. */
 export function getAppRouteOutputPath(urlPath: string): string {
   if (urlPath === "/") return "index.route";

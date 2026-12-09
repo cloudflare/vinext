@@ -2,6 +2,7 @@
 
 import { runWithExecutionContext, type ExecutionContextLike } from "vinext/shims/request-context";
 import { createWorkerRevalidationContext } from "./worker-revalidation-context.js";
+import { withCloudflarePlatform } from "./worker-cloudflare-platform.js";
 import {
   isPagesResponseStageProps,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
@@ -159,6 +160,9 @@ export async function renderPagesResponse(
         handleAppPrerenderEndpoint(request, {
           isPrerenderEnabled: () => true,
           loadPagesRoutes: async () => pagesEntry.pageRoutes,
+          // The build reads the built _app and _error from this stage, the one
+          // that imports user pages, to classify pages the way Next.js does.
+          loadPagesBuildInfo: async () => pagesEntry.__pagesBuildInfo(),
           pathname: new URL(request.url).pathname,
           staticParamsMap: {},
         }),
@@ -178,6 +182,8 @@ export async function renderPagesResponse(
           new URL(request.url).origin,
           cacheabilityContext.hostRuntime ?? "node",
           initialResponseHeaders,
+          undefined,
+          props.middlewareSetCookies,
         );
       });
     }
@@ -202,7 +208,9 @@ export async function renderPagesResponse(
         null,
         cacheabilityContext,
         renderHeaders,
-        props.renderOptions ?? undefined,
+        props.middlewareSetCookies
+          ? { ...props.renderOptions, middlewareSetCookies: props.middlewareSetCookies }
+          : (props.renderOptions ?? undefined),
         initialResponseHeaders,
       ),
     );
@@ -258,5 +266,13 @@ export function handleResponseStage(
   dispatchRequestStage: VinextRequestStageTransport,
   options: VinextResponseStageDispatchOptions,
 ): Promise<Response> {
-  return renderPagesResponse(request, env, ctx, props, undefined, dispatchRequestStage, options);
+  // The adapter restored the client's `cf` on this request, so
+  // getCloudflareContext() in the render reads it as a single-stage Worker's does.
+  return withCloudflarePlatform(
+    request,
+    env,
+    ctx,
+    () => renderPagesResponse(request, env, ctx, props, undefined, dispatchRequestStage, options),
+    "node",
+  );
 }

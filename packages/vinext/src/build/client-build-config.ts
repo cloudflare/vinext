@@ -26,6 +26,7 @@ const ROUTE_OWNED_CLIENT_SHIMS = new Set([
   "layout-segment-context",
   "legacy-image",
   "link",
+  "loadable-context",
   "offline",
   "router",
   "script",
@@ -215,7 +216,14 @@ export function createClientManualChunks(
     if (slashedId.startsWith(shimsDir)) {
       const relativeId = slashedId.slice(shimsDir.length).split("?", 1)[0] ?? "";
       const extensionIndex = relativeId.lastIndexOf(".");
-      const shimName = extensionIndex === -1 ? relativeId : relativeId.slice(0, extensionIndex);
+      const fileName = extensionIndex === -1 ? relativeId : relativeId.slice(0, extensionIndex);
+      // A public `next/*` entry resolves to its facade, `shims/next/<shim>`,
+      // which re-exports the shim (see `publicNextShimModule`). The facade is
+      // the client reference a Server Component's `next/link` import names, so
+      // it is chunked as its shim is: a route-owned shim's facade stays out of
+      // the always-loaded "vinext" chunk, as Next.js loads next/link with the
+      // routes that render it.
+      const shimName = fileName.startsWith("next/") ? fileName.slice("next/".length) : fileName;
       const ownedShims = preserveRouteBoundaries
         ? ROUTE_OWNED_CLIENT_SHIMS
         : PAGE_OWNED_CLIENT_SHIMS;

@@ -143,6 +143,31 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     });
 
     expect(code).toContain('prefetchInlining: {"maxBundleSize":9007199254740991,"maxSize":512}');
+    expect(code).toContain("app-route-tree-prefetch.js");
+    expect(code).toContain("app-prefetch-hints-flight.js");
+    expect(code).toContain("collectPrefetchHints: __collectPrefetchHints");
+  });
+
+  it("omits prefetch-inlining measurement code from ordinary RSC entries", () => {
+    const code = generateRscEntry("/tmp/test/app", minimalRoutes, null, [], null, "", false);
+
+    // With inlining off the build still writes each route's tree (no
+    // inlining bits), but nothing is measured.
+    expect(code).not.toContain("app-prefetch-hints-flight.js");
+    expect(code).not.toContain("__measureAppRouteTreePrefetchSizes");
+    expect(code).toContain("prefetchInlining: false });");
+  });
+
+  it("configures every route tree with the app's config", () => {
+    const code = generateRscEntry("/tmp/test/app", minimalRoutes, null, [], null, "", false, {
+      cacheComponents: true,
+      prefetchInlining: { maxBundleSize: 10240, maxSize: 2048 },
+    });
+
+    expect(code).toContain(
+      '__configureRouteTreePrefetch({\n  cacheComponents: true,\n  prefetchInlining: {"maxBundleSize":10240,"maxSize":2048},\n});',
+    );
+    expect(code).toContain("const __collected = __readBuildPrefetchHints(pattern);");
   });
 
   it("routes hybrid Pages API misses through the Pages server entry", () => {
@@ -160,7 +185,7 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     expect(code).toContain("server/app-pages-bridge.js");
     expect(code).toContain("return __renderPagesFallback(");
     expect(code).toContain("pagesDataRequest");
-    expect(code).toContain('return import.meta.viteRsc.loadModule("ssr", "index");');
+    expect(code).toContain("return __loadSsrEntry();");
     expect(code).toContain("buildId: process.env.__VINEXT_BUILD_ID ?? null");
     expect(code).toContain("buildRequestHeaders: __buildRequestHeadersFromMiddlewareResponse");
     expect(code).toContain(
@@ -189,11 +214,13 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     // The production App Router entry loads the SSR environment's "index"
     // module for Pages fallbacks. That bridge must expose the Pages API
     // dispatcher as well as page rendering, and the loaded page's data kind
-    // for a render whose cache entry every host shares.
+    // for a render whose cache entry every host shares, and what the built
+    // _app and _error define for the build report.
     const code = generateSsrEntry(true);
 
     expect(code).toContain(`export {
   __ensureInstrumentation,
+  __pagesBuildInfo,
   getRuntimePageDataKind,
   handleApiRoute,
   matchApiRoute,
@@ -221,6 +248,10 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     });
 
     expect(code).toContain('export const __crossOrigin = "use-credentials";');
+    // The server font stylesheets link with it too, in route and boundary renders.
+    expect(code).toContain('const __fontCrossOrigin = {"crossOrigin":"use-credentials"};');
+    expect(code).toContain("{ styles, preloads, links, stylesheets, ...__fontCrossOrigin }");
+    expect(code).toContain("fontCrossOrigin: __fontCrossOrigin.crossOrigin,");
   });
 
   it("includes config pattern matching function for regex patterns", () => {
@@ -238,7 +269,8 @@ describe("App Router next.config.js features (generateRscEntry)", () => {
     expect(code).toContain("const __appRscHandler = createAppRscHandler({");
     expect(code).toContain("export default __appRscHandler;");
     expect(code).toContain("configRedirects: __configRedirects");
-    expect(code).toContain("dispatchMatchedPage({");
+    expect(code).toContain("dispatchMatchedPage(__pageArgs) {");
+    expect(code).toContain("withRequest(requestArgs) {");
     expect(code).toContain("    rootParams,\n    request,");
     expect(code).toContain("      rootParams,\n      probeLayoutAt");
     expect(code).toContain("dispatchMatchedRouteHandler({");

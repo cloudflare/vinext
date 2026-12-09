@@ -1,9 +1,14 @@
+import {
+  resolveInterceptingAppPathname,
+  resolveRscRewriteHeaders,
+} from "./app-rsc-rewrite-headers.js";
 import type {
   NextHeader,
   NextI18nConfig,
   NextRedirect,
   NextRewrite,
 } from "../config/next-config.js";
+import type { AppPageSegmentData } from "vinext/shims/cache-handler";
 import type { BasePathMatchState } from "../config/config-matchers.js";
 import { requestContextFromRequest } from "../config/request-context.js";
 import {
@@ -11,7 +16,7 @@ import {
   normalizePathnameForRouteMatchStrict,
 } from "../routing/utils.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
-import { traceFindPageComponents } from "./pages-execution-tracing.js";
+import { tracePrepareRouteModule, traceRouteModuleLoad } from "./pages-execution-tracing.js";
 import { isExternalUrl } from "../utils/external-url.js";
 import {
   getActiveDraftModeState,
@@ -25,6 +30,7 @@ import {
   runStaticParamsCheckDetached,
   runWithHeadersContext,
 } from "vinext/shims/headers";
+import { resolveDevStaticFileSignal } from "./dev-static-file-signal.js";
 import {
   ACTION_REVALIDATED_HEADER,
   FLIGHT_HEADERS,
@@ -34,24 +40,32 @@ import {
   RSC_ACTION_HEADER,
   RSC_HEADER,
   VINEXT_MW_CTX_HEADER,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  VINEXT_PRERENDER_PARAM_MATCHING_PATH,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
+  VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
   VINEXT_PARAMS_HEADER,
   VINEXT_RENDERED_PATH_AND_SEARCH_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
-  VINEXT_MOUNTED_LAYOUTS_HEADER,
+  NEXT_ROUTER_STATE_TREE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
+  VINEXT_PAGES_NOT_FOUND_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
+  responseWithoutMiddlewareSetCookie,
 } from "./headers.js";
-import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
+import { carriesFlightRouterState } from "./app-mounted-layouts.js";
 import type { ReactFormState } from "react-dom/client";
 import {
   getRequestExecutionContext,
@@ -66,9 +80,11 @@ import {
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import { flattenErrorCauses } from "../utils/error-cause.js";
+import { isDomainLocaleUrl } from "../utils/domain-locale.js";
 import {
   hasBasePath,
   removeTrailingSlash,
+  resolveConfigRewriteBasePath,
   restoreBasePath,
   stripBasePath,
 } from "../utils/base-path.js";
@@ -111,6 +127,7 @@ import {
   finalizeAppRscResponse,
   isAppRscResponseConfigHeadersApplied,
   isStreamedActionRedirectResponse,
+  loadConfigHeaders,
   markAppRscApplicationResponse,
   markAppRscRouteHandlerResponse,
   markAppRscResponseConfigHeadersApplied,
@@ -126,6 +143,7 @@ import {
 } from "./app-page-navigation-params.js";
 import { buildNextDataNotFoundResponse, normalizePagesDataRequest } from "./pages-data-route.js";
 import {
+  detectPathnameLocale,
   isLocaleRedirect,
   normalizeDefaultLocalePathname,
   shouldRestoreLocaleRootTrailingSlash,
@@ -145,7 +163,10 @@ import { openForwardedMiddlewareContext } from "./forwarded-middleware-context.j
 import type { PagesRouteDataKind } from "./pages-route-data-kind.js";
 import { hasPagesPreviewCookie } from "./pages-response-stage.js";
 import { isInterceptionMatchedUrlPath, normalizePath } from "./normalize-path.js";
-import { getRenderedConcreteUrlPathsForRoute } from "./pregenerated-concrete-paths.js";
+import {
+  getRenderedConcreteUrlPathsForRoute,
+  normalizePregeneratedPathname,
+} from "./pregenerated-concrete-paths.js";
 import { getScriptNonceFromHeaderSources } from "./csp.js";
 import { buildPageCacheTags } from "./implicit-tags.js";
 import { parseNextHttpErrorDigest } from "./next-error-digest.js";
@@ -158,6 +179,7 @@ import {
   type ImageConfig,
 } from "./image-optimization.js";
 import { runWithPrerenderWorkUnit } from "./prerender-work-unit-setup.js";
+import { collectPrerenderAfterTasks } from "./prerender-after-tasks.js";
 import { buildPostMwRequestContext } from "./app-post-middleware-context.js";
 import type { AppRscRenderMode } from "./app-rsc-render-mode.js";
 import type { AppPagePprFallbackCacheShell } from "./app-ppr-fallback-shell.js";
@@ -170,6 +192,7 @@ import {
   SERVER_ACTION_CACHE_CONTROL,
 } from "./cache-control.js";
 import {
+  basePathRootRedirect,
   cloneRequestWithHeaders,
   cloneRequestWithUrl,
   filterInternalHeaders,
@@ -191,6 +214,7 @@ import {
   isRouteTreePrefetchRequest,
   type AppRouteTreePrefetchRoute,
   type PrefetchInliningConfig,
+  type TreePrefetch,
 } from "./app-route-tree-prefetch.js";
 import {
   markRouteCacheabilityDynamic,
@@ -227,7 +251,10 @@ import {
 } from "./response-stage-policy.js";
 import {
   consumeResponseStageLinkProvenance,
+  consumeResponseStageRouteHandlerCachePolicy,
   copyLinkHeaderProvenance,
+  hasRouteHandlerCachePolicyHeaders,
+  markRouteHandlerCachePolicyHeaders,
 } from "./app-response-header-provenance.js";
 import { traceAppPageRender } from "./app-page-tracing.js";
 import { runOutsideWorkStoreScope } from "vinext/shims/internal/work-store-scope";
@@ -236,9 +263,21 @@ import {
   replaceFrameworkRequestRoute,
   resetFrameworkRequestRoute,
   setFrameworkRequestRoute,
+  getRequestReceivedTime,
   traceFrameworkRequest,
 } from "./request-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { isNonHtmlSubresourceRequest } from "./non-html-sec-fetch-dest.js";
+import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
+
+// Memoized lazy loaders (cloudflare/vinext#2663, @jlucaso1). The dynamic
+// imports keep these chunks out of the startup graph, but the module never
+// changes at runtime, so re-running import() on every request only pays
+// resolution again: with ESM loader hooks registered (Sentry, OpenTelemetry
+// via module.register()), each one is a synchronous hooks-thread round trip.
+const loadConfigMatchers = memoizeModuleLoader(() => import("../config/config-matchers.js"));
+const loadAppMiddleware = memoizeModuleLoader(() => import("./app-middleware.js"));
+const loadFetchCache = memoizeModuleLoader(() => import("vinext/shims/fetch-cache"));
 
 type AppPageParams = Record<string, string | string[]>;
 type RequestContext = ReturnType<typeof requestContextFromRequest>;
@@ -249,6 +288,9 @@ type StaticParamsMap = AppPrerenderStaticParamsMap;
 type RootParamNamesMap = AppPrerenderRootParamNamesMap;
 
 type AppRscMiddlewareContext = AppMiddlewareContext;
+
+/** Redirect statuses an interception source authorization may follow once. */
+const FOLLOWABLE_SOURCE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /**
  * Decode an interception context to the canonical source pathname it names.
@@ -339,6 +381,19 @@ function haveSamePageParams(first: AppPageParams, second: AppPageParams): boolea
     }
   }
   return true;
+}
+
+/**
+ * `cleanPathname` is already decoded once, but the matcher decodes its captures
+ * as if they were raw. A literal `%` (from `%25`) then fails that second
+ * decode or turns into another character, so the cache path no longer matches
+ * the request's own params. Escaping the literal percents first makes the
+ * matcher's decode a no-op for them. The `%2F`-style escapes that decoding
+ * keeps for path delimiters stay as they are. Next.js stopped decoding these
+ * captures twice in vercel/next.js#99121.
+ */
+function escapeDecodedPathnamePercents(pathname: string): string {
+  return pathname.replace(/%(?!2f|23|3f|5c)/gi, "%25");
 }
 
 function rewriteCachePathname(sourcePathname: string, resolvedPathname: string): string {
@@ -465,6 +520,13 @@ type AppRscRouteMatch<TRoute> = {
    * renders that tree whole, from the slot owner's route.
    */
   interceptionRendersWholeInterceptingRoute?: boolean;
+  /**
+   * The folders from app/ down to the intercepting page, and the params that
+   * fill its app path, which Next.js's interception rewrite renders (see
+   * app-rsc-rewrite-headers.ts).
+   */
+  interceptingPageSegments?: readonly string[] | null;
+  interceptingPageParams?: AppPageParams;
   params: AppPageParams;
   route: TRoute;
 };
@@ -652,6 +714,8 @@ type DispatchMatchedPageOptions<TRoute> = {
   route: TRoute;
   scriptNonce?: string;
   searchParams: URLSearchParams;
+  /** Recompute a data cache entry: resume no stored shell and produce none. */
+  regeneratesDataEntry?: boolean;
   renderMode: AppRscRenderMode;
   /** Render the document whole before its first byte (a regeneration or warm-up). */
   renderWholeDocument?: boolean;
@@ -819,15 +883,22 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
    */
   ensureRouteLoaded?: (route: TRoute) => unknown;
   /**
-   * Whether a loaded page rejects these params under `dynamicParams = false`.
-   * Absent in the request-only stage, which has no route modules and sends
-   * route tree prefetches to the full graph.
+   * Whether a loaded page rejects these params at routing: under
+   * `dynamicParams = false`, or a `not-found` param matching mode. Absent in
+   * the request-only stage, which has no route modules and sends route tree
+   * prefetches to the full graph.
    */
   isDynamicParamsMiss?: (
     route: TRoute,
     params: AppPageParams,
     pathname: string,
   ) => Promise<boolean>;
+  /**
+   * The params a loaded page only accepts at their build-time values, which
+   * its route tree prefetch marks with the closed-param hints. Absent in the
+   * request-only stage, like `isDynamicParamsMiss`.
+   */
+  resolveClosedParamNames?: (route: TRoute) => readonly string[];
   ensureInstrumentation?: (ctx: ExecutionContextLike | null) => Promise<void>;
   /**
    * Register cache adapters configured via the vinext() `cache` option. Wired
@@ -849,6 +920,34 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
   getPrerenderMetadataRoutePaths?: (
     request: AppPrerenderMetadataRoutePathsRequest,
   ) => Promise<unknown>;
+  /**
+   * Measures a page's segment prefetch hints from its prerendered Flight
+   * payload. Present only when `experimental.prefetchInlining` is on.
+   */
+  collectPrefetchHints?: (options: {
+    pathname: string;
+    pattern: string;
+    rscData: Uint8Array;
+  }) => Promise<TreePrefetch | null>;
+  /**
+   * Splits a prerendered page's Flight payload into its segment prefetch
+   * responses (server/app-segment-data.ts), for a page without Cache
+   * Components. Null when the path isn't that route's page.
+   */
+  collectSegmentData?: (options: {
+    pathname: string;
+    pattern: string;
+    rscData: Uint8Array;
+  }) => Promise<AppPageSegmentData | null>;
+  /**
+   * The route skeleton stored with a page's entry (its `/_tree` segment data):
+   * the static shell's under Cache Components, else the RSC entry's. Null when
+   * the page has no stored entry, or an expired one.
+   */
+  readRouteTreeSkeleton?: (options: {
+    cachePathname: string;
+    cleanPathname: string;
+  }) => Promise<ArrayBuffer | null>;
   createPprFallbackShells?: (
     route: Pick<AppRscHandlerRoute, "params" | "pattern" | "rootParamNames">,
     params: AppPageParams,
@@ -867,14 +966,23 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
   isDev: boolean;
   hasInterceptionId: (interceptionId: string) => boolean;
   loadPrerenderPagesRoutes?: () => Promise<unknown>;
+  /** The hybrid Pages server's build info (server/pages-build-info.ts). */
+  loadPrerenderPagesBuildInfo?: () => Promise<unknown>;
   matchInterceptRoute?: (
     pathname: string,
     sourcePathname: string,
     interceptionId?: string | null,
     acceptsSourceWithoutSlot?: boolean,
   ) => AppRscRouteMatch<TRoute> | null;
-  matchRoute: (pathname: string) => AppRscRouteMatch<TRoute> | null;
-  matchRequestRoute?: (pathname: string) => AppRscRouteMatch<TRoute> | null;
+  /** `excludedRoutes`: routes that already rejected the path, to route past. */
+  matchRoute: (
+    pathname: string,
+    excludedRoutes?: ReadonlySet<TRoute>,
+  ) => AppRscRouteMatch<TRoute> | null;
+  matchRequestRoute?: (
+    pathname: string,
+    excludedRoutes?: ReadonlySet<TRoute>,
+  ) => AppRscRouteMatch<TRoute> | null;
   /** `matchRequestRoute` without its decoded static page substitution. */
   matchRawRequestRoute?: (pathname: string) => AppRscRouteMatch<TRoute> | null;
   /**
@@ -892,7 +1000,11 @@ export type CreateAppRscHandlerOptions<TRoute extends AppRscHandlerRoute> = {
   prefetchInlining?: PrefetchInliningConfig;
   renderNotFound: (options: RenderNotFoundOptions<TRoute>) => Promise<Response | null>;
   renderPagesFallback?: (options: RenderPagesFallbackOptions) => Promise<Response | null>;
+  /** Renders a hybrid build's Pages Router 404 page for `pagesUrl` without matching it. */
+  renderPagesNotFound?: (request: Request, pagesUrl: string) => Promise<Response>;
   rootParamNamesByPattern?: RootParamNamesMap;
+  /** Every page route's parameter matching policy, for the prerender endpoint. */
+  resolvePrerenderParamMatchingPolicies?: () => Promise<unknown>;
   setNavigationContext: (context: NavigationContextValue) => void;
   /** next.config `skipProxyUrlNormalize`. */
   skipProxyUrlNormalize?: boolean;
@@ -951,7 +1063,7 @@ async function applyRewrite(
   if (!HAS_CONFIG_REWRITES || !options.rewrites.length) return null;
 
   const sourcePathname = options.paramsPathname ?? cleanPathname;
-  const configMatchers = await import("../config/config-matchers.js");
+  const configMatchers = await loadConfigMatchers();
   const rewritten = configMatchers.matchRewrite(
     sourcePathname,
     options.rewrites,
@@ -967,7 +1079,7 @@ async function applyRewrite(
     if (validationResponse) return validationResponse;
     // Next.js applies middleware's request-header override before any config
     // rewrite, so the external origin receives the post-middleware headers.
-    const { requestWithMiddlewareContextHeaders } = await import("./app-middleware.js");
+    const { requestWithMiddlewareContextHeaders } = await loadAppMiddleware();
     const proxyRequest = requestWithMiddlewareContextHeaders(
       options.request,
       options.middlewareContext,
@@ -1009,6 +1121,50 @@ function pathnameForResolvedUrl(resolvedUrl: string): string {
 }
 
 /**
+ * Drop the default locale that config matching spliced into a locale-less
+ * request when a generated i18n rewrite carried it into the destination.
+ *
+ * Config rewrites match `/${defaultLocale}${pathname}` (the domain's default
+ * on a locale domain, see `normalizeDefaultLocalePathname`), and
+ * `applyLocaleToRoutes` prefixes every local destination with
+ * `/:nextInternalLocale`, so `/old/123` on the `nl-NL` domain rewrites to
+ * `/nl-NL/plain/123`. Pages routes match the locale-stripped pathname and
+ * infer the same locale from the host again, but App routes own explicit
+ * locale segments and match the literal pathname: the inferred prefix let
+ * `app/[lang]/[...slug]` claim the request instead of `app/plain/[id]` (or
+ * made it a 404 without such a route). Next.js remembers that the prefix was
+ * inferred, keeps that only while the destination is the generated
+ * `/:nextInternalLocale` form and captured the inferred locale, and then
+ * matches App routes without it. A request or a destination that names its
+ * locale keeps it, and a later rewrite phase splices it in again.
+ *
+ * Ported from Next.js: packages/next/src/server/lib/router-utils/resolve-routes.ts
+ * (`localePathWasInferred`, vercel/next.js#98726).
+ */
+function stripInferredRewriteLocale(
+  options: { hostname: string; i18n: NextI18nConfig | null },
+  /** The pathname the rule was matched for, before the locale was spliced in. */
+  matchedPathname: string,
+  rewrite: NextRewrite,
+  destination: string,
+): string {
+  const { i18n } = options;
+  if (!i18n || !rewrite.destination.startsWith("/:nextInternalLocale")) return destination;
+  if (detectPathnameLocale(matchedPathname, i18n.locales)) return destination;
+  const inferredLocale = detectPathnameLocale(
+    normalizeDefaultLocalePathname(matchedPathname, i18n, { hostname: options.hostname }),
+    i18n.locales,
+  );
+  if (!inferredLocale || detectPathnameLocale(destination, i18n.locales) !== inferredLocale) {
+    return destination;
+  }
+  const segment = destination.split("/", 2)[1]!;
+  const rest = destination.slice(segment.length + 1);
+  // `/nl-NL`, `/nl-NL?x` and `/nl-NL#x` are the root.
+  return rest.startsWith("/") ? rest : `/${rest}`;
+}
+
+/**
  * Percent-encode the code points the URL parser encodes in a path (so `é`
  * becomes `%C3%A9`) without resolving dot segments or `\`: Next.js only parses
  * a rewrite destination's template, so a captured `../admin` stays verbatim.
@@ -1043,7 +1199,7 @@ async function applyConfigHeadersToMiddlewareRedirect(
   if (response.status < 300 || response.status >= 400) return response;
   if (!HAS_CONFIG_HEADERS || !options.configHeaders.length) return response;
 
-  const { applyConfigHeadersToResponse } = await import("./config-headers.js");
+  const { applyConfigHeadersToResponse } = await loadConfigHeaders();
   const headers = new Headers();
   applyConfigHeadersToResponse(headers, {
     configHeaders: options.configHeaders,
@@ -1092,6 +1248,10 @@ function withNeverCacheControl(
 ): Response {
   // An upgrade is never cached, and rebuilding it drops its webSocket.
   if (isWebSocketUpgradeResponse(response)) return response;
+  // A Route Handler that set its own policy on a request whose path differs
+  // from its cache path keeps it: vinext's shared cache was bypassed, and
+  // Next.js's app-route template sends a handler's headers unchanged.
+  if (hasRouteHandlerCachePolicyHeaders(response.headers)) return response;
   const applyNoStore = (headers: Headers): void => {
     applyCdnResponseHeaders(headers, { cacheControl });
   };
@@ -1123,6 +1283,37 @@ function withUnmatchedRouteCacheControl(response: Response): Response {
   return markedResponse;
 }
 
+function withoutPagesNotFoundMarker(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.delete(VINEXT_PAGES_NOT_FOUND_HEADER);
+  return preserveFullyBufferedBodyMetadata(
+    response,
+    new Response(response.body, {
+      headers,
+      status: response.status,
+      statusText: response.statusText,
+    }),
+  );
+}
+
+/** Give an App not-found that replaces a Pages notFound the source route's Cache-Control. */
+function withPagesNotFoundCacheControl(
+  appNotFoundResponse: Response,
+  pagesNotFoundResponse: Response,
+): Response {
+  const cacheControl = pagesNotFoundResponse.headers.get("Cache-Control");
+  const headers = new Headers(appNotFoundResponse.headers);
+  if (cacheControl !== null) headers.set("Cache-Control", cacheControl);
+  return preserveFullyBufferedBodyMetadata(
+    appNotFoundResponse,
+    new Response(appNotFoundResponse.body, {
+      headers,
+      status: appNotFoundResponse.status,
+      statusText: appNotFoundResponse.statusText,
+    }),
+  );
+}
+
 // As in Next.js, every response to a Server Action carries its never-cache
 // policy, reasserted after next.config headers and over middleware's.
 const serverActionResponses = new WeakSet<Response>();
@@ -1139,6 +1330,56 @@ function markServerActionResponse(response: Response): Response {
 function withServerActionCacheControl(response: Response): Response {
   if (isStreamedActionRedirectResponse(response)) return response;
   return withNeverCacheControl(response, SERVER_ACTION_CACHE_CONTROL);
+}
+
+/**
+ * The route skeleton `/_tree` sends after the tree (server/app-segment-data.ts):
+ * the one stored with the page's entry. Under Cache Components in production,
+ * a page without a stored shell gets one rendered first, through the root
+ * segment's prefetch, as its segment prefetches would render it; without
+ * Cache Components a page's entry is written by its prerender, its first
+ * request or an ISR regeneration, and `/_tree` never renders the page.
+ *
+ * `produceStaticShell` renders inside the `/_tree` request itself, after its
+ * middleware ran, as Next.js answers a segment prefetch from the render of the
+ * request that asked (app-page-runtime.ts:2121-2175): never a second request
+ * through the pipeline. Null where the page renders in another stage.
+ */
+async function readRouteTreeSkeleton<TRoute extends AppRscHandlerRoute>(
+  options: CreateAppRscHandlerOptions<TRoute>,
+  pathnames: { cachePathname: string; cleanPathname: string },
+  produceStaticShell: (() => Promise<Response>) | null,
+): Promise<ArrayBuffer | null> {
+  const read = options.readRouteTreeSkeleton;
+  if (!read) return null;
+  try {
+    const stored = await read(pathnames);
+    if (
+      stored ||
+      produceStaticShell === null ||
+      options.createPprFallbackShells === undefined ||
+      process.env.NODE_ENV !== "production"
+    ) {
+      return stored;
+    }
+    const response = await produceStaticShell();
+    await response.body?.cancel();
+    // Only a per-segment answer came from a stored shell.
+    if (response.status !== 200 || response.headers.get("x-nextjs-postponed") !== "2") {
+      return null;
+    }
+    return await read(pathnames);
+  } catch (error) {
+    // The tree row is built from the route, so `/_tree` still answers without
+    // its skeleton, and the client fetches the root segment instead; Next.js
+    // likewise treats a segment it fails to load as one it has no prefetch
+    // for (file-system-cache.ts:309-314, v16.4.6).
+    console.error(
+      "[vinext] Route tree skeleton unavailable (store read or shell render failed):",
+      error,
+    );
+    return null;
+  }
 }
 
 async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
@@ -1247,22 +1488,27 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
   const basePathState = { basePath: options.basePath, hadBasePath };
   let cleanPathnameIsRequestPathname = true;
-  // The prerender step's request for the 404 page is a route miss, as in
-  // Next.js, even where a top-level dynamic or catch-all route would match it.
-  // The path binds the marker to that request: a same-origin subrequest that
-  // forwards the incoming headers still matches its own route. A rewrite that
-  // keeps the path (a same-path or query-only one) leaves it a miss, while one
-  // to another path matches that path's route.
-  const isUnrewrittenPrerenderNotFound = () =>
-    isPrerenderNotFoundRequest(request) &&
-    isPrerenderNotFoundPathname(pathname) &&
-    isPrerenderNotFoundPathname(cleanPathname);
-  const matchCleanPathname = () =>
-    isUnrewrittenPrerenderNotFound()
-      ? null
-      : cleanPathnameIsRequestPathname && options.matchRequestRoute
-        ? options.matchRequestRoute(requestPathname)
+  const matchCleanPathname = (excludedRoutes?: ReadonlySet<TRoute>) => {
+    // The matchers take an exclusion only when routing resumed past a route;
+    // ordinary matching keeps their one-argument form.
+    const exclusion = excludedRoutes && excludedRoutes.size > 0 ? excludedRoutes : undefined;
+    let match: AppRscRouteMatch<TRoute> | null;
+    if (cleanPathnameIsRequestPathname && options.matchRequestRoute) {
+      match = exclusion
+        ? options.matchRequestRoute(requestPathname, exclusion)
+        : options.matchRequestRoute(requestPathname);
+    } else {
+      match = exclusion
+        ? options.matchRoute(cleanPathname, exclusion)
         : options.matchRoute(cleanPathname);
+    }
+    // Routing that resumes after a miss ends only because each resume
+    // excludes one more route. A matcher that ignores the exclusion would
+    // hand the rejected route back and resume forever, so an excluded route
+    // is never a match, as Next.js never invokes an output twice
+    // (resolve-routes.ts `invokedOutputs`, v16.4.6).
+    return match && excludedRoutes?.has(match.route) ? null : match;
+  };
 
   if (
     interceptionIdHeader !== null &&
@@ -1333,7 +1579,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
   if (
     pathname === VINEXT_PRERENDER_STATIC_PARAMS_PATH ||
+    pathname === VINEXT_PRERENDER_PARAM_MATCHING_PATH ||
     pathname === VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH ||
+    pathname === VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH ||
+    pathname === VINEXT_PRERENDER_PREFETCH_HINTS_PATH ||
+    pathname === VINEXT_PRERENDER_SEGMENT_DATA_PATH ||
     pathname === VINEXT_PRERENDER_METADATA_ROUTES_PATH
   ) {
     const { handleAppPrerenderEndpoint } = await import("./app-prerender-endpoints.js");
@@ -1344,13 +1594,143 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           getRequestExecutionContext()?.isPrerenderPathDiscovery === true
         );
       },
+      collectPrefetchHints: options.collectPrefetchHints,
+      async collectSegmentData({ pathname: pagePathname, pattern, rscData }) {
+        // Not app-segment-prefetch.js: this handler is in the request stage,
+        // whose closure must stay free of the segment codec.
+        const { createPrerenderRscSegmentDataResponse } =
+          await import("./app-prerender-segment-data-response.js");
+        // The route's hint tree rides with its segments. The collector that
+        // split them recorded it in this process (recordBuildPrefetchHints),
+        // and the build's render pool sends each request to the next server
+        // in turn, so a separate hints request may reach a server that never
+        // measured the route, as Next.js's static worker collects a page's
+        // segments and hints in one pass (export/routes/app-page.ts).
+        const withPrefetchHints = async (response: Response): Promise<Response> => {
+          if (
+            response.status !== 200 ||
+            !response.headers.get("content-type")?.startsWith("application/json") ||
+            !options.collectPrefetchHints
+          ) {
+            return response;
+          }
+          const body = (await response.json()) as Record<string, unknown>;
+          const prefetchHints = await options
+            .collectPrefetchHints({
+              pathname: pagePathname,
+              pattern,
+              rscData: rscData ?? new Uint8Array(),
+            })
+            .catch(() => null);
+          const headers = new Headers(response.headers);
+          headers.delete("content-length");
+          return new Response(JSON.stringify(prefetchHints ? { ...body, prefetchHints } : body), {
+            headers,
+            status: response.status,
+          });
+        };
+        if (rscData !== null) {
+          return withPrefetchHints(
+            createPrerenderRscSegmentDataResponse(
+              (await options.collectSegmentData?.({ pathname: pagePathname, pattern, rscData })) ??
+                null,
+            ),
+          );
+        }
+        // A Cache Components page's segments come from its static shell, which
+        // only the page's own dispatch renders: ask it with an internal RSC
+        // request it honours only while prerendering (app-page-dispatch.ts).
+        // It carries its cache-busting `_rsc` param, as any App page RSC
+        // request must: without it the handler answers with a redirect that
+        // adds one, so the build got no segments, and no prefetch hints, for
+        // any Cache Components page.
+        const segmentDataHeaders = new Headers({
+          [RSC_HEADER]: "1",
+          [VINEXT_PRERENDER_SEGMENT_DATA_HEADER]: "1",
+        });
+        const response = await dispatchInternalRequest(
+          new Request(
+            new URL(
+              await createRscRequestUrl(`${options.basePath}${pagePathname}`, segmentDataHeaders),
+              url,
+            ),
+            { headers: segmentDataHeaders },
+          ),
+        );
+        // Anything but the page's JSON answer (a route handler, a redirect, a
+        // page the request didn't reach) has no segments to seed.
+        if (
+          response.status !== 200 ||
+          !response.headers.get("content-type")?.startsWith("application/json")
+        ) {
+          await response.body?.cancel();
+          return createPrerenderRscSegmentDataResponse(null);
+        }
+        return withPrefetchHints(response);
+      },
       getMetadataRoutePaths: options.getPrerenderMetadataRoutePaths,
       loadPagesRoutes: options.loadPrerenderPagesRoutes,
+      loadPagesBuildInfo: options.loadPrerenderPagesBuildInfo,
       pathname,
+      resolveParamMatchingPolicies: options.resolvePrerenderParamMatchingPolicies,
       rootParamNamesByPattern: options.rootParamNamesByPattern,
       staticParamsMap: options.staticParamsMap,
     });
     if (prerenderEndpointResponse) return prerenderEndpointResponse;
+  }
+
+  // The prerender's not-found endpoint, only at its unprefixed form (the one
+  // the prerender server's secret gate checks) and only while prerendering;
+  // at runtime the path is routed like any other request.
+  if (url.pathname === VINEXT_PRERENDER_NOT_FOUND_PATH && process.env.VINEXT_PRERENDER === "1") {
+    if (url.searchParams.get("router") === "pages" && options.renderPagesNotFound) {
+      // Like `next build`, which in a hybrid build still prerenders the Pages
+      // Router's `/404` from `pages/404` or `_error` on its own (and fails on
+      // its error), render it without routing.
+      // Ported from Next.js 16.4.6: packages/next/src/build/index.ts
+      setFrameworkRequestRoute("/404", false);
+      const renderPagesNotFound = options.renderPagesNotFound;
+      const { renderPagesPrerenderNotFound } = await import("./pages-prerender-not-found.js");
+      const response = await renderPagesPrerenderNotFound(
+        request,
+        options.i18nConfig,
+        (renderRequest, renderPath) =>
+          runOutsideWorkStoreScope(() => renderPagesNotFound(renderRequest, renderPath)),
+      );
+      options.clearRequestContext();
+      return withUnmatchedRouteCacheControl(response);
+    }
+    // Like `next build` prerendering `/_not-found`, render the root not-found
+    // page for `/404` on its own, never through redirects, middleware,
+    // rewrites or a route that would answer a nonexistent path (a root
+    // `[slug]` or `[...path]` page, or a rewrite of every path).
+    // Ported from Next.js 16.4.6: packages/next/src/build/route-discovery.ts
+    // (the `/_not-found` entry) and packages/next/src/export/index.ts
+    setFrameworkRequestRoute("/404", false);
+    options.setNavigationContext({
+      pathname: "/404",
+      searchParams: new URLSearchParams(),
+      params: {},
+    });
+    setRootParams({});
+    const notFoundRequest = cloneRequestWithUrl(
+      request,
+      new URL(`${options.basePath}/404`, url).toString(),
+    );
+    const renderedNotFoundResponse = await traceAppPageRender("/404", "render", () =>
+      options.renderNotFound({
+        isRscRequest: false,
+        middlewareContext,
+        request: notFoundRequest,
+        route: null,
+        scriptNonce: undefined,
+      }),
+    );
+    if (renderedNotFoundResponse) {
+      return withUnmatchedRouteCacheControl(renderedNotFoundResponse);
+    }
+    options.clearRequestContext();
+    return withUnmatchedRouteCacheControl(notFoundResponse());
   }
 
   // `skipTrailingSlashRedirect` drops these redirects entirely, like Next.js
@@ -1382,30 +1762,53 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   // request-scoped constants from this point on.
   const matchPathname = (p: string): string =>
     normalizeDefaultLocalePathname(p, options.i18nConfig, { hostname: url.hostname });
-  // Header matching re-adds the root's trailing slash exactly where Next.js
-  // does, so a root rule's `/:nextInternalLocale(...)/` source matches. A
-  // `/_next/data` request was already rewritten to its page path, but its raw
-  // pathname ends in `.json`, so its slash is never restored.
+  // Config matching (redirects, headers, rewrites) re-adds the root's
+  // trailing slash exactly where Next.js does, so a root rule's
+  // `/:nextInternalLocale(...)/` source matches. A `/_next/data` request was
+  // already rewritten to its page path, but its raw pathname ends in `.json`,
+  // so its slash is never restored. Rewritten pathnames are re-normalized
+  // without it.
   const restoreLocaleRootTrailingSlash =
     !pagesDataRequest && shouldRestoreLocaleRootTrailingSlash(url.pathname, options);
-  const headerMatchPathname = normalizeDefaultLocalePathname(requestPathname, options.i18nConfig, {
-    hostname: url.hostname,
-    restoreRootTrailingSlash: restoreLocaleRootTrailingSlash,
-  });
+  const configMatchPathname = (p: string, isRequestPathname: boolean): string =>
+    normalizeDefaultLocalePathname(p, options.i18nConfig, {
+      hostname: url.hostname,
+      restoreRootTrailingSlash: isRequestPathname && restoreLocaleRootTrailingSlash,
+    });
+  const requestConfigMatchPathname = configMatchPathname(requestPathname, true);
+  // Next.js inserts the default locale into the request pathname (and
+  // NextURL's forceLocale into middleware rewrite targets), but later rules
+  // match a config rewrite's destination as-is: resolve-routes.ts sets
+  // `parsedUrl.pathname = parsedDestination.pathname` and matches on. Splicing
+  // the default locale into a `locale: false` destination such as `/b` let a
+  // later `/en/b` rule chain on a default-locale request where Next.js stops.
+  // `cleanPathname` may have lost an inferred locale for App route matching
+  // (`stripInferredLocale`), so the destination itself is kept here.
+  let configRewriteDestinationPathname: string | null = null;
+  const rewriteMatchPathname = (p: string, isRequestPathname: boolean): string =>
+    configRewriteDestinationPathname ?? configMatchPathname(p, isRequestPathname);
+  const stripInferredLocale = (
+    matchedPathname: string,
+    rewrite: NextRewrite,
+    destination: string,
+  ): string =>
+    stripInferredRewriteLocale(
+      { hostname: url.hostname, i18n: options.i18nConfig },
+      matchedPathname,
+      rewrite,
+      destination,
+    );
 
   // Config sources match the request's raw encoded identity. Internal route
   // matching uses the normalized pathname separately, but decoding literal
   // source segments here would make aliases such as `/%72ewrite` match
   // `/rewrite`, unlike Next.js. Dynamic captures must likewise retain their
   // original percent-encoding for Location substitution.
-  const redirectPathname = matchPathname(requestPathname);
   const configMatchers =
-    HAS_CONFIG_REDIRECTS && options.configRedirects.length
-      ? await import("../config/config-matchers.js")
-      : null;
+    HAS_CONFIG_REDIRECTS && options.configRedirects.length ? await loadConfigMatchers() : null;
   const redirect = configMatchers
     ? configMatchers.matchRedirect(
-        redirectPathname,
+        requestConfigMatchPathname,
         options.configRedirects,
         preMiddlewareRequestContext,
         basePathState,
@@ -1419,8 +1822,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // cache-busting `_rsc` param onto the Location. For plain (document)
     // requests, carry the original request query onto the Location so it
     // survives the redirect, mirroring Next.js resolve-routes.ts (issue #1529).
+    // A redirect to one of the app's locale domains keeps the whole request
+    // query, `_rsc` included, as Next.js does; createRscRedirectLocation
+    // returns cross-origin destinations unchanged.
+    const domainLocales = options.i18nConfig?.domains;
     const location =
-      isRscRequest && request.headers.get(RSC_HEADER) === "1"
+      isRscRequest &&
+      request.headers.get(RSC_HEADER) === "1" &&
+      !isDomainLocaleUrl(destination, domainLocales)
         ? // Encoded first, so the URL parser cannot strip captured control
           // characters and send an RSC navigation somewhere else.
           await createRscRedirectLocation(
@@ -1432,6 +1841,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               destination,
               url.search,
               redirect.destinationQuery,
+              domainLocales,
             ),
           );
     const response = new Response(null, {
@@ -1457,11 +1867,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     return resolveInvalidRscCacheBustingRequest({ isRscRequest, request });
   };
 
-  const runMiddleware = isOnDemandRevalidateRequest(
-    request.headers.get(PRERENDER_REVALIDATE_HEADER),
-  )
-    ? undefined
-    : options.runMiddleware;
+  // Next.js skips middleware for authenticated on-demand revalidation and for
+  // static generation, which renders filesystem paths before any request-time
+  // routing (export/worker.ts calls exportAppPage/exportPagesPage with no
+  // middleware step): middleware only decides which URL serves the page.
+  const runMiddleware =
+    isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER)) ||
+    getRequestExecutionContext()?.isBuildPrerender === true
+      ? undefined
+      : options.runMiddleware;
   // Branch the exact downstream body owner before creating URL aliases. URL
   // reconstruction shares a stream; cloning an alias would lock the body still
   // referenced by `request` and break the subsequent action/route-handler read.
@@ -1538,7 +1952,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       const response = await applyConfigHeadersToMiddlewareRedirect(middlewareResult.response, {
         basePathState,
         configHeaders: options.configHeaders,
-        pathname: headerMatchPathname,
+        pathname: requestConfigMatchPathname,
         recordCacheability: dispatchResponseStage === undefined,
         requestContext: preMiddlewareRequestContext,
       });
@@ -1590,7 +2004,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             resolveResponseStageCachePolicy({
               basePathState,
               configHeaders: options.configHeaders,
-              pathname: headerMatchPathname,
+              pathname: requestConfigMatchPathname,
               requestContext: preMiddlewareRequestContext,
             }),
           ),
@@ -1643,10 +2057,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             cache === "shared" &&
             props.kind === "app-page" &&
             responseStagePolicy !== null &&
-            dispatchRequest.headers.has(VINEXT_MOUNTED_LAYOUTS_HEADER)
+            carriesFlightRouterState(dispatchRequest.headers.get(NEXT_ROUTER_STATE_TREE_HEADER))
           ) {
+            // The router state tree names what the client holds.
             const headers = new Headers(dispatchRequest.headers);
-            headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
+            headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
             dispatchRequest = cloneRequestWithHeaders(dispatchRequest, headers);
           }
           let dispatchProps = props;
@@ -1839,9 +2254,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       }),
     );
   };
-  let preHandlerResponseHeadersPromise: Promise<Headers> | undefined;
-  const loadPreHandlerResponseHeaders = () =>
-    (preHandlerResponseHeadersPromise ??= (async () => {
+  let preHandlerConfigHeadersPromise: Promise<Headers> | undefined;
+  const loadPreHandlerConfigHeaders = () =>
+    (preHandlerConfigHeadersPromise ??= (async () => {
       const headers = new Headers();
       await applyAppRscConfigHeaders(headers, request, {
         basePath: options.basePath,
@@ -1853,9 +2268,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         recordCacheability: false,
         requestContext: preMiddlewareRequestContext,
       });
-      mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
       return headers;
     })());
+  let preHandlerResponseHeadersPromise: Promise<Headers> | undefined;
+  const loadPreHandlerResponseHeaders = () =>
+    (preHandlerResponseHeadersPromise ??= loadPreHandlerConfigHeaders().then((configHeaders) => {
+      const headers = new Headers(configHeaders);
+      mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+      return headers;
+    }));
   let outerResponsePolicyPromise: Promise<Headers> | undefined;
   const loadOuterResponsePolicy = () =>
     (outerResponsePolicyPromise ??= Promise.all([
@@ -1874,7 +2295,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // expose a shared-cache directive. Single-stage rendering still applies
     // config and middleware policy with ordinary Next.js precedence.
     const transportedLink = consumeResponseStageLinkProvenance(response);
-    response = transportedLink.response;
+    const transportedCachePolicy = consumeResponseStageRouteHandlerCachePolicy(
+      transportedLink.response,
+    );
+    response = transportedCachePolicy.response;
     response = await applyConfigHeadersToResponseStage(
       response,
       Boolean(dispatchResponseStage || options.renderResponseStageLocally),
@@ -1886,6 +2310,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       transportedLink.appendToPostConfigLink,
     );
     reconcileCdnResponseHeadersAfterOuterPolicy(response.headers, await loadOuterResponsePolicy());
+    if (transportedCachePolicy.keepsRouteHandlerCachePolicy) {
+      markRouteHandlerCachePolicyHeaders(response.headers);
+    }
     return markAppRscResponseConfigHeadersApplied(response);
   };
   const postMiddlewareRequestContext = buildPostMwRequestContext(userlandRequest);
@@ -1912,22 +2339,32 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           resolvedUrl,
           url,
         ),
-        paramsPathname: matchPathname(
+        paramsPathname: rewriteMatchPathname(
           cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
+          cleanPathnameIsRequestPathname,
         ),
         rewrites: [rewrite],
         staged: dispatchResponseStage !== undefined,
         validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
       },
-      matchPathname(cleanPathname),
+      rewriteMatchPathname(cleanPathname, cleanPathnameIsRequestPathname),
       dispatchResponseStage === undefined,
     );
     if (beforeFilesRewrite instanceof Response) return beforeFilesRewrite;
     if (beforeFilesRewrite) {
-      resolvedUrl = mergeRewriteQuery(resolvedUrl, beforeFilesRewrite);
+      const beforeFilesDestination = resolveConfigRewriteBasePath(
+        beforeFilesRewrite,
+        rewrite,
+        options.basePath,
+      );
+      configRewriteDestinationPathname = pathnameForResolvedUrl(beforeFilesDestination.destination);
+      resolvedUrl = mergeRewriteQuery(
+        resolvedUrl,
+        stripInferredLocale(cleanPathname, rewrite, beforeFilesDestination.destination),
+      );
       cleanPathname = pathnameForResolvedUrl(resolvedUrl);
       cleanPathnameIsRequestPathname = false;
-      resolvedPathnameHasBasePath = !options.basePath || rewrite.basePath !== false;
+      resolvedPathnameHasBasePath = beforeFilesDestination.hasBasePath;
       filesystemRouteEligible = resolvedPathnameHasBasePath;
     }
   }
@@ -1962,7 +2399,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ...(options.imageConfig?.imageSizes ?? DEFAULT_IMAGE_SIZES),
       ],
       options.imageConfig?.qualities,
-      { isDev: options.isDev, localPatterns: options.imageConfig?.localPatterns },
+      {
+        isDev: options.isDev,
+        localPatterns: options.imageConfig?.localPatterns,
+        remote: {
+          remotePatterns: options.imageConfig?.remotePatterns,
+          domains: options.imageConfig?.domains,
+        },
+      },
     );
     const middlewareHeaders = new Headers();
     mergeMiddlewareResponseHeaders(middlewareHeaders, middlewareContext.headers);
@@ -2071,6 +2515,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ) ?? null)
       : null;
   let hasVerifiedInterceptionSource = provesConcreteInterceptionSource(interceptionSourceMatch);
+  // The intercept match a late rewrite's re-check authorized, when one ran.
+  let finalInterceptionMatch: AppRscRouteMatch<TRoute> | null = null;
   if (interceptionIdHeader !== null && !hasVerifiedInterceptionSource) {
     // The supplemental-refresh selector is an untrusted request header. Only
     // graph-owned identities that match this exact target and source may reach
@@ -2239,6 +2685,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // Raw pathname the source's config rewrites match, like `paramsPathname`
     // for the target's beforeFiles rewrites.
     let sourceRulesPathname = sourceRequestPathname;
+    // A config rewrite's destination, which later source rules match as-is.
+    let sourceRulesDestinationPathname: string | null = null;
     // The source request shares the target's query. Later rules see the query
     // middleware or earlier destinations left, as the target's own rewrites do.
     let sourceRulesResolvedUrl = resolvedUrl;
@@ -2246,103 +2694,228 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     // The request headers source middleware left, which the source's config
     // rewrites match as they would a direct request's.
     let sourceRulesHeadersContext: ReturnType<typeof headersContextFromRequest> | null = null;
+    // The source the client claimed before a followed source middleware
+    // redirect: the redirect target must resolve back to exactly this route and
+    // params.
+    let sourceRedirectClaimedMatch: typeof interceptionSourceMatch | null = null;
     if (runMiddleware && !droppedSource) {
-      const sourceUrl = new URL(userlandRequest.url);
-      sourceUrl.search = new URL(resolvedUrl, url).search;
-      // Source middleware must see the URL a direct request to the source
-      // carries: the raw, still-encoded context, under the basePath the
-      // target's rewrites resolved to.
-      const sourceUrlPathname = resolvedPathnameHasBasePath
-        ? restoreBasePath(sourceRequestPathname, options.basePath)
-        : sourceRequestPathname;
-      sourceUrl.pathname = sourceUrlPathname;
-      if (sourceUrl.pathname !== sourceUrlPathname) {
+      // Runs source middleware as a direct request to `rawSourcePathname`
+      // would see it. Returns null when that pathname cannot be carried by a
+      // request URL.
+      const runSourceMiddleware = async (
+        rawSourcePathname: string,
+        decodedSourcePathname: string,
+      ): Promise<{
+        headersContext: ReturnType<typeof headersContextFromRequest>;
+        result: ApplyAppMiddlewareResult;
+        url: URL;
+      } | null> => {
+        const sourceUrl = new URL(userlandRequest.url);
+        sourceUrl.search = new URL(resolvedUrl, url).search;
+        // Source middleware must see the URL a direct request to the source
+        // carries: the raw, still-encoded context, under the basePath the
+        // target's rewrites resolved to.
+        const sourceUrlPathname = resolvedPathnameHasBasePath
+          ? restoreBasePath(rawSourcePathname, options.basePath)
+          : rawSourcePathname;
+        sourceUrl.pathname = sourceUrlPathname;
+        if (sourceUrl.pathname !== sourceUrlPathname) return null;
+        // Clone before rebuilding the URL so runtimes that transfer Request bodies
+        // cannot disturb the original Server Action branch. Release the temporary
+        // clone when reconstruction leaves it readable.
+        const sourceRequest = userlandRequest.body ? userlandRequest.clone() : userlandRequest;
+        const sourceMiddlewareRequest = cloneRequestWithUrl(sourceRequest, sourceUrl.href);
+        // Hybrid dev attaches the target route's middleware result so the RSC
+        // entry does not execute it twice. This is a distinct source route and
+        // must run middleware itself rather than replaying the target's decision.
+        sourceMiddlewareRequest.headers.delete(VINEXT_MW_CTX_HEADER);
+        // Strip Flight headers on this owned branch before applyAppMiddleware so
+        // it does not need another body tee solely to hide transport metadata.
+        // Source middleware sees the client's own headers, as a direct request to
+        // the source carries them, never what the target's middleware set.
+        for (const header of FLIGHT_HEADERS) sourceMiddlewareRequest.headers.delete(header);
+        const sourceMiddlewareContext: AppRscMiddlewareContext = {
+          headers: null,
+          requestHeaders: null,
+          status: null,
+        };
+        const sourceHeadersContext = headersContextFromRequest(sourceMiddlewareRequest, {
+          draftModeSecret: options.draftModeSecret,
+        });
+        // Keep source authorization in a child request context. In particular,
+        // NextResponse.next({ request: { headers } }) mutates the live headers
+        // context; allowing those overrides to escape would make the target render
+        // observe headers from a different route. Next.js renders the intercepted
+        // tree under the target's request alone.
+        let result: ApplyAppMiddlewareResult;
+        try {
+          result = await runWithHeadersContext(sourceHeadersContext, () =>
+            runMiddleware({
+              cleanPathname: decodedSourcePathname,
+              // Deliberately not the request's `middlewareContext`. This run decides
+              // whether the source route may render; it does not contribute headers
+              // or status to the target's response, which belongs to another route.
+              context: sourceMiddlewareContext,
+              externalRewriteRequest: request,
+              hadBasePath: resolvedPathnameHasBasePath,
+              isDataRequest: isMiddlewareDataRequest,
+              // The request discards whatever the middleware of a /_not-found
+              // source or of one without the slot answers, so it must not fetch
+              // an external rewrite for either.
+              proxyExternalRewrite: !isRouteMissSource && !rawSourceLacksSlot,
+              request: sourceMiddlewareRequest,
+              // From the spelling a direct request uses: a basePath root drops
+              // its slash in `sourceUrl`, while a direct request keeps `/docs/`.
+              restoreLocaleRootTrailingSlash: shouldRestoreLocaleRootTrailingSlash(
+                normalizePathTrailingSlash(sourceUrlPathname, options.trailingSlash ?? false),
+                options,
+              ),
+              validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
+            }),
+          );
+        } finally {
+          // Release every temporary branch owned by source authorization. Some
+          // runtimes transfer sourceRequest into sourceMiddlewareRequest; the
+          // body-state checks make the cleanup safe in both transfer and tee cases.
+          if (
+            sourceMiddlewareRequest.body &&
+            !sourceMiddlewareRequest.bodyUsed &&
+            !sourceMiddlewareRequest.body.locked
+          ) {
+            // Cancellation marks this throwaway branch as released immediately,
+            // but its promise may not settle until another tee branch finishes.
+            // Do not delay Server Action dispatch on a streaming request body.
+            void sourceMiddlewareRequest.body.cancel().catch(() => {});
+          }
+          if (
+            sourceRequest !== userlandRequest &&
+            sourceRequest.body &&
+            !sourceRequest.bodyUsed &&
+            !sourceRequest.body.locked
+          ) {
+            void sourceRequest.body.cancel().catch(() => {});
+          }
+        }
+        if (!dispatchResponseStage && result.pathnameEligible) {
+          markRouteCacheabilityDynamic(
+            result.matched
+              ? "middleware matched this request"
+              : "middleware is eligible for this pathname",
+          );
+        }
+        return { headersContext: sourceHeadersContext, result, url: sourceUrl };
+      };
+      // The client names a source by its matched route path when the public URL
+      // does not fit the source pattern (an unprefixed default locale: `/tips`
+      // renders `/[locale]/tips`, so it sends `/ja/tips`), as Next.js sends
+      // `Next-Url` from its router tree. Middleware that serves that locale
+      // unprefixed redirects the internal spelling back to `/tips`. Next.js
+      // never runs middleware for the source (its interception is a
+      // header-gated config rewrite, lib/generate-interception-routes-rewrites.ts),
+      // so the redirect never reaches it. Follow one such redirect and
+      // authorize its target as a direct request to it, as #3654 requires.
+      //
+      // Returns the source context the redirect names when it may be followed:
+      // middleware's own same-origin redirect that keeps the basePath, sets no
+      // cookie (following drops the response, and the cookie with it), keeps a
+      // non-GET method only as 307/308 does, and names a pathname the client
+      // could send as its context. Otherwise null, and the redirect answers.
+      // The query it names is not followed: the target is authorized with the
+      // claimed source's query, the one the source renders with.
+      const followableSourceRedirect = (
+        result: Extract<ApplyAppMiddlewareResult, { kind: "response" }>,
+        sourceUrl: URL,
+      ): string | null => {
+        // An external rewrite's 3xx is the upstream's answer, not middleware's.
+        if (result.externalRewrite) return null;
+        const { response } = result;
+        if (!FOLLOWABLE_SOURCE_REDIRECT_STATUSES.has(response.status)) return null;
+        if (
+          request.method !== "GET" &&
+          request.method !== "HEAD" &&
+          response.status !== 307 &&
+          response.status !== 308
+        ) {
+          return null;
+        }
+        if (response.headers.has("set-cookie")) return null;
+        const location = response.headers.get("location");
+        if (location === null) return null;
+        let target: URL;
+        try {
+          target = new URL(location, sourceUrl);
+        } catch {
+          return null;
+        }
+        if (target.origin !== sourceUrl.origin) return null;
+        let pathname = target.pathname;
+        if (resolvedPathnameHasBasePath && options.basePath) {
+          if (!hasBasePath(pathname, options.basePath)) return null;
+          pathname = stripBasePath(pathname, options.basePath);
+        }
+        return isValidInterceptionSourceContext(pathname) ? pathname : null;
+      };
+      const sourceRun = await runSourceMiddleware(
+        sourceRequestPathname,
+        decodedSourceRequestPathname,
+      );
+      if (sourceRun === null) {
         options.clearRequestContext();
         setInterceptionResponseUncacheable(true);
         return badRequestResponse();
       }
-      // Clone before rebuilding the URL so runtimes that transfer Request bodies
-      // cannot disturb the original Server Action branch. Release the temporary
-      // clone when reconstruction leaves it readable.
-      const sourceRequest = userlandRequest.body ? userlandRequest.clone() : userlandRequest;
-      const sourceMiddlewareRequest = cloneRequestWithUrl(sourceRequest, sourceUrl.href);
-      // Hybrid dev attaches the target route's middleware result so the RSC
-      // entry does not execute it twice. This is a distinct source route and
-      // must run middleware itself rather than replaying the target's decision.
-      sourceMiddlewareRequest.headers.delete(VINEXT_MW_CTX_HEADER);
-      // Strip Flight headers on this owned branch before applyAppMiddleware so
-      // it does not need another body tee solely to hide transport metadata.
-      // Source middleware sees the client's own headers, as a direct request to
-      // the source carries them, never what the target's middleware set.
-      for (const header of FLIGHT_HEADERS) sourceMiddlewareRequest.headers.delete(header);
-      const sourceMiddlewareContext: AppRscMiddlewareContext = {
-        headers: null,
-        requestHeaders: null,
-        status: null,
-      };
-      const sourceHeadersContext = headersContextFromRequest(sourceMiddlewareRequest, {
-        draftModeSecret: options.draftModeSecret,
-      });
-      // Keep source authorization in a child request context. In particular,
-      // NextResponse.next({ request: { headers } }) mutates the live headers
-      // context; allowing those overrides to escape would make the target render
-      // observe headers from a different route. Next.js renders the intercepted
-      // tree under the target's request alone.
-      let sourceMiddlewareResult: ApplyAppMiddlewareResult;
-      try {
-        sourceMiddlewareResult = await runWithHeadersContext(sourceHeadersContext, () =>
-          runMiddleware({
-            cleanPathname: decodedSourceRequestPathname,
-            // Deliberately not the request's `middlewareContext`. This run decides
-            // whether the source route may render; it does not contribute headers
-            // or status to the target's response, which belongs to another route.
-            context: sourceMiddlewareContext,
-            externalRewriteRequest: request,
-            hadBasePath: resolvedPathnameHasBasePath,
-            isDataRequest: isMiddlewareDataRequest,
-            // The request discards whatever the middleware of a /_not-found
-            // source or of one without the slot answers, so it must not fetch
-            // an external rewrite for either.
-            proxyExternalRewrite: !isRouteMissSource && !rawSourceLacksSlot,
-            request: sourceMiddlewareRequest,
-            // From the spelling a direct request uses: a basePath root drops
-            // its slash in `sourceUrl`, while a direct request keeps `/docs/`.
-            restoreLocaleRootTrailingSlash: shouldRestoreLocaleRootTrailingSlash(
-              normalizePathTrailingSlash(sourceUrlPathname, options.trailingSlash ?? false),
-              options,
-            ),
-            validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
-          }),
-        );
-      } finally {
-        // Release every temporary branch owned by source authorization. Some
-        // runtimes transfer sourceRequest into sourceMiddlewareRequest; the
-        // body-state checks make the cleanup safe in both transfer and tee cases.
-        if (
-          sourceMiddlewareRequest.body &&
-          !sourceMiddlewareRequest.bodyUsed &&
-          !sourceMiddlewareRequest.body.locked
-        ) {
-          // Cancellation marks this throwaway branch as released immediately,
-          // but its promise may not settle until another tee branch finishes.
-          // Do not delay Server Action dispatch on a streaming request body.
-          void sourceMiddlewareRequest.body.cancel().catch(() => {});
+      let sourceMiddlewareResult = sourceRun.result;
+      let sourceHeadersContext = sourceRun.headersContext;
+      let sourceUrl = sourceRun.url;
+      if (sourceMiddlewareResult.kind === "response" && !dropsRefusedSource()) {
+        const redirectedPathname = followableSourceRedirect(sourceMiddlewareResult, sourceUrl);
+        if (redirectedPathname !== null) {
+          void sourceMiddlewareResult.response.body?.cancel().catch(() => {});
+          // The target must already be canonical and must not be redirected by
+          // next.config, as a direct request to it would be: only one redirect
+          // is followed.
+          const redirectedRun =
+            (options.skipTrailingSlashRedirect ||
+              normalizeTrailingSlashPathname(redirectedPathname, options.trailingSlash) === null) &&
+            !configMatchers?.matchRedirect(
+              matchPathname(redirectedPathname),
+              options.configRedirects,
+              // The request the followed run carries: the target's headers and
+              // resolved query after its middleware, as a direct request to the
+              // redirect target would match them.
+              requestContextForResolvedUrl(
+                buildPostMwRequestContext(userlandRequest),
+                resolvedUrl,
+                url,
+              ),
+              currentBasePathState(),
+              dispatchResponseStage ? undefined : markConditionalRedirectCacheability,
+            )
+              ? await runSourceMiddleware(
+                  redirectedPathname,
+                  decodeInterceptionSourcePathname(redirectedPathname),
+                )
+              : null;
+          // A target that needs a further redirect, or that middleware answers
+          // itself, authorizes nothing: fail closed, as for a config-redirected
+          // source.
+          if (redirectedRun === null || redirectedRun.result.kind !== "continue") {
+            if (redirectedRun?.result.kind === "response") {
+              void redirectedRun.result.response.body?.cancel().catch(() => {});
+            }
+            options.clearRequestContext();
+            return notFoundResponse();
+          }
+          sourceRedirectClaimedMatch = interceptionSourceMatch;
+          sourceMiddlewareResult = redirectedRun.result;
+          sourceHeadersContext = redirectedRun.headersContext;
+          sourceUrl = redirectedRun.url;
+          // The source's rules now start at the redirect target, and the route
+          // they reach must be proven to be the claimed one below.
+          sourceRulesPathname = redirectedPathname;
+          sourceRulesResolvedUrl = redirectedPathname + sourceUrl.search;
+          didRewriteSource = true;
         }
-        if (
-          sourceRequest !== userlandRequest &&
-          sourceRequest.body &&
-          !sourceRequest.bodyUsed &&
-          !sourceRequest.body.locked
-        ) {
-          void sourceRequest.body.cancel().catch(() => {});
-        }
-      }
-      if (!dispatchResponseStage && sourceMiddlewareResult.pathnameEligible) {
-        markRouteCacheabilityDynamic(
-          sourceMiddlewareResult.matched
-            ? "middleware matched this request"
-            : "middleware is eligible for this pathname",
-        );
       }
       if (sourceMiddlewareResult.kind === "externalRewrite") {
         // Reported only for a source the request drops when middleware answers.
@@ -2391,7 +2964,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             options.configRewrites.afterFiles.length ||
             options.configRewrites.fallback.length)))
     ) {
-      const { matchRewrite } = await import("../config/config-matchers.js");
+      const { matchRewrite } = await loadConfigMatchers();
       // The source request's headers and cookies are those source middleware
       // left, as for a direct request to it.
       const sourceRulesRequestContext =
@@ -2464,12 +3037,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         stopAtRoute: boolean,
       ): Promise<boolean> => {
         for (const rewrite of rewrites) {
+          // Later rules match a destination as-is, like `rewriteMatchPathname`.
+          const sourcePathname =
+            sourceRulesDestinationPathname ?? matchPathname(sourceRulesPathname);
           const destination = matchRewrite(
-            matchPathname(sourceRulesPathname),
+            sourcePathname,
             [rewrite],
             requestContextForResolvedUrl(sourceRulesRequestContext, sourceRulesResolvedUrl, url),
             currentBasePathState(),
-            matchPathname(sourceRulesPathname),
+            sourcePathname,
             dispatchResponseStage === undefined ? markConditionalRewriteCacheability : undefined,
           );
           if (!destination) continue;
@@ -2477,8 +3053,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             didRewriteSourceExternally = true;
             return false;
           }
-          sourceRulesResolvedUrl = mergeRewriteQuery(sourceRulesResolvedUrl, destination);
-          sourceRulesPathname = pathnameForResolvedUrl(destination);
+          sourceRulesDestinationPathname = pathnameForResolvedUrl(destination);
+          const sourceDestination = stripInferredLocale(sourceRulesPathname, rewrite, destination);
+          sourceRulesResolvedUrl = mergeRewriteQuery(sourceRulesResolvedUrl, sourceDestination);
+          sourceRulesPathname = pathnameForResolvedUrl(sourceDestination);
           didRewriteSource = true;
           if (stopAtRoute && (await reachedByDirectRequest()) !== null) break;
         }
@@ -2520,11 +3098,24 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             new URL(resolvedUrl, url).searchParams.toString()
         );
       };
-      const mayInterceptSource = await mayInterceptRewrittenSource();
+      // A followed redirect must lead back to the exact route and params the
+      // client claimed; reaching another source (another locale, say) would
+      // let the redirect pick the interception context.
+      const mayInterceptSource =
+        (await mayInterceptRewrittenSource()) &&
+        (sourceRedirectClaimedMatch === null ||
+          (interceptionSourceMatch !== null &&
+            isSameInterceptionSource(sourceRedirectClaimedMatch, {
+              params: interceptionSourceMatch.authorizationParams ?? interceptionSourceMatch.params,
+              route: interceptionSourceMatch.authorizationRoute ?? interceptionSourceMatch.route,
+            })));
       // A source a rule proxies elsewhere never renders here, so the request
       // renders the target directly, as for a page without the intercept.
       if (didRewriteSourceExternally) rewroteToNonInterceptingSource = true;
-      if (!mayInterceptSource && !dropsRefusedSource()) {
+      // A followed redirect stands for the source the client claimed, so a
+      // target that is no longer that source is refused rather than dropped
+      // to a direct render of the target.
+      if (!mayInterceptSource && (sourceRedirectClaimedMatch !== null || !dropsRefusedSource())) {
         options.clearRequestContext();
         return notFoundResponse();
       }
@@ -2639,6 +3230,45 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   const isFinalRouteMatch = isInterceptionMatch || requestsLiteralRoutePattern;
   const preActionMatchIsFinal =
     preActionMatch !== null && (isFinalRouteMatch || !preActionMatch.route.isDynamic);
+  // Next.js prepares the matched route module once, at the start of its
+  // handler (`RouteModule.prepare`, server/route-modules/route-module.ts),
+  // before handling a Server Action or a prefetch. Routing that resumes after
+  // a miss prepares the route it lands on.
+  let preparedRoute: TRoute | null = null;
+  const prepareRouteModule = <T>(route: TRoute, callback: () => T): T => {
+    if (preparedRoute === route) return callback();
+    preparedRoute = route;
+    return tracePrepareRouteModule(callback);
+  };
+  // The route whose modules this request already resolved, so the page render
+  // that follows a form-state action doesn't trace the lookup again.
+  let loadedRoute: TRoute | null = null;
+  const loadRouteModule = async (route: TRoute) => {
+    if (!options.ensureRouteLoaded) return;
+    if (loadedRoute === route) {
+      await options.ensureRouteLoaded(route);
+      return;
+    }
+    loadedRoute = route;
+    await traceRouteModuleLoad(route.pattern, () => options.ensureRouteLoaded!(route));
+  };
+  // Next.js's `loadRouteModule` resolves only the route's generated entry
+  // before an action is handled or forwarded; the page's own modules stay lazy
+  // until it renders. vinext already holds that entry (the matched route), so
+  // an action traces the lookup and leaves loading the page's modules to the
+  // render that needs them, which a forwarded action never reaches.
+  const prepareActionRoute = (routeMatch: AppRscRouteMatch<TRoute> | null) => {
+    if (!routeMatch) return;
+    const actionRoute = routeMatch.route;
+    if (options.ensureRouteLoaded && loadedRoute !== actionRoute) {
+      loadedRoute = actionRoute;
+      traceRouteModuleLoad(actionRoute.pattern, () => undefined);
+    }
+    // The action and the page it renders see the route's root params.
+    prepareRouteModule(actionRoute, () =>
+      setRootParams(pickRootParams(routeMatch.params, actionRoute.rootParamNames)),
+    );
+  };
   let serverActionHandled = false;
   const handleServerAction = async (
     routeMatch: AppRscRouteMatch<TRoute> | null,
@@ -2646,6 +3276,23 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   ): Promise<Response | null> => {
     if (!filesystemRouteEligible || !isPostRequest || !actionId) return null;
     if (routeMatch && isAppRouteHandlerRoute(routeMatch.route)) return null;
+    prepareActionRoute(routeMatch);
+    // Next.js doesn't support URL-encoded actions: one that names an action
+    // renders the not-found page (action-handler.ts), so a missing page is
+    // the 404 it already is (actions-unrecognized: "should error when POSTing
+    // a urlencoded action to a nonexistent page").
+    if (contentType === "application/x-www-form-urlencoded") {
+      if (!routeMatch) return null;
+      const notFound = await options.renderNotFound({
+        isRscRequest,
+        matchedParams: routeMatch.params,
+        middlewareContext,
+        request,
+        route: routeMatch.route,
+        scriptNonce,
+      });
+      return notFound && markAppRscApplicationResponse(notFound);
+    }
     if (!options.handleServerActionRequest) {
       return markServerActionResponse(
         respondServerActionNotFound(actionId, options.clearRequestContext),
@@ -2687,6 +3334,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   ): Promise<Response | ProgressiveActionFormStateResult | null> => {
     if (!filesystemRouteEligible || !isProgressiveActionRequest) return null;
     if (routeMatch && isAppRouteHandlerRoute(routeMatch.route)) return null;
+    prepareActionRoute(routeMatch);
     if (!options.handleProgressiveActionRequest) {
       return unrenderedRouteMatch?.route.__loadPage &&
         !unrenderedRouteMatch.route.__loadRouteHandler
@@ -2738,10 +3386,50 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   // `fallback: false` pages that rejected the path. Next.js skips a route it
   // already invoked for the rest of the request, even after a rewrite.
   const pagesNoFallbackRoutes = new Set<string>();
+  // The App Router not-found render, before any cache policy is applied. `rendered`
+  // is true when it rendered here rather than through a response stage.
+  const renderAppNotFound = async (): Promise<{ response: Response; rendered: boolean } | null> => {
+    setFrameworkRequestRoute("/404", isRscRequest);
+    const notFoundResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
+    if (notFoundResponseStage) {
+      const response = await notFoundResponseStage(responseStageRequest(), {
+        kind: "app-not-found",
+        buildId: options.buildId,
+        cacheability: responseStageCacheability(resolvedUrl),
+        canonicalPathname,
+        cleanPathname,
+        draftModeCookie,
+        isRscRequest,
+        middlewareCookieOverlay,
+        mountedSlotsHeader,
+        // The response stage that renders this 404 hands it back to the last
+        // page that rejected the path, as the single-stage bridge does.
+        ...(pagesNoFallbackRoutes.size > 0
+          ? { noFallbackOwner: [...pagesNoFallbackRoutes].at(-1) }
+          : {}),
+        protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
+        requestOrigin: url.origin,
+        renderMode,
+        resolvedUrl,
+        scriptNonce: scriptNonce ?? null,
+      });
+      return { response: await composeResponseStageResponse(response), rendered: false };
+    }
+    const response = await traceAppPageRender("/404", "render", () =>
+      options.renderNotFound({
+        isRscRequest,
+        middlewareContext,
+        request,
+        route: null,
+        scriptNonce,
+      }),
+    );
+    return response ? { response, rendered: true } : null;
+  };
   const renderPagesForMatchKind = async (
     matchKind: "dynamic" | "static",
   ): Promise<Response | null> => {
-    if (!filesystemRouteEligible || isUnrewrittenPrerenderNotFound()) return null;
+    if (!filesystemRouteEligible) return null;
     // Pages routes match the raw request pathname, as in the Pages-only
     // pipeline and Next.js: static segments keep their encoded identity, so
     // `/%66r/...` is not the `fr` locale and `/%61bout` is not `/about`, and the
@@ -2805,10 +3493,22 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             matchKind,
             middlewareCookieOverlay,
             ...(noFallback ? { noFallbackRoutes: [...noFallback.routes] } : {}),
+            // An API route applies middleware headers itself: before a Node
+            // handler runs (its own values win) or ahead of an edge handler's.
             preHandlerHeaders:
               cache === "shared" && resourceKind === "page" && dataKind === "static"
                 ? null
-                : [...(await loadPreHandlerResponseHeaders())],
+                : resourceKind === "api"
+                  ? [...(await loadPreHandlerConfigHeaders())]
+                  : [...(await loadPreHandlerResponseHeaders())],
+            middlewareResponseHeaders:
+              resourceKind === "api" && middlewareContext.headers
+                ? (() => {
+                    const headers = new Headers();
+                    mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+                    return [...headers];
+                  })()
+                : null,
             protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
             requestOrigin: url.origin,
             resourceKind,
@@ -2862,7 +3562,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           return response;
         }
       : undefined;
-    const response =
+    let response =
       !isFinalRouteMatch && (match === null || match.route.isDynamic)
         ? ((await runOutsideWorkStoreScope(() =>
             options.renderPagesFallback?.({
@@ -2883,6 +3583,19 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             }),
           )) ?? null)
         : null;
+    if (response?.headers.has(VINEXT_PAGES_NOT_FOUND_HEADER)) {
+      // With the app directory enabled, Next.js renders the App Router
+      // not-found for a Pages route's notFound result, and keeps the source
+      // route's Cache-Control (pages-handler.ts render404, base-server.ts
+      // renderErrorToResponseImpl).
+      const appNotFound = await renderAppNotFound();
+      if (appNotFound) {
+        options.clearRequestContext();
+        const notFound = withPagesNotFoundCacheControl(appNotFound.response, response);
+        return appNotFound.rendered ? markAppRscApplicationResponse(notFound) : notFound;
+      }
+      response = withoutPagesNotFoundMarker(response);
+    }
     if (response) preserveRouteCacheabilityResponsePolicy();
     if (!response) return null;
     if (sharedOuterPolicyNeedsReconciliation) {
@@ -2951,14 +3664,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             resolvedUrl,
             url,
           ),
-          paramsPathname: matchPathname(
+          paramsPathname: rewriteMatchPathname(
             cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
+            cleanPathnameIsRequestPathname,
           ),
           rewrites: [rewrite],
           staged: dispatchResponseStage !== undefined,
           validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
         },
-        matchPathname(cleanPathname),
+        rewriteMatchPathname(cleanPathname, cleanPathnameIsRequestPathname),
         dispatchResponseStage === undefined,
       );
       if (afterFilesRewrite instanceof Response) {
@@ -2966,11 +3680,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         return afterFilesRewrite;
       }
       if (!afterFilesRewrite) continue;
-      resolvedUrl = mergeRewriteQuery(resolvedUrl, afterFilesRewrite);
+      const afterFilesDestination = resolveConfigRewriteBasePath(
+        afterFilesRewrite,
+        rewrite,
+        options.basePath,
+      );
+      configRewriteDestinationPathname = pathnameForResolvedUrl(afterFilesDestination.destination);
+      resolvedUrl = mergeRewriteQuery(
+        resolvedUrl,
+        stripInferredLocale(cleanPathname, rewrite, afterFilesDestination.destination),
+      );
       cleanPathname = pathnameForResolvedUrl(resolvedUrl);
       cleanPathnameIsRequestPathname = false;
       invalidateInterceptionCacheProof();
-      resolvedPathnameHasBasePath = !options.basePath || rewrite.basePath !== false;
+      resolvedPathnameHasBasePath = afterFilesDestination.hasBasePath;
       filesystemRouteEligible = resolvedPathnameHasBasePath;
       const claimedRscCacheBustingRedirect = await validateClaimedOutsideBasePathRsc();
       if (claimedRscCacheBustingRedirect) return claimedRscCacheBustingRedirect;
@@ -3013,8 +3736,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   // Next.js skips a route it already tried, whatever the params.
   const rejectedRoutes = new Set<TRoute>();
   let shouldResumeRoutingAfterMiss = false;
+  // A less specific route that also matches the path is tried first, as
+  // resolve-routes.ts checks every dynamic route before the fallback rewrites
+  // and skips the pages it already invoked (`invokedOutputs`), so
+  // `/overlap/[...rest]` renders a path `/overlap/[slug]` rejected.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  const nextRouteAfterMiss = (): AppRscRouteMatch<TRoute> | null =>
+    match === null ? null : matchCleanPathname(new Set([...rejectedRoutes, match.route]));
   const canResumeRoutingAfterMiss = (): boolean =>
-    nextFallbackRewriteIndex < options.configRewrites.fallback.length;
+    nextFallbackRewriteIndex < options.configRewrites.fallback.length ||
+    nextRouteAfterMiss() !== null;
   const resumeRoutingAfterMiss = (): boolean => {
     if (!canResumeRoutingAfterMiss()) return false;
     shouldResumeRoutingAfterMiss = true;
@@ -3024,6 +3755,42 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   let bypassInterceptionContextCacheBeforeMatch = bypassInterceptionContextCache;
   let interceptionResponseUncacheableBeforeMatch = interceptionResponseUncacheable;
 
+  // Next.js names the URL routing rendered on an RSC response: a middleware
+  // or config rewrite's destination, or for an intercepted render the
+  // intercepting route's app path, which its interception rewrite reaches
+  // last (see app-rsc-rewrite-headers.ts).
+  const withRscRewriteHeaders = (response: Response): Response => {
+    if (!isRscRequest) return response;
+    let interceptedPathname: string | null = null;
+    if (interceptionSourceContext !== null) {
+      // The match routing authorized for the target it reached: the late one
+      // when a rewrite moved the target, else the one it started with.
+      const intercept = finalInterceptionMatch ?? interceptionSourceMatch;
+      if (intercept?.interceptingPageSegments) {
+        interceptedPathname = resolveInterceptingAppPathname(
+          intercept.interceptingPageSegments,
+          intercept.interceptingPageParams ?? {},
+        );
+      }
+    }
+    const rewriteHeaders = resolveRscRewriteHeaders({
+      basePath: options.basePath,
+      interceptedPathname,
+      renderedPathAndSearch: serializeResolvedUrl(resolvedUrl, url),
+      requestedPathAndSearch: originalResolvedUrl,
+    });
+    if (rewriteHeaders.length === 0) return response;
+    const headers = new Headers(response.headers);
+    for (const [name, value] of rewriteHeaders) headers.set(name, value);
+    return preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
+  };
   const finishRouting = async (): Promise<Response> => {
     if (!match) {
       for (
@@ -3044,14 +3811,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
               resolvedUrl,
               url,
             ),
-            paramsPathname: matchPathname(
+            paramsPathname: rewriteMatchPathname(
               cleanPathnameIsRequestPathname ? requestPathname : cleanPathname,
+              cleanPathnameIsRequestPathname,
             ),
             rewrites: [rewrite],
             staged: dispatchResponseStage !== undefined,
             validateExternalRewriteRequest: () => validateClaimedOutsideBasePathRsc(true),
           },
-          matchPathname(cleanPathname),
+          rewriteMatchPathname(cleanPathname, cleanPathnameIsRequestPathname),
           dispatchResponseStage === undefined,
         );
         if (fallbackRewrite instanceof Response) {
@@ -3060,11 +3828,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         }
         if (!fallbackRewrite) continue;
         nextFallbackRewriteIndex = rewriteIndex + 1;
-        resolvedUrl = mergeRewriteQuery(resolvedUrl, fallbackRewrite);
+        const fallbackDestination = resolveConfigRewriteBasePath(
+          fallbackRewrite,
+          rewrite,
+          options.basePath,
+        );
+        configRewriteDestinationPathname = pathnameForResolvedUrl(fallbackDestination.destination);
+        resolvedUrl = mergeRewriteQuery(
+          resolvedUrl,
+          stripInferredLocale(cleanPathname, rewrite, fallbackDestination.destination),
+        );
         cleanPathname = pathnameForResolvedUrl(resolvedUrl);
         cleanPathnameIsRequestPathname = false;
         invalidateInterceptionCacheProof();
-        resolvedPathnameHasBasePath = !options.basePath || rewrite.basePath !== false;
+        resolvedPathnameHasBasePath = fallbackDestination.hasBasePath;
         filesystemRouteEligible = resolvedPathnameHasBasePath;
         const claimedRscCacheBustingRedirect = await validateClaimedOutsideBasePathRsc();
         if (claimedRscCacheBustingRedirect) return claimedRscCacheBustingRedirect;
@@ -3076,8 +3853,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         }
         const rewrittenPublicFileResponse = servePublicFileIfMatched();
         if (rewrittenPublicFileResponse) return rewrittenPublicFileResponse;
-        match = matchCleanPathname();
-        if (match && rejectedRoutes.has(match.route)) match = null;
+        match = matchCleanPathname(rejectedRoutes);
         const rewrittenStaticPagesResponse = await renderPagesForMatchKind("static");
         if (rewrittenStaticPagesResponse) {
           options.clearRequestContext();
@@ -3123,6 +3899,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         setInterceptionResponseUncacheable(true);
         return badRequestResponse();
       }
+      finalInterceptionMatch = hasVerifiedFinalInterceptionSource
+        ? finalInterceptionSourceMatch
+        : null;
       if (!hasVerifiedFinalInterceptionSource) {
         // A late rewrite reached a target whose source was never authorized, or
         // differs from the one that was. Next.js applies interception rewrites
@@ -3153,13 +3932,38 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     }
 
     if (!filesystemRouteEligible) {
+      // Outside the basePath, a subresource gets the same plain-text 404 as an
+      // unmatched path inside it (router-server.ts `isNonHtmlSecFetchDest`).
+      // Like Next.js, read the request headers as middleware left them, which
+      // live in the headers context until clearRequestContext() drops it.
+      const isSubresource = isNonHtmlSubresourceRequest(
+        request.method,
+        (getHeadersContext()?.headers ?? request.headers).get("sec-fetch-dest"),
+      );
       options.clearRequestContext();
       const headers = new Headers();
       mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+      if (isSubresource) {
+        return withUnmatchedRouteCacheControl(notFoundStaticAssetResponse(headers));
+      }
       return withUnmatchedRouteCacheControl(notFoundResponse({ headers }));
     }
 
-    if (pagesDataRequest) {
+    // With middleware, Next.js routes a Pages data request by the page path it
+    // names, and router-server.ts sends a hybrid app's miss to the App
+    // not-found route (`/_not-found`, which an App build always has), as any
+    // unmatched request (router-server.ts:900-915). Only an invoke of the
+    // Pages `/404` route answers a data request with JSON `{}` (:497-508), so
+    // the miss falls through to the not-found render below.
+    const pagesDataMissRendersAppNotFound =
+      pagesDataRequest != null &&
+      !match &&
+      pagesNoFallbackRoutes.size === 0 &&
+      runMiddleware &&
+      (middlewareContext.status === null ||
+        middlewareContext.status === 200 ||
+        middlewareContext.status === 404);
+    if (pagesDataRequest && !pagesDataMissRendersAppNotFound) {
       options.clearRequestContext();
       // Answered in the uncached request stage, as when every Pages route
       // that matched rejected the path, so a staged response stage and its
@@ -3185,13 +3989,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         const response = buildNextDataNotFoundResponse();
         const headers = new Headers(response.headers);
         mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
-        headers.set("x-nextjs-matched-path", matchPathname(canonicalPathname));
         if (resolvedUrl !== originalResolvedUrl) {
           headers.set("x-nextjs-rewrite", resolvedUrl);
         }
+        // An App match is served (the Pages client hard-navigates to it).
+        headers.set("x-nextjs-matched-path", matchPathname(canonicalPathname));
         return labelRequestStageAnswer(new Response("{}", { status: 200, headers }));
       }
-      return labelRequestStageAnswer(buildNextDataNotFoundResponse());
+      return labelRequestStageAnswer(
+        withUnmatchedRouteCacheControl(buildNextDataNotFoundResponse()),
+      );
     }
 
     if (
@@ -3219,48 +4026,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     }
 
     const renderUnmatchedRoute = async (): Promise<Response> => {
-      setFrameworkRequestRoute("/404", isRscRequest);
-      const notFoundResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
-      if (notFoundResponseStage) {
-        const response = await notFoundResponseStage(responseStageRequest(), {
-          kind: "app-not-found",
-          buildId: options.buildId,
-          cacheability: responseStageCacheability(resolvedUrl),
-          canonicalPathname,
-          cleanPathname,
-          draftModeCookie,
-          isRscRequest,
-          middlewareCookieOverlay,
-          mountedSlotsHeader,
-          // The response stage that renders this 404 hands it back to the last
-          // page that rejected the path, as the single-stage bridge does.
-          ...(pagesNoFallbackRoutes.size > 0
-            ? { noFallbackOwner: [...pagesNoFallbackRoutes].at(-1) }
-            : {}),
-          protocolVersion: APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
-          requestOrigin: url.origin,
-          renderMode,
-          resolvedUrl,
-          scriptNonce: scriptNonce ?? null,
-        });
+      const appNotFound = await renderAppNotFound();
+      if (appNotFound) {
         // As in Next.js, an unmatched route's 404 is never cached.
-        return withUnmatchedRouteCacheControl(await composeResponseStageResponse(response));
-      }
-
-      const renderedNotFoundResponse = await traceAppPageRender("/404", "render", () =>
-        options.renderNotFound({
-          isRscRequest,
-          middlewareContext,
-          request,
-          route: null,
-          scriptNonce,
-        }),
-      );
-      if (renderedNotFoundResponse) {
-        // The root layout can redirect() during this render.
-        return markAppRscApplicationResponse(
-          withUnmatchedRouteCacheControl(renderedNotFoundResponse),
-        );
+        const response = withUnmatchedRouteCacheControl(appNotFound.response);
+        // The root layout can redirect() during a local render.
+        return appNotFound.rendered ? markAppRscApplicationResponse(response) : response;
       }
 
       options.clearRequestContext();
@@ -3270,6 +4041,29 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     };
 
     if (!match) {
+      // A subresource request (an <img>, a font, a manifest...) can never show
+      // HTML, so an unknown path answers a plain-text 404 instead of rendering
+      // the not-found route and its layouts. `document`, `iframe` and `empty`
+      // (fetch/XHR, RSC) destinations still render it. Matches Next.js:
+      // packages/next/src/server/lib/router-server.ts and
+      // build/templates/app-page-runtime.ts (`isNonHtmlSecFetchDest`).
+      // Like Next.js, the request headers as middleware left them decide: a
+      // middleware NextResponse.next({ request: { headers } }) override lives
+      // in the headers context, not on `request`.
+      if (
+        isNonHtmlSubresourceRequest(
+          request.method,
+          (getHeadersContext()?.headers ?? request.headers).get("sec-fetch-dest"),
+        )
+      ) {
+        options.clearRequestContext();
+        const headers = new Headers({ "Content-Type": "text/plain; charset=utf-8" });
+        mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+        return withUnmatchedRouteCacheControl(
+          new Response(request.method === "HEAD" ? null : "Not Found", { status: 404, headers }),
+        );
+      }
+
       // Dev-only favicon short-circuit: browsers auto-request /favicon.ico on
       // every page load. Don't compile/render the not-found page for it.
       // Check `canonicalPathname` (the original browser-requested URL) so a
@@ -3310,7 +4104,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       (!isInterceptionMatch || requestPathnameDiffersFromCachePath) &&
       options.matchRequestRoute
     ) {
-      const cachePathMatch = options.matchRoute(cleanPathname);
+      // Only the request's own pathname is decoded. A rewrite destination
+      // keeps the request's raw captures, so it is matched as routing matched
+      // it; escaping its percents would read `%21` as a literal `%` and see a
+      // param mismatch that isn't there.
+      const cachePathMatch = options.matchRoute(
+        cleanPathnameIsRequestPathname
+          ? escapeDecodedPathnamePercents(cleanPathname)
+          : cleanPathname,
+      );
       if (
         (requestPathnameDiffersFromCachePath && rawRequestPathnameIsObservable) ||
         !cachePathMatch ||
@@ -3335,20 +4137,27 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       : rewriteCachePathname(canonicalPathname, cleanPathname);
     // Hydrate lazy page/route-handler modules before the page-vs-handler dispatch
     // branch and any downstream synchronous module reads.
-    if (options.ensureRouteLoaded) {
-      await traceFindPageComponents(route.pattern, () => options.ensureRouteLoaded!(route));
-    }
-    const resolvedSearchParams = getResolvedSearchParams();
+    await loadRouteModule(route);
     const isRouteTreePrefetch = isRouteTreePrefetchRequest(request) && !route.routeHandler;
+    // A tree prefetch answers from the matched route alone, so reading its
+    // query is all it prepares, before its params are admitted.
+    const resolvedSearchParams = isRouteTreePrefetch
+      ? prepareRouteModule(route, getResolvedSearchParams)
+      : getResolvedSearchParams();
     // Next.js rejects a dynamicParams = false miss while routing, outside draft
-    // mode, so a fallback rewrite can claim the URL's route tree. Without one
-    // that could, vinext doesn't run the route's generators for each prefetched
-    // link: the tree holds only the route's segments, and the prefetch of its
-    // content gets the 404, where Next.js 404s the tree too.
+    // mode, so the URL's route tree 404s too, and the client never learns a
+    // route for a rejected value (or a fallback rewrite claims the tree). A
+    // path the build prerendered was generated, so its tree is answered
+    // without running the route's generators for each prefetched link; any
+    // other path is checked, as Next.js checks it against its prerender
+    // manifest. Ref: test/e2e/app-dir/segment-cache-dynamic-params.
     if (
       isRouteTreePrefetch &&
       !isFinalRouteMatch &&
-      canResumeRoutingAfterMiss() &&
+      (canResumeRoutingAfterMiss() ||
+        getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(
+          normalizePregeneratedPathname(cleanPathname),
+        ) !== true) &&
       !isActiveDraftMode() &&
       options.isDynamicParamsMiss &&
       (await runStaticParamsCheckDetached(() =>
@@ -3363,10 +4172,67 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       return new Response(null, { status: 404 });
     }
     setFrameworkRequestRoute(patternToNextFormat(route.pattern), isRscRequest);
+    const matchedResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
     if (isRouteTreePrefetch) {
       const response = await createRouteTreePrefetchResponse(route, {
         buildId: options.buildId,
+        closedParamNames: options.resolveClosedParamNames?.(route),
         prefetchInlining: options.prefetchInlining,
+        // Draft mode renders every request, so it has no stored skeleton.
+        skeleton: isActiveDraftMode()
+          ? null
+          : await readRouteTreeSkeleton(
+              options,
+              { cachePathname, cleanPathname },
+              // A response stage renders the page in another stage, which
+              // stores the shell when the client asks for a segment.
+              matchedResponseStage
+                ? null
+                : () => {
+                    // The root segment's prefetch, as the client sends it,
+                    // dispatched in this request with its middleware's
+                    // result: it stores the page's static shell, skeleton
+                    // included.
+                    const headers = new Headers(request.headers);
+                    headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_index");
+                    const rootParams = prepareRouteModule(route, () => {
+                      options.setNavigationContext({
+                        pathname: canonicalPathname,
+                        searchParams: resolvedSearchParams,
+                        params,
+                      });
+                      const matchedRootParams = pickRootParams(params, route.rootParamNames);
+                      setRootParams(matchedRootParams);
+                      return matchedRootParams;
+                    });
+                    return options.dispatchMatchedPage({
+                      bypassInterceptionContextCache,
+                      cachePathname,
+                      cleanPathname,
+                      displayPathname: canonicalPathname,
+                      formState: null,
+                      handlerStart,
+                      interceptionContext: interceptionSourceContext,
+                      interceptionId: interceptionIdHeader,
+                      interceptionPathname: cleanPathnameIsRequestPathname
+                        ? requestPathname
+                        : cleanPathname,
+                      isProgressiveActionRender: false,
+                      isRscRequest,
+                      middlewareContext,
+                      mountedSlotsHeader,
+                      params,
+                      renderedConcreteUrlPaths: getRenderedConcreteUrlPathsForRoute(route.pattern),
+                      rootParams,
+                      request: new Request(request.url, { headers }),
+                      renderedPathAndSearch: resolvedUrl,
+                      route,
+                      scriptNonce,
+                      searchParams: resolvedSearchParams,
+                      renderMode,
+                    });
+                  },
+            ),
       });
       options.clearRequestContext();
       return applyMiddlewareContextToResponse(response, middlewareContext);
@@ -3393,7 +4259,6 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       : cleanPathnameIsRequestPathname
         ? requestPathname || "/"
         : cleanPathname || "/";
-    const matchedResponseStage = transportedResponseStage ?? options.renderResponseStageLocally;
     let runtimeFallbackShells: AppPagePprFallbackCacheShell[] = [];
     if (
       options.createPprFallbackShells &&
@@ -3411,13 +4276,22 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         params,
       );
     }
-    options.setNavigationContext({
-      pathname: canonicalPathname,
-      searchParams: resolvedSearchParams,
-      params: renderParams,
-    });
-    const rootParams = pickRootParams(renderParams, route.rootParamNames);
-    setRootParams(rootParams);
+    const setMatchedRouteContext = () => {
+      options.setNavigationContext({
+        pathname: canonicalPathname,
+        searchParams: resolvedSearchParams,
+        params: renderParams,
+      });
+      const matchedRootParams = pickRootParams(renderParams, route.rootParamNames);
+      setRootParams(matchedRootParams);
+      return matchedRootParams;
+    };
+    // A response stage prepares the route module it renders. Next.js's edge
+    // route handler template (edge-app-route.ts) doesn't prepare its module.
+    const rootParams =
+      matchedResponseStage || (route.routeHandler && isEdgeRouteHandler(route.routeHandler))
+        ? setMatchedRouteContext()
+        : prepareRouteModule(route, setMatchedRouteContext);
 
     if (route.routeHandler) {
       // Next.js edge route handlers run through web/adapter.ts, which strips
@@ -3473,7 +4347,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           ),
         );
       }
-      const { setCurrentFetchSoftTags } = await import("vinext/shims/fetch-cache");
+      const { setCurrentFetchSoftTags } = await loadFetchCache();
       setCurrentFetchSoftTags(
         buildPageCacheTags(cleanPathname, [], [...route.routeSegments], "route"),
       );
@@ -3603,12 +4477,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           searchParams: resolvedSearchParams,
           renderMode,
         });
-    const pageResponse = withStoredSpecialErrorStatus(
-      withRouteMissCacheControl(renderedPageResponse),
-      // Next.js reads the segment header only on a prefetch.
-      isRscRequest &&
-        request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&
-        request.headers.has(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
+    const pageResponse = withRscRewriteHeaders(
+      withStoredSpecialErrorStatus(
+        withRouteMissCacheControl(renderedPageResponse),
+        // Next.js reads the segment header only on a prefetch.
+        isRscRequest &&
+          request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&
+          request.headers.has(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
+      ),
     );
 
     // No-JS progressive form actions write cookies via cookies().set() / draftMode()
@@ -3629,7 +4505,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   };
 
   let response = await finishRouting();
-  // Each resume starts at a later fallback rewrite, so this ends.
+  // Each resume rejects one more route or starts at a later fallback rewrite,
+  // so this ends.
   while (shouldResumeRoutingAfterMiss) {
     await response.body?.cancel();
     shouldResumeRoutingAfterMiss = false;
@@ -3645,7 +4522,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     bypassInterceptionContextCache = bypassInterceptionContextCacheBeforeMatch;
     setInterceptionResponseUncacheable(interceptionResponseUncacheableBeforeMatch);
     if (match) rejectedRoutes.add(match.route);
-    match = null;
+    // The next route matching the same path, or none, so finishRouting tries
+    // the remaining fallback rewrites.
+    match = matchCleanPathname(rejectedRoutes);
     response = await finishRouting();
   }
   return response;
@@ -3751,6 +4630,21 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       options.devForwardedMiddlewareContextKey,
     );
     const pagesDataUrl = new URL(rawRequest.url);
+    // Before data normalization and the basePath 404: a hybrid root data
+    // request is rebuilt as the bare basePath, and Next.js redirects other
+    // spellings of the basePath root too.
+    const basePathRootResponse = basePathRootRedirect(
+      pagesDataUrl.pathname,
+      options.basePath,
+      options.trailingSlash,
+      pagesDataUrl.search,
+      {
+        i18n: options.i18nConfig,
+        hostname: pagesDataUrl.hostname,
+        skipProxyUrlNormalize: options.skipProxyUrlNormalize,
+      },
+    );
+    if (basePathRootResponse) return basePathRootResponse;
     const pagesDataInScope =
       !options.basePath || hasBasePath(pagesDataUrl.pathname, options.basePath);
     if (pagesDataInScope) {
@@ -3797,6 +4691,12 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
             }
           : null;
     const prerenderRouteParamsPayload = trustedPrerenderState?.routeParams ?? null;
+    // The build's request for a page's static shell entry, which its own
+    // segment-data endpoint dispatches: honoured only on a request the
+    // prerender's secret (or the request that carried it) vouches for.
+    const isTrustedPrerenderSegmentDataRequest =
+      trustedPrerenderState !== null &&
+      rawRequest.headers.get(VINEXT_PRERENDER_SEGMENT_DATA_HEADER) === "1";
     const isTrustedSpeculativePrerender = trustedPrerenderState?.speculative === true;
     const filteredHeaders = executionContext?.isInternalPagesRevalidation
       ? new Headers(rawRequest.headers)
@@ -3816,6 +4716,9 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     }
     if (isTrustedSpeculativePrerender) {
       filteredHeaders.set(VINEXT_PRERENDER_SPECULATIVE_HEADER, "1");
+    }
+    if (isTrustedPrerenderSegmentDataRequest) {
+      filteredHeaders.set(VINEXT_PRERENDER_SEGMENT_DATA_HEADER, "1");
     }
     let appRequest = rawRequest;
     if (pagesDataNormalization?.isDataReq) {
@@ -3844,6 +4747,10 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       requestSignal: executionContext?.requestSignal ?? rawRequestSignal,
       unstableCacheRevalidation: "background",
     });
+    // A build prerender runs the page's after() tasks and waits for them, as
+    // Next.js's export worker does (prerender-after-tasks.ts).
+    const prerenderAfterTasks =
+      process.env.VINEXT_PRERENDER === "1" ? collectPrerenderAfterTasks(requestContext) : null;
     let interceptionResponseUncacheable = false;
 
     const responsePromise = runWithRequestContext(requestContext, () =>
@@ -3853,7 +4760,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
           // execution. Keep its fetch runtime out of the request-stage startup
           // graph; single-stage handlers still install it before user code runs.
           if (!dispatchResponseStage) {
-            const { ensureFetchPatch } = await import("vinext/shims/fetch-cache");
+            const { ensureFetchPatch } = await loadFetchCache();
             ensureFetchPatch();
           }
           const preMiddlewareRequestContext = requestContextFromRequest(request);
@@ -3929,11 +4836,15 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       await closeAfterResponse(requestContext);
       throw error;
     }
+    if (prerenderAfterTasks) response = await prerenderAfterTasks.finish(response);
     const closedResponse = closeAfterResponseWithBody(response, requestContext);
+    // Middleware keeps x-middleware-set-cookie for this render's cookie reads.
+    // The client response carries the same mutations only as Set-Cookie.
+    const publicResponse = responseWithoutMiddlewareSetCookie(closedResponse);
     // A forwarded action's streamed redirect is read back through this wrapper.
     return isStreamedActionRedirectResponse(response)
-      ? markStreamedActionRedirectResponse(closedResponse)
-      : closedResponse;
+      ? markStreamedActionRedirectResponse(publicResponse)
+      : publicResponse;
   };
 
   const appRscHandler = async function appRscHandler(
@@ -3949,11 +4860,13 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     // On the Cloudflare worker the entry already registered them with `env` (this
     // guarded call is a no-op); on Node/dev this is where they get wired, with no
     // bindings available.
+    const receivedAt = getRequestReceivedTime();
     options.registerCacheAdapters();
     await options.ensureInstrumentation?.(isExecutionContextLike(ctx) ? ctx : null);
 
     const traceUrl = new URL(rawRequest.url);
-    return traceFrameworkRequest({
+    const response = await traceFrameworkRequest({
+      receivedAt,
       callback: () =>
         handleAppRscRequestLifecycle(
           rawRequest,
@@ -3970,6 +4883,7 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
       method: rawRequest.method,
       target: traceUrl.pathname + traceUrl.search,
     });
+    return options.isDev ? resolveDevStaticFileSignal(response, rawRequest) : response;
   };
 
   return appRscHandler;

@@ -21,6 +21,14 @@ const STALE_REVALIDATE_CACHE_CONTROL = "s-maxage=0, stale-while-revalidate";
 
 export const NO_STORE_CACHE_CONTROL = "no-store, must-revalidate";
 
+/**
+ * Development documents and RSC/data payloads. Next.js sends a bare `no-store`
+ * (vercel/next.js#97505): `must-revalidate` only governs reuse of a stored
+ * stale response, and nothing is stored. Dev static assets keep a
+ * revalidatable header so unchanged files still come back as `304`.
+ */
+export const DEV_DOCUMENT_CACHE_CONTROL = "no-store";
+
 const SHARED_CACHE_DIRECTIVE_RE = /(?:^|,)\s*s-maxage\s*=/i;
 export function shouldUseNextDeployCacheControl(): boolean {
   return process.env.VINEXT_NEXT_DEPLOY_CACHE_CONTROL === "1";

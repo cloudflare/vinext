@@ -10,6 +10,9 @@
  * - Independent cache entries per URL
  */
 
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
 
 // We need to mock fetch at the module level BEFORE fetch-cache.ts captures
@@ -35,6 +38,7 @@ const defaultFetchMockImplementation = async (
   return response;
 };
 const fetchMock = vi.fn(defaultFetchMockImplementation);
+const realFetch = globalThis.fetch.bind(globalThis);
 
 // Stub globalThis.fetch BEFORE importing modules that capture it
 vi.stubGlobal("fetch", fetchMock);
@@ -49,7 +53,6 @@ const {
   setCurrentForceDynamicFetchDefault,
   setCurrentFetchDraftMode,
   setCurrentFetchSoftTags,
-  setRefreshStaleFetchesInForeground,
   runWithFetchDedupe,
   getOriginalFetch,
   _resetPendingRefetches,
@@ -71,8 +74,18 @@ const {
 } = await import("../packages/vinext/src/shims/unified-request-context.js");
 const { registerFrameworkTracingIntegration } =
   await import("../packages/vinext/src/server/tracer.js");
-const { _peekRequestScopedCacheLife } =
+const { registerServerUrlAsset } =
+  await import("../packages/vinext/src/server/server-url-assets.js");
+const { _peekRequestScopedCacheLife, _setResumeDataCacheCollector } =
   await import("../packages/vinext/src/shims/cache-request-state.js");
+const { createResumeDataCache } = await import("../packages/vinext/src/shims/resume-data-cache.js");
+
+// An ordinary App Router request, the one context whose output nothing
+// persists, so it serves stale fetches and refetches them in the background.
+const dynamicRequestContext = () =>
+  createRequestContext({ unstableCacheRevalidation: "background" });
+const inDynamicRequest = (fn: () => Promise<void>) => () =>
+  runWithRequestContext(dynamicRequestContext(), fn);
 
 describe("fetch cache shim", () => {
   let cleanup: (() => void) | null = null;
@@ -137,6 +150,39 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1); // Only one real fetch
   });
 
+  // A cached 204/205/304 is rebuilt with a null body: the Fetch spec rejects
+  // `new Response(Buffer.alloc(0), { status: 204 })`, so the hit used to throw.
+  // vinext (like Next.js) only stores 200s itself, so such an entry comes from
+  // a shared handler another writer filled; seed it through the handler.
+  it.each([204, 205, 304])("serves a cached %i hit with a null body", async (status) => {
+    class NullBodyEntryHandler extends MemoryCacheHandler {
+      override async get(): ReturnType<InstanceType<typeof MemoryCacheHandler>["get"]> {
+        return {
+          lastModified: Date.now(),
+          value: {
+            kind: "FETCH",
+            data: {
+              headers: { "x-origin": "1" },
+              body: "",
+              status,
+              url: `https://api.example.com/null-body-${status}`,
+            },
+            revalidate: 60,
+          },
+        };
+      }
+    }
+    setCacheHandler(new NullBodyEntryHandler());
+
+    const response = await fetch(`https://api.example.com/null-body-${status}`, {
+      cache: "force-cache",
+    });
+    expect(response.status).toBe(status);
+    expect(response.body).toBeNull();
+    expect(response.headers.get("x-origin")).toBe("1");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   // Next.js's patch-fetch skips `incrementalCache.get` when
   // `workStore.isOnDemandRevalidate`, but still fetches and stores the fresh
   // response:
@@ -173,6 +219,39 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  // Server `new URL(<file>, import.meta.url)` references are served from the
+  // bundle, like Next.js's edge `fetchInlineAsset`, and vinext answers them
+  // before any network, cache or dedupe work:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/sandbox/fetch-inline-assets.ts
+  it("serves registered server URL assets without the network or the cache", async () => {
+    const stateKey = Symbol.for("vinext.serverUrlAssets");
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const patchedFetch = globalThis.fetch;
+    const href = "file:///app/server-assets/text-file.txt";
+    const setSpy = vi.spyOn(getCacheHandler(), "set");
+    try {
+      registerServerUrlAsset(href, async () => ({
+        default: new TextEncoder().encode("Hello, from text-file.txt!"),
+      }));
+      // The fetch patch replaces globalThis.fetch after route modules have
+      // registered their assets, dropping the registration-time wrapper.
+      globalThis.fetch = patchedFetch;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await fetch(new URL(href), { cache: "force-cache" });
+        expect(await res.text()).toBe("Hello, from text-file.txt!");
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(setSpy).not.toHaveBeenCalled();
+
+      await fetch("https://api.example.com/after-asset");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      delete globals[stateKey];
+      globalThis.fetch = patchedFetch;
+    }
+  });
+
   // Next.js stores CachedFetchData.body as base64:
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
   it("preserves binary response bodies when replaying the fetch cache", async () => {
@@ -202,6 +281,129 @@ describe("fetch cache shim", () => {
     const cached = await fetch(url, { cache: "force-cache" });
     expect(new Uint8Array(await cached.arrayBuffer())).toEqual(body);
     expect(cached.headers.get("content-encoding")).toBe("gzip");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  // Node's fetch decodes the gzip body and leaves the compressed framing
+  // headers behind. The decoded body is what gets cached, so a replay must
+  // not describe that body with the original Content-Length / Content-Encoding
+  // (#4538). Entries stored before the fix still carry the stale headers,
+  // which is why the store is rewritten below: the replay strips them too.
+  it("strips stale gzip framing from a decoded fetch cache replay", async () => {
+    const decoded = "A".repeat(200);
+    const compressed = gzipSync(decoded);
+    expect(compressed.byteLength).not.toBe(Buffer.byteLength(decoded));
+    let upstreamRequests = 0;
+    const upstream = http.createServer((_req, res) => {
+      upstreamRequests++;
+      res.writeHead(200, {
+        "content-encoding": "gzip",
+        "content-length": String(compressed.byteLength),
+        "content-type": "text/plain",
+        "x-upstream": "keep",
+      });
+      res.end(compressed);
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address() as AddressInfo;
+    const url = `http://127.0.0.1:${address.port}/gzip`;
+
+    fetchMock.mockImplementation((input) => realFetch(input as RequestInfo));
+
+    try {
+      const cold = await fetch(url, { cache: "force-cache" });
+      expect(await cold.text()).toBe(decoded);
+
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<
+        string,
+        { value: { data: { headers: Record<string, string> } } }
+      >;
+      expect(store.size).toBe(1);
+      for (const [, entry] of store) {
+        // The write already dropped the stale framing.
+        expect(entry.value.data.headers["content-encoding"]).toBeUndefined();
+        expect(entry.value.data.headers["content-length"]).toBeUndefined();
+        entry.value.data.headers["content-encoding"] = "gzip";
+        entry.value.data.headers["content-length"] = String(compressed.byteLength);
+        entry.value.data.headers["transfer-encoding"] = "chunked";
+      }
+
+      startNewFetchCacheScope();
+      const cached = await fetch(url, { cache: "force-cache" });
+      expect(cached.headers.get("content-encoding")).toBeNull();
+      expect(cached.headers.get("content-length")).toBeNull();
+      expect(cached.headers.get("transfer-encoding")).toBeNull();
+      expect(cached.headers.get("content-type")).toBe("text/plain");
+      expect(cached.headers.get("x-upstream")).toBe("keep");
+      expect(await cached.text()).toBe(decoded);
+      expect(upstreamRequests).toBe(1);
+    } finally {
+      fetchMock.mockImplementation(defaultFetchMockImplementation);
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        upstream.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+
+  // A br body sent chunked has no Content-Length to compare and no magic
+  // number to check: fetch decoded it all the same, so the stored body is the
+  // decoded one and must not be replayed as br.
+  it("strips br framing from a decoded chunked fetch cache replay", async () => {
+    const decoded = "C".repeat(200);
+    const compressed = brotliCompressSync(decoded);
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-encoding": "br", "content-type": "text/plain" });
+      res.write(compressed.subarray(0, 4));
+      res.end(compressed.subarray(4));
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const address = upstream.address() as AddressInfo;
+    const url = `http://127.0.0.1:${address.port}/br`;
+
+    fetchMock.mockImplementation((input) => realFetch(input as RequestInfo));
+
+    try {
+      const cold = await fetch(url, { cache: "force-cache" });
+      expect(await cold.text()).toBe(decoded);
+
+      startNewFetchCacheScope();
+      const cached = await fetch(url, { cache: "force-cache" });
+      expect(cached.headers.get("content-encoding")).toBeNull();
+      expect(cached.headers.get("transfer-encoding")).toBeNull();
+      expect(cached.headers.get("content-type")).toBe("text/plain");
+      expect(await cached.text()).toBe(decoded);
+    } finally {
+      fetchMock.mockImplementation(defaultFetchMockImplementation);
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        upstream.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+
+  it("keeps the framing of a body that is still gzip encoded", async () => {
+    const compressed = gzipSync("B".repeat(200));
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(compressed, {
+          status: 200,
+          headers: {
+            "content-encoding": "gzip",
+            "content-length": String(compressed.byteLength),
+          },
+        }),
+    );
+
+    await (
+      await fetch("https://api.example.com/still-gzip", { cache: "force-cache" })
+    ).arrayBuffer();
+    startNewFetchCacheScope();
+    const cached = await fetch("https://api.example.com/still-gzip", { cache: "force-cache" });
+    expect(cached.headers.get("content-encoding")).toBe("gzip");
+    expect(cached.headers.get("content-length")).toBe(String(compressed.byteLength));
+    expect(new Uint8Array(await cached.arrayBuffer())).toEqual(new Uint8Array(compressed));
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -1327,39 +1529,42 @@ describe("fetch cache shim", () => {
 
   // ── TTL expiry (stale-while-revalidate) ─────────────────────────────
 
-  it("returns stale data after TTL expires and triggers background refetch", async () => {
-    const res1 = await fetch("https://api.example.com/stale-test", {
-      next: { revalidate: 1 },
-    });
-    const data1 = await res1.json();
-    expect(data1.count).toBe(1);
+  it(
+    "returns stale data after TTL expires and triggers background refetch",
+    inDynamicRequest(async () => {
+      const res1 = await fetch("https://api.example.com/stale-test", {
+        next: { revalidate: 1 },
+      });
+      const data1 = await res1.json();
+      expect(data1.count).toBe(1);
 
-    // Manually expire the cache entry (key is a SHA-256 hash, find it dynamically)
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000; // Expired 1 second ago
-    }
-    startNewFetchCacheScope();
-    const get = vi.spyOn(handler, "get");
-    const set = vi.spyOn(handler, "set");
+      // Manually expire the cache entry (key is a SHA-256 hash, find it dynamically)
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      for (const [, entry] of store) {
+        entry.revalidateAt = Date.now() - 1000; // Expired 1 second ago
+      }
+      startNewFetchCacheScope();
+      const get = vi.spyOn(handler, "get");
+      const set = vi.spyOn(handler, "set");
 
-    // Should return stale data immediately
-    const res2 = await fetch("https://api.example.com/stale-test", {
-      next: { revalidate: 1 },
-    });
-    const data2 = await res2.json();
-    expect(data2.count).toBe(1); // Stale data (same as first fetch)
+      // Should return stale data immediately
+      const res2 = await fetch("https://api.example.com/stale-test", {
+        next: { revalidate: 1 },
+      });
+      const data2 = await res2.json();
+      expect(data2.count).toBe(1); // Stale data (same as first fetch)
 
-    // Wait for background refetch
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(fetchMock).toHaveBeenCalledTimes(2); // Original + background refetch
-    // The refresh tells the handler which stale entry it replaces.
-    const staleEntry = await get.mock.results[0]?.value;
-    expect(staleEntry).toMatchObject({ cacheState: "stale" });
-    expect(set).toHaveBeenCalledOnce();
-    expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
-  });
+      // Wait for background refetch
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fetchMock).toHaveBeenCalledTimes(2); // Original + background refetch
+      // The refresh tells the handler which stale entry it replaces.
+      const staleEntry = await get.mock.results[0]?.value;
+      expect(staleEntry).toMatchObject({ cacheState: "stale" });
+      expect(set).toHaveBeenCalledOnce();
+      expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
+    }),
+  );
 
   it("refreshes stale fetch entries when foreground fetch refresh is enabled", async () => {
     const res1 = await fetch("https://api.example.com/foreground-stale", {
@@ -1377,7 +1582,6 @@ describe("fetch cache shim", () => {
     const set = vi.spyOn(handler, "set");
 
     await runWithRequestContext(createRequestContext(), async () => {
-      setRefreshStaleFetchesInForeground(true);
       const res2 = await fetch("https://api.example.com/foreground-stale", {
         next: { revalidate: 1 },
       });
@@ -1389,6 +1593,80 @@ describe("fetch cache shim", () => {
     expect(staleEntry).toMatchObject({ cacheState: "stale" });
     expect(set).toHaveBeenCalledOnce();
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
+  });
+
+  // #2685: an ISR regeneration runs in the foreground mode, which governs
+  // patched fetch as it governs "use cache" and unstable_cache, so the
+  // regenerated page doesn't embed a stale response.
+  it("an ISR regeneration refetches a stale fetch before the render continues", async () => {
+    await fetch("https://api.example.com/isr-stale", { next: { revalidate: 1 } });
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    for (const [, entry] of (handler as any).store as Map<string, any>) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+
+    await runWithRequestContext(
+      createRequestContext({ unstableCacheRevalidation: "foreground" }),
+      async () => {
+        const res = await fetch("https://api.example.com/isr-stale", { next: { revalidate: 1 } });
+        expect((await res.json()).count).toBe(2);
+      },
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  // #2821, mirroring vercel/next.js#96731: a "use cache" scope persists what it
+  // consumes, so even in a dynamic request a stale fetch inside it is refetched
+  // first instead of being stored again with a new lifetime.
+  it("a dynamic request refetches a stale fetch first inside a use cache scope", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    await fetch("https://api.example.com/use-cache-consumer", { next: { revalidate: 1 } });
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    for (const [, entry] of (handler as any).store as Map<string, any>) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const cached = registerCachedFunction(async () => {
+      const res = await fetch("https://api.example.com/use-cache-consumer", {
+        next: { revalidate: 1 },
+      });
+      return (await res.json()).count as number;
+    }, "test:fetch-stale-use-cache-consumer");
+
+    const count = await runWithRequestContext(
+      createRequestContext({ unstableCacheRevalidation: "background" }),
+      () => cached(),
+    );
+    expect(count).toBe(2);
+  });
+
+  // Ported from https://github.com/vercel/next.js/blob/3478b30/packages/next/src/server/lib/patch-fetch.test.ts
+  // (cloudflare/vinext#4817). Outside a `background` request context a stale
+  // entry is refetched in the foreground, and the dedupe entry must hand each
+  // caller its own bodyless 204 instead of rebuilding one with a body.
+  it("shares a bodyless 204 during concurrent foreground revalidation", async () => {
+    cleanup?.();
+    cleanup = null;
+    const url = "https://api.example.com/foreground-no-content";
+    vi.spyOn(getCacheHandler(), "get").mockResolvedValue({
+      cacheState: "stale",
+      lastModified: 0,
+      value: { kind: "FETCH", data: { headers: {}, body: "", url }, revalidate: 1 },
+    });
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const [first, second] = await runWithFetchCache(async () =>
+      Promise.all([fetch(url, { cache: "force-cache" }), fetch(url, { cache: "force-cache" })]),
+    );
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(first).not.toBe(second);
+    for (const response of [first, second]) {
+      expect(response.status).toBe(204);
+      expect(response.body).toBeNull();
+    }
   });
 
   it("a failed foreground fetch refresh still passes the stale entry to the fallback write", async () => {
@@ -1408,7 +1686,6 @@ describe("fetch cache shim", () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
     await runWithRequestContext(createRequestContext(), async () => {
-      setRefreshStaleFetchesInForeground(true);
       const res2 = await fetch("https://api.example.com/foreground-stale-retry", {
         next: { revalidate: 1 },
       });
@@ -1421,6 +1698,376 @@ describe("fetch cache shim", () => {
     expect(staleEntry).toMatchObject({ cacheState: "stale" });
     expect(set).toHaveBeenCalledOnce();
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
+  });
+
+  it("collects a foreground-refreshed fetch into the shell's resume data cache", async () => {
+    await fetch("https://api.example.com/foreground-stale-rdc", { next: { revalidate: 1 } });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+
+    const collector = createResumeDataCache();
+    await runWithRequestContext(createRequestContext(), async () => {
+      _setResumeDataCacheCollector(collector);
+      await fetch("https://api.example.com/foreground-stale-rdc", { next: { revalidate: 1 } });
+    });
+
+    const [entry] = collector.fetch.values();
+    expect(collector.fetch.size).toBe(1);
+    expect(JSON.parse(Buffer.from(entry.body, "base64").toString()).count).toBe(2);
+  });
+
+  it.each([
+    ["without cache options", undefined],
+    ["with cache: no-store", { cache: "no-store" }],
+    ["with cache: no-cache", { cache: "no-cache" }],
+    ["with revalidate: 0", { next: { revalidate: 0 } }],
+    ["with empty next options", { next: {} }],
+    ["with an Authorization header", { headers: { authorization: "Bearer token" } }],
+  ] as const)(
+    "leaves an uncached fetch %s in a shell's render to a hole, without making it",
+    async (_label, init) => {
+      const { createPprFallbackShellState, runWithPprFallbackShellState } =
+        await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+      const state = createPprFallbackShellState({
+        fallbackParamNames: [],
+        routePattern: "/feed",
+      });
+
+      let settled = false;
+      // The hole rejects once the shell aborts, as Next.js's hanging promise
+      // does. This promise is derived outside the render, where the filter
+      // for aborted prerenders can't tell it apart, so the test handles it.
+      runWithPprFallbackShellState(state, () =>
+        fetch("https://api.example.com/shell-uncached", init as RequestInit | undefined),
+      )
+        .finally(() => {
+          settled = true;
+        })
+        .catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(settled).toBe(false);
+      expect(state.hasDynamicBoundary).toBe(true);
+      expect(fetchMock).not.toHaveBeenCalled();
+      // The hole keeps the shell storable.
+      expect(consumeDynamicUsage()).toBe(false);
+      state.abortController.abort();
+    },
+  );
+
+  // Like Next.js's untracked hanging promise, a fetch nobody awaits leaves no hole.
+  it("leaves no hole for an uncached fetch in a shell's render that nothing awaits", async () => {
+    const { createPprFallbackShellState, runWithPprFallbackShellState } =
+      await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+    const state = createPprFallbackShellState({
+      fallbackParamNames: [],
+      routePattern: "/feed",
+    });
+
+    const response = runWithPprFallbackShellState(state, () =>
+      fetch("https://api.example.com/shell-ignored"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(state.hasDynamicBoundary).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Awaiting it later makes the hole. It rejects once the shell aborts, and
+    // this derived promise lives outside the render, so it's handled here.
+    response.then(
+      () => {},
+      () => {},
+    );
+    expect(state.hasDynamicBoundary).toBe(true);
+    state.abortController.abort();
+  });
+
+  it.each([
+    ["without cache options", undefined],
+    ["with cache: no-store", { cache: "no-store" }],
+    ["with an Authorization header", { headers: { authorization: "Bearer token" } }],
+  ] as const)(
+    "makes an uncached fetch %s inside unstable_cache in a shell's render",
+    async (label, init) => {
+      const { unstable_cache } = await import("../packages/vinext/src/shims/cache.js");
+      const { createPprFallbackShellState, runWithPprFallbackShellState } =
+        await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+      const state = createPprFallbackShellState({
+        fallbackParamNames: [],
+        routePattern: "/feed",
+      });
+      const cached = unstable_cache(
+        async () =>
+          (await fetch("https://api.example.com/shell-cached", init as RequestInit | undefined))
+            .status,
+        ["shell-scope", label],
+      );
+
+      // A cache keeps the fetch's value, so it isn't a hole.
+      await expect(runWithPprFallbackShellState(state, () => cached())).resolves.toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(consumeDynamicUsage()).toBe(false);
+    },
+  );
+
+  it("marks an auto no-cache fetch dynamic with Cache Components", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    try {
+      await fetch("https://api.example.com/cache-components-auto");
+      expect(consumeDynamicUsage()).toBe(true);
+      await fetch("https://api.example.com/cache-components-cached", {
+        next: { revalidate: 60 },
+      });
+      expect(consumeDynamicUsage()).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("holds a fallback shell open while a cacheable fetch is pending", async () => {
+    const { createPprFallbackShellState, runWithPprFallbackShellState } =
+      await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+    let respond!: () => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = () => resolve(new Response(JSON.stringify({ count: 1 })));
+        }),
+    );
+    const state = createPprFallbackShellState({
+      fallbackParamNames: ["slug"],
+      routePattern: "/posts/[slug]",
+    });
+
+    const pending = runWithPprFallbackShellState(state, () =>
+      fetch("https://api.example.com/shell-pending", { next: { revalidate: 60 } }),
+    );
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(state.pendingCacheTasks).toBe(1);
+
+    respond();
+    await pending;
+    expect(state.pendingCacheTasks).toBe(0);
+  });
+
+  it("doesn't hold a fallback shell open while a cacheable fetch's body is pending", async () => {
+    const { createPprFallbackShellState, runWithPprFallbackShellState } =
+      await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+    const state = createPprFallbackShellState({
+      fallbackParamNames: ["slug"],
+      routePattern: "/posts/[slug]",
+    });
+
+    // A body derived from fallback params never resolves.
+    void runWithPprFallbackShellState(state, () =>
+      fetch("https://api.example.com/shell-hanging-body", {
+        body: new ReadableStream(),
+        duplex: "half",
+        method: "POST",
+        next: { revalidate: 60 },
+      } as RequestInit),
+    );
+    await vi.waitFor(() => expect(state.pendingCacheTasks).toBe(0));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("leaves a left-out cache's fetch lifetime and tags off a shell's request, a kept cache's applied", async () => {
+    const {
+      createPprFallbackShellState,
+      preparePprFallbackShellFinalRender,
+      runWithPprFallbackShellState,
+    } = await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
+    const { cacheLife } = await import("../packages/vinext/src/shims/cache.js");
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const shortLived = registerCachedFunction(async () => {
+      cacheLife("seconds");
+      await fetch("https://api.example.com/shell-short", {
+        next: { revalidate: 5, tags: ["short"] },
+      });
+      return "short";
+    }, "shell-fetch-short");
+    const longLived = registerCachedFunction(async () => {
+      cacheLife("minutes");
+      await fetch("https://api.example.com/shell-long", {
+        next: { revalidate: 120, tags: ["long"] },
+      });
+      return "long";
+    }, "shell-fetch-long");
+    const state = createPprFallbackShellState({ fallbackParamNames: [], routePattern: "/page" });
+    preparePprFallbackShellFinalRender(state);
+
+    const observed = await runWithRequestContext(createRequestContext(), () =>
+      runWithPprFallbackShellState(state, async () => {
+        void shortLived();
+        await longLived();
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { life: _peekRequestScopedCacheLife(), tags: getCollectedFetchTags() };
+      }),
+    );
+    state.abortController.abort();
+    expect(observed.life).toEqual({ stale: 300, revalidate: 60, expire: 3600 });
+    expect(observed.tags).toContain("long");
+    expect(observed.tags).not.toContain("short");
+  });
+
+  it("carries a cached function's fetch lifetime and tags to the request, on a hit too", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const cached = registerCachedFunction(async () => {
+      await fetch("https://api.example.com/in-cache", {
+        next: { revalidate: 30, tags: ["in-cache"] },
+      });
+      return "value";
+    }, "fetch-in-cache");
+
+    const observe = () =>
+      runWithRequestContext(createRequestContext(), async () => {
+        await cached();
+        return { life: _peekRequestScopedCacheLife(), tags: getCollectedFetchTags() };
+      });
+    const miss = await observe();
+    const hit = await observe();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(miss.life?.revalidate).toBe(30);
+    expect(miss.tags).toContain("in-cache");
+    expect(hit).toEqual(miss);
+  });
+
+  it("lets a cached function's cacheLife() win over its fetch's revalidate", async () => {
+    const { cacheLife } = await import("../packages/vinext/src/shims/cache.js");
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const cached = registerCachedFunction(async () => {
+      cacheLife("hours");
+      await fetch("https://api.example.com/in-cache-life", { next: { revalidate: 30 } });
+      return "value";
+    }, "fetch-in-cache-life");
+
+    const life = await runWithRequestContext(createRequestContext(), async () => {
+      await cached();
+      return _peekRequestScopedCacheLife();
+    });
+    expect(life?.revalidate).toBe(3600);
+  });
+
+  it("leaves a later tags-only fetch the route's revalidate after a cached function's fetch", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const cached = registerCachedFunction(async () => {
+      await fetch("https://api.example.com/in-cache-short", { next: { revalidate: 5 } });
+      return "value";
+    }, "fetch-in-cache-short");
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      setCurrentFetchRevalidate(60);
+      await cached();
+      await fetch("https://api.example.com/after-cache", { next: { tags: ["after-cache"] } });
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    const afterCache = [...store.values()].find(
+      (entry) => entry.value.data?.url === "https://api.example.com/after-cache",
+    );
+    expect(afterCache?.value.revalidate).toBe(60);
+  });
+
+  it("carries a private cached function's fetch tags to the request", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const cached = registerCachedFunction(
+      async () => {
+        await fetch("https://api.example.com/in-private", {
+          next: { revalidate: 30, tags: ["in-private"] },
+        });
+        return "value";
+      },
+      "fetch-in-private-cache",
+      "private",
+    );
+
+    const tags = await runWithRequestContext(createRequestContext(), async () => {
+      await cached();
+      return getCollectedFetchTags();
+    });
+    expect(tags).toContain("in-private");
+  });
+
+  it("stores a cached function's later tags-only fetch for the cache's lowered revalidate", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const cached = registerCachedFunction(async () => {
+      await fetch("https://api.example.com/in-cache-first", { next: { revalidate: 5 } });
+      await fetch("https://api.example.com/in-cache-tagged", { next: { tags: ["tagged"] } });
+      return "value";
+    }, "fetch-in-cache-tagged");
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      setCurrentFetchRevalidate(60);
+      await cached();
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    const tagged = [...store.values()].find(
+      (entry) => entry.value.data?.url === "https://api.example.com/in-cache-tagged",
+    );
+    expect(tagged?.value.revalidate).toBe(5);
+  });
+
+  it("stores a cached function's tags-only fetch after a nested cache for the nested cache's revalidate", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { cacheLife } = await import("../packages/vinext/src/shims/cache.js");
+    const inner = registerCachedFunction(async () => {
+      cacheLife({ revalidate: 5 });
+      return "inner";
+    }, "fetch-in-cache-nested-inner");
+    const outer = registerCachedFunction(async () => {
+      await inner();
+      await fetch("https://api.example.com/in-cache-after-nested", { next: { tags: ["tagged"] } });
+      return "value";
+    }, "fetch-in-cache-nested-outer");
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      await outer();
+    });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    const tagged = [...store.values()].find(
+      (entry) => entry.value.data?.url === "https://api.example.com/in-cache-after-nested",
+    );
+    expect(tagged?.value.revalidate).toBe(5);
+  });
+
+  it("refetches an expired entry instead of collecting it into the shell's resume data cache", async () => {
+    await fetch("https://api.example.com/expired-rdc", { next: { revalidate: 60 } });
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.expireAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+
+    const collector = createResumeDataCache();
+    await runWithRequestContext(createRequestContext(), async () => {
+      _setResumeDataCacheCollector(collector);
+      const res = await fetch("https://api.example.com/expired-rdc", { next: { revalidate: 60 } });
+      expect((await res.json()).count).toBe(2);
+    });
+
+    const [entry] = collector.fetch.values();
+    expect(JSON.parse(Buffer.from(entry.body, "base64").toString()).count).toBe(2);
   });
 
   it("a miss passes the token its read was given to the write filling it", async () => {
@@ -1451,7 +2098,6 @@ describe("fetch cache shim", () => {
     startNewFetchCacheScope();
 
     await runWithRequestContext(createRequestContext(), async () => {
-      setRefreshStaleFetchesInForeground(true);
       const res2 = await fetch("https://api.example.com/foreground-shorter-revalidate", {
         next: { revalidate: 1 },
       });
@@ -1461,145 +2107,157 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("refreshes in the background when a shorter current revalidate makes a fetch stale", async () => {
-    const res1 = await fetch("https://api.example.com/background-shorter-revalidate", {
-      next: { revalidate: 60 },
-    });
-    expect((await res1.json()).count).toBe(1);
+  it(
+    "refreshes in the background when a shorter current revalidate makes a fetch stale",
+    inDynamicRequest(async () => {
+      const res1 = await fetch("https://api.example.com/background-shorter-revalidate", {
+        next: { revalidate: 60 },
+      });
+      expect((await res1.json()).count).toBe(1);
 
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.lastModified = Date.now() - 2_000;
-      entry.revalidateAt = Date.now() + 58_000;
-    }
-    startNewFetchCacheScope();
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      for (const [, entry] of store) {
+        entry.lastModified = Date.now() - 2_000;
+        entry.revalidateAt = Date.now() + 58_000;
+      }
+      startNewFetchCacheScope();
 
-    const res2 = await fetch("https://api.example.com/background-shorter-revalidate", {
-      next: { revalidate: 1 },
-    });
-    expect((await res2.json()).count).toBe(1);
-
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("does not clone the upstream response body for stale background revalidation", async () => {
-    const res1 = await fetch("https://api.example.com/background-no-returned-clone", {
-      next: { revalidate: 1 },
-    });
-    expect((await res1.json()).count).toBe(1);
-
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
-
-    const cloneSpy = vi.spyOn(Response.prototype, "clone");
-    try {
-      const res2 = await fetch("https://api.example.com/background-no-returned-clone", {
+      const res2 = await fetch("https://api.example.com/background-shorter-revalidate", {
         next: { revalidate: 1 },
       });
       expect((await res2.json()).count).toBe(1);
 
       await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(cloneSpy).not.toHaveBeenCalled();
-    } finally {
-      cloneSpy.mockRestore();
-    }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    }),
+  );
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("preserves Request bodies for stale background revalidation", async () => {
-    const seenBodies: string[] = [];
-    fetchMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
-      requestCount++;
-      const url =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const body = input instanceof Request ? await new Request(input, init).text() : "";
-      seenBodies.push(body);
-      return new Response(JSON.stringify({ url, count: requestCount, body }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    });
-
-    const makeRequest = () =>
-      new Request("https://api.example.com/stale-request-body", {
-        method: "POST",
-        body: "request-body-content",
-        headers: { "content-type": "text/plain" },
-      });
-
-    const res1 = await fetch(makeRequest(), { next: { revalidate: 1 } });
-    const data1 = await res1.json();
-    expect(data1.count).toBe(1);
-    expect(data1.body).toBe("request-body-content");
-
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
-
-    const res2 = await fetch(makeRequest(), { next: { revalidate: 1 } });
-    const data2 = await res2.json();
-    expect(data2.count).toBe(1);
-    expect(data2.body).toBe("request-body-content");
-
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(seenBodies).toEqual(["request-body-content", "request-body-content"]);
-  });
-
-  it("registers stale background refetch with waitUntil when ExecutionContext is available", async () => {
-    const waitUntilSpy = vi.fn<(p: Promise<unknown>) => void>();
-    const mockCtx = { waitUntil: waitUntilSpy };
-
-    await runWithExecutionContext(mockCtx, async () => {
-      // Populate cache
-      const res1 = await fetch("https://api.example.com/waituntil-test", {
+  it(
+    "does not clone the upstream response body for stale background revalidation",
+    inDynamicRequest(async () => {
+      const res1 = await fetch("https://api.example.com/background-no-returned-clone", {
         next: { revalidate: 1 },
       });
       expect((await res1.json()).count).toBe(1);
 
-      // Manually expire the entry
       const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
       const store = (handler as any).store as Map<string, any>;
       for (const [, entry] of store) {
         entry.revalidateAt = Date.now() - 1000;
       }
       startNewFetchCacheScope();
-      // The populating miss registered its cache write.
-      expect(waitUntilSpy).toHaveBeenCalledTimes(1);
-      waitUntilSpy.mockClear();
 
-      // Trigger stale hit — should fire background refetch via waitUntil
-      const res2 = await fetch("https://api.example.com/waituntil-test", {
-        next: { revalidate: 1 },
-      });
-      const data2 = await res2.json();
-      expect(data2.count).toBe(1); // Stale data returned
+      const cloneSpy = vi.spyOn(Response.prototype, "clone");
+      try {
+        const res2 = await fetch("https://api.example.com/background-no-returned-clone", {
+          next: { revalidate: 1 },
+        });
+        expect((await res2.json()).count).toBe(1);
 
-      expect(waitUntilSpy).toHaveBeenCalledTimes(1);
-      expect(waitUntilSpy.mock.calls[0]![0]).toBeInstanceOf(Promise);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(cloneSpy).not.toHaveBeenCalled();
+      } finally {
+        cloneSpy.mockRestore();
+      }
 
-      // Wait for the refetch to complete
-      await waitUntilSpy.mock.calls[0]![0];
       expect(fetchMock).toHaveBeenCalledTimes(2);
-    });
-  });
+    }),
+  );
+
+  it(
+    "preserves Request bodies for stale background revalidation",
+    inDynamicRequest(async () => {
+      const seenBodies: string[] = [];
+      fetchMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+        requestCount++;
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const body = input instanceof Request ? await new Request(input, init).text() : "";
+        seenBodies.push(body);
+        return new Response(JSON.stringify({ url, count: requestCount, body }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+
+      const makeRequest = () =>
+        new Request("https://api.example.com/stale-request-body", {
+          method: "POST",
+          body: "request-body-content",
+          headers: { "content-type": "text/plain" },
+        });
+
+      const res1 = await fetch(makeRequest(), { next: { revalidate: 1 } });
+      const data1 = await res1.json();
+      expect(data1.count).toBe(1);
+      expect(data1.body).toBe("request-body-content");
+
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      for (const [, entry] of store) {
+        entry.revalidateAt = Date.now() - 1000;
+      }
+      startNewFetchCacheScope();
+
+      const res2 = await fetch(makeRequest(), { next: { revalidate: 1 } });
+      const data2 = await res2.json();
+      expect(data2.count).toBe(1);
+      expect(data2.body).toBe("request-body-content");
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(seenBodies).toEqual(["request-body-content", "request-body-content"]);
+    }),
+  );
+
+  it(
+    "registers stale background refetch with waitUntil when ExecutionContext is available",
+    inDynamicRequest(async () => {
+      const waitUntilSpy = vi.fn<(p: Promise<unknown>) => void>();
+      const mockCtx = { waitUntil: waitUntilSpy };
+
+      await runWithExecutionContext(mockCtx, async () => {
+        // Populate cache
+        const res1 = await fetch("https://api.example.com/waituntil-test", {
+          next: { revalidate: 1 },
+        });
+        expect((await res1.json()).count).toBe(1);
+
+        // Manually expire the entry
+        const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+        const store = (handler as any).store as Map<string, any>;
+        for (const [, entry] of store) {
+          entry.revalidateAt = Date.now() - 1000;
+        }
+        startNewFetchCacheScope();
+        // The populating miss registered its cache write.
+        expect(waitUntilSpy).toHaveBeenCalledTimes(1);
+        waitUntilSpy.mockClear();
+
+        // Trigger stale hit — should fire background refetch via waitUntil
+        const res2 = await fetch("https://api.example.com/waituntil-test", {
+          next: { revalidate: 1 },
+        });
+        const data2 = await res2.json();
+        expect(data2.count).toBe(1); // Stale data returned
+
+        expect(waitUntilSpy).toHaveBeenCalledTimes(1);
+        expect(waitUntilSpy.mock.calls[0]![0]).toBeInstanceOf(Promise);
+
+        // Wait for the refetch to complete
+        await waitUntilSpy.mock.calls[0]![0];
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+    }),
+  );
 
   it("registers stale background refetch with waitUntil inside a unified request scope", async () => {
     const waitUntilSpy = vi.fn<(p: Promise<unknown>) => void>();
     const mockCtx = { waitUntil: waitUntilSpy };
 
     await runWithExecutionContext(mockCtx, async () => {
-      await runWithRequestContext(createRequestContext(), async () => {
+      await runWithRequestContext(dynamicRequestContext(), async () => {
         const res1 = await fetch("https://api.example.com/unified-waituntil-test", {
           next: { revalidate: 1 },
         });
@@ -1668,64 +2326,67 @@ describe("fetch cache shim", () => {
     expect(stored).toBe(true);
   });
 
-  it("deduplicates concurrent stale background refetches for the same cache key", async () => {
-    // Use a deferred promise to control when the background refetch resolves,
-    // ensuring all concurrent stale hits see stale data before the refetch completes.
-    let resolveRefetch!: () => void;
-    const refetchGate = new Promise<void>((r) => {
-      resolveRefetch = r;
-    });
-
-    // Populate cache (first call resolves normally)
-    const res1 = await fetch("https://api.example.com/dedup-stale", {
-      next: { revalidate: 1 },
-    });
-    expect((await res1.json()).count).toBe(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    // Subsequent calls wait on the gate before resolving
-    fetchMock.mockImplementation(async (input: string | URL | Request) => {
-      await refetchGate;
-      requestCount++;
-      const url =
-        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      return new Response(JSON.stringify({ url, count: requestCount }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
+  it(
+    "deduplicates concurrent stale background refetches for the same cache key",
+    inDynamicRequest(async () => {
+      // Use a deferred promise to control when the background refetch resolves,
+      // ensuring all concurrent stale hits see stale data before the refetch completes.
+      let resolveRefetch!: () => void;
+      const refetchGate = new Promise<void>((r) => {
+        resolveRefetch = r;
       });
-    });
 
-    // Expire the entry
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
+      // Populate cache (first call resolves normally)
+      const res1 = await fetch("https://api.example.com/dedup-stale", {
+        next: { revalidate: 1 },
+      });
+      expect((await res1.json()).count).toBe(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Fire 5 concurrent stale hits — should all return stale data
-    // but only trigger ONE background refetch
-    const results = await Promise.all(
-      Array.from({ length: 5 }, () =>
-        fetch("https://api.example.com/dedup-stale", {
-          next: { revalidate: 1 },
-        }),
-      ),
-    );
+      // Subsequent calls wait on the gate before resolving
+      fetchMock.mockImplementation(async (input: string | URL | Request) => {
+        await refetchGate;
+        requestCount++;
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        return new Response(JSON.stringify({ url, count: requestCount }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
 
-    // All 5 should return the stale data
-    for (const res of results) {
-      const data = await res.json();
-      expect(data.count).toBe(1);
-    }
+      // Expire the entry
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      for (const [, entry] of store) {
+        entry.revalidateAt = Date.now() - 1000;
+      }
+      startNewFetchCacheScope();
 
-    // Let the background refetch complete
-    resolveRefetch();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+      // Fire 5 concurrent stale hits — should all return stale data
+      // but only trigger ONE background refetch
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          fetch("https://api.example.com/dedup-stale", {
+            next: { revalidate: 1 },
+          }),
+        ),
+      );
 
-    // Original fetch (1) + exactly one background refetch (1) = 2 total
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
+      // All 5 should return the stale data
+      for (const res of results) {
+        const data = await res.json();
+        expect(data.count).toBe(1);
+      }
+
+      // Let the background refetch complete
+      resolveRefetch();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Original fetch (1) + exactly one background refetch (1) = 2 total
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    }),
+  );
 
   it("allows a new background refetch after the previous one completes", async () => {
     // Populate cache
@@ -1764,50 +2425,110 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it("cleans up dedup entry when background refetch fails, allowing retry", async () => {
-    // Populate cache
-    await fetch("https://api.example.com/dedup-error", {
-      next: { revalidate: 1 },
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+  it(
+    "cleans up dedup entry when background refetch fails, allowing retry",
+    inDynamicRequest(async () => {
+      // Populate cache
+      await fetch("https://api.example.com/dedup-error", {
+        next: { revalidate: 1 },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Make subsequent fetches reject
-    fetchMock.mockImplementation(async () => {
-      throw new Error("network down");
-    });
+      // Make subsequent fetches reject
+      fetchMock.mockImplementation(async () => {
+        throw new Error("network down");
+      });
 
-    // Expire the entry
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
+      // Expire the entry
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      for (const [, entry] of store) {
+        entry.revalidateAt = Date.now() - 1000;
+      }
+      startNewFetchCacheScope();
 
-    // Stale hit — background refetch will fail
-    const res = await fetch("https://api.example.com/dedup-error", {
-      next: { revalidate: 1 },
-    });
-    expect((await res.json()).count).toBe(1); // Still returns stale data
-    await new Promise((resolve) => setTimeout(resolve, 50));
+      // Stale hit — background refetch will fail
+      const res = await fetch("https://api.example.com/dedup-error", {
+        next: { revalidate: 1 },
+      });
+      expect((await res.json()).count).toBe(1); // Still returns stale data
+      await new Promise((resolve) => setTimeout(resolve, 50));
 
-    // The failed refetch should have been called and cleaned up
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+      // The failed refetch should have been called and cleaned up
+      expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    // Restore working fetch and expire again
-    fetchMock.mockImplementation(defaultFetchMockImplementation);
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
+      // Restore working fetch and expire again
+      fetchMock.mockImplementation(defaultFetchMockImplementation);
+      for (const [, entry] of store) {
+        entry.revalidateAt = Date.now() - 1000;
+      }
+      startNewFetchCacheScope();
 
-    // A new stale hit should trigger a fresh refetch (dedup entry was cleaned up)
-    await fetch("https://api.example.com/dedup-error", {
-      next: { revalidate: 1 },
-    });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-  });
+      // A new stale hit should trigger a fresh refetch (dedup entry was cleaned up)
+      await fetch("https://api.example.com/dedup-error", {
+        next: { revalidate: 1 },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    }),
+  );
+
+  // A fetch wrapper that throws before returning a promise used to escape the
+  // background refetch's promise chain into the outer catch, which fetched in
+  // the foreground instead of serving the stale entry. Next.js calls
+  // originFetch behind a promise boundary too (vercel/next.js#101461).
+  it.each(["synchronous", "asynchronous"])(
+    "keeps stale data and permits retry after a %s background fetch failure",
+    (failure) =>
+      inDynamicRequest(async () => {
+        const url = `https://api.example.com/background-throw-${failure}`;
+        await fetch(url, { next: { revalidate: 1 } });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        const error = new TypeError("origin fetch failed");
+        fetchMock.mockImplementation(((): Promise<Response> => {
+          if (failure === "synchronous") throw error;
+          return Promise.reject(error);
+        }) as typeof defaultFetchMockImplementation);
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+        const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+        const store = (handler as any).store as Map<string, any>;
+        const setSpy = vi.spyOn(handler, "set");
+        try {
+          for (const [, entry] of store) {
+            entry.revalidateAt = Date.now() - 1000;
+          }
+          startNewFetchCacheScope();
+
+          const stale = await fetch(url, { next: { revalidate: 1 } });
+          expect((await stale.json()).count).toBe(1);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(fetchMock).toHaveBeenCalledTimes(2);
+          expect(log).toHaveBeenCalledWith(
+            expect.stringContaining("fetch cache background revalidation failed"),
+            error,
+          );
+          expect(setSpy).not.toHaveBeenCalled();
+
+          // The failed refetch released its dedup slot, so the next stale hit
+          // refetches again and stores the fresh response.
+          fetchMock.mockImplementation(defaultFetchMockImplementation);
+          for (const [, entry] of store) {
+            entry.revalidateAt = Date.now() - 1000;
+          }
+          startNewFetchCacheScope();
+          const retry = await fetch(url, { next: { revalidate: 1 } });
+          expect((await retry.json()).count).toBe(1);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(fetchMock).toHaveBeenCalledTimes(3);
+          expect(setSpy).toHaveBeenCalledOnce();
+        } finally {
+          setSpy.mockRestore();
+          log.mockRestore();
+        }
+      })(),
+  );
 
   it("background revalidation does not cache error responses", async () => {
     // Populate cache with a good response
@@ -1863,142 +2584,148 @@ describe("fetch cache shim", () => {
     expect(res3.status).toBe(200);
   });
 
-  it("force-cleans dedup entry after timeout when upstream fetch hangs", async () => {
-    vi.useFakeTimers();
-    try {
-      // Populate cache
-      await fetch("https://api.example.com/dedup-hang", {
-        next: { revalidate: 1 },
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(1);
+  it(
+    "force-cleans dedup entry after timeout when upstream fetch hangs",
+    inDynamicRequest(async () => {
+      vi.useFakeTimers();
+      try {
+        // Populate cache
+        await fetch("https://api.example.com/dedup-hang", {
+          next: { revalidate: 1 },
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
 
-      // Make subsequent fetches hang forever
-      fetchMock.mockImplementation(() => new Promise(() => {}));
+        // Make subsequent fetches hang forever
+        fetchMock.mockImplementation(() => new Promise(() => {}));
 
-      // Expire the entry
-      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-      const store = (handler as any).store as Map<string, any>;
-      for (const [, entry] of store) {
-        entry.revalidateAt = Date.now() - 1000;
+        // Expire the entry
+        const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+        const store = (handler as any).store as Map<string, any>;
+        for (const [, entry] of store) {
+          entry.revalidateAt = Date.now() - 1000;
+        }
+        startNewFetchCacheScope();
+
+        // Stale hit — background refetch hangs
+        await fetch("https://api.example.com/dedup-hang", {
+          next: { revalidate: 1 },
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(2); // Hung fetch was called
+
+        // Another stale hit before timeout — dedup suppresses it
+        for (const [, entry] of store) {
+          entry.revalidateAt = Date.now() - 1000;
+        }
+        startNewFetchCacheScope();
+        await fetch("https://api.example.com/dedup-hang", {
+          next: { revalidate: 1 },
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(2); // Still suppressed
+
+        // Advance past the 60s timeout — dedup entry should be force-cleaned
+        vi.advanceTimersByTime(60_000);
+
+        // Restore working fetch and expire again
+        fetchMock.mockImplementation(defaultFetchMockImplementation);
+        for (const [, entry] of store) {
+          entry.revalidateAt = Date.now() - 1000;
+        }
+        startNewFetchCacheScope();
+
+        // New stale hit should trigger a fresh refetch
+        await fetch("https://api.example.com/dedup-hang", {
+          next: { revalidate: 1 },
+        });
+
+        // Flush the microtask for the background refetch
+        await vi.advanceTimersByTimeAsync(50);
+        expect(fetchMock).toHaveBeenCalledTimes(3); // New refetch succeeded
+      } finally {
+        vi.useRealTimers();
       }
-      startNewFetchCacheScope();
+    }),
+  );
 
-      // Stale hit — background refetch hangs
-      await fetch("https://api.example.com/dedup-hang", {
-        next: { revalidate: 1 },
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(2); // Hung fetch was called
+  it(
+    "hung fetch settling after timeout does not evict replacement refetch",
+    inDynamicRequest(async () => {
+      vi.useFakeTimers();
+      try {
+        let resolveHungFetch!: (resp: Response) => void;
 
-      // Another stale hit before timeout — dedup suppresses it
-      for (const [, entry] of store) {
-        entry.revalidateAt = Date.now() - 1000;
-      }
-      startNewFetchCacheScope();
-      await fetch("https://api.example.com/dedup-hang", {
-        next: { revalidate: 1 },
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(2); // Still suppressed
+        // Populate cache
+        await fetch("https://api.example.com/dedup-race", {
+          next: { revalidate: 1 },
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
 
-      // Advance past the 60s timeout — dedup entry should be force-cleaned
-      vi.advanceTimersByTime(60_000);
+        // Make next fetch hang until we resolve it manually
+        fetchMock.mockImplementation(
+          () =>
+            new Promise<Response>((resolve) => {
+              resolveHungFetch = resolve;
+            }),
+        );
 
-      // Restore working fetch and expire again
-      fetchMock.mockImplementation(defaultFetchMockImplementation);
-      for (const [, entry] of store) {
-        entry.revalidateAt = Date.now() - 1000;
-      }
-      startNewFetchCacheScope();
+        // Expire and trigger a stale hit — background refetch #1 hangs
+        const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+        const store = (handler as any).store as Map<string, any>;
+        for (const [, entry] of store) {
+          entry.revalidateAt = Date.now() - 1000;
+        }
+        startNewFetchCacheScope();
+        await fetch("https://api.example.com/dedup-race", {
+          next: { revalidate: 1 },
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(2); // Hung fetch was called
 
-      // New stale hit should trigger a fresh refetch
-      await fetch("https://api.example.com/dedup-hang", {
-        next: { revalidate: 1 },
-      });
+        // Advance past the 60s timeout — dedup entry is force-cleaned
+        vi.advanceTimersByTime(60_000);
 
-      // Flush the microtask for the background refetch
-      await vi.advanceTimersByTimeAsync(50);
-      expect(fetchMock).toHaveBeenCalledTimes(3); // New refetch succeeded
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+        // Restore working fetch for the replacement refetch
+        fetchMock.mockImplementation(defaultFetchMockImplementation);
 
-  it("hung fetch settling after timeout does not evict replacement refetch", async () => {
-    vi.useFakeTimers();
-    try {
-      let resolveHungFetch!: (resp: Response) => void;
+        // Expire and trigger a new stale hit — background refetch #2 starts
+        for (const [, entry] of store) {
+          entry.revalidateAt = Date.now() - 1000;
+        }
+        startNewFetchCacheScope();
+        await fetch("https://api.example.com/dedup-race", {
+          next: { revalidate: 1 },
+        });
 
-      // Populate cache
-      await fetch("https://api.example.com/dedup-race", {
-        next: { revalidate: 1 },
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(1);
+        // Let refetch #2 complete
+        await vi.advanceTimersByTimeAsync(50);
+        expect(fetchMock).toHaveBeenCalledTimes(3); // Replacement refetch ran
 
-      // Make next fetch hang until we resolve it manually
-      fetchMock.mockImplementation(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolveHungFetch = resolve;
+        // Now the hung refetch #1 finally settles — it must NOT evict #2's slot
+        resolveHungFetch(
+          new Response(JSON.stringify({ url: "stale", count: 999 }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
           }),
-      );
+        );
+        await vi.advanceTimersByTimeAsync(50);
 
-      // Expire and trigger a stale hit — background refetch #1 hangs
-      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-      const store = (handler as any).store as Map<string, any>;
-      for (const [, entry] of store) {
-        entry.revalidateAt = Date.now() - 1000;
+        // Expire again — a new stale hit should NOT start another refetch
+        // because #2's slot should still be gone (it completed normally).
+        // The key behavior: #1 settling did not delete #2's entry while #2 was live.
+        // Since #2 already completed and cleaned up its own slot, a new refetch
+        // should start normally (proving #1 didn't corrupt state).
+        for (const [, entry] of store) {
+          entry.revalidateAt = Date.now() - 1000;
+        }
+        startNewFetchCacheScope();
+        await fetch("https://api.example.com/dedup-race", {
+          next: { revalidate: 1 },
+        });
+        await vi.advanceTimersByTimeAsync(50);
+        expect(fetchMock).toHaveBeenCalledTimes(4); // Clean new refetch
+      } finally {
+        vi.useRealTimers();
       }
-      startNewFetchCacheScope();
-      await fetch("https://api.example.com/dedup-race", {
-        next: { revalidate: 1 },
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(2); // Hung fetch was called
-
-      // Advance past the 60s timeout — dedup entry is force-cleaned
-      vi.advanceTimersByTime(60_000);
-
-      // Restore working fetch for the replacement refetch
-      fetchMock.mockImplementation(defaultFetchMockImplementation);
-
-      // Expire and trigger a new stale hit — background refetch #2 starts
-      for (const [, entry] of store) {
-        entry.revalidateAt = Date.now() - 1000;
-      }
-      startNewFetchCacheScope();
-      await fetch("https://api.example.com/dedup-race", {
-        next: { revalidate: 1 },
-      });
-
-      // Let refetch #2 complete
-      await vi.advanceTimersByTimeAsync(50);
-      expect(fetchMock).toHaveBeenCalledTimes(3); // Replacement refetch ran
-
-      // Now the hung refetch #1 finally settles — it must NOT evict #2's slot
-      resolveHungFetch(
-        new Response(JSON.stringify({ url: "stale", count: 999 }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-      );
-      await vi.advanceTimersByTimeAsync(50);
-
-      // Expire again — a new stale hit should NOT start another refetch
-      // because #2's slot should still be gone (it completed normally).
-      // The key behavior: #1 settling did not delete #2's entry while #2 was live.
-      // Since #2 already completed and cleaned up its own slot, a new refetch
-      // should start normally (proving #1 didn't corrupt state).
-      for (const [, entry] of store) {
-        entry.revalidateAt = Date.now() - 1000;
-      }
-      startNewFetchCacheScope();
-      await fetch("https://api.example.com/dedup-race", {
-        next: { revalidate: 1 },
-      });
-      await vi.advanceTimersByTimeAsync(50);
-      expect(fetchMock).toHaveBeenCalledTimes(4); // Clean new refetch
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }),
+  );
 
   // ── Independent cache entries per URL ───────────────────────────────
 
@@ -2692,41 +3419,44 @@ describe("fetch cache shim", () => {
 
   // ── force-cache with next.revalidate ────────────────────────────────
 
-  it("cache: 'force-cache' with next.revalidate uses the specified TTL", async () => {
-    const res1 = await fetch("https://api.example.com/force-ttl", {
-      cache: "force-cache",
-      next: { revalidate: 1 },
-    });
-    const data1 = await res1.json();
-    expect(data1.count).toBe(1);
+  it(
+    "cache: 'force-cache' with next.revalidate uses the specified TTL",
+    inDynamicRequest(async () => {
+      const res1 = await fetch("https://api.example.com/force-ttl", {
+        cache: "force-cache",
+        next: { revalidate: 1 },
+      });
+      const data1 = await res1.json();
+      expect(data1.count).toBe(1);
 
-    // Verify it's cached
-    const res2 = await fetch("https://api.example.com/force-ttl", {
-      cache: "force-cache",
-      next: { revalidate: 1 },
-    });
-    const data2 = await res2.json();
-    expect(data2.count).toBe(1);
+      // Verify it's cached
+      const res2 = await fetch("https://api.example.com/force-ttl", {
+        cache: "force-cache",
+        next: { revalidate: 1 },
+      });
+      const data2 = await res2.json();
+      expect(data2.count).toBe(1);
 
-    // Expire the cache manually (key is a SHA-256 hash, find it dynamically)
-    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
-    const store = (handler as any).store as Map<string, any>;
-    for (const [, entry] of store) {
-      entry.revalidateAt = Date.now() - 1000;
-    }
-    startNewFetchCacheScope();
+      // Expire the cache manually (key is a SHA-256 hash, find it dynamically)
+      const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+      const store = (handler as any).store as Map<string, any>;
+      for (const [, entry] of store) {
+        entry.revalidateAt = Date.now() - 1000;
+      }
+      startNewFetchCacheScope();
 
-    // Should return stale
-    const res3 = await fetch("https://api.example.com/force-ttl", {
-      cache: "force-cache",
-      next: { revalidate: 1 },
-    });
-    const data3 = await res3.json();
-    expect(data3.count).toBe(1); // Stale data returned
-    // Background refetch
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
+      // Should return stale
+      const res3 = await fetch("https://api.example.com/force-ttl", {
+        cache: "force-cache",
+        next: { revalidate: 1 },
+      });
+      const data3 = await res3.json();
+      expect(data3.count).toBe(1); // Stale data returned
+      // Background refetch
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    }),
+  );
 
   // ── Cleanup clears per-request state ─────────────────────────────────
 

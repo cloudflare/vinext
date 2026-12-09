@@ -9,6 +9,8 @@ import { importModule, reportRequestError } from "./instrumentation.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { NEXTJS_CACHE_HEADER, NEXTJS_DEPLOYMENT_ID_HEADER } from "./headers.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
+import { DEV_DOCUMENT_CACHE_CONTROL } from "./cache-control.js";
+import { isNonHtmlSubresourceRequest } from "./non-html-sec-fetch-dest.js";
 import {
   PRERENDER_REVALIDATE_HEADER,
   PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
@@ -24,7 +26,19 @@ import {
 // These modules must be imported before any rendering occurs.
 import "vinext/shims/router-state";
 import { withScriptNonce } from "vinext/shims/script-nonce-context";
-import { createInlineScriptTag, createNonceAttribute, safeJsonStringify } from "./html.js";
+import { createLoadableModuleCollector } from "vinext/shims/loadable-context";
+import {
+  createPagesScriptLoaderCollector,
+  type PagesScriptLoaderCollector,
+} from "vinext/shims/pages-script-loader";
+import type { ScriptProps } from "vinext/shims/script-loader";
+import {
+  createInlineScriptTag,
+  createNonceAttribute,
+  createPagesFontPreloadTag,
+  safeJsonStringify,
+} from "./html.js";
+import type { FontPreload, FontOwners } from "vinext/shims/font-utils";
 import {
   applyDocumentAssetProps,
   extractDocumentAssetProps,
@@ -47,7 +61,12 @@ import { getScriptNonceFromNodeHeaderSources } from "./csp.js";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../utils/query.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 import React from "react";
-import { renderToReadableStream } from "react-dom/server";
+// Default import on purpose: vite.config.ts imports vinext, which imports this
+// module, so it loads while Vite loads the config. React below 19.3 has no
+// named `renderToReadableStream` in the Node build of react-dom/server, and a
+// named import fails to link there with a bare SyntaxError before the build's
+// React version check can name the fix. The CommonJS default always links.
+import ReactDOMServer from "react-dom/server";
 import { logRequest, now } from "./request-log.js";
 import {
   createValidFileMatcher,
@@ -63,6 +82,7 @@ import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import {
   assertPages404DoesNotReturnNotFound,
+  assertPagesStaticPathsHaveStaticProps,
   buildPagesRedirectProps,
   getPagesRouteParams,
   matchesPagesStaticPath,
@@ -77,6 +97,11 @@ import {
 import { sanitizeDestination } from "../config/config-matchers.js";
 import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheets.js";
 import { createPagesDevModuleUrl } from "./pages-dev-module-url.js";
+import { DEFERRED_PAGES_DYNAMIC_IDS, fillPagesDynamicIds } from "./pages-dynamic-ids.js";
+import {
+  renderLatePagesBeforeInteractiveScripts,
+  renderPagesBeforeInteractiveScripts,
+} from "./pages-script-loader.js";
 import {
   createPagesDevHydrationScript,
   type PagesDevHydrationOptions,
@@ -89,6 +114,12 @@ import {
   runDocumentRenderPage,
 } from "./pages-document-initial-props.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
+import {
+  createPagesStyledJsxRegistry,
+  insertHtmlAfterPagesRoot,
+  type PagesStyledJsxRuntime,
+} from "./pages-styled-jsx.js";
+import { STYLED_JSX_RUNTIME_ID } from "../plugins/styled-jsx.js";
 import {
   hasPagesGetInitialProps,
   loadDevAppInitialProps,
@@ -109,7 +140,6 @@ import {
   traceFindPageComponents,
 } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
-import type { FontOwners } from "vinext/shims/font-utils";
 
 /**
  * Render a React element to a string using renderToReadableStream.
@@ -119,7 +149,7 @@ import type { FontOwners } from "vinext/shims/font-utils";
  * Used for _document rendering and error pages (small, non-streaming).
  */
 async function renderToStringAsync(element: React.ReactElement): Promise<string> {
-  const stream = await renderToReadableStream(element);
+  const stream = await ReactDOMServer.renderToReadableStream(element);
   await stream.allReady;
   return new Response(stream).text();
 }
@@ -159,7 +189,11 @@ function applyDevPagesPreviewResponse(res: ServerResponse, preview: PagesPreview
   for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
 }
 
-const DEV_PAGES_CACHE_CONTROL = "no-cache, must-revalidate";
+// Documents and data responses must not be stored in development: a browser
+// reuses a stored response for a history navigation without revalidating it,
+// so going back would restore a page from before the latest edit. Mirrors
+// pages-handler.ts from vercel/next.js#97505.
+const DEV_PAGES_CACHE_CONTROL = DEV_DOCUMENT_CACHE_CONTROL;
 const PAGES_CACHE_ONE_YEAR_SECONDS = 31_536_000;
 
 function applyDevPagesCacheHeaders(
@@ -310,7 +344,13 @@ async function streamPageToResponseImpl(
     runner: ModuleImporter;
     fontHeadHTML: string;
     assetHeadHTML?: string;
-    scripts: string;
+    /**
+     * The hydration scripts, given the custom Document's
+     * `__NEXT_DATA__.scriptLoader` items (known once the Document rendered).
+     */
+    scripts: (documentScripts: readonly ScriptProps[]) => string;
+    /** The render's next/script collector; `element` must be wrapped in it. */
+    scriptLoader: PagesScriptLoaderCollector;
     DocumentComponent: React.ComponentType | null;
     statusCode?: number;
     extraHeaders?: Record<string, string | string[]>;
@@ -348,6 +388,12 @@ async function streamPageToResponseImpl(
     bufferBodyBeforeHeaders?: boolean;
     /** Keep a response Content-Type set before rendering a notFound page. */
     preserveExistingContentType?: boolean;
+    /**
+     * Fills in values that are only known after rendering (such as
+     * `__NEXT_DATA__.dynamicIds`): the document prefix once the shell has
+     * rendered, the suffix once the whole body has.
+     */
+    fillRenderedHtml?: (html: string) => string;
     onDocumentBody?: (stream: ReadableStream<Uint8Array>) => void;
   },
 ): Promise<void> {
@@ -358,6 +404,7 @@ async function streamPageToResponseImpl(
     fontHeadHTML,
     assetHeadHTML = "",
     scripts,
+    scriptLoader,
     DocumentComponent,
     statusCode,
     extraHeaders,
@@ -370,6 +417,7 @@ async function streamPageToResponseImpl(
     crossOrigin,
     bufferBodyBeforeHeaders = false,
     preserveExistingContentType = false,
+    fillRenderedHtml = (html: string) => html,
     onDocumentBody,
   } = options;
 
@@ -380,11 +428,18 @@ async function streamPageToResponseImpl(
   // streaming path stays as the default for the common case. The contract
   // (including `withScriptNonce` and `styles` rendering) lives in the shared
   // helper so dev and prod stay in lockstep.
+  // One styled-jsx registry per render (Next.js render.tsx). The runtime
+  // loads through the module runner so it is the instance the compiled
+  // `styled-jsx/style` imports of the page use (server/pages-styled-jsx.ts).
+  const styledJsx = createPagesStyledJsxRegistry(
+    (await runner.import(STYLED_JSX_RUNTIME_ID)) as PagesStyledJsxRuntime | undefined,
+  );
   const renderDocument = async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent,
+      styledJsx,
       enhancePageElement,
-      renderToReadableStream,
+      renderToReadableStream: ReactDOMServer.renderToReadableStream,
       renderStylesToString: renderToStringAsync,
       scriptNonce,
       context: documentContext,
@@ -403,7 +458,9 @@ async function streamPageToResponseImpl(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
-      bodyStream = await renderToReadableStream(element);
+      bodyStream = await ReactDOMServer.renderToReadableStream(
+        styledJsx.wrap(element) as React.ReactElement,
+      );
     }
 
     if (documentRenderPage.status === "skipped") {
@@ -442,6 +499,13 @@ async function streamPageToResponseImpl(
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += documentRenderPage.stylesHTML;
   }
+  // The shell's `<style jsx>` rules close the head, where Next.js renders the
+  // Document's `styles` (same as pages-page-response.ts).
+  const shellStyledJsxHTML = styledJsx.takeStylesHTML({ nonce: scriptNonce });
+  if (shellStyledJsxHTML) {
+    if (tailHeadHTML) tailHeadHTML += "\n  ";
+    tailHeadHTML += shellStyledJsxHTML;
+  }
 
   // Build the document shell with a placeholder for the body
   let shellTemplate: string;
@@ -477,13 +541,22 @@ async function streamPageToResponseImpl(
       "vinext/document-placeholders",
     )) as typeof import("vinext/shims/document-placeholders");
     const renderedDocument = extractDocumentAssetProps(
-      await renderToStringAsync(withDocumentPlaceholders(docElement, documentToken)),
+      await renderToStringAsync(
+        withDocumentPlaceholders(scriptLoader.wrapDocument(docElement), documentToken),
+      ),
       documentToken,
     );
     documentAssetProps = renderedDocument.props;
+    // The Document's `<Script>`s registered while it rendered. Dev has no
+    // optimized-loading switch: src scripts go to <head> with `defer`.
+    const beforeInteractive = renderPagesBeforeInteractiveScripts(scriptLoader.takeHeadScripts(), {
+      scriptNonce,
+      crossOrigin,
+      disableOptimizedLoading: false,
+    });
     let docHtml = protectAssetTags(renderedDocument.html);
     const generatedScripts = applyGeneratedAssetProps(
-      scripts,
+      scripts(scriptLoader.getDocumentScripts()),
       renderedDocument.props,
       "next-script",
     );
@@ -495,9 +568,9 @@ async function streamPageToResponseImpl(
     docHtml = spliceDocumentHeadClose(
       docHtml,
       documentToken,
-      headHTML || fontHeadHTML || generatedAssetHeadHTML || tailHeadHTML
+      headHTML || fontHeadHTML || beforeInteractive.head || generatedAssetHeadHTML || tailHeadHTML
         ? `${ssrHeadStartMarker}${protectAssetTags(headHTML)}${ssrHeadEndMarker}` +
-            `  ${protectAssetTags(fontHeadHTML)}\n  ${generatedAssetHeadHTML}\n` +
+            `  ${protectAssetTags(fontHeadHTML + beforeInteractive.head)}\n  ${generatedAssetHeadHTML}\n` +
             `  ${protectAssetTags(tailHeadHTML)}\n`
         : "",
     );
@@ -508,13 +581,18 @@ async function streamPageToResponseImpl(
     // charset + viewport are emitted via getSSRHeadHTML() (next/head's
     // defaultHead seeds them with data-next-head=""), matching Next.js's
     // canonical ordering. Don't duplicate them here.
-    const generatedScripts = applyGeneratedAssetProps(scripts, {}, "next-script");
+    const beforeInteractive = renderPagesBeforeInteractiveScripts(scriptLoader.takeHeadScripts(), {
+      scriptNonce,
+      crossOrigin,
+      disableOptimizedLoading: false,
+    });
+    const generatedScripts = applyGeneratedAssetProps(scripts([]), {}, "next-script");
     const generatedAssetHeadHTML = applyGeneratedAssetProps(assetHeadHTML, {}, "next-script");
     shellTemplate = `<!DOCTYPE html>
 <html>
 <head${getDocumentHeadOpenMarker(documentToken)}>
   ${ssrHeadStartMarker}${protectAssetTags(headHTML)}${ssrHeadEndMarker}
-  ${protectAssetTags(fontHeadHTML)}
+  ${protectAssetTags(fontHeadHTML + beforeInteractive.head)}
   ${generatedAssetHeadHTML}
   ${protectAssetTags(tailHeadHTML)}
 </head>
@@ -560,9 +638,21 @@ async function streamPageToResponseImpl(
   }
   transformedShell = spliceDocumentHeadOpen(transformedShell, documentToken, transformedHeadHTML);
   const markerIdx = transformedShell.indexOf(streamBodyMarker);
-  const prefix = transformedShell.slice(0, markerIdx);
-  const suffix = transformedShell.slice(markerIdx + streamBodyMarker.length);
+  // Taken once the body has rendered: the `<style jsx>` rules and next/script
+  // beforeInteractive scripts of Suspense content that rendered after the
+  // head was built (same as pages-page-response.ts).
+  const takeLateBodyHTML = () =>
+    styledJsx.takeStylesHTML({ nonce: scriptNonce }) +
+    renderLatePagesBeforeInteractiveScripts(scriptLoader.takeLateScripts(), {
+      scriptNonce,
+      crossOrigin,
+    });
+  const getSuffix = () =>
+    fillRenderedHtml(transformedShell.slice(markerIdx + streamBodyMarker.length));
   const bufferedBody = bufferBodyBeforeHeaders ? await new Response(bodyStream).text() : null;
+  // Filled after a buffered body has rendered, so a prefix that carries
+  // __NEXT_DATA__ (a _document with <NextScript /> before <Main />) is exact.
+  const prefix = fillRenderedHtml(transformedShell.slice(0, markerIdx));
 
   // Send headers and start streaming.
   // Set array-valued headers (e.g. Set-Cookie from gSSP) via setHeader()
@@ -587,7 +677,7 @@ async function streamPageToResponseImpl(
   res.write(prefix);
 
   if (bufferedBody !== null) {
-    res.end(bufferedBody + suffix);
+    res.end(bufferedBody + insertHtmlAfterPagesRoot(getSuffix(), takeLateBodyHTML()));
     return;
   }
 
@@ -603,8 +693,9 @@ async function streamPageToResponseImpl(
     reader.releaseLock();
   }
 
-  // Write the document suffix (closing tags, scripts)
-  res.end(suffix);
+  // Write the document suffix (closing tags, scripts), after the rules that
+  // Suspense content registered once the head was already sent.
+  res.end(insertHtmlAfterPagesRoot(getSuffix(), takeLateBodyHTML()));
 }
 
 async function streamPageToResponse(
@@ -822,20 +913,37 @@ export function createSSRHandler(
       : matchRoute(localeStrippedUrl, routes);
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
+      if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+        res.removeHeader("content-encoding");
+        res.removeHeader("content-length");
+        res.removeHeader("transfer-encoding");
+        res.writeHead(404, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+        });
+        res.end(req.method === "HEAD" ? undefined : "Not Found");
+        return;
+      }
       if (isDataReq) {
-        // Middleware data misses use Next.js's soft-miss protocol so the
-        // client router can distinguish them from stale-build deployment skew.
-        // Without middleware, preserve the JSON 404 hard-navigation response.
-        // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
+        // A JSON 404 makes the client router hard-navigate. As in Next.js
+        // router-server.ts, a middleware app's miss also names the requested
+        // path. Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
         // `_next/data` notFound exits for deployment-skew protection. Fixes #1829.
         const deploymentId = process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
-        const notFoundHeaders: Record<string, string> = { "Content-Type": "application/json" };
+        const notFoundHeaders: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+        };
         if (hasMiddleware) {
           notFoundHeaders["x-nextjs-matched-path"] =
             `${locale ? `/${locale}` : ""}${localeStrippedUrl}`;
         }
         if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
-        res.writeHead(hasMiddleware ? 200 : 404, notFoundHeaders);
+        res.writeHead(404, notFoundHeaders);
         res.end("{}");
         return;
       }
@@ -915,8 +1023,9 @@ export function createSSRHandler(
         // data-fetching exports. Publishing a partial context here first would
         // be dead work and could expose `navigationIsReady: undefined` (→ true)
         // to any module-eval that reads it, diverging from the prod handler
-        // which always sets readiness before rendering.
-        const routerShim = await importModule(runner, "next/router");
+        // which always sets readiness before rendering. The internal path:
+        // next/router is the public facade, without vinext's SSR hooks.
+        const routerShim = await importModule(runner, "vinext/shims/router");
 
         // Set per-request i18n context for Link component locale
         // prop support during SSR.  Use runner.import to set it on
@@ -938,17 +1047,19 @@ export function createSSRHandler(
           }
         }
 
-        // Match Next.js loadComponents: resolve the page, _app, and _document
-        // beneath one findPageComponents span before data methods run.
+        // Match Next.js loadComponents: resolve _document, _app, and the page,
+        // in that order so their module side effects do too
+        // (test/e2e/app-document-import-order), beneath one findPageComponents
+        // span before data methods run.
         const { pageModule, AppComponent, appFilePath, DocumentComponent } =
           await traceFindPageComponents(route.pattern, async () => {
-            const pageModule = await importModule(runner, route.filePath);
             const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
-            const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
-            const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
-            const docModule = docFilePath
-              ? ((await runner.import(docFilePath)) as Record<string, unknown>)
-              : null;
+            const [docModule, appModule] = await importRootModules(
+              runner,
+              findRouteFileWithExts(pagesDir, "_document", matcher),
+              appFilePath,
+            );
+            const pageModule = await importModule(runner, route.filePath);
             return {
               pageModule,
               // oxlint-disable-next-line typescript/no-explicit-any
@@ -1062,6 +1173,14 @@ export function createSSRHandler(
               return;
             }
           }
+          assertPagesStaticPathsHaveStaticProps(routePattern, pageModule);
+        }
+
+        // Load every dynamic() before data fetching, like Next.js's
+        // render.tsx, so an AppTree render in getInitialProps sees them loaded.
+        const dynamicShim = await importModule(runner, "vinext/shims/dynamic");
+        if (typeof dynamicShim.flushPreloads === "function") {
+          await dynamicShim.flushPreloads();
         }
 
         // Collect page props via data fetching methods
@@ -1152,6 +1271,8 @@ export function createSSRHandler(
             // fallback shell. The matching data request performs the real GSP
             // render independently.
             isFallbackRender = true;
+            // Next.js still marks the fallback shell as a getStaticProps render.
+            renderProps.__N_SSG = true;
             if (isFallbackRender && typeof routerShim.setSSRContext === "function") {
               routerShim.setSSRContext({
                 pathname: patternToNextFormat(route.pattern),
@@ -1422,6 +1543,8 @@ export function createSSRHandler(
           if (await loadAppInitialProps()) {
             return;
           }
+          // Next.js render.tsx marks every getStaticProps render's props.
+          renderProps = { ...renderProps, __N_SSG: true };
 
           const result = await tracePagesData("getStaticProps", route.pattern, () =>
             pageModule.getStaticProps!(context),
@@ -1526,6 +1649,23 @@ export function createSSRHandler(
           const initialProps = await loadPagesGetInitialProps(PageComponent, {
             req,
             res,
+            // Next.js gives the page's getInitialProps ctx an AppTree
+            // (render.tsx), built from the default App when there is no _app.
+            AppTree: (appTreeProps: Record<string, unknown>) => {
+              const appTree = AppComponent
+                ? React.createElement(AppComponent, {
+                    ...appTreeProps,
+                    Component: PageComponent,
+                    router: routerShim.default,
+                  })
+                : React.createElement(
+                    PageComponent,
+                    (appTreeProps.pageProps as Record<string, unknown> | undefined) ?? {},
+                  );
+              return typeof routerShim.wrapWithRouterContext === "function"
+                ? routerShim.wrapWithRouterContext(appTree)
+                : appTree;
+            },
             pathname: patternToNextFormat(route.pattern),
             query,
             asPath: requestAsPath,
@@ -1611,15 +1751,20 @@ export function createSSRHandler(
         if (wrapWithRouterContext) {
           element = wrapWithRouterContext(element);
         }
+        // Collects the rendered next/dynamic modules for __NEXT_DATA__.dynamicIds.
+        const loadableModules = createLoadableModuleCollector();
+        // Collects the next/script scripts the renderer emits (beforeInteractive
+        // in <head>, the Document's `__NEXT_DATA__.scriptLoader` items).
+        const scriptLoader = createPagesScriptLoaderCollector();
+        element = scriptLoader.wrap(loadableModules.wrap(element));
 
         // Reset SSR head collector before rendering so <Head> tags are captured
-        const headShim = await importModule(runner, "next/head");
+        const headShim = await importModule(runner, "vinext/shims/head");
         if (typeof headShim.resetSSRHead === "function") {
           headShim.resetSSRHead();
         }
 
-        // Flush any pending dynamic() preloads so components are ready
-        const dynamicShim = await importModule(runner, "next/dynamic");
+        // Also load any dynamic() a module imported during data fetching.
         if (typeof dynamicShim.flushPreloads === "function") {
           await dynamicShim.flushPreloads();
         }
@@ -1639,7 +1784,7 @@ export function createSSRHandler(
           nonceAttr,
         );
         const allFontStyles: string[] = [];
-        const allFontPreloads: Array<{ href: string; type: string }> = [];
+        const allFontPreloads: FontPreload[] = [];
         // The page's own and _app's fonts, whatever the server served before.
         const fontOwners = getFontOwners
           ? await getFontOwners([appFilePath, route.filePath])
@@ -1676,12 +1821,9 @@ export function createSSRHandler(
           // next/font/local not used — skip
         }
         // Emit <link rel="preload"> for all collected font files (Google + local)
-        for (const { href, type } of allFontPreloads) {
-          // Escape href/type to prevent HTML attribute injection (defense-in-depth;
-          // Vite-resolved asset paths should never contain special chars).
-          const safeHref = href.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-          const safeType = type.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-          fontHeadHTML += `<link rel="preload"${nonceAttr} href="${safeHref}" as="font" type="${safeType}" crossorigin="anonymous" />\n  `;
+        // The same markup as production, data-next-font included.
+        for (const preload of allFontPreloads) {
+          fontHeadHTML += createPagesFontPreloadTag(preload, nonceAttr);
         }
         if (allFontStyles.length > 0) {
           fontHeadHTML += `<style data-vinext-fonts${nonceAttr}>${allFontStyles.join("\n")}</style>\n  `;
@@ -1722,8 +1864,8 @@ export function createSSRHandler(
           scriptNonce,
         });
 
-        const nextDataScript = `<script id="__NEXT_DATA__" type="application/json"${nonceAttr}>${safeJsonStringify(
-          {
+        const buildNextDataScript = (documentScripts: readonly ScriptProps[]) =>
+          `<script id="__NEXT_DATA__" type="application/json"${nonceAttr}>${safeJsonStringify({
             props: renderProps,
             page: patternToNextFormat(route.pattern),
             query: isFallbackRender ? {} : params,
@@ -1734,8 +1876,11 @@ export function createSSRHandler(
             defaultLocale: currentDefaultLocale,
             domainLocales,
             ...serializedPagesNextData,
-          },
-        )}</script>`;
+            // The custom Document's next/script items, as in production.
+            ...(documentScripts.length > 0 ? { scriptLoader: documentScripts } : {}),
+            // Last, so the placeholder can be found after the user data.
+            dynamicIds: DEFERRED_PAGES_DYNAMIC_IDS,
+          })}</script>`;
 
         // Expose page route patterns on window before hydration so the
         // next/navigation compat hooks can resolve a dynamic pattern from a
@@ -1746,7 +1891,8 @@ export function createSSRHandler(
           `window.__VINEXT_PAGE_PATTERNS__=${safeJsonStringify(pagePatterns)}`,
           scriptNonce,
         );
-        const allScripts = `${nextDataScript}\n  ${pagePatternsScript}\n  ${hydrationScript}`;
+        const allScripts = (documentScripts: readonly ScriptProps[]) =>
+          `${buildNextDataScript(documentScripts)}\n  ${pagePatternsScript}\n  ${hydrationScript}`;
 
         // Build response headers: start with gSSP headers, then apply the
         // Pages development cache boundary and font preload headers.
@@ -1786,6 +1932,7 @@ export function createSSRHandler(
           fontHeadHTML,
           assetHeadHTML,
           scripts: allScripts,
+          scriptLoader,
           DocumentComponent,
           statusCode,
           extraHeaders,
@@ -1831,7 +1978,7 @@ export function createSSRHandler(
             if (wrapWithRouterContext) {
               enhancedElement = wrapWithRouterContext(enhancedElement);
             }
-            return enhancedElement;
+            return scriptLoader.wrap(loadableModules.wrap(enhancedElement));
           },
           // Collect head HTML AFTER the shell renders (inside streamPageToResponse,
           // after renderToReadableStream resolves). Head tags from Suspense
@@ -1849,6 +1996,8 @@ export function createSSRHandler(
               : undefined,
           crossOrigin,
           bufferBodyBeforeHeaders: true,
+          fillRenderedHtml: (html) =>
+            fillPagesDynamicIds(html, loadableModules.getDynamicIds(), safeJsonStringify),
         });
         _renderEnd = now();
 
@@ -1918,6 +2067,39 @@ export function createSSRHandler(
 }
 
 /**
+ * Import `_document`, then `_app`. Next.js's loadComponents runs both
+ * `requirePage` calls in one Promise.all, and each synchronously requires its
+ * module, so `_app` has finished evaluating even when `_document` throws, and
+ * the `_document` error is the one reported. The runner's imports are async,
+ * so import them one after the other and rethrow the `_document` error once
+ * `_app` has settled. The caller loads the page only after both succeed.
+ */
+async function importRootModules(
+  runner: Parameters<typeof importModule>[0],
+  docFilePath: string | null,
+  appFilePath: string | null,
+  // oxlint-disable-next-line typescript/no-explicit-any
+): Promise<[Record<string, any> | null, Record<string, any> | null]> {
+  let docFailure: { error: unknown } | null = null;
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let docModule: Record<string, any> | null = null;
+  try {
+    docModule = docFilePath ? await importModule(runner, docFilePath) : null;
+  } catch (error) {
+    docFailure = { error };
+  }
+  // oxlint-disable-next-line typescript/no-explicit-any
+  let appModule: Record<string, any> | null;
+  try {
+    appModule = appFilePath ? await importModule(runner, appFilePath) : null;
+  } catch (error) {
+    throw docFailure ? docFailure.error : error;
+  }
+  if (docFailure) throw docFailure.error;
+  return [docModule, appModule];
+}
+
+/**
  * Render a custom error page (404.tsx, 500.tsx, or _error.tsx).
  *
  * Next.js resolution order:
@@ -1974,11 +2156,14 @@ async function renderErrorPage(
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
         await traceFindPageComponents(errorPage, async () => {
-          const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
+          // _document, then _app, then the page, as Next.js evaluates them.
           const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
-          const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
-          const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
-          const docModule = docFilePath ? await importModule(runner, docFilePath) : null;
+          const [docModule, appModule] = await importRootModules(
+            runner,
+            findRouteFileWithExts(pagesDir, "_document", matcher),
+            appAssetPath,
+          );
+          const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
           return {
             errorModule,
             // oxlint-disable-next-line typescript/no-explicit-any
@@ -2008,7 +2193,7 @@ async function renderErrorPage(
         asPath: renderUrl,
       };
       try {
-        errorRouterShim = await importModule(runner, "next/router");
+        errorRouterShim = await importModule(runner, "vinext/shims/router");
         if (typeof errorRouterShim.setSSRContext === "function") {
           errorRouterShim.setSSRContext({
             ...errorRouter,
@@ -2020,6 +2205,15 @@ async function renderErrorPage(
       }
       const serverRouter = errorRouterShim?.default ?? errorRouter;
       const wrapFn = wrapWithRouterContext ?? errorRouterShim?.wrapWithRouterContext;
+      // Error pages render `_app` too, so they preload and report next/dynamic
+      // modules like any other page, preloading before data fetching.
+      const loadableModules = createLoadableModuleCollector();
+      // And they emit next/script scripts like any other page.
+      const scriptLoader = createPagesScriptLoaderCollector();
+      const dynamicShim = await importModule(runner, "vinext/shims/dynamic");
+      if (typeof dynamicShim.flushPreloads === "function") {
+        await dynamicShim.flushPreloads();
+      }
       const initialErrorProps = await loadPagesGetInitialProps(ErrorComponent, {
         req,
         res,
@@ -2090,6 +2284,14 @@ async function renderErrorPage(
             pathname: errorPage,
             query: errorRouter.query,
             asPath: renderUrl,
+            AppTree: (appTreeProps: Record<string, unknown>) => {
+              const appTree = createElement(AppComponent, {
+                ...appTreeProps,
+                Component: ErrorComponent,
+                router: serverRouter,
+              });
+              return wrapFn ? wrapFn(appTree) : appTree;
+            },
           },
         });
         if (res.headersSent || res.writableEnded) return;
@@ -2106,6 +2308,12 @@ async function renderErrorPage(
       } else {
         renderProps = { pageProps: errorProps };
       }
+      if (typeof errorModule.getStaticProps === "function") renderProps.__N_SSG = true;
+
+      // Also load any dynamic() a module imported during data fetching.
+      if (typeof dynamicShim.flushPreloads === "function") {
+        await dynamicShim.flushPreloads();
+      }
 
       const createErrorElement = (
         // oxlint-disable-next-line typescript/no-explicit-any
@@ -2121,11 +2329,12 @@ async function renderErrorPage(
             })
           : createElement(FinalComponent, errorProps);
         if (wrapFn) errorElement = wrapFn(errorElement);
-        return errorElement;
+        return scriptLoader.wrap(loadableModules.wrap(errorElement));
       };
-
+      const fillRenderedHtml = (html: string) =>
+        fillPagesDynamicIds(html, loadableModules.getDynamicIds(), safeJsonStringify);
       const element = createErrorElement(AppComponent, ErrorComponent);
-      const headShim = await importModule(runner, "next/head");
+      const headShim = await importModule(runner, "vinext/shims/head");
       if (typeof headShim.resetSSRHead === "function") headShim.resetSSRHead();
       const responseHeaders = typeof res.getHeaders === "function" ? res.getHeaders() : undefined;
       const scriptNonce = getScriptNonceFromNodeHeaderSources(req.headers, responseHeaders);
@@ -2148,8 +2357,8 @@ async function renderErrorPage(
       const appModuleSource = appAssetPath
         ? createPagesDevModuleUrl(server.config.root, appAssetPath, "/")
         : null;
-      const errorNextDataScript = `<script id="__NEXT_DATA__" type="application/json"${nonceAttr}>${safeJsonStringify(
-        {
+      const buildErrorNextDataScript = (documentScripts: readonly ScriptProps[]) =>
+        `<script id="__NEXT_DATA__" type="application/json"${nonceAttr}>${safeJsonStringify({
           props: renderProps,
           page: errorPage,
           query: parseQuery(renderUrl),
@@ -2165,8 +2374,10 @@ async function renderErrorPage(
             hasMiddleware: context.hasMiddleware,
             clientMiddlewareMatcher: context.clientMiddlewareMatcher,
           },
-        },
-      )}</script>`;
+          ...(documentScripts.length > 0 ? { scriptLoader: documentScripts } : {}),
+          // Last, so the placeholder can be found after the user data.
+          dynamicIds: DEFERRED_PAGES_DYNAMIC_IDS,
+        })}</script>`;
       const errorHydrationScript = createPagesDevHydrationScript({
         appModuleSource,
         forceRouterReady: true,
@@ -2177,7 +2388,8 @@ async function renderErrorPage(
         scriptNonce,
         setPagePatternsFromNextData: true,
       });
-      const errorScripts = `${errorNextDataScript}\n${errorHydrationScript}`;
+      const errorScripts = (documentScripts: readonly ScriptProps[]) =>
+        `${buildErrorNextDataScript(documentScripts)}\n${errorHydrationScript}`;
       if (statusCode === 404) stripDevPagesNotFoundFramingHeaders(res);
       if (DocumentComponent) {
         await streamPageToResponse(errorPage, res, element, {
@@ -2187,6 +2399,10 @@ async function renderErrorPage(
           fontHeadHTML: "",
           assetHeadHTML,
           scripts: errorScripts,
+          scriptLoader,
+          // Like the page render: `ctx.defaultGetInitialProps()` gives the
+          // styled-jsx styles the request nonce (Next.js render.tsx).
+          scriptNonce,
           DocumentComponent,
           statusCode,
           documentContext: {
@@ -2217,19 +2433,37 @@ async function renderErrorPage(
               : undefined,
           crossOrigin: context.crossOrigin,
           preserveExistingContentType: statusCode === 404,
+          fillRenderedHtml,
           extraHeaders: context.cacheControl
             ? { "Cache-Control": context.cacheControl }
             : undefined,
         });
       } else {
-        const bodyHtml = await tracePagesDocument(errorPage, () => renderToStringAsync(element));
+        // Next.js renders error pages through the same per-render styled-jsx
+        // registry as pages (render.tsx), so a custom 404's `<style jsx>`
+        // rules reach <head>. Loaded through the module runner, like the
+        // compiled `styled-jsx/style` imports of the error page.
+        const styledJsx = createPagesStyledJsxRegistry(
+          (await runner.import(STYLED_JSX_RUNTIME_ID)) as PagesStyledJsxRuntime | undefined,
+        );
+        const bodyHtml = await tracePagesDocument(errorPage, () =>
+          renderToStringAsync(styledJsx.wrap(element) as React.ReactElement),
+        );
+        // Same nonce as the page render's Document `styles`.
+        const styledJsxHTML = styledJsx.takeStylesHTML({ nonce: scriptNonce });
+        // The body rendered whole, so every next/script beforeInteractive
+        // script is known before the head is built.
+        const beforeInteractive = renderPagesBeforeInteractiveScripts(
+          scriptLoader.takeHeadScripts(),
+          { scriptNonce, crossOrigin: context.crossOrigin, disableOptimizedLoading: false },
+        );
         const traceMetaHTML = getClientTraceMetadataHTML(context.clientTraceMetadata);
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
           markDocumentAssetPropsProtectedTags(assetHtml, protectedAssetMarker);
         const protectedErrorScripts = protectAssetTags(
           applyDocumentAssetProps(
-            errorScripts,
+            errorScripts([]),
             {},
             {
               configuredCrossOrigin: context.crossOrigin,
@@ -2241,8 +2475,10 @@ async function renderErrorPage(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  ${protectAssetTags(beforeInteractive.head)}
   ${assetHeadHTML}
   ${traceMetaHTML}
+  ${styledJsxHTML}
 </head>
 <body>
   <div id="__next">${protectAssetTags(bodyHtml)}</div>
@@ -2267,7 +2503,7 @@ async function renderErrorPage(
             ? undefined
             : { "Content-Type": "text/html; charset=utf-8" },
         );
-        res.end(transformedHtml);
+        res.end(fillRenderedHtml(transformedHtml));
       }
       return;
     } catch (error) {

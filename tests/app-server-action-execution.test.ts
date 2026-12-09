@@ -156,9 +156,6 @@ function createOptions(
     cleanPathname: "/action-source",
     clearRequestContext() {},
     contentType: "multipart/form-data; boundary=vinext",
-    createServerManifest() {
-      return {};
-    },
     async decodeAction() {
       return null;
     },
@@ -187,9 +184,9 @@ function createOptions(
     ...overrides,
   };
   const decodeAction = options.decodeAction;
-  options.decodeAction = async (body, serverManifest) =>
+  options.decodeAction = async (body, extraOptions) =>
     registerTestServerReference(
-      await decodeAction(body, serverManifest),
+      await decodeAction(body, extraOptions),
       getDirectTestActionId(body),
     );
   return options;
@@ -257,16 +254,20 @@ function createFetchActionRequest(headers?: HeadersInit): Request {
   });
 }
 
-function createRscOptions(
-  overrides: Partial<
-    HandleServerActionRscRequestOptions<
-      string,
-      TestRoute,
-      TestInterceptOptions,
-      TestTemporaryReferences
-    >
-  > = {},
-): HandleServerActionRscRequestOptions<
+type TestRscOptions = HandleServerActionRscRequestOptions<
+  string,
+  TestRoute,
+  TestInterceptOptions,
+  TestTemporaryReferences
+>;
+
+function createRscOptions({
+  matchRoute: matchRouteOverride,
+  ...overrides
+}: Partial<TestRscOptions> & {
+  /** Resolves the current route and the redirect targets the test dispatches. */
+  matchRoute?: (pathname: string) => TestRscOptions["currentRouteMatch"];
+} = {}): HandleServerActionRscRequestOptions<
   string,
   TestRoute,
   TestInterceptOptions,
@@ -276,7 +277,7 @@ function createRscOptions(
 
   const cleanPathname = overrides.cleanPathname ?? "/dashboard";
   const matchRoute =
-    overrides.matchRoute ??
+    matchRouteOverride ??
     (() => ({
       params: {},
       route,
@@ -305,9 +306,6 @@ function createRscOptions(
     },
     createRscOnErrorHandler(_request, pathname, pattern) {
       return () => `${pathname}:${pattern}`;
-    },
-    createServerManifest() {
-      return {};
     },
     createTemporaryReferenceSet() {
       return { marker: "refs" };
@@ -400,7 +398,6 @@ function createRscOptions(
         ? overrides.currentRouteMatch
         : matchRoute(cleanPathname),
     currentRoutePathname: overrides.currentRoutePathname ?? cleanPathname,
-    matchRoute,
   };
   const loadServerAction = options.loadServerAction;
   options.loadServerAction = async (actionId) =>
@@ -618,7 +615,7 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(409);
       expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
       expect(decodeAction).not.toHaveBeenCalled();
       expect(forwardAction).not.toHaveBeenCalled();
@@ -645,20 +642,22 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      // An empty id has no `<reference>#<export>` shape: like Next.js
+      // (vercel/next.js#98123), a malformed id is a 400.
+      expect(response.status).toBe(400);
       expect(decodeAction).not.toHaveBeenCalled();
     } finally {
       warning.mockRestore();
     }
   });
 
-  it("resolves bound server references through the route-scoped manifest", async () => {
+  it("rejects bound server references to Server Actions of another route", async () => {
     const body = new FormData();
     body.set("$ACTION_REF_1", "");
-    body.set("$ACTION_1:0", JSON.stringify({ id: "selected-action", bound: "$@1" }));
+    body.set("$ACTION_1:0", JSON.stringify({ id: "selected#action", bound: "$@1" }));
     const action = vi.fn();
     const validateActionReferences = vi.fn((actionIds: readonly string[]) =>
-      actionIds.every((actionId) => actionId === "selected-action"),
+      actionIds.every((actionId) => actionId === "selected#action"),
     );
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -666,13 +665,11 @@ describe("app server action execution helpers", () => {
       const response = requireProgressiveActionResponse(
         await handleProgressiveServerActionRequest(
           createOptions({
-            createServerManifest: () =>
-              new Proxy({}, { get: (_target, id) => ({ id, name: "", chunks: [] }) }),
-            // React resolves the action and each bound `$h` reference with
-            // `serverManifest[id]`.
-            async decodeAction(_body, serverManifest) {
-              Reflect.get(serverManifest, "selected-action");
-              Reflect.get(serverManifest, "nested-action");
+            // plugin-rsc passes the action and each bound `$h` reference to
+            // `onServerReference`.
+            async decodeAction(_body, { onServerReference }) {
+              onServerReference({ id: "selected", name: "action" });
+              onServerReference({ id: "nested", name: "action" });
               return action;
             },
             forwardAction: async () => null,
@@ -683,7 +680,7 @@ describe("app server action execution helpers", () => {
       );
 
       expect(response.status).toBe(500);
-      expect(validateActionReferences).toHaveBeenCalledWith(["nested-action"]);
+      expect(validateActionReferences).toHaveBeenCalledWith(["nested#action"]);
       expect(action).not.toHaveBeenCalled();
     } finally {
       error.mockRestore();
@@ -983,7 +980,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.getSetCookie()).toEqual([
       "session=new; Path=/; HttpOnly",
       "lang=en; Path=/",
@@ -1100,32 +1097,32 @@ describe("app server action execution helpers", () => {
     const request = createMultipartBodyRequest(formData);
     const formState = ["action-result", "key-path", "reference-id", 1] as never;
     let actionRan = false;
-    let actionManifest: object | undefined;
+    let actionDecodeOptions: object | undefined;
 
     const result = await handleProgressiveServerActionRequest(
       createOptions({
         contentType: request.headers.get("content-type") ?? "",
-        async decodeAction(_body, serverManifest) {
-          actionManifest = serverManifest;
+        async decodeAction(_body, extraOptions) {
+          actionDecodeOptions = extraOptions;
           return () => {
             actionRan = true;
             return { count: 1 };
           };
         },
-        async decodeFormState(actionResult, body, serverManifest) {
+        async decodeFormState(actionResult, body, extraOptions) {
           expect(actionResult).toEqual({ count: 1 });
           expect(body.get("$ACTION_ID_test")).toBe("");
           expect(body.get("field")).toBe("value");
           // Form state decodes the bound references again, through the same scope.
-          expect(serverManifest).toBe(actionManifest);
-          expect(() => Reflect.get(serverManifest, "foreign-action")).toThrow();
+          expect(extraOptions).toBe(actionDecodeOptions);
+          expect(() => extraOptions.onServerReference({ id: "foreign", name: "action" })).toThrow();
           return formState;
         },
         readFormDataWithLimit(readRequest) {
           return readRequest.formData();
         },
         request,
-        validateActionReferences: (actionIds) => !actionIds.includes("foreign-action"),
+        validateActionReferences: (actionIds) => !actionIds.includes("foreign#action"),
       }),
     );
 
@@ -1273,9 +1270,9 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response.text()).toBe("Server action not found.");
+    expect(await response.text()).toBe("Server Action unavailable.");
     expect(reportedErrors).toEqual([]);
     expect(clearContext).toHaveBeenCalledTimes(1);
   });
@@ -1295,9 +1292,9 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response.text()).toBe("Server action not found.");
+    expect(await response.text()).toBe("Server Action unavailable.");
   });
 
   it("returns action-not-found for progressive decode misses that include an action id", async () => {
@@ -1313,7 +1310,7 @@ describe("app server action execution helpers", () => {
       ),
     );
 
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
     expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
   });
 
@@ -1347,9 +1344,9 @@ describe("app server action execution helpers", () => {
         ),
       );
 
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(409);
       expect(response.headers.get("x-nextjs-action-not-found")).toBe("1");
-      expect(await response.text()).toBe("Server action not found.");
+      expect(await response.text()).toBe("Server Action unavailable.");
       expect(reportedErrors).toEqual([]);
       expect(clearContext).toHaveBeenCalledTimes(1);
       expect(warnSpy).toHaveBeenCalledWith(
@@ -1403,7 +1400,7 @@ describe("app server action execution helpers", () => {
         createTemporaryReferenceSet() {
           return temporaryReferences;
         },
-        decodeReply(body, _serverManifest, options) {
+        decodeReply(body, options) {
           expect(body).toBe("encoded-flight-body");
           expect(options.temporaryReferences).toBe(temporaryReferences);
           return Promise.resolve(["first", "second"]);
@@ -1997,7 +1994,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(JSON.parse(await response!.text())).toEqual({
       root: "redirect-target:{}:none",
@@ -2172,7 +2169,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target?from=action");
     expect(response?.headers.get("x-target-pipeline")).toBe("1");
     expect(await response?.text()).toBe("target-flight");
@@ -2246,7 +2243,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2271,7 +2268,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2304,7 +2301,7 @@ describe("app server action execution helpers", () => {
         }),
       );
 
-      expect(response?.status).toBe(303);
+      expect(response?.status).toBe(200);
       expect(response?.headers.get("x-action-redirect")).toBe(target);
       expect(await response?.text()).toBe("");
       expect(dispatchRedirectTargetRequest).not.toHaveBeenCalled();
@@ -2356,7 +2353,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/pages-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2393,7 +2390,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/api/logout");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2425,7 +2422,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/layout-only");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2450,7 +2447,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/protected");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2635,12 +2632,12 @@ describe("app server action execution helpers", () => {
     );
 
     // The wrapper's protocol headers steer the action client: a Location on the
-    // 303 would make fetch follow it before the client reads x-action-redirect,
+    // response would make fetch follow it before the client reads x-action-redirect,
     // a foreign Content-Type flips the client to a hard navigation, a stale
     // Content-Length misframes the generated Flight stream, and
     // x-action-redirect is the destination itself. Ordinary middleware headers
     // must still come through.
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("location")).toBeNull();
     expect(response?.headers.get("content-type")).toContain("text/x-component");
@@ -3047,9 +3044,9 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(renderToReadableStream).not.toHaveBeenCalled();
     expect(reportRequestError).not.toHaveBeenCalled();
     expect(clearRequestContext).toHaveBeenCalledTimes(1);
@@ -3066,7 +3063,7 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
-        actionId: "stale-action-id",
+        actionId: "stale-action-id#missing",
         clearRequestContext,
         contentType: "multipart/form-data; boundary=VINEXTDOS",
         decodeReply,
@@ -3079,10 +3076,10 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("content-type")).toBe("text/plain");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(readFormDataWithLimit).not.toHaveBeenCalled();
     expect(decodeReply).not.toHaveBeenCalled();
     expect(renderToReadableStream).not.toHaveBeenCalled();
@@ -3095,6 +3092,8 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
+        // A well-formed id, so the missing export is what answers 409.
+        actionId: "/app/actions.ts#save",
         decodeReply,
         loadServerAction() {
           return Promise.resolve(undefined);
@@ -3102,9 +3101,9 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(decodeReply).not.toHaveBeenCalled();
   });
 
@@ -3199,26 +3198,24 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(hidden).not.toHaveBeenCalled();
   });
 
-  // React resolves each argument reference with `serverManifest[id]` and throws
-  // when the entry is missing; this decoder stands in for that lookup.
+  // plugin-rsc passes each argument reference to `onServerReference`, split at
+  // its first `#`; this decoder stands in for that lookup.
   function createArgumentReferenceOptions(referenceIds: readonly string[], ownedIds: string[]) {
     const action = vi.fn(() => "saved");
     const validateActionReferences = vi.fn((actionIds: readonly string[]) =>
       actionIds.every((actionId) => ownedIds.includes(actionId)),
     );
     const options = createRscOptions({
-      createServerManifest: () =>
-        new Proxy({}, { get: (_target, id) => ({ id, name: "", chunks: [] }) }),
-      decodeReply(_body, serverManifest) {
+      decodeReply(_body, _options, { onServerReference }) {
         return referenceIds.map((referenceId) => {
-          const entry: unknown = Reflect.get(serverManifest, referenceId);
-          if (!entry) throw new Error(`Could not find the module "${referenceId}"`);
-          return () => entry;
+          const [id = "", name = ""] = referenceId.split("#");
+          onServerReference({ id, name });
+          return () => referenceId;
         });
       },
       loadServerAction: () => Promise.resolve(action),
@@ -3272,7 +3269,7 @@ describe("app server action execution helpers", () => {
 
     const response = await handleServerActionRscRequest(
       createRscOptions({
-        actionId: "abc123",
+        actionId: "abc123#missing",
         loadServerAction() {
           return Promise.reject(new Error("server reference not found 'abc123'"));
         },
@@ -3283,10 +3280,10 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(404);
+    expect(response?.status).toBe(409);
     expect(response?.headers.get("x-nextjs-action-not-found")).toBe("1");
     expect(response?.headers.get("content-type")).toBe("text/plain");
-    expect(await response?.text()).toBe("Server action not found.");
+    expect(await response?.text()).toBe("Server Action unavailable.");
     expect(reportedErrors).toEqual([]);
     expect(renderToReadableStream).not.toHaveBeenCalled();
   });
@@ -3337,7 +3334,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/target?ok=1");
     expect(response?.headers.get("x-action-redirect-type")).toBe("push");
     expect(response?.headers.get("x-action-redirect-status")).toBe("308");
@@ -3363,7 +3360,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-revalidated")).toBe("1");
     expect(response?.headers.get("x-action-redirect")).toBe("/target");
   });
@@ -3563,9 +3560,6 @@ describe("app server action execution helpers", () => {
           }
           return null;
         },
-        resolveRouteRuntime(route) {
-          return route.runtime ?? null;
-        },
         request: createFetchActionRequest({
           "next-action": "action-id",
           rsc: "1",
@@ -3613,9 +3607,6 @@ describe("app server action execution helpers", () => {
             };
           }
           return null;
-        },
-        resolveRouteRuntime(route) {
-          return route.runtime ?? null;
         },
         request: createFetchActionRequest({
           "next-action": "action-id",
@@ -3784,7 +3775,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-edge-runtime")).toBe("1");
   });
 

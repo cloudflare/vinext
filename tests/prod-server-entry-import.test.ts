@@ -216,4 +216,64 @@ describe("server entry import URL resolution", () => {
     expect(first.loaded).toBe("first entry");
     expect(second.loaded).toBe("second entry");
   });
+
+  it("keeps the plugin-rsc loaders each entry installs to that entry", async () => {
+    // A built SSR entry installs `__vite_rsc_client_require__` as it
+    // evaluates. A second server's build loaded in the same process must not
+    // repoint the first server's renders at its own client references.
+    function writeEntry(value: string): string {
+      const dir = makeTmpDir();
+      const entryPath = path.join(dir, "entry.mjs");
+      fs.writeFileSync(
+        entryPath,
+        [
+          `globalThis.__vite_rsc_client_require__ = () => ${JSON.stringify(value)};`,
+          // Read again once both entries have loaded, in this entry's own
+          // async context, like a later render.
+          "export const later = globalThis.__vinextEntryGlobalsGate.then(",
+          "  () => globalThis.__vite_rsc_client_require__(),",
+          ");",
+          "",
+        ].join("\n"),
+      );
+      return entryPath;
+    }
+
+    const key = "__vite_rsc_client_require__";
+    const originalExists = Reflect.has(globalThis, key);
+    const originalValue = Reflect.get(globalThis, key);
+    const embedderRequire = () => "embedder";
+    let openGate!: () => void;
+    Reflect.set(
+      globalThis,
+      "__vinextEntryGlobalsGate",
+      new Promise<void>((resolve) => {
+        openGate = resolve;
+      }),
+    );
+    Reflect.set(globalThis, key, embedderRequire);
+    try {
+      const first = await importServerEntryModule(writeEntry("first entry"));
+      const second = await importServerEntryModule(writeEntry("second entry"));
+      openGate();
+
+      expect(await first.later).toBe("first entry");
+      expect(await second.later).toBe("second entry");
+      // Outside every entry the last write wins, as on a plain global: the
+      // value the embedding set earlier (or an older build left behind) does
+      // not shadow the loaders the entry installed afterwards, so an
+      // embedding calling that entry's handler directly resolves against it.
+      expect((Reflect.get(globalThis, key) as unknown as () => string)()).toBe("second entry");
+      // A later write by the embedding is what it reads back.
+      Reflect.set(globalThis, key, embedderRequire);
+      expect(Reflect.get(globalThis, key)).toBe(embedderRequire);
+    } finally {
+      Reflect.deleteProperty(globalThis, "__vinextEntryGlobalsGate");
+      if (originalExists) {
+        Reflect.set(globalThis, key, originalValue);
+      } else {
+        Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  });
 });

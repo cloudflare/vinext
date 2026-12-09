@@ -84,7 +84,14 @@ export function isTrustedPrerenderState(value: unknown): value is TrustedPrerend
 export function serializePrerenderRouteParamsHeader(
   payload: PrerenderRouteParamsPayload | null,
 ): string | null {
-  if (payload === null || Object.keys(payload.params).length === 0) return null;
+  // A request for a path's own shell (an empty `fallbackParamNames`) carries
+  // the payload even for a route without params: it is what asks for it.
+  if (
+    payload === null ||
+    (Object.keys(payload.params).length === 0 && payload.fallbackParamNames === undefined)
+  ) {
+    return null;
+  }
   return encodeURIComponent(JSON.stringify(payload));
 }
 
@@ -200,8 +207,9 @@ export function matchPrerenderRouteParamsPayload(
       (name, index, names) => routeParamNames.has(name) && names.indexOf(name) === index,
     );
     if (fallbackParamNames.length !== payload.fallbackParamNames.length) return null;
-    if (fallbackParamNames.length === 0) return null;
 
+    // No fallback params asks for the path's own shell, which keeps every
+    // param, as a request producing it after a dynamic render renders it.
     return {
       fallbackParamNames,
       kind: "fallback-shell",
@@ -217,7 +225,7 @@ export function encodePrerenderRouteParams(
   params: PrerenderRouteParams,
   fallbackParamNames?: readonly string[],
 ): PrerenderRouteParamsPayload | null {
-  const encoded: PrerenderRouteParams = {};
+  const encoded: PrerenderRouteParams = Object.create(null);
 
   for (const part of pattern.split("/").filter(Boolean)) {
     let paramName: string | null = null;

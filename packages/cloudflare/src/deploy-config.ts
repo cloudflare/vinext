@@ -3,57 +3,33 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { VinextCacheConfig } from "vinext/internal/config/prerender";
 import { findViteConfigPath } from "vinext/internal/utils/project";
+import { viteConfigSourceCallsPluginExport } from "vinext/internal/utils/vite-config-plugin-call";
 import {
   DEFAULT_CDN_VERSION_METADATA_BINDING,
   type CdnAdapterOptions,
 } from "./cache/workers-cache-cdn-adapter.js";
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-}
-
 /**
  * Check whether an existing vite.config file already imports and uses the
- * Cloudflare Vite plugin. This is a heuristic text scan — it doesn't execute
- * the config — so it may produce false negatives for unusual configurations.
+ * Cloudflare Vite plugin. It reads the config's AST with the parser
+ * `vinext init` uses to edit it (it doesn't execute the config).
  *
  * Returns true when the config both imports the package and invokes
- * `cloudflare(...)` in the plugin list.
+ * `cloudflare(...)` (directly, via a namespace or default import, or via
+ * `require`) in the config. A config that does not parse throws its parse
+ * error instead of being reported as missing the plugin.
  */
 export function viteConfigHasCloudflarePlugin(root: string, configFile?: string): boolean {
   const configPath = configFile ?? findViteConfigPath(root);
   if (!configPath) return false;
 
-  try {
-    const content = fs
-      .readFileSync(configPath, "utf-8")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/(^|[^:])\/\/.*$/gm, "$1");
-    const requireBinding = content.match(
-      /(?:const|let|var)\s*{([^}]*)}\s*=\s*require\s*\(\s*["']@cloudflare\/vite-plugin["']\s*\)/,
-    )?.[1];
-    if (requireBinding) {
-      const requireMatch = requireBinding.match(
-        /(?:^|,)\s*cloudflare\s*(?::\s*([A-Za-z_$][\w$]*))?\s*(?:,|$)/,
-      );
-      if (requireMatch) {
-        const binding = requireMatch[1] ?? "cloudflare";
-        return new RegExp(`\\b${escapeRegExp(binding)}\\s*\\(`).test(content);
-      }
-    }
-    const namedImports = content.match(
-      /import\s*{([^}]*)}\s*from\s*["']@cloudflare\/vite-plugin["']/,
-    )?.[1];
-    if (!namedImports) return false;
-    const importMatch = namedImports.match(
-      /(?:^|,)\s*cloudflare\s*(?:as\s+([A-Za-z_$][\w$]*))?\s*(?:,|$)/,
-    );
-    if (!importMatch) return false;
-    const binding = importMatch[1] ?? "cloudflare";
-    return new RegExp(`\\b${escapeRegExp(binding)}\\s*\\(`).test(content);
-  } catch {
-    return false;
-  }
+  if (!fs.existsSync(configPath)) return false;
+  return viteConfigSourceCallsPluginExport(
+    configPath,
+    fs.readFileSync(configPath, "utf-8"),
+    "@cloudflare/vite-plugin",
+    "cloudflare",
+  );
 }
 
 /**
@@ -91,9 +67,8 @@ function cacheFieldAssigned(cacheBlock: string, field: "cdn" | "data"): boolean 
  * Detect whether the Vite config assigns a CDN or data cache adapter — i.e. the
  * `cdn` or `data` field of the `vinext({ cache })` option is given a value.
  * This is a source-level check on those exact object fields, not a fuzzy scan
- * for adapter names. Mirrors {@link viteConfigHasCloudflarePlugin}'s leniency:
- * an unreadable or absent config is treated as configured so a deploy is never
- * blocked on a false negative.
+ * for adapter names. An unreadable or absent config is treated as configured
+ * so a deploy is never blocked on a false negative.
  */
 export function viteConfigHasCacheAdapter(root: string, configFile?: string): boolean {
   const configPath = configFile ?? findViteConfigPath(root);

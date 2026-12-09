@@ -25,11 +25,24 @@ import {
 } from "./isr-cache.js";
 import { mergeMiddlewareResponseHeaders } from "./middleware-response-headers.js";
 import { encodeCacheTag } from "../utils/encode-cache-tag.js";
-import type { AppRscRenderMode } from "./app-rsc-render-mode.js";
+import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
 import { hasQueryInvariantRenderProof, type RenderObservation } from "./cache-proof.js";
-import { isAppPprDynamicFallbackShellHtml } from "./app-ppr-fallback-shell.js";
+import {
+  hasAppPprFallbackShellPrelude,
+  isAppPprDynamicFallbackShellHtml,
+} from "./app-ppr-fallback-shell.js";
 import { buildPageCacheTags } from "./implicit-tags.js";
 import { markFrameworkLinkHeaders } from "./app-response-header-provenance.js";
+import type { AppPagePprShellResume } from "./app-page-stream.js";
+import { sendAppPageDocument, type AppPageConditionalRequest } from "./app-page-etag.js";
+import {
+  appPageRenderTurnedDynamic,
+  createAppPageStaticToDynamicError,
+} from "./app-page-static-to-dynamic.js";
+import {
+  withCollectedSegmentData,
+  type CollectAppPageSegmentData,
+} from "./app-page-cache-finalizer.js";
 export {
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
@@ -59,9 +72,12 @@ export type AppPageCacheOutcomeMetric = Readonly<{
     | "expired"
     | "no-entry"
     | "non-app-page-entry"
+    | "own-shell-entry"
     | "query-variant-unproven"
     | "read-error"
+    | "rewrite-target-prerender"
     | "served"
+    | "stale-dynamic-rsc"
     | "stale-empty-entry";
 }>;
 type AppPageCacheOutcomeRecorder = (metric: AppPageCacheOutcomeMetric) => void;
@@ -83,6 +99,8 @@ type AppPageCacheRenderResult = {
    * matched route's read seed, as when the render regenerated that route.
    */
   revalidateSeconds?: number | null;
+  /** The first error the render reported that Next.js never stores a render with. */
+  reportedError?: { error: unknown };
   tags: string[];
   usedDynamicApi: boolean;
 };
@@ -90,6 +108,8 @@ type AppPageCacheRenderResult = {
 type BuildAppPageCachedResponseOptions = {
   cacheControl?: CacheControlMetadata;
   cacheState: "HIT" | "STALE";
+  /** The request's conditional headers, which a stored document answers. */
+  conditionalRequest?: AppPageConditionalRequest;
   expireSeconds?: number;
   isEdgeRuntime?: boolean;
   isRoutePPREnabled?: boolean;
@@ -107,9 +127,16 @@ type BuildAppPageCachedResponseOptions = {
 type ReadAppPageCacheResponseOptions = {
   cleanPathname: string;
   clearRequestContext: () => void;
+  /** The request's conditional headers, which a stored document answers. */
+  conditionalRequest?: AppPageConditionalRequest;
   isEdgeRuntime?: boolean;
   isRoutePPREnabled?: boolean;
   isRscRequest: boolean;
+  /**
+   * Splits a regenerated payload into the segment responses its RSC entry
+   * carries, as the first write did (app-page-cache-finalizer.ts).
+   */
+  collectSegmentData?: CollectAppPageSegmentData;
   isrDebug?: AppPageDebugLogger;
   isrGet: AppPageCacheGetter;
   isrHtmlKey: (pathname: string) => string;
@@ -122,6 +149,12 @@ type ReadAppPageCacheResponseOptions = {
   middlewareStatus?: number | null;
   mountedSlotsHeader?: string | null;
   /**
+   * Receives what the read of the page's document, or of its RSC payload,
+   * found under its key, where a path's own shell is stored too. Not called
+   * for an RSC variant's read, nor when the read fails.
+   */
+  onPageEntryRead?: (cached: ISRCacheEntry | null) => void;
+  /**
    * Resolves the current request's route params for a cached RSC response.
    * Called only once an entry can answer the request, since resolving them
    * may load route modules.
@@ -130,6 +163,13 @@ type ReadAppPageCacheResponseOptions = {
   recordCacheOutcome?: AppPageCacheOutcomeRecorder;
   renderedPathAndSearch?: string | null;
   renderMode?: AppRscRenderMode;
+  /**
+   * After a rewrite (config or middleware), the key of the same artifact under
+   * the resolved pathname, or null when the request was not rewritten. Its
+   * entry is read only when the request's own key has none, and served only
+   * when it is a fresh build-time prerender.
+   */
+  rewriteTargetKey?: (artifact: "html" | "rsc") => string | null;
   expireSeconds?: number;
   revalidateSeconds: number;
   /**
@@ -148,18 +188,31 @@ type ReadAppPageCacheResponseOptions = {
   scheduleBackgroundRegeneration: AppPageBackgroundRegenerator;
 };
 
-type ReadAppPageFallbackShellCacheResponseOptions = {
+type ServeAppPageFallbackShellCacheEntryOptions = {
+  cached: ISRCacheEntry;
   clearRequestContext: () => void;
+  /** The request's conditional headers, which a served shell answers. */
+  conditionalRequest?: AppPageConditionalRequest;
   expireSeconds?: number;
   fallbackPathname: string;
   isEdgeRuntime?: boolean;
   isrDebug?: AppPageDebugLogger;
-  isrGet: AppPageCacheGetter;
-  isrFallbackShellHtmlKey: (pathname: string) => string;
   middlewareHeaders?: Headers | null;
   middlewareStatus?: number | null;
   revalidateSeconds: number;
+  /**
+   * Resumes a dynamic shell, whose holes need a render. Returns the prelude
+   * the render sends first, when the shell's document is one, and whether the
+   * shell carried the resume data cache that render uses. An empty shell has
+   * no prelude to serve, so its route renders blocking instead.
+   */
+  resumeDynamicShell: (
+    value: CachedAppPageValue,
+    hasPrelude: boolean,
+  ) => { isResumed: boolean; resume: AppPagePprShellResume | null };
   rewriteHtml: (html: string) => string;
+  /** Regenerate the stale shell in the background. */
+  scheduleRegeneration: () => void;
 };
 
 function recordAppPageCacheOutcome(
@@ -317,6 +370,43 @@ function resolveRegenerationFailureCacheControl(
 }
 
 /**
+ * Re-stores a key's previous entry with a backoff policy after a failed render,
+ * as Next.js does. Another render can write the key too (an HTML one also
+ * writes the RSC key), so a newer entry is left alone. A missing one is
+ * restored, as Next.js restores unconditionally.
+ *
+ * A background regeneration never revives an expired entry, which must not be
+ * served. An on-demand revalidation does (`reviveExpired`), as Next.js
+ * re-stores whatever it read before it revalidated.
+ */
+export async function keepPreviousAppPageEntry(
+  cache: { isrGet: AppPageCacheGetter; isrSet: AppPageCacheSetter },
+  key: string,
+  previous: ISRCacheEntry,
+  options?: { reviveExpired?: boolean },
+): Promise<void> {
+  const previousValue = getCachedAppPageValue(previous);
+  const previousCacheControl = previous.value.cacheControl;
+  // Its tags come from its render observation; an entry without one can't be
+  // re-stored with the tags it was written with, so it is left alone.
+  const previousTags = previousValue?.renderObservation?.cacheTags;
+  if (!previousValue || !previousCacheControl || !previousTags) return;
+  if (previous.isExpired && options?.reviveExpired !== true) return;
+  try {
+    const current = await cache.isrGet(key);
+    if (!current || current.value.lastModified === previous.value.lastModified) {
+      await cache.isrSet(key, previousValue, {
+        cacheControl: resolveRegenerationFailureCacheControl(previousCacheControl),
+        tags: [...previousTags],
+      });
+    }
+  } catch (storeError) {
+    // Report the render's own failure, not the store's.
+    console.error(`[vinext] Failed to keep the previous entry for ${key}:`, storeError);
+  }
+}
+
+/**
  * Next.js stamps every prerender with the stale time it collected. A render
  * that made no `cacheLife` claim keeps the `INFINITE_CACHE` sentinel, which
  * resolves to `experimental.staleTimes.static` (`createSelectStaleTime` in
@@ -333,6 +423,11 @@ function resolveUnclaimedPrerenderStaleTimeSeconds(
 ): number | undefined {
   if (isRoutePPREnabled !== true) return undefined;
   if (String(process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS) !== "true") return undefined;
+  return resolveStaticStaleTimeSeconds();
+}
+
+/** `experimental.staleTimes.static`, the stale time of a prerender with no `cacheLife` claim. */
+export function resolveStaticStaleTimeSeconds(): number | undefined {
   const raw = process.env.__NEXT_CLIENT_ROUTER_STATIC_STALETIME;
   // Next.js' default `staleTimes.static` when the plugin define is absent.
   const seconds = raw === undefined || raw === "" ? 300 : Number(raw);
@@ -433,13 +528,16 @@ export function buildAppPageCachedResponse(
     headers: htmlHeaders,
   });
   markFrameworkLinkHeaders(response.headers, cachedValue.headers?.link);
-  return response;
+  // A stored document is the string Next.js sends with its ETag. Its RSC
+  // payload, a Buffer, is sent without one.
+  return sendAppPageDocument(response, cachedValue.html, options.conditionalRequest);
 }
 
 type ServeAppPageCachedHtmlOptions = {
   cached: ISRCacheEntry | null;
   cachedValue: CachedAppPageValue;
   clearRequestContext: () => void;
+  conditionalRequest?: AppPageConditionalRequest;
   emptyDebugMessage: string;
   expireSeconds?: number;
   isEdgeRuntime?: boolean;
@@ -478,6 +576,7 @@ async function serveAppPageCachedHtml(
   const response = buildAppPageCachedResponse(responseValue, {
     cacheState,
     cacheControl: options.cached?.value.cacheControl,
+    conditionalRequest: options.conditionalRequest,
     expireSeconds: options.expireSeconds,
     isEdgeRuntime: options.isEdgeRuntime,
     isRscRequest: false,
@@ -527,6 +626,66 @@ export async function readAppPageCacheResponse(
   try {
     const cached = await options.isrGet(isrKey);
     const cachedValue = getCachedAppPageValue(cached);
+    const isPageEntryKey =
+      !options.isRscRequest || isrKey === options.isrRscKey(options.cleanPathname, null);
+    if (isPageEntryKey) {
+      options.onPageEntryRead?.(cached);
+    }
+
+    // Next.js keys a page's cache entry by the resolved pathname
+    // (build/templates/app-page.ts), so a URL a rewrite maps to a prerendered
+    // path serves that prerender. Here a rewritten request has an entry of
+    // its own, keyed by its source pathname too (usePathname() reads it), so
+    // its renders never land in the destination's entry. Before that entry
+    // exists, the destination's build-time prerender answers, as in Next.js,
+    // where the build writes the destination's key alone: without this, no
+    // rewritten URL ever read a prerender (cloudflare/vinext#3672). A stale
+    // or runtime-rendered destination entry is left to the destination: the
+    // request renders and stores its own entry instead.
+    if (!cached && isPageEntryKey && options.rewriteTargetKey) {
+      const targetKey = options.rewriteTargetKey(artifact);
+      const target = targetKey && targetKey !== isrKey ? await options.isrGet(targetKey) : null;
+      const targetValue = getCachedAppPageValue(target);
+      if (
+        targetKey &&
+        target &&
+        !target.isStale &&
+        !target.isExpired &&
+        targetValue?.prerendered === true &&
+        !isAppPprDynamicFallbackShellHtml(targetValue.html)
+      ) {
+        const targetResponse = buildAppPageCachedResponse(targetValue, {
+          cacheState: "HIT",
+          cacheControl: target.value.cacheControl,
+          expireSeconds: options.expireSeconds,
+          isEdgeRuntime: options.isEdgeRuntime,
+          isRoutePPREnabled: options.isRoutePPREnabled,
+          isRscRequest: options.isRscRequest,
+          middlewareHeaders: options.middlewareHeaders,
+          middlewareStatus: options.middlewareStatus,
+          mountedSlotsHeader: options.mountedSlotsHeader,
+          params: await resolveCachedResponseParams(targetValue),
+          renderedPathAndSearch: options.renderedPathAndSearch,
+          revalidateSeconds: options.revalidateSeconds,
+        });
+        if (targetResponse) {
+          recordAppPageCacheOutcome(options.recordCacheOutcome, {
+            artifact,
+            cacheKey: targetKey,
+            outcome: "hit",
+            reason: "rewrite-target-prerender",
+          });
+          options.isrDebug?.(
+            options.isRscRequest
+              ? "HIT (RSC, rewrite destination prerender)"
+              : "HIT (HTML, rewrite destination prerender)",
+            options.cleanPathname,
+          );
+          options.clearRequestContext();
+          return targetResponse;
+        }
+      }
+    }
 
     if (cached?.isExpired) {
       recordAppPageCacheOutcome(options.recordCacheOutcome, {
@@ -550,6 +709,22 @@ export async function readAppPageCacheResponse(
       return null;
     }
 
+    // Like Next.js, which stores a path's prerender, its shell included, under
+    // the path (an APP_PAGE entry with `postponed`), a path's own shell is
+    // stored under its page's keys, and its requests resume it, or read the
+    // values it was built with, instead of serving it. Its regeneration is the
+    // shell's, so it never regenerates as a page.
+    if (cachedValue && isAppPprDynamicFallbackShellHtml(cachedValue.html)) {
+      recordAppPageCacheOutcome(options.recordCacheOutcome, {
+        artifact,
+        cacheKey: isrKey,
+        outcome: "miss",
+        reason: "own-shell-entry",
+      });
+      options.isrDebug?.("MISS (own shell)", options.cleanPathname);
+      return null;
+    }
+
     if (
       cachedValue &&
       options.hasRequestSearchParams === true &&
@@ -570,6 +745,7 @@ export async function readAppPageCacheResponse(
       const hitResponse = buildAppPageCachedResponse(cachedValue, {
         cacheState: "HIT",
         cacheControl: cached?.value.cacheControl,
+        conditionalRequest: options.conditionalRequest,
         expireSeconds: options.expireSeconds,
         isEdgeRuntime: options.isEdgeRuntime,
         isRoutePPREnabled: options.isRoutePPREnabled,
@@ -611,28 +787,6 @@ export async function readAppPageCacheResponse(
       // render, as Next.js does. Another regeneration can write the key too (an
       // HTML one also writes the RSC key), so a newer entry is left alone. A
       // missing one is restored, as Next.js restores unconditionally.
-      const keepPreviousEntry = async (key: string, previous: ISRCacheEntry): Promise<void> => {
-        const previousValue = getCachedAppPageValue(previous);
-        const previousCacheControl = previous.value.cacheControl;
-        // Its tags come from its render observation; an entry without one can't
-        // be re-stored with the tags it was written with, so it is left alone.
-        // An expired one must not be served, so re-storing would revive it.
-        const previousTags = previousValue?.renderObservation?.cacheTags;
-        if (!previousValue || !previousCacheControl || !previousTags || previous.isExpired) return;
-        try {
-          const current = await options.isrGet(key);
-          if (!current || current.value.lastModified === previous.value.lastModified) {
-            await options.isrSet(key, previousValue, {
-              cacheControl: resolveRegenerationFailureCacheControl(previousCacheControl),
-              tags: [...previousTags],
-            });
-          }
-        } catch (storeError) {
-          // Report the regeneration's own failure, not the store's.
-          console.error(`[vinext] Failed to keep the previous entry for ${key}:`, storeError);
-        }
-      };
-
       // Preserve the legacy behavior from the inline generator: stale entries
       // still trigger background regeneration even if this request cannot use
       // the stale payload and will fall through to a fresh render.
@@ -677,12 +831,20 @@ export async function readAppPageCacheResponse(
         // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
         if (
           options.isRoutePPREnabled !== true &&
-          (revalidatedPage.usedDynamicApi || cacheControl.revalidate === 0)
+          appPageRenderTurnedDynamic({
+            revalidate: cacheControl.revalidate,
+            usedDynamicApi: revalidatedPage.usedDynamicApi,
+          })
         ) {
-          throw new Error(
-            `Page changed from static to dynamic at runtime ${options.cleanPathname}` +
-              "\nsee more here https://nextjs.org/docs/messages/app-static-to-dynamic-error",
-          );
+          throw createAppPageStaticToDynamicError(options.cleanPathname);
+        }
+        // And, as in `next build`, one whose render reported an error throws it.
+        // Ported from Next.js: packages/next/src/server/app-render/app-render.tsx
+        // (renderToHTMLOrFlightImpl's digestErrorsMap and ssrErrors checks)
+        // A render that turned dynamic, as a PPR regeneration's may, is excused
+        // whichever boundary failed, as vinext's build check excuses it.
+        if (revalidatedPage.reportedError && !revalidatedPage.usedDynamicApi) {
+          throw revalidatedPage.reportedError.error;
         }
         // An RSC request whose shell's special error has no document of its
         // own stores its RSC entry alone.
@@ -722,20 +884,13 @@ export async function readAppPageCacheResponse(
           }
         };
         const status = revalidatedPage.status ?? 200;
-        const storedRsc = await store(
-          rscKey,
-          buildAppPageCacheValue(
-            "",
-            revalidatedPage.rscData,
-            status,
-            revalidatedPage.rscRenderObservation,
-            revalidatedPage.headers,
-          ),
-        );
-        // A failed RSC write leaves the previous page untouched, so the HTML
-        // key isn't written either.
-        if (!storedRsc) return;
-
+        // Next.js writes a page's document and RSC payload as one entry, so
+        // both parts of a regeneration become readable at once
+        // (server/response-cache/index.ts and build/templates/app-page.ts,
+        // v16.4.6). Two entries here, so the document is written first: once
+        // the fresh payload is read, its fresh document is too. Written after
+        // the payload's segment collection, a request that followed the
+        // payload's update still read the stale document.
         if (documentKey !== null) {
           const storedHtml = await store(
             documentKey,
@@ -749,10 +904,32 @@ export async function readAppPageCacheResponse(
                 : revalidatedPage.headers,
             ),
           );
-          // A failed HTML write leaves this regeneration's RSC beside the
-          // stale HTML, which regenerates on its next request.
+          // A failed HTML write leaves the previous page untouched, so the
+          // RSC key isn't written either.
           if (!storedHtml) return;
         }
+
+        const rscValue = buildAppPageCacheValue(
+          "",
+          revalidatedPage.rscData,
+          status,
+          revalidatedPage.rscRenderObservation,
+          revalidatedPage.headers,
+        );
+        // Next.js splits a revalidated page's payload into its segments as it
+        // stores it; only the route's own default render has those segments.
+        const storedRsc = await store(
+          rscKey,
+          status === 200 &&
+            !options.interceptionContext &&
+            (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) ===
+              APP_RSC_RENDER_MODE_NAVIGATION
+            ? await withCollectedSegmentData(rscValue, options.collectSegmentData)
+            : rscValue,
+        );
+        // A failed RSC write leaves this regeneration's document beside the
+        // stale payload, which regenerates on its next request.
+        if (!storedRsc) return;
         options.isrDebug?.("regen complete", options.cleanPathname);
       };
       // As in Next.js, a failed render keeps the previous entry, re-stored
@@ -764,14 +941,32 @@ export async function readAppPageCacheResponse(
         } catch (error) {
           // Keep the previous entry under this key only: an RSC-triggered
           // regeneration must not write its payload under the HTML key.
-          await keepPreviousEntry(isrKey, cached);
+          await keepPreviousAppPageEntry(options, isrKey, cached);
           throw error;
         }
       });
 
+      if (options.isDynamicRscRequest === true) {
+        // Like Next.js (cloudflare/vinext#4517, vercel/next.js#100854), a
+        // navigation or runtime prefetch under PPR reuses a stored payload only
+        // while it's fresh: a stale one renders dynamically while the
+        // regeneration scheduled above runs in the background. A document
+        // request still gets the stale page.
+        // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/templates/app-page-runtime.ts
+        recordAppPageCacheOutcome(options.recordCacheOutcome, {
+          artifact,
+          cacheKey: isrKey,
+          outcome: "miss",
+          reason: "stale-dynamic-rsc",
+        });
+        options.isrDebug?.("MISS (stale entry, dynamic RSC request)", options.cleanPathname);
+        return null;
+      }
+
       const staleResponse = buildAppPageCachedResponse(cachedValue, {
         cacheState: "STALE",
         cacheControl: cached.value.cacheControl,
+        conditionalRequest: options.conditionalRequest,
         expireSeconds: options.expireSeconds,
         isEdgeRuntime: options.isEdgeRuntime,
         isRoutePPREnabled: options.isRoutePPREnabled,
@@ -831,44 +1026,60 @@ export async function readAppPageCacheResponse(
   return null;
 }
 
-export async function readAppPageFallbackShellCacheResponse(
-  options: ReadAppPageFallbackShellCacheResponseOptions,
-): Promise<Response | null> {
-  const isrKey = options.isrFallbackShellHtmlKey(options.fallbackPathname);
-
-  try {
-    const cached = await options.isrGet(isrKey);
-    const cachedValue = getCachedAppPageValue(cached);
-    if (!cachedValue) {
-      options.isrDebug?.("MISS (fallback shell)", options.fallbackPathname);
-      return null;
-    }
-    if (isAppPprDynamicFallbackShellHtml(cachedValue.html)) {
-      options.isrDebug?.("MISS (dynamic fallback shell requires resume)", options.fallbackPathname);
-      return null;
-    }
-
-    return await serveAppPageCachedHtml(
-      {
-        cached,
-        cachedValue,
-        clearRequestContext: options.clearRequestContext,
-        emptyDebugMessage: "MISS (empty fallback shell)",
-        expireSeconds: options.expireSeconds,
-        isEdgeRuntime: options.isEdgeRuntime,
-        isrDebug: options.isrDebug,
-        middlewareHeaders: options.middlewareHeaders,
-        middlewareStatus: options.middlewareStatus,
-        pathname: options.fallbackPathname,
-        revalidateSeconds: options.revalidateSeconds,
-        scheduleRegeneration() {},
-        stateDebugLabel: "fallback shell",
-      },
-      (value) => ({ ...value, html: options.rewriteHtml(value.html) }),
-    );
-  } catch (isrReadError) {
-    options.isrDebug?.("MISS (fallback shell read error)", options.fallbackPathname);
-    console.error("[vinext] ISR fallback shell cache read error:", isrReadError);
+/**
+ * Serve or resume a fallback shell the caller read or rendered. A missing or
+ * expired shell is rendered before this, so `cached` can be served. A shell
+ * whose document is a prelude returns what its request resumes from.
+ */
+export async function serveAppPageFallbackShellCacheEntry(
+  options: ServeAppPageFallbackShellCacheEntryOptions,
+): Promise<Response | AppPagePprShellResume | null> {
+  const { cached } = options;
+  const cachedValue = getCachedAppPageValue(cached);
+  if (!cachedValue) {
+    options.isrDebug?.("MISS (fallback shell)", options.fallbackPathname);
     return null;
   }
+  if (isAppPprDynamicFallbackShellHtml(cachedValue.html)) {
+    // Like any App Page read, a hard-expired shell is a miss, so its old values
+    // are never replayed.
+    if (cached.isExpired) {
+      options.isrDebug?.("MISS (expired dynamic fallback shell)", options.fallbackPathname);
+      return null;
+    }
+    if (cached.isStale) options.scheduleRegeneration();
+    const { isResumed, resume } = options.resumeDynamicShell(
+      cachedValue,
+      hasAppPprFallbackShellPrelude(cachedValue.html),
+    );
+    options.isrDebug?.(
+      resume
+        ? "RESUME (dynamic fallback shell prelude)"
+        : isResumed
+          ? "RESUME (dynamic fallback shell)"
+          : "MISS (dynamic fallback shell without resume data cache)",
+      options.fallbackPathname,
+    );
+    return resume;
+  }
+
+  return await serveAppPageCachedHtml(
+    {
+      cached,
+      cachedValue,
+      clearRequestContext: options.clearRequestContext,
+      conditionalRequest: options.conditionalRequest,
+      emptyDebugMessage: "MISS (empty fallback shell)",
+      expireSeconds: options.expireSeconds,
+      isEdgeRuntime: options.isEdgeRuntime,
+      isrDebug: options.isrDebug,
+      middlewareHeaders: options.middlewareHeaders,
+      middlewareStatus: options.middlewareStatus,
+      pathname: options.fallbackPathname,
+      revalidateSeconds: options.revalidateSeconds,
+      scheduleRegeneration: options.scheduleRegeneration,
+      stateDebugLabel: "fallback shell",
+    },
+    (value) => ({ ...value, html: options.rewriteHtml(value.html) }),
+  );
 }

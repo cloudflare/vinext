@@ -61,15 +61,23 @@ export type VinextResponseStageDispatchOptions = {
   renderWholeDocument?: boolean;
   /**
    * Regenerate an entry the adapter already stores for this build. Set only
-   * from a platform-invoked regeneration callback or a platform cache's
-   * conditional revalidation of a stored entry, never from anything a client
-   * can send: core then treats the path as admitted and skips
+   * from a platform-invoked regeneration callback, never from anything a
+   * client can send: core then treats the path as admitted and skips
    * request-time admission work such as a Pages `getStaticPaths()` call, as
    * Next.js regenerates a generated path without consulting it. It is not a
    * cache selector: a transport must not partition its lookup or stored entry
    * by it.
    */
   regeneratesStoredEntry?: boolean;
+  /**
+   * Recompute a data cache entry, such as an `unstable_cache` call or a cached
+   * `fetch`, by rendering the request that stored it. An App page then renders
+   * the part a stored shell holds, which resuming the shell skips: a page
+   * renders whole and produces no shell, and a static-shell prefetch renders
+   * its shell instead of serving the stored one. Set only from a
+   * platform-invoked regeneration callback. It is not a cache selector.
+   */
+  regeneratesDataEntry?: boolean;
   /**
    * Shared cache identity of an App Router GET/HEAD dispatch, or of a Pages
    * page the build found static (getStaticProps or none), supplied only to
@@ -127,6 +135,27 @@ export type VinextResponseStageDispatchOptions = {
      * Next.js, never from the identity's synthetic origin.
      */
     regenerateFromDispatch?: true;
+  };
+  /**
+   * Set on the bypassed dispatch of an authorized Pages on-demand
+   * revalidation (`res.revalidate()`) of a page whose cookie-less GET the
+   * request stage dispatches as shared: that GET's identity (its
+   * `cacheIdentity`, or the GET itself on this host when the page doesn't
+   * share one entry across hosts), and the props the revalidation renders
+   * with are that GET's. A
+   * transport that stores pages may store the regenerated response under it,
+   * as Next.js stores the entry its revalidation renders and serves it from
+   * then on (server/api-utils/node/api-resolver.ts:247, v16.4.6), so the page
+   * renders once. The response is the GET's representation (a revalidation is
+   * a HEAD, whose body the request stage drops after the dispatch). It is not
+   * a cache selector: the dispatch itself is still bypassed. With
+   * `unstable_onlyGenerated`, the transport also answers whether the page was
+   * generated from what it holds under this identity
+   * (route-modules/pages/pages-handler.ts:553, v16.4.6).
+   */
+  revalidatedCacheIdentity?: {
+    props: unknown;
+    request: Request;
   };
 };
 
@@ -238,6 +267,11 @@ export type VinextResponseStageHandler<Env = unknown, Context = unknown> = (
 
 export type VinextRequestStageModule<Env = unknown, Context = unknown> = {
   handleRequestStage: VinextRequestStageHandler<Env, Context>;
+  /**
+   * The build's prerender secret, null when the build has none. An adapter
+   * authenticates requests to its own framework endpoints with it.
+   */
+  requestStagePrerenderSecret?: string | null;
 };
 
 export type VinextResponseStageModule<Env = unknown, Context = unknown> = {

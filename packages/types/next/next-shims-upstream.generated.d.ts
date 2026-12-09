@@ -43,6 +43,10 @@ declare module "next/app" {
   export { default } from "@vinext/types/next/upstream/app";
 }
 
+declare module "next/client" {
+  export * from "@vinext/types/next/vinext/client";
+}
+
 declare module "next/document" {
   export * from "@vinext/types/next/upstream/document";
   export { default } from "@vinext/types/next/upstream/document";

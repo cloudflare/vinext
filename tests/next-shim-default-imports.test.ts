@@ -14,7 +14,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml } from "./helpers.js";
+import { closeProdServer, createIsolatedFixture, fetchHtml } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/next-shim-default-imports");
 
@@ -56,8 +56,8 @@ describe("default imports of next/* shims (production)", () => {
     baseUrl = `http://127.0.0.1:${address.port}`;
   }, 120_000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 

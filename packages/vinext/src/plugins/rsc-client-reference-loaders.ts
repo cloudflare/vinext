@@ -271,6 +271,7 @@ function generateRouteClientReferencesExport(
     files,
     routes: Object.fromEntries(plan.preloads.routes),
     rendered: Object.fromEntries(plan.preloads.rendered),
+    renderedElements: Object.fromEntries(plan.preloads.renderedElements),
     staticFiles: plan.preloads.staticFiles.map(toIndices),
     routeless: plan.preloads.routeless,
     async: asyncPlaceholder,
@@ -451,7 +452,17 @@ export function createRscClientReferenceLoadersPlugin(
         // keys of the references each registers.
         const moduleKeys = new Map<string, string[]>();
         const grouped = new Set<RscClientReferenceMeta>();
-        const referenceIds = new Set(metaEntries.map(([referenceId]) => referenceId));
+        // Only references a render can name join a group. A "use client"
+        // module a server component imports without rendering any export,
+        // such as one imported for its side effects, never has a Flight row,
+        // so, as with Turbopack, it never runs in the browser. In a group it
+        // would run whenever another member renders, its side effects
+        // included (test/e2e/app-dir/client-reference-side-effects).
+        const referenceIds = new Set(
+          metaEntries
+            .filter(([, meta]) => meta.renderedExports.length > 0)
+            .map(([referenceId]) => referenceId),
+        );
         const referenceKeys = new Map(
           metaEntries.map(([referenceId, meta]) => [referenceId, meta.referenceKey]),
         );

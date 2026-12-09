@@ -165,17 +165,26 @@ export function dataUrlCssPlugin(): Plugin {
       },
     },
 
-    resolveId(id) {
-      // Claim the synthetic ids so Vite's resolver doesn't try (and fail)
-      // to find them on disk. Returning the id as-is lets `load` see it.
-      if (id.startsWith(VIRTUAL_PREFIX)) return id;
-      return null;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^\0vinext-data-css\// },
+      handler(id) {
+        // Claim the synthetic ids so Vite's resolver doesn't try (and fail)
+        // to find them on disk. Returning the id as-is lets `load` see it.
+        if (id.startsWith(VIRTUAL_PREFIX)) return id;
+        return null;
+      },
     },
 
-    load(id) {
-      const entry = entries.get(id);
-      if (!entry) return null;
-      return entry.css;
+    load: {
+      // The synthetic ids all start with VIRTUAL_PREFIX. Without a native
+      // filter every module load of the build calls into JS.
+      filter: { id: /^\0vinext-data-css\// },
+      handler(id) {
+        const entry = entries.get(id);
+        if (!entry) return null;
+        return entry.css;
+      },
     },
   };
 }

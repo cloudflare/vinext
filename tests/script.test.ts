@@ -7,13 +7,23 @@
  * client-side loading strategies require a browser environment.
  */
 import { runInNewContext } from "node:vm";
-import { afterEach, describe, it, expect } from "vite-plus/test";
+import { afterEach, describe, it, expect, vi } from "vite-plus/test";
 import React from "react";
 import ReactDOMServer from "react-dom/server";
 import Script, {
   handleClientScriptLoad,
+  initScriptLoader,
   type ScriptProps,
 } from "../packages/vinext/src/shims/script.js";
+import { loadedScripts } from "../packages/vinext/src/shims/script-loader.js";
+import {
+  createPagesScriptLoaderCollector,
+  type PagesBeforeInteractiveScript,
+} from "../packages/vinext/src/shims/pages-script-loader.js";
+import {
+  renderLatePagesBeforeInteractiveScripts,
+  renderPagesBeforeInteractiveScripts,
+} from "../packages/vinext/src/server/pages-script-loader.js";
 import { ScriptNonceProvider } from "../packages/vinext/src/shims/script-nonce-context.js";
 import {
   BeforeInteractiveContext,
@@ -48,6 +58,25 @@ afterEach(() => {
 // ─── SSR rendering ──────────────────────────────────────────────────────
 
 describe("Script SSR rendering", () => {
+  // Ported from Next.js: test/e2e/script-loader/script-loader.test.ts
+  // ("priority beforeInteractive"). The in-place fallback (a render outside
+  // the App and Pages collectors) marks the tag like the hoisted ones.
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/script-loader/script-loader.test.ts
+  it("marks an in-place beforeInteractive script with data-nscript, after the author's props", () => {
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Script, {
+        id: "in-place",
+        src: "/in-place.js",
+        strategy: "beforeInteractive",
+        "data-nscript": "author",
+      } as ScriptProps),
+    );
+
+    const tag = /<script\b[^>]*\bid="in-place"[^>]*>/.exec(html)?.[0];
+    expect(tag).toContain('data-nscript="beforeInteractive"');
+    expect(html).not.toContain('data-nscript="author"');
+  });
+
   it("renders <script> tag for beforeInteractive strategy", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Script, {
@@ -221,7 +250,11 @@ describe("Script SSR rendering", () => {
     ReactDOMServer.renderToString(
       React.createElement(
         BeforeInteractiveContext.Provider,
-        { value: (script: BeforeInteractiveInlineScript) => captured.push(script) },
+        {
+          value: (script: BeforeInteractiveInlineScript) => {
+            captured.push(script);
+          },
+        },
         React.createElement(Script, {
           id: "example-script",
           strategy: "beforeInteractive",
@@ -415,29 +448,61 @@ describe("Script nonce resolution", () => {
     ).not.toThrow();
   });
 
+  // A `beforeInteractive` Script no longer renders a tag in the browser: the
+  // server emitted it (App Router pre-head splice, Pages `_document` head),
+  // so the Pages hydration render and the App Router client both render
+  // nothing, as in Next.js. The DOM nonce fallback therefore only feeds the
+  // client's imperative loader, which is where these cases exercise it.
+  function installNonceDocument(nonceElement: unknown): Array<Record<string, string>> {
+    const appended: Array<Record<string, string>> = [];
+    setGlobalValue("document", {
+      querySelector(selector: string) {
+        return selector === "[nonce]" ? nonceElement : null;
+      },
+      createElement(tagName: string) {
+        expect(tagName).toBe("script");
+        const attrs: Record<string, string> = {};
+        return {
+          attrs,
+          getAttribute(name: string) {
+            return attrs[name] ?? null;
+          },
+          setAttribute(name: string, value: string) {
+            attrs[name] = value;
+          },
+          addEventListener() {},
+        };
+      },
+      body: {
+        appendChild(element: { attrs: Record<string, string> }) {
+          appended.push(element.attrs);
+        },
+      },
+    });
+    return appended;
+  }
+
   it("picks up the nonce attribute when HTMLElement is unavailable but the [nonce] element is present", () => {
     // Same runtime shape as above, plus a Script with no explicit/contextual
     // nonce: the DOM fallback must still find the nonce via `getAttribute`.
     setGlobalValue("window", {});
-    setGlobalValue("document", {
-      querySelector: () => ({ getAttribute: () => "attr-nonce" }),
-    });
     setGlobalValue("HTMLElement", undefined);
+    const appended = installNonceDocument({ getAttribute: () => "attr-nonce" });
 
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Script, {
-        src: "/x.js",
-        strategy: "beforeInteractive",
-      } as ScriptProps),
-    );
+    handleClientScriptLoad({ src: "/nonce-attr-fallback.js" });
 
-    expect(html).toContain('nonce="attr-nonce"');
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.nonce).toBe("attr-nonce");
   });
 
   it("prefers the contextual nonce over a DOM nonce and does not query the document", () => {
     // DOM auto-detection is a browser-only convenience. When the server has
     // already provided a contextual nonce we should never reach into the DOM,
     // and the contextual value must win regardless of what `[nonce]` returns.
+    // The server render runs in a runtime that polyfills `document` (the
+    // shape from the upstream bug report); the Pages collector is where the
+    // beforeInteractive script now lands, and it carries the resolved nonce
+    // to `_document`'s <Head>.
     let querySelectorCalls = 0;
     class MockHTMLElement {
       nonce = "wrong-nonce";
@@ -446,7 +511,7 @@ describe("Script nonce resolution", () => {
       }
     }
     setGlobalValue("HTMLElement", MockHTMLElement);
-    setGlobalValue("window", {});
+    setGlobalValue("window", undefined);
     setGlobalValue("document", {
       querySelector(_selector: string) {
         querySelectorCalls += 1;
@@ -454,7 +519,30 @@ describe("Script nonce resolution", () => {
       },
     });
 
+    const collector = createPagesScriptLoaderCollector();
     const html = ReactDOMServer.renderToString(
+      collector.wrap(
+        React.createElement(
+          ScriptNonceProvider,
+          { nonce: "context-nonce" },
+          React.createElement(Script, {
+            src: "/x.js",
+            strategy: "beforeInteractive",
+          } as ScriptProps),
+        ),
+      ),
+    );
+
+    expect(html).toBe("");
+    const [registered] = collector.takeHeadScripts();
+    expect(registered?.nonce).toBe("context-nonce");
+    expect(querySelectorCalls).toBe(0);
+
+    // The browser render of the same tree resolves the nonce too (it feeds
+    // the post-hydration loader), and the context still short-circuits the
+    // DOM lookup.
+    setGlobalValue("window", {});
+    ReactDOMServer.renderToString(
       React.createElement(
         ScriptNonceProvider,
         { nonce: "context-nonce" },
@@ -464,9 +552,6 @@ describe("Script nonce resolution", () => {
         } as ScriptProps),
       ),
     );
-
-    expect(html).toContain('nonce="context-nonce"');
-    expect(html).not.toContain("wrong-nonce");
     expect(querySelectorCalls).toBe(0);
   });
 
@@ -482,20 +567,12 @@ describe("Script nonce resolution", () => {
     }
     setGlobalValue("HTMLElement", MockHTMLElement);
     setGlobalValue("window", {});
-    setGlobalValue("document", {
-      querySelector(_selector: string) {
-        return new MockHTMLElement();
-      },
-    });
+    const appended = installNonceDocument(new MockHTMLElement());
 
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Script, {
-        src: "/x.js",
-        strategy: "beforeInteractive",
-      } as ScriptProps),
-    );
+    handleClientScriptLoad({ src: "/nonce-dom-property.js" });
 
-    expect(html).toContain('nonce="dom-nonce"');
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.nonce).toBe("dom-nonce");
   });
 
   it("emits no nonce in pure Node SSR when no explicit or contextual nonce is provided", () => {
@@ -522,21 +599,12 @@ describe("Script nonce resolution", () => {
     class MockHTMLElement {}
     setGlobalValue("HTMLElement", MockHTMLElement);
     setGlobalValue("window", {});
-    setGlobalValue("document", {
-      querySelector(_selector: string) {
-        return null;
-      },
-    });
+    const appended = installNonceDocument(null);
 
-    const html = ReactDOMServer.renderToString(
-      React.createElement(Script, {
-        src: "/x.js",
-        strategy: "beforeInteractive",
-      } as ScriptProps),
-    );
+    handleClientScriptLoad({ src: "/nonce-missing.js" });
 
-    expect(html).toContain('src="/x.js"');
-    expect(html).not.toContain("nonce=");
+    expect(appended).toHaveLength(1);
+    expect(appended[0]).not.toHaveProperty("nonce");
   });
 });
 
@@ -687,7 +755,11 @@ describe("Script beforeInteractive registry (#2016)", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(
         BeforeInteractiveContext.Provider,
-        { value: (s: BeforeInteractiveInlineScript) => captured.push(s) },
+        {
+          value: (s: BeforeInteractiveInlineScript) => {
+            captured.push(s);
+          },
+        },
         React.createElement(Script, {
           src: "/analytics.js",
           id: "analytics",
@@ -709,7 +781,11 @@ describe("Script beforeInteractive registry (#2016)", () => {
     ReactDOMServer.renderToString(
       React.createElement(
         BeforeInteractiveContext.Provider,
-        { value: (s: BeforeInteractiveInlineScript) => captured.push(s) },
+        {
+          value: (s: BeforeInteractiveInlineScript) => {
+            captured.push(s);
+          },
+        },
         React.createElement(Script, {
           src: "/cdn.js",
           strategy: "beforeInteractive",
@@ -745,6 +821,133 @@ describe("Script beforeInteractive registry (#2016)", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Script, {
         src: "/dedupe.js",
+        strategy: "beforeInteractive",
+      } as ScriptProps),
+    );
+
+    expect(html).toBe("");
+  });
+});
+
+// ─── App Router late beforeInteractive records (cloudflare/vinext#2566) ───
+//
+// A beforeInteractive Script that first renders after the shell's head was
+// sent (inside a Suspense boundary that resolves later) can't be hoisted. The
+// SSR registrar answers "app-runtime" and the Script renders Next.js's queue
+// record in place (packages/next/src/client/script.tsx, `appDir` branch); the
+// hydrating client renders the same element, and the App Router bootstrap
+// loads it (tests/app-before-interactive-runtime.test.ts).
+
+function renderLateRecordOnServer(props: ScriptProps, nonce?: string): string {
+  const element = React.createElement(
+    BeforeInteractiveContext.Provider,
+    { value: () => "app-runtime" as const },
+    React.createElement(Script, props),
+  );
+  return ReactDOMServer.renderToString(
+    nonce ? React.createElement(ScriptNonceProvider, { nonce }, element) : element,
+  );
+}
+
+const LATE_RECORD_RE =
+  /<script\b[^>]*data-vinext-before-interactive-runtime="([^"]*)"[^>]*>\(self\.__next_s=self\.__next_s\|\|\[\]\)\.push\(([^<]*)\)<\/script>/;
+
+function readLateRecord(html: string): {
+  tag: string;
+  key: string;
+  record: [string | 0, Record<string, unknown>];
+} {
+  const match = LATE_RECORD_RE.exec(html);
+  if (!match) throw new Error(`no late beforeInteractive record in: ${html}`);
+  return { tag: match[0], key: match[1] ?? "", record: JSON.parse(match[2] ?? "") };
+}
+
+function installAppRouterClient(hasRecord: (scriptKey: string) => boolean): void {
+  setGlobalValue("window", {
+    [NAVIGATION_RUNTIME_KEY]: {
+      bootstrap: { routeManifest: null, rsc: undefined },
+      functions: {},
+    },
+    __VINEXT_APP_SCRIPT__: (scriptKey: string) => hasRecord(scriptKey),
+  });
+  setGlobalValue("document", { querySelector: () => null });
+}
+
+describe("Script late App Router beforeInteractive records (#2566)", () => {
+  it("renders a src script registered after the head was sent as a queue record", () => {
+    const html = renderLateRecordOnServer(
+      {
+        id: "late",
+        src: "/late.js",
+        strategy: "beforeInteractive",
+        async: false,
+        "data-version": 2,
+      } as ScriptProps,
+      "request-nonce",
+    );
+
+    const { key, record } = readLateRecord(html);
+    expect(key).toBe("id:late");
+    expect(record).toEqual([
+      "/late.js",
+      {
+        id: "late",
+        async: false,
+        "data-version": 2,
+        nonce: "request-nonce",
+        "data-nscript": "beforeInteractive",
+      },
+    ]);
+    expect(html).toMatch(
+      /<script\b[^>]*\bnonce="request-nonce"[^>]*data-vinext-before-interactive/,
+    );
+    // Only the record renders: no parser-run `<script src>` tag in the body.
+    expect(html).not.toMatch(/<script\b[^>]*\bsrc=/);
+  });
+
+  it("carries an inline body in the record, HTML-escaped, keyed by its content", () => {
+    const body = 'window.late = "</script><img src=x>";';
+    const html = renderLateRecordOnServer({
+      strategy: "beforeInteractive",
+      dangerouslySetInnerHTML: { __html: body },
+    } as ScriptProps);
+
+    expect(html).not.toContain("</script><img");
+    const { key, record } = readLateRecord(html);
+    expect(key).toMatch(/^inline:[0-9a-f]{16}$/);
+    expect(record[0]).toBe(0);
+    expect(record[1].children).toBe(body);
+  });
+
+  it("hydrates a server-rendered record as the same element", () => {
+    const props = {
+      id: "late-hydrated",
+      src: "/late-hydrated.js",
+      strategy: "beforeInteractive",
+    } as ScriptProps;
+    const serverHtml = renderLateRecordOnServer(props);
+
+    const asked: string[] = [];
+    installAppRouterClient((scriptKey) => {
+      asked.push(scriptKey);
+      return scriptKey === "id:late-hydrated";
+    });
+    const clientHtml = ReactDOMServer.renderToString(React.createElement(Script, props));
+
+    expect(asked).toEqual(["id:late-hydrated"]);
+    // The server also hints a preload, which React hoists out of the tree; the
+    // hydrated element itself must be identical.
+    expect(readLateRecord(clientHtml).tag).toBe(readLateRecord(serverHtml).tag);
+    expect(clientHtml).not.toContain("<link");
+  });
+
+  it("renders nothing on the client for a script the server hoisted into <head>", () => {
+    installAppRouterClient(() => false);
+
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Script, {
+        id: "hoisted",
+        src: "/hoisted.js",
         strategy: "beforeInteractive",
       } as ScriptProps),
     );
@@ -815,7 +1018,11 @@ describe("renderBeforeInteractiveInlineScripts (#2016)", () => {
     ReactDOMServer.renderToString(
       React.createElement(
         BeforeInteractiveContext.Provider,
-        { value: (script: BeforeInteractiveInlineScript) => captured.push(script) },
+        {
+          value: (script: BeforeInteractiveInlineScript) => {
+            captured.push(script);
+          },
+        },
         React.createElement(Script, {
           strategy: "beforeInteractive",
           onload: "globalThis.__onloadExecuted = true",
@@ -934,5 +1141,318 @@ describe("renderBeforeInteractiveInlineScripts (#2016)", () => {
       { id: "second", src: "/second.js", attributes: { class: "second-script" } },
     ]);
     expect(html).toBe(first + second);
+  });
+});
+
+// ─── Pages Router script loader ─────────────────────────────────────────
+//
+// Ported from Next.js packages/next/src/client/script.tsx (loadScript,
+// handleClientScriptLoad, initScriptLoader / addBeforeInteractiveToCache, the
+// Pages `getIsSsr()` branch) and test/e2e/script-loader, which checks the
+// `data-nscript` marker on every loader-inserted script.
+
+type MockScriptElement = {
+  attrs: Record<string, string>;
+  src?: string;
+  id?: string;
+  setAttribute(name: string, value: string): void;
+  getAttribute(name: string): string | null;
+  addEventListener(): void;
+};
+
+function installMockDom(
+  options: {
+    readyState?: DocumentReadyState;
+    serverRendered?: Array<{ id: string; src: string | null }>;
+  } = {},
+) {
+  const appended: MockScriptElement[] = [];
+  const loadListeners: Array<() => void> = [];
+  setGlobalValue("HTMLElement", class MockHTMLElement {});
+  setGlobalValue("window", {
+    addEventListener(type: string, listener: () => void) {
+      if (type === "load") loadListeners.push(listener);
+    },
+  });
+  setGlobalValue("document", {
+    readyState: options.readyState ?? "complete",
+    querySelector: () => null,
+    querySelectorAll(selector: string) {
+      if (selector !== '[data-nscript="beforeInteractive"]') return [];
+      return (options.serverRendered ?? []).map((script) => ({
+        id: script.id,
+        getAttribute: (name: string) => (name === "src" ? script.src : null),
+      }));
+    },
+    createElement(tagName: string) {
+      expect(tagName).toBe("script");
+      const element: MockScriptElement = {
+        attrs: {},
+        setAttribute(name, value) {
+          this.attrs[name] = value;
+        },
+        getAttribute(name) {
+          return this.attrs[name] ?? null;
+        },
+        addEventListener() {},
+      };
+      return element;
+    },
+    head: { appendChild() {} },
+    body: {
+      appendChild(element: MockScriptElement) {
+        appended.push(element);
+      },
+    },
+  });
+  return { appended, loadListeners };
+}
+
+describe("Pages Router script loader", () => {
+  it("marks loader-inserted scripts with their strategy in data-nscript", () => {
+    const { appended } = installMockDom();
+
+    handleClientScriptLoad({ src: "/nscript-default.js" });
+    handleClientScriptLoad({ src: "/nscript-worker.js", strategy: "worker" });
+
+    expect(appended.map((script) => script.attrs["data-nscript"])).toEqual([
+      "afterInteractive",
+      "worker",
+    ]);
+  });
+
+  it("defers an imperative lazyOnload script until the page has loaded", async () => {
+    const { appended, loadListeners } = installMockDom({ readyState: "loading" });
+
+    handleClientScriptLoad({ src: "/lazy-imperative.js", strategy: "lazyOnload" });
+    expect(appended).toHaveLength(0);
+    expect(loadListeners).toHaveLength(1);
+
+    loadListeners[0]!();
+    // No requestIdleCallback in Node: the loader falls back to a timeout.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.attrs["data-nscript"]).toBe("lazyOnload");
+  });
+
+  it("loads the _document scriptLoader items and caches server-rendered beforeInteractive scripts", () => {
+    const { appended } = installMockDom({
+      serverRendered: [
+        { id: "", src: "/server-before.js" },
+        { id: "server-before-id", src: null },
+      ],
+    });
+
+    initScriptLoader([{ id: "document-item", src: "/document-item.js" }]);
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.attrs["data-nscript"]).toBe("afterInteractive");
+
+    // A <Script> for a script the server already emitted never inserts it again.
+    handleClientScriptLoad({ src: "/server-before.js", strategy: "beforeInteractive" });
+    handleClientScriptLoad({ id: "server-before-id", src: "/other.js" });
+    expect(appended).toHaveLength(1);
+  });
+
+  it("renders nothing for a Pages beforeInteractive script on the client and caches it while hydrating", () => {
+    installMockDom();
+
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Script, {
+        id: "pages-hydrating-before",
+        src: "/pages-hydrating-before.js",
+        strategy: "beforeInteractive",
+      }),
+    );
+
+    expect(html).toBe("");
+    expect(loadedScripts.has("pages-hydrating-before")).toBe(true);
+  });
+
+  it("does not cache a Pages beforeInteractive script first rendered after hydration", () => {
+    installMockDom();
+    Reflect.set(globalThis.window, "__NEXT_HYDRATED", true);
+
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Script, {
+        id: "pages-navigation-before",
+        src: "/pages-navigation-before.js",
+        strategy: "beforeInteractive",
+      }),
+    );
+
+    expect(html).toBe("");
+    // Its effect loads it, as Next.js's loadScript does after hydration.
+    expect(loadedScripts.has("pages-navigation-before")).toBe(false);
+  });
+
+  it("registers page beforeInteractive scripts with the Pages collector instead of rendering them", () => {
+    const collector = createPagesScriptLoaderCollector();
+
+    const html = ReactDOMServer.renderToString(
+      collector.wrap(
+        React.createElement(
+          "main",
+          null,
+          React.createElement(Script, {
+            id: "collected-src",
+            src: "/collected.js",
+            strategy: "beforeInteractive",
+            defer: false,
+            crossOrigin: "anonymous",
+          }),
+          React.createElement(
+            Script,
+            { id: "collected-inline", strategy: "beforeInteractive" },
+            "window.collected = 1",
+          ),
+          // The same script twice (a retried Suspense render) registers once.
+          React.createElement(Script, {
+            id: "collected-src",
+            src: "/collected.js",
+            strategy: "beforeInteractive",
+          }),
+          React.createElement(Script, { id: "page-after", src: "/page-after.js" }),
+        ),
+      ),
+    );
+
+    expect(html).not.toContain("<script");
+    expect(collector.takeHeadScripts()).toEqual([
+      {
+        id: "collected-src",
+        src: "/collected.js",
+        content: undefined,
+        nonce: undefined,
+        attributes: { crossorigin: "anonymous" },
+        defer: false,
+      },
+      {
+        id: "collected-inline",
+        src: undefined,
+        content: "window.collected = 1",
+        nonce: undefined,
+        attributes: {},
+        defer: undefined,
+      },
+    ]);
+    // Page afterInteractive scripts load from their effect, not __NEXT_DATA__.
+    expect(collector.getDocumentScripts()).toEqual([]);
+  });
+
+  it("serializes _document client scripts to their JSON-safe props", () => {
+    const collector = createPagesScriptLoaderCollector();
+
+    const html = ReactDOMServer.renderToString(
+      collector.wrapDocument(
+        React.createElement(
+          "body",
+          null,
+          React.createElement(
+            Script,
+            { id: "document-inline", onReady: () => {} },
+            "window.documentInline = 1",
+          ),
+          React.createElement(Script, {
+            src: "/document-worker.js",
+            strategy: "worker",
+            async: true,
+          }),
+        ),
+      ),
+    );
+
+    expect(html).toBe("<body></body>");
+    expect(collector.getDocumentScripts()).toEqual([
+      {
+        id: "document-inline",
+        children: "window.documentInline = 1",
+        strategy: "afterInteractive",
+      },
+      { src: "/document-worker.js", strategy: "worker", async: true },
+    ]);
+  });
+
+  it("keeps a settled remote load so a same-src script under another id is not inserted again", async () => {
+    const listeners: Record<string, (event: Event) => void> = {};
+    const { appended } = installMockDom();
+    const createElement = globalThis.document.createElement.bind(globalThis.document);
+    Reflect.set(globalThis.document, "createElement", (tagName: string) => {
+      const element = createElement(tagName) as unknown as MockScriptElement;
+      element.addEventListener = ((type: string, listener: (event: Event) => void) => {
+        listeners[type] = listener;
+      }) as MockScriptElement["addEventListener"];
+      return element;
+    });
+    const onLoad = vi.fn();
+
+    handleClientScriptLoad({ id: "cache-first", src: "/script-cache.js" });
+    listeners.load!(new Event("load"));
+    handleClientScriptLoad({ id: "cache-second", src: "/script-cache.js", onLoad });
+    await Promise.resolve();
+
+    expect(appended).toHaveLength(1);
+    expect(onLoad).toHaveBeenCalledTimes(1);
+    expect(loadedScripts.has("cache-second")).toBe(true);
+  });
+
+  it("renders collected scripts like Next.js's Document Head", () => {
+    const scripts: PagesBeforeInteractiveScript[] = [
+      { id: "inline", content: "a('</script>')", attributes: { onload: "x()" } },
+      { id: "src", src: "/src.js", nonce: "own-nonce" },
+      { src: "/explicit.js", defer: false, attributes: { crossorigin: "use-credentials" } },
+    ];
+
+    expect(
+      renderPagesBeforeInteractiveScripts(scripts, {
+        scriptNonce: "request-nonce",
+        crossOrigin: "anonymous",
+        disableOptimizedLoading: false,
+      }),
+    ).toEqual({
+      head:
+        '<script id="inline" nonce="request-nonce" crossorigin="anonymous" data-nscript="beforeInteractive">a(\'</\\u0073cript>\')</script>' +
+        // The Document's crossOrigin wins (pages/_document.tsx
+        // getPreNextScripts); a src script keeps its own nonce first. Without
+        // disableOptimizedLoading, Next.js's Head preloads none of them
+        // (`disableJsPreload`), so a script's own nonce is the only one
+        // (test/e2e/app-dir/app, "should pass manual `nonce` pages").
+        '<script id="src" src="/src.js" nonce="own-nonce" crossorigin="anonymous" defer data-nscript="beforeInteractive"></script>' +
+        '<script src="/explicit.js" nonce="request-nonce" crossorigin="anonymous" data-nscript="beforeInteractive"></script>',
+      afterNextData: "",
+    });
+    expect(renderLatePagesBeforeInteractiveScripts([scripts[1]!], {})).toBe(
+      '<script id="src" src="/src.js" nonce="own-nonce" data-nscript="beforeInteractive"></script>',
+    );
+  });
+
+  it("preloads src scripts with the Document's nonce only with disableOptimizedLoading", () => {
+    const scripts: PagesBeforeInteractiveScript[] = [{ id: "src", src: "/src.js", nonce: "own" }];
+    expect(
+      renderPagesBeforeInteractiveScripts(scripts, {
+        scriptNonce: "request-nonce",
+        crossOrigin: "anonymous",
+        disableOptimizedLoading: true,
+      }),
+    ).toEqual({
+      head: '<link rel="preload" href="/src.js" as="script" nonce="request-nonce" crossorigin="anonymous" />',
+      afterNextData:
+        '<script id="src" src="/src.js" nonce="own" crossorigin="anonymous" data-nscript="beforeInteractive"></script>',
+    });
+  });
+
+  it("gives an inline beforeInteractive script the Document's nonce, not its own", () => {
+    // pages/_document.tsx getBeforeInteractiveInlineScripts sets
+    // nonce={nonce} after the script's own props.
+    const scripts: PagesBeforeInteractiveScript[] = [
+      { id: "inline", content: "a()", nonce: "own-nonce", attributes: { crossorigin: "x" } },
+    ];
+    expect(
+      renderPagesBeforeInteractiveScripts(scripts, {
+        scriptNonce: "document-nonce",
+        disableOptimizedLoading: false,
+      }).head,
+    ).toBe(
+      '<script id="inline" nonce="document-nonce" data-nscript="beforeInteractive">a()</script>',
+    );
   });
 });

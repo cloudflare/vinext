@@ -1,3 +1,7 @@
+import type {
+  AppPageInterceptBranchChildren,
+  AppPageInterceptLayoutSlot,
+} from "./app-page-route-wiring.js";
 import { buildRouteTrie, trieMatchRaw } from "../routing/route-trie.js";
 import {
   extractRawRoutePatternParams,
@@ -77,6 +81,11 @@ type AppRscInterceptForMatching = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[];
   /** The `default` file of the directory holding the slot, if any. */
   ownerDefault?: unknown;
   __loadOwnerDefault?: (() => Promise<unknown>) | null;
@@ -130,6 +139,10 @@ type AppRscSiblingInterceptForMatching = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
   params: readonly string[];
 };
 
@@ -252,6 +265,11 @@ type AppRscInterceptLookupEntry = {
   interceptErrors?: readonly unknown[];
   interceptErrorTreePositions?: readonly number[];
   __loadInterceptErrors?: readonly (() => Promise<unknown>)[] | null;
+  interceptLayoutPageSlots?: readonly string[];
+  interceptLayoutSlots?: readonly AppPageInterceptLayoutSlot[];
+  interceptLayoutSlotModules?: readonly unknown[];
+  __loadInterceptLayoutSlotModules?: readonly (() => Promise<unknown>)[] | null;
+  interceptBranchChildren?: readonly AppPageInterceptBranchChildren[];
   ownerDefault?: unknown;
   __loadOwnerDefault?: (() => Promise<unknown>) | null;
   __loadState: AppRscInterceptLoadState;
@@ -316,9 +334,18 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
   decodedPathnamePatterns: readonly string[] = [],
 ): {
   hasInterceptionId(interceptionId: string): boolean;
-  matchRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
-  matchRequestRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
-  matchRawRequestRoute(url: string): { route: Route; params: AppRscRouteParams } | null;
+  matchRoute(
+    url: string,
+    excludedRoutes?: ReadonlySet<Route>,
+  ): { route: Route; params: AppRscRouteParams } | null;
+  matchRequestRoute(
+    url: string,
+    excludedRoutes?: ReadonlySet<Route>,
+  ): { route: Route; params: AppRscRouteParams } | null;
+  matchRawRequestRoute(
+    url: string,
+    excludedRoutes?: ReadonlySet<Route>,
+  ): { route: Route; params: AppRscRouteParams } | null;
   findIntercept(
     pathname: string,
     sourcePathname?: string | null,
@@ -343,18 +370,29 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
     }
   }
 
+  // Next.js resumes routing past a route that rejected the path (a
+  // `dynamicParams = false` miss): resolve-routes.ts skips every page it
+  // already invoked (`invokedOutputs`), so the next matching route renders.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  function trieExcluding(excludedRoutes: ReadonlySet<Route> | undefined) {
+    if (excludedRoutes === undefined || excludedRoutes.size === 0) return routeTrie;
+    return buildRouteTrie(routes.filter((route) => !excludedRoutes.has(route)));
+  }
+
   function matchRawRequestParts(
     rawParts: string[],
+    excludedRoutes?: ReadonlySet<Route>,
   ): { route: Route; params: AppRscRouteParams } | null {
-    const result = trieMatchRaw(routeTrie, rawParts);
+    const result = trieMatchRaw(trieExcluding(excludedRoutes), rawParts);
     if (result) normalizeMatchedParamsForRoute(result);
     return result;
   }
 
   function matchRequestParts(
     rawParts: string[],
+    excludedRoutes?: ReadonlySet<Route>,
   ): { route: Route; params: AppRscRouteParams } | null {
-    const result = matchRawRequestParts(rawParts);
+    const result = matchRawRequestParts(rawParts, excludedRoutes);
     if (!result) return null;
     // Next.js matches the raw pathname, so `/%61` reaches `/[slug]`, but that
     // page then answers from the response cached under the decoded pathname:
@@ -384,6 +422,7 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
       if (
         route &&
         route !== result.route &&
+        excludedRoutes?.has(route) !== true &&
         (isCanonicalPathEncoding(rawParts, decodedParts) ||
           getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(`/${decodedPathname}`) === true)
       ) {
@@ -397,17 +436,17 @@ export function createAppRscRouteMatcher<Route extends AppRscRouteForMatching>(
     hasInterceptionId(interceptionId) {
       return interceptionIds.has(interceptionId);
     },
-    matchRoute(url) {
+    matchRoute(url, excludedRoutes) {
       // Next.js routes a rewrite destination exactly like a direct request to
       // it: on its still-encoded segments, so `/en/%64ashboard` is not the
       // static `/en/dashboard` that middleware compared the pathname against.
-      return matchRequestParts(appRscPathnameParts(url));
+      return matchRequestParts(appRscPathnameParts(url), excludedRoutes);
     },
-    matchRequestRoute(url) {
-      return matchRequestParts(appRscPathnameParts(url));
+    matchRequestRoute(url, excludedRoutes) {
+      return matchRequestParts(appRscPathnameParts(url), excludedRoutes);
     },
-    matchRawRequestRoute(url) {
-      return matchRawRequestParts(appRscPathnameParts(url));
+    matchRawRequestRoute(url, excludedRoutes) {
+      return matchRawRequestParts(appRscPathnameParts(url), excludedRoutes);
     },
     findIntercept(
       pathname,
@@ -976,6 +1015,11 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
             interceptErrors: intercept.interceptErrors,
             interceptErrorTreePositions: intercept.interceptErrorTreePositions,
             __loadInterceptErrors: intercept.__loadInterceptErrors,
+            interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+            interceptLayoutSlots: intercept.interceptLayoutSlots,
+            interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+            __loadInterceptLayoutSlotModules: intercept.__loadInterceptLayoutSlotModules,
+            interceptBranchChildren: intercept.interceptBranchChildren,
             ownerDefault: intercept.ownerDefault,
             __loadOwnerDefault: intercept.__loadOwnerDefault,
             __loadState: {
@@ -1041,6 +1085,10 @@ function createInterceptLookup<Route extends AppRscRouteForMatching>(
           interceptErrors: intercept.interceptErrors,
           interceptErrorTreePositions: intercept.interceptErrorTreePositions,
           __loadInterceptErrors: intercept.__loadInterceptErrors,
+          interceptLayoutPageSlots: intercept.interceptLayoutPageSlots,
+          interceptLayoutSlots: intercept.interceptLayoutSlots,
+          interceptLayoutSlotModules: intercept.interceptLayoutSlotModules,
+          __loadInterceptLayoutSlotModules: intercept.__loadInterceptLayoutSlotModules,
           __loadState: {
             page: intercept.page,
             pageLoading: null,

@@ -96,20 +96,6 @@ export function getOrCreateAls<T>(key: string): AsyncLocalStorage<T> {
 }
 
 /**
- * Enrol an ALS that is *not* created through `getOrCreateAls` into the
- * scope-exit set. For stores that must stay module-local for identity reasons
- * (`workUnitAsyncStorage` is a Next.js-compat external module third parties
- * resolve by specifier) but still hold per-request state.
- *
- * Callers register themselves rather than being imported here, so this module
- * keeps importing nothing but `node:async_hooks` and stays safe to evaluate in
- * client bundles where that resolves to a constructor-less stub.
- */
-export function registerAlsForScopeExit(als: AsyncLocalStorage<never>): void {
-  _registry.add(als as unknown as AsyncLocalStorage<unknown>);
-}
-
-/**
  * Run `fn` — and every async continuation it starts — outside every
  * request-scoped AsyncLocalStorage vinext installs, so the callback observes no
  * request at all.

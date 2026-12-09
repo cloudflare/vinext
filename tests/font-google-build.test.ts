@@ -105,7 +105,7 @@ describe("font-google build integration", () => {
     const content = await readAllJs(path.dirname(buildOutputPath));
     expect(content).toContain("Geist");
     expect(content).toContain("_vinext");
-    expect(content).toContain("selfHostedCSS");
+    expect(content).toContain("selfHostedCSSUrl");
   }, 120000);
 });
 
@@ -156,20 +156,41 @@ describe("font-google build with a font cache written elsewhere", () => {
   }
 
   // Assert that the server output self-hosts fonts and that every served URL
-  // names a file in `root`'s cache: `writeBundle` copies
-  // `.vinext/fonts/<relative>` to `_vinext_fonts/<relative>`.
+  // names a file the build wrote. A call of a server layout ships its faces
+  // as a CSS module of the route (cloudflare/vinext#4975): its font files and
+  // preloads are emitted from the cache as `/_next/static/media` assets. A
+  // call served from the cached stylesheet names `_vinext_fonts/<relative>`,
+  // which `writeBundle` copies from `.vinext/fonts/<relative>`.
   async function expectServedFontUrls(outDir: string, root: string): Promise<void> {
     const serverJs = await readAllJs(path.join(outDir, "server"));
-    const servedFiles = [
+    const servedUrls = [
       ...new Set(
-        [...serverJs.matchAll(/\/_next\/static\/_vinext_fonts\/([\w./-]+?\.woff2)/g)].map(
-          (match) => match[1],
+        [...serverJs.matchAll(/\/_next\/static\/(_vinext_fonts|media)\/([\w./-]+?\.woff2)/g)].map(
+          (match) => `${match[1]}/${match[2]}`,
         ),
       ),
     ];
-    expect(servedFiles.length).toBeGreaterThan(0);
-    for (const file of servedFiles) {
-      await expect(fs.access(path.join(root, ".vinext", "fonts", file))).resolves.toBeUndefined();
+    expect(servedUrls.length).toBeGreaterThan(0);
+    // Never a data URL: a preload needs a file.
+    expect(serverJs).not.toMatch(/data:font\/woff2/);
+    for (const url of servedUrls) {
+      if (url.startsWith("_vinext_fonts/")) {
+        const file = url.slice("_vinext_fonts/".length);
+        await expect(fs.access(path.join(root, ".vinext", "fonts", file))).resolves.toBeUndefined();
+        continue;
+      }
+      const candidates = ["client", "server"].map((dir) =>
+        path.join(outDir, dir, "_next", "static", url),
+      );
+      const found = await Promise.all(
+        candidates.map((file) =>
+          fs.access(file).then(
+            () => true,
+            () => false,
+          ),
+        ),
+      );
+      expect(found.some(Boolean), url).toBe(true);
     }
   }
 

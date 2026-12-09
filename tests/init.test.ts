@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 import {
   init,
@@ -12,6 +13,7 @@ import {
   getInitDeps,
   isDepInstalled,
   getReactUpgradeDeps,
+  getInstallCommandEnv,
   updateGitignore,
   type InitOptions,
 } from "../packages/vinext/src/init.js";
@@ -1778,6 +1780,21 @@ export default { plugins: [vinext({ cache: { cdn: customCdn() } })] };
     expect(snapshotProject(tmpDir)).toBe(before);
   });
 
+  // The cf toolchain never reads a Wrangler config, so init points a TOML
+  // project to cf's own migration rather than to the legacy Wrangler setup.
+  it("points a cf project with wrangler.toml to cf migrate", async () => {
+    setupProject(tmpDir);
+    writeFile(tmpDir, "wrangler.toml", 'name = "existing"\n');
+    const before = snapshotProject(tmpDir);
+    const error = await runInit(tmpDir, {
+      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+    }).catch((caught: unknown) => caught);
+    expect((error as Error).message).toContain(
+      "Convert it to cloudflare.config.ts first with `npx cf migrate wrangler.toml`",
+    );
+    expect(snapshotProject(tmpDir)).toBe(before);
+  });
+
   it("rejects ignoreWranglerConfig with the legacy setup before mutating the project", async () => {
     setupProject(tmpDir);
     writeFile(tmpDir, "wrangler.jsonc", '{ "name": "other-worker", "main": "src/other.ts" }\n');
@@ -1903,17 +1920,124 @@ export default { plugins: [vinext({ cache: { data: customData() }, prerender: tr
     expect(config).toContain("prerender: true");
   });
 
-  it("rejects Wrangler TOML", async () => {
-    setupProject(tmpDir, { router: "app" });
-    writeFile(
-      tmpDir,
-      "wrangler.toml",
-      'name = "existing"\nimages = { binding = "CUSTOM_IMAGES" }\n',
+  // #2541: the legacy setup reads wrangler.toml through the project's Wrangler
+  // (as the static-export deploy does) and adds what it needs to the TOML file.
+  describe("Wrangler TOML", () => {
+    // The legacy setup installs @cloudflare/vite-plugin@1, whose peer is
+    // Wrangler. The test project gets that plugin (the one the cf-app-basic
+    // fixture installs) and nothing else, so init must reach Wrangler the way
+    // it does in a real project: through the plugin.
+    const vitePluginDir = fs.realpathSync(
+      path.resolve(
+        import.meta.dirname,
+        "fixtures/cf-app-basic/node_modules/@cloudflare/vite-plugin",
+      ),
     );
-    const before = snapshotProject(tmpDir);
+    const { experimental_readRawConfig: readRawConfig } = createRequire(
+      path.join(vitePluginDir, "package.json"),
+    )("wrangler") as {
+      experimental_readRawConfig: (args: { config: string }) => { rawConfig: unknown };
+    };
 
-    await expect(runInit(tmpDir)).rejects.toThrow("wrangler.toml is not supported");
-    expect(snapshotProject(tmpDir)).toBe(before);
+    function installWrangler(dir: string): void {
+      fs.mkdirSync(path.join(dir, "node_modules", "@cloudflare"), { recursive: true });
+      fs.symlinkSync(
+        vitePluginDir,
+        path.join(dir, "node_modules", "@cloudflare", "vite-plugin"),
+        "dir",
+      );
+    }
+
+    const existingToml = `# Deployed by the docs team
+name = "existing"
+compatibility_date = "2026-09-15"
+images = { binding = "CUSTOM_IMAGES" }
+
+[[kv_namespaces]]
+binding = "OTHER"
+id = "other"
+
+[env.staging]
+name = "existing-staging"
+`;
+
+    it("adds the missing settings to wrangler.toml and keeps the file's own text", async () => {
+      setupProject(tmpDir, { router: "app" });
+      installWrangler(tmpDir);
+      writeFile(tmpDir, "wrangler.toml", existingToml);
+
+      const { result } = await runInit(tmpDir);
+
+      expect(fs.existsSync(path.join(tmpDir, "wrangler.jsonc"))).toBe(false);
+      expect(result.generatedPlatformFiles).toContain("wrangler.toml");
+      const toml = readFile(tmpDir, "wrangler.toml");
+      // Append-only: the original lines stay verbatim, comment included.
+      expect(toml).toMatch(
+        /^# Deployed by the docs team\nmain = "vinext\/server\/fetch-handler"\n/,
+      );
+      expect(toml).toContain(existingToml.slice(existingToml.indexOf("name =")));
+      const { rawConfig } = readRawConfig({ config: path.join(tmpDir, "wrangler.toml") });
+      expect(JSON.parse(JSON.stringify(rawConfig))).toEqual({
+        main: "vinext/server/fetch-handler",
+        name: "existing",
+        compatibility_date: "2026-09-15",
+        images: { binding: "CUSTOM_IMAGES" },
+        kv_namespaces: [{ binding: "OTHER", id: "other" }, { binding: "VINEXT_KV_CACHE" }],
+        env: { staging: { name: "existing-staging" } },
+        assets: {
+          directory: "dist/client",
+          html_handling: "none",
+          not_found_handling: "none",
+          binding: "ASSETS",
+          run_worker_first: ["/*", "!/_next/static/*", "!/*/_next/static/*"],
+        },
+        version_metadata: { binding: "CF_VERSION_METADATA" },
+      });
+      // The Vite config uses the TOML config's own image binding.
+      expect(readFile(tmpDir, "vite.config.ts")).toContain('binding: "CUSTOM_IMAGES"');
+
+      // A rerun finds everything in place and leaves the file alone.
+      await runInit(tmpDir);
+      expect(readFile(tmpDir, "wrangler.toml")).toBe(toml);
+    });
+
+    it("prints the values instead of rewriting a setting wrangler.toml already has", async () => {
+      setupProject(tmpDir, { router: "app" });
+      installWrangler(tmpDir);
+      // A Worker-wide cache must be turned off, which changes an existing value.
+      writeFile(tmpDir, "wrangler.toml", 'name = "existing"\n\n[cache]\nenabled = true\n');
+      const before = snapshotProject(tmpDir);
+      const exec = vi.fn();
+
+      const error = await runInit(tmpDir, { _exec: exec }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain("these existing settings need new values");
+      expect((error as Error).message).toContain("    [cache]\n    enabled = false");
+      expect(exec).not.toHaveBeenCalled();
+      expect(snapshotProject(tmpDir)).toBe(before);
+    });
+
+    it("asks for Wrangler when the project cannot load it", async () => {
+      setupProject(tmpDir, { router: "app" });
+      writeFile(tmpDir, "wrangler.toml", existingToml);
+      const before = snapshotProject(tmpDir);
+
+      await expect(runInit(tmpDir)).rejects.toThrow("Install wrangler as a dev dependency");
+      expect(snapshotProject(tmpDir)).toBe(before);
+    });
+
+    it("rejects malformed TOML before mutating the project", async () => {
+      setupProject(tmpDir, { router: "app" });
+      installWrangler(tmpDir);
+      writeFile(tmpDir, "wrangler.toml", 'name = "broken\n');
+      const before = snapshotProject(tmpDir);
+
+      await expect(runInit(tmpDir)).rejects.toThrow(
+        "Could not parse the existing Wrangler TOML config (wrangler.toml)",
+      );
+      expect(snapshotProject(tmpDir)).toBe(before);
+    });
   });
 
   it("rejects malformed Wrangler JSONC before mutating the project", async () => {
@@ -2272,6 +2396,8 @@ export default nextConfig;
     ["postcss.config.mjs", 'export default { plugins: { "@tailwindcss/postcss": {} } };\n'],
     ["postcss.config.js", "module.exports = { plugins: { autoprefixer: {} } };\n"],
     [".postcssrc.json", '{ "plugins": { "autoprefixer": {} } }\n'],
+    // Turbopack reads postcss.config.json, and so does vinext (#1128).
+    ["postcss.config.json", '{ "plugins": { "@tailwindcss/postcss": {} } }\n'],
   ])("leaves an existing %s untouched", async (file, content) => {
     setupTailwindLoaderProject("@tailwindcss/turbopack");
     writeFile(tmpDir, file, content);
@@ -2523,7 +2649,11 @@ describe("init — dependency installation", () => {
       },
     });
 
-    expect(result.installedDeps).toEqual([]);
+    // The blocked adds still land in package.json (#3198), so the follow-up
+    // `pnpm install` installs them.
+    expect(result.installedDeps).toContain("vinext");
+    expect(result.installedDeps).toContain("vite");
+    expect(result.dependencyInstallNeedsApproval).toBe(true);
     expect(output).toContain("Dependency installation is waiting for build-script approval");
     expect(output).toContain(
       "Dependency installation is incomplete because pnpm blocked dependency build scripts:",
@@ -2532,7 +2662,162 @@ describe("init — dependency installation", () => {
     expect(output).toContain("pnpm approve-builds");
     expect(output).toContain("2. Finish installing dependencies:");
     expect(output).toContain("pnpm install");
-    expect(output).not.toContain("Added dependencies to devDependencies:");
+    expect(output).toContain("vinext init finished, but dependency installation is incomplete");
+    expect(output).not.toContain("vinext init complete!");
+  });
+
+  // Issue #3198: pnpm stops `pnpm add -D ...` with ERR_PNPM_IGNORED_BUILDS after
+  // it has written pnpm-lock.yaml but before it saves package.json. Without the
+  // entries, every frozen install fails with ERR_PNPM_OUTDATED_LOCKFILE.
+  it("keeps package.json in step with the lockfile when pnpm blocks build scripts", async () => {
+    setupProject(tmpDir, { router: "pages" });
+    writeFile(tmpDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+
+    const { result, output } = await runInit(tmpDir, {
+      platform: "cloudflare",
+      cloudflare: {
+        dataCache: "none",
+        cdnCache: "none",
+        imageOptimization: "none",
+        legacyWrangler: true,
+      },
+      _exec: (cmd) => {
+        if (!cmd.includes(" -D ")) {
+          // The runtime add succeeds and pnpm saves package.json itself.
+          const pkg = readPkg(tmpDir) as { dependencies: Record<string, string> };
+          pkg.dependencies.vinext = "^1.2.3";
+          pkg.dependencies["@vinext/cloudflare"] = "^1.2.3";
+          writeFile(tmpDir, "package.json", JSON.stringify(pkg, null, 2));
+          return;
+        }
+        // The dev add resolves and locks, then stops on the blocked builds.
+        writeFile(
+          tmpDir,
+          "pnpm-lock.yaml",
+          [
+            "lockfileVersion: '9.0'",
+            "",
+            "settings:",
+            "  autoInstallPeers: true",
+            "",
+            "importers:",
+            "",
+            "  .:",
+            "    dependencies:",
+            "      '@vinext/cloudflare':",
+            "        specifier: ^1.2.3",
+            "        version: 1.2.3",
+            "      vinext:",
+            "        specifier: ^1.2.3",
+            "        version: 1.2.3",
+            "    devDependencies:",
+            "      '@cloudflare/vite-plugin':",
+            "        specifier: '1'",
+            "        version: 1.54.5(vite@8.2.2)",
+            "      '@vitejs/plugin-react':",
+            "        specifier: ^6.1.1",
+            "        version: 6.1.1(vite@8.2.2)",
+            "      vite:",
+            "        specifier: ^8.2.2",
+            "        version: 8.2.2",
+            "      wrangler:",
+            "        specifier: ^4.129.1",
+            "        version: 4.129.1",
+            "",
+            "packages:",
+            "",
+            "  vite@8.2.2:",
+            "    resolution: {integrity: sha512-x}",
+            "",
+          ].join("\n"),
+        );
+        throw Object.assign(new Error("Command failed with exit code 1"), {
+          output:
+            "ERR_PNPM_IGNORED_BUILDS  Ignored build scripts: esbuild@0.28.1, workerd@1.20260907.1\n" +
+            'Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.',
+        });
+      },
+    });
+
+    expect(readPkg(tmpDir).devDependencies).toEqual({
+      "@cloudflare/vite-plugin": "1",
+      "@vitejs/plugin-react": "^6.1.1",
+      vite: "^8.2.2",
+      wrangler: "^4.129.1",
+    });
+    expect(result.dependencyInstallNeedsApproval).toBe(true);
+    expect(result.installedDeps).toEqual(
+      expect.arrayContaining([
+        "@cloudflare/vite-plugin",
+        "@vitejs/plugin-react",
+        "vite",
+        "wrangler",
+      ]),
+    );
+    expect(output).toContain("vinext init finished, but dependency installation is incomplete");
+  });
+
+  it("reads the lockfile importer of a workspace project", async () => {
+    const appDir = path.join(tmpDir, "apps", "web");
+    setupProject(appDir, { router: "pages" });
+    writeFile(tmpDir, "pnpm-workspace.yaml", "packages:\n  - apps/*\n");
+    // What the blocked `pnpm add` locked for the workspace project.
+    writeFile(
+      tmpDir,
+      "pnpm-lock.yaml",
+      [
+        "lockfileVersion: '9.0'",
+        "",
+        "importers:",
+        "",
+        "  .: {}",
+        "",
+        "  apps/web:",
+        "    dependencies:",
+        "      vinext:",
+        "        specifier: ~1.2.3",
+        "        version: 1.2.3",
+        "    devDependencies:",
+        "      vite:",
+        "        specifier: 8.2.2",
+        "        version: 8.2.2",
+        "",
+      ].join("\n"),
+    );
+
+    await runInit(appDir, {
+      platform: "node",
+      _exec: () => {
+        throw Object.assign(new Error("pnpm add failed"), {
+          output: "ERR_PNPM_IGNORED_BUILDS Ignored build scripts: esbuild",
+        });
+      },
+    });
+
+    const pkg = readPkg(appDir) as {
+      dependencies: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
+    expect(pkg.dependencies.vinext).toBe("~1.2.3");
+    expect(pkg.devDependencies.vite).toBe("8.2.2");
+    // Not in the lockfile: the requested spec, for the follow-up install.
+    expect(pkg.devDependencies["@vitejs/plugin-react"]).toBe("latest");
+  });
+
+  // Issue #2863: with FORCE_COLOR, pnpm's output arrives colored; the
+  // blocked-builds detection must read through the color codes.
+  it("detects blocked builds in colored pnpm output", async () => {
+    setupProject(tmpDir, { router: "pages" });
+    writeFile(tmpDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    const esc = String.fromCharCode(27);
+
+    const { result } = await runInit(tmpDir, {
+      platform: "node",
+      _inspectPnpmIgnoredBuilds: () =>
+        `${esc}[33mAutomatically ignored builds during installation:${esc}[39m\n  ${esc}[1mesbuild${esc}[22m\n`,
+    });
+
+    expect(result.dependencyInstallNeedsApproval).toBe(true);
   });
 
   it("detects blocked builds after a successful pnpm install", async () => {
@@ -2742,6 +3027,74 @@ describe("init — dependency installation", () => {
     const { execCalls } = await runInit(tmpDir);
 
     expect(execCalls.some((c) => c.cmd.includes('"@vitejs/plugin-react@latest"'))).toBe(true);
+  });
+
+  it("upgrades a declared @types/node below Vite 8's peer range before vite", async () => {
+    // Vite 8 peers on @types/node@^20.19.0 || >=22.12.0 (optional); npm stops with ERESOLVE on
+    // the 18.x that Next.js examples declare.
+    setupProject(tmpDir, {
+      router: "pages",
+      extraPkg: { devDependencies: { "@types/node": "^18.19.4" } },
+    });
+
+    const { execCalls, output } = await runInit(tmpDir);
+
+    const upgradeCall = execCalls.find((c) => c.cmd.includes('"@types/node@^22.12.0"'));
+    expect(upgradeCall?.cmd).toContain("-D");
+    const viteCall = execCalls.find((c) => c.cmd.includes('"vite@^8"'));
+    expect(execCalls.indexOf(upgradeCall!)).toBeLessThan(execCalls.indexOf(viteCall!));
+    expect(output).toContain("  Upgrading devDependencies:\n    - @types/node@^22.12.0");
+  });
+
+  it("keeps an @types/node upgrade in dependencies when the project declares it there", async () => {
+    setupProject(tmpDir, {
+      router: "pages",
+      extraPkg: { dependencies: { "@types/node": "20.10.6" } },
+    });
+
+    const { execCalls, output } = await runInit(tmpDir);
+
+    const upgradeCall = execCalls.find((c) => c.cmd.includes('"@types/node@^22.12.0"'));
+    expect(upgradeCall).toBeDefined();
+    expect(upgradeCall!.cmd).not.toContain("-D");
+    expect(output).toContain("  Upgrading dependencies:\n    - @types/node@^22.12.0");
+  });
+
+  it("upgrades an installed @types/node 20.x below the floor of the peer range", async () => {
+    setupProject(tmpDir, {
+      router: "pages",
+      extraPkg: { devDependencies: { "@types/node": "^20.10.8" } },
+    });
+    setupFakePackage(tmpDir, "@types/node", "20.12.0");
+
+    const { execCalls } = await runInit(tmpDir);
+
+    expect(execCalls.some((c) => c.cmd.includes('"@types/node@^22.12.0"'))).toBe(true);
+  });
+
+  it.each([
+    ["^20.19.0", "20.19.5"],
+    ["^22.12.0", "22.15.0"],
+    ["^24", "24.1.0"],
+    ["latest", "26.6.6"],
+  ])("keeps a declared @types/node inside the peer range (%s)", async (declared, installed) => {
+    setupProject(tmpDir, {
+      router: "pages",
+      extraPkg: { devDependencies: { "@types/node": declared } },
+    });
+    setupFakePackage(tmpDir, "@types/node", installed);
+
+    const { execCalls } = await runInit(tmpDir);
+
+    expect(execCalls.some((c) => c.cmd.includes("@types/node"))).toBe(false);
+  });
+
+  it("leaves a project without @types/node alone", async () => {
+    setupProject(tmpDir, { router: "pages" });
+
+    const { execCalls } = await runInit(tmpDir);
+
+    expect(execCalls.some((c) => c.cmd.includes("@types/node"))).toBe(false);
   });
 
   it("keeps a declared @vitejs/plugin-react union whose installed match is supported", async () => {
@@ -3530,5 +3883,123 @@ describe("init — .gitignore", () => {
     expect(content).toContain(".next/");
     expect(content).toContain("/dist/");
     expect(content).toContain(".vinext/");
+  });
+});
+
+// Issue #2965: the legacy Wrangler scripts read dist/server/wrangler.json, but a
+// bare cloudflare() in a Pages Router app emits the Worker to dist/<worker-name>/.
+describe("init — legacy Wrangler Pages Router output", () => {
+  it.each(["none", "workers-cache"] as const)(
+    "pins the Worker to the ssr environment in dist/server (CDN cache: %s)",
+    async (cdnCache) => {
+      setupProject(tmpDir, { router: "pages" });
+
+      await runInit(tmpDir, {
+        cloudflare: {
+          dataCache: "none",
+          cdnCache,
+          imageOptimization: "none",
+          legacyWrangler: true,
+        },
+      });
+
+      const config = readFile(tmpDir, "vite.config.ts");
+      expect(config).toContain('environments: { ssr: { build: { outDir: "dist/server" } } }');
+      expect(config).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
+      expect(readPkg(tmpDir).scripts).toMatchObject({
+        "start:vinext": "wrangler dev --config dist/server/wrangler.json",
+        "deploy:vinext": "vinext-cloudflare deploy --config dist/server/wrangler.json",
+      });
+    },
+  );
+
+  it("leaves the cf Pages Router config to name its own Worker output", async () => {
+    setupProject(tmpDir, { router: "pages" });
+
+    await runInit(tmpDir, {
+      cloudflare: { dataCache: "none", cdnCache: "none", imageOptimization: "none" },
+    });
+
+    const config = readFile(tmpDir, "vite.config.ts");
+    expect(config).not.toContain("environments:");
+    expect(config).toContain("cloudflare()");
+    expect(readPkg(tmpDir).scripts).toMatchObject({ "deploy:vinext": "vinext-cloudflare deploy" });
+  });
+});
+
+// Issue #3240: the vinext plugin only auto-injects @mdx-js/rollup when it is
+// installed, so init must install it for an MDX app.
+describe("init — MDX", () => {
+  it.each([
+    ["an .mdx page", (dir: string) => writeFile(dir, "pages/about.mdx", "# About\n")],
+    [
+      "@next/mdx in next.config",
+      (dir: string) =>
+        writeFile(
+          dir,
+          "next.config.mjs",
+          'import createMDX from "@next/mdx";\nexport default createMDX()({ pageExtensions: ["tsx", "mdx"] });\n',
+        ),
+    ],
+  ])("installs @mdx-js/rollup for %s", async (_label, addMdx) => {
+    setupProject(tmpDir, { router: "pages" });
+    addMdx(tmpDir);
+
+    const { result, execCalls } = await runInit(tmpDir, { platform: "node" });
+
+    expect(result.installedDeps).toContain("@mdx-js/rollup");
+    expect(
+      execCalls.some(({ cmd }) => cmd.includes(" -D ") && cmd.includes('"@mdx-js/rollup"')),
+    ).toBe(true);
+  });
+
+  it("writes @mdx-js/rollup to devDependencies with --no-install", async () => {
+    setupProject(tmpDir, { router: "app" });
+    writeFile(tmpDir, "app/docs/page.mdx", "# Docs\n");
+
+    await runInit(tmpDir, { platform: "node", install: false });
+
+    expect((readPkg(tmpDir).devDependencies as Record<string, string>)["@mdx-js/rollup"]).toBe(
+      "latest",
+    );
+  });
+
+  it("does not add @mdx-js/rollup to an app without MDX, or one that declares it", async () => {
+    setupProject(tmpDir, { router: "pages" });
+    const { result } = await runInit(tmpDir, { platform: "node" });
+    expect(result.installedDeps).not.toContain("@mdx-js/rollup");
+
+    const declared = createTmpDir();
+    try {
+      setupProject(declared, {
+        router: "pages",
+        extraPkg: { devDependencies: { "@mdx-js/rollup": "^3.1.0" } },
+      });
+      writeFile(declared, "pages/about.mdx", "# About\n");
+      const { result: declaredResult } = await runInit(declared, { platform: "node" });
+      expect(declaredResult.installedDeps).not.toContain("@mdx-js/rollup");
+    } finally {
+      fs.rmSync(declared, { recursive: true, force: true });
+    }
+  });
+});
+
+// Issue #2863: the install output is piped (to detect blocked pnpm builds), so
+// pnpm sees no TTY and drops its colors unless init asks for them.
+describe("getInstallCommandEnv", () => {
+  // process.env typing requires NODE_ENV; these cases only need the color keys.
+  const env = (vars: Record<string, string>) => vars as NodeJS.ProcessEnv;
+
+  it("forces colors when init writes to a terminal", () => {
+    expect(getInstallCommandEnv(env({ PATH: "/bin" }), true)).toEqual({
+      PATH: "/bin",
+      FORCE_COLOR: "1",
+    });
+  });
+
+  it("keeps the environment as is off a terminal or when color is configured", () => {
+    expect(getInstallCommandEnv(env({ PATH: "/bin" }), false)).toEqual({ PATH: "/bin" });
+    expect(getInstallCommandEnv(env({ NO_COLOR: "1" }), true)).toEqual({ NO_COLOR: "1" });
+    expect(getInstallCommandEnv(env({ FORCE_COLOR: "0" }), true)).toEqual({ FORCE_COLOR: "0" });
   });
 });

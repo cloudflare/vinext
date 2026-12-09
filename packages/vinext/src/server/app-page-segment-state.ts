@@ -1,5 +1,6 @@
 import type { AppPageParams } from "./app-page-boundary.js";
 import { isCatchAllSegment, isOptionalCatchAllSegment } from "../routing/utils.js";
+import { createSegmentRequestKeyPart } from "./app-segment-request-key.js";
 
 export const APP_PAGE_SEGMENT_KEY = "__PAGE__";
 export const APP_PAGE_DEFAULT_SEGMENT_KEY = "__DEFAULT__";
@@ -68,12 +69,37 @@ function readSegmentParam(segment: string): AppPageSegmentParam | null {
   return null;
 }
 
+// The value a fallback shell renders a param it leaves out with
+// (server/app-ppr-fallback-shell.ts `placeholderForParam`): its folder name,
+// `[name]`, `[...name]` or `[[...name]]`, raw or percent-encoded as matched
+// params are. The shell is keyed by that pathname, so the value stays; a
+// state key spells it as the unset token instead, so no payload carries a
+// `%5B…%5D` pattern name. generateStaticParams can't produce the same value:
+// a shell is never made for a path whose value equals its placeholder.
+function isFallbackShellPlaceholderValue(
+  param: AppPageSegmentParam,
+  value: string | string[] | undefined,
+): boolean {
+  const folderName =
+    param.type === "oc"
+      ? `[[...${param.name}]]`
+      : param.type === "c"
+        ? `[...${param.name}]`
+        : `[${param.name}]`;
+  const matches = (item: string | undefined) =>
+    item === folderName || item === encodeURIComponent(folderName);
+  if (param.type === "d") return typeof value === "string" && matches(value);
+  return Array.isArray(value) && value.length === 1 && matches(value[0]);
+}
+
 function formatSegmentStateParamValue(
   param: AppPageSegmentParam,
   params: AppPageParams,
   fallbackSegment: string,
 ): string {
   const value = params[param.name];
+
+  if (isFallbackShellPlaceholderValue(param, value)) return fallbackSegment;
 
   if (
     param.type === "oc" &&
@@ -91,15 +117,18 @@ function resolveSingleSegmentStateKey(segment: string, params: AppPageParams): s
     return segment;
   }
 
-  return `${param.name}|${formatSegmentStateParamValue(param, params, segment)}|${param.type}`;
+  const value = formatSegmentStateParamValue(param, params, formatSegmentParamPattern(param));
+  return `${param.name}|${value}|${param.type}`;
 }
 
 const SEGMENT_PARAM_TYPES: readonly AppPageSegmentParamType[] = ["d", "c", "oc"];
 
+// The token for a param with no value (a fallback shell renders without it):
+// its segment request key part (`$d$teamSlug`), not the folder name, so a
+// state key or BFCache identity in a payload never carries a bracket pattern
+// name (segment-value-encoding.ts keeps params out of keys the same way).
 function formatSegmentParamPattern(param: AppPageSegmentParam): string {
-  if (param.type === "oc") return `[[...${param.name}]]`;
-  if (param.type === "c") return `[...${param.name}]`;
-  return `[${param.name}]`;
+  return createSegmentRequestKeyPart([param.name, "", param.type]);
 }
 
 /**
@@ -254,6 +283,14 @@ export function resolveAppPagePatternStateKey(
     }),
     params,
   );
+}
+
+// The browser matches the current route by this source page, so the server
+// and the client share one format.
+export function createAppPageSourcePage(
+  routeSegments: readonly string[] | null | undefined,
+): string {
+  return `/${[...(routeSegments ?? []), "page"].join("/")}`;
 }
 
 export function resolveAppPageTemplateStateKey(

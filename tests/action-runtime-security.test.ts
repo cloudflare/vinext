@@ -371,7 +371,7 @@ export default function Page() {
     const response = await handler(actionRequest("/", actionIds.goTo, ["/admin/secret"]));
     const body = await response.text();
 
-    expect(response.status).toBe(303);
+    expect(response.status).toBe(200);
     expect(response.headers.get("x-action-redirect")).toBe("/admin/secret");
     expect(body).not.toContain("ADMIN_SECRET_MARKER_42");
     expect(body).toBe("");
@@ -386,7 +386,7 @@ export default function Page() {
 
   it("fails closed for unknown action ids", async () => {
     const response = await handler(actionRequest("/", "000000000000#missing", []));
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(409);
   });
 
   it("forwards dynamic-route owners through middleware using a concrete pathname", async () => {
@@ -408,7 +408,10 @@ export default function Page() {
   it("stops recursive forwarding after an owner-route middleware rewrite", async () => {
     const loopActionId = findActionId(builtSource, "$$hoist_0_loopAction");
     const response = await handler(actionRequest("/", loopActionId, []));
-    expect([200, 404]).toContain(response.status);
+    // Once forwarding stops, "/" doesn't own the action: like Next.js, an
+    // unrecognized action id of the Server Reference shape is a 409
+    // (app-render/action-handler.ts getUnrecognizedActionStatusCode).
+    expect([200, 409]).toContain(response.status);
     expect(await response.text()).not.toContain("LOOP_ACTION_EXECUTED");
   });
 });

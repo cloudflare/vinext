@@ -19,6 +19,35 @@ describe("app page segment state keys", () => {
     ).toBe("team|alpha|d");
   });
 
+  // A fallback shell renders without the param's value; its state key (and
+  // the BFCache identity built from it, sent in the payload) names the param
+  // by its segment request key part, never by `[team]`.
+  it("names a param with no value without a bracket pattern", () => {
+    expect(resolveAppPageRouteStateKey(["[team]", "[...rest]", "settings"], {})).toBe(
+      JSON.stringify(["team|$d$team|d", "rest|$c$rest|c", "settings"]),
+    );
+    expect(resolveAppPagePatternStateKey([":team", "settings"], {})).toBe(
+      JSON.stringify(["team|$d$team|d", "settings"]),
+    );
+  });
+
+  // A fallback shell renders with each unset param's placeholder as its value
+  // (`[team]`, percent-encoded as the shell's pathname has it). Its state keys
+  // spell the unset token instead, so no segment body carries `%5Bteam%5D`.
+  it("names a fallback shell's placeholder value by the unset token", () => {
+    expect(
+      resolveAppPageRouteStateKey(["[team]", "[...rest]", "[[...opt]]"], {
+        team: "%5Bteam%5D",
+        rest: ["[...rest]"],
+        opt: ["%5B%5B...opt%5D%5D"],
+      }),
+    ).toBe(JSON.stringify(["team|$d$team|d", "rest|$c$rest|c", "opt|$oc$opt|oc"]));
+    // A real value is kept, even one with brackets that isn't the placeholder.
+    expect(resolveAppPageSegmentStateKey(["[team]"], 0, { team: "[other]" })).toBe(
+      "team|[other]|d",
+    );
+  });
+
   it("skips route groups when selecting the state key below a tree position", () => {
     expect(
       resolveAppPageSegmentStateKey(["(marketing)", "blog", "[slug]"], 0, {

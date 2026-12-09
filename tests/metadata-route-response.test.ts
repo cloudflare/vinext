@@ -1,8 +1,15 @@
 import {
+  cookies,
   headers,
   draftMode,
   getDraftModeCookieHeader,
 } from "../packages/vinext/src/shims/headers.js";
+import {
+  forbidden,
+  notFound,
+  redirect,
+  unauthorized,
+} from "../packages/vinext/src/shims/navigation-errors.js";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   getPrerenderableMetadataRoutePaths,
@@ -124,9 +131,67 @@ describe("handleMetadataRouteRequest", () => {
         routePattern: "/manifest.webmanifest",
         routeSegments: [],
       },
+      // A generated image without `"use cache"` is static by default too
+      // (cloudflare/vinext#2950).
+      { path: "/icon", routePattern: "/icon", routeSegments: [] },
     ]);
     // Next.js' generated generateStaticParams calls generateSitemaps() with no arguments.
     expect(generateSitemaps).toHaveBeenCalledWith();
+  });
+
+  // cloudflare/vinext#2950: Next.js prerenders a generated metadata route by
+  // default, `"use cache"` or not, unless its config makes it dynamic; its
+  // generateImageMetadata ids are prerendered below a static prefix.
+  it('enumerates generated metadata routes for prerendering without "use cache"', async () => {
+    const route = (
+      servedUrl: string,
+      type: string,
+      module: Record<string, unknown>,
+    ): MetadataFileRoute => ({
+      type,
+      isDynamic: true,
+      filePath: `/tmp/app${servedUrl}.tsx`,
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl,
+      contentType: type === "robots" ? "text/plain" : "image/png",
+      module,
+    });
+    const image = async () => new Response("image");
+    const generateImageMetadata = vi.fn(async () => [{ id: "small" }, { id: 2 }, { id: "a/b" }]);
+
+    await expect(
+      getPrerenderableMetadataRoutePaths([
+        route("/opengraph-image", "opengraph-image", { default: image }),
+        route("/icon", "icon", { default: image, generateImageMetadata }),
+        route("/robots.txt", "robots", { default: async () => ({}), dynamic: "force-dynamic" }),
+        route("/twitter-image", "twitter-image", { default: image, revalidate: 0 }),
+        route("/apple-icon", "apple-icon", {}),
+        route("/[lang]/opengraph-image", "opengraph-image", { default: image }),
+      ]),
+    ).resolves.toEqual([
+      { path: "/opengraph-image", routePattern: "/opengraph-image", routeSegments: [] },
+      // An id that isn't a valid path segment is never served, so not prerendered.
+      { path: "/icon/small", routePattern: "/icon", routeSegments: [] },
+      { path: "/icon/2", routePattern: "/icon", routeSegments: [] },
+    ]);
+    // Next.js's generated generateStaticParams passes its plain params.
+    expect(generateImageMetadata).toHaveBeenCalledWith({ params: {} });
+
+    // Dynamic config skips the paths, but the generator still runs, so its
+    // errors fail the build.
+    const failing = vi.fn(async () => {
+      throw new Error("generateImageMetadata failed");
+    });
+    await expect(
+      getPrerenderableMetadataRoutePaths([
+        route("/icon", "icon", {
+          default: image,
+          dynamic: "force-dynamic",
+          generateImageMetadata: failing,
+        }),
+      ]),
+    ).rejects.toThrow("generateImageMetadata failed");
   });
 
   it("lists the metadata routes a Next.js build prerenders for CDN warming", async () => {
@@ -806,6 +871,7 @@ describe("handleMetadataRouteRequest", () => {
       { routePattern: "/robots.txt", paths: ["/robots.txt"] },
     ]);
     await expect(getPrerenderableMetadataRoutePaths(routes("nodejs", true))).resolves.toEqual([
+      { path: "/icon", routePattern: "/icon", routeSegments: [] },
       { path: "/sitemap.xml", routePattern: "/sitemap.xml", routeSegments: [] },
       { path: "/robots.txt", routePattern: "/robots.txt", routeSegments: [] },
     ]);
@@ -1381,11 +1447,15 @@ describe("handleMetadataRouteRequest", () => {
       return [await request(), await request()];
     });
 
-    expect(metadataCalls).toBe(2);
+    // The "use cache" function keeps its own entry across requests in
+    // development, as in Next.js 16.4.6 (cloudflare/vinext#1936), so the
+    // second request reuses it. What this test guards is that no outer
+    // metadata route cache is read or written around it in development.
+    expect(metadataCalls).toBe(1);
     expect(outerReads).toBe(0);
     expect(outerWrites).toBe(0);
     expect(await responses[0]?.text()).toContain("/runtime-1");
-    expect(await responses[1]?.text()).toContain("/runtime-2");
+    expect(await responses[1]?.text()).toContain("/runtime-1");
   });
 
   for (const cacheControl of ["no-store", "no-cache"]) {
@@ -2774,5 +2844,428 @@ describe("metadata route cacheability registration", () => {
     expect(await response?.text()).toBe("User-Agent: *\n");
     expect(state.route).toEqual({ kind: "app-route", pattern: "/robots.txt" });
     expect(state.explicitResponseCachePolicy).toBeUndefined();
+  });
+});
+
+describe("a dynamic metadata route whose default export is not a function", () => {
+  // Ported from Next.js: get-metadata-image-handler.ts (vercel/next.js#102835)
+  // checks the value at request time even when the bundler saw a default
+  // export, and next-metadata-route-loader.ts `errorOnBadHandler` (16.4.6)
+  // fails the other metadata routes the same way. vinext used to log a
+  // warning and answer 404.
+  it("fails an image route with the shared-component hint", async () => {
+    const route = {
+      type: "icon",
+      isDynamic: true,
+      filePath: "app/components/icon.tsx",
+      routePrefix: "/components",
+      routeSegments: ["components"],
+      servedUrl: "/components/icon",
+      contentType: "image/png",
+      module: { default: 1 },
+    } satisfies MetadataFileRoute;
+
+    await expect(
+      handleMetadataRouteRequest({
+        cleanPathname: "/components/icon",
+        makeThenableParams,
+        metadataRoutes: [route],
+      }),
+    ).rejects.toThrow(
+      '"app/components/icon.tsx" is a metadata image route because of its filename. Export a default function that returns an image. If this is a component, rename the file or move it into a private folder such as "app/_components".',
+    );
+  });
+
+  it("fails an image route that only has generateImageMetadata", async () => {
+    const route = {
+      type: "opengraph-image",
+      isDynamic: true,
+      filePath: "app/opengraph-image.tsx",
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl: "/opengraph-image",
+      contentType: "image/png",
+      module: { generateImageMetadata: () => [{ id: "og" }] },
+    } satisfies MetadataFileRoute;
+
+    await expect(
+      handleMetadataRouteRequest({
+        cleanPathname: "/opengraph-image/og",
+        makeThenableParams,
+        metadataRoutes: [route],
+      }),
+    ).rejects.toThrow("Export a default function that returns an image.");
+  });
+
+  it("fails other metadata routes with the missing default message", async () => {
+    const route = {
+      type: "robots",
+      isDynamic: true,
+      filePath: "app/robots.ts",
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl: "/robots.txt",
+      contentType: "text/plain",
+      module: {},
+    } satisfies MetadataFileRoute;
+
+    await expect(
+      handleMetadataRouteRequest({
+        cleanPathname: "/robots.txt",
+        makeThenableParams,
+        metadataRoutes: [route],
+      }),
+    ).rejects.toThrow('Default export is missing in "app/robots.ts"');
+  });
+
+  it("names the served URL when the route has no file path", async () => {
+    const route = {
+      type: "icon",
+      isDynamic: true,
+      routePrefix: "",
+      routeSegments: [],
+      servedUrl: "/icon",
+      contentType: "image/png",
+      module: {},
+    } as unknown as MetadataFileRoute;
+
+    await expect(
+      handleMetadataRouteRequest({
+        cleanPathname: "/icon",
+        makeThenableParams,
+        metadataRoutes: [route],
+      }),
+    ).rejects.toThrow('"/icon" is a metadata image route because of its filename.');
+  });
+});
+
+// Ported from cloudflare/vinext#3794 and #3800 (james-elicx). Next.js compiles
+// metadata files into Route Handlers, whose module turns these errors into
+// empty status or redirect responses and sends cookies the route set
+// (packages/next/src/server/route-modules/app-route/module.ts).
+describe("metadata routes as Route Handlers", () => {
+  function makeSlugImageRoute(render: (slug: string) => Response | Promise<Response>) {
+    return {
+      type: "opengraph-image",
+      isDynamic: true,
+      filePath: "/tmp/app/blog/[slug]/opengraph-image.tsx",
+      routePrefix: "/blog/[slug]",
+      routeSegments: ["blog", "[slug]"],
+      servedUrl: "/blog/[slug]/opengraph-image",
+      patternParts: ["blog", ":slug", "opengraph-image"],
+      contentType: "image/png",
+      module: {
+        revalidate: 60,
+        default: async ({ params }: { params: Promise<{ slug: string }> }) =>
+          render((await params).slug),
+      },
+    } satisfies MetadataFileRoute;
+  }
+
+  it.each([
+    ["notFound", notFound, 404],
+    ["forbidden", forbidden, 403],
+    ["unauthorized", unauthorized, 401],
+  ] as const)(
+    "returns an empty %s response when an image route calls it",
+    async (_, fn, status) => {
+      const response = await handleMetadataRouteRequest({
+        metadataRoutes: [makeSlugImageRoute(() => fn())],
+        cleanPathname: "/blog/missing/opengraph-image",
+        makeThenableParams,
+      });
+
+      expect(response?.status).toBe(status);
+      expect(await response?.text()).toBe("");
+    },
+  );
+
+  it("caches the 404 from notFound() like any other metadata route response", async () => {
+    const write = vi.fn(async () => {});
+    // Only a dynamic route with generateStaticParams is statically generated
+    // (isMetadataRouteStaticGenEnabled), so only such a route has a 404 to store.
+    const route = makeSlugImageRoute(() => notFound());
+    const response = await handleMetadataRouteRequest({
+      metadataRoutes: [
+        {
+          ...route,
+          module: { ...route.module, generateStaticParams: () => [{ slug: "post" }] },
+        },
+      ],
+      cleanPathname: "/blog/missing/opengraph-image",
+      makeThenableParams,
+      isrRouteKey: (pathname) => pathname,
+      isrSet: write,
+    });
+
+    expect(response?.status).toBe(404);
+    expect(write).toHaveBeenCalledOnce();
+    const [key, value] = write.mock.calls[0] as unknown as [string, unknown];
+    expect(key).toBe("/blog/missing/opengraph-image");
+    expect(value).toMatchObject({ kind: "APP_ROUTE", status: 404 });
+  });
+
+  it("returns a redirect response with the verbatim URL when an image route redirects", async () => {
+    const response = await handleMetadataRouteRequest({
+      metadataRoutes: [
+        makeSlugImageRoute((slug) => redirect(`/blog/${slug}-renamed/opengraph-image`)),
+      ],
+      cleanPathname: "/blog/old/opengraph-image",
+      makeThenableParams,
+    });
+
+    expect(response?.status).toBe(307);
+    expect(response?.headers.get("location")).toBe("/blog/old-renamed/opengraph-image");
+  });
+
+  it("sends cookies set before redirect() but not before notFound()", async () => {
+    const run = (slug: string) =>
+      runWithRequestContext(
+        createRequestContext({ headersContext: { headers: new Headers(), cookies: new Map() } }),
+        () =>
+          handleMetadataRouteRequest({
+            metadataRoutes: [
+              makeSlugImageRoute(async (slug) => {
+                (await cookies()).set("session", slug);
+                if (slug === "old") redirect("/blog/new/opengraph-image");
+                notFound();
+              }),
+            ],
+            cleanPathname: `/blog/${slug}/opengraph-image`,
+            makeThenableParams,
+          }),
+      );
+
+    const redirected = await run("old");
+    expect(redirected?.status).toBe(307);
+    expect(redirected?.headers.getSetCookie()).toEqual([
+      expect.stringMatching(/^session=old(;|$)/),
+    ]);
+
+    const missing = await run("missing");
+    expect(missing?.status).toBe(404);
+    expect(missing?.headers.getSetCookie()).toEqual([]);
+  });
+
+  it("sends cookies set by an image route and does not cache the response", async () => {
+    const write = vi.fn(async () => {});
+    const response = await runWithRequestContext(
+      createRequestContext({ headersContext: { headers: new Headers(), cookies: new Map() } }),
+      () =>
+        handleMetadataRouteRequest({
+          metadataRoutes: [
+            makeSlugImageRoute(async (slug) => {
+              (await cookies()).set("og", slug);
+              return new Response("image", {
+                headers: { "Content-Type": "image/png", "Set-Cookie": "returned=1" },
+              });
+            }),
+          ],
+          cleanPathname: "/blog/post/opengraph-image",
+          makeThenableParams,
+          isrRouteKey: (pathname) => pathname,
+          isrSet: write,
+        }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(await response?.text()).toBe("image");
+    // Next.js sends these same two values.
+    expect(response?.headers.getSetCookie().sort()).toEqual([
+      "og=post; Path=/",
+      "returned=1; Path=/",
+    ]);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("sends cookies set by a serialized metadata route", async () => {
+    const response = await runWithRequestContext(
+      createRequestContext({ headersContext: { headers: new Headers(), cookies: new Map() } }),
+      () =>
+        handleMetadataRouteRequest({
+          metadataRoutes: [
+            {
+              type: "robots",
+              isDynamic: true,
+              filePath: "/tmp/app/robots.ts",
+              routePrefix: "",
+              routeSegments: [],
+              servedUrl: "/robots.txt",
+              contentType: "text/plain",
+              module: {
+                default: async () => {
+                  (await cookies()).set("robots", "1", { httpOnly: true });
+                  return { rules: { userAgent: "*", allow: "/" } };
+                },
+              },
+            },
+          ],
+          cleanPathname: "/robots.txt",
+          makeThenableParams,
+        }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(await response?.text()).toContain("User-Agent: *");
+    expect(response?.headers.getSetCookie()).toEqual([
+      expect.stringMatching(/^robots=1;.*HttpOnly/i),
+    ]);
+  });
+
+  // Production capture reads the body in full; development streams it on.
+  it.each(["production", "development"])(
+    "keeps the route-handler phase until a streamed body completes in %s",
+    async (nodeEnv) => {
+      const result = await withEnvVar("NODE_ENV", nodeEnv, () =>
+        runWithRequestContext(
+          createRequestContext({ headersContext: { headers: new Headers(), cookies: new Map() } }),
+          async () => {
+            const response = await handleMetadataRouteRequest({
+              metadataRoutes: [
+                makeSlugImageRoute(
+                  () =>
+                    new Response(
+                      new ReadableStream({
+                        async pull(controller) {
+                          (await cookies()).set("lazy", "1");
+                          controller.enqueue(new TextEncoder().encode("lazy image"));
+                          controller.close();
+                        },
+                      }),
+                      { headers: { "Content-Type": "image/png" } },
+                    ),
+                ),
+              ],
+              cleanPathname: "/blog/post/opengraph-image",
+              makeThenableParams,
+            });
+            const body = await response?.text();
+            let afterBody: unknown = null;
+            try {
+              (await cookies()).set("after", "1");
+            } catch (error) {
+              afterBody = error;
+            }
+            return { body, afterBody };
+          },
+        ),
+      );
+
+      expect(result.body).toBe("lazy image");
+      // The phase is restored once the body has completed.
+      expect(result.afterBody).toBeInstanceOf(Error);
+    },
+  );
+
+  it("drops the draft mode cookie on notFound() but keeps it on redirect()", async () => {
+    const run = (slug: string) =>
+      runWithRequestContext(
+        createRequestContext({
+          headersContext: {
+            headers: new Headers(),
+            cookies: new Map(),
+            draftModeEnabled: false,
+            draftModeSecret: "secret",
+          },
+        }),
+        async () => {
+          const response = await handleMetadataRouteRequest({
+            metadataRoutes: [
+              makeSlugImageRoute(async (slug) => {
+                (await draftMode()).enable();
+                if (slug === "old") redirect("/blog/new/opengraph-image");
+                notFound();
+              }),
+            ],
+            cleanPathname: `/blog/${slug}/opengraph-image`,
+            makeThenableParams,
+          });
+          // The response stage appends whatever draft cookie is still pending.
+          return { response, draftCookie: getDraftModeCookieHeader() };
+        },
+      );
+
+    const redirected = await run("old");
+    expect(redirected.response?.status).toBe(307);
+    expect(redirected.draftCookie).toContain("__prerender_bypass=");
+
+    const missing = await run("missing");
+    expect(missing.response?.status).toBe(404);
+    expect(missing.draftCookie).toBeNull();
+  });
+
+  it("returns 404 when generateImageMetadata calls notFound()", async () => {
+    const route = makeSlugImageRoute(() => new Response("image"));
+    const response = await handleMetadataRouteRequest({
+      metadataRoutes: [
+        {
+          ...route,
+          module: { ...route.module, generateImageMetadata: () => notFound() },
+        },
+      ],
+      cleanPathname: "/blog/missing/opengraph-image/small",
+      makeThenableParams,
+    });
+
+    expect(response?.status).toBe(404);
+  });
+
+  it("returns 404 when a generated sitemap calls notFound()", async () => {
+    const response = await handleMetadataRouteRequest({
+      metadataRoutes: [
+        {
+          type: "sitemap",
+          isDynamic: true,
+          filePath: "/tmp/app/sitemap.ts",
+          routePrefix: "",
+          routeSegments: [],
+          servedUrl: "/sitemap.xml",
+          contentType: "application/xml",
+          module: {
+            generateSitemaps: () => [{ id: "0" }],
+            default: () => notFound(),
+          },
+        },
+      ],
+      cleanPathname: "/sitemap/0.xml",
+      makeThenableParams,
+    });
+
+    expect(response?.status).toBe(404);
+  });
+
+  it("still throws other errors from metadata routes", async () => {
+    await expect(
+      handleMetadataRouteRequest({
+        metadataRoutes: [
+          makeSlugImageRoute(() => {
+            throw new Error("render failed");
+          }),
+        ],
+        cleanPathname: "/blog/post/opengraph-image",
+        makeThenableParams,
+      }),
+    ).rejects.toThrow("render failed");
+  });
+
+  it.each([
+    "NEXT_HTTP_ERROR_FALLBACK;500",
+    "NEXT_HTTP_ERROR_FALLBACK;abc",
+    "NEXT_HTTP_ERROR_FALLBACK;404garbage",
+    "NEXT_REDIRECT",
+    "NEXT_REDIRECT;bogus;/target;307;",
+  ])("still throws errors with a non-access-fallback digest (%s)", async (digest) => {
+    const error = Object.assign(new Error("digest error"), { digest });
+    await expect(
+      handleMetadataRouteRequest({
+        metadataRoutes: [
+          makeSlugImageRoute(() => {
+            throw error;
+          }),
+        ],
+        cleanPathname: "/blog/post/opengraph-image",
+        makeThenableParams,
+      }),
+    ).rejects.toBe(error);
   });
 });

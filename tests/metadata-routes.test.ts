@@ -1103,3 +1103,29 @@ describe("METADATA_FILE_MAP", () => {
     expect(METADATA_FILE_MAP.icon.canBeDynamic).toBe(true);
   });
 });
+
+// A route ending at a folder renders that folder's `@children` page only when
+// the `@children` folder holds one: next-app-loader fills `children` from the
+// folder's own page otherwise, and skips the `@children` folder.
+describe("scanMetadataFiles @children folders", () => {
+  const appDir = path.resolve(import.meta.dirname, "./fixtures/app-basic/app");
+
+  it("marks the files of an @children folder that holds a page", () => {
+    const routes = scanMetadataFiles(appDir);
+    const fileIn = (folder: string) =>
+      routes.find((route) =>
+        route.filePath.endsWith(
+          path.join(
+            "metadata-hidden-image-error",
+            "[slug]",
+            folder,
+            "@children",
+            "opengraph-image.tsx",
+          ),
+        ),
+      );
+    expect(fileIn("children-branch")?.childrenFolderHasPage).toBe(true);
+    expect(fileIn("children-direct")).toBeDefined();
+    expect(fileIn("children-direct")?.childrenFolderHasPage).toBeUndefined();
+  });
+});

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { TreePrefetch } from "./app-route-tree-prefetch.js";
 
 export type PrerenderManifestRoute = {
   route: string;
@@ -25,13 +26,63 @@ export type PrerenderManifestRoute = {
   locale?: string;
   routeSegments?: string[];
   tags?: string[];
+  /** The path's per-segment prefetch responses the build wrote, if any. */
+  segments?: PrerenderManifestSegments;
+  /** The partial page the build stored for a dynamic Cache Components path, if any. */
+  postponedShell?: PrerenderManifestPostponedShell;
 };
+
+/**
+ * A dynamic Cache Components path's own shell: the static HTML its build render
+ * produced up to its dynamic holes, written as the path's `.html` file, and the
+ * state a request resumes those holes from, its `.postponed` file. Like Next.js,
+ * which stores the HTML and `postponed` state of every partially static route
+ * (app-render.tsx, a special error's shell with its status included), it is
+ * seeded under the path's own key, where a request finds a path's own shell,
+ * and regenerates like one. The route itself stays `skipped`/`dynamic`: its
+ * requests resume, never serve a complete stored page.
+ */
+export type PrerenderManifestPostponedShell = {
+  revalidate: number | false;
+  expire?: number;
+  stale?: number;
+  tags?: string[];
+  headers?: Record<string, string | string[]>;
+  /** The status of a special error (notFound, forbidden, unauthorized) the shell renders. */
+  responseStatus?: number;
+};
+
+/**
+ * Where a path's per-segment prefetch responses (`segmentData`) are seeded,
+ * and which ones the build wrote as `<route>.segments<key>.segment.rsc`
+ * (utils/prerender-output-paths.ts `getSegmentOutputPath`), so seeders read
+ * them without listing directories.
+ *
+ * - `rsc`: a page without Cache Components. They join the path's RSC entry,
+ *   with its lifetime and tags.
+ * - `static-shell`: a Cache Components page. They join its static shell entry
+ *   (`appIsrStaticShellRscKey`), whose payload is the route's
+ *   `.static-shell.rsc` file. The shell has its own lifetime, tags and
+ *   headers, and exists for a page whose render is dynamic too.
+ */
+export type PrerenderManifestSegments =
+  | { entry: "rsc"; keys: string[] }
+  | {
+      entry: "static-shell";
+      keys: string[];
+      revalidate: number | false;
+      expire?: number;
+      stale?: number;
+      tags?: string[];
+      headers?: Record<string, string | string[]>;
+    };
 
 export type PrerenderManifest = {
   buildId?: string;
   trailingSlash?: boolean;
   routes?: PrerenderManifestRoute[];
   pregeneratedConcretePaths?: Array<[string, string[]]>;
+  prefetchHints?: Record<string, TreePrefetch>;
 };
 
 export type PrerenderedPathSelectionOptions = {
@@ -56,6 +107,13 @@ export function getRenderedMetadataRoutes(
   routes: PrerenderManifestRoute[],
 ): PrerenderManifestRoute[] {
   return routes.filter((route) => route.status === "rendered" && route.router === "metadata");
+}
+
+/** The App Route Handler paths the build stored. */
+export function getRenderedRouteHandlerRoutes(
+  routes: PrerenderManifestRoute[],
+): PrerenderManifestRoute[] {
+  return routes.filter((route) => route.status === "rendered" && route.router === "route");
 }
 
 function groupRoutesByPattern(routes: PrerenderManifestRoute[]): Map<string, string[]> {
@@ -129,6 +187,9 @@ export function buildPregeneratedConcretePathTable(
     const pathname = r.path ?? r.route;
     return !isFallbackShellArtifactPath(pathname, r);
   });
+  // A stored Route Handler path tells a Cache Components handler, which has
+  // no config of its own, to serve its entry (app-route-handler-dispatch.ts).
+  concreteRoutes.push(...getRenderedRouteHandlerRoutes(routes));
 
   const byPattern = groupRoutesByPattern(concreteRoutes);
   for (const route of routes) {
@@ -137,6 +198,27 @@ export function buildPregeneratedConcretePathTable(
     }
   }
   return Array.from(byPattern.entries());
+}
+
+/**
+ * The App page route patterns the build generated statically, as Next.js lists
+ * them in its prerender manifest: `routes` for a static path and
+ * `dynamicRoutes` for a dynamic route, keyed by the route itself, its fallback
+ * shell and a `generateStaticParams` that returned no params included
+ * (build/templates/app-page-runtime.ts, `isSSG`). A route whose prerender
+ * turned dynamic is left out.
+ */
+export function getPrerenderedAppRoutePatterns(manifest: PrerenderManifest): string[] {
+  const routes = manifest?.routes;
+  if (!routes?.length) return [];
+  const patterns = new Set<string>();
+  for (const route of getRenderedAppRoutes(routes)) patterns.add(route.route);
+  for (const route of routes) {
+    if (route.status === "skipped" && route.reason === "empty-static-params") {
+      patterns.add(route.route);
+    }
+  }
+  return [...patterns];
 }
 
 /**

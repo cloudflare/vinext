@@ -4,12 +4,14 @@ export function formatDeployHelp(deploymentTool: DeploymentTool): string {
   // cloudflare.config.ts projects reject these Wrangler-only flags.
   const isWrangler = deploymentTool === "wrangler";
   const wranglerOptions = isWrangler
-    ? `    --name <name>            Custom Worker name
+    ? `    --mode <mode>            Vite mode and .env files to build with (default: production)
+    --name <name>            Custom Worker name
     --config <path>          Wrangler config path (default: wrangler.jsonc/json/toml)
 `
     : "";
   const wranglerExamples = isWrangler
-    ? `    vinext-cloudflare deploy --config dist/server/wrangler.json        Deploy using a generated Wrangler config
+    ? `    vinext-cloudflare deploy --env staging --mode staging              Deploy to Wrangler env staging with .env.staging
+    vinext-cloudflare deploy --config dist/server/wrangler.json        Deploy using a generated Wrangler config
     vinext-cloudflare deploy --name my-app                             Deploy with a custom Worker name
 `
     : "";
@@ -87,6 +89,13 @@ ${wranglerOptions}    --vite-config <path>     Vite config file to build with (d
                              verified (never bypasses --warm-cache-certify)
     --warm-cache-promotion-delay <ms>
                              Delay before promotion after warmup (default: 15000)
+    --skew-protection        Route requests from clients loaded from an older
+                             deployment to the Worker version that served them
+                             (see Skew protection below)
+    --skew-protection-max-versions <count>
+                             Most recent Worker versions kept routable (default: 20)
+    --skew-protection-max-age-days <days>
+                             Oldest Worker version kept routable (default: 7)
     -h, --help               Show this help
 
   Traffic-aware warming:
@@ -110,6 +119,13 @@ ${wranglerOptions}    --vite-config <path>     Vite config file to build with (d
   replace env entries with the same name. Header values are never printed, and
   names vinext sets itself (Accept, Cache-Control, RSC, Next-*, X-Vinext-*, ...)
   are rejected.
+
+  Skew protection records, on every uploaded Worker version, which version
+  served each recent Next.js deploymentId. A request naming an older
+  deploymentId (x-deployment-id header or ?dpl=) is proxied to that version's
+  Preview URL. It requires deploymentId in the Next.js config (a new one for
+  every deploy), Preview URLs turned on for the Worker, and CLOUDFLARE_API_TOKEN
+  (Workers Scripts: Read) with CLOUDFLARE_ACCOUNT_ID.
 
   Workers Cache automatically uses tiered caching. Warmed entries can therefore
   be reused outside the data center reached by the warmup request after cache

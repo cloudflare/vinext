@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder, type Plugin } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { closeProdServer, createIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-runtime-chunk-group");
 
@@ -81,8 +81,8 @@ describe("App Router production build with a chunk group that captures the brows
     baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
   }, 120_000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 

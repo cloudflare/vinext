@@ -1255,6 +1255,79 @@ test.describe("Shallow Routing (history.pushState/replaceState)", () => {
     );
   });
 
+  // Ported from Next.js (cloudflare/vinext#3678):
+  // test/e2e/app-dir/shallow-routing/shallow-routing.test.ts, "a component that
+  // suspends on data for the new URL". The router applies the URL as a
+  // Transition, so React keeps showing the current content until the new
+  // content is ready. If it showed the Suspense fallback instead, the input
+  // would be hidden and lose focus.
+  test.describe("a component that suspends on data for the new URL", () => {
+    async function expectInputToKeepFocus(page: Page, value: string): Promise<void> {
+      await expect(page.locator("#input")).toHaveValue(value);
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe("input");
+    }
+
+    test("keeps showing the current content on replaceState", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      // Each keystroke writes the URL with replaceState.
+      await page.locator("#input").pressSequentially("abc");
+      await expect(page.locator("#loaded")).toHaveText("abc");
+      await expectInputToKeepFocus(page, "abc");
+    });
+
+    test("keeps showing the current content on pushState", async ({ page }) => {
+      await page.goto(`${BASE}/shallow-test/suspends-on-search-params`);
+      await waitForAppRouterHydration(page);
+      await page.locator("#input").click();
+      // Enter writes the URL with pushState.
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#loaded")).toHaveText("pushed");
+      await expectInputToKeepFocus(page, "");
+    });
+  });
+
+  // Ported from cloudflare/vinext#2835 (by @sensei-woo), issue #1541: a
+  // pushState made after a Back/Forward traversal must not alias the
+  // traversed-to entry, or the next Back restores its snapshot and
+  // usePathname() freezes on a stale pathname while the URL moves on.
+  test("usePathname stays in sync with the URL through back/forward around interleaved pushState", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/shallow-test`);
+    await waitForAppRouterHydration(page);
+
+    // Two shallow pushes: /shallow-test -> /shallow-test/sub -> ?filter=active
+    await page.locator('[data-testid="push-path"]').click({ noWaitAfter: true });
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText(
+      "pathname: /shallow-test/sub",
+    );
+    await page.locator('[data-testid="push-filter"]').click({ noWaitAfter: true });
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText("pathname: /shallow-test");
+    await expect(page.locator('[data-testid="search"]')).toHaveText("search: filter=active");
+
+    // Traverse back, then push again from the restored entry.
+    await page.goBack();
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText(
+      "pathname: /shallow-test/sub",
+    );
+    await page.locator('[data-testid="push-filter"]').click({ noWaitAfter: true });
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText("pathname: /shallow-test");
+
+    // The Back after a post-traversal pushState is the aliasing case.
+    await page.goBack();
+    await expect.poll(() => new URL(page.url()).pathname).toBe("/shallow-test/sub");
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText(
+      "pathname: /shallow-test/sub",
+    );
+    await expect(page.locator('[data-testid="search"]')).toHaveText("search: ");
+
+    await page.goForward();
+    await expect.poll(() => new URL(page.url()).pathname).toBe("/shallow-test");
+    await expect(page.locator('[data-testid="pathname"]')).toHaveText("pathname: /shallow-test");
+    await expect(page.locator('[data-testid="search"]')).toHaveText("search: filter=active");
+  });
+
   // Ported from Next.js:
   // test/e2e/app-dir/shallow-routing/shallow-routing.test.ts
   // https://github.com/vercel/next.js/blob/v16.2.6/test/e2e/app-dir/shallow-routing/shallow-routing.test.ts

@@ -19,6 +19,7 @@ import {
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import type { AppRscHandlerRoute, CreateAppRscHandlerOptions } from "./app-rsc-handler.js";
+import { copyLinkHeaderProvenance } from "./app-response-header-provenance.js";
 import {
   APP_METADATA_RESPONSE_STAGE_NO_MATCH_HEADER,
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
@@ -44,7 +45,7 @@ import { traceAppPageRender } from "./app-page-tracing.js";
 import { getRenderedConcreteUrlPathsForRoute } from "./pregenerated-concrete-paths.js";
 import { runWithPrerenderWorkUnit } from "./prerender-work-unit-setup.js";
 import { stripInheritedResponseStageCookies } from "./response-stage-policy.js";
-import { traceFindPageComponents } from "./pages-execution-tracing.js";
+import { tracePrepareRouteModule, traceRouteModuleLoad } from "./pages-execution-tracing.js";
 import { runOutsideWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import {
   cloneRequestWithHeaders,
@@ -218,7 +219,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
   const route = match?.route ?? null;
   if (route) {
     if (options.ensureRouteLoaded) {
-      await traceFindPageComponents(route.pattern, () => options.ensureRouteLoaded!(route));
+      await traceRouteModuleLoad(route.pattern, () => options.ensureRouteLoaded!(route));
     }
     if (
       (props.kind === "app-page" && route.routeHandler) ||
@@ -329,6 +330,10 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
           // A transported length belongs to neither the Pages render nor API
           // body. User code remains free to author the final Content-Length.
           preHandlerHeaders?.delete("Content-Length");
+          const middlewareResponseHeaders =
+            props.middlewareResponseHeaders === null
+              ? null
+              : new Headers(props.middlewareResponseHeaders);
           const renderPagesFallback = options.renderPagesFallback;
           let pagesResponse = await runOutsideWorkStoreScope(() =>
             renderPagesFallback({
@@ -344,7 +349,9 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
               isDataRequest: props.isDataRequest,
               isRscRequest: props.isRscRequest,
               matchKind: props.matchKind,
-              middlewareContext,
+              middlewareContext: middlewareResponseHeaders
+                ? { ...middlewareContext, headers: middlewareResponseHeaders }
+                : middlewareContext,
               ...(props.noFallbackRoutes
                 ? {
                     // The request stage routes on past a rejection.
@@ -363,9 +370,12 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
           if (!pagesResponse) {
             return new Response("Invalid vinext App response stage", { status: 404 });
           }
-          if (preHandlerHeaders) {
-            pagesResponse = stripInheritedResponseStageCookies(pagesResponse, preHandlerHeaders);
+          // The request stage re-adds middleware's cookies ahead of these.
+          const inheritedHeaders = new Headers(preHandlerHeaders);
+          for (const cookie of middlewareResponseHeaders?.getSetCookie() ?? []) {
+            inheritedHeaders.append("Set-Cookie", cookie);
           }
+          pagesResponse = stripInheritedResponseStageCookies(pagesResponse, inheritedHeaders);
           return pagesResponse;
         }
 
@@ -374,13 +384,23 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
         }
         const searchParams = new URL(props.resolvedUrl, request.url).searchParams;
         const renderParams = props.params;
-        options.setNavigationContext({
-          pathname: props.canonicalPathname,
-          searchParams,
-          params: renderParams,
-        });
-        const rootParams = pickRootParams(renderParams, route.rootParamNames);
-        setRootParams(rootParams);
+        const setMatchedRouteContext = () => {
+          options.setNavigationContext({
+            pathname: props.canonicalPathname,
+            searchParams,
+            params: renderParams,
+          });
+          const matchedRootParams = pickRootParams(renderParams, route.rootParamNames);
+          setRootParams(matchedRootParams);
+          return matchedRootParams;
+        };
+        // The response stage prepares the route module it renders, as Next.js's
+        // templates do (`RouteModule.prepare`); its edge route handler template
+        // (edge-app-route.ts) doesn't.
+        const rootParams =
+          props.kind === "app-route-handler" && isEdgeRouteHandler(route.routeHandler)
+            ? setMatchedRouteContext()
+            : tracePrepareRouteModule(setMatchedRouteContext);
 
         if (props.kind === "app-route-handler") {
           setCurrentFetchSoftTags(
@@ -456,6 +476,7 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
           searchParams,
           scriptNonce: props.scriptNonce ?? undefined,
           renderMode: normalized.renderMode,
+          regeneratesDataEntry: stageOptions?.regeneratesDataEntry === true,
           renderWholeDocument: stageOptions?.renderWholeDocument === true,
         });
       },
@@ -473,5 +494,9 @@ export async function renderAppWorkerResponseStage<TRoute extends AppRscHandlerR
     await closeAfterResponse(requestContext);
     throw error;
   }
-  return closeAfterResponseWithBody(response, requestContext);
+  // closeAfterResponseWithBody rebuilds a streamed response, so carry the
+  // in-memory header marks over for the transport serializers to read.
+  const closedResponse = closeAfterResponseWithBody(response, requestContext);
+  copyLinkHeaderProvenance(response.headers, closedResponse.headers);
+  return closedResponse;
 }

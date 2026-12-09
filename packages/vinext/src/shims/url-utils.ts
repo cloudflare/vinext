@@ -184,6 +184,19 @@ export function withBasePath(path: string, basePath: string): string {
 }
 
 /**
+ * Finish a prefixed interpolated `//...` app path written as a dot-segment
+ * path (`<prefix>/.//...`, so URL helpers keep it a path): normalize its
+ * trailing slash while it is still a local path, then drop the `/.`. A domain
+ * locale URL keeps its origin, as Next.js normalizes the path before joining
+ * the domain.
+ */
+export function finishInterpolatedDoubleSlashPath(url: string, trailingSlash: boolean): string {
+  const origin = /^[a-z][a-z\d+.-]*:\/\/[^/?#]*/i.exec(url)?.[0] ?? "";
+  const path = normalizePathTrailingSlash(url.slice(origin.length), trailingSlash);
+  return origin + path.replace(/\/\.(?=[/?#]|$)/, "");
+}
+
+/**
  * Resolve a potentially relative href against the current URL.
  * Handles: "#hash", "?query", "?query#hash", and relative paths.
  */
@@ -248,7 +261,13 @@ export function toBrowserNavigationHref(href: string, currentUrl?: string, baseP
     return basePath;
   }
 
-  if (resolved.startsWith("?") || resolved.startsWith("#")) {
+  // A relative href resolved on a `<basePath>//...` page keeps that page's
+  // app path, which is not a protocol-relative URL.
+  if (
+    resolved.startsWith("?") ||
+    resolved.startsWith("#") ||
+    (resolved.startsWith("//") && href !== resolved)
+  ) {
     return basePath + resolved;
   }
 
@@ -287,7 +306,17 @@ export function isHashOnlyBrowserUrlChange(
     // Keep this raw comparison distinct from the App Router planner's parsed
     // search-param comparison until their separate navigation lifecycles are
     // deliberately unified.
-    return currentPathname === nextPathname && current.search === next.search && next.hash !== "";
+    //
+    // Adding, changing or removing the hash (/page#a -> /page) is hash-only:
+    // Next.js `onlyAHashChange` compares `oldHash !== newHash`
+    // (shared/lib/router/router.ts), and leaving a hash scrolls to the top
+    // instead of fetching the page again. The same URL with no hash on either
+    // side is not hash-only. Adapted from cloudflare/vinext#2083.
+    return (
+      currentPathname === nextPathname &&
+      current.search === next.search &&
+      (next.hash !== "" || current.hash !== "")
+    );
   } catch {
     return false;
   }

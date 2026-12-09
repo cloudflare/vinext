@@ -11,7 +11,9 @@ import {
 } from "../packages/vinext/src/shims/link-prefetch.js";
 import {
   APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
+  APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+  VINEXT_STATIC_SHELL_HEADER,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import {
   NEXT_ROUTER_PREFETCH_HEADER,
@@ -58,6 +60,13 @@ type CapturedPrefetchLinkElement = {
 
 const linkPrefetchRoutes = [
   { canPrefetchLoadingShell: false, patternParts: ["viewport-prefetch-target"], isDynamic: false },
+  // An encoded path delimiter keeps a Cache Components href learning-only, so
+  // it has no static shell.
+  {
+    canPrefetchLoadingShell: false,
+    patternParts: ["encoded-prefetch-target", ":id"],
+    isDynamic: true,
+  },
   { canPrefetchLoadingShell: false, patternParts: ["intent-prefetch-target"], isDynamic: false },
   { canPrefetchLoadingShell: false, patternParts: ["touch-prefetch-target"], isDynamic: false },
   {
@@ -1005,6 +1014,8 @@ describe("Link onNavigate prop", () => {
       currentTarget: { hasAttribute(name: string): boolean; target: string };
     }>;
     locationOverrides?: Record<string, unknown>;
+    /** Calls the anchor's onClick; the default awaits what it returns. */
+    invokeClick?: (handler: (event: unknown) => unknown, event: unknown) => unknown;
   }) {
     vi.resetModules();
 
@@ -1071,7 +1082,10 @@ describe("Link onNavigate prop", () => {
       ...args.clickEvent,
     };
 
-    await onClickHandler(clickEvent);
+    await (args.invokeClick ?? ((handler, event) => handler(event)))(
+      onClickHandler as (event: unknown) => unknown,
+      clickEvent,
+    );
 
     return {
       clickEvent,
@@ -1083,6 +1097,41 @@ describe("Link onNavigate prop", () => {
       replaceState,
     };
   }
+
+  // Ported from Next.js: with `experimental.concurrentRouterQueue`, the
+  // navigator's stub throws inside the click handler (client/app-dir/link.tsx
+  // calls navigate() synchronously), not as an unhandled rejection.
+  it("throws the router queue gate synchronously from the click handler", async () => {
+    const gateError = new Error("concurrent router queue");
+    vi.doMock("../packages/vinext/src/shims/internal/app-router-queue.js", () => ({
+      callServerThroughRouterQueue: <T>(run: () => Promise<T>) => run(),
+      enterNavigatorOperation: () => {
+        throw gateError;
+      },
+    }));
+    let thrownSynchronously: unknown = null;
+    let returned: unknown;
+    try {
+      const result = await renderLinkAndClick({
+        href: "/subpage",
+        clickEvent: {},
+        invokeClick: (handler, event) => {
+          try {
+            returned = handler(event);
+          } catch (error) {
+            thrownSynchronously = error;
+          }
+        },
+      });
+      expect(thrownSynchronously).toBe(gateError);
+      expect(returned).toBeUndefined();
+      // preventDefault runs before the gate, as in Next.js.
+      expect(result.clickEvent.defaultPrevented).toBe(true);
+      expect(result.navigate).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("../packages/vinext/src/shims/internal/app-router-queue.js");
+    }
+  });
 
   it("fires onClick and onNavigate for an internal click", async () => {
     const onClick = vi.fn();
@@ -1722,12 +1771,16 @@ async function renderIsolatedLink(options: {
     const anchor = { href: options.href } as HTMLAnchorElement;
     capturedAnchorProps.ref?.(anchor);
 
-    for (const effect of effects) {
-      effect();
-    }
+    const cleanups = effects.map((effect) => effect());
+    // Runs the first Link's effect cleanups, as unmounting it would.
+    const unmount = (): void => {
+      for (const cleanup of cleanups.reverse()) cleanup?.();
+    };
 
     // Mounts one more Link from the same module instance and runs its effects.
-    const mountAnotherLink = (href: string): void => {
+    const mountAnotherLink = (
+      href: string,
+    ): { anchor: HTMLAnchorElement; anchorProps?: CapturedAnchorProps; unmount(): void } => {
       const firstEffect = effects.length;
       capturedAnchorProps = undefined;
       ReactDOMServer.renderToString(
@@ -1735,10 +1788,16 @@ async function renderIsolatedLink(options: {
       );
       // The render above reassigns capturedAnchorProps through captureAnchor.
       const anotherAnchorProps = capturedAnchorProps as CapturedAnchorProps | undefined;
-      anotherAnchorProps?.ref?.({ href } as HTMLAnchorElement);
-      for (const effect of effects.slice(firstEffect)) {
-        effect();
-      }
+      const anotherAnchor = { href } as HTMLAnchorElement;
+      anotherAnchorProps?.ref?.(anotherAnchor);
+      const anotherCleanups = effects.slice(firstEffect).map((effect) => effect());
+      return {
+        anchor: anotherAnchor,
+        anchorProps: anotherAnchorProps,
+        unmount: () => {
+          for (const cleanup of anotherCleanups.reverse()) cleanup?.();
+        },
+      };
     };
 
     return {
@@ -1749,6 +1808,7 @@ async function renderIsolatedLink(options: {
       navigate,
       pagePrefetchLinks,
       restoreNodeEnv,
+      unmount,
     };
   } catch (error) {
     restoreNodeEnv();
@@ -1993,6 +2053,165 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  it("drops a hover prefetch held by the revalidation cooldown once its Link leaves", async () => {
+    // Next.js cancels the Link's intent task when it leaves or unmounts
+    // (cancelPrefetchTask in client/components/links.ts), so a task the
+    // cooldown holds is never sent.
+    for (const leaves of [true, false]) {
+      const observer = stubIntersectionObserver();
+      const result = await renderIsolatedLink({
+        href: "/viewport-prefetch-target",
+        nodeEnv: "production",
+      });
+      // The viewport prefetch fails, so the hover makes its own request.
+      result.fetch.mockRejectedValueOnce(new Error("offline"));
+
+      try {
+        observer.dispatchIntersectingEntry(result.anchor);
+        await waitForFetchCalls(result.fetch, 1);
+        await flushPrefetchTasks();
+
+        const { startAppPrefetchRevalidationCooldown } =
+          await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+        startAppPrefetchRevalidationCooldown();
+        result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+        await flushPrefetchTasks();
+        expect(result.fetch).toHaveBeenCalledTimes(1);
+
+        if (leaves) observer.dispatchIntersectingEntry(result.anchor, false);
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        await flushPrefetchTasks();
+        expect(result.fetch).toHaveBeenCalledTimes(leaves ? 1 : 2);
+      } finally {
+        result.restoreNodeEnv();
+      }
+    }
+  });
+
+  it("drops a held hover prefetch when its Link unmounts without an IntersectionObserver", async () => {
+    vi.stubGlobal("IntersectionObserver", undefined);
+    const result = await renderIsolatedLink({
+      href: "/viewport-prefetch-target",
+      nodeEnv: "production",
+    });
+
+    try {
+      const { startAppPrefetchRevalidationCooldown } =
+        await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+      startAppPrefetchRevalidationCooldown();
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await flushPrefetchTasks();
+      expect(result.fetch).not.toHaveBeenCalled();
+
+      result.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      await flushPrefetchTasks();
+      expect(result.fetch).not.toHaveBeenCalled();
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it.each([
+    { replacement: "enters before the cooldown ends", probes: true },
+    { replacement: "enters after the cooldown ends", probes: true },
+    { replacement: "leaves while its prefetch is set up", probes: false },
+  ] as const)(
+    "shares a held rewrite alias probe with a replacement Link that $replacement",
+    async ({ replacement, probes }) => {
+      const observer = stubIntersectionObserver();
+      const result = await renderIsolatedLink({
+        href: "/intent-prefetch-target",
+        nodeEnv: "production",
+        props: { prefetch: true },
+        windowOverrides: {
+          __VINEXT_CLIENT_REWRITES__: {
+            beforeFiles: [
+              { source: "/intent-prefetch-target", destination: "/viewport-prefetch-target" },
+            ],
+            afterFiles: [],
+            fallback: [],
+          },
+        },
+      });
+      const methodOf = (call: unknown[] | undefined) =>
+        (call?.[1] as RequestInit | undefined)?.method ?? "GET";
+
+      try {
+        // The rewrite destination is prefetched (its payload, then its loading
+        // shell), so the source Link only sends a HEAD probe for its own URL.
+        observer.dispatchIntersectingEntry(
+          result.mountAnotherLink("/viewport-prefetch-target").anchor,
+        );
+        await waitForFetchCalls(result.fetch, 2);
+        await flushPrefetchTasks();
+        expect(result.fetch.mock.calls.map(methodOf)).toEqual(["GET", "GET"]);
+
+        const { startAppPrefetchRevalidationCooldown } =
+          await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+        startAppPrefetchRevalidationCooldown();
+        observer.dispatchIntersectingEntry(result.anchor);
+        await flushPrefetchTasks();
+        result.unmount();
+        if (replacement !== "enters after the cooldown ends") {
+          const another = result.mountAnotherLink("/intent-prefetch-target");
+          observer.dispatchIntersectingEntry(another.anchor);
+          if (replacement === "leaves while its prefetch is set up") {
+            // Hovering starts its prefetch now; the viewport one would only
+            // start after it left.
+            another.anchorProps?.onMouseEnter?.({ currentTarget: another.anchor });
+            another.unmount();
+          }
+          await flushPrefetchTasks();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        await flushPrefetchTasks();
+        if (replacement === "enters after the cooldown ends") {
+          // The held probe was dropped with its Link.
+          expect(result.fetch).toHaveBeenCalledTimes(2);
+          observer.dispatchIntersectingEntry(
+            result.mountAnotherLink("/intent-prefetch-target").anchor,
+          );
+        }
+        if (probes) {
+          await waitForFetchCalls(result.fetch, 3);
+          expect(methodOf(result.fetch.mock.calls[2])).toBe("HEAD");
+        }
+        await flushPrefetchTasks();
+        expect(result.fetch).toHaveBeenCalledTimes(probes ? 3 : 2);
+      } finally {
+        result.restoreNodeEnv();
+      }
+    },
+  );
+
+  it("ignores hover on a Link that isn't visible yet", async () => {
+    // Next.js: rescheduleLinkPrefetch in client/components/links.ts schedules
+    // nothing for an instance that isn't visible, so no request is held by the
+    // revalidation cooldown and sent after the Link has gone.
+    for (const duringCooldown of [false, true]) {
+      stubIntersectionObserver();
+      const result = await renderIsolatedLink({
+        href: "/viewport-prefetch-target",
+        nodeEnv: "production",
+      });
+
+      try {
+        if (duringCooldown) {
+          const { startAppPrefetchRevalidationCooldown } =
+            await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+          startAppPrefetchRevalidationCooldown();
+        }
+        result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        await flushPrefetchTasks();
+        expect(result.fetch).not.toHaveBeenCalled();
+      } finally {
+        result.restoreNodeEnv();
+      }
+    }
+  });
+
   it("preserves Pages Router viewport, explicit, and intent prefetches for a bot user agent", async () => {
     const botWindowOverrides = {
       __NEXT_DATA__: {
@@ -2076,6 +2295,142 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
+  // Ported from Next.js's segment cache scheduler: a segment that exports
+  // `prefetch = "force-disabled"` never initiates a prefetch
+  // (`StaticPrefetchDisabled`), and the page is the one vinext prefetches.
+  it.each([
+    ["an automatic prefetch", {}],
+    ["prefetch={true}", { prefetch: true }],
+  ] as const)(
+    "never prefetches a page that exports prefetch = force-disabled: %s",
+    async (_name, props) => {
+      const observer = stubIntersectionObserver();
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      const result = await renderIsolatedLink({
+        href: "/disabled-prefetch-target",
+        nodeEnv: "production",
+        props,
+        windowOverrides: {
+          __VINEXT_LINK_PREFETCH_ROUTES__: [
+            {
+              canPrefetchLoadingShell: false,
+              isDynamic: false,
+              patternParts: ["disabled-prefetch-target"],
+              prefetchDisabled: true,
+            },
+          ],
+        },
+      });
+
+      try {
+        observer.dispatchIntersectingEntry(result.anchor);
+        result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+        await flushPrefetchTasks();
+
+        expect(result.fetch).not.toHaveBeenCalled();
+      } finally {
+        result.restoreNodeEnv();
+      }
+    },
+  );
+
+  // Next.js's `prefetch()` turns `locale: false` into the locale `as` carries,
+  // or the default one, before it runs the client router filter (`_bfl`).
+  it("checks the client router filter for `<Link locale={false}>` with the default locale", async () => {
+    const componentsKey = Symbol.for("vinext.pagesRouter.components");
+    vi.stubEnv("__VINEXT_HAS_PAGES_ROUTER", "true");
+    const result = await renderIsolatedLink({
+      appNavigation: false,
+      href: "/dashboard",
+      nodeEnv: "production",
+      props: { locale: false, prefetch: false },
+      windowOverrides: {
+        location: {
+          href: "https://example.com/fr/current",
+          origin: "https://example.com",
+          pathname: "/fr/current",
+          search: "",
+        },
+        // app/en/dashboard/[id]/page.js
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: false,
+            patternParts: ["en", "dashboard", ":id"],
+            isDynamic: true,
+          },
+        ],
+        __VINEXT_PAGES_LINK_PREFETCH_ROUTES__: [
+          { canPrefetchLoadingShell: false, patternParts: ["dashboard"], isDynamic: false },
+        ],
+        __NEXT_DATA__: { buildId: "test-build", page: "/current", props: {}, query: {} },
+        __VINEXT_DEFAULT_LOCALE__: "en",
+        __VINEXT_LOCALE__: "fr",
+        __VINEXT_LOCALES__: ["en", "fr"],
+      },
+    });
+
+    try {
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await vi.waitFor(() =>
+        expect(
+          (globalThis as Record<symbol, Record<string, unknown> | undefined>)[componentsKey]?.[
+            "/en/dashboard"
+          ],
+        ).toEqual({ __appRouter: true }),
+      );
+    } finally {
+      result.restoreNodeEnv();
+      delete (globalThis as Record<symbol, unknown>)[componentsKey];
+    }
+  });
+
+  // Next.js's Link calls `prefetch(href, as, { locale })` with the `as` it was
+  // given, so the client router filter sees `/modal`, not `/fr/modal`.
+  it("checks the client router filter with the `as` path the Link was given", async () => {
+    const componentsKey = Symbol.for("vinext.pagesRouter.components");
+    vi.stubEnv("__VINEXT_HAS_PAGES_ROUTER", "true");
+    const result = await renderIsolatedLink({
+      appNavigation: false,
+      href: "/modal",
+      nodeEnv: "production",
+      props: { prefetch: false },
+      windowOverrides: {
+        location: {
+          href: "https://example.com/fr/current",
+          origin: "https://example.com",
+          pathname: "/fr/current",
+          search: "",
+        },
+        // app/modal/[id]/page.js
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          { canPrefetchLoadingShell: false, patternParts: ["modal", ":id"], isDynamic: true },
+        ],
+        __VINEXT_PAGES_LINK_PREFETCH_ROUTES__: [
+          { canPrefetchLoadingShell: false, patternParts: ["modal"], isDynamic: false },
+        ],
+        __NEXT_DATA__: { buildId: "test-build", page: "/current", props: {}, query: {} },
+        __VINEXT_DEFAULT_LOCALE__: "en",
+        __VINEXT_LOCALE__: "fr",
+        __VINEXT_LOCALES__: ["en", "fr"],
+      },
+    });
+
+    try {
+      expect(result.capturedAnchorProps.href).toBe("/fr/modal");
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      await vi.waitFor(() =>
+        expect(
+          (globalThis as Record<symbol, Record<string, unknown> | undefined>)[componentsKey]?.[
+            "/fr/modal"
+          ],
+        ).toEqual({ __appRouter: true }),
+      );
+    } finally {
+      result.restoreNodeEnv();
+      delete (globalThis as Record<symbol, unknown>)[componentsKey];
+    }
+  });
+
   it("re-prefetches visible links after the prefetch cache is invalidated", async () => {
     const observer = stubIntersectionObserver();
 
@@ -2102,6 +2457,80 @@ describe("Link prefetch scheduling", () => {
           credentials: "include",
           priority: "low",
         }),
+      );
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  // #2718: <Link> prefetch setup shares router.prefetch()'s cancellation. These
+  // are the Link versions of the "#2707" cases in tests/prefetch-cache.test.ts.
+  // The first intent prefetch starts while the lazily imported prefetch
+  // modules are still loading, which is the window under test.
+  it("does not repopulate the prefetch cache when invalidated during Link prefetch setup", async () => {
+    const result = await renderIsolatedLink({
+      href: "/intent-prefetch-target",
+      nodeEnv: "production",
+    });
+    const { getPrefetchCache, invalidatePrefetchCache } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+
+    try {
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      // router.refresh() reaches this before the setup above registers anything.
+      invalidatePrefetchCache({ pingVisibleLinks: false });
+      await flushPrefetchTasks();
+
+      expect(result.fetch).not.toHaveBeenCalled();
+      expect(getPrefetchCache().size).toBe(0);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  // These two differ only in where the navigation goes, so together they pin
+  // the destination scoping: a global counter passes the first and fails the
+  // second.
+  it("cancels Link prefetch setup superseded by a navigation to the same route", async () => {
+    const result = await renderIsolatedLink({
+      href: "/intent-prefetch-target",
+      nodeEnv: "production",
+    });
+    const { appRouterInstance } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    // The navigation's scroll handling reads <html>'s dataset.
+    Object.assign(document, { documentElement: { dataset: {}, style: {} } });
+
+    try {
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      appRouterInstance.push("/intent-prefetch-target");
+      await flushPrefetchTasks();
+
+      expect(result.fetch).not.toHaveBeenCalled();
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("leaves Link prefetch setup alone when the navigation goes elsewhere", async () => {
+    const result = await renderIsolatedLink({
+      href: "/intent-prefetch-target",
+      nodeEnv: "production",
+    });
+    const { appRouterInstance } =
+      await import("../packages/vinext/src/shims/app-router-navigation.js");
+    // The navigation's scroll handling reads <html>'s dataset.
+    Object.assign(document, { documentElement: { dataset: {}, style: {} } });
+
+    try {
+      result.capturedAnchorProps.onMouseEnter?.({ currentTarget: result.anchor });
+      appRouterInstance.push("/viewport-prefetch-target");
+      await waitForFetchCalls(result.fetch, 1);
+
+      expectCanonicalRscFetchCall(
+        result.fetch.mock.calls[0],
+        "/intent-prefetch-target",
+        expect.objectContaining({ priority: "high" }),
       );
     } finally {
       result.restoreNodeEnv();
@@ -2356,8 +2785,9 @@ describe("Link prefetch scheduling", () => {
   });
 
   it("validates the navigation runtime once per runtime instead of on every Link render", async () => {
-    // A shallow Link only viewport-prefetches under the App Router, so
-    // observe() calls show which router each Link resolved.
+    // Every probe Link is observed: a shallow Pages Link also viewport-
+    // prefetches, for the App Router marker only. The reads of each runtime's
+    // RSC bootstrap show which runtime a Link validated.
     const observer = stubIntersectionObserver();
     const result = await renderIsolatedLink({
       href: "/viewport-prefetch-target",
@@ -2392,27 +2822,31 @@ describe("Link prefetch scheduling", () => {
       expect(counted.reads()).toBe(1);
       expect(observer.observe).toHaveBeenCalledTimes(3);
 
-      // A replacement runtime is validated again, and Links follow it.
+      // A replacement runtime is validated again, and Links follow it: once
+      // for the render and once for the mount registering the visible-link
+      // ping on it.
       const replacementCounted = createCountedRscBootstrap();
       const replacement = createTestNavigationRuntime(undefined);
       Reflect.set(replacement.bootstrap, "rsc", replacementCounted.bootstrap);
       Reflect.set(window, runtimeKey, replacement);
       result.mountAnotherLink("/blog/hello");
-      expect(replacementCounted.reads()).toBe(1);
-      expect(observer.observe).toHaveBeenCalledTimes(3);
+      expect(replacementCounted.reads()).toBe(2);
+      expect(observer.observe).toHaveBeenCalledTimes(4);
 
-      // A malformed function table goes through full validation.
+      // A malformed function table goes through full validation, and the ping
+      // registration replaces the malformed runtime with a valid one.
       Reflect.set(replacement, "functions", null);
       expect(() => result.mountAnotherLink("/products/1")).not.toThrow();
-      expect(replacementCounted.reads()).toBe(2);
-      expect(observer.observe).toHaveBeenCalledTimes(3);
-
-      // So does the valid table that replaces it, once for the render and
-      // once for the mount registering the visible-link ping on it.
-      Reflect.set(replacement, "functions", { navigate: result.navigate });
-      result.mountAnotherLink("/clothing/shirt");
       expect(replacementCounted.reads()).toBe(4);
-      expect(observer.observe).toHaveBeenCalledTimes(4);
+      expect(Reflect.get(window, runtimeKey)).not.toBe(replacement);
+      expect(observer.observe).toHaveBeenCalledTimes(5);
+
+      // So does a valid table installed again in its place.
+      Reflect.set(replacement, "functions", { navigate: result.navigate });
+      Reflect.set(window, runtimeKey, replacement);
+      result.mountAnotherLink("/clothing/shirt");
+      expect(replacementCounted.reads()).toBe(6);
+      expect(observer.observe).toHaveBeenCalledTimes(6);
     } finally {
       result.restoreNodeEnv();
     }
@@ -2672,12 +3106,85 @@ describe("Link prefetch scheduling", () => {
     }
   });
 
-  it("prefetches visible links with search params as non-consumable shells", async () => {
+  it("prefetches visible links with search params as static shells", async () => {
     vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
     const observer = stubIntersectionObserver();
 
     const result = await renderIsolatedLink({
       href: "/viewport-prefetch-target?searchParam=a_PPR",
+      nodeEnv: "production",
+    });
+
+    try {
+      // The shell request is answered with a partial static shell; the route
+      // tree request before it with an empty tree.
+      result.fetch.mockImplementation((_input, init) =>
+        Promise.resolve(
+          createFlightResponse(
+            "",
+            (init?.headers as Headers | undefined)?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER) ===
+              "/_tree"
+              ? {}
+              : { [VINEXT_STATIC_SHELL_HEADER]: "partial" },
+          ),
+        ),
+      );
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 2);
+
+      // Like Next.js's segment cache, the route tree comes first
+      // (fetchRouteOnCacheMiss, segment-cache/cache.ts), then the shell.
+      const treeInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      const treeHeaders = treeInit?.headers as Headers | undefined;
+      expect(treeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
+
+      // Ported from Next.js:
+      // test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
+      // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
+      expectCanonicalRscFetchCall(
+        result.fetch.mock.calls[1],
+        "/viewport-prefetch-target",
+        expect.objectContaining({
+          credentials: "include",
+          priority: "low",
+        }),
+      );
+      const fetchedInput = result.fetch.mock.calls[1]?.[0];
+      expect(typeof fetchedInput).toBe("string");
+      const fetchedUrl = new URL(fetchedInput as string, "https://example.com");
+      expect(fetchedUrl.searchParams.get("searchParam")).toBe("a_PPR");
+      const fetchInit = result.fetch.mock.calls[1]?.[1] as RequestInit | undefined;
+      // Like Next.js's static prefetch, the shell never renders search params,
+      // so every query string of the page shares it.
+      expect((fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      );
+      expect((fetchInit?.headers as Headers | undefined)?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe(
+        "1",
+      );
+      expect(
+        (fetchInit?.headers as Headers | undefined)?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
+      ).not.toBe("/_tree");
+      await flushPrefetchTasks();
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const entry = Array.from(getPrefetchCache().values()).find(
+        (candidate) => candidate.prefetchKind !== "route-tree",
+      );
+      expect(entry?.cacheForNavigation).toBe(false);
+      expect(entry?.prefetchKind).toBe("static-shell");
+      expect(entry?.searchAgnosticShell).not.toBe(true);
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("prefetches a query href of a route without a static shell as a non-consumable shell", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+
+    const result = await renderIsolatedLink({
+      href: "/encoded-prefetch-target/a%2Fb?searchParam=a_PPR",
       nodeEnv: "production",
     });
 
@@ -2690,7 +3197,7 @@ describe("Link prefetch scheduling", () => {
       // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
       expectCanonicalRscFetchCall(
         result.fetch.mock.calls[0],
-        "/viewport-prefetch-target",
+        "/encoded-prefetch-target/a%2Fb",
         expect.objectContaining({
           credentials: "include",
           priority: "low",
@@ -2714,6 +3221,173 @@ describe("Link prefetch scheduling", () => {
       expect(entry?.optimisticRouteShell).toBe(true);
       expect(entry?.searchAgnosticShell).toBe(true);
     } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("prefetches a full Link to a route with an unstable_instant config as an automatic one", async () => {
+    // Next.js ignores a full prefetch of a route that sets `unstable_instant`
+    // (`SubtreeHasInstant` in the segment cache's scheduler).
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+
+    const result = await renderIsolatedLink({
+      href: "/instant-target",
+      nodeEnv: "production",
+      props: { prefetch: true },
+      windowOverrides: {
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: false,
+            instant: "static",
+            isDynamic: false,
+            patternParts: ["instant-target"],
+          },
+        ],
+      },
+    });
+
+    try {
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 2);
+      await flushPrefetchTasks();
+
+      // The automatic prefetch's route tree (segment-cache/cache.ts
+      // fetchRouteOnCacheMiss), then its static shell: no full prefetch.
+      expect(result.fetch).toHaveBeenCalledTimes(2);
+      const treeInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      const treeHeaders = treeInit?.headers as Headers | undefined;
+      expect(treeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
+      const fetchInit = result.fetch.mock.calls[1]?.[1] as RequestInit | undefined;
+      expect((fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      );
+      expect((fetchInit?.headers as Headers | undefined)?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe(
+        "1",
+      );
+    } finally {
+      result.restoreNodeEnv();
+    }
+  });
+
+  // Ported from Next.js's Partial Prefetching (vercel/next.js#94510): a Link
+  // to a route that opts in prefetches its App Shell by default, and
+  // `prefetch={true}` / `prefetch="navigation"` prefetch it up to their stage,
+  // never as a legacy full prefetch. Those two go in Next's two phases
+  // (scheduler.ts:2672-2686): the App Shell first, then, once it settled, the
+  // stage, as a runtime request (test/e2e/app-dir/segment-cache/
+  // prefetch-static-shell, "speculative: uses a runtime prefetch when the
+  // page reads searchParams": the shell is static, the prefetch runtime).
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/segment-cache/scheduler.ts
+  it.each([
+    [undefined, "prefetch-app-shell"],
+    [true, "prefetch-partial"],
+    ["navigation", "prefetch-partial-navigation"],
+  ] as const)(
+    "prefetches a Link with prefetch=%s to a Partial Prefetching route as %s",
+    async (prefetch, renderMode) => {
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      const observer = stubIntersectionObserver();
+
+      const result = await renderIsolatedLink({
+        href: "/partial-target",
+        nodeEnv: "production",
+        props: prefetch === undefined ? {} : { prefetch },
+        windowOverrides: {
+          __VINEXT_LINK_PREFETCH_ROUTES__: [
+            {
+              canPrefetchLoadingShell: false,
+              isDynamic: false,
+              partialPrefetching: true,
+              patternParts: ["partial-target"],
+            },
+          ],
+        },
+      });
+
+      try {
+        result.fetch.mockImplementation(() => {
+          const response = createFlightResponse("partial prefetch");
+          response.headers.set("X-Vinext-Static-Shell", "partial");
+          return Promise.resolve(response);
+        });
+        observer.dispatchIntersectingEntry(result.anchor);
+        // The route's tree first (cache.ts:1887-1902), then the App Shell.
+        const calls = prefetch === undefined ? 2 : 3;
+        await waitForFetchCalls(result.fetch, calls);
+        await flushPrefetchTasks();
+
+        expect(result.fetch).toHaveBeenCalledTimes(calls);
+        const headersAt = (index: number) =>
+          (result.fetch.mock.calls[index]?.[1] as RequestInit | undefined)?.headers as
+            | Headers
+            | undefined;
+        expect(headersAt(0)?.get("next-router-segment-prefetch")).toBe("/_tree");
+        // The App Shell is the stored one: a static per-segment request.
+        expect(headersAt(1)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe("prefetch-app-shell");
+        expect(headersAt(1)?.get("next-router-prefetch")).toBe("1");
+        expect(headersAt(1)?.has("next-router-segment-prefetch")).toBe(true);
+        if (prefetch !== undefined) {
+          expect(headersAt(2)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(renderMode);
+          expect(headersAt(2)?.get("next-router-prefetch")).toBe("2");
+          expect(headersAt(2)?.has("next-router-segment-prefetch")).toBe(false);
+        }
+        const { getPrefetchCache } =
+          await import("../packages/vinext/src/shims/app-router-navigation.js");
+        expect(
+          Array.from(getPrefetchCache().values())
+            .filter((entry) => entry.prefetchKind !== "route-tree")
+            .every((entry) => entry.prefetchKind === "static-shell"),
+        ).toBe(true);
+      } finally {
+        result.restoreNodeEnv();
+      }
+    },
+  );
+
+  it("prefetches a runtime prefetch route's search-param href as its own static shell", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+
+    const result = await renderIsolatedLink({
+      href: "/runtime-target?searchParam=a",
+      nodeEnv: "production",
+      windowOverrides: {
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: false,
+            instant: "runtime",
+            isDynamic: false,
+            patternParts: ["runtime-target"],
+          },
+        ],
+      },
+    });
+
+    try {
+      result.fetch.mockImplementation(() => {
+        const response = createFlightResponse("runtime prefetch");
+        response.headers.set("X-Vinext-Static-Shell", "runtime");
+        return Promise.resolve(response);
+      });
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+
+      const fetchInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      expect((fetchInit?.headers as Headers | undefined)?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      );
+      const { getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const entry = Array.from(getPrefetchCache().values())[0];
+      await entry?.pending;
+      expect(entry?.prefetchKind).toBe("static-shell");
+      // It renders this query's values, so a navigation to it reuses it and
+      // no other query does.
+      expect(entry?.cacheForNavigation).toBe(true);
+      expect(entry?.searchAgnosticShell).toBe(false);
+    } finally {
+      await flushPrefetchTasks();
       result.restoreNodeEnv();
     }
   });
@@ -2758,7 +3432,7 @@ describe("Link prefetch scheduling", () => {
     const observer = stubIntersectionObserver();
 
     const result = await renderIsolatedLink({
-      href: "/viewport-prefetch-target?searchParam=c_PPR",
+      href: "/encoded-prefetch-target/a%2Fb?searchParam=c_PPR",
       nodeEnv: "production",
     });
 
@@ -2766,7 +3440,7 @@ describe("Link prefetch scheduling", () => {
       const { getPrefetchCache, prefetchRscResponse } =
         await import("../packages/vinext/src/shims/app-router-navigation.js");
       prefetchRscResponse(
-        "/viewport-prefetch-target?searchParam=a_PPR&_rsc=first",
+        "/encoded-prefetch-target/a%2Fb?searchParam=a_PPR&_rsc=first",
         Promise.resolve(createFlightResponse("target-page-with-search-param")),
         null,
         null,
@@ -2787,7 +3461,7 @@ describe("Link prefetch scheduling", () => {
       // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/search-params/segment-cache-search-params.test.ts
       expectCanonicalRscFetchCall(
         result.fetch.mock.calls[0],
-        "/viewport-prefetch-target",
+        "/encoded-prefetch-target/a%2Fb",
         expect.objectContaining({
           credentials: "include",
           priority: "low",
@@ -3700,14 +4374,135 @@ describe("Link prefetch scheduling", () => {
       const fullHeaders = fullFetchInit?.headers as Headers | undefined;
       expect(fullHeaders?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBeNull();
       expect(fullHeaders?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
-      expect(fullHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/__PAGE__");
+      expect(fullHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_full");
     } finally {
       await flushPrefetchTasks();
       result.restoreNodeEnv();
     }
   });
 
-  it("prefetches root-param routes through a concrete route tree before the page segment", async () => {
+  it("gates a Cache Components static shell behind the route tree under prefetchInlining", async () => {
+    // Ported from Next.js (cacheComponents: true in both apps):
+    // test/e2e/app-dir/segment-cache/max-prefetch-inlining/max-prefetch-inlining.test.ts
+    // ("deduplicates inlined prefetch requests for the same route") and
+    // test/e2e/app-dir/segment-cache/prefetch-inlining/prefetch-inlining.test.ts,
+    // which reads the route tree's hints from the navigation's history entry.
+    vi.stubEnv("__VINEXT_PREFETCH_INLINING", "true");
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/shared/a/b/c",
+      nodeEnv: "production",
+      windowOverrides: {
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          { patternParts: ["shared", "a", "b", "c"], isDynamic: false },
+        ],
+      },
+    });
+
+    try {
+      let releaseRouteTree: ((response: Response) => void) | undefined;
+      const routeTreeResponse = new Promise<Response>((resolve) => {
+        releaseRouteTree = resolve;
+      });
+      result.fetch
+        .mockImplementationOnce(() => routeTreeResponse)
+        .mockImplementation(() => Promise.resolve(createFlightResponse("Page C")));
+
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+      const routeTreeHeaders = (result.fetch.mock.calls[0]?.[1] as RequestInit | undefined)
+        ?.headers as Headers | undefined;
+      expect(routeTreeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
+
+      // While the route tree is pending, the bundle is already pending too: a
+      // second reveal of the same href spawns nothing.
+      observer.dispatchIntersectingEntry(result.anchor);
+      await flushPrefetchTasks();
+      expect(result.fetch).toHaveBeenCalledTimes(1);
+
+      const tree = {
+        name: "",
+        param: null,
+        prefetchHints: 0b1000000,
+        slots: {
+          children: { name: "__PAGE__", param: null, prefetchHints: 0b10100000, slots: null },
+        },
+      };
+      releaseRouteTree?.(createFlightResponse(`0:${JSON.stringify({ tree, staleTime: -1 })}\n`));
+      await waitForFetchCalls(result.fetch, 2);
+
+      expect(result.fetch).toHaveBeenCalledTimes(2);
+      const shellHeaders = (result.fetch.mock.calls[1]?.[1] as RequestInit | undefined)?.headers as
+        | Headers
+        | undefined;
+      expect(shellHeaders?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      );
+      expect(shellHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).not.toBe("/_tree");
+
+      // The tree lives on the segment cache's route entry for the URL.
+      const { readRouteEntry } =
+        await import("../packages/vinext/src/shims/internal/app-segment-cache.js");
+      expect(
+        readRouteEntry({ nextUrl: null, pathname: "/shared/a/b/c", search: "" })?.tree,
+      ).toEqual(tree);
+    } finally {
+      await flushPrefetchTasks();
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("sends a runtime prefetch as one render request under prefetchInlining", async () => {
+    // Ported from Next.js (cacheComponents: true, prefetchInlining on by
+    // default in v16.4.6):
+    // test/e2e/app-dir/segment-cache/staleness/segment-cache-stale-time.test.ts
+    // ("expires runtime prefetches when their stale time has elapsed").
+    // Next.js's scheduler sends a runtime prefetch as one request
+    // (scheduler.ts, fetchSegmentPrefetchesUsingRuntimeRequest in cache.ts),
+    // never as the route's per-segment tree, whose segments would stand in for
+    // the render and leave out what it renders for the request.
+    vi.stubEnv("__VINEXT_PREFETCH_INLINING", "true");
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/runtime-target",
+      nodeEnv: "production",
+      windowOverrides: {
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: false,
+            instant: "runtime",
+            isDynamic: false,
+            patternParts: ["runtime-target"],
+          },
+        ],
+      },
+    });
+
+    try {
+      result.fetch.mockImplementation(() =>
+        Promise.resolve(createFlightResponse("runtime prefetch")),
+      );
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 1);
+      await flushPrefetchTasks();
+
+      expect(result.fetch).toHaveBeenCalledTimes(1);
+      const headers = (result.fetch.mock.calls[0]?.[1] as RequestInit | undefined)?.headers as
+        | Headers
+        | undefined;
+      expect(headers?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).not.toBe("/_tree");
+      expect(headers?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      );
+    } finally {
+      await flushPrefetchTasks();
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("prefetches a root-param route's static shell under its concrete URL", async () => {
     // Ported from Next.js:
     // test/e2e/app-dir/segment-cache/vary-params/root-params-segment-prefetch.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/segment-cache/vary-params/root-params-segment-prefetch.test.ts
@@ -3729,46 +4524,93 @@ describe("Link prefetch scheduling", () => {
     });
 
     try {
-      let releaseRouteTree: ((response: Response) => void) | undefined;
-      const routeTreeResponse = new Promise<Response>((resolve) => {
-        releaseRouteTree = resolve;
-      });
-      result.fetch
-        .mockImplementationOnce(() => routeTreeResponse)
-        .mockImplementation(() =>
-          Promise.resolve(createFlightResponse("concrete root-param page")),
-        );
+      result.fetch.mockImplementation(() =>
+        Promise.resolve(createFlightResponse("concrete root-param shell")),
+      );
 
+      observer.dispatchIntersectingEntry(result.anchor);
+      await waitForFetchCalls(result.fetch, 2);
+
+      // Like Next.js, which prerenders a shell per root param value, the
+      // prefetch is the page's static shell under its concrete URL. Like
+      // Next.js's segment cache, the route tree comes first
+      // (fetchRouteOnCacheMiss, segment-cache/cache.ts), under the same URL.
+      for (const call of result.fetch.mock.calls.slice(0, 2)) {
+        expectCanonicalRscFetchCall(
+          call,
+          "/root-param/aaa",
+          expect.objectContaining({ credentials: "include", priority: "low" }),
+        );
+        expect(call[0] as string).not.toContain("%5Bvalue%5D");
+      }
+      const treeInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
+      const treeHeaders = treeInit?.headers as Headers | undefined;
+      expect(treeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
+      const shellInit = result.fetch.mock.calls[1]?.[1] as RequestInit | undefined;
+      const shellHeaders = shellInit?.headers as Headers | undefined;
+      expect(shellHeaders?.get(VINEXT_RSC_RENDER_MODE_HEADER)).toBe(
+        APP_RSC_RENDER_MODE_PREFETCH_STATIC_SHELL,
+      );
+      expect(shellHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).not.toBe("/_tree");
+      const shellRequestUrl = result.fetch.mock.calls[1]?.[0];
+      expect(typeof shellRequestUrl).toBe("string");
+      expect(shellRequestUrl as string).not.toContain("%5Bvalue%5D");
+    } finally {
+      await flushPrefetchTasks();
+      result.restoreNodeEnv();
+    }
+  });
+
+  it("never makes a navigation wait on a route-tree-gated Link prefetch during the cooldown", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    const observer = stubIntersectionObserver();
+    const result = await renderIsolatedLink({
+      href: "/root-param/aaa",
+      nodeEnv: "production",
+      windowOverrides: {
+        __VINEXT_LINK_PREFETCH_ROUTES__: [
+          {
+            canPrefetchLoadingShell: true,
+            patternParts: ["root-param", ":value"],
+            isDynamic: true,
+            hasRootParams: true,
+          },
+        ],
+      },
+    });
+
+    try {
+      let releaseRouteTree: ((response: Response) => void) | undefined;
+      result.fetch.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            releaseRouteTree = resolve;
+          }),
+      );
       observer.dispatchIntersectingEntry(result.anchor);
       await waitForFetchCalls(result.fetch, 1);
 
-      const routeTreeInit = result.fetch.mock.calls[0]?.[1] as RequestInit | undefined;
-      const routeTreeHeaders = routeTreeInit?.headers as Headers | undefined;
-      expect(routeTreeHeaders?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
-      expect(routeTreeHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/_tree");
+      const { consumePrefetchResponseForNavigation, getPrefetchCache } =
+        await import("../packages/vinext/src/shims/app-router-navigation.js");
+      // A Cache Components root-param route prefetches its static shell
+      // (app-route-prefetch-policy.ts), gated on the route tree held above.
+      // A navigation may still use a pending shell that turns out complete.
+      const [cacheKey] = Array.from(getPrefetchCache().entries()).find(
+        ([, entry]) => entry.prefetchKind === "static-shell",
+      )!;
+      const { startAppPrefetchRevalidationCooldown } =
+        await import("../packages/vinext/src/shims/internal/app-prefetch-fetch-queue.js");
+      startAppPrefetchRevalidationCooldown();
+      // The payload stage will be held, so the navigation fetches its own
+      // response instead of waiting out the cooldown.
+      const consumed = await Promise.race([
+        consumePrefetchResponseForNavigation(cacheKey, null, null),
+        new Promise((resolve) => setTimeout(() => resolve("waited"), 100)),
+      ]);
+      expect(consumed).toBeNull();
 
       releaseRouteTree?.(createFlightResponse(""));
-      await waitForFetchCalls(result.fetch, 2);
-
-      expectCanonicalRscFetchCall(
-        result.fetch.mock.calls[1],
-        "/root-param/aaa",
-        expect.objectContaining({ credentials: "include", priority: "low" }),
-      );
-      const pageInit = result.fetch.mock.calls[1]?.[1] as RequestInit | undefined;
-      const pageHeaders = pageInit?.headers as Headers | undefined;
-      expect(pageHeaders?.get(NEXT_ROUTER_PREFETCH_HEADER)).toBe("1");
-      expect(pageHeaders?.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER)).toBe("/__PAGE__");
-      const pageRequestUrl = result.fetch.mock.calls[1]?.[0];
-      expect(typeof pageRequestUrl).toBe("string");
-      expect(pageRequestUrl as string).not.toContain("%5Bvalue%5D");
-
-      const { getPrefetchCache } =
-        await import("../packages/vinext/src/shims/app-router-navigation.js");
-      const navigationEntry = Array.from(getPrefetchCache().values()).find(
-        (entry) => entry.prefetchKind === "navigation",
-      );
-      expect(navigationEntry?.cacheForNavigation).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 350));
     } finally {
       await flushPrefetchTasks();
       result.restoreNodeEnv();
@@ -4181,6 +5023,81 @@ describe("Link prefetch scheduling", () => {
       result.restoreNodeEnv();
     }
   });
+
+  // Ported from Next.js (vercel/next.js#94672): in development with Cache
+  // Components, a navigation from a link that asks for more than the shell to
+  // a route without Partial Prefetching reports that its prefetch included
+  // the route's dynamic data.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/client/components/app-router-state.ts
+  // A segment's `instant = false` opts the route out (`SubtreeHasInstantFalse`).
+  it.each([
+    ["prefetch={true} to a route without Partial Prefetching", true, false, false, true],
+    [
+      'prefetch="navigation" to a route without Partial Prefetching',
+      "navigation",
+      false,
+      false,
+      true,
+    ],
+    ["prefetch={true} to a Partial Prefetching route", true, true, false, false],
+    ["prefetch={true} to a route with instant = false", true, false, true, false],
+    ["the default prefetch", undefined, false, false, false],
+  ] as const)(
+    "warns about a navigation from %s: %s",
+    async (_name, prefetch, partialPrefetching, instantFalse, warns) => {
+      vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const result = await renderIsolatedLink({
+        href: "/dashboard",
+        nodeEnv: "development",
+        props: prefetch === undefined ? {} : { prefetch },
+        windowOverrides: {
+          __VINEXT_LINK_PREFETCH_ROUTES__: [
+            {
+              canPrefetchLoadingShell: false,
+              isDynamic: false,
+              ...(partialPrefetching ? { partialPrefetching: true } : {}),
+              ...(instantFalse ? { instantFalse: true } : {}),
+              patternParts: ["dashboard"],
+            },
+          ],
+        },
+      });
+      // The click commits a navigation whose scroll fallback reads <html>'s
+      // dataset (and, in development, its computed scroll-behavior) in a
+      // microtask, so the stubbed document needs a root element to read.
+      Object.assign(document, { documentElement: { dataset: {}, style: {} } });
+      vi.stubGlobal("getComputedStyle", () => ({ scrollBehavior: "auto" }));
+
+      try {
+        const clickEvent = {
+          button: 0,
+          currentTarget: { hasAttribute: () => false, target: "" },
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+        } satisfies CapturedClickEvent;
+        await result.capturedAnchorProps.onClick?.(clickEvent);
+        await flushPrefetchTasks();
+        await vi.waitFor(() => expect(result.navigate).toHaveBeenCalledTimes(1));
+
+        const messages = error.mock.calls.map(([value]) =>
+          value instanceof Error ? value.message : String(value),
+        );
+        expect(
+          messages.some((message) =>
+            message.startsWith(
+              'Next.js encountered dynamic data during prefetching for "/dashboard".',
+            ),
+          ),
+        ).toBe(warns);
+      } finally {
+        error.mockRestore();
+        result.restoreNodeEnv();
+      }
+    },
+  );
 
   it("does not prefetch shallow Pages Router links on intent", async () => {
     const result = await renderIsolatedLink({

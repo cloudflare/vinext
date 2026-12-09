@@ -36,6 +36,25 @@ describe("App RSC route matching", () => {
     expect(result!.params).toEqual({});
   });
 
+  // Next.js resolve-routes.ts skips a page that rejected the path
+  // (`invokedOutputs`) and matches the next route, so a dynamicParams = false
+  // miss on `/overlap/[slug]` reaches `/overlap/[...rest]`.
+  it("matches the next route past the routes that rejected the path", () => {
+    const specific = route("/overlap/:slug", ["overlap", ":slug"]);
+    const catchAll = route("/overlap/:rest+", ["overlap", ":rest+"]);
+    const matcher = createAppRscRouteMatcher([specific, catchAll]);
+
+    expect(matcher.matchRoute("/overlap/unlisted")?.route).toBe(specific);
+    expect(matcher.matchRoute("/overlap/unlisted", new Set([specific]))).toMatchObject({
+      route: catchAll,
+      params: { rest: ["unlisted"] },
+    });
+    expect(matcher.matchRequestRoute("/overlap/unlisted", new Set([specific]))?.route).toBe(
+      catchAll,
+    );
+    expect(matcher.matchRoute("/overlap/unlisted", new Set([specific, catchAll]))).toBeNull();
+  });
+
   it("omits optional catch-all params when zero segments are matched", () => {
     // Next.js represents a missing optional catch-all param as absent at the
     // route-match boundary; app rendering later treats that as the `null`

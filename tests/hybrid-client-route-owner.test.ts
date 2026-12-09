@@ -31,6 +31,7 @@ import {
   resolveHybridClientRewriteHref,
   resolveHybridClientRouteOwner,
 } from "../packages/vinext/src/shims/internal/hybrid-client-route-owner.js";
+import { applyLocaleToRoutes } from "../packages/vinext/src/config/config-matchers.js";
 
 const APP_BASE = "http://localhost/";
 
@@ -267,6 +268,44 @@ describe("resolveHybridClientRouteOwner", () => {
     });
 
     expect(resolveHybridClientRouteOwner("/fr/source", "")).toBe("app");
+  });
+
+  // Like the server (Next.js resolve-routes), rules match default-locale paths
+  // with the locale prefixed: only the localized variants of an i18n rule
+  // exist, so the unprefixed `/source` is matched as `/en/source`.
+  it.each([
+    ["an App document", { __VINEXT_CONFIG_DEFAULT_LOCALE__: { defaultLocale: "en" } }],
+    ["a Pages document", { __VINEXT_DEFAULT_LOCALE__: "en" }],
+  ])("matches localized rewrites for default-locale paths on %s", (_label, globals) => {
+    const i18n = { locales: ["en", "fr"], defaultLocale: "en" };
+    const install = (source: string) => {
+      installWindow({
+        app: [],
+        locales: i18n.locales,
+        pages: [pagesRoute(["pages-destination"], false)],
+        rewrites: toClientRewrites({
+          afterFiles: [],
+          beforeFiles: applyLocaleToRoutes(
+            [{ source, destination: "/pages-destination" }],
+            i18n,
+            "rewrite",
+          ),
+          fallback: [],
+        }),
+      });
+      Object.assign((globalThis as any).window, globals);
+    };
+
+    install("/source");
+    expect(resolveHybridClientRouteOwner("/source", "")).toBe("pages");
+    expect(resolveHybridClientRewriteHref("/source", "")).toBe("/en/pages-destination");
+    expect(resolveHybridClientRewriteHref("/fr/source", "")).toBe("/fr/pages-destination");
+
+    // The lookahead sees `api/status`, not `en/api/status` or `fr/api/status`.
+    install("/:path((?!api).*)");
+    expect(resolveHybridClientRewriteHref("/api/status", "")).toBeNull();
+    expect(resolveHybridClientRewriteHref("/fr/api/status", "")).toBeNull();
+    expect(resolveHybridClientRewriteHref("/about", "")).toBe("/en/pages-destination?path=about");
   });
 
   it.each(["beforeFiles", "afterFiles", "fallback"] as const)(
@@ -551,5 +590,52 @@ describe("resolveHybridClientRouteOwner", () => {
     // matching the server's normalisation.
     expect(resolveHybridClientRouteOwner("/base/pages-dir/foobar", "/base")).toBe("pages");
     expect(resolveHybridClientRouteOwner("/base/a", "/base")).toBe("app");
+  });
+});
+
+// Ported from Next.js test/e2e/app-dir/pages-to-app-routing (v16.4.6): an App
+// route that begins with a dynamic segment, shadowed by a Pages dynamic route
+// that also matches the URL. Next.js detects it through the client router
+// filter's normalized patterns (hasDynamicFilterCandidate,
+// shared/lib/router/router.ts:1580-1607). vinext's Pages router resolves the
+// owner from both exact manifests before navigating, so the more specific
+// App route wins the same way it does on the server.
+describe("resolveHybridClientRouteOwner cross-router shadowing", () => {
+  it("hands /en/about to the App route over a Pages [locale]/[category] route", () => {
+    installWindow({
+      app: [appRoute([":locale", "about"])],
+      pages: [pagesRoute([":locale", "some-page"]), pagesRoute([":locale", ":category"])],
+    });
+    expect(resolveHybridClientRouteOwner("/en/about", "")).toBe("app");
+    // A real Pages dynamic route stays a client navigation.
+    expect(resolveHybridClientRouteOwner("/en/products", "")).toBe("pages");
+    expect(resolveHybridClientRouteOwner("/en/some-page", "")).toBe("pages");
+  });
+
+  it("hands App routes to the App Router under basePath", () => {
+    installWindow({
+      app: [appRoute([":locale", "about"])],
+      pages: [pagesRoute([":locale", "some-page"]), pagesRoute([":locale", ":category"])],
+    });
+    expect(resolveHybridClientRouteOwner("/base/en/about", "/base")).toBe("app");
+  });
+
+  it("hands App routes to the App Router over a Pages catch-all", () => {
+    installWindow({
+      app: [appRoute([":lang"]), appRoute([":lang", "about"])],
+      pages: [pagesRoute([], false), pagesRoute([":slug+"])],
+    });
+    expect(resolveHybridClientRouteOwner("/en", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/en/about", "")).toBe("app");
+  });
+
+  it("keeps the root on a Pages optional catch-all that owns it", () => {
+    installWindow({
+      app: [appRoute([":lang"]), appRoute([":lang", "about"])],
+      pages: [pagesRoute([":slug*"])],
+    });
+    expect(resolveHybridClientRouteOwner("/en", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/en/about", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/", "")).toBe("pages");
   });
 });

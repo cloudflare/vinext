@@ -148,6 +148,33 @@ describe("performOnDemandRevalidate", () => {
     expect(revalidateTag).toHaveBeenCalledExactlyOnceWith(encodeCacheTag(regeneratedTag));
   });
 
+  it("hands the regenerated tag to an adapter that stores page responses beside the data cache", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(null, {
+            headers: { [VINEXT_REVALIDATED_CACHE_TAG_HEADER]: encodeURIComponent("_N_T_/post") },
+            status: 200,
+          }),
+      ),
+    );
+    const adapter = new DefaultCdnCacheAdapter();
+    const revalidateTag = vi.spyOn(adapter, "revalidateTag");
+    const revalidateRegeneratedPage = vi.fn(async (_tag: string) => {});
+    setCdnCacheAdapter(Object.assign(adapter, { revalidateRegeneratedPage }));
+
+    await performOnDemandRevalidate(
+      new Headers({ host: "app.local:3000" }),
+      "/post",
+      {},
+      "http://app.local:3000",
+    );
+
+    expect(revalidateRegeneratedPage).toHaveBeenCalledExactlyOnceWith("_N_T_/post");
+    expect(revalidateTag).not.toHaveBeenCalled();
+  });
+
   it("preserves unstable_onlyGenerated on the pinned request", async () => {
     const fetchMock = stubFetch();
     const headers = new Headers({ host: "127.0.0.1:9999" });

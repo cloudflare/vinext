@@ -49,6 +49,43 @@ registerFrameworkTracingIntegration({
 });
 
 const FIXTURE_DIR = PAGES_FIXTURE_DIR;
+
+// Ported from Next.js: test/e2e/edge-compiler-can-import-blob-assets/index.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/edge-compiler-can-import-blob-assets/index.test.ts
+// plus test/integration/server-asset-modules/test/index.test.ts for the
+// Node.js `fs.readFile(new URL(...))` read of the same file.
+async function expectServerUrlAssets(origin: string): Promise<void> {
+  const textRes = await fetch(`${origin}/api/edge-blob-assets?handler=text-file`);
+  expect(textRes.status).toBe(200);
+  expect(await textRes.text()).toContain("Hello, from text-file.txt!");
+
+  const imageRes = await fetch(`${origin}/api/edge-blob-assets?handler=image-file`);
+  expect(imageRes.status).toBe(200);
+  const image = Buffer.from(await imageRes.arrayBuffer());
+  expect(image.equals(fs.readFileSync(path.join(FIXTURE_DIR, "server-assets/image.png")))).toBe(
+    true,
+  );
+
+  const nodeModuleRes = await fetch(`${origin}/api/edge-blob-assets?handler=from-node-module`);
+  expect(nodeModuleRes.status).toBe(200);
+  expect(await nodeModuleRes.json()).toMatchObject({ name: "react" });
+
+  // Script files fetched as bytes return their source text.
+  for (const [handler, file] of [
+    ["js-file", "payload.js"],
+    ["ts-file", "payload.ts"],
+  ]) {
+    const scriptRes = await fetch(`${origin}/api/edge-blob-assets?handler=${handler}`);
+    expect(scriptRes.status).toBe(200);
+    expect(await scriptRes.text()).toBe(
+      fs.readFileSync(path.join(FIXTURE_DIR, "server-assets", file), "utf8"),
+    );
+  }
+
+  const readRes = await fetch(`${origin}/api/server-asset-read`);
+  expect(readRes.status).toBe(200);
+  expect(await readRes.json()).toEqual({ content: "Hello, from text-file.txt!\n" });
+}
 const PAGES_APP_COMPONENT = `export default function App({ Component, pageProps }) {
   return <Component {...pageProps} />;
 }
@@ -230,9 +267,16 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
     ".transitiveText { margin-top: 19px; }\n",
   );
   fs.writeFileSync(path.join(stylesDir, "page.module.css"), ".pageText { margin-left: 29px; }\n");
+  // A CSS Module: Next.js rejects a global stylesheet imported from anywhere
+  // but the custom App in a Pages-only build (regexCssGlobal in
+  // build/webpack/config/blocks/css/index.ts:23, messages.ts), which
+  // vinext:pages-global-css-imports enforces. The page still pulls it in
+  // only for its side effect, through lib/side-effect.ts, and its CSS must
+  // still ship: Next.js marks Pages-layer CSS Modules `sideEffects: true`
+  // (index.ts:283-284), which vinext:css-module-side-effects mirrors.
   fs.writeFileSync(
-    path.join(stylesDir, "side-effect.css"),
-    ".side-effect-text { margin-bottom: 37px; }\n",
+    path.join(stylesDir, "side-effect.module.css"),
+    ".sideEffectText { margin-bottom: 37px; }\n",
   );
   fs.writeFileSync(
     path.join(stylesDir, "type-only.module.css"),
@@ -259,7 +303,10 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
     path.join(libDir, "reexport.ts"),
     'export { transitiveClassName } from "./transitive";\n',
   );
-  fs.writeFileSync(path.join(libDir, "side-effect.ts"), 'import "../styles/side-effect.css";\n');
+  fs.writeFileSync(
+    path.join(libDir, "side-effect.ts"),
+    'import "../styles/side-effect.module.css";\n',
+  );
   fs.writeFileSync(
     path.join(libDir, "type-only.ts"),
     'import "../styles/type-only.module.css";\n' +
@@ -320,7 +367,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "/styles/app.module.css",
       "/styles/transitive.module.css",
       "/styles/page.module.css",
-      "/styles/side-effect.css",
+      "/styles/side-effect.module.css",
     ],
     isrDevStylesheetHrefs: [
       "/styles/global%20style.css",
@@ -339,7 +386,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "styles/app.module.css",
       "styles/transitive.module.css",
     ],
-    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.css"],
+    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.module.css"],
     isrManifestAssets: ["styles/isr.module.css"],
     errorManifestAssets: ["styles/error.module.css"],
     cssMarkers: [
@@ -1009,14 +1056,14 @@ describe("Pages Router integration", () => {
     const first = await fetch(`${baseUrl}/isr-test`);
     expect(first.status).toBe(200);
     expect(first.headers.get("x-vinext-cache")).toBeNull();
-    expect(first.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(first.headers.get("cache-control")).toBe("no-store");
     const firstHtml = await first.text();
     expect(firstHtml).not.toContain("nonce=");
 
     const repeated = await fetch(`${baseUrl}/isr-test`);
     expect(repeated.status).toBe(200);
     expect(repeated.headers.get("x-vinext-cache")).toBeNull();
-    expect(repeated.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(repeated.headers.get("cache-control")).toBe("no-store");
     await repeated.text();
 
     const second = await fetch(`${baseUrl}/isr-test?mw-csp-nonce=pages-isr`);
@@ -1024,7 +1071,7 @@ describe("Pages Router integration", () => {
     expect(second.headers.get("content-security-policy")).toBe(
       "script-src 'nonce-pages-isr' 'strict-dynamic';",
     );
-    expect(second.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(second.headers.get("cache-control")).toBe("no-store");
     expect(second.headers.get("x-vinext-cache")).toBeNull();
     const secondHtml = await second.text();
     expect(secondHtml).toContain(
@@ -1109,13 +1156,25 @@ describe("Pages Router integration", () => {
     expect(setCookie).toContain("gssp_token=abc123");
   });
 
+  // Ported from Next.js: test/development/dev-cache-control/dev-cache-control.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/development/dev-cache-control/dev-cache-control.test.ts
+  // A stored dev document would be restored by a back navigation without
+  // revalidation, showing output from before the latest edit.
+  it("sends no-store for Pages Router documents and data in development", async () => {
+    const page = await fetch(`${baseUrl}/ssr`);
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    const data = await fetch(`${baseUrl}/_next/data/test-build-id/ssr.json`);
+    expect(data.status).toBe(200);
+    expect(data.headers.get("cache-control")).toBe("no-store");
+  });
+
   // Regression for #1461: gSSP responses must carry the default Cache-Control
   // header that Next.js applies for getServerSideProps pages so CDNs and
   // browsers do not cache the per-request payload.
   it("sets the default Cache-Control header on getServerSideProps responses", async () => {
     const res = await fetch(`${baseUrl}/ssr`);
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   // Next.js development always overrides authored cache lifetimes.
@@ -1123,7 +1182,7 @@ describe("Pages Router integration", () => {
   it("uses the development Cache-Control even when getServerSideProps sets one", async () => {
     const res = await fetch(`${baseUrl}/ssr-cache-control`);
     expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
   it("getServerSideProps calling res.end() short-circuits the response", async () => {
@@ -1260,7 +1319,7 @@ describe("Pages Router integration", () => {
     // The document 404 is a rendered page, which Next.js dev never caches.
     const notFoundDocument = await fetch(`${baseUrl}/gssp-not-found?hiding=true`);
     expect(notFoundDocument.status).toBe(404);
-    expect(notFoundDocument.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(notFoundDocument.headers.get("cache-control")).toBe("no-store");
   });
 
   it("keeps a getServerSideProps Cache-Control on redirects", async () => {
@@ -1344,7 +1403,7 @@ describe("Pages Router integration", () => {
       ]) {
         const notFoundDocument = await fetch(`${baseUrl}/gssp-not-found?${search}`);
         expect(notFoundDocument.status).toBe(404);
-        expect(notFoundDocument.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+        expect(notFoundDocument.headers.get("cache-control")).toBe("no-store");
       }
     },
   );
@@ -1496,6 +1555,63 @@ describe("Pages Router integration", () => {
     expect(JSON.parse(nextDataMatch![1]).buildId).toBe("test-build-id");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    // `script` is left out: Vite's dev transform middleware answers it first.
+    for (const dest of ["image", "font", "manifest", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the custom 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/nonexistent`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+
+    // Next.js checks before its `_next/data` miss response, so a data miss
+    // gets the same 404, while a fetch() of it keeps the JSON miss.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const dataUrl = `${baseUrl}/_next/data/${buildId}/subresource-404/missing.json`;
+    const dataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "image" } });
+    expect(dataMiss.status).toBe(404);
+    expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await dataMiss.text()).toBe("Not Found");
+    const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
+    expect(await fetchedDataMiss.text()).toBe("{}");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   // Ported from Next.js: test/integration/404-page/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/integration/404-page/test/index.test.ts
   it("answers a direct /404 request with 404 in dev", async () => {
@@ -1577,7 +1693,7 @@ export async function getStaticPaths() {
       expect(first.status).toBe(404);
       expect(first.headers.get("x-nextjs-cache")).toBe("HIT");
       expect(first.headers.get("x-vinext-cache")).toBeNull();
-      expect(first.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+      expect(first.headers.get("cache-control")).toBe("no-store");
       const firstHtml = await first.text();
       expect(firstHtml).toContain('<p id="not-found">404 page 1</p>');
       expect(firstHtml).toContain('"paramsAreUndefined":true');
@@ -1596,7 +1712,7 @@ export async function getStaticPaths() {
       expect(second.status).toBe(404);
       expect(second.headers.get("x-nextjs-cache")).toBe("HIT");
       expect(second.headers.get("x-vinext-cache")).toBeNull();
-      expect(second.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+      expect(second.headers.get("cache-control")).toBe("no-store");
       const secondHtml = await second.text();
       expect(secondHtml).toContain('<p id="not-found">404 page 2</p>');
       expect(secondHtml).toContain('"paramsAreUndefined":true');
@@ -2202,6 +2318,72 @@ export default class CustomDocument extends Document {
     expect(followed.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
   });
 
+  // Next.js patchSetHeaderWithCookieSupport keeps middleware cookies ahead of
+  // an API route's res.setHeader("Set-Cookie"), even when it then throws.
+  it("keeps middleware cookies when an API route sets Set-Cookie", async () => {
+    const res = await fetch(`${baseUrl}/api/set-cookie-header`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+    await expect(res.json()).resolves.toEqual({ ok: true });
+  });
+
+  it("keeps middleware cookies when an API route throws after setting Set-Cookie", async () => {
+    const res = await fetch(`${baseUrl}/api/set-cookie-header?throw`);
+    expect(res.status).toBe(500);
+    expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+  });
+
+  it("sends each of two middleware cookies once on a page that sets none", async () => {
+    const res = await fetch(`${baseUrl}/gip-set-cookie?mw2`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+  });
+
+  it("keeps middleware cookies ahead of an Edge API route's Set-Cookie", async () => {
+    const res = await fetch(`${baseUrl}/api/edge-set-cookie`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+  });
+
+  it("dedupes Set-Cookie values an API route sets", async () => {
+    const res = await fetch(`${baseUrl}/api/set-cookie-dedupe`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+  });
+
+  it("ignores res.setHeader after the API route wrote its headers", async () => {
+    const res = await fetch(`${baseUrl}/api/set-header-after-write`);
+    expect(res.status).toBe(200);
+    expect(res.headers.has("x-late")).toBe(false);
+    expect(await res.text()).toBe("start:ignored");
+  });
+
+  it("keeps middleware cookies when getServerSideProps sets Set-Cookie", async () => {
+    const res = await fetch(`${baseUrl}/gssp-set-cookie?mwcookie`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+  });
+
+  // Next.js protects only middleware's cookies: config header cookies are
+  // replaced like any other header.
+  it("lets getServerSideProps replace a next.config Set-Cookie", async () => {
+    const res = await fetch(`${baseUrl}/gssp-set-cookie?cfgcookie=1`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["h=1; Path=/"]);
+  });
+
+  it("lets an API route replace a next.config Set-Cookie but keeps middleware's", async () => {
+    const res = await fetch(`${baseUrl}/api/set-cookie-header?cfgcookie=1`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+  });
+
+  it("dedupes Set-Cookie values getServerSideProps sets", async () => {
+    const res = await fetch(`${baseUrl}/gssp-set-cookie?dup`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+  });
+
   it("rejects res.appendHeader after the API route wrote its headers", async () => {
     const res = await fetch(`${baseUrl}/api/append-header-after-write`);
     expect(res.status).toBe(200);
@@ -2404,6 +2586,29 @@ export default class CustomDocument extends Document {
     expect(res.headers.get("x-middleware-set-cookie")).toBeNull();
   });
 
+  it("serves fetch(new URL(file, import.meta.url)) assets from edge API routes in dev", async () => {
+    await expectServerUrlAssets(baseUrl);
+  });
+
+  // Next.js runEdgeFunction() appends each edge response header onto the Node
+  // response that already holds middleware's, so both values are sent.
+  it("appends a Pages edge API route's headers after middleware's in dev", async () => {
+    const res = await fetch(`${baseUrl}/api/middleware-header-precedence-edge`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("cache-control")).toBe("private, max-age=7, no-store");
+    expect(res.headers.get("www-authenticate")).toBe(
+      'Basic realm="middleware", Bearer realm="handler"',
+    );
+    expect(res.headers.get("x-header-precedence")).toBe("middleware, handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    await expect(res.text()).resolves.toBe("unauthorized");
+  });
+
   // Ported from Next.js: test/e2e/middleware-general/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-general/test/index.test.ts
   it("passes middleware rewrite search params to Pages Router edge API nextUrl", async () => {
@@ -2412,6 +2617,20 @@ export default class CustomDocument extends Document {
     await expect(res.json()).resolves.toEqual({
       a: "b",
       foo: "bar",
+    });
+  });
+
+  // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
+  // ("should preserve rewrite query and dynamic params in Pages API routes").
+  // Next.js hands a Pages API handler the incoming URL (next-server.ts restores
+  // `initURL`). Locally that is the URL as sent; the rewrite's query is only in
+  // req.query. Production adds it to the URL, as a deployment does.
+  it("keeps the request pathname in req.url for a rewritten Pages API route", async () => {
+    const res = await fetch(`${baseUrl}/node-api-rewrite/bar?key=value`);
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      url: "/node-api-rewrite/bar?key=value",
+      query: { key: "value", added: "1", extra: "2", slug: ["bar"] },
     });
   });
 
@@ -2990,18 +3209,227 @@ export const config = { matcher: "${matcher}" };
     expect(html).toContain("Loaded dynamically");
   });
 
-  // Issue #3718 only changes the App Router: a Pages dynamic() without a
-  // loading option keeps its Suspense boundary on the server, matching the
-  // boundary the hydrating client renders. This differs from Next.js on
-  // purpose until Pages parity lands: Next's Pages next/dynamic
-  // (react-loadable) preloads before SSR and renders no boundary.
-  it("keeps the Suspense boundary for dynamic() without loading during SSR", async () => {
+  // Ported from Next.js's Pages Router react-loadable: the server preloads
+  // every dynamic() before rendering, so a slow dynamic() without a loading
+  // option renders inline with no Suspense boundary, and the rendered modules
+  // are listed in __NEXT_DATA__.dynamicIds for the client to preload.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/loadable.shared-runtime.tsx
+  it("renders dynamic() inline and lists its module in __NEXT_DATA__.dynamicIds", async () => {
     const res = await fetch(`${baseUrl}/dynamic-no-loading`);
     expect(res.status).toBe(200);
 
     const html = await res.text();
-    expect(html).toMatch(/<!--\$\??-->/);
-    expect(html).toContain("Loaded without loading option");
+    expect(html).not.toContain("<!--$");
+    expect(html).toMatch(
+      /<h1 id="dynamic-no-loading-title">Dynamic Without Loading<\/h1><div class="slow-dynamic-content"><p>Loaded without loading option<\/p><\/div>/,
+    );
+    const nextData = JSON.parse(
+      html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]+)<\/script>/)![1],
+    ) as { dynamicIds?: string[] };
+    // Keyed by call site, like Next.js's loadableGenerated.modules.
+    expect(nextData.dynamicIds).toEqual([
+      "pages/dynamic-no-loading.tsx -> ../components/slow-dynamic-content",
+    ]);
+  });
+
+  it("omits __NEXT_DATA__.dynamicIds when no dynamic() rendered", async () => {
+    const res = await fetch(`${baseUrl}/about`);
+    const html = await res.text();
+    const nextData = JSON.parse(
+      html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]+)<\/script>/)![1],
+    ) as Record<string, unknown>;
+    expect(nextData).not.toHaveProperty("dynamicIds");
+    expect(html).not.toContain("__VINEXT_DYNAMIC_IDS__");
+
+    const notFound = await fetch(`${baseUrl}/does-not-exist`);
+    expect(notFound.status).toBe(404);
+    expect(await notFound.text()).not.toContain("__VINEXT_DYNAMIC_IDS__");
+  });
+
+  // Next.js's render.tsx preloads every dynamic() before data fetching, for
+  // pages and error pages alike, and reports the rendered ones in dynamicIds.
+  // The _document calls ctx.defaultGetInitialProps, like Next's
+  // next-dynamic-custom-document test, so renderPage renders the body.
+  it("preloads dynamic() before data fetching on dev pages and error pages", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-dev-dynamic-preload-"));
+    const pagesDir = path.join(tmpDir, "pages");
+    fs.mkdirSync(pagesDir, { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "components"));
+    fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(tmpDir, "node_modules"));
+    fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ type: "module" }));
+    fs.writeFileSync(path.join(pagesDir, "_app.tsx"), PAGES_APP_COMPONENT);
+    fs.writeFileSync(
+      path.join(pagesDir, "_document.tsx"),
+      `import Document, { Head, Html, Main, NextScript, type DocumentContext } from "next/document";
+
+export default class MyDocument extends Document {
+  static async getInitialProps(ctx: DocumentContext) {
+    return ctx.defaultGetInitialProps(ctx);
+  }
+
+  render() {
+    return (
+      <Html>
+        <Head />
+        <body>
+          <Main />
+          <NextScript />
+        </body>
+      </Html>
+    );
+  }
+}
+`,
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "components", "widget.tsx"),
+      `export default function Widget() {
+  return <p className="widget">widget</p>;
+}
+`,
+    );
+    // Each page renders the dynamic() to a string while fetching data: it is
+    // only there if it was preloaded first.
+    const pageSource = (dataMethod: string) => `import dynamic from "next/dynamic";
+import { renderToStaticMarkup } from "react-dom/server";
+
+const Widget = dynamic(() => import("../components/widget"));
+
+export async function ${dataMethod}() {
+  return { props: { duringData: renderToStaticMarkup(<Widget />) } };
+}
+
+export default function Page({ duringData }: { duringData: string }) {
+  return (
+    <main>
+      <pre id="during-data">{duringData}</pre>
+      <Widget />
+    </main>
+  );
+}
+`;
+    fs.writeFileSync(path.join(pagesDir, "gssp.tsx"), pageSource("getServerSideProps"));
+    fs.writeFileSync(path.join(pagesDir, "404.tsx"), pageSource("getStaticProps"));
+
+    let tempServer: ViteDevServer | undefined;
+    try {
+      const started = await startFixtureServer(tmpDir);
+      tempServer = started.server;
+      for (const [pathname, status, importer] of [
+        ["/gssp", 200, "pages/gssp.tsx"],
+        ["/missing", 404, "pages/404.tsx"],
+      ] as const) {
+        const res = await fetch(`${started.baseUrl}${pathname}`);
+        expect(res.status).toBe(status);
+        const html = await res.text();
+        expect(html).toContain(
+          '<main><pre id="during-data">&lt;p class=&quot;widget&quot;&gt;widget&lt;/p&gt;</pre><p class="widget">widget</p></main>',
+        );
+        const nextData = JSON.parse(
+          html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]+)<\/script>/)![1],
+        ) as { dynamicIds?: string[] };
+        expect(nextData.dynamicIds).toEqual([`${importer} -> ../components/widget`]);
+      }
+    } finally {
+      await tempServer?.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // Without a custom _document, dev error pages build the document as a
+  // string instead of streaming it, so the ids are filled there. Like
+  // Next.js, a dynamic() declared by a module the error page's data fetching
+  // imports loads before the render too.
+  it("lists dynamic() ids on a dev error page without a custom _document", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-dev-dynamic-no-document-"));
+    const pagesDir = path.join(tmpDir, "pages");
+    fs.mkdirSync(pagesDir, { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "components"));
+    fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(tmpDir, "node_modules"));
+    fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ type: "module" }));
+    fs.writeFileSync(path.join(pagesDir, "_app.tsx"), PAGES_APP_COMPONENT);
+    fs.writeFileSync(
+      path.join(tmpDir, "components", "widget.tsx"),
+      `export default function Widget() {
+  return <p className="widget">widget</p>;
+}
+`,
+    );
+    // A module imported during data fetching declares a dynamic() of its own,
+    // which must also load before the error page renders.
+    fs.writeFileSync(
+      path.join(tmpDir, "components", "late-holder.tsx"),
+      `import dynamic from "next/dynamic";
+
+const LateWidget = dynamic(() => import("./late-widget"));
+
+export default function LateHolder() {
+  return <LateWidget />;
+}
+`,
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "components", "late-widget.tsx"),
+      `export default function LateWidget() {
+  return <p className="late-widget">late</p>;
+}
+`,
+    );
+    fs.writeFileSync(
+      path.join(pagesDir, "404.tsx"),
+      `import type { ComponentType } from "react";
+import dynamic from "next/dynamic";
+
+const Widget = dynamic(() => import("../components/widget"));
+let LateHolder: ComponentType | null = null;
+
+export async function getStaticProps() {
+  LateHolder = (await import("../components/late-holder")).default;
+  return { props: {} };
+}
+
+export default function NotFound() {
+  return (
+    <>
+      <Widget />
+      {LateHolder && <LateHolder />}
+    </>
+  );
+}
+`,
+    );
+
+    let tempServer: ViteDevServer | undefined;
+    try {
+      const started = await startFixtureServer(tmpDir);
+      tempServer = started.server;
+      const res = await fetch(`${started.baseUrl}/missing`);
+      expect(res.status).toBe(404);
+      const html = await res.text();
+      expect(html).toContain('<p class="widget">widget</p><p class="late-widget">late</p>');
+      const nextData = JSON.parse(
+        html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]+)<\/script>/)![1],
+      ) as { dynamicIds?: string[] };
+      expect(nextData.dynamicIds).toEqual([
+        "pages/404.tsx -> ../components/widget",
+        "components/late-holder.tsx -> ./late-widget",
+      ]);
+    } finally {
+      await tempServer?.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // Next.js asserts the same (no dynamicIds for a page with only an ssr: false
+  // dynamic()) in test/development/basic/next-dynamic/next-dynamic.test.ts
+  // ("ssr:false option" > "should not render loading on the server side")
+  // https://github.com/vercel/next.js/blob/canary/test/development/basic/next-dynamic/next-dynamic.test.ts
+  it("does not list an ssr: false dynamic() in __NEXT_DATA__.dynamicIds", async () => {
+    const res = await fetch(`${baseUrl}/dynamic-ssr-false`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain('"dynamicIds"');
+    expect(html).not.toContain("__VINEXT_DYNAMIC_IDS__");
   });
 
   // --- Hydration ---
@@ -3028,6 +3456,13 @@ export const config = { matcher: "${matcher}" };
     expect(html).toContain("Page with scripts");
     // beforeInteractive should render a <script> tag in the SSR output
     expect(html).toContain('src="https://example.com/analytics.js"');
+    // Like Next.js's Document Head: in <head>, deferred, marked for the client
+    // loader, and not repeated in the page body.
+    const head = html.slice(0, html.indexOf("</head>"));
+    expect(head).toMatch(
+      /<script id="test-analytics" src="https:\/\/example\.com\/analytics\.js"[^>]* defer data-nscript="beforeInteractive"><\/script>/,
+    );
+    expect(html.slice(html.indexOf("</head>"))).not.toContain("analytics.js");
   });
 
   // --- next/server ---
@@ -3502,7 +3937,7 @@ export const config = { matcher: "${matcher}" };
     expect(res.status).toBe(200);
     expect(res.headers.get("x-nextjs-cache")).toBe("MISS");
     expect(res.headers.get("x-vinext-cache")).toBeNull();
-    expect(res.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(res.headers.get("cache-control")).toBe("no-store");
     const html = await res.text();
     expect(html).toContain("Loading product...");
     // The full-content branch must NOT render — getStaticProps was skipped.
@@ -3514,7 +3949,8 @@ export const config = { matcher: "${matcher}" };
     const nextData = JSON.parse(match![1]);
     expect(nextData.isFallback).toBe(true);
     // Empty pageProps on the fallback shell — client fetches them later.
-    expect(nextData.props).toEqual({ pageProps: {} });
+    // Next.js still marks the shell as a getStaticProps render (render.tsx).
+    expect(nextData.props).toEqual({ pageProps: {}, __N_SSG: true });
   });
 
   it("resolves real props for the data URL of an unlisted fallback: true path", async () => {
@@ -3542,7 +3978,7 @@ export const config = { matcher: "${matcher}" };
     const finalRes = await fetch(`${baseUrl}/products/${slug}`);
     expect(finalRes.headers.get("x-nextjs-cache")).toBe("MISS");
     expect(finalRes.headers.get("x-vinext-cache")).toBeNull();
-    expect(finalRes.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(finalRes.headers.get("cache-control")).toBe("no-store");
     const finalHtml = await finalRes.text();
     expect(finalHtml).toContain("Loading product...");
   });
@@ -3742,9 +4178,14 @@ export const config = { matcher: "${matcher}" };
       const res = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/isr-test.json`);
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toContain("application/json");
-      const json = (await res.json()) as { pageProps: Record<string, unknown> };
-      expect(json).toHaveProperty("pageProps");
-      expect(typeof json.pageProps).toBe("object");
+      // Next.js render.tsx sets `props.__N_SSG = true` for every getStaticProps
+      // render, so the data envelope carries it next to pageProps.
+      // Ported from Next.js: test/e2e/incremental-cache-path-traversal/index.test.ts
+      // https://github.com/vercel/next.js/blob/canary/test/e2e/incremental-cache-path-traversal/index.test.ts
+      expect(await res.json()).toEqual({
+        pageProps: expect.objectContaining({ message: "Hello from ISR" }),
+        __N_SSG: true,
+      });
     });
 
     it("normalizes the URL to /<page> BEFORE middleware runs", async () => {
@@ -3790,9 +4231,12 @@ export const config = { matcher: "${matcher}" };
 
     it("returns the middleware data-miss protocol for an unknown page", async () => {
       const res = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/totally-missing-page.json`);
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
       expect(res.headers.get("content-type")).toContain("application/json");
       expect(res.headers.get("x-nextjs-matched-path")).toBe("/totally-missing-page");
+      expect(res.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
       // Body must still be valid JSON so naive clients calling `.json()` do
       // not throw before checking the status code.
       expect(await res.json()).toEqual({});
@@ -3844,12 +4288,22 @@ export const config = { matcher: "${matcher}" };
 
     it("returns JSON 404 for a stale buildId (dev)", async () => {
       // Mirrors the prod-server path: when the buildId in the URL doesn't
-      // match the resolved buildId we surface a JSON 404 right away so the
-      // client can hard-navigate (instead of parsing Vite's HTML 404).
+      // match the resolved buildId we surface a JSON 404 after middleware so
+      // the client can hard-navigate (instead of parsing Vite's HTML 404).
       const res = await fetch(`${baseUrl}/_next/data/wrong-build-id/ssr.json`);
       expect(res.status).toBe(404);
       expect(res.headers.get("content-type")).toContain("application/json");
       expect(await res.json()).toEqual({});
+      // Next.js runs middleware for a stale data URL and presents its page path.
+      expect(res.headers.get("x-mw-pathname")).toBe("/ssr");
+    });
+
+    it("lets middleware answer a stale-buildId data request (dev)", async () => {
+      const res = await fetch(
+        `${baseUrl}/_next/data/wrong-build-id/middleware-protected-data.json`,
+      );
+      expect(res.status).toBe(403);
+      expect(await res.text()).toBe("Access Denied");
     });
 
     // ── x-nextjs-deployment-id on dev _next/data exits (issue #1829) ──
@@ -3894,7 +4348,7 @@ export const config = { matcher: "${matcher}" };
         // data fetch must still see the header to hard-navigate.
         await withDeploymentId(async () => {
           const res = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/totally-missing-page.json`);
-          expect(res.status).toBe(200);
+          expect(res.status).toBe(404);
           expect(res.headers.get("content-type")).toContain("application/json");
           expect(res.headers.get("x-nextjs-deployment-id")).toBe(DEPLOYMENT_ID);
           expect(res.headers.get("x-nextjs-matched-path")).toBe("/totally-missing-page");
@@ -3933,7 +4387,7 @@ export const config = { matcher: "${matcher}" };
         expect(staleRes.headers.get("x-nextjs-deployment-id")).toBeNull();
 
         const missRes = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/totally-missing-page.json`);
-        expect(missRes.status).toBe(200);
+        expect(missRes.status).toBe(404);
         expect(missRes.headers.get("x-nextjs-deployment-id")).toBeNull();
         expect(missRes.headers.get("x-nextjs-matched-path")).toBe("/totally-missing-page");
 
@@ -4615,6 +5069,134 @@ describe("Pages Router unmatched API fallback rewrites", () => {
   }, 120000);
 });
 
+// Ported from Next.js: test/e2e/app-document-import-order/app-document-import-order.test.ts
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-document-import-order/app-document-import-order.test.ts
+describe("Pages Router root component import order", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "./fixtures/pages-root-import-order");
+  const outDir = path.join(fixtureDir, "dist");
+
+  const instrumentationFixtureDir = path.resolve(
+    import.meta.dirname,
+    "./fixtures/pages-root-import-order-instrumentation",
+  );
+  const instrumentationOutDir = path.join(instrumentationFixtureDir, "dist");
+
+  afterAll(() => {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(instrumentationOutDir, { recursive: true, force: true });
+  });
+
+  async function sideEffectCalls(baseUrl: string, pathname = "/", status = 200): Promise<string[]> {
+    const res = await fetch(`${baseUrl}${pathname}`);
+    expect(res.status).toBe(status);
+    const html = await res.text();
+    return [...html.matchAll(/<p class="side-effect-calls">([^<]*)<\/p>/g)].map((m) => m[1]);
+  }
+
+  async function liveSideEffectCalls(baseUrl: string): Promise<string> {
+    const res = await fetch(`${baseUrl}/live`);
+    expect(res.status).toBe(200);
+    return /<p id="live-calls">([^<]*)<\/p>/.exec(await res.text())?.[1] ?? "";
+  }
+
+  async function requestApiRoute(baseUrl: string): Promise<void> {
+    const res = await fetch(`${baseUrl}/api/side-effects`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+  }
+
+  it("imports _document, then _app, then the page in dev", async () => {
+    const { server, baseUrl } = await startFixtureServer(fixtureDir);
+    try {
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+      // Dev loads every module on demand from one module graph, like the API
+      // route loading on its first request in production.
+      await requestApiRoute(baseUrl);
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("imports _document, then _app, then the page, and API routes on demand, in production", async () => {
+    await buildPagesFixtureToOutDir(fixtureDir, outDir);
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const prodServer = unwrapStartedProdServer(
+      await startProdServer({ port: 0, host: "127.0.0.1", outDir }),
+    );
+    try {
+      const address = prodServer.address();
+      if (typeof address === "string" || address === null) {
+        throw new Error("Expected production server port");
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      // The API route module loads on its first request, not at startup, so
+      // its side effect never reaches the page's module scope.
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page");
+      await requestApiRoute(baseUrl);
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,api");
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+    } finally {
+      await new Promise<void>((resolve) => prodServer.close(() => resolve()));
+    }
+  }, 120000);
+
+  // With instrumentation.ts, the production entry loads the modules after
+  // register() runs instead of through static imports.
+  it("imports _document, then _app, then the page in production with instrumentation", async () => {
+    await buildPagesFixtureToOutDir(instrumentationFixtureDir, instrumentationOutDir);
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const prodServer = unwrapStartedProdServer(
+      await startProdServer({ port: 0, host: "127.0.0.1", outDir: instrumentationOutDir }),
+    );
+    try {
+      const address = prodServer.address();
+      if (typeof address === "string" || address === null) {
+        throw new Error("Expected production server port");
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      expect(await sideEffectCalls(baseUrl)).toEqual(["_document", "_app", "page"]);
+      // register() runs before any Pages module loads, and the API route still
+      // loads on its first request rather than in the deferred initializer.
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,_error");
+      await requestApiRoute(baseUrl);
+      expect(await liveSideEffectCalls(baseUrl)).toBe("_document,_app,page,_error,api");
+    } finally {
+      await new Promise<void>((resolve) => prodServer.close(() => resolve()));
+    }
+  }, 120000);
+
+  it("imports _document, then _app, then a custom _error in dev", async () => {
+    const { server, baseUrl } = await startFixtureServer(instrumentationFixtureDir);
+    try {
+      expect(await sideEffectCalls(baseUrl, "/missing", 404)).toEqual([
+        "_document",
+        "_app",
+        "_error",
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("still imports _app in dev when _document throws while loading", async () => {
+    const globals = globalThis as { __vinextRootDocumentErrorAppLoaded?: boolean };
+    delete globals.__vinextRootDocumentErrorAppLoaded;
+    const { server, baseUrl } = await startFixtureServer(
+      path.resolve(import.meta.dirname, "./fixtures/pages-root-document-error"),
+    );
+    try {
+      const res = await fetch(`${baseUrl}/`);
+      expect(res.status).toBe(500);
+      await res.text();
+      expect(globals.__vinextRootDocumentErrorAppLoaded).toBe(true);
+    } finally {
+      await server.close();
+      delete globals.__vinextRootDocumentErrorAppLoaded;
+    }
+  });
+});
+
 describe("Virtual server entry generation", () => {
   it("generates valid JavaScript for the server entry", async () => {
     // Create a minimal server just to access the plugin's virtual module
@@ -4626,14 +5208,23 @@ describe("Virtual server entry generation", () => {
       logLevel: "silent",
     });
 
+    // Load the virtual module through the SSR environment with vinext's dev
+    // runner. The entry reaches styled-jsx's CommonJS files inlined (Pages
+    // renders share the registry with the page's `styled-jsx/style` imports,
+    // plugins/styled-jsx.ts), which vinext's runner evaluates with
+    // `module`/`exports` (CommonJsCompatEvaluator in server/dev-module-runner.ts);
+    // `ssrLoadModule`'s plain ESM evaluator has no `module`.
+    const { createDirectRunner } =
+      await import("../packages/vinext/src/server/dev-module-runner.js");
+    const runner = createDirectRunner(testServer.environments.ssr);
     try {
-      // Load the virtual module through Vite's SSR pipeline
-      const entry = await testServer.ssrLoadModule("virtual:vinext-server-entry");
+      const entry = (await runner.import("virtual:vinext-server-entry")) as Record<string, unknown>;
 
       // Verify it exports the expected functions
       expect(typeof entry.renderPage).toBe("function");
       expect(typeof entry.handleApiRoute).toBe("function");
     } finally {
+      await runner.close();
       await testServer.close();
     }
   });
@@ -4885,7 +5476,7 @@ describe("Virtual server entry generation", () => {
       const firstHtml = await firstRes.text();
       expect(firstRes.status).toBe(200);
       expect(firstRes.headers.get("x-vinext-cache")).toBeNull();
-      expect(firstRes.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+      expect(firstRes.headers.get("cache-control")).toBe("no-store");
       expect(firstHtml).toContain("Global CSS ISR Test");
       for (const href of fixture.isrDevStylesheetHrefs) {
         expect(getStylesheetHrefs(firstHtml)).toContain(href);
@@ -4895,7 +5486,7 @@ describe("Virtual server entry generation", () => {
       const secondHtml = await secondRes.text();
       expect(secondRes.status).toBe(200);
       expect(secondRes.headers.get("x-vinext-cache")).toBeNull();
-      expect(secondRes.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+      expect(secondRes.headers.get("cache-control")).toBe("no-store");
       expect(secondHtml).toContain("Global CSS ISR Test");
       for (const href of fixture.isrDevStylesheetHrefs) {
         expect(getStylesheetHrefs(secondHtml)).toContain(href);
@@ -5456,8 +6047,12 @@ describe("Virtual server entry generation", () => {
       const code = typeof loaded === "string" ? loaded : ((loaded as any)?.code ?? "");
 
       // Static import — module-level side effect installs window.next.router.
+      // next/router exports only Next.js's public names (client/router.ts),
+      // so the entry reads wrapWithRouterContext from the hooks the default
+      // export carries (PAGES_CLIENT_ENTRY_HOOKS in shims/router.ts).
+      expect(code).toMatch(/^import\s+Router\s+from\s+["']next\/router["']/m);
       expect(code).toMatch(
-        /^import\s+Router,\s*\{[^}]*\bwrapWithRouterContext\b[^}]*\}\s+from\s+["']next\/router["']/m,
+        /\{[^}]*\bwrapWithRouterContext\b[^}]*\}\s*=\s*Router\[Symbol\.for\("vinext\.pagesClientEntryHooks"\)\]/,
       );
 
       // Defense-in-depth: the original lazy `await import("next/router")`
@@ -6116,12 +6711,16 @@ describe("Plugin config", () => {
     expect(typeof mdxProxy.transform.handler).toBe("function");
     const { include, exclude } = mdxProxy.transform.filter.id;
     expect(include.test("/app/page.mdx") && !exclude.test("/app/page.mdx")).toBe(true);
+    expect(
+      include.test("/app/page.mdx?__vinext_app_runtime=edge") &&
+        !exclude.test("/app/page.mdx?__vinext_app_runtime=edge"),
+    ).toBe(true);
     expect(include.test("./foo.ts")).toBe(false);
     // Config proxy is inert when no MDX files are detected (mdxDelegate is null)
     expect(mdxConfigProxy.config({}, { command: "build", mode: "production" })).toBeUndefined();
   });
 
-  it("vinext:mdx filter skips ids that contain a query string (regression: ?raw)", () => {
+  it("vinext:mdx filter admits only its internal runtime query", () => {
     // @mdx-js/rollup strips the query before matching the file extension, so it
     // would compile "foo.mdx?raw" as MDX and return compiled JSX instead of raw
     // text. The id filter must exclude any id with a "?" so the handler never
@@ -6137,8 +6736,12 @@ describe("Plugin config", () => {
     expect(matches("/app/page.mdx?inline")).toBe(false);
     expect(matches("/app/page.mdx?v=123")).toBe(false);
     expect(matches("/app/page.mdx?mdx")).toBe(false);
+    expect(matches("/app/page.mdx?raw&__vinext_app_runtime=edge")).toBe(false);
     // Edge case: query value contains .mdx but isn't the extension
     expect(matches("/app/page.mdx?something.mdx")).toBe(false);
+    // Runtime isolation remains executable MDX, not a user asset query.
+    expect(matches("/app/page.mdx?__vinext_app_runtime=edge")).toBe(true);
+    expect(matches("/app/page.mdx?__vinext_app_runtime=nodejs")).toBe(true);
     // Plain .mdx still matches the filter
     expect(matches("/app/page.mdx")).toBe(true);
   });
@@ -6226,10 +6829,11 @@ export const marker = "mdx-evaluated";
 describe("Production build", () => {
   const outDir = path.resolve(FIXTURE_DIR, "dist");
 
-  afterAll(() => {
-    // Clean up build output
-    fs.rmSync(outDir, { recursive: true, force: true });
-  });
+  // The server and client builds made here are the exact builds the
+  // "Production server middleware" and "Production server next.config.js
+  // features" suites reuse ("Build if needed"), so the output stays until the
+  // last of them cleans it up. Deleting it here made the middleware suite
+  // redo both full builds inside its default 10 s beforeAll.
 
   it("produces SSR server entry via vite build --ssr", async () => {
     // Build the SSR bundle using the virtual server entry
@@ -6468,22 +7072,35 @@ export const config = { matcher: ["/protected"] };
       );
       await fsp.writeFile(path.join(tmpRoot, "proxy.ts"), "export function middleware() {}\n");
 
-      await expect(
-        build({
-          root: tmpRoot,
-          configFile: false,
-          plugins: [vinext()],
-          logLevel: "silent",
-          build: {
-            outDir: path.join(fixtureOutDir, "server"),
-            ssr: "virtual:vinext-server-entry",
-            rolldownOptions: {
-              output: { entryFileNames: "entry.js" },
+      // `next build` prints the issue to stderr unindented; vinext prints it
+      // the same way and fails the build with a one-line error pointing at it,
+      // because Vite's CLI indents every line of an error a plugin throws
+      // (build/build-error-report.ts).
+      const printed: string[] = [];
+      const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+        printed.push(args.map(String).join(" "));
+      });
+      try {
+        await expect(
+          build({
+            root: tmpRoot,
+            configFile: false,
+            plugins: [vinext()],
+            logLevel: "silent",
+            build: {
+              outDir: path.join(fixtureOutDir, "server"),
+              ssr: "virtual:vinext-server-entry",
+              rolldownOptions: {
+                output: { entryFileNames: "entry.js" },
+              },
             },
-          },
-        }),
-      ).rejects.toThrow(
-        "./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
+          }),
+        ).rejects.toThrow("Build failed with Error, reported above.");
+      } finally {
+        errorSpy.mockRestore();
+      }
+      expect(printed.join("\n")).toContain(
+        "> Build error occurred\nError: ./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
       );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -6567,7 +7184,7 @@ export const config = { matcher: ["/protected"] };
     // retaining a tight guard against framework code entering the bootstrap.
     if (entryChunk) {
       const entrySize = fs.statSync(path.join(assetsDir, path.basename(entryChunk))).size;
-      expect(entrySize).toBeLessThan(36 * 1024); // < 36 KB, including storage-policy, encoded-path, config query-param, res.revalidate and getStaticPaths request-time fixture routes
+      expect(entrySize).toBeLessThan(39 * 1024); // < 39 KB, including storage-policy, encoded-path, config query-param, res.revalidate, getStaticPaths request-time, next/dynamic and gSSP Set-Cookie fixture routes
     }
 
     const counterManifestEntry = Object.entries(manifest).find(
@@ -8346,6 +8963,75 @@ describe("Production server middleware (Pages Router)", () => {
     expect(followed.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
   });
 
+  // Next.js patchSetHeaderWithCookieSupport keeps middleware cookies ahead of
+  // an API route's res.setHeader("Set-Cookie"), and sendError() keeps them on
+  // the 500 when the route then throws.
+  it.each([
+    { query: "", status: 200 },
+    { query: "?throw", status: 500 },
+  ])(
+    "keeps middleware cookies ahead of an API route's Set-Cookie in production ($status)",
+    async ({ query, status }) => {
+      const res = await fetch(`${prodUrl}/api/set-cookie-header${query}`);
+      expect(res.status).toBe(status);
+      expect(res.headers.getSetCookie()).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
+    },
+  );
+
+  it("dedupes Set-Cookie values an API route sets in production", async () => {
+    const res = await fetch(`${prodUrl}/api/set-cookie-dedupe`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+  });
+
+  it("dedupes Set-Cookie values getServerSideProps sets in production", async () => {
+    const res = await fetch(`${prodUrl}/gssp-set-cookie?dup`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+  });
+
+  // Next.js runs one Set over middleware's and the handler's cookies.
+  it("dedupes an API route's Set-Cookie against middleware's in production", async () => {
+    const res = await fetch(`${prodUrl}/api/set-cookie-dedupe?mwd`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+  });
+
+  it("keeps an API route's appended duplicate of a middleware cookie in production", async () => {
+    const res = await fetch(`${prodUrl}/api/set-cookie-dedupe?mwd&append`);
+    expect(res.status).toBe(200);
+    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/", "d=1; Path=/"]);
+  });
+
+  it.each([
+    { pathname: "/gssp-set-cookie?dup&mwd", status: 200 },
+    { pathname: "/gip-set-cookie?mwd", status: 200 },
+  ])(
+    "dedupes a request-time page's Set-Cookie against middleware's in production ($pathname)",
+    async ({ pathname, status }) => {
+      const res = await fetch(`${prodUrl}${pathname}`);
+      expect(res.status).toBe(status);
+      expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+    },
+  );
+
+  // `pages/404` is static in Next.js (it fails the build with getInitialProps
+  // or getServerSideProps), so a missing page and a getStaticProps notFound
+  // answer with middleware's cookie and nothing of the 404 page's own.
+  it.each([
+    "/missing-set-cookie?mwd",
+    "/encoded-isr/not-found-set-cookie?mwd",
+    "/encoded-isr/not-found-append-cookie?mwd",
+  ])(
+    "sends middleware's cookie alone on the static custom 404 in production (%s)",
+    async (pathname) => {
+      const res = await fetch(`${prodUrl}${pathname}`);
+      expect(res.status).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+      expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+    },
+  );
+
   it("rejects res.appendHeader after the API route wrote its headers in production", async () => {
     const res = await fetch(`${prodUrl}/api/append-header-after-write`);
     expect(res.status).toBe(200);
@@ -8418,6 +9104,10 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.headers.get("location")).toContain("/about");
   });
 
+  it("serves fetch(new URL(file, import.meta.url)) assets from edge API routes", async () => {
+    await expectServerUrlAssets(prodUrl);
+  });
+
   // Next.js `next start` sends `text/html; charset=utf-8` for every HTML
   // response (SSR and prerendered alike); browsers must not have to guess
   // the encoding of non-ASCII page content.
@@ -8453,6 +9143,19 @@ describe("Production server middleware (Pages Router)", () => {
     await expect(res.json()).resolves.toEqual({
       a: "b",
       foo: "bar",
+    });
+  });
+
+  // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
+  // ("should preserve rewrite query and dynamic params in Pages API routes").
+  // Next.js hands a Pages API handler the incoming URL (next-server.ts restores
+  // `initURL`), and a deployment adds the rewrite's query to it.
+  it("keeps the request pathname in req.url for a rewritten Pages API route in production", async () => {
+    const res = await fetch(`${prodUrl}/node-api-rewrite/bar?key=value`);
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      url: "/node-api-rewrite/bar?key=value&added=1&extra=2",
+      query: { key: "value", added: "1", extra: "2", slug: ["bar"] },
     });
   });
 
@@ -8502,6 +9205,36 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.status).toBe(405);
     expect(res.headers.get("allow")).toBe("GET, HEAD");
     expect(await res.text()).toContain("Method Not Allowed");
+  });
+
+  // Next.js 16.2.7 `next start` (webpack and Turbopack) renders Pages for
+  // TRACE: only route handlers and middleware build a Fetch Request. Node
+  // can't build one for TRACE, so the prod server carries it under a stand-in.
+  // fetch() forbids TRACE, so the requests go through node:http.
+  it("serves raw TRACE requests to Pages pages and API routes (prod)", async () => {
+    const trace = (requestPath: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = httpRequest(`${prodUrl}${requestPath}`, { method: "TRACE" }, (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => (body += chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    const ssr = await trace("/ssr");
+    expect(ssr.status).toBe(200);
+    expect(ssr.body).toContain("Hello from getServerSideProps");
+
+    const staticPage = await trace("/about");
+    expect(staticPage.status).toBe(405);
+    expect(staticPage.body).toContain("Method Not Allowed");
+
+    const api = await trace("/api/hello");
+    expect(api.status).toBe(200);
+    expect(JSON.parse(api.body)).toEqual({ message: "Hello from API!" });
   });
 
   it("returns 405 with Allow: GET, HEAD on POST to an existing public file (prod)", async () => {
@@ -8720,6 +9453,14 @@ describe("Production server middleware (Pages Router)", () => {
     );
   });
 
+  it("never caches the __NEXT_DATA__.dynamicIds placeholder in Pages ISR HTML", async () => {
+    const first = await fetch(`${prodUrl}/isr-test`);
+    expect(await first.text()).not.toContain("__VINEXT_DYNAMIC_IDS__");
+    const cached = await fetch(`${prodUrl}/isr-test`);
+    expect(["HIT", "STALE"]).toContain(cached.headers.get("x-vinext-cache"));
+    expect(await cached.text()).not.toContain("__VINEXT_DYNAMIC_IDS__");
+  });
+
   it("rewrites /rewritten to render /ssr content", async () => {
     const res = await fetch(`${prodUrl}/rewritten`);
     expect(res.status).toBe(200);
@@ -8745,7 +9486,7 @@ describe("Production server middleware (Pages Router)", () => {
     expect(match).toBeTruthy();
     const nextData = JSON.parse(match![1]);
     expect(nextData.isFallback).toBe(true);
-    expect(nextData.props).toEqual({ pageProps: {} });
+    expect(nextData.props).toEqual({ pageProps: {}, __N_SSG: true });
   });
 
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
@@ -9040,6 +9781,60 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.headers.get("x-custom-middleware")).toBeNull();
   });
 
+  // Next.js writes middleware response headers onto the Node response before a
+  // Pages API handler runs, so the handler's setHeader() replaces them while
+  // headers it leaves alone, and middleware's cookie, are kept.
+  it("lets a Pages-only Node Pages API route's own headers replace middleware's", async () => {
+    const res = await fetch(`${prodUrl}/api/middleware-header-precedence`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("www-authenticate")).toBe('Bearer realm="handler"');
+    expect(res.headers.get("x-header-precedence")).toBe("handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    await expect(res.text()).resolves.toBe("unauthorized");
+  });
+
+  // Next.js apiResolver answers a thrown handler with sendError() on the same
+  // response, so the 500 keeps the headers the handler had already set.
+  it("keeps a thrown Pages-only Pages API route's own headers on its 500", async () => {
+    const res = await fetch(`${prodUrl}/api/middleware-header-precedence?throw=headers`);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("www-authenticate")).toBe('Bearer realm="handler"');
+    expect(res.headers.get("x-header-precedence")).toBe("handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    // Next.js sends no Content-Type; this server gives every API response
+    // without one its application/octet-stream default.
+    await expect(res.text()).resolves.toBe("Internal Server Error");
+  });
+
+  // Next.js runEdgeFunction() appends each edge response header onto the Node
+  // response that already holds middleware's, so both values are sent.
+  it("appends a Pages-only edge API route's headers after middleware's", async () => {
+    const res = await fetch(`${prodUrl}/api/middleware-header-precedence-edge`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("cache-control")).toBe("private, max-age=7, no-store");
+    expect(res.headers.get("www-authenticate")).toBe(
+      'Basic realm="middleware", Bearer realm="handler"',
+    );
+    expect(res.headers.get("x-header-precedence")).toBe("middleware, handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    await expect(res.text()).resolves.toBe("unauthorized");
+  });
+
   it("serves dotted dynamic API route segments in production", async () => {
     const res = await fetch(`${prodUrl}/api/users/alpha.beta`);
     expect(res.status).toBe(200);
@@ -9249,6 +10044,62 @@ describe("Production server middleware (Pages Router)", () => {
     expect(res.status).toBe(404);
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${prodUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the custom 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${prodUrl}/nonexistent`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${prodUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${prodUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+
+    // Next.js checks before its `_next/data` miss response, so a data miss
+    // gets the same 404, while a fetch() of it keeps the JSON miss.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const dataUrl = `${prodUrl}/_next/data/${buildId}/subresource-404/missing.json`;
+    const dataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "image" } });
+    expect(dataMiss.status).toBe(404);
+    expect(dataMiss.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await dataMiss.text()).toBe("Not Found");
+    const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
+    expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
+    expect(await fetchedDataMiss.text()).toBe("{}");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${prodUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   // Next.js has no `.html` route aliases: `/about.html` is its own path.
   // Routing it as `/about` would bypass middleware gated on `/about`.
   it("routes .html request paths as written in production", async () => {
@@ -9313,12 +10164,27 @@ describe("Production server middleware (Pages Router)", () => {
       // must bypass the cached HTML body and surface pageProps as JSON —
       // mirrors Next.js' `isNextDataRequest` cache-bypass logic in
       // base-server.ts.
-      const res = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/isr-test.json`);
+      // Next.js render.tsx sets `props.__N_SSG = true` for every getStaticProps
+      // render, and the cache stores that envelope, so a cached read keeps it.
+      // Ported from Next.js: test/e2e/incremental-cache-path-traversal/index.test.ts
+      // https://github.com/vercel/next.js/blob/canary/test/e2e/incremental-cache-path-traversal/index.test.ts
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/isr-test.json`);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toContain("application/json");
+        expect(await res.json()).toEqual({
+          pageProps: expect.objectContaining({ message: "Hello from ISR" }),
+          __N_SSG: true,
+        });
+      }
+    });
+
+    it("leaves __N_SSG out of a getServerSideProps page's data envelope", async () => {
+      const res = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/ssr.json`);
       expect(res.status).toBe(200);
-      expect(res.headers.get("content-type")).toContain("application/json");
-      const json = (await res.json()) as { pageProps: Record<string, unknown> };
-      expect(json).toHaveProperty("pageProps");
-      expect(typeof json.pageProps).toBe("object");
+      const json = (await res.json()) as Record<string, unknown>;
+      expect(json.__N_SSP).toBe(true);
+      expect(json).not.toHaveProperty("__N_SSG");
     });
 
     it("normalizes the URL to /<page> BEFORE middleware runs", async () => {
@@ -9364,9 +10230,12 @@ describe("Production server middleware (Pages Router)", () => {
 
     it("returns the middleware data-miss protocol for an unknown page", async () => {
       const res = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/totally-missing-page.json`);
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(404);
       expect(res.headers.get("content-type")).toContain("application/json");
       expect(res.headers.get("x-nextjs-matched-path")).toBe("/totally-missing-page");
+      expect(res.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
       expect(await res.json()).toEqual({});
     });
 
@@ -9404,6 +10273,16 @@ describe("Production server middleware (Pages Router)", () => {
       expect(res.status).toBe(404);
       expect(res.headers.get("content-type")).toContain("application/json");
       expect(await res.json()).toEqual({});
+      // Next.js runs middleware for a stale data URL and presents its page path.
+      expect(res.headers.get("x-mw-pathname")).toBe("/ssr");
+    });
+
+    it("lets middleware answer a stale-buildId data request", async () => {
+      const res = await fetch(
+        `${prodUrl}/_next/data/wrong-build-id/middleware-protected-data.json`,
+      );
+      expect(res.status).toBe(403);
+      expect(await res.text()).toBe("Access Denied");
     });
 
     // Next.js pages-handler.ts gives every getServerSideProps exit
@@ -10128,6 +11007,32 @@ describe("Production Pages Router SSR streaming", () => {
     }
   });
 
+  // Ported from Next.js's Pages Router react-loadable: dynamic() renders
+  // inline after the server preloads it, and __NEXT_DATA__.dynamicIds lists
+  // the rendered modules so the client preloads them before hydrating.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/loadable.shared-runtime.tsx
+  it("renders dynamic() inline and lists the rendered modules in __NEXT_DATA__.dynamicIds", async () => {
+    const res = await fetch(`${prodUrl}/nextjs-compat/next-dynamic`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain("<!--$");
+    const nextData = JSON.parse(
+      html.match(/<script id="__NEXT_DATA__"[^>]*>([^<]+)<\/script>/)![1],
+    ) as { dynamicIds?: string[] };
+    expect([...(nextData.dynamicIds ?? [])].sort()).toEqual([
+      "pages/nextjs-compat/next-dynamic.tsx -> ../../components/next-dynamic/four",
+      "pages/nextjs-compat/next-dynamic.tsx -> ../../components/next-dynamic/one",
+      "pages/nextjs-compat/next-dynamic.tsx -> ../../components/next-dynamic/three",
+      "pages/nextjs-compat/next-dynamic.tsx -> ../../components/next-dynamic/two",
+    ]);
+
+    const slowRes = await fetch(`${prodUrl}/dynamic-no-loading`);
+    const slowHtml = await slowRes.text();
+    expect(slowHtml).toMatch(
+      /<h1 id="dynamic-no-loading-title">Dynamic Without Loading<\/h1><div class="slow-dynamic-content"><p>Loaded without loading option<\/p><\/div>/,
+    );
+  });
+
   it("streams Pages SSR responses incrementally in production with br compression", async () => {
     // Parity target: Next.js streams Node responses via sendResponse() ->
     // pipeToNodeResponse() instead of buffering the full HTML first, while
@@ -10170,11 +11075,15 @@ describe("Production Pages Router SSR streaming", () => {
   });
 
   it("streams Pages SSR responses incrementally in production with gzip compression", async () => {
-    const response = await withFreshStreamingProdServer((freshProdUrl) =>
-      captureStreamedResponse(`${freshProdUrl}/streaming-ssr`, {
+    const response = await withFreshStreamingProdServer(async (freshProdUrl) => {
+      // Like Next.js's preloadAll(), the first render on a fresh server loads
+      // every dynamic() in the app (two fixture loaders take 300ms), so warm
+      // it up to time the streaming alone.
+      await (await fetch(`${freshProdUrl}/`)).text();
+      return captureStreamedResponse(`${freshProdUrl}/streaming-ssr`, {
         headers: { "accept-encoding": "gzip" },
-      }),
-    );
+      });
+    });
     const partialHtml = response.snapshot.toString("utf8");
     const finalHtml = response.body.toString("utf8");
 
@@ -10349,6 +11258,8 @@ describe("Production server next.config.js features (Pages Router)", () => {
     if (prodServer) {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
     }
+    // Last suite that reuses the shared Pages fixture build ("Production build").
+    fs.rmSync(outDir, { recursive: true, force: true });
   });
 
   it("server entry exports vinextConfig with correct shape", async () => {
@@ -11337,8 +12248,14 @@ describe("Pages Router response lifecycle", () => {
       let callbackRan = false;
       const runner = {
         async import(id: string) {
-          if (id === "vinext/head-state" || id === "vinext/router-state") return {};
-          if (id === "next/router") {
+          if (
+            id === "vinext/head-state" ||
+            id === "vinext/router-state" ||
+            id === "vinext/shims/dynamic"
+          ) {
+            return {};
+          }
+          if (id === "vinext/shims/router") {
             return {
               default: {},
               setSSRContext() {},
@@ -11508,7 +12425,7 @@ describe("custom App optional pageProps envelope parity", () => {
       expect(missResponse.status).toBe(200);
       expect(missResponse.headers.get("x-nextjs-cache")).toBe(mode === "dev" ? "HIT" : "MISS");
       if (mode === "dev") {
-        expect(missResponse.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+        expect(missResponse.headers.get("cache-control")).toBe("no-store");
       }
       const missHtml = await missResponse.text();
       expect(missHtml).toContain(
@@ -11598,12 +12515,33 @@ describe("custom App optional pageProps envelope parity", () => {
     await notFound.body?.cancel();
   });
 
+  // A `pages/404` is static in Next.js, so the cookies a 404 sets come from the
+  // custom App's getInitialProps drawing it. Next.js runs one Set over
+  // middleware's and the render's cookies, for a missing page and for a
+  // getStaticProps notFound alike.
+  it.each(["/missing-set-cookie?mwd", "/gsp-cookie/not-found-set-cookie?mwd"])(
+    "dedupes the custom App's Set-Cookie on a 404 against middleware's in production (%s)",
+    async (pathname) => {
+      const res = await fetch(`${prodUrl}${pathname}`);
+      expect(res.status).toBe(404);
+      expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/"]);
+      await res.body?.cancel();
+    },
+  );
+
+  it("keeps middleware's cookie first on a getStaticProps notFound whose custom App appends it in production", async () => {
+    const res = await fetch(`${prodUrl}/gsp-cookie/not-found-append-cookie?mwd`);
+    expect(res.status).toBe(404);
+    expect(res.headers.getSetCookie()).toEqual(["d=1; Path=/", "h=1; Path=/", "d=1; Path=/"]);
+    await res.body?.cancel();
+  });
+
   // Next.js dev sets its development page Cache-Control after the 404 render,
   // so custom App code cannot make a per-request notFound document cacheable.
   it("keeps the development Cache-Control on a getServerSideProps notFound in dev", async () => {
     const response = await fetch(`${devUrl}/gssp-not-found`);
     expect(response.status).toBe(404);
-    expect(response.headers.get("cache-control")).toBe("no-cache, must-revalidate");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     await response.body?.cancel();
 
     // The getServerSideProps default is set before the 404 render, so a
@@ -11633,15 +12571,18 @@ describe("Pages production asset manifest reuse", () => {
         await fsp.mkdir(path.join(root, "pages"));
         await fsp.writeFile(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
         await fsp.writeFile(path.join(root, "pages", "_app.tsx"), PAGES_APP_COMPONENT);
+        // A CSS Module: Next.js allows global stylesheets only in the custom
+        // App of a Pages-only build (build/webpack/config/blocks/css/index.ts:23),
+        // as vinext:pages-global-css-imports enforces.
         await fsp.writeFile(
           path.join(root, "pages", "index.tsx"),
           `
-import "./style.css";
+import styles from "./style.module.css";
 export const getServerSideProps = () => ({ props: {} });
-export default function Page() { return <p>manifest reuse</p>; }
+export default function Page() { return <p className={styles.text}>manifest reuse</p>; }
 `,
         );
-        await fsp.writeFile(path.join(root, "pages", "style.css"), "p { color: red }");
+        await fsp.writeFile(path.join(root, "pages", "style.module.css"), ".text { color: red }");
         await fsp.copyFile(
           path.join(root, "pages", "index.tsx"),
           path.join(root, "pages", "other.tsx"),
@@ -11729,6 +12670,69 @@ export default function Page() { return <p>manifest reuse</p>; }
     },
     120000,
   );
+});
+
+// Next.js marks Pages-layer CSS Modules `sideEffects: true`
+// (build/webpack/config/blocks/css/index.ts:283-284), so a CSS Module imported
+// only for its side effect still ships its stylesheet. Vite's vite:css-post
+// marks CSS Modules `moduleSideEffects: false`, which would tree-shake it;
+// vinext:css-module-side-effects restores Next's behaviour.
+describe("Pages side-effect-only CSS Module import", () => {
+  it("emits and links the stylesheet of a bare CSS Module import in a production build", async () => {
+    const root = await fsp.realpath(
+      await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-pages-bare-css-module-")),
+    );
+    try {
+      await fsp.symlink(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(root, "node_modules"),
+        "junction",
+      );
+      await fsp.mkdir(path.join(root, "pages"));
+      await fsp.writeFile(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
+      await fsp.writeFile(path.join(root, "pages", "_app.tsx"), PAGES_APP_COMPONENT);
+      await fsp.writeFile(
+        path.join(root, "pages", "index.tsx"),
+        `
+import "./bare.module.css";
+export const getServerSideProps = () => ({ props: {} });
+export default function Page() { return <p>bare css module</p>; }
+`,
+      );
+      await fsp.writeFile(
+        path.join(root, "pages", "bare.module.css"),
+        ".bareText { padding-bottom: 47px; }\n",
+      );
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [vinext({ disableAppRouter: true })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const clientDir = path.join(root, "dist", "client");
+      const cssFiles = (await fsp.readdir(clientDir, { recursive: true }))
+        .map(String)
+        .filter((file) => file.endsWith(".css"));
+      const cssWithMarker: string[] = [];
+      for (const file of cssFiles) {
+        const text = await fsp.readFile(path.join(clientDir, file), "utf-8");
+        if (text.replace(/\s+/g, "").includes("padding-bottom:47px")) cssWithMarker.push(file);
+      }
+      expect(cssWithMarker).toHaveLength(1);
+
+      const entry = await import(pathToFileURL(path.join(root, "dist/server/entry.js")).href);
+      const response = await entry.renderPage(new Request("http://localhost/"), "/", null);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain("bare css module");
+      const cssBasename = path.basename(cssWithMarker[0]);
+      expect(getStylesheetHrefs(html).some((href) => href.endsWith(`/${cssBasename}`))).toBe(true);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  }, 120000);
 });
 
 // Ported from Next.js: test/e2e/404-page/404-page.test.ts (declaration files

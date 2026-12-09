@@ -84,6 +84,12 @@ function mockRes(): http.ServerResponse & { _body: string | Buffer; _ended: bool
     getHeader(name: string) {
       return headers[name.toLowerCase()];
     },
+    // http.ServerResponse API (OutgoingMessage.removeHeader): the edge path
+    // drops middleware's internal x-middleware-set-cookie copy from `res`
+    // before appending the handler's headers (api-handler.ts).
+    removeHeader(name: string) {
+      delete headers[name.toLowerCase()];
+    },
     writeHead(status: number) {
       res.statusCode = status;
     },
@@ -144,6 +150,11 @@ async function captureEdgeRequestUrl(
   const req = mockReq("GET", reqUrl, reqHeaders);
   const res = mockRes();
   await handleApiRoute(server, req, res, reqUrl, [route("/api/users")]);
+  // The edge response must complete: handleApiRoute catches a throw after the
+  // handler ran and answers 500, which the captured URL alone would not show.
+  expect(res._ended).toBe(true);
+  expect(res.statusCode).toBe(200);
+  expect(JSON.parse(String(res._body))).toEqual({ ok: true });
   return capturedUrl;
 }
 

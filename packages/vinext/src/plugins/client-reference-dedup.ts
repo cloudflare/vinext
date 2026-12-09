@@ -146,6 +146,15 @@ function findExportSpecifier(
   return bestMatch ? exportKeyToSpecifier(packageName, bestMatch.key, bestMatch.wildcard) : null;
 }
 
+/** Whether `exports` lets the bare package name be imported. */
+function hasRootExport(exportsValue: unknown): boolean {
+  if (exportsValue === null || exportsValue === undefined) return false;
+  if (!isRecord(exportsValue)) return true;
+  const keys = Object.keys(exportsValue);
+  if (!keys.some((key) => key === "." || key.startsWith("./"))) return true;
+  return exportsValue["."] !== null && exportsValue["."] !== undefined;
+}
+
 function getLegacyEntry(packageJson: Record<string, unknown>): string {
   const browser = packageJson.browser;
   if (typeof browser === "string") return browser;
@@ -193,7 +202,12 @@ export async function extractPackageImportSpecifier(
 
   if ("exports" in packageJson) {
     const exportedSpecifier = findExportSpecifier(packageName, packageJson.exports, relativePath);
-    return { packageName, specifier: exportedSpecifier ?? packageName };
+    if (exportedSpecifier) return { packageName, specifier: exportedSpecifier };
+    // A private file goes to the package root, where the optimized copy of
+    // its shared state (contexts) lives. A package whose exports are all
+    // subpaths (fumadocs-ui) has no root to go to: importing it fails with
+    // `"." is not exported`, so the file keeps its own path (#581).
+    return hasRootExport(packageJson.exports) ? { packageName, specifier: packageName } : null;
   }
 
   const specifier = matchesLegacyEntry(getLegacyEntry(packageJson), relativePath)

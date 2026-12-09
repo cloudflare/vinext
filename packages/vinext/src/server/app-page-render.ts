@@ -2,12 +2,58 @@ import type { ReactNode } from "react";
 import type { ReactFormState } from "react-dom/client";
 import type { NavigationContext } from "vinext/shims/navigation";
 import type { AppPageCacheSetter } from "./isr-cache.js";
+import type { AppPageSegmentData } from "vinext/shims/cache-handler";
 import type { RootParams } from "vinext/shims/root-params";
 import { runWithFetchDedupe } from "vinext/shims/fetch-cache";
+import {
+  countShellAndStaticStageBytes,
+  RenderStage,
+  StagedRenderingController,
+  SyncIOMode,
+} from "vinext/shims/internal/staged-rendering";
+import {
+  createStagedPrerenderCacheTasks,
+  waitForStagedCacheReady,
+  waitForStagedPrerenderCacheTasks,
+} from "vinext/shims/internal/staged-prerender-cache-tasks";
+import { installSyncIOTracking, isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
+import { markDynamicUsage } from "vinext/shims/internal/headers-state";
+import { runStagedPrerender, trackStreamCompletion } from "./app-page-staged-prerender.js";
+import { anyAbortSignal } from "../utils/any-abort-signal.js";
+import {
+  workUnitAsyncStorage,
+  type RequestStore,
+} from "vinext/shims/internal/work-unit-async-storage";
+import {
+  getPprFallbackShellState,
+  markPprFallbackShellUnexpectedAbort,
+  waitForPprFallbackShellCacheTasks,
+  type PprFallbackShellState,
+} from "vinext/shims/ppr-fallback-shell";
+import { _getResumeDataCacheCollector } from "vinext/shims/cache-request-state";
+import { stringifyResumeDataCache } from "vinext/shims/resume-data-cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { AppElementsWire, isAppElementsRecord, type AppOutgoingElements } from "./app-elements.js";
+import {
+  APP_RUNTIME_PREFETCH_KEY,
+  APP_SHELL_BYTE_LENGTH_KEY,
+  APP_SHELL_USED_SESSION_DATA_KEY,
+  APP_STALE_TIME_KEY,
+  APP_STATIC_STAGE_BYTE_LENGTH_KEY,
+  APP_VARY_PARAMS_KEY,
+} from "./app-elements-wire.js";
+import { resolveStaticStaleTimeSeconds } from "./app-page-cache.js";
+import {
+  createRuntimePrerenderStages,
+  getRuntimePrerenderMode,
+  runStagesSettlingOutput,
+} from "./app-runtime-prerender-stages.js";
+import {
+  createDevStagedDocumentRender,
+  type AppPageDevShellReplay,
+} from "./app-page-dev-staged-render.js";
 import { getAppPageLayoutGate } from "./app-page-layout-gate.js";
 import { hasDigest } from "./app-rsc-errors.js";
 import { internalServerErrorResponse } from "./http-error-responses.js";
@@ -17,6 +63,7 @@ import {
   finalizeAppPageCacheabilityEvaluationResponse,
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
+  type AppPageStoreDecision,
 } from "./app-page-cache-finalizer.js";
 import {
   buildAppPageFontLinkHeader,
@@ -29,6 +76,7 @@ import {
   type AppPageFontPreload,
   type AppPageSpecialError,
 } from "./app-page-execution.js";
+import { readFlightAhead } from "./flight-read-ahead.js";
 import { createAppPageRscRenderStatusResolver } from "./app-page-rsc-render-status.js";
 import {
   applyAppPageShellSpecialErrorStatus,
@@ -36,6 +84,7 @@ import {
   type AppPageStaticGenerationStatus,
 } from "./app-page-static-generation-status.js";
 import {
+  applyAppPageRequestCacheLife,
   applyClientStaleTimeHeader,
   applyEdgeRuntimeHeader,
   buildAppPageHtmlResponse,
@@ -55,9 +104,14 @@ import {
   deferAppPageRequestContextCleanup,
   renderAppPageHtmlStream,
   renderAppPageHtmlStreamWithRecovery,
+  type AppPagePprShellResume,
   type AppPageSsrHandler,
 } from "./app-page-stream.js";
-import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
+import {
+  APP_RSC_RENDER_MODE_NAVIGATION,
+  VINEXT_STATIC_SHELL_HEADER,
+  type AppRscRenderMode,
+} from "./app-rsc-render-mode.js";
 import type { InitialNavigationCacheMetadata } from "./app-ssr-stream.js";
 import {
   createArtifactCompatibilityEnvelope,
@@ -90,12 +144,32 @@ import {
 import {
   applyPrerenderCacheLifeHeader,
   applyPrerenderCacheTagsHeader,
+  applyPrerenderLinkHeader,
 } from "./prerender-cache-life-header.js";
-import { appendRscCompletionMetadata } from "./rsc-completion-metadata.js";
+import { getNextErrorDigest } from "./next-error-digest.js";
+import {
+  bufferPrerenderResponse,
+  consumeUnreadSlotFallbackError,
+  createPrerenderRenderErrorTracker,
+  markPrerenderRenderError,
+} from "./prerender-render-error.js";
+import {
+  appendRscCompletionMetadata,
+  extractRscCompletionMetadata,
+} from "./rsc-completion-metadata.js";
 import type { AppRenderErrorContextOverrides } from "./app-rsc-error-handler.js";
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
 import type { FrameworkSpan } from "./framework-tracer.js";
 import { traceResponseStartWithCompletion } from "./response-start-tracing.js";
+import {
+  failedPrerenderResponse,
+  sendStoredAppPageDocument,
+  type AppPageConditionalRequest,
+} from "./app-page-etag.js";
+import {
+  createAppPageStaticToDynamicError,
+  failsAppPageWhenTurnedDynamic,
+} from "./app-page-static-to-dynamic.js";
 import {
   copyLinkHeaderProvenance,
   getFrameworkLinkHeader,
@@ -105,6 +179,7 @@ import {
   isRouteCacheabilityEvaluation,
   recordRouteCacheabilityClientTraceMetadataMarker,
 } from "vinext/shims/cacheability-classification";
+import type { AppPageStaticGeneration } from "./app-page-static-generation.js";
 
 type AppPageBoundaryOnError = (
   error: unknown,
@@ -142,6 +217,11 @@ type RenderAppPageLifecycleOptionsBase = {
   basePath?: string;
   bypassInterceptionContextCache?: boolean;
   /**
+   * Splits the payload the page's RSC entry stores into its segment responses
+   * (server/app-segment-data.ts). Set for a page without Cache Components.
+   */
+  collectSegmentData?: (rscData: ArrayBuffer) => Promise<AppPageSegmentData | null>;
+  /**
    * Allow-list of OpenTelemetry propagation keys to emit as `<meta>` tags in
    * the SSR head. From `experimental.clientTraceMetadata` in `next.config`.
    * Undefined or empty disables emission.
@@ -160,6 +240,15 @@ type RenderAppPageLifecycleOptionsBase = {
   consumeRenderObservationState?: () => AppPageRenderObservationState;
   /** Read and clear any invalid dynamic usage error recorded during render (dev-only). */
   consumeInvalidDynamicUsageError?: () => unknown;
+  /** The request's conditional headers, which a stored document answers. */
+  conditionalRequest?: AppPageConditionalRequest;
+  /**
+   * Whether the build generated the route statically, read from its prerender
+   * manifest (or, on a deployment with none, its cacheability manifest), as
+   * Next.js reads its prerender manifest for `isSSG`. `undefined` when no
+   * manifest was loaded: dev, or a server built without a prerender step.
+   */
+  staticGeneration?: AppPageStaticGeneration;
   createRscOnErrorHandler: (
     pathname: string,
     routePath: string,
@@ -199,11 +288,61 @@ type RenderAppPageLifecycleOptionsBase = {
   isCacheCandidate?: boolean;
   isProgressiveActionRender?: boolean;
   isPrerender?: boolean;
+  /**
+   * A production request's RSC render that Next.js renders dynamically under
+   * PPR (`isDynamicRSCRequest`): it's never stored, and it's sent uncacheable.
+   */
+  isDynamicRscRequest?: boolean;
+  /**
+   * Render this dynamic navigation, or a dynamic document's initial payload,
+   * in stages, as Next.js does under `cachedNavigations`
+   * (generateStagedDynamicFlightRenderResultNode, app-render.tsx:953-1131,
+   * and the document's at 3892-4060, v16.4.6), telling the client how many
+   * bytes the static stage took so it can cache that stage alone.
+   */
+  stagesNavigation?: boolean;
+  /**
+   * `next dev`'s static shell validation of this document: it renders in
+   * stages, and `onReplay` gets what replays its Flight output into a stage's
+   * shell (server/app-page-dev-staged-render.ts), once the response started.
+   */
+  devShellValidation?: {
+    partialPrefetching: boolean;
+    onReplay: (replay: AppPageDevShellReplay) => void;
+  };
+  /**
+   * The params of a staged navigation that resolve after its static stage:
+   * those the build left to the route's fallback shell for this path.
+   */
+  stagedFallbackParamNames?: readonly string[];
+  /**
+   * The route uses Partial Prefetching (Next.js's PrefetchingMode.Partial):
+   * sync IO is allowed in the Dynamic stage alone (getSyncIOMode,
+   * app-render.tsx:5472-5479, v16.4.6).
+   */
+  partialPrefetching?: boolean;
+  /**
+   * The page's runtime prefetch, rendered through NavigationRuntime, that a
+   * staged render embeds as Next.js's `p`. Null when it can't be rendered.
+   */
+  renderEmbeddedRuntimePrefetch?: () => Promise<Response | null>;
   /** PPR routes send every RSC response as a 200. */
   isRoutePPREnabled?: boolean;
   isSpeculativePrerender?: boolean;
   /** Wait for the whole document before its first byte, as a prerender does. */
   renderWholeDocument?: boolean;
+  /**
+   * A Cache Components page whose `revalidate = false` lifetime only defaults
+   * from its static generation (a generated path, or a param a "blocking"
+   * `unstable_paramMatching` admits): Next.js renders it whole before it
+   * answers, and sends the Cache-Control the render's collected cacheLife
+   * gives (build/templates/app-page-runtime.ts:1278-1291 and the
+   * `getCacheControlHeader(cacheEntry.cacheControl)` it sends,
+   * server/lib/cache-control.ts, v16.4.6). So the response waits for its
+   * Flight render, which resolves every `"use cache"` scope's cacheLife,
+   * before its policy is built, unless the render turns dynamic.
+   */
+  resolvesCacheLifeBeforeHeaders?: boolean;
   isProduction: boolean;
   omitPendingDynamicCacheState?: boolean;
   isRscRequest: boolean;
@@ -228,6 +367,15 @@ type RenderAppPageLifecycleOptionsBase = {
   pprFallbackShellSignal?: AbortSignal;
   pprFallbackShellReactSignal?: AbortSignal;
   abortPprFallbackShell?: () => void;
+  /**
+   * The fallback shell's task boundary: called with whether its render
+   * finished, it leaves what is still pending out (ppr-fallback-shell.ts).
+   */
+  cutOffPprFallbackShell?: (isComplete: () => boolean) => void;
+  /** Whether the fallback shell's payload left holes. */
+  isPprFallbackShellPartial?: () => boolean;
+  /** A stored shell this render resumes. */
+  pprShellResume?: AppPagePprShellResume;
   rootParams?: RootParams;
   peekRenderObservationState?: () => AppPageRenderObservationState;
   expireSeconds?: number;
@@ -236,6 +384,8 @@ type RenderAppPageLifecycleOptionsBase = {
   renderErrorBoundaryResponse: (
     error: unknown,
     errorOrigin: "rsc" | "ssr",
+    /** The index of the route layout whose own component threw `error`, if one did. */
+    throwingLayoutIndex?: number,
   ) => Promise<Response | null>;
   renderPageSpecialError: (
     specialError: AppPageSpecialError,
@@ -249,11 +399,21 @@ type RenderAppPageLifecycleOptionsBase = {
     element: ReactNode | AppOutgoingElements,
     options: { onError: AppPageBoundaryOnError; signal?: AbortSignal },
   ) => Promise<{ prelude: ReadableStream<Uint8Array> }>;
+  /**
+   * Filled with whether the render reported an error that keeps it from being
+   * stored, read once its writes have settled.
+   */
+  renderFailedRef?: { value: (() => boolean) | null };
   routePattern: string;
   scriptNonce?: string;
   mountedSlotsHeader?: string | null;
   renderedPathAndSearch?: string | null;
   renderMode?: AppRscRenderMode;
+  /**
+   * Called when the page's render is dynamic: from its start, or, for a
+   * document that might have been stored, once it has rendered whole.
+   */
+  onDynamicRender?: () => void;
   waitUntil?: (promise: Promise<void>) => void;
 };
 
@@ -318,33 +478,6 @@ function readRequestCacheLifeForCachePolicy(
     return null;
   }
   return requestCacheLife;
-}
-
-function applyRequestCacheLife(options: {
-  expireSeconds?: number;
-  requestCacheLife: AppPageRequestCacheLife | null;
-  revalidateSeconds: number | null;
-}): { expireSeconds?: number; revalidateSeconds: number | null } {
-  let revalidateSeconds = options.revalidateSeconds;
-  let expireSeconds = options.expireSeconds;
-  const requestCacheLife = options.requestCacheLife;
-
-  if (requestCacheLife?.revalidate !== undefined) {
-    revalidateSeconds =
-      revalidateSeconds === null
-        ? requestCacheLife.revalidate
-        : Math.min(revalidateSeconds, requestCacheLife.revalidate);
-  }
-  if (requestCacheLife?.expire !== undefined) {
-    // cacheLife() supplies the effective hard-expire ceiling for this render,
-    // so it replaces the config fallback instead of min-merging with it.
-    expireSeconds = requestCacheLife.expire;
-  }
-
-  // `stale` is deliberately absent: it is the client-router dimension and must
-  // not leak into `Cache-Control`. It travels on the cache entry instead (see
-  // resolveAppPageCacheControl).
-  return { expireSeconds, revalidateSeconds };
 }
 
 /**
@@ -587,6 +720,231 @@ function wrapRscResponseForDevErrorReporting(
   });
 }
 
+/**
+ * Write a runtime prefetch into a navigation's `p` stream, as Next.js's
+ * spawnRuntimePrefetchWithFilledCaches (app-render.tsx:1139-1191, v16.4.6):
+ * a first byte marking the payload partial (`~`) or complete (`#`), as the
+ * client's stripIsPartialByte reads it, then its Flight bytes, without
+ * vinext's completion framing. A render that fails, or can't run, closes the
+ * stream empty, which the client takes as nothing to cache.
+ */
+async function writeEmbeddedRuntimePrefetch(
+  writable: WritableStream<Uint8Array>,
+  renderRuntimePrefetch: () => Promise<Response | null>,
+): Promise<void> {
+  const writer = writable.getWriter();
+  try {
+    const response = await renderRuntimePrefetch();
+    let payload = response?.status === 200 ? await response.arrayBuffer() : null;
+    if (payload && response?.headers.get(VINEXT_RSC_COMPLETION_METADATA_HEADER) === "1") {
+      payload = extractRscCompletionMetadata(payload).buffer;
+    }
+    if (payload && payload.byteLength > 0) {
+      const isComplete = response?.headers.get(VINEXT_STATIC_SHELL_HEADER) === "complete";
+      const marked = new Uint8Array(payload.byteLength + 1);
+      marked[0] = isComplete ? 0x23 : 0x7e;
+      marked.set(new Uint8Array(payload), 1);
+      await writer.write(marked);
+    }
+  } catch (error) {
+    console.error("[vinext] Embedded runtime prefetch render error:", error);
+  } finally {
+    await writer.close().catch(() => {});
+  }
+}
+
+/**
+ * A runtime prefetch payload's stale time and vary params, as promises Flight
+ * sends once `finish` runs, in the task after the render's last stage
+ * (Next.js's `staleTimeIterable.close()` and `finishAccumulatingVaryParams`,
+ * app-render.tsx:1997-2003, v16.4.6). The vary params are those the render
+ * read, sorted, `?` for search params, as the runtime prefetch's
+ * `X-Vinext-Vary-Params` header lists them. The stale time is the render's
+ * cacheLife stale time, else `staleTimes.static`, as its stale time header.
+ * They settle when the shell aborts too, so Flight never waits on them.
+ */
+export function createRuntimePayloadMetadata(
+  state: Pick<PprFallbackShellState, "abortController" | "varyParams">,
+  peekRequestCacheLife: () => Parameters<typeof resolveClientStaleTimeSeconds>[0],
+): {
+  finish: () => void;
+  staleTime: Promise<number>;
+  varyParams: Promise<string[]>;
+} {
+  let resolveStaleTime!: (value: number) => void;
+  let resolveVaryParams!: (value: string[]) => void;
+  const staleTime = new Promise<number>((resolve) => {
+    resolveStaleTime = resolve;
+  });
+  const varyParams = new Promise<string[]>((resolve) => {
+    resolveVaryParams = resolve;
+  });
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    resolveVaryParams([...(state.varyParams ?? [])].sort());
+    resolveStaleTime(
+      Math.floor(
+        resolveClientStaleTimeSeconds(peekRequestCacheLife()) ??
+          resolveStaticStaleTimeSeconds() ??
+          0,
+      ),
+    );
+  };
+  state.abortController.signal.addEventListener("abort", finish, { once: true });
+  return { finish, staleTime, varyParams };
+}
+
+/**
+ * A dynamic navigation rendered in stages, as Next.js renders it under
+ * `cachedNavigations` (generateStagedDynamicFlightRenderResultNode,
+ * app-render.tsx:953-1131, v16.4.6). The render runs in a request work unit
+ * holding the stage controller, so request data resolves in its stage
+ * (cookies() and headers() at ShellRuntime, searchParams and fallback params
+ * at PrefetchRuntime, other params at PrefetchStatic, connection() at
+ * Dynamic: createAsyncApiPromises, app-render.tsx:6493-6533), and sync IO in a static stage ends it early
+ * (shims/internal/sync-io.ts). What the render wrote before it left the
+ * Static stage is what the client may cache, so the payload carries its byte
+ * count, counted on the Flight bytes before any response framing.
+ */
+export function createStagedNavigationRender(
+  fallbackParamNames: readonly string[],
+  partialPrefetching: boolean,
+  renderEmbeddedRuntimePrefetch: (() => Promise<Response | null>) | null,
+): {
+  render: (renderFlight: () => ReadableStream<Uint8Array>) => Promise<ReadableStream<Uint8Array>>;
+  runtimePrefetchStream: ReadableStream<Uint8Array> | null;
+  shellByteLength: Promise<number | null>;
+  staticStageByteLength: Promise<number>;
+} {
+  const controller = new StagedRenderingController({
+    abortSignal: null,
+    abandonController: null,
+    // Next.js's getSyncIOMode (app-render.tsx:5472-5479): outside Partial
+    // Prefetching, sync IO ends a static stage and is allowed after it; with
+    // it, only the Dynamic stage allows it.
+    syncIO: partialPrefetching ? SyncIOMode.AllowedInDynamic : SyncIOMode.AllowedInRuntimeOrDynamic,
+    finalStage: null,
+  });
+  // Next.js's `p`: Flight sends the stream lazily, so the response stays open
+  // until the runtime prefetch is written into it.
+  const runtimePrefetch = renderEmbeddedRuntimePrefetch
+    ? new TransformStream<Uint8Array, Uint8Array>()
+    : null;
+  // The render's cache fills. Next.js's request render reads its caches from
+  // the resume data cache within a stage's task; vinext's can take tasks, so a
+  // stage waits for them, as the runtime prefetch does (runStagesSettlingOutput),
+  // and a fill counts in the stage that started it. The embedded runtime
+  // prefetch also starts once they settled, as Next.js's cacheSignal
+  // (app-render.tsx:1028-1055).
+  const cacheTasks = createStagedPrerenderCacheTasks();
+  let resolveStaticStage!: (byteLength: number) => void;
+  let resolveShell!: (byteLength: number | null) => void;
+  const staticStageByteLength = new Promise<number>((resolve) => {
+    resolveStaticStage = resolve;
+  });
+  const shellByteLength = new Promise<number | null>((resolve) => {
+    resolveShell = resolve;
+  });
+  return {
+    runtimePrefetchStream: runtimePrefetch?.readable ?? null,
+    shellByteLength,
+    staticStageByteLength,
+    render(renderFlight) {
+      const store: RequestStore = {
+        type: "request",
+        stagedRendering: controller,
+        stagedFallbackParams: fallbackParamNames.length > 0 ? new Set(fallbackParamNames) : null,
+        cacheTasks,
+      };
+      // Sync IO in a static stage ends it (shims/internal/sync-io.ts); Next.js
+      // extends the platform when its Node.js server starts.
+      installSyncIOTracking();
+      let resolveResponseStream!: (stream: ReadableStream<Uint8Array>) => void;
+      const responseStream = new Promise<ReadableStream<Uint8Array>>((resolve) => {
+        resolveResponseStream = resolve;
+      });
+      // Flight's bytes as they come out, so a stage ends once Flight went
+      // quiet: vinext's Flight (its edge build) pings and flushes on
+      // setTimeout(0), after the stage's task, where Next.js's Node Flight
+      // flushes on setImmediate drained inside it (app-render.tsx:1997-2000).
+      let bytesWritten = 0;
+      const neverAborted = new AbortController().signal;
+      const stages = workUnitAsyncStorage.run(store, () =>
+        runStagesSettlingOutput(
+          [
+            {
+              run: () => {
+                controller.advanceStage(RenderStage.ShellStatic);
+                const counted = renderFlight().pipeThrough(
+                  new TransformStream<Uint8Array, Uint8Array>({
+                    transform(chunk, streamController) {
+                      bytesWritten += chunk.byteLength;
+                      streamController.enqueue(chunk);
+                    },
+                  }),
+                );
+                const [forResponse, countedStream] = counted.tee();
+                resolveResponseStream(forResponse);
+                void countShellAndStaticStageBytes(countedStream, controller).then(
+                  (byteLengths) => {
+                    resolveStaticStage(byteLengths[RenderStage.Static]);
+                    resolveShell(byteLengths[RenderStage.ShellStatic]);
+                  },
+                  () => {
+                    // Nothing is known to be static, so nothing is cached.
+                    resolveStaticStage(0);
+                    resolveShell(null);
+                  },
+                );
+              },
+            },
+            { run: () => controller.advanceStage(RenderStage.PrefetchStatic) },
+            { run: () => controller.advanceStage(RenderStage.NavigationStatic) },
+            { run: () => controller.advanceStage(RenderStage.Static) },
+            // A task that advances nothing, as Next.js's flush before Dynamic
+            // (app-render.tsx:1115-1123), so what the static stage scheduled
+            // runs before the dynamic stage starts.
+            { run: () => {} },
+            { run: () => controller.advanceStage(RenderStage.Dynamic) },
+          ],
+          {
+            cacheTasks: {
+              hasPending: () => cacheTasks.pending > 0,
+              waitForSettled: () => waitForStagedPrerenderCacheTasks(cacheTasks),
+            },
+            signal: neverAborted,
+            waitSignal: neverAborted,
+            bytesWritten: () => bytesWritten,
+          },
+        ),
+      );
+      if (runtimePrefetch && renderEmbeddedRuntimePrefetch) {
+        // As Next.js's startRuntimePrefetchRender (app-render.tsx:1045-1054,
+        // 1127): once the stages ran, at cacheReady. Its own render runs in its
+        // own work unit, not this staged one.
+        void stages.then(
+          () =>
+            workUnitAsyncStorage.exit(async () => {
+              await waitForStagedCacheReady(cacheTasks);
+              await writeEmbeddedRuntimePrefetch(
+                runtimePrefetch.writable,
+                renderEmbeddedRuntimePrefetch,
+              );
+            }),
+          // The render failed: the stream closes empty, nothing to cache.
+          () => runtimePrefetch.writable.close().catch(() => {}),
+        );
+      }
+      // The response streams from the first stage on: a stage waiting for a
+      // slow fill holds only what is staged after it, not what is written.
+      // A step that throws fails the render.
+      return Promise.race([responseStream, stages.then(() => responseStream)]);
+    },
+  };
+}
+
 export async function renderAppPageLifecycle(
   options: RenderAppPageLifecycleOptions,
 ): Promise<Response> {
@@ -720,7 +1078,7 @@ async function renderAppPageLifecycleImpl(
   const shouldBypassRscCache = options.bypassInterceptionContextCache === true || isPartialPayload;
   const dynamicStaleTimeSeconds =
     options.dynamicStaleTimeSeconds ?? resolveConfiguredDynamicStaleTimeSeconds();
-  const outgoingElement = AppElementsWire.encodeOutgoingPayload({
+  const encodedOutgoingElement = AppElementsWire.encodeOutgoingPayload({
     element: options.element,
     ...(dynamicStaleTimeSeconds !== undefined &&
     options.isPrerender !== true &&
@@ -729,6 +1087,84 @@ async function renderAppPageLifecycleImpl(
       : {}),
     ...(artifactCompatibility ? { artifactCompatibility } : {}),
   });
+  // The payload as a record of elements, which the staged renders extend.
+  const encodedOutgoingRecord = isAppElementsRecord(encodedOutgoingElement)
+    ? encodedOutgoingElement
+    : null;
+  const stagedNavigation =
+    options.stagesNavigation === true && encodedOutgoingRecord
+      ? createStagedNavigationRender(
+          options.stagedFallbackParamNames ?? [],
+          options.partialPrefetching === true,
+          options.renderEmbeddedRuntimePrefetch ?? null,
+        )
+      : null;
+  // A dev document whose shell is validated renders in stages too, keeping
+  // each stage's Flight output for the validation to replay.
+  const devStagedRender =
+    options.devShellValidation &&
+    !stagedNavigation &&
+    !options.pprFallbackShellSignal &&
+    !options.isRscRequest
+      ? createDevStagedDocumentRender(options.devShellValidation.partialPrefetching)
+      : null;
+  // A runtime prefetch renders in stages, as Next.js's
+  // finalRuntimeServerPrerender (app-render.tsx:1913-2043, v16.4.6), for its
+  // `w` and `a`. The shell's abort waits for the final stage.
+  const runtimeShellState = options.pprFallbackShellSignal ? getPprFallbackShellState() : null;
+  // Its stale time and vary params travel in the payload too, as Next.js's
+  // `s` and vary params, so a navigation that embeds it (Next.js's `p`) needs
+  // no headers to cache it. They resolve once the stages are done.
+  const runtimePayloadMetadata =
+    runtimeShellState?.isRuntimePrefetch === true
+      ? createRuntimePayloadMetadata(runtimeShellState, () => options.peekRequestCacheLife?.())
+      : null;
+  const runtimePrerender =
+    runtimeShellState?.isRuntimePrefetch === true && encodedOutgoingRecord
+      ? createRuntimePrerenderStages(
+          getRuntimePrerenderMode(runtimeShellState.prefetchStage),
+          options.pprFallbackShellReactSignal ?? options.pprFallbackShellSignal ?? null,
+          {
+            hasPending: () => runtimeShellState.pendingCacheTasks > 0,
+            waitForSettled: () => waitForPprFallbackShellCacheTasks(runtimeShellState),
+          },
+          runtimePayloadMetadata?.finish ?? null,
+          // Next.js's `onUnexpectedAbort` marks the result partial
+          // (app-render.tsx:1888-1903): the shell aborts its holes now.
+          () => markPprFallbackShellUnexpectedAbort(runtimeShellState),
+        )
+      : null;
+  if (runtimeShellState && runtimePrerender) {
+    runtimeShellState.stagedRenderingDone = runtimePrerender.done;
+  }
+  // Next.js's `l` and `a` (app-render.tsx:751-755), and a runtime prefetch's
+  // `w` and `a` (app-render.tsx:1966-1987): Flight sends them once the render
+  // has left the stages they measure.
+  const outgoingElement: ReactNode | AppOutgoingElements =
+    stagedNavigation && encodedOutgoingRecord
+      ? {
+          ...encodedOutgoingRecord,
+          [APP_STATIC_STAGE_BYTE_LENGTH_KEY]: stagedNavigation.staticStageByteLength,
+          [APP_SHELL_BYTE_LENGTH_KEY]: stagedNavigation.shellByteLength,
+          ...(stagedNavigation.runtimePrefetchStream
+            ? { [APP_RUNTIME_PREFETCH_KEY]: stagedNavigation.runtimePrefetchStream }
+            : {}),
+        }
+      : runtimePrerender && encodedOutgoingRecord
+        ? {
+            ...encodedOutgoingRecord,
+            [APP_SHELL_USED_SESSION_DATA_KEY]: runtimePrerender.shellUsedSessionData,
+            ...(runtimePrerender.shellByteLength
+              ? { [APP_SHELL_BYTE_LENGTH_KEY]: runtimePrerender.shellByteLength }
+              : {}),
+            ...(runtimePayloadMetadata
+              ? {
+                  [APP_STALE_TIME_KEY]: runtimePayloadMetadata.staleTime,
+                  [APP_VARY_PARAMS_KEY]: runtimePayloadMetadata.varyParams,
+                }
+              : {}),
+          }
+        : encodedOutgoingElement;
 
   const compileEnd = options.isProduction ? undefined : performance.now();
   const errorContextOverrides: AppRenderErrorContextOverrides = {
@@ -742,6 +1178,23 @@ async function renderAppPageLifecycleImpl(
     options.routePattern,
     errorContextOverrides,
   );
+  // Like Next.js, a production render of a page the build generated
+  // statically fails once it turns dynamic, as an on-demand render of a path
+  // the build didn't prerender can (app-page-static-to-dynamic.ts). Next.js
+  // reports the error and answers 500 with the route's error boundary.
+  const failsWhenTurnedDynamic = failsAppPageWhenTurnedDynamic({
+    isDraftMode: options.isDraftMode,
+    isPrerender: options.isPrerender,
+    isProgressiveActionRender: options.isProgressiveActionRender,
+    isProduction: options.isProduction,
+    isRoutePPREnabled: options.isRoutePPREnabled,
+    staticGeneration: options.staticGeneration,
+  });
+  const renderTurnedDynamicDocument = (): Promise<Response | null> => {
+    const error = createAppPageStaticToDynamicError(options.cleanPathname);
+    baseOnError(error, undefined, undefined);
+    return options.renderErrorBoundaryResponse(error, "rsc");
+  };
   // A client navigation's response waits for the layouts above the first
   // loading boundary, as their redirect() answers it through a header.
   const layoutGate =
@@ -750,10 +1203,94 @@ async function renderAppPageLifecycleImpl(
     options.pprFallbackShellSignal === undefined
       ? getAppPageLayoutGate(options.element)
       : null;
+  // As in `next build`, a prerender of a route Next.js prerenders fails the
+  // build when its render reports an error, unless the render turned dynamic.
+  // Next.js renders an ISR page at runtime the same way, so such a render is
+  // never stored. A fallback shell's own abort ends its render on purpose.
+  // Ported from Next.js 16.4.6: packages/next/src/server/app-render/app-render.tsx
+  // (renderToHTMLOrFlightImpl's digestErrorsMap and ssrErrors checks)
+  const prerenderRenderErrors = createPrerenderRenderErrorTracker(
+    () =>
+      (options.isPrerender === true || options.isProduction) &&
+      options.isStaticEligible &&
+      options.pprFallbackShellSignal?.aborted !== true,
+  );
+  // A candidate's useSearchParams() outside Suspense fails its render too.
+  let bailedOutToClientRendering = false;
+  if (options.renderFailedRef) {
+    // Without PPR, Next.js fails a revalidation whose render turned dynamic
+    // anyway (app-page.ts's static-to-dynamic error), so one that reported an
+    // error fails whether or not it did. With PPR, Next.js postpones the
+    // dynamic holes vinext renders, so an error in one is excused, as the
+    // runtime ISR write is.
+    options.renderFailedRef.value = () =>
+      bailedOutToClientRendering ||
+      (options.isRoutePPREnabled === true
+        ? prerenderRenderErrors.failsBuild(consumeRenderDynamicUsage)
+        : prerenderRenderErrors.reported());
+  }
+  // The first sync IO of this render's staged prerender (app-page-staged-prerender.ts).
+  let syncIOError: Error | null = null;
+  const recordSyncIO = (error: Error): void => {
+    syncIOError ??= error;
+  };
+  const finalizePrerenderRenderError = (
+    response: Response,
+    // Peeks, so the read leaves the render's later dynamic-usage checks as they were.
+    isDynamic: () => boolean = () => dynamicUsageObserved || peekRenderDynamicUsage(),
+  ): Response => {
+    if (options.isPrerender !== true) return response;
+    // Like Next.js, an invalid dynamic usage the render recorded (a timed-out
+    // "use cache" fill, a request API inside a cache) fails the prerender
+    // even when user code caught its error, dynamic render or not, and is
+    // logged for the build output. Ported from Next.js 16.4.6:
+    // packages/next/src/server/app-render/app-render.tsx
+    // (`workStore.invalidDynamicUsageError`, logDisallowedDynamicError).
+    const invalidDynamicUsageError = options.consumeInvalidDynamicUsageError?.();
+    if (invalidDynamicUsageError) {
+      console.error(invalidDynamicUsageError);
+      return markPrerenderRenderError(response);
+    }
+    // Like Next.js's throwIfSyncIOUsed, sync IO in the final prerender fails
+    // the build, logged with the error naming the call.
+    if (syncIOError) {
+      console.error(syncIOError);
+      return markPrerenderRenderError(response);
+    }
+    return prerenderRenderErrors.finalize(response, isDynamic);
+  };
+  // What a slot's not-found, forbidden or unauthorized file threw while this
+  // render built it ahead of time. Next.js never renders these files for a
+  // slot, so such a throw counts as a render error only once the document
+  // reads it, as Next.js's HTML render counts the errors it reads
+  // (app-render.tsx's ssrErrors).
+  const unreadSlotFallbackErrors: { error: unknown; digest: string | null }[] = [];
   const rscErrorTracker = createAppPageRscErrorTracker((error, requestInfo, errorContext) => {
     if (renderSpan) recordAppPageRenderError(renderSpan, error);
-    return baseOnError(error, requestInfo, errorContext);
+    const unreadSlotFallbackError = consumeUnreadSlotFallbackError(error);
+    if (!unreadSlotFallbackError) prerenderRenderErrors.note(error);
+    const result = baseOnError(error, requestInfo, errorContext);
+    if (unreadSlotFallbackError) {
+      unreadSlotFallbackErrors.push({
+        error,
+        digest: typeof result === "string" ? result : getNextErrorDigest(error),
+      });
+    }
+    return result;
   });
+  // The document reads a Flight error as a new error with its digest.
+  const withReadSlotFallbackErrors =
+    (onSsrError: (error: unknown) => unknown) =>
+    (error: unknown): unknown => {
+      if (unreadSlotFallbackErrors.length > 0) {
+        const digest = getNextErrorDigest(error);
+        const read = unreadSlotFallbackErrors.find(
+          (entry) => entry.error === error || (digest !== null && entry.digest === digest),
+        );
+        if (read) prerenderRenderErrors.note(read.error);
+      }
+      return onSsrError(error);
+    };
   // Defensive wrap for standalone callers. In the normal dispatch path this is
   // a no-op since dispatchAppPage already activated dedupe. Note that
   // renderToReadableStream returns synchronously — the actual fetch calls
@@ -761,10 +1298,64 @@ async function renderAppPageLifecycleImpl(
   // standalone call would establish here is only effective if the caller has
   // an outer runWithRequestContext / runWithFetchDedupe scope keeping the ALS
   // store alive across that consumption.
+  // The abort sync IO causes is the render's own; its error is reported once,
+  // as the build failure.
+  const onStagedRenderError: AppPageBoundaryOnError = (error, requestInfo, errorContext) =>
+    isPrerenderInterruptedError(error)
+      ? undefined
+      : rscErrorTracker.onRenderError(error, requestInfo, errorContext);
   let rscStream = await runWithFetchDedupe(async () => {
     if (options.pprFallbackShellSignal && options.prerenderToReadableStream) {
+      const prerenderToReadableStream = options.prerenderToReadableStream;
       const reactSignal = options.pprFallbackShellReactSignal ?? options.pprFallbackShellSignal;
-      const pendingResult = options.prerenderToReadableStream(outgoingElement, {
+      if (runtimePrerender) {
+        // The runtime prefetch's stages run on their own tasks; the shell
+        // aborts its holes once the last one ran (ppr-fallback-shell.ts).
+        // Its signal is the shell's, plus sync IO's and a failed stage's,
+        // whose abort is the render's own and reported once.
+        const stream = runtimePrerender.render((signal) =>
+          options.renderToReadableStream(outgoingElement, {
+            onError: onStagedRenderError,
+            signal,
+          }),
+        );
+        if (options.abortPprFallbackShell) {
+          setTimeout(options.abortPprFallbackShell, 0);
+        }
+        return stream;
+      }
+      // Like Next.js's final prerender, the shell's render is staged: it is
+      // cut off at the task boundary after its stages, and sync IO aborts it.
+      const syncIOController = new AbortController();
+      let isPreludeReady = false;
+      const stagedResult = options.cutOffPprFallbackShell
+        ? runStagedPrerender({
+            render: (syncIOSignal) => {
+              const pending = prerenderToReadableStream(outgoingElement, {
+                onError: onStagedRenderError,
+                signal: anyAbortSignal(reactSignal, syncIOSignal),
+              });
+              void pending.then(
+                () => {
+                  isPreludeReady = true;
+                },
+                () => {
+                  isPreludeReady = true;
+                },
+              );
+              return pending;
+            },
+            isComplete: () => isPreludeReady,
+            onTaskBoundary: () => options.cutOffPprFallbackShell?.(() => isPreludeReady),
+            afterFirstTask: options.abortPprFallbackShell,
+            controller: syncIOController,
+            onSyncIO: recordSyncIO,
+            // The shell counts its cache reads and waits for them itself.
+            waitsForCacheTasks: false,
+          })
+        : null;
+      if (stagedResult) return (await stagedResult).prelude;
+      const pendingResult = prerenderToReadableStream(outgoingElement, {
         onError: rscErrorTracker.onRenderError,
         signal: reactSignal,
       });
@@ -772,6 +1363,56 @@ async function renderAppPageLifecycleImpl(
         setTimeout(options.abortPprFallbackShell, 0);
       }
       return (await pendingResult).prelude;
+    }
+
+    if (stagedNavigation) {
+      return stagedNavigation.render(() =>
+        options.renderToReadableStream(outgoingElement, {
+          onError: rscErrorTracker.onRenderError,
+        }),
+      );
+    }
+
+    if (devStagedRender) {
+      return devStagedRender.render(() =>
+        options.renderToReadableStream(outgoingElement, {
+          onError: rscErrorTracker.onRenderError,
+        }),
+      );
+    }
+
+    // Like Next.js's final prerender, the build's Cache Components render is
+    // staged: what it still waits on at the task boundary after its stages
+    // (a `setTimeout`, uncached I/O) is a hole, so the page gets a shell
+    // that leaves it out. Sync IO before the render turned dynamic fails the
+    // build.
+    if (
+      options.isPrerender === true &&
+      options.isRoutePPREnabled === true &&
+      !options.isRscRequest &&
+      process.env.VINEXT_PRERENDER === "1"
+    ) {
+      let tracked: ReturnType<typeof trackStreamCompletion> | null = null;
+      const stagedStream = runStagedPrerender({
+        render: (syncIOSignal) => {
+          tracked = trackStreamCompletion(
+            options.renderToReadableStream(outgoingElement, {
+              onError: onStagedRenderError,
+              signal: syncIOSignal,
+            }),
+          );
+          return tracked.stream;
+        },
+        isComplete: () => tracked?.isComplete() === true,
+        // vinext renders the holes in this render, so the page turns dynamic
+        // instead, and its shell is rendered next.
+        onTaskBoundary: markDynamicUsage,
+        controller: new AbortController(),
+        onSyncIO: recordSyncIO,
+        isSyncIOTracked: () => !peekRenderDynamicUsage(),
+        waitsForCacheTasks: true,
+      });
+      if (stagedStream) return stagedStream;
     }
 
     return options.renderToReadableStream(outgoingElement, {
@@ -833,11 +1474,46 @@ async function renderAppPageLifecycleImpl(
     !options.isForceDynamic &&
     !shouldBypassRscCache;
   // Only cache candidates capture the RSC payload. A dynamic route's payload is
-  // never stored, even when a cacheLife resolves during its render.
+  // never stored, even when a cacheLife resolves during its render. Neither is
+  // a dynamic RSC request's: Next.js gives it no response cache key
+  // (`ssgCacheKey` stays null while `isDynamicRSCRequest`), so ResponseCache.get
+  // just runs the render, with no entry, stale or missing, written from it. A
+  // stale entry is regenerated in the background instead (app-page-cache.ts).
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/response-cache/index.ts
   const shouldCaptureRscForCacheMetadata =
     (options.isProduction || options.isPrerender === true) &&
     mayResolveCacheLifeAfterHeaders &&
-    options.isStaticEligible;
+    options.isStaticEligible &&
+    options.isDynamicRscRequest !== true;
+  // A runtime render that resolves its cacheLife before its headers (see
+  // `resolvesCacheLifeBeforeHeaders`; a prerender reads it below). Peeked,
+  // not consumed: the cache write reads the same cacheLife for the entry it
+  // stores, so its lifetime and the header agree. Callers await it only when
+  // set: an await yields to the render, and a render that reaches a dynamic
+  // API meanwhile is known dynamic before its headers, which changes them.
+  const peekRequestCacheLifeBeforeHeaders =
+    options.resolvesCacheLifeBeforeHeaders === true &&
+    options.isPrerender !== true &&
+    options.isProduction &&
+    shouldCaptureRscForCacheMetadata
+      ? options.peekRequestCacheLife
+      : undefined;
+  const resolveRequestCacheLifeBeforeHeaders = async (
+    capturedRscData: Promise<ArrayBuffer> | null,
+  ): Promise<void> => {
+    if (!peekRequestCacheLifeBeforeHeaders || !capturedRscData) return;
+    // The Flight render resolves every "use cache" scope, so its cacheLife is
+    // complete once its payload is. A render that turns dynamic stops the
+    // wait: it is never stored, and its policy is the uncacheable one.
+    await settleCapturedRscRenderForCacheMetadata(capturedRscData, peekRenderDynamicUsage);
+    if (peekRenderDynamicUsage()) return;
+    ({ expireSeconds, revalidateSeconds } = applyAppPageRequestCacheLife({
+      expireSeconds,
+      requestCacheLife: peekRequestCacheLifeBeforeHeaders(),
+      revalidateSeconds,
+    }));
+  };
   const createBufferedRscStream = (close: boolean): ReadableStream<Uint8Array> =>
     new ReadableStream<Uint8Array>({
       start(controller) {
@@ -851,11 +1527,22 @@ async function renderAppPageLifecycleImpl(
     });
   const rscCapture = pprFallbackShellRsc
     ? {
-        ssrStream: createBufferedRscStream(false),
+        // A static shell's RSC response ends with its prelude. Its unfinished
+        // parts stay pending for the client, as in a Next.js prefetch.
+        ssrStream: createBufferedRscStream(options.isRscRequest),
         ...(shouldCaptureRscForCacheMetadata ? { sideStream: createBufferedRscStream(true) } : {}),
       }
     : teeAppPageRscStreamForCapture(rscStream, shouldCaptureRscForCacheMetadata);
-  const rscForResponse = rscCapture.ssrStream;
+  // A document reads the Flight stream from here on, not once the SSR handler
+  // has loaded. The Flight server writes rows only while its stream is read,
+  // and writes a flush's import rows ahead of its model rows. The first
+  // request after a start waits for the SSR bundle to import, and with no
+  // reader meanwhile its render got every row in one flush, the page's client
+  // reference rows ahead of the root row, so the document embedded them in
+  // another order than a warm render's.
+  const rscForResponse = options.isRscRequest
+    ? rscCapture.ssrStream
+    : readFlightAhead(rscCapture.ssrStream);
 
   // When the fused tee (#981) is active, the sideStream carries both the embed
   // transform AND the raw RSC byte accumulation. For RSC requests, we consume
@@ -960,12 +1647,16 @@ async function renderAppPageLifecycleImpl(
                       options.peekRequestCacheLife?.(),
                     ),
                   mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
-                  onSsrError: createAppPageSsrErrorHandler(
-                    options.createRscOnErrorHandler(options.cleanPathname, options.routePattern, {
-                      ...errorContextOverrides,
-                      renderSource: "server-rendering",
-                    }),
-                    rscErrorTracker.isCapturedError,
+                  onSsrError: withReadSlotFallbackErrors(
+                    createAppPageSsrErrorHandler((error, requestInfo, errorContext) => {
+                      // The document is stored beside the payload, so its errors count.
+                      prerenderRenderErrors.note(error);
+                      return options.createRscOnErrorHandler(
+                        options.cleanPathname,
+                        options.routePattern,
+                        { ...errorContextOverrides, renderSource: "server-rendering" },
+                      )(error, requestInfo, errorContext);
+                    }, rscErrorTracker.isCapturedError),
                   ),
                   reactMaxHeadersLength: options.reactMaxHeadersLength,
                 },
@@ -986,11 +1677,14 @@ async function renderAppPageLifecycleImpl(
     }
     if (shouldReadRequestCacheLifeForPrerender) {
       requestCacheLifeForPrerender = readRequestCacheLifeForPrerender(options);
-      ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+      ({ expireSeconds, revalidateSeconds } = applyAppPageRequestCacheLife({
         expireSeconds,
         requestCacheLife: requestCacheLifeForPrerender,
         revalidateSeconds,
       }));
+    }
+    if (peekRequestCacheLifeBeforeHeaders) {
+      await resolveRequestCacheLifeBeforeHeaders(capturedRscDataRef.value);
     }
 
     const dynamicUsedDuringBuild = consumeRenderDynamicUsage();
@@ -999,7 +1693,7 @@ async function renderAppPageLifecycleImpl(
     // absence also keeps finalizeAppPageRscCacheResponse from overwriting
     // no-store. A partial payload only comes from a render that's never
     // stored, so it keeps that render's uncacheable header.
-    const rscResponsePolicy = isPartialPayload
+    const pageRscResponsePolicy = isPartialPayload
       ? { cacheControl: resolveUncacheableCacheControl(options.isProduction) }
       : shouldBypassRscCache
         ? { cacheControl: NO_STORE_CACHE_CONTROL }
@@ -1009,11 +1703,22 @@ async function renderAppPageLifecycleImpl(
             isDynamicError: options.isDynamicError,
             isForceDynamic: options.isForceDynamic,
             isForceStatic: options.isForceStatic,
+            isPrerender: options.isPrerender === true,
             isProduction: options.isProduction,
             isStaticEligible: options.isStaticEligible,
             expireSeconds,
             revalidateSeconds,
           });
+    // The page's own policy, as middleware may replace the response's header.
+    if (pageRscResponsePolicy.cacheControl === NEVER_CACHE_CONTROL) options.onDynamicRender?.();
+    // Next.js sends a dynamic RSC request's response with `revalidate: 0` and
+    // no `x-nextjs-cache`, whatever the page's own policy: it's this request's
+    // render, which no shared cache may keep since none is stored.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
+    const rscResponsePolicy =
+      options.isDynamicRscRequest === true
+        ? { cacheControl: resolveUncacheableCacheControl(options.isProduction) }
+        : pageRscResponsePolicy;
     if (shouldBypassRscCache) {
       options.isrDebug?.(
         isPartialPayload
@@ -1112,8 +1817,42 @@ async function renderAppPageLifecycleImpl(
             options.consumeInvalidDynamicUsageError,
           )
         : completionResponse;
+    // A prerender's payload is read whole first, so its render has reported
+    // every error by the time it is marked.
+    const rscResponseToFinalize =
+      options.isPrerender === true && devRscResponse.body
+        ? finalizePrerenderRenderError(await bufferPrerenderResponse(devRscResponse))
+        : devRscResponse;
 
-    return finalizeAppPageRscCacheResponse(devRscResponse, {
+    // Next.js stores an RSC MISS of a page it generates statically before it
+    // sends it, as the payload it stored, a Buffer without an ETag, or an empty
+    // 500 when the render reported an error. So such a payload waits for its
+    // store decision. As for a document, the build's classification decides
+    // which page that is, and the route policy only without a manifest. Under
+    // PPR, an RSC request for a path the build didn't prerender whole (no
+    // `prefetchDataRoute`) is `isDynamicRSCRequest`: Next.js gives it no cache
+    // key and streams it, whatever its route's classification.
+    // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/templates/app-page-runtime.ts
+    let resolveRscStored: ((decision: AppPageStoreDecision) => void) | undefined;
+    const rscDecided: { stored?: AppPageStoreDecision } = {};
+    const rscStored =
+      options.isProduction &&
+      options.isDynamicRscRequest !== true &&
+      (options.staticGeneration === undefined
+        ? rscResponsePolicy.cacheState === "MISS"
+        : options.staticGeneration === "static")
+        ? new Promise<AppPageStoreDecision>((resolve) => {
+            resolveRscStored = resolve;
+          })
+        : null;
+    const streamedRsc = finalizeAppPageRscCacheResponse(rscResponseToFinalize, {
+      collectSegmentData: options.collectSegmentData,
+      onStoreDecision: rscStored
+        ? (decision) => {
+            rscDecided.stored = decision;
+            resolveRscStored?.(decision);
+          }
+        : undefined,
       capturedRscDataPromise:
         options.isProduction && shouldCaptureRscForCacheMetadata ? capturedRscDataRef.value : null,
       bypassInterceptionContextCache: options.bypassInterceptionContextCache,
@@ -1146,6 +1885,7 @@ async function renderAppPageLifecycleImpl(
         });
       },
       dynamicUsedDuringBuild,
+      failsWhenTurnedDynamic,
       getPageTags() {
         return options.getPageTags();
       },
@@ -1160,6 +1900,7 @@ async function renderAppPageLifecycleImpl(
       interceptionId: options.interceptionId,
       mountedSlotsHeader: options.mountedSlotsHeader,
       omitPendingDynamicCacheState: options.omitPendingDynamicCacheState,
+      renderReportedError: prerenderRenderErrors.reported,
       renderMode: options.renderMode,
       resolveRscRenderStatus,
       preserveClientResponseHeaders: rscResponsePolicy.cacheState !== "MISS",
@@ -1175,6 +1916,9 @@ async function renderAppPageLifecycleImpl(
         options.waitUntil?.(promise);
       },
     });
+    // A response the adapter stores, or one never stored, keeps streaming.
+    if (!rscStored || rscDecided.stored === null) return streamedRsc;
+    return sendStoredAppPageDocument(streamedRsc, rscStored, undefined, { isRscRequest: true });
   }
 
   const fontData = createAppPageFontData({
@@ -1217,6 +1961,7 @@ async function renderAppPageLifecycleImpl(
       isDynamicError: options.isDynamicError,
       isForceDynamic: options.isForceDynamic,
       isForceStatic: options.isForceStatic,
+      isPrerender: options.isPrerender === true,
       isProduction: options.isProduction,
       isStaticEligible: options.isStaticEligible,
       expireSeconds,
@@ -1248,9 +1993,41 @@ async function renderAppPageLifecycleImpl(
       resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
       status?: number;
     },
-  ): Response =>
-    finalizeAppPageHtmlCacheResponse(response, {
+  ): Response | Promise<Response> => {
+    // Next.js stores a page it generates statically before it sends it (one
+    // with an ISR cache key, build/templates/app-page-runtime.ts), and sends
+    // the string it stored with its ETag, answering a request it matches with
+    // a 304, or a 500 when the render reported an error. So a document of such
+    // a page waits for its store decision, which needs the whole render: the
+    // dynamic usage it checks is known only once the body completes.
+    //
+    // Next.js knows the page from its prerender manifest (`isSSG`, from
+    // `routes` and `dynamicRoutes`): a route it lists waits, and any other
+    // streams, an explicit `revalidate` included, since its page turned
+    // dynamic at build, inside a Suspense boundary for one. With a manifest
+    // loaded, vinext reads the same classification. Without one (dev, or a
+    // server built without a prerender step) nothing tells which route the
+    // build would have generated statically, while a Next.js production
+    // server always has its manifest; there, the route policy stands in: a
+    // document it stores waits, and a speculative write streams. A request
+    // resuming a stored shell streams its holes, as Next.js resumes a
+    // partially static route's `postponed` state.
+    let resolveStored: ((decision: AppPageStoreDecision) => void) | undefined;
+    const decided: { stored?: AppPageStoreDecision } = {};
+    const stored = (
+      options.staticGeneration === undefined
+        ? write.htmlResponsePolicy.shouldWriteToCache
+        : options.isProduction &&
+          options.staticGeneration === "static" &&
+          options.pprShellResume === undefined
+    )
+      ? new Promise<AppPageStoreDecision>((resolve) => {
+          resolveStored = resolve;
+        })
+      : null;
+    const streamed = finalizeAppPageHtmlCacheResponse(response, {
       bypassInterceptionContextCache: options.bypassInterceptionContextCache,
+      collectSegmentData: options.collectSegmentData,
       capturedDynamicUsageBeforeContextCleanup: write.capturedDynamicUsageBeforeContextCleanup,
       capturedRscDataPromise: capturedRscDataRef.value,
       cleanPathname: options.cleanPathname,
@@ -1305,12 +2082,28 @@ async function renderAppPageLifecycleImpl(
         revalidateSeconds,
       }),
       linkHeader: write.linkHeader,
+      renderReportedError: prerenderRenderErrors.reported,
+      // A special error's document isn't the page's.
+      onDynamicRender: write.status === undefined ? options.onDynamicRender : undefined,
+      failsWhenTurnedDynamic: failsWhenTurnedDynamic && write.status === undefined,
       resolveStoredStatus: write.resolveStoredStatus,
       status: write.status,
+      onStoreDecision: stored
+        ? (decision) => {
+            decided.stored = decision;
+            resolveStored?.(decision);
+          }
+        : undefined,
       waitUntil(cachePromise) {
         options.waitUntil?.(cachePromise);
       },
     });
+    // A response the adapter stores, or one never stored, keeps streaming.
+    if (!stored || decided.stored === null) return streamed;
+    return sendStoredAppPageDocument(streamed, stored, options.conditionalRequest, {
+      renderTurnedDynamicDocument,
+    });
+  };
 
   // Whether a special error that escaped the shell may be stored, before its
   // response renders.
@@ -1322,10 +2115,11 @@ async function renderAppPageLifecycleImpl(
     resolveEarlyResponseCacheControl(options) === null;
 
   // Whether a prerender writes a special error that escaped the shell, as
-  // Next.js's build does. A speculative or fallback-shell prerender doesn't.
+  // Next.js's build does, for a route with or without segment config (a
+  // speculative prerender), so a redirect is written as its 307. A
+  // fallback-shell prerender doesn't.
   const mayPrerenderShellSpecialError = (): boolean =>
     options.isPrerender === true &&
-    options.isSpeculativePrerender !== true &&
     options.pprFallbackShellSignal === undefined &&
     shouldCaptureRscForCacheMetadata &&
     capturedRscDataRef.value !== null &&
@@ -1361,7 +2155,7 @@ async function renderAppPageLifecycleImpl(
     const body = await response.arrayBuffer();
     const { cacheTags, requestCacheLife } =
       prerendered.redirectMetadata ?? readPrerenderCacheMetadata();
-    ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+    ({ expireSeconds, revalidateSeconds } = applyAppPageRequestCacheLife({
       expireSeconds,
       requestCacheLife,
       revalidateSeconds,
@@ -1376,6 +2170,7 @@ async function renderAppPageLifecycleImpl(
     }
     applyPrerenderCacheLifeHeader(headers, requestCacheLife);
     applyPrerenderCacheTagsHeader(headers, cacheTags);
+    applyPrerenderLinkHeader(headers, getFrameworkLinkHeader(response.headers));
     // Recorded outside the response, which middleware can also produce, with
     // the redirect's own location. The prerender server marks the response.
     getRequestExecutionContext()?.recordPrerenderSpecialError?.({
@@ -1420,7 +2215,7 @@ async function renderAppPageLifecycleImpl(
   const finalizeShellSpecialErrorResponse = (
     response: Response,
     specialError: AppPageSpecialError,
-  ): Response => {
+  ): Response | Promise<Response> => {
     // A response the boundary replaced, such as a 500 from a failing
     // not-found boundary, is not the special error's document. As in Next.js,
     // generateMetadata()'s special error, which rejects the shell only for a
@@ -1448,7 +2243,7 @@ async function renderAppPageLifecycleImpl(
     copyLinkHeaderProvenance(response.headers, policyResponse.headers);
     if (!shouldWriteHtmlCache) return policyResponse;
 
-    const clientResponse = finalizeHtmlCacheWrite(policyResponse, {
+    const finalized = finalizeHtmlCacheWrite(policyResponse, {
       capturedDynamicUsageBeforeContextCleanup: () => dynamicUsedDuringRender,
       // The response's headers carry this request's middleware headers, which
       // replay merges again, so only the page's own are stored.
@@ -1457,8 +2252,13 @@ async function renderAppPageLifecycleImpl(
       linkHeader: getFrameworkLinkHeader(response.headers),
       status: response.status,
     });
-    copyLinkHeaderProvenance(response.headers, clientResponse.headers);
-    return clientResponse;
+    const withProvenance = (clientResponse: Response): Response => {
+      copyLinkHeaderProvenance(response.headers, clientResponse.headers);
+      return clientResponse;
+    };
+    return finalized instanceof Response
+      ? withProvenance(finalized)
+      : finalized.then(withProvenance);
   };
 
   const htmlRender = await renderAppPageHtmlStreamWithRecovery({
@@ -1468,13 +2268,21 @@ async function renderAppPageLifecycleImpl(
       }
     },
     renderErrorBoundaryResponse(error) {
-      if (isCacheCandidateHtmlRender && isBailoutToCSRError(error)) {
-        // A gated useSearchParams() outside Suspense. Next.js rethrows the
-        // bail-out instead of rendering an error boundary, so the request
-        // fails with a 500 and nothing is stored.
+      if (
+        (isCacheCandidateHtmlRender || options.isPrerender === true) &&
+        isBailoutToCSRError(error)
+      ) {
+        // A gated useSearchParams() outside Suspense, or one a static render
+        // reached. Next.js rethrows the bail-out instead of rendering an error
+        // boundary, so the request fails with a 500, nothing is stored, and a
+        // build prerender fails `next build`, speculative or not
+        // (server/app-render/app-render.tsx:10371-10378 in 16.4.6). The stack
+        // after the message points at the component that called the hook.
+        const stack = error.stack?.slice(error.stack.indexOf("\n") + 1) ?? "";
         console.error(
-          `${error.reason} should be wrapped in a suspense boundary at page "${options.routePattern}". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout`,
+          `${error.reason} should be wrapped in a suspense boundary at page "${options.routePattern}". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout\n${stack}`,
         );
+        bailedOutToClientRendering = true;
         options.clearRequestContext();
         const headers = new Headers();
         mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
@@ -1482,7 +2290,22 @@ async function renderAppPageLifecycleImpl(
         applyEdgeRuntimeHeader(headers, options.isEdgeRuntime);
         const response = internalServerErrorResponse(undefined, { headers });
         applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
+        // The build's prerender skips a speculative route that answers 500
+        // unless the response carries the render-error marker.
+        if (options.isPrerender === true) markPrerenderRenderError(response);
         return Promise.resolve(response);
+      }
+      // A route layout that threw is caught by the error boundary of a segment
+      // above it, as Next.js nests a segment's error boundary inside its
+      // layout (create-component-tree.tsx), so the boundary renders without
+      // that layout. The outermost layout that threw is the one shown.
+      const layoutFailure = getAppPageLayoutGate(options.element)?.failure() ?? null;
+      if (layoutFailure && !resolveAppPageSpecialError(layoutFailure.error)) {
+        return options.renderErrorBoundaryResponse(
+          layoutFailure.error,
+          "rsc",
+          layoutFailure.layoutIndex,
+        );
       }
       const capturedRscError = rscErrorTracker.getCapturedError();
       return options.renderErrorBoundaryResponse(
@@ -1502,9 +2325,35 @@ async function renderAppPageLifecycleImpl(
       );
       const onSsrError: AppPageBoundaryOnError = (error, requestInfo, errorContext) => {
         if (renderSpan) recordAppPageRenderError(renderSpan, error);
+        prerenderRenderErrors.note(error);
         staticGenerationStatus.capture(error);
         return baseOnSsrError(error, requestInfo, errorContext);
       };
+      if (devStagedRender && options.devShellValidation) {
+        // The validation's shells render this document again from its own
+        // Flight bytes, with what this render rendered it with. Their errors
+        // are the validation's to read, not the request's.
+        const navigationContext = options.getNavigationContext();
+        options.devShellValidation.onReplay({
+          chunks: devStagedRender.chunks,
+          renderHtml: (rscStream, isServerPartial) =>
+            renderAppPageHtmlStream({
+              fontData,
+              navigationContext,
+              basePath: options.basePath,
+              rootParams: options.rootParams,
+              preloadRoutePattern: options.routePattern,
+              scriptNonce: options.scriptNonce,
+              reactMaxHeadersLength: 0,
+              rscStream,
+              ssrHandler,
+              pprFallbackShellSignal: new AbortController().signal,
+              isPprFallbackShellPartial: () => isServerPartial,
+              fallbackToErrorDocumentOnShellError: false,
+              onSsrError: () => undefined,
+            }),
+        });
+      }
       return renderAppPageHtmlStream({
         capturedRscDataRef,
         getInitialNavigationCacheMetadata: () =>
@@ -1530,6 +2379,8 @@ async function renderAppPageLifecycleImpl(
         reactMaxHeadersLength: options.reactMaxHeadersLength,
         rootParams: options.rootParams,
         pprFallbackShellSignal: options.pprFallbackShellSignal,
+        isPprFallbackShellPartial: options.isPprFallbackShellPartial,
+        pprShellResume: options.pprShellResume,
         preloadRoutePattern: options.routePattern,
         formState: options.formState ?? null,
         rscStream: rscForResponse,
@@ -1545,7 +2396,9 @@ async function renderAppPageLifecycleImpl(
         isStaticGeneration: options.isPrerender === true,
         isForceStatic: options.isForceStatic,
         isCacheCandidate: isCacheCandidateHtmlRender,
-        onSsrError: createAppPageSsrErrorHandler(onSsrError, rscErrorTracker.isCapturedError),
+        onSsrError: withReadSlotFallbackErrors(
+          createAppPageSsrErrorHandler(onSsrError, rscErrorTracker.isCapturedError),
+        ),
         // A document that streams a special error a boundary caught carries
         // Next.js's `self.__next_f` Flight transport, as the boundary's own
         // document does.
@@ -1612,8 +2465,36 @@ async function renderAppPageLifecycleImpl(
     },
   });
   options.onRenderComplete?.(htmlRender.renderComplete);
+  // A render no client waits on, such as a warm-up or a regeneration, is
+  // whole before it answers. As in Next.js, one that reported an error is a
+  // 500 that nothing stores.
+  const wholeRenderReportedError = (isDynamic: () => boolean): boolean =>
+    options.renderWholeDocument === true &&
+    options.isPrerender !== true &&
+    prerenderRenderErrors.failsBuild(isDynamic);
   if (htmlRender.response) {
     let shellResponse = htmlRender.response;
+    // So is one whose special error escaped the shell while another error was
+    // reported. A render that may be stored has settled its Flight render, and
+    // the boundary renders as its document streams, so its dynamic API use is
+    // known once its document is read.
+    if (
+      shellSpecialError &&
+      options.renderWholeDocument === true &&
+      options.isPrerender !== true &&
+      prerenderRenderErrors.reported()
+    ) {
+      shellResponse = await bufferPrerenderResponse(shellResponse);
+      if (wholeRenderReportedError(consumeRenderDynamicUsage)) {
+        const headers = new Headers(shellResponse.headers);
+        headers.delete("location");
+        headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+        const response = new Response(shellResponse.body, { headers, status: 500 });
+        copyLinkHeaderProvenance(shellResponse.headers, response.headers);
+        return response;
+      }
+    }
     // The shell error's own document takes the winning error's status, and
     // is stored with it.
     if (
@@ -1646,24 +2527,40 @@ async function renderAppPageLifecycleImpl(
         shellResponse,
         shellSpecialError,
         prerenderedSpecialError,
-      );
+      ).then((response) => finalizePrerenderRenderError(response));
     }
     const response = applyIneligibleRouteCachePolicy(shellResponse, options);
     if (shellSpecialError) markPrerenderedDynamicShellSpecialError(response, shellSpecialError);
-    return response;
+    return finalizePrerenderRenderError(response);
   }
   let htmlStream = htmlRender.htmlStream;
   if (!htmlStream) {
     throw new Error("[vinext] Expected an HTML stream when no fallback response was returned");
   }
+  if (options.isPrerender === true && options.pprFallbackShellSignal) {
+    // The shell's cache entries are all settled once its body ends.
+    const resumeDataCache = _getResumeDataCacheCollector();
+    const { appendAppPprFallbackShellState } = await import("./app-ppr-fallback-shell.js");
+    const prelude = htmlRender.pprShellPrelude;
+    const shellState = getPprFallbackShellState();
+    htmlStream = appendAppPprFallbackShellState(htmlStream, () => ({
+      // A document holding a cache run with placeholder params is rendered
+      // again around its holes instead (see hasPlaceholderParamCache).
+      prelude: prelude !== undefined && shellState?.hasPlaceholderParamCache !== true,
+      postponed: prelude?.postponed ?? null,
+      resumeDataCache: resumeDataCache ? stringifyResumeDataCache(resumeDataCache) : null,
+      // The build and shell production record the generated params themselves.
+      generated: null,
+      ...(prelude?.suspenseAboveBody === true ? { suspenseAboveBody: true } : {}),
+    }));
+  }
 
   // Combine React's preload `Link` header (captured via onHeaders during SSR)
-  // with the font preload `Link` header, capped to `reactMaxHeadersLength`.
-  const linkHeader = buildAppPageLinkHeader(
-    htmlRender.linkHeader,
-    fontLinkHeader,
-    options.reactMaxHeadersLength,
-  );
+  // with the font preload `Link` header, capped to `reactMaxHeadersLength`. A
+  // resumed shell sends the header its render sent.
+  const linkHeader =
+    options.pprShellResume?.linkHeader ??
+    buildAppPageLinkHeader(htmlRender.linkHeader, fontLinkHeader, options.reactMaxHeadersLength);
 
   if (options.isPrerender === true) {
     await htmlRender.metadataReady;
@@ -1705,11 +2602,14 @@ async function renderAppPageLifecycleImpl(
   }
   if (shouldReadRequestCacheLifeForPrerender) {
     requestCacheLifeForPrerender = readRequestCacheLifeForPrerender(options);
-    ({ expireSeconds, revalidateSeconds } = applyRequestCacheLife({
+    ({ expireSeconds, revalidateSeconds } = applyAppPageRequestCacheLife({
       expireSeconds,
       requestCacheLife: requestCacheLifeForPrerender,
       revalidateSeconds,
     }));
+  }
+  if (peekRequestCacheLifeBeforeHeaders) {
+    await resolveRequestCacheLifeBeforeHeaders(htmlRender.capturedRscData);
   }
   dynamicUsedDuringRender = dynamicUsedDuringRender || consumeRenderDynamicUsage();
   dynamicUsedDuringHtmlRender = dynamicUsedDuringRender;
@@ -1727,9 +2627,15 @@ async function renderAppPageLifecycleImpl(
     resolveEarlyResponseCacheControl(options) === null
       ? resolveStaticGenerationStatus()
       : null;
+  // A resumed error shell is sent with the status it was stored with, as
+  // Next.js sends a cached entry's (`cachedData.status` for a document in
+  // build/templates/app-page-runtime.ts), not one its holes find again.
+  const resumedShellStatus = options.pprShellResume?.status;
   const htmlMiddlewareContext: AppPageMiddlewareContext = completedStaticStatus
     ? { headers: options.middlewareContext.headers, status: completedStaticStatus.status }
-    : options.middlewareContext;
+    : resumedShellStatus !== undefined
+      ? { headers: options.middlewareContext.headers, status: resumedShellStatus }
+      : options.middlewareContext;
   // As on a redirect that rejects the shell, the error owns the status, but
   // middleware's own `Location` stays on the response. The entries store the
   // redirect's.
@@ -1777,7 +2683,7 @@ async function renderAppPageLifecycleImpl(
     responseKind: "html",
   });
 
-  if (htmlRender.shellErrorRecovered) {
+  if (htmlRender.shellErrorRecovered || wholeRenderReportedError(() => dynamicUsedDuringRender)) {
     const response = buildAppPageHtmlResponse(safeHtmlStream, {
       cacheTags: options.isPrerender === true ? options.getPageTags() : undefined,
       draftCookie,
@@ -1792,9 +2698,29 @@ async function renderAppPageLifecycleImpl(
       timing: htmlResponseTiming,
     });
     applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
-    return response;
+    return finalizePrerenderRenderError(response, () => dynamicUsedDuringRender);
   }
 
+  if (failsWhenTurnedDynamic && dynamicUsedDuringRender) {
+    // The render turned dynamic before its shell, so it never reaches the
+    // store decision, which fails one that turns dynamic later.
+    options.onDynamicRender?.();
+    const document = await renderTurnedDynamicDocument();
+    await safeHtmlStream.cancel().catch(() => {});
+    return failedPrerenderResponse(
+      document ??
+        buildAppPageHtmlResponse(new ReadableStream<Uint8Array>(), {
+          draftCookie,
+          linkHeader,
+          isEdgeRuntime: options.isEdgeRuntime,
+          middlewareContext: htmlMiddlewareContext,
+          policy: { cacheControl: NEVER_CACHE_CONTROL },
+          timing: htmlResponseTiming,
+        }),
+      document ? await document.arrayBuffer() : null,
+    );
+  }
+  if (htmlResponsePolicy.cacheControl === NEVER_CACHE_CONTROL) options.onDynamicRender?.();
   if (shouldWriteHtmlCache) {
     const isrResponse = applyCompletedStaticStatusHeaders(
       buildAppPageHtmlResponse(safeHtmlStream, {
@@ -1810,7 +2736,10 @@ async function renderAppPageLifecycleImpl(
     );
 
     if (options.isPrerender === true) {
-      return isrResponse;
+      // The build stores only the renderer's Link; config and middleware
+      // values are applied again when the stored page is served.
+      applyPrerenderLinkHeader(isrResponse.headers, linkHeader);
+      return finalizePrerenderRenderError(isrResponse, () => dynamicUsedDuringRender);
     }
 
     return finalizeHtmlCacheWrite(isrResponse, {
@@ -1833,11 +2762,15 @@ async function renderAppPageLifecycleImpl(
       timing: htmlResponseTiming,
     }),
   );
+  if (options.isPrerender === true) applyPrerenderLinkHeader(response.headers, linkHeader);
+  // Marks the response in place.
+  finalizePrerenderRenderError(response, () => dynamicUsedDuringRender);
   return finalizeAppPageCacheabilityEvaluationResponse(response, {
     capturedDynamicUsageBeforeContextCleanup() {
       return dynamicUsedBeforeContextCleanup;
     },
     consumeDynamicUsage: consumeRenderDynamicUsage,
+    renderReportedError: prerenderRenderErrors.reported,
     consumeRenderObservationState,
     getPageTags() {
       return options.getPageTags();

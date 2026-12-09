@@ -1,6 +1,8 @@
 import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import type { Rollup } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
+import { interceptLayoutSlotModulePaths } from "../routing/app-route-graph.js";
+import { memoizeByKey } from "../utils/memoize-by-key.js";
 
 type ActionOwnerRoute = Pick<
   AppRoute,
@@ -65,6 +67,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
       slot.defaultPath,
       slot.layoutPath,
       ...(slot.configLayoutPaths ?? []),
+      ...interceptLayoutSlotModulePaths({ layoutSlots: slot.configLayoutSlots }),
       slot.loadingPath,
       ...(slot.loadingPaths ?? []),
       slot.errorPath,
@@ -83,6 +86,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
         ...(intercept.forbiddenPaths ?? []),
         ...(intercept.unauthorizedPaths ?? []),
         ...(intercept.errorPaths ?? []),
+        ...interceptLayoutSlotModulePaths(intercept),
       ]),
     ]),
     ...route.siblingIntercepts.flatMap((intercept) => [
@@ -96,6 +100,7 @@ export function actionOwnerRouteEntryIds(route: ActionOwnerRoute): string[] {
       ...(intercept.forbiddenPaths ?? []),
       ...(intercept.unauthorizedPaths ?? []),
       ...(intercept.errorPaths ?? []),
+      ...interceptLayoutSlotModulePaths(intercept),
     ]),
   ].filter((value): value is string => typeof value === "string");
 }
@@ -165,19 +170,33 @@ export function collectRscActionReachability(
   options: {
     canonicalizeModuleId?: (id: string) => string;
     getModuleInfo: (id: string) => ActionOwnerModuleInfo | null;
+    /**
+     * The module ids a route entry file can have in the RSC graph. An Edge
+     * route's files are built as their own runtime-qualified copies
+     * (plugins/app-route-runtime.ts), so the bare file id is not in its graph.
+     */
+    routeModuleIds?: (id: string) => readonly string[];
     routes: readonly ActionOwnerRoute[];
     sharedRoots?: readonly string[];
   } & ActionOwnerReferenceMaps,
 ): ActionOwnerRouteReachability {
   const getModuleInfo = memoizeModuleInfo(options.getModuleInfo);
+  // Canonicalizing is a realpath call, and every route lists the shared
+  // layouts and boundaries again: once per path for the whole pass.
+  const canonicalizeModuleId = options.canonicalizeModuleId
+    ? memoizeByKey(options.canonicalizeModuleId)
+    : (id: string) => id;
+  const routeModuleIds = options.routeModuleIds ?? ((id: string) => [id]);
   const routeReachability: ActionOwnerRouteReachability = new Map(
     options.routes.map((route) => [
       route.pattern,
       collectReachableActionReferences({
-        canonicalizeModuleId: options.canonicalizeModuleId,
+        canonicalizeModuleId,
         clientReferenceMetaMap: options.clientReferenceMetaMap,
         getModuleInfo,
-        roots: actionOwnerRouteEntryIds(route),
+        roots: actionOwnerRouteEntryIds(route).flatMap((id) =>
+          routeModuleIds(canonicalizeModuleId(id)),
+        ),
         serverReferenceMetaMap: options.serverReferenceMetaMap,
       }),
     ]),
@@ -186,7 +205,7 @@ export function collectRscActionReachability(
     routeReachability.set(
       "*",
       collectReachableActionReferences({
-        canonicalizeModuleId: options.canonicalizeModuleId,
+        canonicalizeModuleId,
         clientReferenceMetaMap: options.clientReferenceMetaMap,
         getModuleInfo,
         roots: options.sharedRoots,

@@ -50,7 +50,17 @@ import { createRequire } from "node:module";
 import MagicString from "magic-string";
 import { resolveHarfbuzzWasmPath } from "./og-harfbuzz.js";
 import { OgAssetOwnership } from "./og-asset-ownership.js";
-import { magicStringTransformResult, omitUnusedBuildSourcemap } from "./transform-result.js";
+import {
+  magicStringTransformResult,
+  omitUnusedBuildSourcemap,
+  type MagicStringTransformResult,
+} from "./transform-result.js";
+import {
+  applySourceEdits,
+  sourcemapThroughEdits,
+  type ChunkSourceMap,
+  type SourceEdit,
+} from "../utils/sourcemap-edits.js";
 
 // ── Plugin factories ──────────────────────────────────────────────────────────
 
@@ -69,7 +79,18 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
   // build. Dev mode skips the cache so asset edits are picked up without
   // restarting the Vite server.
   const cache = new Map<string, string>(); // absPath -> base64
+  // Build-only results by module id. Every server and client environment of a
+  // build transforms the same @vercel/og bundle (megabytes, with a font inlined
+  // into it), and its high-resolution sourcemap is the bulk of the cost; one
+  // result serves them all, its lazy map generated once. A hit needs the same
+  // source, the same module boundary and unchanged inlined files (`vite build
+  // --watch` rebuilds), so the result is the one a fresh transform returns.
+  // Unlike `cache`, it survives buildStart, which runs once per environment.
+  const results = new Map<string, CachedInlineResult>();
   const ownership = new OgAssetOwnership();
+  // Narrowed to the requests the ownership can track in configResolved, once
+  // the aliases are known; until then, every request.
+  const resolveIdFilter: { id: RegExp[] } = { id: [/[\s\S]/] };
   let isBuild = false;
 
   return {
@@ -79,6 +100,9 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
     configResolved(config) {
       isBuild = config.command === "build";
       ownership.configure(config.root, config.resolve.alias);
+      // Set before Vite resolves the environment plugins, and read as each
+      // build starts.
+      resolveIdFilter.id = ownership.trackedImportFilter();
     },
 
     buildStart() {
@@ -88,36 +112,69 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
       ownership.reset();
     },
 
-    async resolveId(source, importer, options) {
-      if (!ownership.shouldTrackImport(source)) return null;
+    resolveId: {
+      filter: resolveIdFilter,
+      async handler(source, importer, options) {
+        if (!ownership.shouldTrackImport(source)) return null;
 
-      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      if (resolved !== null && !resolved.external) {
-        await ownership.recordResolvedImport(source, resolved.id);
-      }
-      // Reuse the full result instead of running the remaining resolvers again,
-      // except for require() calls: Vite's dev `this.resolve()` drops
-      // `options.kind`, so the nested result can carry a dependency's `import`
-      // export where the outer pass would pick its `require` export.
-      return options.kind === "require-call" ? null : resolved;
+        const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+        if (resolved !== null && !resolved.external) {
+          await ownership.recordResolvedImport(source, resolved.id);
+        }
+        // Reuse the full result instead of running the remaining resolvers again,
+        // except for require() calls: Vite's dev `this.resolve()` drops
+        // `options.kind`, so the nested result can carry a dependency's `import`
+        // export where the outer pass would pick its `require` export.
+        return options.kind === "require-call" ? null : resolved;
+      },
     },
 
     transform: {
       filter: { code: "import.meta.url" },
       async handler(code, id) {
+        // Fast path: only the two call shapes below are rewritten, so a module
+        // that names import.meta.url without either needs no module boundary
+        // (a realpath and package.json walk) and no scan.
+        if (!mayInlineFetchedAsset(code)) return null;
         const useCache = isBuild;
         const boundary = await ownership.resolveModuleBoundary(id);
         if (boundary === null) return null;
         const { assetRoot, moduleDir } = boundary;
+
+        if (useCache) {
+          const hit = results.get(id);
+          if (
+            hit !== undefined &&
+            hit.code === code &&
+            hit.assetRoot === assetRoot &&
+            hit.moduleDir === moduleDir &&
+            (await assetsUnchanged(hit.assets))
+          ) {
+            return omitUnusedBuildSourcemap(this.environment, hit.result);
+          }
+        }
+
         const s = new MagicString(code);
         let didReplace = false;
+        // The files inlined, with their size and mtime, for the result cache;
+        // null once a read failed, which keeps that result out of it.
+        let assets: AssetStamp[] | null = [];
 
         // Read a file from disk and return its base64 encoding, using the build
         // cache when enabled. Returns null on any read error so callers can skip
         // the match (e.g. file not present on disk for the active environment).
         const readAsBase64 = async (absPath: string): Promise<string | null> => {
           const realPath = await ownership.resolveContainedAsset(assetRoot, absPath);
-          if (realPath === null) return null;
+          if (realPath === null) {
+            assets = null;
+            return null;
+          }
+          const stamp = useCache ? await statAsset(realPath) : null;
+          if (useCache && stamp === null) {
+            assets = null;
+            return null;
+          }
+          if (stamp !== null) assets?.push(stamp);
 
           const cached = useCache ? cache.get(realPath) : undefined;
           if (cached !== undefined) return cached;
@@ -127,6 +184,7 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
             if (useCache) cache.set(realPath, b64);
             return b64;
           } catch {
+            assets = null;
             return null;
           }
         };
@@ -195,11 +253,52 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
           }
         }
 
-        if (!didReplace) return null;
-        return omitUnusedBuildSourcemap(this.environment, magicStringTransformResult(s));
+        const result = didReplace ? magicStringTransformResult(s) : null;
+        if (useCache && assets !== null) {
+          results.set(id, { code, assetRoot, moduleDir, assets, result });
+        }
+        return omitUnusedBuildSourcemap(this.environment, result);
       },
     },
   } satisfies Plugin;
+}
+
+type AssetStamp = { path: string; size: number; mtimeMs: number };
+
+type CachedInlineResult = {
+  code: string;
+  assetRoot: string;
+  moduleDir: string;
+  assets: AssetStamp[];
+  // `ReturnType` of the generic factory infers its map as `unknown`.
+  result: MagicStringTransformResult | null;
+};
+
+/**
+ * Whether `code` can hold one of the calls vinext:og-inline-fetch-assets
+ * rewrites: both name `new URL(` and either `fetch(` or `readFileSync(`.
+ */
+export function mayInlineFetchedAsset(code: string): boolean {
+  return code.includes("new URL(") && (code.includes("fetch(") || code.includes("readFileSync("));
+}
+
+async function statAsset(realPath: string): Promise<AssetStamp | null> {
+  try {
+    const stat = await fs.promises.stat(realPath);
+    return { path: realPath, size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+async function assetsUnchanged(assets: readonly AssetStamp[]): Promise<boolean> {
+  for (const asset of assets) {
+    const current = await statAsset(asset.path);
+    if (current === null || current.size !== asset.size || current.mtimeMs !== asset.mtimeMs) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Everything after the identifier in
@@ -340,6 +439,84 @@ export function copyMissingOgWasm(opts: {
   }
 }
 
+// A Node disk-read reference to one of the WASM files above, as the server
+// chunks carry it once this plugin pointed it at the emitted or copied file:
+// `new URL("./hb.wasm", import.meta.url)`, `new URL("../media/resvg.<hash>.wasm", ...)`.
+const OG_WASM_URL_RE =
+  /new URL\(\s*(["'`])(\.{1,2}\/(?:[^"'`]*\/)?(?:resvg|yoga|hb)(?:[-.][\w-]+)?\.wasm)\1\s*,\s*import\.meta\.url\s*\)/g;
+
+type RebundledChunk = {
+  type: "chunk";
+  fileName: string;
+  code: string;
+  moduleIds: string[];
+  map?: ChunkSourceMap | null;
+};
+
+/**
+ * Carry the OG WASM files into a host's re-bundled server output.
+ *
+ * Nitro bundles the RSC and SSR service output again into
+ * `.output/server`. The disk-read references survive as text, but they are
+ * relative to the service chunk they came from, and the files this plugin
+ * placed beside those chunks stay behind, so `ImageResponse` failed with
+ * ENOENT for hb.wasm (#3691). For each reference in a final chunk, find the
+ * file next to the module it came from, emit it beside the chunk and point
+ * the reference at it.
+ */
+export function carryOgWasmIntoRebundledOutput(
+  bundle: Record<string, { type: string; fileName: string; code?: string; moduleIds?: string[] }>,
+  emitAsset: (fileName: string, source: Uint8Array) => void,
+): void {
+  const emitted = new Set<string>();
+  for (const output of Object.values(bundle)) {
+    if (output.type !== "chunk" || typeof output.code !== "string") continue;
+    const chunk = output as RebundledChunk;
+    if (!chunk.code.includes(".wasm")) continue;
+    const chunkDir = path.dirname(chunk.fileName);
+    const edits: SourceEdit[] = [];
+    for (const match of chunk.code.matchAll(OG_WASM_URL_RE)) {
+      const [reference, quote, relPath] = match;
+      const source = findReferencedFile(chunk.moduleIds ?? [], relPath);
+      if (source === null) continue;
+      const fileName = path.join(chunkDir === "." ? "" : chunkDir, path.basename(source));
+      if (!emitted.has(fileName) && !(fileName in bundle)) {
+        emitAsset(fileName, fs.readFileSync(source));
+        emitted.add(fileName);
+      }
+      edits.push({
+        start: match.index,
+        end: match.index + reference.length,
+        content: `new URL(${quote}./${path.basename(source)}${quote}, import.meta.url)`,
+      });
+    }
+    if (edits.length === 0) continue;
+    // Keep the chunk's map pointing at the original sources, not at the
+    // chunk text before this rewrite.
+    if (chunk.map) chunk.map = sourcemapThroughEdits(chunk.map, chunk.code, edits);
+    chunk.code = applySourceEdits(chunk.code, edits);
+  }
+}
+
+/**
+ * The file a module-relative path names, resolved from the modules of a
+ * chunk. When the host bundled @vercel/og itself, vinext:og-harfbuzz pointed
+ * the loader at an `hb.wasm` beside @vercel/og's dist, which the package
+ * doesn't ship; that one is the harfbuzzjs binary the bundle was built from.
+ */
+function findReferencedFile(moduleIds: readonly string[], relPath: string): string | null {
+  for (const id of moduleIds) {
+    if (id.startsWith("\0") || !path.isAbsolute(id)) continue;
+    const candidate = path.resolve(path.dirname(id.replace(/\?.*$/, "")), relPath);
+    if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+  }
+  if (relPath !== "./hb.wasm") return null;
+  const ogEntry = moduleIds.find((id) =>
+    /[\\/]@vercel[\\/]og[\\/]dist[\\/]index\.node\.js(?:\?.*)?$/.test(id),
+  );
+  return ogEntry ? resolveHarfbuzzWasmPath(ogEntry.replace(/\?.*$/, "")) : null;
+}
+
 /**
  * Create the `vinext:og-assets` Vite plugin.
  *
@@ -377,6 +554,12 @@ export function createOgAssetsPlugin(): Plugin {
       order: "post",
       handler(_options, bundle) {
         const envName = this.environment?.name;
+        if (envName === "nitro") {
+          carryOgWasmIntoRebundledOutput(bundle as never, (fileName, source) =>
+            this.emitFile({ type: "asset", fileName, source }),
+          );
+          return;
+        }
         if (envName !== "rsc" && envName !== "ssr") return;
 
         const dedupedBases = new Set<string>();
@@ -385,6 +568,10 @@ export function createOgAssetsPlugin(): Plugin {
         const chunks = Object.values(bundle).filter(
           (o): o is typeof o & { type: "chunk"; code: string } => o.type === "chunk",
         );
+        // Every base's rewrites of a chunk, applied together below so the
+        // chunk's map is moved through them once and keeps pointing at the
+        // original sources.
+        const chunkEdits = new Map<(typeof chunks)[number], SourceEdit[]>();
 
         for (const base of OG_WASM_ASSETS) {
           // Only act if some chunk references this WASM at all.
@@ -410,34 +597,21 @@ export function createOgAssetsPlugin(): Plugin {
             const rel = path.relative(chunkDir, emitted ?? base);
             const ref = rel.startsWith(".") ? rel : `./${rel}`;
 
-            // Use MagicString so the chunk's sourcemap stays in sync with the
-            // edit (offsets after the replacement shift correctly) rather than a
-            // blind string .replace() that would invalidate `chunk.map`.
-            const s = new MagicString(chunk.code);
-            let edited = false;
+            // Offsets are into the chunk as the bundler produced it: the code
+            // changes only once every base is done, and the bases' references
+            // never overlap (each names its own file).
             for (const m of chunk.code.matchAll(re)) {
               const quote = m[1];
-              const start = m.index;
-              s.overwrite(
-                start,
-                start + m[0].length,
-                `new URL(${quote}${ref}${quote}, import.meta.url)`,
-              );
-              edited = true;
-            }
-            if (!edited) continue;
-
-            chunk.code = s.toString();
-            // Only regenerate the map when the chunk already carried one (server
-            // builds usually omit sourcemaps, in which case `chunk.map` is null
-            // and we must not fabricate one). magic-string's SourceMap is
-            // structurally compatible with the bundler's (same fields +
-            // toString/toUrl) but nominally distinct, so cast it.
-            if (chunk.map) {
-              chunk.map = s.generateMap({
-                hires: "boundary",
-                source: chunk.fileName,
-              }) as typeof chunk.map;
+              let edits = chunkEdits.get(chunk);
+              if (!edits) {
+                edits = [];
+                chunkEdits.set(chunk, edits);
+              }
+              edits.push({
+                start: m.index,
+                end: m.index + m[0].length,
+                content: `new URL(${quote}${ref}${quote}, import.meta.url)`,
+              });
             }
           }
 
@@ -445,6 +619,17 @@ export function createOgAssetsPlugin(): Plugin {
           // shape), the emitted asset still satisfies the workerd loader, so the
           // root copy is redundant. Mark as deduped to avoid shipping it twice.
           if (emitted) dedupedBases.add(base);
+        }
+
+        for (const [chunk, edits] of chunkEdits) {
+          // Only a chunk that already carries a map gets one (server builds
+          // may omit sourcemaps, and then `chunk.map` stays null). magic-string's
+          // SourceMap has the bundler's fields and toString/toUrl but is
+          // nominally distinct, so cast it.
+          if (chunk.map) {
+            chunk.map = sourcemapThroughEdits(chunk.map, chunk.code, edits) as typeof chunk.map;
+          }
+          chunk.code = applySourceEdits(chunk.code, edits);
         }
       },
     },

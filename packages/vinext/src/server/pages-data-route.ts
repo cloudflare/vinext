@@ -25,6 +25,7 @@ import { cloneRequestWithUrl, hasUrlParserDotSegment } from "./request-pipeline.
 
 const NEXT_DATA_PREFIX = "/_next/data/";
 const NEXT_DATA_SUFFIX = ".json";
+const NULL_BODY_RESPONSE_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
 
 type NextDataMatch = {
   /**
@@ -41,6 +42,18 @@ type NextDataMatch = {
  * Returns true if the pathname looks like a `_next/data` request, regardless
  * of buildId. Used by the request pipeline to short-circuit before middleware
  * even when the buildId is wrong (so we can still return a 404 JSON response).
+ *
+ * The prefix and suffix comparisons are byte-exact, so a case variant
+ * (`/_NEXT/data/...`, `/_next/DATA/...`) is an ordinary pathname and never a
+ * Pages data request. This mirrors Next.js 16.4.6, which tells a data request
+ * by plain string comparisons: `pathHasPrefix(normalized, '/_next/data') &&
+ * normalized.endsWith('.json')` in server/lib/router-utils/resolve-routes.ts,
+ * and the prefix and suffix of NextDataPathnameNormalizer
+ * (server/normalizers/request/next-data.ts). Keep the comparisons exact: a
+ * case-insensitive rewrite of this predicate would let a non-canonical URL
+ * reach the data endpoint, and the
+ * match must not depend on filesystem case behavior either (Node's static
+ * asset lookup is case-sensitive; macOS and Windows are not).
  */
 export function isNextDataPathname(pathname: string): boolean {
   return pathname.startsWith(NEXT_DATA_PREFIX) && pathname.endsWith(NEXT_DATA_SUFFIX);
@@ -79,6 +92,7 @@ export function encodeUrlParserIgnoredCharacters(pathname: string): string {
  * `/_next/data/<buildId>/about.json`         → `/about`
  * `/_next/data/<buildId>/en/about.json`      → `/en/about`
  * `/_next/data/<buildId>/index.json`         → `/`
+ * `/_next/data/<buildId>/blog/index.json`    → `/blog/index`
  * `/_next/data/<buildId>/en.json`            → `/en`
  * `/_next/data/<wrong-id>/about.json`        → null
  * `/_next/data/<buildId>/about`              → null  (missing .json suffix)
@@ -126,23 +140,111 @@ export function nextDataMiddlewareMatchPathname(pathname: string): string | null
   return pageFromNextDataRest(rest)?.pagePathname ?? null;
 }
 
+/**
+ * The pathname Next.js's NextURL gives middleware for a data URL it did not
+ * normalize first (a stale buildId) when proxy URL normalization is on: the
+ * `_next/data/<buildId>` prefix and `.json` suffix are removed whatever the
+ * buildId, and a page path starting with `index` becomes `/`.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/shared/lib/router/utils/get-next-pathname-info.ts
+ */
+export function nextUrlDataPagePathname(pathname: string): string | null {
+  if (!isNextDataPathname(pathname)) return null;
+  const segments = pathname.slice(NEXT_DATA_PREFIX.length, -NEXT_DATA_SUFFIX.length).split("/");
+  return segments[1] !== "index" ? `/${segments.slice(1).join("/")}` : "/";
+}
+
 function pageFromNextDataRest(rest: string): NextDataMatch | null {
+  const pagePathname = pagePathnameFromNextDataAsset(rest);
+  return pagePathname === null ? null : { pagePathname };
+}
+
+// Next.js's strict `isDynamicRoute` test.
+const DYNAMIC_ROUTE_SEGMENT = /\/\[[^/]+\](?=\/|$)/;
+const INTERCEPTION_ROUTE_MARKERS = ["(..)(..)", "(.)", "(..)", "(...)"] as const;
+
+/**
+ * The page pathname for a data URL's asset path (between the buildId and
+ * `.json`). Ports Next.js's `denormalizePagePath`: `index` is the root page,
+ * and the encoder's extra leading `index/` segment is removed, so an explicit
+ * `pages/index/foo.tsx` (route `/index/foo`) round-trips via `index/index/foo`.
+ * Any other `index` segment is part of the page path: `blog/index` addresses
+ * `/blog/index` (e.g. `/blog/[slug]` with `slug: "index"`), not `/blog`.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/shared/lib/page-path/denormalize-page-path.ts
+ */
+export function pagePathnameFromNextDataAsset(assetPath: string): string | null {
   // Empty rest (`/_next/data/<buildId>/.json`) is not a valid page path.
-  if (rest.length === 0) return null;
+  if (assetPath.length === 0) return null;
+  const page = `/${assetPath}`;
+  if (page.startsWith("/index/")) {
+    const isDynamic = isStrictDynamicRoute(page);
+    // Next.js throws on an invalid interception route and answers 500.
+    if (isDynamic === null) return null;
+    if (!isDynamic) return page.slice(6);
+  }
+  return page === "/index" ? "/" : page;
+}
 
-  // Next.js denormalizes `index` to `/` to mirror file-system page paths
-  // (`pages/index.tsx` → `/`). See `denormalizePagePath` in Next.js.
-  if (rest === "index") return { pagePathname: "/" };
-  if (rest.endsWith("/index")) return { pagePathname: `/${rest.slice(0, -"/index".length)}` };
+/**
+ * Next.js's strict `isDynamicRoute`, which tests the intercepted route when the
+ * path has an interception marker: `/index/(.)[slug]` is dynamic because it
+ * resolves to `/index/[slug]`. Returns null where Next.js throws.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/shared/lib/router/utils/is-dynamic.ts
+ */
+function isStrictDynamicRoute(route: string): boolean | null {
+  const marker = interceptionRouteMarker(route);
+  if (marker === undefined) return DYNAMIC_ROUTE_SEGMENT.test(route);
+  const interceptedRoute = resolveInterceptedRoute(route, marker);
+  return interceptedRoute === null ? null : DYNAMIC_ROUTE_SEGMENT.test(interceptedRoute);
+}
 
-  // The encoder (`getAssetPathFromRoute` in Next.js / `buildPagesDataPath` in
-  // vinext) prefixes any path beginning with `index` with an extra `index/`
-  // segment so an explicit `pages/index/foo.tsx` page (route `/index/foo`)
-  // round-trips through the data URL without colliding with `/foo`. Strip
-  // that prefix here.
-  if (rest.startsWith("index/")) return { pagePathname: `/${rest.slice("index/".length)}` };
+function interceptionRouteMarker(path: string): string | undefined {
+  for (const segment of path.split("/")) {
+    const marker = INTERCEPTION_ROUTE_MARKERS.find((m) => segment.startsWith(m));
+    if (marker) return marker;
+  }
+  return undefined;
+}
 
-  return { pagePathname: `/${rest}` };
+/**
+ * The intercepted route from Next.js's `extractInterceptionRouteInformation`,
+ * or null where it throws.
+ * https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/shared/lib/router/utils/interception-routes.ts
+ */
+function resolveInterceptedRoute(path: string, marker: string): string | null {
+  const [rawInterceptingRoute, interceptedRoute] = path.split(marker, 2);
+  if (!rawInterceptingRoute || !interceptedRoute) return null;
+  const interceptingRoute = normalizeAppPath(rawInterceptingRoute);
+  switch (marker) {
+    case "(.)":
+      return interceptingRoute === "/"
+        ? `/${interceptedRoute}`
+        : `${interceptingRoute}/${interceptedRoute}`;
+    case "(..)":
+      if (interceptingRoute === "/") return null;
+      return interceptingRoute.split("/").slice(0, -1).concat(interceptedRoute).join("/");
+    case "(...)":
+      return `/${interceptedRoute}`;
+    default: {
+      const segments = interceptingRoute.split("/");
+      if (segments.length <= 2) return null;
+      return segments.slice(0, -2).concat(interceptedRoute).join("/");
+    }
+  }
+}
+
+// Next.js's `normalizeAppPath`: drops route groups, parallel slots and a
+// trailing `page`/`route` leaf.
+function normalizeAppPath(route: string): string {
+  const segments = route.split("/");
+  let pathname = "";
+  segments.forEach((segment, index) => {
+    if (!segment) return;
+    if (segment[0] === "(" && segment.endsWith(")")) return;
+    if (segment[0] === "@") return;
+    if ((segment === "page" || segment === "route") && index === segments.length - 1) return;
+    pathname += `/${segment}`;
+  });
+  return pathname || "/";
 }
 
 export function normalizeNextDataPagePathname(pagePathname: string, trailingSlash = false): string {
@@ -175,11 +277,22 @@ export function buildNextDataPropsJsonResponse(
   safeJsonStringify: (value: unknown) => string,
   init?: ResponseInit,
 ): Response {
+  // Serialize even when the status sends no body, so props that cannot be
+  // serialized fail the same way whatever status gSSP chose.
   const body = safeJsonStringify(props);
   const headers = new Headers(init?.headers);
+  const status = init?.status ?? 200;
   headers.set("Content-Type", "application/json");
+  // gSSP may set a null-body status (`res.statusCode = 204`), which the data
+  // response keeps (#2779). `new Response(body, { status: 204 })` throws, so
+  // send these bodyless with their headers, as Node does for Next.js's `res`.
+  // A 205 must not announce content either.
+  if (NULL_BODY_RESPONSE_STATUSES.has(status)) {
+    if (status === 205) headers.delete("content-length");
+    return new Response(null, { status, statusText: init?.statusText, headers });
+  }
   return new Response(body, {
-    status: init?.status ?? 200,
+    status,
     statusText: init?.statusText,
     headers,
   });

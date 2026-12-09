@@ -7,6 +7,14 @@ import {
   collectRscActionReachability,
   resolveClientReferenceImportIds,
 } from "../packages/vinext/src/build/action-owner-manifest.js";
+import {
+  createOutputRootExternalsPlugin,
+  OutputRootExternals,
+} from "../packages/vinext/src/build/output-root-externals.js";
+import {
+  ACTION_OWNER_MANIFEST_ID,
+  createActionOwnerManifestPlugin,
+} from "../packages/vinext/src/plugins/action-owner-manifest.js";
 
 function route(pattern: string, pagePath: string) {
   return {
@@ -342,5 +350,35 @@ describe("server action owner manifest", () => {
       "/app/(.)modal/unauthorized.tsx",
       "/app/(.)modal/outer-not-found.tsx",
     ]);
+  });
+});
+
+describe("action owner manifest plugin", () => {
+  it("returns a sourcemap when it points chunks at the emitted manifest", () => {
+    const outputRootExternals = new OutputRootExternals();
+    createActionOwnerManifestPlugin({
+      canonicalizeModuleId: (id) => id,
+      getManager: async () => undefined,
+      getRoutes: () => [],
+      getSharedRoots: () => [],
+      outputRootExternals,
+    });
+    // The plugin registers its import; the build's one output-root pass rewrites it.
+    const renderChunk = createOutputRootExternalsPlugin(outputRootExternals).renderChunk as (
+      this: { environment: { name: string; mode: string } },
+      code: string,
+      chunk: { fileName: string },
+    ) => { code: string; map?: { mappings: string } } | null;
+    const code = `const a = 1;\nimport manifest from "${ACTION_OWNER_MANIFEST_ID}";\n`;
+
+    const result = renderChunk.call({ environment: { name: "rsc", mode: "build" } }, code, {
+      fileName: "server/chunks/page.js",
+    });
+
+    expect(result?.code).toBe(
+      `const a = 1;\nimport manifest from "../../__vinext_action_owner_manifest.js";\n`,
+    );
+    // Rolldown reports SOURCEMAP_BROKEN for a renderChunk result without a map.
+    expect(result?.map?.mappings).toBeTruthy();
   });
 });

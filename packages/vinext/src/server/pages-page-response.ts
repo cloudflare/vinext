@@ -2,6 +2,12 @@ import React, { type ComponentType, type ReactNode } from "react";
 import type { VinextNextData } from "../client/vinext-next-data.js";
 import type { CachedPagesValue } from "vinext/shims/cache-handler";
 import { withScriptNonce } from "vinext/shims/script-nonce-context";
+import { createLoadableModuleCollector } from "vinext/shims/loadable-context";
+import {
+  createPagesScriptLoaderCollector,
+  type PagesScriptLoaderCollector,
+} from "vinext/shims/pages-script-loader";
+import type { ScriptProps } from "vinext/shims/script-loader";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { markRouteCacheabilityExplicitResponsePolicy } from "vinext/shims/cacheability-classification";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -24,7 +30,8 @@ import { isrCacheControl, type IsrWritePolicy } from "./isr-cache.js";
 import { pagesPathCacheTag } from "./pages-cache-tag.js";
 import { applyPrerenderCacheLifeHeader } from "./prerender-cache-life-header.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
-import { createNonceAttribute, escapeHtmlAttr } from "./html.js";
+import { createNonceAttribute, createPagesFontPreloadTag, escapeHtmlAttr } from "./html.js";
+import type { FontPreload } from "vinext/shims/font-utils";
 import { getClientTraceMetadataHTML } from "./client-trace-metadata.js";
 import { reportRequestError } from "./instrumentation.js";
 import {
@@ -32,10 +39,14 @@ import {
   type RenderPageEnhancers,
   runDocumentRenderPage,
 } from "./pages-document-initial-props.js";
-import { fnv1a52 } from "../utils/hash.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
+import {
+  createPagesStyledJsxRegistry,
+  insertHtmlAfterPagesRoot,
+  type PagesStyledJsxRuntime,
+} from "./pages-styled-jsx.js";
 import {
   applyDocumentAssetProps,
   extractDocumentAssetProps,
@@ -50,10 +61,16 @@ import { isBotUserAgent } from "../utils/html-limited-bots.js";
 import {
   NEXTJS_CACHE_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "./headers.js";
-import { isPageNotModified } from "./http-conditional.js";
+import { generateETag, generatesETags, isPageNotModified } from "./http-conditional.js";
 import { logRequestError } from "./request-error-log.js";
+import { DEFERRED_PAGES_DYNAMIC_IDS, fillPagesDynamicIds } from "./pages-dynamic-ids.js";
+import {
+  renderLatePagesBeforeInteractiveScripts,
+  renderPagesBeforeInteractiveScripts,
+} from "./pages-script-loader.js";
 
 // ---------------------------------------------------------------------------
 // Bot / crawler detection for Pages Router edge-runtime SSR
@@ -69,16 +86,6 @@ import { logRequestError } from "./request-error-log.js";
  */
 export function isPagesStreamingBot(userAgent: string): boolean {
   return isBotUserAgent(userAgent);
-}
-
-// ---------------------------------------------------------------------------
-// ETag generation — FNV-1a 52-bit, matching Next.js's generateETag() in
-// packages/next/src/server/lib/etag.ts. Both produce a strong ETag (no W/
-// prefix) when weak=false, which is the default Next.js uses at runtime.
-// ---------------------------------------------------------------------------
-
-export function generatePagesETag(payload: string): string {
-  return '"' + fnv1a52(payload).toString(36) + payload.length.toString(36) + '"';
 }
 
 /**
@@ -114,10 +121,7 @@ export function applyPagesPrerenderRevalidateHeader(
   }
 }
 
-type PagesFontPreload = {
-  href: string;
-  type: string;
-};
+type PagesFontPreload = FontPreload;
 
 /**
  * The `__NEXT_DATA__` fields beyond the always-present core that the Pages
@@ -239,6 +243,11 @@ type RenderPagesPageResponseOptions = {
   crossOrigin?: string;
   disableOptimizedLoading: boolean;
   statusCode?: number;
+  /**
+   * Next's styled-jsx runtime (`virtual:vinext-styled-jsx-runtime`), or null
+   * when the app has none. Each render collects `<style jsx>` rules with it.
+   */
+  styledJsx?: PagesStyledJsxRuntime | null;
   vinext?: VinextNextData["__vinext"];
   nextData?: PagesNextDataExtras;
   /**
@@ -286,7 +295,7 @@ function buildPagesFontHeadHtml(
   for (const preload of fontPreloads) {
     // Font files are content-hashed immutable assets. Keep the preload URL
     // byte-identical to the @font-face source so the browser consumes it.
-    html += `<link rel="preload"${nonceAttr} href="${escapeHtmlAttr(preload.href)}" as="font" type="${escapeHtmlAttr(preload.type)}" crossorigin="anonymous" />\n  `;
+    html += createPagesFontPreloadTag(preload, nonceAttr);
   }
 
   if (fontStyles.length > 0) {
@@ -311,6 +320,10 @@ export function buildPagesNextDataScript(
     | "nextData"
   > & {
     vinext?: VinextNextData["__vinext"];
+    /** next/dynamic modules the render used, or a placeholder filled in after rendering. */
+    dynamicIds?: readonly string[] | typeof DEFERRED_PAGES_DYNAMIC_IDS;
+    /** The custom `_document`'s non-beforeInteractive `<Script>`s. */
+    scriptLoader?: readonly ScriptProps[];
   },
 ): string {
   const nextDataPayload: Record<string, unknown> = {
@@ -346,16 +359,33 @@ export function buildPagesNextDataScript(
     };
   }
 
+  // Like Next.js's `handleDocumentScriptLoaderItems`; omitted when the
+  // Document declared none, as `initScriptLoader` then has nothing to load.
+  if (options.scriptLoader && options.scriptLoader.length > 0) {
+    nextDataPayload.scriptLoader = options.scriptLoader;
+  }
+
+  // Last, so a deferred placeholder can be found after the user data.
+  if (options.dynamicIds !== undefined) {
+    nextDataPayload.dynamicIds = options.dynamicIds;
+  }
+
   return `<script id="__NEXT_DATA__" type="application/json"${createNonceAttribute(options.scriptNonce)}>${options.safeJsonStringify(nextDataPayload)}</script>`;
 }
 
 async function buildPagesShellHtml(
   fontHeadHTML: string,
-  nextDataScript: string,
+  buildNextDataScript: (scriptLoader: readonly ScriptProps[]) => string,
   options: Pick<
     RenderPagesPageResponseOptions,
-    "assetTags" | "disableOptimizedLoading" | "DocumentComponent" | "renderDocumentToString"
+    | "assetTags"
+    | "disableOptimizedLoading"
+    | "DocumentComponent"
+    | "renderDocumentToString"
+    | "scriptNonce"
   > & {
+    /** The render's next/script collector; the Document registers into it too. */
+    scriptLoader: PagesScriptLoaderCollector;
     ssrHeadHTML: string;
     /** Head content that Next.js renders after custom Document children and generated assets. */
     tailHeadHTML: string;
@@ -377,9 +407,21 @@ async function buildPagesShellHtml(
       : React.createElement(options.DocumentComponent);
     const token = createDocumentPlaceholderToken();
     const renderedDocument = extractDocumentAssetProps(
-      await options.renderDocumentToString(withDocumentPlaceholders(docElement, token)),
+      await options.renderDocumentToString(
+        withDocumentPlaceholders(options.scriptLoader.wrapDocument(docElement), token),
+      ),
       token,
     );
+    // The Document's `<Script>`s registered while it rendered.
+    const beforeInteractive = renderPagesBeforeInteractiveScripts(
+      options.scriptLoader.takeHeadScripts(),
+      {
+        scriptNonce: options.scriptNonce,
+        crossOrigin: options.crossOrigin,
+        disableOptimizedLoading: options.disableOptimizedLoading,
+      },
+    );
+    const nextDataScript = buildNextDataScript(options.scriptLoader.getDocumentScripts());
     let html = renderedDocument.html;
     const generatedAssetTags = applyDocumentAssetProps(options.assetTags, renderedDocument.props, {
       configuredCrossOrigin: options.crossOrigin,
@@ -387,11 +429,10 @@ async function buildPagesShellHtml(
       // loading is disabled, NextScript owns those same script tags instead.
       scriptOwner: options.disableOptimizedLoading ? "next-script" : "head",
     });
-    const generatedNextDataScript = applyDocumentAssetProps(
-      nextDataScript,
-      renderedDocument.props,
-      { configuredCrossOrigin: options.crossOrigin },
-    );
+    const generatedNextDataScript =
+      applyDocumentAssetProps(nextDataScript, renderedDocument.props, {
+        configuredCrossOrigin: options.crossOrigin,
+      }) + beforeInteractive.afterNextData;
     // Next.js renders the collected `next/head` array before children declared
     // inside a custom Document's <Head>. Insert it after the opening tag so the
     // default charset remains the first element even when <Head> has props.
@@ -399,8 +440,8 @@ async function buildPagesShellHtml(
     html = spliceDocumentHeadClose(
       html,
       token,
-      generatedAssetTags || fontHeadHTML || options.tailHeadHTML
-        ? `  ${fontHeadHTML}\n  ${generatedAssetTags}\n  ${options.tailHeadHTML}\n`
+      generatedAssetTags || fontHeadHTML || beforeInteractive.head || options.tailHeadHTML
+        ? `  ${fontHeadHTML}${beforeInteractive.head}\n  ${generatedAssetTags}\n  ${options.tailHeadHTML}\n`
         : "",
     );
     html = spliceDocumentScripts(html, token, generatedNextDataScript);
@@ -410,6 +451,15 @@ async function buildPagesShellHtml(
   // charset + viewport are emitted via getSSRHeadHTML() (next/head's
   // defaultHead seeds them with data-next-head=""), matching Next.js's
   // canonical ordering. Don't duplicate them here.
+  const beforeInteractive = renderPagesBeforeInteractiveScripts(
+    options.scriptLoader.takeHeadScripts(),
+    {
+      scriptNonce: options.scriptNonce,
+      crossOrigin: options.crossOrigin,
+      disableOptimizedLoading: options.disableOptimizedLoading,
+    },
+  );
+  const nextDataScript = buildNextDataScript([]);
   const generatedAssetTags = applyDocumentAssetProps(
     options.assetTags,
     {},
@@ -427,19 +477,20 @@ async function buildPagesShellHtml(
   return {
     prefix:
       "<!DOCTYPE html>\n<html>\n<head>\n" +
-      `  ${options.ssrHeadHTML}${fontHeadHTML}\n` +
+      `  ${options.ssrHeadHTML}${fontHeadHTML}${beforeInteractive.head}\n` +
       `  ${generatedAssetTags}\n` +
       `  ${options.tailHeadHTML}\n` +
       "</head>\n<body>\n" +
       '  <div id="__next">',
-    suffix: `</div>\n  ${generatedNextDataScript}\n</body>\n</html>`,
+    suffix: `</div>\n  ${generatedNextDataScript}${beforeInteractive.afterNextData}\n</body>\n</html>`,
   };
 }
 
 async function buildPagesCompositeStream(
   bodyStream: ReadableStream<Uint8Array>,
   shellPrefix: string,
-  shellSuffix: string,
+  getShellSuffix: () => string,
+  getLateBodyHTML: () => string,
 ): Promise<ReadableStream<Uint8Array>> {
   const encoder = new TextEncoder();
 
@@ -458,7 +509,9 @@ async function buildPagesCompositeStream(
       } finally {
         reader.releaseLock();
       }
-      controller.enqueue(encoder.encode(shellSuffix));
+      controller.enqueue(
+        encoder.encode(insertHtmlAfterPagesRoot(getShellSuffix(), getLateBodyHTML())),
+      );
       controller.close();
     },
   });
@@ -493,7 +546,10 @@ async function writePagesIsrCache(options: {
   revalidateSeconds: number | false;
   routePattern: string;
   shellPrefix: string;
-  shellSuffix: string;
+  /** The document suffix, filled in once the body finished (`dynamicIds`). */
+  getShellSuffix: () => string;
+  /** HTML known only once the body finished (late styled-jsx rules). */
+  getLateBodyHTML: () => string;
   status: number;
   stream: ReadableStream<Uint8Array>;
   setCache: RenderPagesPageResponseOptions["isrSet"];
@@ -503,7 +559,10 @@ async function writePagesIsrCache(options: {
     options.cacheKey,
     {
       kind: "PAGES",
-      html: options.shellPrefix + bodyHtml + options.shellSuffix,
+      html:
+        options.shellPrefix +
+        bodyHtml +
+        insertHtmlAfterPagesRoot(options.getShellSuffix(), options.getLateBodyHTML()),
       pageData: options.pageData,
       headers: undefined,
       status: options.status,
@@ -536,6 +595,8 @@ function applyGsspHeaders(
   for (const key of Object.keys(gsspHeaders)) {
     const value = gsspHeaders[key];
     const lowerKey = key.toLowerCase();
+    // vinext's own marker, which user code can't forge.
+    if (lowerKey === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
     if (lowerKey === "set-cookie" && Array.isArray(value)) {
       for (const cookie of value) {
         headers.append("set-cookie", String(cookie));
@@ -562,6 +623,11 @@ export async function renderPagesPageResponse(
   const renderProps = options.props ?? { pageProps: options.pageProps };
   options.resetSSRHead?.();
   await options.flushPreloads?.();
+  // Collects the rendered next/dynamic modules for __NEXT_DATA__.dynamicIds.
+  const loadableModules = createLoadableModuleCollector();
+  // Collects the next/script scripts the page and Document leave to the
+  // renderer (beforeInteractive, and the Document's scriptLoader items).
+  const scriptLoader = createPagesScriptLoaderCollector();
 
   const fontHeadHTML = buildPagesFontHeadHtml(
     options.getFontLinks(),
@@ -569,19 +635,22 @@ export async function renderPagesPageResponse(
     options.getFontStyles(),
     options.scriptNonce,
   );
-  const nextDataScript = buildPagesNextDataScript({
-    buildId: options.buildId,
-    i18n: options.i18n,
-    isFallback: options.isFallback,
-    pageProps: options.pageProps,
-    props: renderProps,
-    params: options.params,
-    routePattern: options.routePattern,
-    safeJsonStringify: options.safeJsonStringify,
-    scriptNonce: options.scriptNonce,
-    nextData: options.nextData,
-    vinext: options.vinext,
-  });
+  const buildNextDataScript = (documentScripts: readonly ScriptProps[]) =>
+    buildPagesNextDataScript({
+      buildId: options.buildId,
+      i18n: options.i18n,
+      isFallback: options.isFallback,
+      pageProps: options.pageProps,
+      props: renderProps,
+      params: options.params,
+      routePattern: options.routePattern,
+      safeJsonStringify: options.safeJsonStringify,
+      scriptNonce: options.scriptNonce,
+      nextData: options.nextData,
+      vinext: options.vinext,
+      scriptLoader: documentScripts,
+      dynamicIds: DEFERRED_PAGES_DYNAMIC_IDS,
+    });
 
   // Custom `_document.getInitialProps()` may opt in to wrapping the page tree
   // via `ctx.renderPage({ enhanceApp, enhanceComponent })` (e.g. for
@@ -592,11 +661,18 @@ export async function renderPagesPageResponse(
   // user does not define `getInitialProps`. The contract (including
   // `withScriptNonce` and `styles` rendering) lives in the shared helper so
   // prod and dev stay in lockstep.
+  // One styled-jsx registry per render, as Next.js creates in render.tsx.
+  const styledJsx = createPagesStyledJsxRegistry(options.styledJsx);
   const traceDocument = options.traceDocument ?? ((callback) => callback());
   const documentResult = await traceDocument(async () => {
+    const { enhancePageElement } = options;
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent: options.DocumentComponent,
-      enhancePageElement: options.enhancePageElement,
+      styledJsx,
+      enhancePageElement:
+        enhancePageElement &&
+        ((renderPageOpts) =>
+          scriptLoader.wrap(loadableModules.wrap(enhancePageElement(renderPageOpts)))),
       renderToReadableStream: options.renderToReadableStream,
       // Render the collected `styles` fragment with the plain stream renderer
       // rather than the full `<Document>` shell renderer — the styles tree is a
@@ -636,7 +712,13 @@ export async function renderPagesPageResponse(
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
       const pageElement = withScriptNonce(
-        React.createElement(React.Fragment, null, options.createPageElement(renderProps)),
+        React.createElement(
+          React.Fragment,
+          null,
+          styledJsx.wrap(
+            scriptLoader.wrap(loadableModules.wrap(options.createPageElement(renderProps))),
+          ),
+        ),
         options.scriptNonce,
         options.initialStylesheetHrefs,
       );
@@ -677,11 +759,35 @@ export async function renderPagesPageResponse(
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += documentRenderPage.stylesHTML;
   }
-  const { prefix: shellPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
+  // Without a custom `getInitialProps`, Next.js renders
+  // `jsxStyleRegistry.styles()` as the Document's `styles`, at the end of the
+  // head. The shell has rendered, so its `<style jsx>` rules are registered.
+  // (The renderPage path already flushed the registry into `stylesHTML`.)
+  const shellStyledJsxHTML = styledJsx.takeStylesHTML({ nonce: options.scriptNonce });
+  if (shellStyledJsxHTML) {
+    if (tailHeadHTML) tailHeadHTML += "\n  ";
+    tailHeadHTML += shellStyledJsxHTML;
+  }
+  // Rules registered by Suspense content that streamed after the head was
+  // sent. Taken once, after the body ends; the response and the ISR copy
+  // share the result.
+  // Late next/script beforeInteractive scripts join them: they run when the
+  // parser reaches them, still ahead of the deferred hydration bootstrap.
+  let lateBodyHTML: string | undefined;
+  const getLateBodyHTML = (): string =>
+    (lateBodyHTML ??=
+      styledJsx.takeStylesHTML({ nonce: options.scriptNonce }) +
+      renderLatePagesBeforeInteractiveScripts(scriptLoader.takeLateScripts(), {
+        scriptNonce: options.scriptNonce,
+        crossOrigin: options.crossOrigin,
+      }));
+  const { prefix: shellPrefixTemplate, suffix: shellSuffixTemplate } = await buildPagesShellHtml(
     fontHeadHTML,
-    nextDataScript,
+    buildNextDataScript,
     {
       assetTags: options.assetTags,
+      scriptLoader,
+      scriptNonce: options.scriptNonce,
       disableOptimizedLoading: options.disableOptimizedLoading,
       DocumentComponent: options.DocumentComponent,
       renderDocumentToString: options.renderDocumentToString,
@@ -697,6 +803,14 @@ export async function renderPagesPageResponse(
   );
 
   options.clearSsrContext();
+
+  // The shell has rendered, so dynamic components outside Suspense have
+  // reported their modules. The suffix waits for the whole body, like Next.js,
+  // which builds `__NEXT_DATA__` after the render is complete.
+  const fillDynamicIds = (html: string) =>
+    fillPagesDynamicIds(html, loadableModules.getDynamicIds(), options.safeJsonStringify);
+  const shellPrefix = fillDynamicIds(shellPrefixTemplate);
+  const getShellSuffix = () => fillDynamicIds(shellSuffixTemplate);
 
   const responseHeaders = new Headers({ "Content-Type": "text/html; charset=utf-8" });
   const finalStatus = applyGsspHeaders(
@@ -730,7 +844,8 @@ export async function renderPagesPageResponse(
       routePattern: options.routePattern,
       setCache: options.isrSet,
       shellPrefix,
-      shellSuffix,
+      getShellSuffix,
+      getLateBodyHTML,
       // Next.js stores no status for a Pages entry, so one that `_app` or
       // `_document` set on its res never replays from the cache.
       status: options.isStaticPropsRoute ? (options.statusCode ?? 200) : finalStatus,
@@ -764,7 +879,8 @@ export async function renderPagesPageResponse(
   const compositeStream = await buildPagesCompositeStream(
     responseBodyStream,
     shellPrefix,
-    shellSuffix,
+    getShellSuffix,
+    getLateBodyHTML,
   );
 
   // Capture user-set Cache-Control (from getServerSideProps's res.setHeader)
@@ -843,9 +959,12 @@ export async function renderPagesPageResponse(
   // setup above so bot responses still carry the correct cache semantics.
   if (options.userAgent && isPagesStreamingBot(options.userAgent)) {
     const fullHtml = await readStreamAsText(compositeStream);
-    const etag = generatePagesETag(fullHtml);
-    responseHeaders.set("ETag", etag);
+    // With `generateEtags: false`, Next.js sends the page without an ETag and
+    // never answers it with a 304 (server/send-payload.ts).
+    const etag = generatesETags() ? generateETag(fullHtml) : null;
+    if (etag) responseHeaders.set("ETag", etag);
     if (
+      etag &&
       isPageNotModified(
         {
           cacheControl: options.requestCacheControl,
@@ -861,7 +980,9 @@ export async function renderPagesPageResponse(
         headers: responseHeaders,
       });
     }
-    return new Response(fullHtml, {
+    // A null-body status can't carry the HTML.
+    const hasBody = finalStatus !== 204 && finalStatus !== 205 && finalStatus !== 304;
+    return new Response(hasBody ? fullHtml : null, {
       status: finalStatus,
       headers: responseHeaders,
     });

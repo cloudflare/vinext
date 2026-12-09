@@ -79,17 +79,43 @@ function withHostHeaders(response: Response, state: "BYPASS" | "HIT" | "MISS"): 
   });
 }
 
-function delayAfterFirstBytes(response: Response): Response {
+// Sends the first half of the first chunk at once and holds every byte after
+// it until `releaseAt`, a `Date.now()` instant reported in a header. The test
+// process reads the same wall clock, so it can tell exactly whether the first
+// bytes reached it before the remainder was released (the body streamed) and
+// that the body ended after it, without comparing two network arrival times.
+async function delayAfterFirstBytes(response: Response): Promise<Response> {
   if (!response.body) return response;
   const reader = response.body.getReader();
-  let delayedRemainder: Uint8Array | null = null;
-  let splitFirstChunk = false;
+  const first = await reader.read();
+  const releaseAt = Date.now() + STREAM_DELAY_MS;
+  let firstPiece: Uint8Array | null = null;
+  let heldRemainder: Uint8Array | null = null;
+  if (!first.done) {
+    const split =
+      first.value.byteLength > 1 ? Math.floor(first.value.byteLength / 2) : first.value.byteLength;
+    firstPiece = first.value.slice(0, split);
+    heldRemainder = split < first.value.byteLength ? first.value.slice(split) : null;
+  }
+  let released = first.done;
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (delayedRemainder) {
-        await new Promise((resolve) => setTimeout(resolve, STREAM_DELAY_MS));
-        controller.enqueue(delayedRemainder);
-        delayedRemainder = null;
+      if (firstPiece) {
+        controller.enqueue(firstPiece);
+        firstPiece = null;
+        return;
+      }
+      if (!released) {
+        // A timer may fire a fraction of a millisecond before `Date.now()`
+        // reaches its target, so wait until the instant has really passed.
+        for (let wait = releaseAt - Date.now(); wait > 0; wait = releaseAt - Date.now()) {
+          await new Promise((resolve) => setTimeout(resolve, wait));
+        }
+        released = true;
+      }
+      if (heldRemainder) {
+        controller.enqueue(heldRemainder);
+        heldRemainder = null;
         return;
       }
       const next = await reader.read();
@@ -98,14 +124,6 @@ function delayAfterFirstBytes(response: Response): Response {
         controller.close();
         return;
       }
-      if (!splitFirstChunk && next.value.byteLength > 1) {
-        splitFirstChunk = true;
-        const split = Math.max(1, Math.floor(next.value.byteLength / 2));
-        delayedRemainder = next.value.slice(split);
-        controller.enqueue(next.value.slice(0, split));
-        return;
-      }
-      splitFirstChunk = true;
       controller.enqueue(next.value);
     },
     async cancel(reason) {
@@ -118,6 +136,7 @@ function delayAfterFirstBytes(response: Response): Response {
   });
   const headers = new Headers(response.headers);
   headers.set("x-http-stage-stream-delay", String(STREAM_DELAY_MS));
+  headers.set("x-http-stage-stream-release-at", String(releaseAt));
   return new Response(stream, {
     headers,
     status: response.status,
@@ -211,12 +230,12 @@ const responseStageFetch = async (transportRequest: Request): Promise<Response> 
     return withHostHeaders(rendered, "MISS");
   }
   const [foregroundBody, cacheBody] = rendered.body.tee();
-  const foreground = delayAfterFirstBytes(new Response(foregroundBody, rendered));
   setHostCacheEntry(
     cacheKey,
     snapshotResponse(new Response(cacheBody, rendered)).catch(() => null),
     responseCacheTags(rendered),
   );
+  const foreground = await delayAfterFirstBytes(new Response(foregroundBody, rendered));
   return withHostHeaders(foreground, "MISS");
 };
 

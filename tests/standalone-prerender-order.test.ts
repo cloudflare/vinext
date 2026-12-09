@@ -43,7 +43,13 @@ function finalizeWith(options: {
   const builder = { environments: {} } as unknown as ViteBuilder;
   const context = {
     root: process.cwd(),
-    nextConfig: { output: options.output },
+    // resolveNextConfig always fills the tracing maps, empty by default; the
+    // standalone output reads them.
+    nextConfig: {
+      output: options.output,
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
+    },
     prerenderAll: options.prerenderAll,
     prerenderConfig: options.prerenderConfig,
   } as unknown as BuildLifecycleContext;
@@ -101,8 +107,34 @@ describe("standalone build lifecycle ordering", () => {
 
     expect(runPrerender).not.toHaveBeenCalled();
     expect(emitStandaloneOutput).toHaveBeenCalledOnce();
-    // The standalone branch returns before the build report, as before.
-    expect(printBuildReport).not.toHaveBeenCalled();
+    // Next.js prints its route tree after writing the standalone directory
+    // (build/index.ts:4786-4830), so a standalone build gets the same report.
+    expect(printBuildReport).toHaveBeenCalledOnce();
+  });
+
+  it("reports after emitting standalone output, then prints the start command", async () => {
+    emitStandaloneOutput.mockClear();
+    printBuildReport.mockClear();
+    const order: string[] = [];
+    emitStandaloneOutput.mockImplementationOnce(() => {
+      order.push("standalone");
+      return { standaloneDir: path.join(process.cwd(), "dist", "standalone") };
+    });
+    printBuildReport.mockImplementationOnce(async () => {
+      order.push("report");
+    });
+    const log = vi.spyOn(console, "log").mockImplementation((message?: unknown) => {
+      if (typeof message === "string" && message.startsWith("  Start it with:")) {
+        order.push("start command");
+      }
+    });
+    try {
+      await finalizeWith({ output: "standalone" });
+    } finally {
+      log.mockRestore();
+    }
+
+    expect(order).toEqual(["standalone", "report", "start command"]);
   });
 
   it("leaves non-standalone builds reporting after prerendering", async () => {

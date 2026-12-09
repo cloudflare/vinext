@@ -63,6 +63,8 @@ type LazyLoadableIntercept = {
   __loadInterceptUnauthorizeds?: LazyModuleLoaderArray | null;
   interceptErrors?: readonly unknown[] | null;
   __loadInterceptErrors?: LazyModuleLoaderArray | null;
+  interceptLayoutSlotModules?: readonly unknown[] | null;
+  __loadInterceptLayoutSlotModules?: LazyModuleLoaderArray | null;
   __loadState?: {
     page?: unknown;
     pageLoading?: Promise<unknown> | null;
@@ -79,6 +81,7 @@ type LazyLoadableSlot = {
   default?: unknown;
   layout?: unknown;
   configLayouts?: readonly unknown[];
+  configLayoutSlotModules?: readonly unknown[] | null;
   loading?: unknown;
   loadings?: readonly unknown[];
   error?: unknown;
@@ -92,6 +95,7 @@ type LazyLoadableSlot = {
   __loadDefault?: LazyModuleThunk | null;
   __loadLayout?: LazyModuleThunk | null;
   __loadConfigLayouts?: LazyModuleLoaderArray | null;
+  __loadConfigLayoutSlotModules?: LazyModuleLoaderArray | null;
   __loadLoading?: LazyModuleThunk | null;
   __loadLoadings?: LazyModuleLoaderArray | null;
   __loadError?: LazyModuleThunk | null;
@@ -279,6 +283,11 @@ export function loadAppInterceptLayouts(
   pushArrayLoads(loads, intercept.interceptForbiddens, intercept.__loadInterceptForbiddens);
   pushArrayLoads(loads, intercept.interceptUnauthorizeds, intercept.__loadInterceptUnauthorizeds);
   pushArrayLoads(loads, intercept.interceptErrors, intercept.__loadInterceptErrors);
+  pushArrayLoads(
+    loads,
+    intercept.interceptLayoutSlotModules,
+    intercept.__loadInterceptLayoutSlotModules,
+  );
   if (loads.length === 0) return Promise.resolve(intercept.interceptLayouts ?? []);
 
   const loading = shareIsolatePromise(
@@ -329,6 +338,7 @@ export function ensureAppRouteModulesLoaded<TRoute extends LazyLoadableRoute>(
     pushFieldLoad(loads, slot as Record<string, unknown>, "default", slot.__loadDefault);
     pushFieldLoad(loads, slot as Record<string, unknown>, "layout", slot.__loadLayout);
     pushArrayLoads(loads, slot.configLayouts, slot.__loadConfigLayouts);
+    pushArrayLoads(loads, slot.configLayoutSlotModules, slot.__loadConfigLayoutSlotModules);
     pushFieldLoad(loads, slot as Record<string, unknown>, "loading", slot.__loadLoading);
     pushArrayLoads(loads, slot.loadings, slot.__loadLoadings);
     pushFieldLoad(loads, slot as Record<string, unknown>, "error", slot.__loadError);

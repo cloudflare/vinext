@@ -1,4 +1,4 @@
-import { AppElementsWire, isSameOriginRefreshPathname } from "./app-elements.js";
+import { AppElementsWire, isSameOriginRefreshPath } from "./app-elements.js";
 import type { TraverseDirection } from "./navigation-planner.js";
 import { isNonNegativeSafeInteger } from "../utils/number.js";
 import { isBfcacheSegmentId } from "./app-bfcache-identity.js";
@@ -11,6 +11,19 @@ const VINEXT_EXTERNAL_HISTORY_STATE_KEY = "__vinext_externalHistoryState";
 const VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY = "__vinext_treeSnapshotId";
 const VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY = "__vinext_treeSnapshotClaimed";
 const VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY = "__vinext_activeRoutePaths";
+
+// Every key the router writes, so not the scroll position it also saves on
+// entries it doesn't own.
+const VINEXT_ROUTER_HISTORY_STATE_KEYS = [
+  VINEXT_PREVIOUS_NEXT_URL_HISTORY_STATE_KEY,
+  VINEXT_HISTORY_INDEX_HISTORY_STATE_KEY,
+  VINEXT_BFCACHE_IDS_HISTORY_STATE_KEY,
+  VINEXT_BFCACHE_VERSION_HISTORY_STATE_KEY,
+  VINEXT_EXTERNAL_HISTORY_STATE_KEY,
+  VINEXT_TREE_SNAPSHOT_ID_HISTORY_STATE_KEY,
+  VINEXT_TREE_SNAPSHOT_CLAIMED_HISTORY_STATE_KEY,
+  VINEXT_ACTIVE_ROUTE_PATHS_HISTORY_STATE_KEY,
+];
 
 type HistoryStateRecord = {
   [key: string]: unknown;
@@ -321,6 +334,16 @@ export function isAppOwnedHistoryState(state: unknown): boolean {
   return !isExternalHistoryState(state) && readHistoryStateTraversalIndex(state) !== null;
 }
 
+/**
+ * Whether the router wrote this history entry, or copied its state into it,
+ * as Next.js marks with `__NA`. A native fragment navigation's entry has no
+ * router state, even once vinext saves its scroll position on it.
+ */
+export function hasRouterHistoryState(state: unknown): boolean {
+  const record = readHistoryStateRecord(state);
+  return record !== null && VINEXT_ROUTER_HISTORY_STATE_KEYS.some((key) => key in record);
+}
+
 export function createAppOwnedHistoryState(state: unknown): unknown {
   const nextState = cloneHistoryState(state);
   delete nextState[VINEXT_EXTERNAL_HISTORY_STATE_KEY];
@@ -377,23 +400,26 @@ export function readHistoryStateActiveRoutePaths(state: unknown): readonly strin
   if (!Array.isArray(value)) return null;
   const paths: string[] = [];
   for (const entry of value) {
-    if (!isSameOriginRefreshPathname(entry)) return null;
+    if (!isSameOriginRefreshPath(entry)) return null;
     paths.push(entry);
   }
   return paths.length > 0 ? [...new Set(paths)] : null;
 }
 
 /**
- * The pathnames, without basePath, at which a refresh or traversal refetches
- * the active slots: the URL of the navigation that rendered each slot, which
- * the client records on its binding. The slots the current page rendered carry
- * its own URL, which the refresh request already covers. A binding without
- * one falls back to its route path.
+ * The URLs, pathname and query without basePath, at which a refresh or
+ * traversal refetches the active slots: the URL of the navigation that
+ * rendered each slot, which the client records on its binding. The slots the
+ * current page rendered carry its own URL, which the refresh request already
+ * covers. A binding without one falls back to its route path.
+ * The query is the one recorded with it, as Next.js's reused segments keep
+ * their canonical URL.
  */
 export function resolveActiveRoutePaths(
   slotBindings: readonly {
     activeRouteId?: string | null;
     refreshPathname?: string;
+    refreshSearch?: string;
     state: string;
   }[],
 ): string[] {
@@ -402,7 +428,11 @@ export function resolveActiveRoutePaths(
     if (binding.state !== "active" || binding.activeRouteId == null) continue;
     const route = AppElementsWire.parseElementKey(binding.activeRouteId);
     if (route?.kind === "route" && route.interceptionContext === null) {
-      paths.add(binding.refreshPathname ?? route.path);
+      paths.add(
+        binding.refreshPathname !== undefined
+          ? binding.refreshPathname + (binding.refreshSearch ?? "")
+          : route.path,
+      );
     }
   }
   return [...paths];

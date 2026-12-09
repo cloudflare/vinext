@@ -594,9 +594,20 @@ async function loadServerSourceMapForLocalPath(
   // file access rules. Vite 8.4 resolves `server.fs` per environment; earlier
   // versions expose the top-level `server.fs` through this config too.
   const clientConfig = server.environments.client.config;
-  for (const environmentName of ["rsc", "ssr"]) {
-    const environment = server.environments[environmentName];
-    if (!environment) continue;
+  const environments = ["rsc", "ssr"].flatMap((name) => server.environments[name] ?? []);
+  // Try environments that already transformed the file first. rsc/ssr
+  // pre-transform static imports in dev (vinext:server-pretransform-defaults),
+  // so transforming a file in an environment it never ran in also transforms
+  // its imports there, which can log spurious "Pre-transform error"s (e.g.
+  // `client-only` imported by an SSR-only module, transformed in RSC). A
+  // module graph entry alone is not enough: Vite adds one as soon as an import
+  // resolves, before transforming it.
+  const file = toSlash(localPath);
+  const loaded = environments.filter((environment) => {
+    const modules = environment.moduleGraph.getModulesByFile(file);
+    return modules !== undefined && [...modules].some((mod) => mod.transformResult);
+  });
+  for (const environment of new Set([...loaded, ...environments])) {
     try {
       // Server environments transform with Vite's server.fs checks skipped, so
       // apply them here to the resolved file (after symlinks and extension

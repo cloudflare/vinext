@@ -297,6 +297,44 @@ describe("createVinextApp", () => {
     expect(calls.some((command) => command.includes("typegen"))).toBe(false);
   });
 
+  // Issue #3198: a pnpm install stopped by blocked build scripts must not be
+  // reported as a successful scaffold.
+  it("does not report success when pnpm blocks dependency build scripts", async () => {
+    const appPath = path.join(tmpDir, "blocked-builds-app");
+    const output: string[] = [];
+    const logSpy = vi
+      .spyOn(console, "log")
+      .mockImplementation((...args) => output.push(args.join(" ")));
+
+    try {
+      await createVinextApp({
+        appPath,
+        packageManager: "pnpm",
+        install: true,
+        git: false,
+        initOptions: cloudflareInitOptions,
+        _exec: (cmd) => {
+          if (!cmd.includes(" -D ")) return;
+          throw Object.assign(new Error("Command failed with exit code 1"), {
+            output:
+              "ERR_PNPM_IGNORED_BUILDS  Ignored build scripts: esbuild, workerd\n" +
+              'Run "pnpm approve-builds" to pick which dependencies should be allowed to run scripts.',
+          });
+        },
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    const text = output.join("\n");
+    expect(text).not.toContain("Success!");
+    expect(text).toContain(
+      `Created blocked-builds-app at ${appPath}, but dependency installation is incomplete.`,
+    );
+    // The blocked dev add is still declared, so `pnpm install` can finish it.
+    expect(readPkg(appPath).devDependencies).toHaveProperty("@vitejs/plugin-react");
+  });
+
   it("type-checks a Next-less generated app before vinext first runs", async () => {
     const appPath = path.join(tmpDir, "typecheck-app");
 
@@ -610,5 +648,23 @@ describe("create-vinext-app CLI", () => {
       ),
     ).rejects.toThrow("--legacy-wrangler-cloudflare-init requires --platform=cloudflare");
     expect(fs.existsSync(appPath)).toBe(false);
+  });
+});
+
+// https://github.com/cloudflare/vinext/issues/3322: Corepack rejects a bare
+// `"packageManager": "pnpm"`, which Windows produced because `pnpm --version`
+// only resolves through a shell there.
+describe("getPackageManagerVersion", () => {
+  it("reads the version from the running package manager's user agent", async () => {
+    const { getPackageManagerVersion } = await import("../packages/create-vinext-app/src/index.js");
+    expect(
+      getPackageManagerVersion("pnpm", "pnpm/11.1.1 npm/? node/v22.21.1 win32 x64", "win32"),
+    ).toBe("11.1.1");
+  });
+
+  it("ignores another package manager's user agent", async () => {
+    const { getPackageManagerVersion } = await import("../packages/create-vinext-app/src/index.js");
+    const version = getPackageManagerVersion("pnpm", "npm/10.9.0 node/v22.21.1 linux x64");
+    expect(version === null || /^\d+\.\d+\.\d+/.test(version)).toBe(true);
   });
 });

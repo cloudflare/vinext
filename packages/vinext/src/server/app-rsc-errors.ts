@@ -3,6 +3,7 @@ import { isNavigationSignalError } from "../utils/navigation-signal.js";
 import { isAppRenderAbortError } from "./app-render-abort-error.js";
 import { getProperError } from "./proper-error.js";
 import { logRequestError } from "./request-error-log.js";
+import { wasUseCacheErrorLogged } from "vinext/shims/internal/use-cache-logged-errors";
 import { rewriteClientHookError } from "vinext/shims/client-hook-error";
 
 type DigestError = Error & { digest?: string };
@@ -133,7 +134,8 @@ export function createRscOnErrorHandler(
   const loggedErrors = options.loggedErrors ?? new WeakSet<object>();
   const wasLogged = (error: unknown): boolean => {
     if ((typeof error !== "object" && typeof error !== "function") || error === null) return false;
-    if (loggedErrors.has(error)) return true;
+    // A production "use cache" function already logged what it threw.
+    if (loggedErrors.has(error) || wasUseCacheErrorLogged(error)) return true;
     loggedErrors.add(error);
     return false;
   };

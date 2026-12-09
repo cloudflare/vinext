@@ -4,6 +4,12 @@ import type { InlineConfig } from "vite";
 import { findViteConfigPath } from "./project.js";
 
 type Command = "dev" | "build";
+/**
+ * The Vite CLI commands vinext tells apart. `preview` serves a build, so it
+ * gets no dev or build invocation (`getViteCliInvocation` stays undefined for
+ * it); only `getViteCliCommand` reports it.
+ */
+type CliCommand = Command | "preview";
 type Invocation = {
   command: Command;
   mode: string;
@@ -130,7 +136,7 @@ function isViteEntry(entry: string): boolean {
   );
 }
 
-function commandArguments(argv: string[]): { command: Command; args: string[] } | undefined {
+function commandArguments(argv: string[]): { command: CliCommand; args: string[] } | undefined {
   const entry = toSlash(argv[1] ?? "");
   let vite = isViteEntry(entry);
   if (!vite && entry && path.basename(entry) !== "vp") {
@@ -158,19 +164,30 @@ function commandArguments(argv: string[]): { command: Command; args: string[] } 
       return { command: "build", args: args.slice(0, i).concat(args.slice(i + 1)) };
     if (arg === "dev" || arg === "serve")
       return { command: "dev", args: args.slice(0, i).concat(args.slice(i + 1)) };
-    return vite && arg !== "preview" && arg !== "optimize" ? { command: "dev", args } : undefined;
+    if (arg === "preview")
+      return { command: "preview", args: args.slice(0, i).concat(args.slice(i + 1)) };
+    return vite && arg !== "optimize" ? { command: "dev", args } : undefined;
   }
   return vite ? { command: "dev", args } : undefined;
 }
 
+/**
+ * The Vite CLI command this process runs (`dev`, `build` or `preview`), or
+ * undefined when it is not the Vite CLI or runs another command.
+ */
+export function getViteCliCommand(argv: string[] = process.argv): CliCommand | undefined {
+  return commandArguments(argv)?.command;
+}
+
 export function getViteCliInvocation(argv: string[] = process.argv): Invocation | undefined {
   const invocation = commandArguments(argv);
-  if (!invocation) return undefined;
-  const { root, mode, config } = parse(invocation.args, invocation.command);
+  if (!invocation || invocation.command === "preview") return undefined;
+  const command = invocation.command;
+  const { root, mode, config } = parse(invocation.args, command);
   const cwd = toSlash(process.cwd());
   return {
-    command: invocation.command,
-    mode: mode || (invocation.command === "build" ? "production" : "development"),
+    command,
+    mode: mode || (command === "build" ? "production" : "development"),
     root: path.resolve(cwd, root ?? "."),
     ...(root ? { rootArg: root } : {}),
     ...(config ? { configFile: path.resolve(cwd, config) } : {}),

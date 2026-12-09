@@ -65,7 +65,6 @@ export function createPagesDevHydrationScript(options: PagesDevHydrationOptions)
     : "";
   const createElement = options.appModuleSource
     ? `
-  const appModule = await import(${safeJsonStringify(options.appModuleSource)});
   const AppComponent = appModule.default;
   window.__VINEXT_APP__ = AppComponent;
   const appRouter = ${options.forceRouterReady ? "{ ...Router, isReady: true }" : "Router"};
@@ -86,8 +85,13 @@ import ${safeJsonStringify(canonicalLocationPath)};
 import "vinext/instrumentation-client";
 import React from "react";
 import { hydrateRoot } from "react-dom/client";
-import Router, { wrapWithRouterContext, _initializePagesRouterReadyFromNextData, _registerPagesRouteAnnouncer } from "next/router";
+import Router from "next/router";
 import { PagesRouteAnnouncer } from "vinext/route-announcer";
+
+// next/router exports only Next.js's names; the hooks ride on its default
+// (PAGES_CLIENT_ENTRY_HOOKS in shims/router.ts).
+const { wrapWithRouterContext, _initializePagesRouterReadyFromNextData, _registerPagesRouteAnnouncer } =
+  Router[Symbol.for("vinext.pagesClientEntryHooks")];
 
 _registerPagesRouteAnnouncer(PagesRouteAnnouncer);
 
@@ -127,10 +131,16 @@ async function hydrate() {
     };
   }
 
+  // _app loads before the page, as Next.js's hydrate() awaits the /_app
+  // entrypoint before the page's (client/index.tsx:836-891): each module's
+  // CSS is inserted when it evaluates, so the order decides CSS precedence.
+  ${options.appModuleSource ? `const appModule = await import(${safeJsonStringify(options.appModuleSource)});` : ""}
   const pageModule = await import(${safeJsonStringify(options.pageModuleSource)});
   const PageComponent = pageModule.default;
   let element;
   ${createElement}
+  // Load the next/dynamic modules the server rendered before hydrating.
+  await window.__NEXT_PRELOADREADY?.(nextData.dynamicIds);
   let resolveHydrationCommit;
   const hydrationCommitted = new Promise((resolve) => { resolveHydrationCommit = resolve; });
   element = wrapWithRouterContext(element, resolveHydrationCommit);

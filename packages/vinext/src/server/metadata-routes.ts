@@ -468,6 +468,8 @@ export type MetadataFileRoute = {
   routePrefix: string;
   /** Raw app tree segments where this metadata file is colocated. */
   routeSegments?: string[];
+  /** Set when the file's directory is an `@children` folder that holds a `page`. */
+  childrenFolderHasPage?: boolean;
   /** Pattern parts for matching dynamic metadata routes at request time. */
   patternParts?: string[];
   /** URL path this file is served at */
@@ -551,7 +553,7 @@ export function matchMetadataRoutePattern(
   return matchRoutePattern(urlParts, patternParts);
 }
 
-function metadataRouteSuffix(parentSegments: string[], metaType: string): string {
+export function metadataRouteSuffix(parentSegments: string[], metaType: string): string {
   if (metaType === "sitemap") {
     // Sitemap is exempt per Next.js (robots/manifest are root-only, so
     // invisible parents never apply — but we keep the exemption list
@@ -816,6 +818,16 @@ export function scanMetadataFiles(
     if (!fs.existsSync(dir)) return;
 
     const entries = fs.readdirSync(dir, { withFileTypes: true });
+    // An `@children` folder is on the branch of a route ending at its parent
+    // only when it holds that route's page: next-app-loader fills `children`
+    // from the parent's own page otherwise, and skips the `@children` folder.
+    // Two pages for one URL are rejected, so the folder's page is the route's.
+    const childrenFolderHasPage =
+      parentSegments[parentSegments.length - 1] === "@children" &&
+      entries.some(
+        (entry) =>
+          entry.isFile() && extensions.some((extension) => entry.name === `page.${extension}`),
+      );
     for (const entry of entries) {
       if (entry.isDirectory()) {
         const dirName = entry.name;
@@ -868,6 +880,7 @@ export function scanMetadataFiles(
           filePath: path.join(dir, fileName),
           routePrefix: urlPrefix,
           routeSegments: parentSegments,
+          ...(childrenFolderHasPage ? { childrenFolderHasPage } : {}),
           servedUrl,
           contentType:
             isStatic && metaType === "manifest"

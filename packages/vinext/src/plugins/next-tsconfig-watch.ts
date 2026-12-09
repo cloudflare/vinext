@@ -12,12 +12,27 @@ type NextTsconfigWatchPluginOptions = {
    * against baseUrl) and report whether they changed.
    */
   pathAliasesChanged: () => boolean;
+  /**
+   * Rewrite the tsconfig vinext passes as Vite's `tsconfig` for the config
+   * selected now (the generated `.vinext/tsconfig.json`, see
+   * syncViteTsconfig), and report whether what it decides for resolution or
+   * class fields changed. Absent when vinext does not manage Vite's
+   * `tsconfig` (Vite before 8.3, or a user-set one).
+   */
+  syncViteTsconfig?: (next: NextTsconfig | null) => boolean;
 };
 
 /**
  * Restart the dev server when the config Next.js reads compiler options from
  * changes in a way vinext only reads at startup: which file is selected (and
- * so passed as Vite's `tsconfig`), its `baseUrl`, or its `paths` aliases.
+ * so passed as Vite's `tsconfig`), its `baseUrl`, its `paths` aliases, or the
+ * compiler options Next.js's SWC transform reads (styled-jsx, emotion), and
+ * those Rolldown's transform reads (`target`, `jsx*`, decorators, ...; see
+ * TRANSFORM_COMPILER_OPTIONS), in any file of the chain whatever its name. Those
+ * include `useDefineForClassFields`, which decides whether vinext passes the
+ * generated `.vinext/tsconfig.json` (see syncViteTsconfig). Any change in
+ * the chain regenerates that wrapper in place; a restart follows only when
+ * the change affects resolution or class fields.
  * Vite itself only reloads for files named `tsconfig.json`.
  */
 export function createNextTsconfigWatchPlugin(options: NextTsconfigWatchPluginOptions): Plugin {
@@ -40,10 +55,18 @@ export function createNextTsconfigWatchPlugin(options: NextTsconfigWatchPluginOp
         for (const watchFile of added) watched.add(watchFile);
         if (added.length > 0) server.watcher.add(added);
         const aliasesChanged = options.pathAliasesChanged();
+        // Every change in the chain rewrites the wrapper, so it never lags
+        // behind the files it mirrors; only a change in what it decides for
+        // resolution or class fields needs the restart below.
+        const viteTsconfigChanged = options.syncViteTsconfig?.(next) ?? false;
         if (
           !aliasesChanged &&
+          !viteTsconfigChanged &&
           loaded?.configPath === next?.configPath &&
-          loaded?.baseUrl === next?.baseUrl
+          loaded?.baseUrl === next?.baseUrl &&
+          JSON.stringify(loaded?.swcCompilerOptions) === JSON.stringify(next?.swcCompilerOptions) &&
+          JSON.stringify(loaded?.transformCompilerOptions) ===
+            JSON.stringify(next?.transformCompilerOptions)
         ) {
           return;
         }

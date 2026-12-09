@@ -27,6 +27,7 @@ import {
   VINEXT_STALE_TIME_PENDING_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { setPrerenderedAppRoutePatterns } from "../packages/vinext/src/server/pregenerated-concrete-paths.js";
 import { finalizeAppPageCacheabilityEvaluationResponse } from "../packages/vinext/src/server/app-page-cache-finalizer.js";
 import type { AppPageRenderObservationState } from "../packages/vinext/src/server/app-page-render-observation.js";
 import { applyCdnResponseHeaders } from "../packages/vinext/src/server/cache-control.js";
@@ -371,6 +372,95 @@ describe("single-request cacheability admission", () => {
     await expect(response.text()).resolves.toBe(`<head>${authored}${authoredMarkedBlock}</head>`);
   });
 
+  // Next.js sends an App page it stores as the string it stored, with that
+  // string's ETag, and answers a request it matches with a 304
+  // (server/response-cache/utils.ts, server/send-payload.ts).
+  it("sends admitted App Page HTML with the stored string's ETag and a 304 when it matches", async () => {
+    const { generateETag } = await import("../packages/vinext/src/server/http-conditional.js");
+    const marker = "2d533650-6016-42c8-baf4-3f7e4e65e65c";
+    const injected = markClientTraceMetadataBlock(
+      renderClientTraceMetadataTags([{ key: "baggage", value: "tenant=alice" }]),
+      marker,
+    );
+    const admit = async (headers: Record<string, string>) => {
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        new Request("https://example.com/page", { headers: { Accept: "text/html", ...headers } }),
+        null,
+        "build-a",
+        true,
+      );
+      const state = cacheabilityState(context);
+      state.route = { kind: "app-page", pattern: "/page" };
+      state.outcome = { cacheable: true, searchParamsUnread: true, cacheControl: "s-maxage=60" };
+      state.clientTraceMetadataMarker = marker;
+      return finalizeWorkerCacheabilityResponse(
+        new Response(`<head>${injected}</head>`, {
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+        context,
+      );
+    };
+    const etag = generateETag("<head></head>");
+
+    const sent = await admit({});
+    expect(sent.status).toBe(200);
+    expect(sent.headers.get("ETag")).toBe(etag);
+    await expect(sent.text()).resolves.toBe("<head></head>");
+
+    const notModified = await admit({ "If-None-Match": etag });
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("ETag")).toBe(etag);
+    expect(notModified.headers.get("Cache-Control")).toBe("s-maxage=60");
+    expect(notModified.headers.has("Content-Type")).toBe(false);
+    await expect(notModified.text()).resolves.toBe("");
+  });
+
+  // Next.js answers a prerender whose render reported an error with a 500 it
+  // never stores: a document keeps the error boundary output it rendered, a
+  // Flight response is empty (build/templates/app-page-runtime.ts, `'error' in
+  // cacheEntry`). The adapter is told, so it sends that 500 too.
+  it.each([
+    ["document", { Accept: "text/html" }, "<html>error.tsx</html>"],
+    ["RSC payload", { Accept: "text/x-component", RSC: "1" }, ""],
+  ])(
+    "answers an App page %s whose render reported an error with an uncached 500",
+    async (_name, headers, body) => {
+      const told: string[] = [];
+      setCdnCacheAdapter(
+        Object.assign(new DefaultCdnCacheAdapter(), {
+          captureFailedRender: () => told.push("failed"),
+        }),
+      );
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        new Request("https://example.com/page", { headers }),
+        null,
+        "build-a",
+        true,
+      );
+      const state = cacheabilityState(context);
+      state.route = { kind: "app-page", pattern: "/page" };
+      state.outcome = { cacheable: false, reason: "render reported an error", renderError: true };
+
+      const response = await finalizeWorkerCacheabilityResponse(
+        new Response("<html>error.tsx</html>", {
+          headers: { "Cache-Control": "s-maxage=60", "X-Vinext-Cache": "MISS" },
+        }),
+        context,
+      );
+
+      expect(told).toEqual(["failed"]);
+      expect(response.status).toBe(500);
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response.headers.has("X-Vinext-Cache")).toBe(false);
+      expect(response.headers.has("ETag")).toBe(false);
+      await expect(response.text()).resolves.toBe(body);
+    },
+  );
+
   it("does not scan admitted HTML without an exact framework trace marker", async () => {
     const context = createWorkerCacheabilityAdmissionContext(
       { waitUntil() {} },
@@ -394,7 +484,11 @@ describe("single-request cacheability admission", () => {
       context,
     );
 
-    expect(response.headers.get("Content-Length")).toBe("999");
+    // The admitted document is sent as the string it's stored as, with its
+    // ETag, as Next.js's sendPayload sends a cache entry with that string's
+    // own length (send-payload.ts:64-79), so the render's framing header
+    // doesn't carry over; the runtime frames the string.
+    expect(response.headers.get("Content-Length")).toBeNull();
     await expect(response.text()).resolves.toBe(`<head>${authoredMarkedBlock}</head>`);
   });
 
@@ -1382,6 +1476,36 @@ describe("single-request cacheability admission", () => {
     await expect(response.text()).resolves.toContain("changed from static to dynamic");
   });
 
+  // Next.js fails on the render's `cacheControl.revalidate === 0`
+  // (build/templates/app-page-runtime.ts in 16.4.6), which a zero cacheLife
+  // gives with no dynamic API used.
+  it("rejects a static App page whose render's revalidate reached 0", async () => {
+    const { raw } = staticManifestRoute();
+    const context = createWorkerCacheabilityAdmissionContext(
+      { waitUntil() {} },
+      request,
+      raw,
+      "build-a",
+    );
+    cacheabilityState(context).route = { kind: "app-page", pattern: "/page" };
+    const rendered = runWithExecutionContext(context, () =>
+      finalizeAppPageCacheabilityEvaluationResponse(new Response("static"), {
+        consumeDynamicUsage: () => false,
+        consumeRenderObservationState: () => ({ dynamicFetches: [], requestApis: [] }),
+        getPageTags: () => ["/page"],
+        getRequestCacheLife: () => ({ revalidate: 0 }),
+        isStaticEligible: true,
+        revalidateSeconds: 60,
+      }),
+    );
+
+    const response = await finalizeWorkerCacheabilityResponse(await rendered, context);
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+    await expect(response.text()).resolves.toContain("changed from static to dynamic");
+  });
+
   it.each<{ name: string; observation?: AppPageRenderObservationState; admitted: boolean }>([
     {
       name: "left searchParams unread",
@@ -1917,6 +2041,46 @@ describe("single-request cacheability admission", () => {
     expect(rscResponse.headers.get("Cache-Control")).toBe("s-maxage=60");
   });
 
+  // Next.js buffers and stores a page only when its prerender manifest lists
+  // the route (`isSSG`). On a Worker with both manifests, the prerender list
+  // decides: a `runtime-check` path of a route it leaves out streams
+  // unadmitted. Without the list, the cacheability manifest still admits it.
+  it("lets the prerender list decide admission on a Worker with both manifests", async () => {
+    const route: CacheabilityManifestRoute = {
+      kind: "app-page",
+      pattern: "/posts/:slug",
+      state: "runtime-check",
+    };
+    const key = cacheabilityManifestRouteKey(route.kind, route.pattern);
+    const raw = JSON.stringify({ buildId: "build-a", routes: { [key]: route }, version: 1 });
+    const admit = async () => {
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        new Request("https://example.com/posts/hello", { headers: { Accept: "text/html" } }),
+        raw,
+        "build-a",
+      );
+      const state = cacheabilityState(context);
+      state.route = { kind: "app-page", pattern: route.pattern };
+      state.outcome = { cacheable: true, searchParamsUnread: true, cacheControl: "s-maxage=60" };
+      const response = await finalizeWorkerCacheabilityResponse(new Response("rendered"), context);
+      await expect(response.text()).resolves.toBe("rendered");
+      return response.headers.get("Cache-Control");
+    };
+
+    try {
+      expect(await admit()).toBe("s-maxage=60");
+
+      setPrerenderedAppRoutePatterns(["/about"]);
+      expect(await admit()).not.toBe("s-maxage=60");
+
+      setPrerenderedAppRoutePatterns(["/posts/:slug"]);
+      expect(await admit()).toBe("s-maxage=60");
+    } finally {
+      setPrerenderedAppRoutePatterns(null);
+    }
+  });
+
   it("renders a concrete dynamic path normally beside an exact static path", async () => {
     const route: CacheabilityManifestRoute = {
       kind: "app-page",
@@ -2122,6 +2286,50 @@ describe("single-request cacheability admission", () => {
       await expect(response.text()).resolves.toBe("late private response");
     },
   );
+
+  // Adapted from cloudflare/vinext#3097 (@james-elicx). Next.js makes `io()`
+  // dynamic under Cache Components and a no-op under legacy prerendering.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/request/io.ts
+  it("demotes post-certification io only with Cache Components enabled", async () => {
+    const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { setRouteCacheabilityCacheComponents } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { raw } = staticManifestRoute();
+
+    const render = async (cacheComponents: boolean) => {
+      const context = createWorkerCacheabilityAdmissionContext(
+        { waitUntil() {} },
+        request,
+        raw,
+        "build-a",
+      );
+      const state = cacheabilityState(context);
+      state.route = { kind: "app-page", pattern: "/page" };
+      state.frameworkResponseCachePolicy = new Headers({ "cache-control": "no-store" });
+      state.outcome = {
+        cacheable: true,
+        searchParamsUnread: true,
+        cacheControl: "s-maxage=60, stale-while-revalidate=540",
+      };
+
+      await runWithExecutionContext(context, async () => {
+        setRouteCacheabilityCacheComponents(cacheComponents);
+        await io();
+      });
+      return finalizeWorkerCacheabilityResponse(
+        new Response("conditional", { headers: { "Cache-Control": "no-store" } }),
+        context,
+      );
+    };
+
+    const cacheComponentsResponse = await render(true);
+    expect(cacheComponentsResponse.headers.get("Cache-Control")).toContain("no-store");
+    await expect(cacheComponentsResponse.text()).resolves.toBe("conditional");
+
+    const legacyResponse = await render(false);
+    expect(legacyResponse.headers.get("Cache-Control")).toContain("s-maxage=60");
+    await expect(legacyResponse.text()).resolves.toBe("conditional");
+  });
 
   it("does not add admission overhead for adapters that persist completed artifacts", () => {
     const base = { waitUntil() {} };

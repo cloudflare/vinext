@@ -37,11 +37,13 @@ import { after } from "../packages/vinext/src/shims/server.js";
 import { Main, NextScript } from "../packages/vinext/src/shims/document.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "../packages/vinext/src/server/headers.js";
+import { PRERENDER_BINDINGS_UNAVAILABLE_KEY } from "../packages/vinext/src/server/prerender-bindings-unavailable.js";
 import { pagesPathCacheTag } from "../packages/vinext/src/server/pages-cache-tag.js";
-import { generatePagesETag } from "../packages/vinext/src/server/pages-page-response.js";
+import { generateETag } from "../packages/vinext/src/server/http-conditional.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import {
   CACHEABILITY_REQUEST_STATE,
@@ -435,6 +437,30 @@ describe("createPagesPageHandler — route miss", () => {
     expect(direct.status).toBe(404);
     expect(direct.headers.get("cache-control")).toBeNull();
   });
+
+  // Like `next build` prerendering `/404`, a route that answers any path
+  // doesn't render instead of the 404 page.
+  it.each(["/404", "/_error"])(
+    "renders %s for notFoundPage without matching the URL",
+    async (pattern) => {
+      const notFoundRoute = makeRoute(pattern);
+      const dynamicRoute = makeRoute("/:name");
+      const matchRoute = vi.fn(() => ({ route: dynamicRoute, params: { name: "404" } }));
+      const handler = createPagesPageHandler(
+        makeOpts({
+          pageRoutes: pattern === "/404" ? [dynamicRoute, notFoundRoute] : [dynamicRoute],
+          errorPageRoute: pattern === "/_error" ? notFoundRoute : null,
+          matchRoute,
+        }),
+      );
+      const response = await handler(makeRequest("/404"), "/404", null, null, {
+        notFoundPage: true,
+      });
+      expect(response.status).toBe(404);
+      expect(await response.text()).toContain(`"page":"${pattern}"`);
+      expect(matchRoute).not.toHaveBeenCalled();
+    },
+  );
 
   it("replaces the inner /404 CDN policy with the source notFound policy", async () => {
     const edgeAdapter: CdnCacheAdapter = {
@@ -883,6 +909,37 @@ describe("createPagesPageHandler — status pages", () => {
 // _next/data JSON envelope
 // ---------------------------------------------------------------------------
 
+// Next.js's render.tsx awaits Loadable.preloadAll() before getInitialProps
+// and getServerSideProps, so an AppTree render during data fetching sees
+// every dynamic() loaded.
+describe("createPagesPageHandler — next/dynamic preloading", () => {
+  it("preloads dynamic() before data fetching", async () => {
+    const calls: string[] = [];
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/",
+            makePageModule({
+              getServerSideProps: async () => {
+                calls.push("getServerSideProps");
+                return { props: {} };
+              },
+            }),
+          ),
+        ],
+        flushPreloads: async () => {
+          calls.push("flushPreloads");
+        },
+      }),
+    );
+    const res = await handler(makeRequest("/"), "/", null, null, null);
+    await res.text();
+    expect(calls[0]).toBe("flushPreloads");
+    expect(calls).toContain("getServerSideProps");
+  });
+});
+
 describe("createPagesPageHandler — _next/data", () => {
   it("detects /_next/data URL and returns JSON envelope", async () => {
     const routes = [makeRoute("/about")];
@@ -959,6 +1016,33 @@ describe("createPagesPageHandler — _next/data", () => {
     );
 
     expect(response.headers.getSetCookie()).toEqual(stagedHeaders.getSetCookie());
+  });
+
+  it("keeps the getServerSideProps status and every Set-Cookie on Pages data responses (#2779)", async () => {
+    const route = makeRoute(
+      "/about",
+      makePageModule({
+        getServerSideProps: async ({
+          res,
+        }: {
+          res: { statusCode: number; setHeader(name: string, value: string[]): void };
+        }) => {
+          res.statusCode = 401;
+          res.setHeader("Set-Cookie", ["a=1; Path=/", "b=2; Path=/"]);
+          return { props: { denied: true } };
+        },
+      }),
+    );
+    const handler = createPagesPageHandler(makeOpts({ pageRoutes: [route] }));
+    const dataUrl = "/_next/data/test-build-id/about.json";
+
+    const response = await handler(makeRequest(dataUrl), dataUrl, null, null, null);
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(response.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+    const body = (await response.json()) as { pageProps: Record<string, unknown> };
+    expect(body.pageProps).toEqual(expect.objectContaining({ denied: true }));
   });
 
   it("returns 404 JSON for _next/data with wrong buildId", async () => {
@@ -1356,7 +1440,7 @@ describe("createPagesPageHandler — preview responses", () => {
       // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/send-payload.ts
       // Bot ETag coverage: test/e2e/streaming-ssr-edge/streaming-ssr-edge.test.ts
       const html = "prebuilt 404";
-      const etag = generatePagesETag(html);
+      const etag = generateETag(html);
       const sourceEtag = '"source-page"';
       const adapter = Object.assign(new DefaultCdnCacheAdapter(), {
         hasPrerenderedPages: true,
@@ -1727,11 +1811,11 @@ describe("createPagesPageHandler — stale ISR regeneration", () => {
     expect(context).toMatchObject({ cacheControl: { revalidate: 1 } });
     if (entry?.kind !== "PAGES") throw new Error("expected a PAGES entry");
     expect(documentRenders).toBe(1);
-    expect(entry.pageData).toEqual({ pageProps: { value: "fresh" } });
+    expect(entry.pageData).toEqual({ pageProps: { value: "fresh" }, __N_SSG: true });
     expect(entry.status).toBe(200);
     expect(entry.html).toContain('<meta name="doc" content="doc-1"/>');
     expect(entry.html).toContain('<div id="__next"><p>fresh</p></div>');
-    expect(entry.html).toContain('"props":{"pageProps":{"value":"fresh"}}');
+    expect(entry.html).toContain('"props":{"pageProps":{"value":"fresh"},"__N_SSG":true}');
     expect(entry.html).not.toContain("stale");
   });
 
@@ -2151,6 +2235,24 @@ describe("createPagesPageHandler — getStaticProps page whose response was sent
     }
   });
 
+  it("marks the sent response of a prerender whose page fails afterwards", async () => {
+    serveEntry("miss");
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await makeHandler("_app", {
+        async getStaticProps() {
+          throw new Error("getStaticProps failed");
+        },
+      })(makeRequest(), "/", null, null, null);
+      expect(response.status).toBe(302);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each(["_app", "_document"] as const)(
     "stores a stale regeneration when %s sends the response",
     async (sender) => {
@@ -2337,6 +2439,263 @@ describe("createPagesPageHandler — internal error guard", () => {
     // isDataReq=true → no error-page recursion, direct 500
     const res = await handler(makeRequest("/about"), "/about", null, null, { isDataReq: true });
     expect(res.status).toBe(500);
+  });
+});
+
+describe("createPagesPageHandler — prerender render errors", () => {
+  const prerenderResponse = async (
+    module: Record<string, unknown>,
+    overrides: Partial<CreatePagesPageHandlerOptions> = {},
+    pathname = "/about",
+  ) => {
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [makeRoute("/about", module)],
+        matchRoute: (url, r) => {
+          const route = r.find((rt) => rt.pattern === url.split("?")[0]);
+          return route ? { route, params: {} } : null;
+        },
+        ...overrides,
+      }),
+    );
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      return await handler(makeRequest(pathname), pathname, null, null, null);
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  };
+
+  it("drops a render error marker that `_document` sets on a prerendered page", async () => {
+    const response = await prerenderResponse(
+      makePageModule({ getStaticProps: async () => ({ props: {} }) }),
+      {
+        DocumentComponent: Object.assign(
+          () =>
+            React.createElement(
+              "html",
+              null,
+              React.createElement("body", null, React.createElement(Main)),
+            ),
+          {
+            async getInitialProps(ctx: {
+              res: { setHeader(name: string, value: string): void };
+              defaultGetInitialProps: (ctx: unknown) => Promise<Record<string, unknown>>;
+            }) {
+              ctx.res.setHeader("x-vinext-prerender-render-error", "1");
+              return ctx.defaultGetInitialProps(ctx);
+            },
+          },
+        ) as unknown as CreatePagesPageHandlerOptions["DocumentComponent"],
+      },
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+  });
+
+  it("marks a page that throws while prerendering", async () => {
+    const module = makePageModule({
+      getStaticProps: async () => {
+        throw new Error("getStaticProps failed");
+      },
+    });
+    const response = await prerenderResponse(module);
+    expect(response.status).toBe(500);
+    expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+
+    // Next.js prerenders a getStaticProps page under an `_app` with getInitialProps.
+    const withAppInitialProps = await prerenderResponse(module, {
+      AppComponent: Object.assign(() => null, { getInitialProps: async () => ({ pageProps: {} }) }),
+    });
+    expect(withAppInitialProps.status).toBe(500);
+    expect(withAppInitialProps.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+
+    // A runtime render is never marked.
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const runtime = await createPagesPageHandler(
+        makeOpts({ pageRoutes: [makeRoute("/about", module)] }),
+      )(makeRequest("/about"), "/about", null, null, null);
+      expect(runtime.status).toBe(500);
+      expect(runtime.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("doesn't mark a binding error or a page Next.js doesn't prerender", async () => {
+    const bindingError = new Error("Cloudflare bindings are unavailable");
+    Object.defineProperty(bindingError, Symbol.for(PRERENDER_BINDINGS_UNAVAILABLE_KEY), {
+      value: true,
+    });
+    const binding = await prerenderResponse(
+      makePageModule({
+        getStaticProps: async () => {
+          throw bindingError;
+        },
+      }),
+    );
+    expect(binding.status).toBe(500);
+    expect(binding.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+
+    // Next.js doesn't prerender a getInitialProps page.
+    const initialProps = await prerenderResponse(
+      makePageModule({
+        default: Object.assign(() => null, {
+          async getInitialProps() {
+            throw new Error("getInitialProps failed");
+          },
+        }),
+      }),
+    );
+    expect(initialProps.status).toBe(500);
+    expect(initialProps.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+
+    // Nor an edge runtime page.
+    const edge = await prerenderResponse(
+      makePageModule({
+        config: { runtime: "experimental-edge" },
+        getStaticProps: async () => {
+          throw new Error("getStaticProps failed");
+        },
+      }),
+    );
+    expect(edge.status).toBe(500);
+    expect(edge.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    const topLevelEdge = await prerenderResponse(
+      makePageModule({
+        runtime: "experimental-edge",
+        getStaticProps: async () => {
+          throw new Error("getStaticProps failed");
+        },
+      }),
+    );
+    expect(topLevelEdge.status).toBe(500);
+    expect(topLevelEdge.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+
+    // Nor a getServerSideProps page.
+    const serverSideProps = await prerenderResponse(
+      makePageModule({
+        getServerSideProps: async () => {
+          throw new Error("getServerSideProps failed");
+        },
+      }),
+    );
+    expect(serverSideProps.status).toBe(500);
+    expect(serverSideProps.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+  });
+
+  it("leaves the decision to the page when its error page throws too", async () => {
+    // Next.js doesn't prerender a getInitialProps page.
+    const response = await prerenderResponse(
+      makePageModule({ default: Object.assign(() => null, { getInitialProps: async () => ({}) }) }),
+      {
+        errorPageRoute: makeRoute("/_error", makePageModule()),
+        renderToReadableStream: async () => {
+          throw new Error("render failed");
+        },
+      },
+    );
+    expect(response.status).toBe(500);
+    expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+  });
+
+  it("leaves the decision to the page whose getStaticProps returned notFound", async () => {
+    // Next.js doesn't render the 404 page for it.
+    const page = makePageModule({ getStaticProps: async () => ({ notFound: true }) });
+    const response = await prerenderResponse(page, {
+      pageRoutes: [makeRoute("/about", page), makeRoute("/404", makePageModule())],
+      renderToReadableStream: async () => {
+        throw new Error("render failed");
+      },
+    });
+    expect(response.status).toBe(500);
+    expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+  });
+
+  it("doesn't mark a 404 that Next.js doesn't prerender", async () => {
+    // Without a `pages/404`, `_error` renders it, which runs a custom `_app`
+    // getInitialProps.
+    const notFound = await prerenderResponse(
+      makePageModule(),
+      {
+        AppComponent: Object.assign(() => null, {
+          async getInitialProps() {
+            throw new Error("_app getInitialProps failed");
+          },
+        }),
+        errorPageRoute: makeRoute("/_error", makePageModule()),
+      },
+      "/missing",
+    );
+    expect(notFound.status).toBe(500);
+    expect(notFound.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+  });
+
+  it("marks the 404 page that fails to render for notFoundPage as the not-found page", async () => {
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [makeRoute("/:name"), makeRoute("/404")],
+        matchRoute: () => {
+          throw new Error("notFoundPage never matches the URL");
+        },
+        renderToReadableStream: async () => {
+          throw new Error("render failed");
+        },
+      }),
+    );
+    vi.stubEnv("VINEXT_PRERENDER", "1");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await handler(makeRequest("/404"), "/404", null, null, {
+        notFoundPage: true,
+      });
+      expect(response.status).toBe(500);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(
+        VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+      );
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("marks a 404 rendered by an `_error` without its own getInitialProps", async () => {
+    const renderNotFound = (errorPage: unknown) =>
+      prerenderResponse(
+        makePageModule(),
+        {
+          errorPageRoute: makeRoute("/_error", makePageModule({ default: errorPage })),
+          renderToReadableStream: async () => {
+            throw new Error("render failed");
+          },
+        },
+        "/missing",
+      );
+    const getInitialProps = async () => ({ statusCode: 404 });
+    // `next/error`'s getInitialProps is its `origGetInitialProps`.
+    for (const errorPage of [
+      () => null,
+      Object.assign(() => null, { getInitialProps, origGetInitialProps: getInitialProps }),
+    ]) {
+      const response = await renderNotFound(errorPage);
+      expect(response.status).toBe(500);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(
+        VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
+      );
+    }
+    const custom = await renderNotFound(Object.assign(() => null, { getInitialProps }));
+    expect(custom.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    // Also for a `React.memo()` one, which is an object.
+    const memo = await renderNotFound(
+      Object.assign(
+        React.memo(() => null),
+        { getInitialProps },
+      ),
+    );
+    expect(memo.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
   });
 });
 
@@ -2615,5 +2974,68 @@ describe("createPagesPageHandler — x-nextjs-deployment-id", () => {
         process.env.__VINEXT_DEPLOYMENT_ID = savedId;
       }
     }
+  });
+});
+
+describe("createPagesPageHandler — notFound marker for the App Router", () => {
+  function makeNotFoundHandler(pageModule: Record<string, unknown>) {
+    const pageRoute = makeRoute("/missing", { ...makePageModule(), ...pageModule });
+    return createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [pageRoute, makeRoute("/404")],
+        matchRoute: (url, routes) => {
+          const pathname = url.split("?")[0];
+          const route = routes.find((candidate) => candidate.pattern === pathname);
+          return route ? { route, params: {} } : null;
+        },
+      }),
+    );
+  }
+
+  it("marks a document notFound 404 when the App bridge asks for it", async () => {
+    const handler = makeNotFoundHandler({ getStaticProps: async () => ({ notFound: true }) });
+
+    const response = await handler(makeRequest("/missing"), "/missing", null, null, {
+      markNotFound: true,
+    });
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("x-vinext-pages-not-found")).toBe("1");
+  });
+
+  it("does not mark a notFound 404 when the App bridge did not ask", async () => {
+    const handler = makeNotFoundHandler({ getStaticProps: async () => ({ notFound: true }) });
+
+    const response = await handler(makeRequest("/missing"), "/missing", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("x-vinext-pages-not-found")).toBeNull();
+  });
+
+  it("does not mark a data request's notFound response", async () => {
+    const handler = makeNotFoundHandler({ getStaticProps: async () => ({ notFound: true }) });
+
+    const response = await handler(makeRequest("/missing"), "/missing", null, null, {
+      isDataReq: true,
+      markNotFound: true,
+    });
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("x-vinext-pages-not-found")).toBeNull();
+  });
+
+  it("does not mark a page that renders with its own 404 status", async () => {
+    const handler = makeNotFoundHandler({
+      getServerSideProps: async ({ res }: { res: { statusCode: number } }) => {
+        res.statusCode = 404;
+        return { props: {} };
+      },
+    });
+
+    const response = await handler(makeRequest("/missing"), "/missing", null, null, {
+      markNotFound: true,
+    });
+
+    expect(response.headers.get("x-vinext-pages-not-found")).toBeNull();
   });
 });

@@ -1,6 +1,7 @@
 import { defineConfig, type Project } from "@playwright/test";
 
 const appRouterBrowserSpecificTests = "**/app-router/**/*.browser.spec.ts";
+const sentryFixture = "./tests/e2e/sentry-nextjs-16-static/fixture";
 const appRouterServer = {
   command: "npx vp dev --port 4174",
   cwd: "./tests/fixtures/app-basic",
@@ -26,12 +27,18 @@ const appRouterBfcacheServer = {
 // and runs only its own spec file. Preview binds IPv4 because the domain specs
 // map their hostnames to 127.0.0.1.
 function cloudflareNextIntlProject(useCase: string, port: number) {
+  // Vite previews share a project lock and a single Wrangler deployment file.
+  // Serve each build from its own Worker config and keep its local state separate.
+  const outputRoot = useCase === "main" ? "dist" : `.vinext/${useCase}`;
   return {
     testDir: "./tests/e2e",
     testMatch: [`**/cloudflare-next-intl/${useCase}.spec.ts`],
     use: { baseURL: `http://localhost:${port}` },
     server: {
-      command: `npx vp build && npx vp preview --host 127.0.0.1 --port ${port}`,
+      command: [
+        "npx vp build",
+        `npx wrangler dev --config ${outputRoot}/server/wrangler.json --persist-to .wrangler/state/${useCase} --ip 127.0.0.1 --port ${port} --inspector-port 0`,
+      ].join(" && "),
       cwd: "./tests/fixtures/cf-next-intl",
       port,
       reuseExistingServer: !process.env.CI,
@@ -90,6 +97,7 @@ const projectServers = {
     // one and fails it.
     isolatedTestMatch: [
       "**/app-router/hmr-suspense-scroll.spec.ts",
+      "**/app-router/interception-rebuild.spec.ts",
       "**/app-router/view-transition-types.spec.ts",
     ],
     testIgnore: [
@@ -98,6 +106,8 @@ const projectServers = {
       "**/app-router/nextjs-compat/prefetch-redirect.spec.ts",
       "**/app-router/nextjs-compat/route-handler-draft-cache.spec.ts",
       "**/app-router/nextjs-compat/segment-cache-client-params.spec.ts",
+      "**/app-router/nextjs-compat/segment-cache-revalidation.spec.ts",
+      "**/app-router/nextjs-compat/streaming-head-insertion.spec.ts",
       "**/app-router/isr.spec.ts",
     ],
     use: { baseURL: "http://localhost:4174" },
@@ -110,9 +120,12 @@ const projectServers = {
       "app-router/isr.spec.ts",
       "app-router/metadata-react-cache.spec.ts",
       "app-router-prod/action-error-sanitization.spec.ts",
+      "app-router-prod/ancestor-loading-prefetch.spec.ts",
+      "app-router-prod/loading-shell-remount.spec.ts",
       "app-router-prod/special-error-navigation.spec.ts",
       "app-router-prod/rsc-compatibility-id.spec.ts",
       "app-router-prod/action-compatibility-skew.spec.ts",
+      "app-router-prod/action-click-reload.spec.ts",
       "app-router-prod/static-hydration.spec.ts",
       "app-router-prod/use-cache.spec.ts",
       "app-router-prod/public-file-encoding.spec.ts",
@@ -122,7 +135,9 @@ const projectServers = {
       "app-router-prod/image-get-image-props.spec.ts",
       "app-router-prod/image-default-qualities.spec.ts",
       "app-router-prod/image-config-chunk.spec.ts",
+      "app-router/nextjs-compat/image-lcp.spec.ts",
       "app-router-prod/pages-navigation-chunk.spec.ts",
+      "app-router-prod/pages-prefetch-as-app-route.spec.ts",
       "app-router-prod/pages-res-revalidate.spec.ts",
       "app-router-prod/client-reference-groups.spec.ts",
       "app-router-prod/route-manifest-chunk.spec.ts",
@@ -144,8 +159,12 @@ const projectServers = {
       "app-router/font-navigation.spec.ts",
       "app-router/preload-rejection.spec.ts",
       "app-router/external-rewrite-host-capture.spec.ts",
+      "app-router/external-redirect-host-capture.spec.ts",
       "app-router/tsconfig-exact-path.spec.ts",
+      "app-router/optimize-imports-resolution.spec.ts",
       "app-router/nextjs-compat/segment-cache-dynamic-params.spec.ts",
+      "app-router/instrumentation-client-inject.spec.ts",
+      "app-router/instrumentation-client-transition-events.spec.ts",
     ],
     use: { baseURL: "http://localhost:4198" },
     server: {
@@ -164,6 +183,8 @@ const projectServers = {
       "prefetch-redirect.spec.ts",
       "route-handler-draft-cache.spec.ts",
       "segment-cache-client-params.spec.ts",
+      "segment-cache-revalidation.spec.ts",
+      "streaming-head-insertion.spec.ts",
     ],
     use: { baseURL: "http://localhost:4191" },
     server: {
@@ -205,6 +226,35 @@ const projectServers = {
         "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4238",
       cwd: "./tests/fixtures/app-bfcache",
       port: 4238,
+      reuseExistingServer: !process.env.CI,
+      timeout: 120_000,
+    },
+  },
+  // Cache Components shells resumed in production: the shell is sent as
+  // stored and only its holes render.
+  "app-router-ppr-resume": {
+    testDir: "./tests/e2e/app-router-ppr-resume",
+    use: { baseURL: "http://127.0.0.1:4205" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && PORT=4205 node ../../../packages/vinext/dist/cli.js start --port 4205 --hostname 127.0.0.1",
+      cwd: "./tests/fixtures/app-ppr-resume",
+      port: 4205,
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+  },
+  // experimental.useOffline against a production build, where Links prefetch.
+  // Its own fixture: with the flag on, a failed RSC fetch waits for the network
+  // instead of falling back to a document load, which other specs rely on.
+  "app-router-use-offline": {
+    testDir: "./tests/e2e/app-router-use-offline",
+    use: { baseURL: "http://localhost:4319" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4319",
+      cwd: "./tests/fixtures/app-use-offline",
+      port: 4319,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
     },
@@ -368,12 +418,19 @@ const projectServers = {
     },
   },
   "sentry-nextjs-16-static": {
-    testDir: "./tests/e2e/sentry-nextjs-16-static/fixture/tests",
+    testDir: `${sentryFixture}/tests`,
     use: { baseURL: "http://localhost:3030" },
     server: {
-      command:
-        "node -e \"fs.accessSync('node_modules')\" && npx vp run vinext#build && node ../../../../packages/vinext/dist/cli.js build && node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
-      cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+      // The fixture pins TypeScript 5. Run npx at the workspace root so vp pack
+      // resolves the TypeScript 7 compiler it needs for declaration files.
+      command: [
+        `node -e "fs.accessSync('${sentryFixture}/node_modules')"`,
+        "npx vp run vinext#build",
+        `cd ${sentryFixture}`,
+        "node ../../../../packages/vinext/dist/cli.js build",
+        "node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
+      ].join(" && "),
+      cwd: ".",
       port: 3030,
       reuseExistingServer: false,
       timeout: 120_000,
@@ -386,7 +443,7 @@ const projectServers = {
     additionalServers: [
       {
         command: "node event-proxy.mjs",
-        cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+        cwd: sentryFixture,
         port: 3031,
         reuseExistingServer: false,
         timeout: 30_000,
@@ -612,6 +669,18 @@ const projectServers = {
       timeout: 60_000,
     },
   },
+  "app-ssr-external": {
+    testDir: "./tests/e2e/app-ssr-external",
+    use: { baseURL: "http://localhost:4241" },
+    server: {
+      command:
+        "npx vp run vinext#build && node ../../../packages/vinext/dist/cli.js build && node ../../../packages/vinext/dist/cli.js start --port 4241",
+      cwd: "./tests/fixtures/app-ssr-external",
+      port: 4241,
+      reuseExistingServer: !process.env.CI,
+      timeout: 60_000,
+    },
+  },
   "use-params-app-pages": {
     testDir: "./tests/e2e/use-params-app-pages",
     use: { baseURL: "http://localhost:4186" },
@@ -742,7 +811,8 @@ const projectServers = {
     },
   },
   "cloudflare-encoded-paths": {
-    testDir: "./tests/e2e/cloudflare-encoded-paths",
+    testDir: "./tests/e2e",
+    testMatch: ["cloudflare-encoded-paths/**/*.spec.ts", "cf-app-basic/**/*.spec.ts"],
     use: { baseURL: "http://localhost:4197" },
     server: {
       command: "npx vp build && npx wrangler dev --config dist/server/wrangler.json --port 4197",
@@ -754,7 +824,8 @@ const projectServers = {
     },
   },
   "cloudflare-dev-run-worker-first": {
-    testDir: "./tests/e2e/cloudflare-dev-run-worker-first",
+    testDir: "./tests/e2e",
+    testMatch: ["cloudflare-dev-run-worker-first/**/*.spec.ts", "cf-app-basic/**/*.spec.ts"],
     use: { baseURL: "http://localhost:4204" },
     server: {
       // Dev with the runWorkerFirst pattern that `vinext init` generates

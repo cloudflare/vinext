@@ -5,7 +5,7 @@
  * logic for both Pages Router and App Router routes, using real fixture files
  * where integration testing is needed.
  */
-import { describe, it, expect, afterEach } from "vite-plus/test";
+import { describe, it, expect, afterAll, afterEach, vi } from "vite-plus/test";
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs/promises";
@@ -19,12 +19,30 @@ import {
   classifyPagesRoute,
   classifyAppRoute,
   classifyAppRouteHandler,
+  classifyAppRouteWithSegments,
   buildReportRows,
+  detectRequestTimeApiUsage,
   formatBuildReport,
   printBuildReport,
+  definesOwnGetInitialProps,
+  type ReportPageInfo,
+  type RouteRow,
 } from "../packages/vinext/src/build/report.js";
 import { appRouter, invalidateAppRouteCache } from "../packages/vinext/src/routing/app-router.js";
 import { invalidateRouteCache } from "../packages/vinext/src/routing/pages-router.js";
+
+// The report colors its output as Next.js does, deciding when its color module
+// loads, so the exact-output tests below load it with colors off. The color
+// tests load it again with their own environment.
+const previousNoColor = vi.hoisted(() => {
+  const previous = process.env.NO_COLOR;
+  process.env.NO_COLOR = "1";
+  return previous;
+});
+afterAll(() => {
+  if (previousNoColor === undefined) delete process.env.NO_COLOR;
+  else process.env.NO_COLOR = previousNoColor;
+});
 
 const FIXTURES_PAGES = path.resolve("tests/fixtures/pages-basic/pages");
 const FIXTURES_APP = path.resolve("tests/fixtures/app-basic/app");
@@ -506,15 +524,103 @@ describe("classifyAppRoute", () => {
     });
   });
 
-  it("classifies revalidate=Infinity page as static", () => {
-    const pagePath = path.join(FIXTURES_APP, "revalidate-infinity-test", "page.tsx");
+  it("classifies revalidate=false page as static", () => {
+    // revalidate = false means "cache indefinitely".
+    const pagePath = path.join(FIXTURES_APP, "revalidate-false-test", "page.tsx");
     expect(classifyAppRoute(pagePath, null, false)).toEqual({ type: "static" });
   });
 
-  it("classifies revalidate=false page as static", () => {
-    // revalidate = false means "cache indefinitely" — same as Infinity.
-    const pagePath = path.join(FIXTURES_APP, "revalidate-false-test", "page.tsx");
-    expect(classifyAppRoute(pagePath, null, false)).toEqual({ type: "static" });
+  // Next.js reads every segment's config on the page's path, not the page's
+  // alone: a `force-dynamic` segment anywhere bails static generation out when
+  // it renders (server/app-render/create-component-tree.tsx:317-336, v16.4.6),
+  // the nested-most `dynamic` wins otherwise (build/utils.ts reduceAppConfig),
+  // the shortest `revalidate` applies, and a `revalidate = 0` segment bails out
+  // unless a segment at or above it set `force-static`
+  // (create-component-tree.tsx:347-378). Next.js's test/e2e/app-dir/hooks sets
+  // `force-dynamic` on its root layout alone.
+  describe("with the config of the page's layouts", () => {
+    let root: string;
+    afterEach(async () => {
+      if (root) await fs.rm(root, { recursive: true, force: true });
+    });
+
+    async function classify(
+      layouts: string[],
+      page: string,
+      parallel: string[] = [],
+    ): Promise<ReturnType<typeof classifyAppRoute>> {
+      root = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-app-segment-config-"));
+      const write = async (name: string, source: string) => {
+        const filePath = path.join(root, name);
+        await fs.writeFile(filePath, `${source}\nexport default function C() { return null; }\n`);
+        return filePath;
+      };
+      const layoutPaths = await Promise.all(
+        layouts.map((source, index) => write(`layout-${index}.tsx`, source)),
+      );
+      const parallelPaths = await Promise.all(
+        parallel.map((source, index) => write(`slot-${index}.tsx`, source)),
+      );
+      const pagePath = await write("page.tsx", page);
+      return classifyAppRoute(pagePath, null, false, layoutPaths, parallelPaths);
+    }
+
+    it("classifies a page under a force-dynamic root layout as ssr", async () => {
+      await expect(classify(['export const dynamic = "force-dynamic";'], "")).resolves.toEqual({
+        type: "ssr",
+      });
+    });
+
+    it("keeps a layout's force-dynamic over a nested page's force-static", async () => {
+      await expect(
+        classify(
+          ['export const dynamic = "force-dynamic";'],
+          'export const dynamic = "force-static";',
+        ),
+      ).resolves.toEqual({ type: "ssr" });
+    });
+
+    it("lets a nested page's force-static win over a layout's error", async () => {
+      await expect(
+        classify(
+          ['export const dynamic = "error";', "export const revalidate = 60;"],
+          'export const dynamic = "force-static";',
+        ),
+      ).resolves.toEqual({ type: "static" });
+    });
+
+    it("takes the shortest revalidate of the path", async () => {
+      await expect(
+        classify(["export const revalidate = 30;"], "export const revalidate = 60;"),
+      ).resolves.toEqual({ type: "isr", revalidate: 30 });
+    });
+
+    it("classifies a layout's revalidate = 0 as ssr unless force-static is set above it", async () => {
+      await expect(
+        classify(["export const revalidate = 0;"], 'export const dynamic = "force-static";'),
+      ).resolves.toEqual({ type: "ssr" });
+      await expect(
+        classify(['export const dynamic = "force-static";'], "export const revalidate = 0;"),
+      ).resolves.toEqual({ type: "static" });
+    });
+
+    it("classifies a page whose parallel slot is force-dynamic as ssr", async () => {
+      await expect(
+        classify([], "export const revalidate = 60;", ['export const dynamic = "force-dynamic";']),
+      ).resolves.toEqual({ type: "ssr" });
+    });
+
+    it("reads a scanned route's layouts", async () => {
+      const appDir = path.resolve("tests/fixtures/app-basic/app");
+      const routes = await appRouter(appDir);
+      const route = routes.find(
+        (candidate) => candidate.pattern === "/layout-segment-config/force-dynamic",
+      );
+      expect(route).toBeDefined();
+      expect(classifyAppRouteWithSegments(route!, route!.pagePath, false)).toEqual({
+        type: "ssr",
+      });
+    });
   });
 });
 
@@ -596,7 +702,7 @@ describe("buildReportRows", () => {
     expect(buildReportRows({})).toEqual([]);
   });
 
-  it("sorts routes by path (filesystem order)", () => {
+  it("sorts routes by page path, as Next.js's filterAndSortList does", () => {
     const pageRoutes = [
       {
         pattern: "/ssr",
@@ -630,168 +736,301 @@ describe("buildReportRows", () => {
       },
     ];
     const rows = buildReportRows({ pageRoutes, apiRoutes });
-    const patterns = rows.map((r) => r.pattern);
-    // Alphabetical path order: /, /api/hello, /isr-test, /ssr
-    expect(patterns).toEqual(["/", "/api/hello", "/isr-test", "/ssr"]);
+    expect(rows.map((row) => row.page)).toEqual(["/", "/api/hello", "/isr-test", "/ssr"]);
   });
 
-  it("sorts routes with mixed types alphabetically by path", () => {
+  it("lists Next.js's built-in pages: /_not-found, a Pages-only /404 and a custom /_app", () => {
     const pageRoutes = [
       {
-        pattern: "/zzz",
-        patternParts: [],
+        pattern: "/",
+        patternParts: ["/"],
         filePath: path.join(FIXTURES_PAGES, "index.tsx"),
         isDynamic: false,
         params: [],
       },
-      {
-        pattern: "/aaa",
-        patternParts: [],
-        filePath: path.join(FIXTURES_PAGES, "about.tsx"),
-        isDynamic: false,
-        params: [],
-      },
     ];
-    const rows = buildReportRows({ pageRoutes });
-    expect(rows[0].pattern).toBe("/aaa");
-    expect(rows[1].pattern).toBe("/zzz");
+    expect(
+      buildReportRows({ pageRoutes, hasCustomApp: true, listsPages404: true }).map(
+        (row) => row.page,
+      ),
+    ).toEqual(["/", "/_app", "/404"]);
+    expect(buildReportRows({ pageRoutes }).map((row) => row.page)).toEqual(["/"]);
+    expect(buildReportRows({ appRoutes: [] }).map((row) => row.page)).toEqual(["/_not-found"]);
   });
 
-  it("classifies layout-only parallel-slot app routes from their render entry", async () => {
+  it("classifies a Pages page from its data fetching, as Next.js's build does", () => {
+    const route = (name: string) => ({
+      pattern: `/${name}`,
+      patternParts: [`/${name}`],
+      filePath: path.join(FIXTURES_PAGES, `${name}.tsx`),
+      isDynamic: false,
+      params: [],
+    });
+    const rows = buildReportRows({ pageRoutes: [route("isr-test"), route("ssr")] });
+    // getStaticProps with `revalidate: 1`: SSG, expiring after expireTime.
+    expect(rows[0].info).toMatchObject({
+      isStatic: false,
+      isSSG: true,
+      initialCacheControl: { revalidate: 1, expire: 31536000 },
+    });
+    // getServerSideProps: on demand.
+    expect(rows[1].info).toMatchObject({ isStatic: false, isSSG: false });
+    expect(
+      buildReportRows({ pageRoutes: [route("isr-test")], expireTime: 600 })[0].info
+        .initialCacheControl,
+    ).toEqual({ revalidate: 1, expire: 600 });
+  });
+
+  it("lists layout-only parallel-slot app routes as static, as Next.js does", async () => {
     invalidateAppRouteCache();
     const routes = await appRouter(FIXTURES_APP);
     const rows = buildReportRows({ appRoutes: routes });
 
-    expect(rows.find((row) => row.pattern === "/parallel-nested/home")).toMatchObject({
-      pattern: "/parallel-nested/home",
-      type: "unknown",
-    });
-    expect(rows.find((row) => row.pattern === "/slot-collision")).toMatchObject({
-      pattern: "/slot-collision",
-      type: "unknown",
-    });
+    expect(rows.find((row) => row.page === "/parallel-nested/home")?.info.isStatic).toBe(true);
+    expect(rows.find((row) => row.page === "/slot-collision")?.info.isStatic).toBe(true);
   });
 });
 
 // ─── formatBuildReport ────────────────────────────────────────────────────────
 
+/** A row whose page info only sets what the test is about. */
+function reportRow(page: string, info: Partial<ReportPageInfo> = {}): RouteRow {
+  return {
+    page,
+    info: { isStatic: false, isSSG: false, isRoutePPREnabled: false, ssgPageRoutes: null, ...info },
+  };
+}
+
 describe("formatBuildReport", () => {
-  it("returns empty string for empty rows", () => {
-    expect(formatBuildReport([])).toBe("");
+  it("prints Next.js's tree, Revalidate and Expire columns and legend for a Pages build", () => {
+    // packages/next/src/build/utils.ts printTreeView: the columns are
+    // text-table aligned, Revalidate and Expire right-aligned, and the legend
+    // names getStaticProps when there is no App Router.
+    const out = formatBuildReport({
+      pages: [
+        reportRow("/", { isStatic: true }),
+        reportRow("/api/hello"),
+        reportRow("/isr-test", {
+          isSSG: true,
+          initialCacheControl: { revalidate: 1, expire: 31536000 },
+        }),
+        reportRow("/ssr"),
+      ],
+    });
+
+    expect(out.split("\n")).toEqual([
+      "Route (pages)   Revalidate  Expire",
+      "┌ ○ /",
+      "├ ƒ /api/hello",
+      "├ ● /isr-test           1s      1y",
+      "└ ƒ /ssr",
+      "",
+      "○  (Static)   prerendered as static content",
+      "●  (SSG)      prerendered as static HTML (uses getStaticProps)",
+      "ƒ  (Dynamic)  server-rendered on demand",
+      "",
+    ]);
+    expect(out).not.toContain("(60s)");
+    expect(out).not.toContain("?");
   });
 
-  it("includes router label in header", () => {
-    const rows = [{ pattern: "/", type: "static" as const }];
-    expect(formatBuildReport(rows, "pages")).toContain("Route (pages)");
-    expect(formatBuildReport(rows, "app")).toContain("Route (app)");
+  it("leaves out the Revalidate and Expire columns when no page has them", () => {
+    const out = formatBuildReport({ app: [reportRow("/", { isStatic: true })] });
+    expect(out.split("\n")[0]).toBe("Route (app)");
   });
 
-  it("uses ○ symbol for static routes", () => {
-    const rows = [{ pattern: "/", type: "static" as const }];
-    expect(formatBuildReport(rows)).toContain("○");
+  it("formats cache lifetimes as Next.js's humanReadableTimeRounded does", () => {
+    const cellsOf = (revalidate: number, expire: number) =>
+      formatBuildReport({
+        pages: [reportRow("/a", { isSSG: true, initialCacheControl: { revalidate, expire } })],
+      })
+        .split("\n")[1]
+        .split(/ {2,}/);
+    expect(cellsOf(60, 31536000)).toEqual(["─ ● /a", "1m", "1y"]);
+    expect(cellsOf(3600, 86400)).toEqual(["─ ● /a", "1h", "1d"]);
+    // Weeks and days that aren't whole fall back to a smaller exact unit.
+    expect(cellsOf(864000, 120)).toEqual(["─ ● /a", "10d", "2m"]);
+    // Anything else rounds, marked with ≈.
+    expect(cellsOf(100, 31536000)).toEqual(["─ ● /a", "≈2m", "1y"]);
   });
 
-  it("uses ◐ symbol for ISR routes", () => {
-    const rows = [{ pattern: "/blog", type: "isr" as const, revalidate: 60 }];
-    expect(formatBuildReport(rows)).toContain("◐");
+  it("uses ┌ for the first row, ├ for the middle ones, └ for the last, ─ alone", () => {
+    const out = formatBuildReport({
+      pages: [
+        reportRow("/", { isStatic: true }),
+        reportRow("/about", { isStatic: true }),
+        reportRow("/contact", { isStatic: true }),
+      ],
+    });
+    expect(out.split("\n").slice(1, 4)).toEqual(["┌ ○ /", "├ ○ /about", "└ ○ /contact"]);
+    expect(formatBuildReport({ pages: [reportRow("/", { isStatic: true })] })).toContain("─ ○ /");
   });
 
-  it("uses ƒ symbol for dynamic (SSR) routes", () => {
-    const rows = [{ pattern: "/dashboard", type: "ssr" as const }];
-    expect(formatBuildReport(rows)).toContain("ƒ");
+  it("prints Next.js's symbols: edge and dynamic ƒ, ISR ○, and the Cache Components ones", () => {
+    const symbolOf = (info: Partial<ReportPageInfo>) =>
+      formatBuildReport({ app: [reportRow("/x", info)] })
+        .split("\n")[1]
+        .slice(2, 3);
+    expect(symbolOf({})).toBe("ƒ");
+    expect(symbolOf({ isStatic: true, isEdgeRuntime: true })).toBe("ƒ");
+    expect(
+      symbolOf({ isStatic: true, initialCacheControl: { revalidate: 60, expire: 31536000 } }),
+    ).toBe("○");
+    const ppr = { isRoutePPREnabled: true, isStatic: true, isSSG: true };
+    expect(symbolOf({ ...ppr, hasPostponed: false })).toBe("○");
+    expect(symbolOf({ ...ppr, hasPostponed: true })).toBe("◐");
+    expect(symbolOf({ ...ppr, hasEmptyStaticShell: true })).toBe("ƒ");
+    expect(symbolOf({ ...ppr, isDynamicAppRoute: true, hasPostponed: false })).toBe("ƒ");
   });
 
-  it("uses λ symbol for API routes", () => {
-    const rows = [{ pattern: "/api/hello", type: "api" as const }];
-    expect(formatBuildReport(rows)).toContain("λ");
+  it("prints a custom /_app without a symbol", () => {
+    const out = formatBuildReport({
+      pages: [reportRow("/", { isStatic: true }), reportRow("/_app", { isStatic: true })],
+    });
+    expect(out.split("\n")[2]).toBe("└   /_app");
   });
 
-  it("includes ISR revalidate interval in seconds", () => {
-    const rows = [{ pattern: "/blog", type: "isr" as const, revalidate: 60 }];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("60s");
+  it("prints the App Router tree before the Pages Router's, separated by a blank row", () => {
+    const out = formatBuildReport({
+      app: [reportRow("/", { isStatic: true }), reportRow("/_not-found", { isStatic: true })],
+      pages: [reportRow("/legacy")],
+    });
+    expect(out.split("\n")).toEqual([
+      "Route (app)",
+      "┌ ○ /",
+      "└ ○ /_not-found",
+      "",
+      "Route (pages)",
+      "─ ƒ /legacy",
+      "",
+      "○  (Static)   prerendered as static content",
+      "ƒ  (Dynamic)  server-rendered on demand",
+      "",
+    ]);
   });
 
-  it("uses ┌ for first row, ├ for middle rows, └ for last row", () => {
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/about", type: "static" as const },
-      { pattern: "/contact", type: "static" as const },
-    ];
-    const out = formatBuildReport(rows);
-    const tableLines = out.split("\n").filter((l) => l.includes("○"));
-    expect(tableLines[0]).toContain("┌");
-    expect(tableLines[1]).toContain("├");
-    expect(tableLines[2]).toContain("└");
+  it("prints the Proxy (Middleware) row when the build has middleware", () => {
+    const out = formatBuildReport(
+      { pages: [reportRow("/", { isStatic: true })] },
+      { hasMiddleware: true },
+    );
+    expect(out.split("\n")).toEqual([
+      "Route (pages)",
+      "─ ○ /",
+      "",
+      "ƒ Proxy (Middleware)",
+      "",
+      "○  (Static)  prerendered as static content",
+      "",
+    ]);
   });
 
-  it("uses - for a single-route table (not └)", () => {
-    const rows = [{ pattern: "/", type: "static" as const }];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("─ ○ /");
+  it("orders the legend as Next.js does: Static, SSG, Partial Prerender, Dynamic", () => {
+    const out = formatBuildReport({
+      app: [
+        reportRow("/", { isStatic: true }),
+        reportRow("/dash"),
+        reportRow("/docs/[slug]", { isSSG: true }),
+        reportRow("/shell/[id]", {
+          isRoutePPREnabled: true,
+          isStatic: true,
+          isSSG: true,
+          hasPostponed: true,
+        }),
+      ],
+    });
+    const legend = out.split("\n").filter((line) => /^[○●◐ƒ] {2}\(/.test(line));
+    expect(legend).toEqual([
+      "○  (Static)             prerendered as static content",
+      "●  (SSG)                prerendered as static HTML (uses generateStaticParams)",
+      "◐  (Partial Prerender)  prerendered as static HTML with dynamic server-streamed content",
+      "ƒ  (Dynamic)            server-rendered on demand",
+    ]);
   });
 
-  it("prints a legend line with only the types that appear", () => {
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/api/x", type: "api" as const },
-    ];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("○ Static");
-    expect(out).toContain("λ API");
-    // ISR and Dynamic not in legend since no such rows
-    expect(out).not.toContain("◐ ISR");
-    expect(out).not.toContain("ƒ Dynamic");
+  it("prints a page with generated paths as their header, with a Next.js-style preview", () => {
+    const ssg = (paths: string[]): Partial<ReportPageInfo> => ({
+      isSSG: true,
+      ssgPageRoutes: paths,
+    });
+    const out = formatBuildReport({
+      app: [
+        reportRow("/", { isStatic: true }),
+        reportRow("/blog/[slug]", ssg(["/blog/a", "/blog/b", "/blog/c", "/blog/d", "/blog/e"])),
+        reportRow("/docs/[slug]", ssg(["/a", "/b", "/c", "/d"])),
+      ],
+    });
+
+    expect(out.split("\n")).toEqual([
+      "Route (app)",
+      "┌ ○ /",
+      "├   /blog/[slug]",
+      "│ ├ ● /blog/a",
+      "│ ├ ● /blog/b",
+      "│ ├ ● /blog/c",
+      "│ └ ● [+2 more paths]",
+      "└   /docs/[slug]",
+      "  ├ ● /a",
+      "  ├ ● /b",
+      "  ├ ● /c",
+      "  └ ● /d",
+      "",
+      "",
+      "○  (Static)  prerendered as static content",
+      "●  (SSG)     prerendered as static HTML (uses generateStaticParams)",
+      "",
+    ]);
   });
 
-  it("sorts legend entries alphabetically by label", () => {
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/blog", type: "isr" as const, revalidate: 60 },
-      { pattern: "/dash", type: "ssr" as const },
-      { pattern: "/api/x", type: "api" as const },
-    ];
-    const out = formatBuildReport(rows);
-    const legendLine = out.split("\n").find((l) => l.includes("○") && l.includes("λ")) ?? "";
-    // Alphabetical: API, Dynamic, ISR, Static
-    expect(legendLine.indexOf("API")).toBeLessThan(legendLine.indexOf("Dynamic"));
-    expect(legendLine.indexOf("Dynamic")).toBeLessThan(legendLine.indexOf("ISR"));
-    expect(legendLine.indexOf("ISR")).toBeLessThan(legendLine.indexOf("Static"));
+  it("prints a generated path with its own symbol and cache columns", () => {
+    const row: RouteRow = {
+      ...reportRow("/blog/[slug]", {
+        isSSG: true,
+        ssgPageRoutes: ["/blog/a", "/blog/b"],
+        initialCacheControl: { revalidate: 60, expire: 31536000 },
+      }),
+      pathInfos: new Map([
+        [
+          "/blog/a",
+          {
+            isStatic: false,
+            isSSG: true,
+            isRoutePPREnabled: false,
+            ssgPageRoutes: null,
+            initialCacheControl: { revalidate: 60, expire: 31536000 },
+          },
+        ],
+      ]),
+    };
+    expect(
+      formatBuildReport({ app: [row] })
+        .split("\n")
+        .slice(0, 4),
+    ).toEqual([
+      "Route (app)       Revalidate  Expire",
+      "─   /blog/[slug]          1m      1y",
+      "  ├ ● /blog/a             1m      1y",
+      // A path without info of its own takes the page's symbol, and no columns.
+      "  └ ● /blog/b",
+    ]);
   });
 
-  it("does not print unknown note when no unknown routes", () => {
-    const rows = [{ pattern: "/", type: "static" as const }];
-    expect(formatBuildReport(rows)).not.toContain("could not be classified");
-  });
-
-  it("prints explanatory note when unknown routes are present", () => {
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/about", type: "unknown" as const },
-    ];
-    const out = formatBuildReport(rows);
-    expect(out).toContain("? Unknown");
-    expect(out).toContain("could not be classified");
-    expect(out).toContain("future release");
-  });
-
-  it("produces the full expected format for a mixed set of routes", () => {
-    // rows are pre-sorted by path (as buildReportRows would produce)
-    const rows = [
-      { pattern: "/", type: "static" as const },
-      { pattern: "/api/posts", type: "api" as const },
-      { pattern: "/blog/:slug", type: "isr" as const, revalidate: 60 },
-      { pattern: "/dashboard", type: "ssr" as const },
-    ];
-    const out = formatBuildReport(rows, "pages");
-    expect(out).toContain("Route (pages)");
-    expect(out).toContain("┌ ○ /");
-    expect(out).toContain("├ λ /api/posts");
-    expect(out).toContain("├ ◐ /blog/:slug");
-    expect(out).toContain("60s");
-    expect(out).toContain("└ ƒ /dashboard");
-    // Legend is alphabetical: API, Dynamic, ISR, Static
-    expect(out).toContain("λ API  ƒ Dynamic  ◐ ISR  ○ Static");
+  it("prints an ƒ row before a page whose generated paths partly turned dynamic", () => {
+    const out = formatBuildReport({
+      app: [
+        {
+          ...reportRow("/blog/[slug]", { isSSG: true, ssgPageRoutes: ["/blog/a"] }),
+          hasGSPAndRevalidateZero: true,
+        },
+      ],
+    });
+    expect(out.split("\n").slice(0, 4)).toEqual([
+      "Route (app)",
+      "─ ƒ /blog/[slug]",
+      "─   /blog/[slug]",
+      "  └ ● /blog/a",
+    ]);
+    expect(out).toContain("ƒ  (Dynamic)  server-rendered on demand");
   });
 });
 
@@ -928,5 +1167,580 @@ describe("printBuildReport respects pageExtensions", () => {
 
     const output = lines.join("\n");
     expect(output).toContain("/about");
+  });
+});
+
+// ─── Prerender details in the report (cloudflare/vinext#565) ────────────────
+
+describe("detectRequestTimeApiUsage", () => {
+  let tmpRoot: string;
+
+  afterEach(async () => {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  async function moduleUses(code: string): Promise<boolean> {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-request-api-"));
+    const filePath = path.join(tmpRoot, "page.tsx");
+    await fs.writeFile(filePath, code);
+    return detectRequestTimeApiUsage(filePath);
+  }
+
+  it("sees request APIs imported from next/headers, next/server and next/cache", async () => {
+    expect(await moduleUses(`import { cookies } from "next/headers";`)).toBe(true);
+    expect(await moduleUses(`import { headers as h } from "next/headers";`)).toBe(true);
+    expect(await moduleUses(`import { draftMode } from "next/headers";`)).toBe(true);
+    expect(await moduleUses(`import { connection } from "next/server";`)).toBe(true);
+    expect(await moduleUses(`import { unstable_noStore } from "next/cache";`)).toBe(true);
+  });
+
+  it("ignores type-only imports and unrelated exports of the same modules", async () => {
+    expect(await moduleUses(`import type { cookies } from "next/headers";`)).toBe(false);
+    expect(await moduleUses(`import { type cookies } from "next/headers";`)).toBe(false);
+    expect(await moduleUses(`import { NextResponse } from "next/server";`)).toBe(false);
+    expect(await moduleUses(`import { revalidatePath } from "next/cache";`)).toBe(false);
+  });
+
+  it("sees a default export that destructures searchParams", async () => {
+    expect(
+      await moduleUses(`export default async function Page({ searchParams }) { return null; }`),
+    ).toBe(true);
+    expect(
+      await moduleUses(
+        `const Page = ({ params, searchParams } = {}) => null;\nexport default Page;`,
+      ),
+    ).toBe(true);
+    expect(
+      await moduleUses(
+        `function Page({ searchParams }) { return null; }\nexport { Page as default };`,
+      ),
+    ).toBe(true);
+    expect(await moduleUses(`export default function Page({ params }) { return null; }`)).toBe(
+      false,
+    );
+  });
+});
+
+describe("buildReportRows from the build's prerender results", () => {
+  let tmpRoot: string;
+
+  afterEach(async () => {
+    invalidateAppRouteCache();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  async function appRoutesFor(files: Record<string, string>) {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-prerender-"));
+    const appDir = path.join(tmpRoot, "app");
+    for (const [file, code] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(appDir, file)), { recursive: true });
+      await fs.writeFile(path.join(appDir, file), code);
+    }
+    invalidateAppRouteCache();
+    return appRouter(appDir);
+  }
+
+  const rendered = (route: string, extra: object = {}) => ({
+    route,
+    status: "rendered" as const,
+    outputFiles: [],
+    revalidate: false as const,
+    router: "app" as const,
+    ...extra,
+  });
+
+  const ROOT_LAYOUT = "export default function Root({ children }) { return children; }";
+  const BLOG_WITH_PARAMS =
+    "export function generateStaticParams() { return []; }\nexport default function Post() { return null; }";
+
+  it("prints the paths a dynamic route generated, with their Revalidate and Expire", async () => {
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": ROOT_LAYOUT,
+      "page.tsx": "export default function Home() { return null; }",
+      "blog/[slug]/page.tsx": BLOG_WITH_PARAMS,
+    });
+    const isr = { revalidate: 60 };
+    const rows = buildReportRows({
+      appRoutes,
+      prerenderResult: {
+        routes: [
+          rendered("/"),
+          ...["a", "b", "c", "d", "e"].map((slug) =>
+            rendered("/blog/:slug", { path: `/blog/${slug}`, ...isr }),
+          ),
+        ],
+      },
+    });
+
+    expect(formatBuildReport({ app: rows }).split("\n")).toEqual([
+      "Route (app)            Revalidate  Expire",
+      "┌ ○ /",
+      "├ ○ /_not-found",
+      "└   /blog/[slug]               1m      1y",
+      "  ├ ● /blog/a                  1m      1y",
+      "  ├ ● /blog/b                  1m      1y",
+      "  ├ ● /blog/c                  1m      1y",
+      "  └ ● [+2 more paths]",
+      "",
+      "",
+      "○  (Static)  prerendered as static content",
+      "●  (SSG)     prerendered as static HTML (uses generateStaticParams)",
+      "",
+    ]);
+  });
+
+  it("prints a route whose generated paths partly turned dynamic as Next.js does", async () => {
+    // packages/next/src/build/index.ts drops a generated path whose render
+    // reached revalidate 0 from the page's list, and marks the page
+    // hasGSPAndRevalidateZero while other paths stayed static.
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": ROOT_LAYOUT,
+      "blog/[slug]/page.tsx": BLOG_WITH_PARAMS,
+    });
+    const rows = buildReportRows({
+      appRoutes,
+      prerenderResult: {
+        routes: [
+          rendered("/blog/:slug", { path: "/blog/a" }),
+          { route: "/blog/:slug", status: "skipped", reason: "dynamic", path: "/blog/b" },
+        ],
+      },
+    });
+
+    expect(formatBuildReport({ app: rows }).split("\n")).toEqual([
+      "Route (app)",
+      "┌ ○ /_not-found",
+      "└ ƒ /blog/[slug]",
+      "└   /blog/[slug]",
+      "  └ ● /blog/a",
+      "",
+      "",
+      "○  (Static)   prerendered as static content",
+      "●  (SSG)      prerendered as static HTML (uses generateStaticParams)",
+      "ƒ  (Dynamic)  server-rendered on demand",
+      "",
+    ]);
+
+    // When every generated path turned dynamic, the page is dynamic.
+    const allDynamic = buildReportRows({
+      appRoutes,
+      prerenderResult: {
+        routes: [{ route: "/blog/:slug", status: "skipped", reason: "dynamic", path: "/blog/b" }],
+      },
+    });
+    expect(formatBuildReport({ app: allDynamic })).toMatch(/^└ ƒ \/blog\/\[slug\]$/m);
+  });
+
+  it("reports a route whose Cache Components shell postponed as a partial prerender", async () => {
+    // test/e2e/app-dir/cache-components-errors/module-scope.test.ts expects
+    // "◐ /[dyn]" for a dynamic route without generateStaticParams, whose
+    // fallback shell postpones, and "○" for the static pages beside it.
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": ROOT_LAYOUT,
+      "server/page.tsx": "export default function Server() { return null; }",
+      "[dyn]/page.tsx": "export default function Dyn() { return null; }",
+      "partial/page.tsx": "export default function Partial() { return null; }",
+      "empty/page.tsx": "export default function Empty() { return null; }",
+    });
+    const rows = buildReportRows({
+      appRoutes,
+      cacheComponents: true,
+      prerenderResult: {
+        routes: [
+          rendered("/server"),
+          rendered("/:dyn", { path: "/[dyn]", fallback: true }),
+          { route: "/partial", status: "skipped", reason: "dynamic", postponedShell: {} as never },
+          { route: "/empty", status: "skipped", reason: "dynamic" },
+        ],
+      },
+    });
+    const out = formatBuildReport({ app: rows });
+
+    expect(out).toMatch(/^[┌├└─] ○ \/server$/m);
+    expect(out).toMatch(/^[┌├└─] ◐ \/\[dyn\]$/m);
+    expect(out).toMatch(/^[┌├└─] ◐ \/partial$/m);
+    // A shell that rendered nothing static is on demand.
+    expect(out).toMatch(/^[┌├└─] ƒ \/empty$/m);
+    expect(out).toContain(
+      "◐  (Partial Prerender)  prerendered as static HTML with dynamic server-streamed content",
+    );
+  });
+
+  it("classifies a route without prerender results from its source", async () => {
+    // A build without a prerender phase has no results: a page is listed from
+    // its segment config and the request-time APIs its page or layouts read.
+    const appRoutes = await appRoutesFor({
+      "layout.tsx": ROOT_LAYOUT,
+      "page.tsx": "export default function Home() { return null; }",
+      "account/page.tsx": `import { cookies } from "next/headers";\nexport default async function Account() { await cookies(); return null; }`,
+      "search/page.tsx": "export default function Search({ searchParams }) { return null; }",
+      "admin/layout.tsx": `import { headers } from "next/headers";\nexport default function Admin({ children }) { return children; }`,
+      "admin/page.tsx": "export default function AdminHome() { return null; }",
+      "blog/[slug]/page.tsx": BLOG_WITH_PARAMS,
+      "forced/[slug]/page.tsx": `export const dynamic = "force-dynamic";\n${BLOG_WITH_PARAMS}`,
+      "item/[id]/page.tsx": "export default function Item() { return null; }",
+      "isr/page.tsx":
+        "export const revalidate = 120;\nexport default function Isr() { return null; }",
+    });
+    const rows = buildReportRows({ appRoutes });
+    const lineOf = (page: string) =>
+      formatBuildReport({ app: rows })
+        .split("\n")
+        .find((line) => line.slice(4).split(/ {2,}/)[0] === page);
+
+    expect(lineOf("/")?.slice(2, 3)).toBe("○");
+    expect(lineOf("/account")?.slice(2, 3)).toBe("ƒ");
+    expect(lineOf("/search")?.slice(2, 3)).toBe("ƒ");
+    expect(lineOf("/admin")?.slice(2, 3)).toBe("ƒ");
+    // generateStaticParams, its paths unknown without a prerender.
+    expect(lineOf("/blog/[slug]")?.slice(2, 3)).toBe("●");
+    expect(lineOf("/forced/[slug]")?.slice(2, 3)).toBe("ƒ");
+    expect(lineOf("/item/[id]")?.slice(2, 3)).toBe("ƒ");
+    expect(lineOf("/isr")?.split(/ {2,}/).slice(1)).toEqual(["2m", "1y"]);
+  });
+});
+
+describe("printBuildReport prints Next.js's built-in pages", () => {
+  let tmpRoot: string;
+
+  afterEach(async () => {
+    invalidateRouteCache(path.join(tmpRoot, "pages"));
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("lists a Pages-only build's /404 and its custom /_app", async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-builtins-"));
+    const pagesDir = path.join(tmpRoot, "pages");
+    await fs.mkdir(pagesDir, { recursive: true });
+    await fs.writeFile(
+      path.join(pagesDir, "index.tsx"),
+      "export default function Page() { return <div>home</div>; }",
+    );
+    await fs.writeFile(
+      path.join(pagesDir, "_app.tsx"),
+      "export default function App({ Component, pageProps }) { return <Component {...pageProps} />; }",
+    );
+
+    const lines: string[] = [];
+    const origLog = console.log;
+    console.log = (msg: string) => lines.push(msg);
+    try {
+      invalidateRouteCache(pagesDir);
+      await printBuildReport({
+        root: tmpRoot,
+        pageExtensions: ["tsx", "ts", "jsx", "js"],
+        hasMiddleware: true,
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(lines.join("\n").split("\n")).toEqual([
+      "",
+      "Route (pages)",
+      "┌ ○ /",
+      "├   /_app",
+      "└ ○ /404",
+      "",
+      "ƒ Proxy (Middleware)",
+      "",
+      "○  (Static)  prerendered as static content",
+      "",
+    ]);
+  });
+});
+
+// ─── Durations (build/utils.ts printTreeView) ─────────────────────────────────
+
+describe("formatBuildReport prerender durations", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const ssgPage = (durations: number[]): RouteRow =>
+    reportRow("/p/[slug]", {
+      isSSG: true,
+      ssgPageRoutes: durations.map((_, index) => `/p/${"abcdefghi"[index]}`),
+      ssgPageDurations: durations,
+    });
+
+  it("prints a page's time over 300ms, as Next.js's getPrettyDuration does", () => {
+    vi.stubEnv("__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT", "");
+    const out = formatBuildReport({
+      pages: [
+        reportRow("/fast", { isStatic: true, pageDuration: 300 }),
+        reportRow("/slow", { isStatic: true, pageDuration: 301 }),
+      ],
+    });
+    expect(out.split("\n").slice(1, 3)).toEqual(["┌ ○ /fast", "└ ○ /slow (301 ms)"]);
+  });
+
+  it("previews the slowest generated paths, with the average of the rest", () => {
+    vi.stubEnv("__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT", "");
+    const out = formatBuildReport({
+      pages: [ssgPage([400, 1200, 310, 500, 350, 900, 700, 320, 330])],
+    });
+    expect(out.split("\n")).toEqual([
+      "Route (pages)",
+      "─   /p/[slug] (5010 ms)",
+      "  ├ ● /p/b (1200 ms)",
+      "  ├ ● /p/f (900 ms)",
+      "  ├ ● /p/g (700 ms)",
+      "  ├ ● /p/d (500 ms)",
+      "  ├ ● /p/a (400 ms)",
+      "  ├ ● /p/e (350 ms)",
+      "  ├ ● /p/i (330 ms)",
+      "  └ ● [+2 more paths] (avg 315 ms)",
+      "",
+      "●  (SSG)  prerendered as static HTML (uses getStaticProps)",
+      "",
+    ]);
+  });
+
+  it("leaves times out under __NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT, as Next.js does", () => {
+    vi.stubEnv("__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT", "1");
+    const out = formatBuildReport({
+      pages: [
+        reportRow("/slow", { isStatic: true, pageDuration: 5000 }),
+        ssgPage([400, 1200, 310, 500, 350, 900, 700, 320, 330]),
+      ],
+    });
+    expect(out.split("\n").slice(1, 7)).toEqual([
+      "┌   /p/[slug]",
+      "│ ├ ● /p/a",
+      "│ ├ ● /p/b",
+      "│ ├ ● /p/c",
+      "│ └ ● [+6 more paths]",
+      "└ ○ /slow",
+    ]);
+  });
+
+  it("takes each Pages path's time from the prerender", () => {
+    const rows = buildReportRows({
+      pageRoutes: [
+        {
+          pattern: "/",
+          patternParts: ["/"],
+          filePath: path.join(FIXTURES_PAGES, "index.tsx"),
+          isDynamic: false,
+          params: [],
+        },
+      ],
+      prerenderResult: {
+        routes: [
+          {
+            route: "/",
+            status: "rendered",
+            outputFiles: [],
+            revalidate: false,
+            router: "pages",
+            duration: 450,
+          },
+        ],
+      },
+    });
+    expect(rows[0].info.pageDuration).toBe(450);
+  });
+});
+
+// ─── Colors (Next.js's lib/picocolors) ────────────────────────────────────────
+
+describe("formatBuildReport colors", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  async function loadReport(env: Record<string, string>) {
+    vi.resetModules();
+    vi.stubEnv("__NEXT_PRIVATE_DETERMINISTIC_BUILD_OUTPUT", "");
+    for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+    return import("../packages/vinext/src/build/report.js");
+  }
+
+  const rows = (): RouteRow[] => [
+    reportRow("/", { isStatic: true, pageDuration: 500 }),
+    reportRow("/medium", { isStatic: true, pageDuration: 1500 }),
+    reportRow("/slow", { isSSG: true, pageDuration: 2500 }),
+  ];
+
+  it("colors what Next.js colors, measuring cells without their colors", async () => {
+    const report = await loadReport({ NO_COLOR: "", FORCE_COLOR: "1" });
+    expect(report.formatBuildReport({ pages: rows() }).split("\n")).toEqual([
+      "\x1b[4mRoute (pages)\x1b[24m",
+      "┌ ○ / (\x1b[32m500 ms\x1b[39m)",
+      "├ ○ /medium (\x1b[33m1500 ms\x1b[39m)",
+      "└ ● /slow (\x1b[31m\x1b[1m2500 ms\x1b[22m\x1b[39m)",
+      "",
+      "○  (Static)  prerendered as static content",
+      "●  (SSG)     prerendered as static HTML (uses \x1b[36mgetStaticProps\x1b[39m)",
+      "",
+    ]);
+  });
+
+  it("prints no colors under NO_COLOR, even with FORCE_COLOR", async () => {
+    const report = await loadReport({ NO_COLOR: "1", FORCE_COLOR: "1" });
+    expect(report.formatBuildReport({ pages: rows() })).not.toContain("\x1b[");
+  });
+});
+
+// ─── Custom _app with getInitialProps (build/index.ts) ────────────────────────
+
+describe("definesOwnGetInitialProps", () => {
+  const tmpRoots: string[] = [];
+
+  afterEach(async () => {
+    for (const root of tmpRoots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  async function appDefines(files: Record<string, string>): Promise<boolean> {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-gip-"));
+    tmpRoots.push(tmpRoot);
+    for (const [file, code] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(tmpRoot, file)), { recursive: true });
+      await fs.writeFile(path.join(tmpRoot, file), code);
+    }
+    return definesOwnGetInitialProps(path.join(tmpRoot, "pages", "_app.tsx"));
+  }
+
+  it("sees a getInitialProps assigned to, or declared on, the exported component", async () => {
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `import App from "next/app";
+function MyApp({ Component, pageProps }) { return <Component {...pageProps} />; }
+MyApp.getInitialProps = async (context) => App.getInitialProps(context);
+export default MyApp;`,
+      }),
+    ).toBe(true);
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `import App from "next/app";
+export default class MyApp extends App {
+  static async getInitialProps(context) { return App.getInitialProps(context); }
+}`,
+      }),
+    ).toBe(true);
+  });
+
+  it("follows a higher-order component and a relative re-export to the component", async () => {
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `import { appWithTranslation } from "next-i18next";
+const MyApp = ({ Component, pageProps }) => <Component {...pageProps} />;
+MyApp.getInitialProps = async () => ({ pageProps: {} });
+export default appWithTranslation(MyApp);`,
+      }),
+    ).toBe(true);
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `export { default } from "../lib/app";`,
+        "lib/app.tsx": `export default function MyApp({ Component, pageProps }) { return <Component {...pageProps} />; }
+MyApp.getInitialProps = async () => ({ pageProps: {} });`,
+      }),
+    ).toBe(true);
+  });
+
+  it("doesn't count one the component only inherits, or another component's", async () => {
+    // next/app's App defines `origGetInitialProps` as its own getInitialProps,
+    // so Next.js's `hasCustomGetInitialProps` is false for a subclass.
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `import App from "next/app";
+export default class MyApp extends App { render() { return null; } }`,
+      }),
+    ).toBe(false);
+    expect(
+      await appDefines({
+        "pages/_app.tsx": `function Other() { return null; }
+Other.getInitialProps = async () => ({});
+export default function MyApp({ Component, pageProps }) { return <Component {...pageProps} />; }`,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("printBuildReport with a custom _app or _error getInitialProps", () => {
+  const tmpRoots: string[] = [];
+
+  afterEach(async () => {
+    for (const root of tmpRoots.splice(0)) {
+      invalidateRouteCache(path.join(root, "pages"));
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  async function reportFor(files: Record<string, string>) {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-report-app-gip-"));
+    tmpRoots.push(tmpRoot);
+    const pagesDir = path.join(tmpRoot, "pages");
+    for (const [file, code] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(pagesDir, file)), { recursive: true });
+      await fs.writeFile(path.join(pagesDir, file), code);
+    }
+    const logs: string[] = [];
+    const warnings: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((msg: string) => void logs.push(msg));
+    const warn = vi
+      .spyOn(console, "warn")
+      .mockImplementation((msg: string) => void warnings.push(msg));
+    try {
+      invalidateRouteCache(pagesDir);
+      await printBuildReport({ root: tmpRoot, pageExtensions: ["tsx", "ts", "jsx", "js"] });
+    } finally {
+      log.mockRestore();
+      warn.mockRestore();
+    }
+    return { lines: logs.join("\n").split("\n"), warnings };
+  }
+
+  const INDEX = "export default function Page() { return <div>home</div>; }";
+  const SSG =
+    "export function getStaticProps() { return { props: {} }; }\nexport default function Ssg() { return null; }";
+
+  it("marks every page without getStaticProps dynamic, and warns as Next.js does", async () => {
+    // build/index.ts:2838-2844 adds a page to staticPages only while
+    // `customAppGetInitialProps === false`, and /404 follows (3079-3082).
+    const { lines, warnings } = await reportFor({
+      "index.tsx": INDEX,
+      "ssg.tsx": SSG,
+      "_app.tsx": `import App from "next/app";
+function MyApp({ Component, pageProps }) { return <Component {...pageProps} />; }
+MyApp.getInitialProps = async (context) => App.getInitialProps(context);
+export default MyApp;`,
+    });
+
+    expect(lines).toEqual([
+      "",
+      "Route (pages)",
+      "┌ ƒ /",
+      "├   /_app",
+      "├ ƒ /404",
+      "└ ● /ssg",
+      "",
+      "●  (SSG)      prerendered as static HTML (uses getStaticProps)",
+      "ƒ  (Dynamic)  server-rendered on demand",
+      "",
+    ]);
+    expect(warnings).toEqual([
+      "Warning: You have opted-out of Automatic Static Optimization due to `getInitialProps` in `pages/_app`. This does not opt-out pages with `getStaticProps`",
+      "Read more: https://nextjs.org/docs/messages/opt-out-auto-static-optimization\n",
+    ]);
+  });
+
+  it("lists /404 dynamic when a custom _error with getInitialProps renders it", async () => {
+    const errorPage = `function Error({ statusCode }) { return <p>{statusCode}</p>; }
+Error.getInitialProps = ({ res, err }) => ({ statusCode: res ? res.statusCode : 404 });
+export default Error;`;
+    const withoutPages404 = await reportFor({ "index.tsx": INDEX, "_error.tsx": errorPage });
+    expect(withoutPages404.lines).toContain("└ ƒ /404");
+    expect(withoutPages404.warnings).toEqual([]);
+
+    // A pages/404 renders it instead.
+    const withPages404 = await reportFor({
+      "index.tsx": INDEX,
+      "404.tsx": "export default function NotFound() { return null; }",
+      "_error.tsx": errorPage,
+    });
+    expect(withPages404.lines).toContain("└ ○ /404");
   });
 });

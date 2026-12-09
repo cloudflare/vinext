@@ -33,7 +33,17 @@ afterAll(() => {
   for (const c of cleanups) c();
 });
 
-async function buildPagesFixture(nextConfigBody: string): Promise<void> {
+const PREACT_PAGE = `import React from "preact/compat";
+export default function Home() {
+  // Touch the aliased import so it cannot be tree-shaken away.
+  return <p>{String(typeof React.useState === "function")}</p>;
+}
+`;
+
+async function buildPagesFixture(
+  nextConfigBody: string,
+  files: Record<string, string> = { "pages/index.tsx": PREACT_PAGE },
+): Promise<void> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-resolve-alias-"));
   cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
@@ -43,16 +53,10 @@ async function buildPagesFixture(nextConfigBody: string): Promise<void> {
   fs.symlinkSync(ROOT_NODE_MODULES, path.join(tmpDir, "node_modules"), "junction");
   fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ type: "module" }));
   fs.writeFileSync(path.join(tmpDir, "next.config.mjs"), `export default ${nextConfigBody};\n`);
-  fs.mkdirSync(path.join(tmpDir, "pages"), { recursive: true });
-  fs.writeFileSync(
-    path.join(tmpDir, "pages", "index.tsx"),
-    `import React from "preact/compat";
-export default function Home() {
-  // Touch the aliased import so it cannot be tree-shaken away.
-  return <p>{String(typeof React.useState === "function")}</p>;
-}
-`,
-  );
+  for (const [file, source] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(tmpDir, file)), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, file), source);
+  }
 
   await build({
     root: tmpDir,
@@ -73,6 +77,39 @@ describe("resolveAlias bare-specifier build (#1507)", () => {
       buildPagesFixture(
         `{ experimental: { esmExternals: false }, turbopack: { resolveAlias: { "preact/compat": "react" } } }`,
       ),
+    ).resolves.toBeUndefined();
+  }, 180_000);
+
+  // test/e2e/app-dir/webpack-loader-resource-query: `"@/*": "./app/*"`.
+  // Turbopack's wildcard alias puts what `*` matched into the target's `*`;
+  // a literal `@/*` key matches no import and the build fails.
+  it("builds when a turbopack.resolveAlias key has a `*` wildcard", async () => {
+    await expect(
+      buildPagesFixture(`{ turbopack: { resolveAlias: { "@lib/*": "./lib/*" } } }`, {
+        "lib/value.ts": `export const value = "from the wildcard alias";\n`,
+        "pages/index.tsx": `import { value } from "@lib/value";
+export default function Home() {
+  return <p>{value}</p>;
+}
+`,
+      }),
+    ).resolves.toBeUndefined();
+  }, 180_000);
+
+  // test/e2e/app-dir/scss/npm-import-tilde: `'/*': './*'` maps Turbopack's
+  // server-relative requests to the project. vinext's entries import its
+  // runtime by absolute path; remapping those under the project failed the
+  // build with UNLOADABLE_DEPENDENCY.
+  it("builds when a turbopack.resolveAlias `/*` key maps to the project", async () => {
+    await expect(
+      buildPagesFixture(`{ turbopack: { resolveAlias: { "/*": "./*", "~*": "*" } } }`, {
+        "lib/value.ts": `export const value = "from the project root";\n`,
+        "pages/index.tsx": `import { value } from "/lib/value";
+export default function Home() {
+  return <p>{value}</p>;
+}
+`,
+      }),
     ).resolves.toBeUndefined();
   }, 180_000);
 });

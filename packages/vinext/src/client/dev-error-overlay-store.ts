@@ -8,7 +8,8 @@ export type Source =
   | "uncaught"
   | "caught"
   | "window-error"
-  | "unhandledrejection";
+  | "unhandledrejection"
+  | "console";
 
 export type ReportedError = {
   id: number;
@@ -20,6 +21,18 @@ export type ReportedError = {
   projectRoot: string | undefined;
   codeFrame: OverlayCodeFrame | undefined;
   componentStack: string | undefined;
+  /**
+   * The React environment a replayed server log came from (" Server ",
+   * " Prerender ", trimmed), shown as a label beside the error type, as
+   * Next.js's EnvironmentNameLabel does.
+   */
+  environmentName?: string;
+  /**
+   * The error's message and its stack as reported, before source mapping
+   * rewrites `stack`: a console report with the same key as an error already
+   * listed is the same error, as Next.js's mergeErrorEvent tells them apart.
+   */
+  dedupeKey?: string;
 };
 
 export type OverlayCodeFrame = {
@@ -66,19 +79,52 @@ export function getOverlaySnapshot(): OverlayState {
   return snapshot;
 }
 
-export function reportToOverlay(error: Omit<ReportedError, "id">): number {
-  // Any new error pops the dialog open, regardless of source or current
-  // state. The developer can minimize once they've taken stock; subsequent
-  // failures will re-expand.
+export function reportToOverlay(
+  error: Omit<ReportedError, "id">,
+  options: { expand?: boolean } = {},
+): number {
+  // A new error pops the dialog open, whatever the current state. The
+  // developer can minimize once they've taken stock; subsequent failures will
+  // re-expand. A console error is the exception (`expand: false`): like
+  // Next.js's collapsed "Console Error" issue, it only joins the list behind
+  // the indicator, and leaves an open dialog on the error it shows.
+  const expand = options.expand !== false;
+  // Like Next.js's mergeErrorEvent, the same error reported twice is listed
+  // once: a server error React replays to console.error beside the one its
+  // payload throws, or a logged error that is then thrown. A console report
+  // of a listed error adds nothing; a thrown one takes the place of its
+  // console report, keeping its id.
+  const duplicateIndex =
+    error.dedupeKey === undefined
+      ? -1
+      : snapshot.errors.findIndex((listed) => listed.dedupeKey === error.dedupeKey);
+  if (duplicateIndex !== -1) {
+    const duplicate = snapshot.errors[duplicateIndex]!;
+    if (!expand) return duplicate.id;
+    if (duplicate.source === "console") {
+      snapshot = {
+        errors: snapshot.errors.map((listed, index) =>
+          index === duplicateIndex ? { ...error, id: duplicate.id } : listed,
+        ),
+        index: duplicateIndex,
+        minimized: false,
+      };
+      emit();
+      return duplicate.id;
+    }
+  }
   const id = nextErrorId++;
   const next = [...snapshot.errors, { ...error, id }];
   const dropped = next.length > MAX_DEV_OVERLAY_ERRORS ? next.length - MAX_DEV_OVERLAY_ERRORS : 0;
   const errors = dropped > 0 ? next.slice(dropped) : next;
-  snapshot = {
-    errors,
-    index: errors.length - 1,
-    minimized: false,
-  };
+  const isFirst = snapshot.errors.length === 0;
+  snapshot = expand
+    ? { errors, index: errors.length - 1, minimized: false }
+    : {
+        errors,
+        index: isFirst ? 0 : Math.max(0, Math.min(snapshot.index - dropped, errors.length - 1)),
+        minimized: isFirst ? true : snapshot.minimized,
+      };
   emit();
   return id;
 }

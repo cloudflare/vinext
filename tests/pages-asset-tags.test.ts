@@ -103,9 +103,12 @@ describe("resolveClientModuleUrl", () => {
     expect(resolveClientModuleUrl(m, "page.tsx")).toBeUndefined();
   });
 
-  it("preserves native ESM identity for client module URLs", () => {
+  // The client `import()`s this URL, so it carries the same `?dpl=` as the
+  // asset tags and the imports between chunks (#3437).
+  it("versions client module URLs like the chunks that import them", () => {
     const m = makeManifest({ "page.tsx": ["page.js"] });
-    expect(resolveClientModuleUrl(m, "page.tsx", "", "", "dpl_123")).toBe("/page.js");
+    expect(resolveClientModuleUrl(m, "page.tsx", "", "", "dpl_123")).toBe("/page.js?dpl=dpl_123");
+    expect(resolveClientModuleUrl(m, "page.tsx")).toBe("/page.js");
   });
 });
 
@@ -139,7 +142,8 @@ describe("collectAssetTags", () => {
 
   // Ported from Next.js: test/production/deployment-id-handling/deployment-id-handling.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/production/deployment-id-handling/deployment-id-handling.test.ts
-  it("keeps JavaScript unqueried while tagging managed stylesheets", () => {
+  // Next appends `dpl` to every `/_next/static` script and link (#3437).
+  it("versions JavaScript and stylesheets with the deployment id", () => {
     const result = collectAssetTags({
       manifest: makeManifest({ "page.tsx": ["style.css", "page.js"] }),
       moduleIds: ["page.tsx"],
@@ -148,9 +152,20 @@ describe("collectAssetTags", () => {
     });
 
     expect(result).toContain('href="/style.css?dpl=dpl_123"');
-    expect(result).toContain('href="/page.js"');
+    expect(result).toContain('<link rel="modulepreload" href="/page.js?dpl=dpl_123"');
+    expect(result).toContain('src="/page.js?dpl=dpl_123"');
+    expect(result).not.toMatch(/(?:src|href)="\/page\.js"/);
+  });
+
+  it("keeps JavaScript unversioned without a deployment id", () => {
+    const result = collectAssetTags({
+      manifest: makeManifest({ "page.tsx": ["page.js"] }),
+      moduleIds: ["page.tsx"],
+      disableOptimizedLoading: true,
+    });
+
     expect(result).toContain('src="/page.js"');
-    expect(result).not.toContain("page.js?dpl=");
+    expect(result).not.toContain("dpl=");
   });
 
   it("emits modulepreload + script for js files", () => {
@@ -548,7 +563,7 @@ describe("build metadata cache lifecycle", () => {
     expect(second).not.toContain(" defer");
     expect(second).toContain('nonce="second"');
     expect(second).toContain('crossorigin="use-credentials"');
-    expect(second).toContain('src="https://cdn.example.com/_next/static/page.js"');
+    expect(second).toContain('src="https://cdn.example.com/_next/static/page.js?dpl=two"');
     expect(secondStyles).toEqual(
       new Set(["https://cdn.example.com/_next/static/page.css?dpl=two"]),
     );

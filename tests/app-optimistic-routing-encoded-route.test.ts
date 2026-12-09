@@ -57,6 +57,9 @@ function manifestRoute(input: {
     routeHandlerId: null,
     slotIds: [],
     templateIds: [],
+    treeSegments: input.patternParts.map((part) =>
+      part.startsWith(":") ? `[${part.slice(1)}]` : part,
+    ),
   };
 }
 

@@ -5,6 +5,17 @@ import {
   runWithPprFallbackShellState,
 } from "../packages/vinext/src/shims/ppr-fallback-shell.js";
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
+import { runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
+import {
+  RenderStage,
+  StagedRenderingController,
+  SyncIOMode,
+} from "../packages/vinext/src/shims/internal/staged-rendering.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 describe("makeThenableParams", () => {
   it("is awaitable even when params contain then", async () => {
@@ -16,6 +27,177 @@ describe("makeThenableParams", () => {
     const resolved = await params;
     // eslint-disable-next-line unicorn/no-thenable
     expect(resolved).toEqual({ then: "foo" });
+  });
+
+  it("resolves at the staged navigation render's stages when awaited in it, like Next.js", async () => {
+    // Next.js: createStagedRenderParamsImpl (params.ts:546-590) and
+    // createStagedRenderSearchParams (search-params.ts:324-345). The params
+    // are built before the render, so the stage applies where they're awaited.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+      finalStage: null,
+    });
+    const params = makeThenableParams({ slug: "post" });
+    const searchParams = makeThenableParams({ q: "x" }, undefined, { isSearchParams: true });
+    const noParams = makeThenableParams({});
+    const settled: string[] = [];
+    workUnitAsyncStorage.run({ type: "request", stagedRendering: controller }, () => {
+      void params.then(() => settled.push("params"));
+      void searchParams.then(() => settled.push("searchParams"));
+      void noParams.then(() => settled.push("noParams"));
+    });
+
+    // Synchronous access isn't staged.
+    expect(params.slug).toBe("post");
+    await delay(0);
+    expect(settled).toEqual(["noParams"]);
+
+    controller.advanceStage(RenderStage.PrefetchStatic);
+    await delay(0);
+    expect(settled).toEqual(["noParams", "params"]);
+
+    controller.advanceStage(RenderStage.Static);
+    await delay(0);
+    expect(settled).toEqual(["noParams", "params"]);
+
+    controller.advanceStage(RenderStage.PrefetchRuntime);
+    await delay(0);
+    expect(settled).toEqual(["noParams", "params", "searchParams"]);
+
+    // Outside a staged render, the same thenable resolves at once.
+    await expect(searchParams).resolves.toEqual({ q: "x" });
+  });
+
+  it("resolves fallback params after the static stage of a staged navigation, like Next.js", async () => {
+    // Next.js: createStagedRenderParamsImpl (params.ts:546-590) chains params
+    // holding a fallback route param off `sharedParamsParent`
+    // (runtimeUrlData); app-page-runtime.ts:1680-1705 sets them.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+      finalStage: null,
+    });
+    const fallback = makeThenableParams({ locale: "en", slug: "new-post" });
+    const generated = makeThenableParams({ locale: "en" });
+    const settled: string[] = [];
+    workUnitAsyncStorage.run(
+      { type: "request", stagedRendering: controller, stagedFallbackParams: new Set(["slug"]) },
+      () => {
+        void fallback.then(() => settled.push("fallback"));
+        void generated.then(() => settled.push("generated"));
+      },
+    );
+
+    controller.advanceStage(RenderStage.Static);
+    await delay(0);
+    expect(settled).toEqual(["generated"]);
+
+    controller.advanceStage(RenderStage.PrefetchRuntime);
+    await delay(0);
+    expect(settled).toEqual(["generated", "fallback"]);
+  });
+
+  it("resolves root-only params in a staged navigation's shell, like Next.js", async () => {
+    // Next.js: createStagedRenderParamsImpl (params.ts:567-604) delays static
+    // params to the static stage unless every param is a root param.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+      finalStage: null,
+    });
+    const rootOnly = makeThenableParams({ lang: "en" });
+    const mixed = makeThenableParams({ lang: "en", slug: "post" });
+    const settled: string[] = [];
+    void runWithRootParamsScope({ lang: "en" }, () =>
+      workUnitAsyncStorage.run({ type: "request", stagedRendering: controller }, () => {
+        void rootOnly.then(() => settled.push("rootOnly"));
+        void mixed.then(() => settled.push("mixed"));
+      }),
+    );
+
+    controller.advanceStage(RenderStage.ShellStatic);
+    await delay(0);
+    expect(settled).toEqual(["rootOnly"]);
+
+    controller.advanceStage(RenderStage.PrefetchStatic);
+    await delay(0);
+    expect(settled).toEqual(["rootOnly", "mixed"]);
+  });
+
+  it("resolves params at the runtime URL stage of a runtime prerender, like Next.js", async () => {
+    // Next.js: createRuntimePrerenderParams (params.ts:410-459) and
+    // createRuntimePrerenderSearchParams (search-params.ts:237-274): the
+    // session shell before `runtimeUrlData` is the same for every URL; root
+    // params and no params resolve at once.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.PrefetchRuntime,
+    });
+    const params = makeThenableParams({ lang: "en", slug: "post" });
+    const rootOnly = makeThenableParams({ lang: "en" });
+    const searchParams = makeThenableParams({ q: "x" }, undefined, { isSearchParams: true });
+    const noParams = makeThenableParams({});
+    const settled: string[] = [];
+    void runWithRootParamsScope({ lang: "en" }, () =>
+      workUnitAsyncStorage.run(
+        {
+          type: "prerender-runtime",
+          renderSignal: new AbortController().signal,
+          stagedRendering: controller,
+        },
+        () => {
+          void params.then(() => settled.push("params"));
+          void rootOnly.then(() => settled.push("rootOnly"));
+          void searchParams.then(() => settled.push("searchParams"));
+          void noParams.then(() => settled.push("noParams"));
+        },
+      ),
+    );
+
+    await delay(0);
+    expect(settled.sort()).toEqual(["noParams", "rootOnly"]);
+
+    controller.advanceStage(RenderStage.ShellRuntime);
+    await delay(0);
+    expect(settled.sort()).toEqual(["noParams", "rootOnly"]);
+
+    controller.advanceStage(RenderStage.PrefetchRuntime);
+    await delay(0);
+    expect(settled.sort()).toEqual(["noParams", "params", "rootOnly", "searchParams"]);
+  });
+
+  it("leaves params to a hole in a runtime prerender that ends at the session shell", async () => {
+    // Next.js: an App Shell (finalStage ShellRuntime) never reaches
+    // `runtimeUrlData`, so params.ts:440-450 returns a hanging promise.
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.ShellRuntime,
+    });
+    const params = makeThenableParams({ slug: "post" });
+    let settled = false;
+    workUnitAsyncStorage.run(
+      {
+        type: "prerender-runtime",
+        renderSignal: new AbortController().signal,
+        stagedRendering: controller,
+      },
+      () => {
+        void params.then(() => {
+          settled = true;
+        });
+      },
+    );
+    controller.advanceStage(RenderStage.ShellRuntime);
+    await delay(10);
+    expect(settled).toBe(false);
   });
 
   it("reads a param named constructor synchronously, like Next.js", async () => {
@@ -259,47 +441,94 @@ describe("makeThenableParams", () => {
     expect(typeof (thrown as Promise<unknown>).then).toBe("function");
   });
 
-  it("awaited params object suspends on fallback param access", async () => {
+  it("records URL data left to a hole, as Next.js's UrlData, only once read", () => {
+    // dynamic-rendering-utils.ts:463-477 (v16.4.6): search params and
+    // fallback params the shell leaves to a hole deopt the static prefetch.
     const state = createPprFallbackShellState({
       fallbackParamNames: ["slug"],
       routePattern: "/:locale/blog/:slug",
     });
-
-    await runWithPprFallbackShellState(state, async () => {
+    runWithPprFallbackShellState(state, () => {
       const params = makeThenableParams({ locale: "en", slug: "[slug]" });
-
-      const result = await params;
-      expect(result.locale).toBe("en");
-
-      expect(() => Reflect.get(result, "slug")).toThrow();
-      expect(state.hasDynamicBoundary).toBe(true);
+      expect(params.locale).toBe("en");
+      expect(state.hasUrlDataAccess).toBe(false);
+      try {
+        Reflect.get(params, "slug");
+      } catch {
+        // The read suspends.
+      }
     });
+    expect(state.hasUrlDataAccess).toBe(true);
 
+    const searchState = createPprFallbackShellState({
+      fallbackParamNames: [],
+      routePattern: "/search",
+    });
+    runWithPprFallbackShellState(searchState, () => {
+      const searchParams = makeThenableParams({}, undefined, { isSearchParams: true });
+      void searchParams.then(() => {});
+    });
+    expect(searchState.hasUrlDataAccess).toBe(true);
     state.abortController.abort();
+    searchState.abortController.abort();
   });
 
-  it("awaiting params during fallback-shell prerender observes only accessed known params", async () => {
+  it("never resolves awaited params that hold a fallback param, like Next.js", async () => {
     const observedKeys: string[][] = [];
     const state = createPprFallbackShellState({
       fallbackParamNames: ["slug"],
       routePattern: "/:locale/blog/:slug",
     });
+    let settled = false;
 
-    await runWithPprFallbackShellState(state, async () => {
+    runWithPprFallbackShellState(state, () => {
       const params = makeThenableParams(
         { locale: "en", slug: "[slug]" },
         { observeParamAccess: (keys) => observedKeys.push([...keys]) },
       );
-
-      const resolved = await params;
-      expect(resolved.locale).toBe("en");
-      // Known-param access must not convert the shell into a
-      // dynamic-boundary shell — only actual fallback-param access does.
-      expect(state.hasDynamicBoundary).toBe(false);
+      void params.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      expect(state.hasDynamicBoundary).toBe(true);
     });
 
-    expect(observedKeys).toEqual([["locale"]]);
+    await delay(5);
+    expect(settled).toBe(false);
+    expect(observedKeys).toEqual([]);
     state.abortController.abort();
+  });
+
+  // Next.js's fallback params are a hanging promise that rejects once the
+  // prerender aborts (server/dynamic-rendering-utils.ts `makeHangingPromise`).
+  // A continuation user code leaves unhandled inside the render is dropped by
+  // the unhandled-rejection filter (aborted-prerender-rejection.ts), as
+  // Next.js's server/node-environment-extensions/unhandled-rejection.tsx does.
+  it("rejects continuations of fallback params with the hanging-promise error once the shell aborts", async () => {
+    const state = createPprFallbackShellState({
+      fallbackParamNames: ["slug"],
+      routePattern: "/:locale/blog/:slug",
+    });
+    let rejection: unknown;
+
+    runWithPprFallbackShellState(state, () => {
+      const params = makeThenableParams({ locale: "en", slug: "[slug]" });
+      params
+        .then((resolved) => resolved.slug)
+        .catch((error: unknown) => {
+          rejection = error;
+        });
+    });
+
+    await delay(5);
+    expect(rejection).toBeUndefined();
+    state.abortController.abort();
+    await delay(5);
+    expect(rejection).toMatchObject({
+      digest: "HANGING_PROMISE_REJECTION",
+      route: "/:locale/blog/:slug",
+      expression: "`params`",
+    });
   });
 
   it("does not mark dynamic boundary until a fallback param is actually accessed", () => {
@@ -402,14 +631,20 @@ describe("makeThenableParams", () => {
     expect(finalPromise).toBeDefined();
     expect(finalPromise).not.toBe(warmupPromise);
 
-    // Aborting the live controller rejects the final-phase suspension.
-    const rejectedAssertion = expect(finalPromise).rejects.toThrow();
-    state.abortController.abort();
-    await rejectedAssertion;
-
-    // Settle the warmup promise too so it does not leak as unhandled.
+    // The warmup's abort leaves the final-phase suspension pending; only the
+    // live controller's abort rejects it, as Next.js's hanging promise
+    // rejects with its own render's signal (dynamic-rendering-utils.ts).
+    let finalRejection: unknown;
+    finalPromise?.catch((error: unknown) => {
+      finalRejection = error;
+    });
+    warmupPromise?.catch(() => {});
     warmupController.abort();
-    await (warmupPromise as Promise<unknown>).catch(() => {});
+    await delay(5);
+    expect(finalRejection).toBeUndefined();
+    state.abortController.abort();
+    await delay(5);
+    expect(finalRejection).toMatchObject({ digest: "HANGING_PROMISE_REJECTION" });
   });
 
   it("Object.keys(params) does not mark dynamic boundary before fallback param access", () => {
@@ -424,6 +659,170 @@ describe("makeThenableParams", () => {
       expect(state.hasDynamicBoundary).toBe(false);
     });
 
+    state.abortController.abort();
+  });
+
+  it("leaves a document shell's search params to a hole, like Next.js", async () => {
+    const observedKeys: string[][] = [];
+    const state = createPprFallbackShellState({ fallbackParamNames: [], routePattern: "/search" });
+    let settled = false;
+
+    runWithPprFallbackShellState(state, () => {
+      const searchParams = makeThenableParams(
+        {},
+        { observeParamAccess: (keys) => observedKeys.push([...keys]) },
+        { isSearchParams: true },
+      );
+      expect(state.hasDynamicBoundary).toBe(false);
+      void searchParams.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      expect(state.hasDynamicBoundary).toBe(true);
+      let thrown: unknown;
+      try {
+        Reflect.get(searchParams, "q");
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Promise);
+    });
+
+    await delay(5);
+    expect(settled).toBe(false);
+    // A hole, not a dynamic read of the shell.
+    expect(observedKeys).toEqual([]);
+    state.abortController.abort();
+  });
+
+  it("renders a runtime prefetch's search params", async () => {
+    const state = createPprFallbackShellState({
+      fallbackParamNames: [],
+      isRuntimePrefetch: true,
+      routePattern: "/search",
+    });
+
+    const searchParams = runWithPprFallbackShellState(state, () =>
+      makeThenableParams({ q: "1" }, undefined, { isSearchParams: true }),
+    );
+
+    await expect(searchParams).resolves.toEqual({ q: "1" });
+  });
+});
+
+describe("vary params", () => {
+  function recordVaryParams(routePattern: string, read: () => unknown): Promise<string[]> {
+    const varyParams = new Set<string>();
+    const state = createPprFallbackShellState({ fallbackParamNames: [], routePattern, varyParams });
+    return Promise.resolve(runWithPprFallbackShellState(state, read)).then(() => [...varyParams]);
+  }
+
+  // Like Next.js's `createVaryingParams`, a render varies on the params it reads.
+  it("records the params a render reads, synchronously or awaited", async () => {
+    await expect(
+      recordVaryParams("/shop/:category/:item", () => {
+        const params = makeThenableParams({ category: "a", item: "b" });
+        return params.category;
+      }),
+    ).resolves.toEqual(["category"]);
+    await expect(
+      recordVaryParams("/shop/:category/:item", async () => {
+        const params = await makeThenableParams({ category: "a", item: "b" });
+        return "item" in params;
+      }),
+    ).resolves.toEqual(["item"]);
+    await expect(
+      recordVaryParams("/shop/:category/:item", async () => {
+        await makeThenableParams({ category: "a", item: "b" });
+      }),
+    ).resolves.toEqual([]);
+  });
+
+  it("records every param, and an absent optional catch-all, when a render enumerates them", async () => {
+    await expect(
+      recordVaryParams("/docs/:section/:slug*", async () => {
+        Object.keys(await makeThenableParams({ section: "a" }));
+      }),
+    ).resolves.toEqual(["section", "slug"]);
+  });
+
+  it("records search params as `?`", async () => {
+    await expect(
+      recordVaryParams("/search", () => {
+        const searchParams = makeThenableParams({ q: "1" }, undefined, { isSearchParams: true });
+        // Like Next.js's prerender, the shell leaves the read to a hole.
+        expect(() => Reflect.get(searchParams, "missing")).toThrow();
+      }),
+    ).resolves.toEqual(["?"]);
+  });
+
+  // Like Next.js's static prefetch, a static shell leaves its search params to
+  // holes. Otherwise a complete shell would commit the empty query's answer to
+  // every query string that reuses it.
+  it("leaves a static shell's `in`, own-property and enumeration reads of search params to holes", () => {
+    const state = createPprFallbackShellState({
+      fallbackParamNames: [],
+      routePattern: "/search",
+      varyParams: new Set(),
+    });
+    runWithPprFallbackShellState(state, () => {
+      const searchParams = makeThenableParams({}, undefined, { isSearchParams: true });
+      expect(() => "q" in searchParams).toThrow();
+      expect(() => Object.hasOwn(searchParams, "q")).toThrow();
+      expect(state.hasDynamicBoundary).toBe(true);
+    });
+
+    const enumerated = createPprFallbackShellState({
+      fallbackParamNames: [],
+      routePattern: "/search",
+      varyParams: new Set(),
+    });
+    runWithPprFallbackShellState(enumerated, () => {
+      const searchParams = makeThenableParams({}, undefined, { isSearchParams: true });
+      expect(Object.keys(searchParams)).toEqual([]);
+      expect(enumerated.hasDynamicBoundary).toBe(true);
+    });
+    state.abortController.abort();
+    enumerated.abortController.abort();
+  });
+
+  // Each segment's prefetch response varies on the params its own elements
+  // read (server/app-segment-data.ts), as Next.js tracks them per segment.
+  it("records each element's param reads apart, and untracked reads for every element", () => {
+    const state = createPprFallbackShellState({
+      fallbackParamNames: [],
+      routePattern: "/:locale/blog/:slug",
+      varyParams: new Set(),
+    });
+    runWithPprFallbackShellState(state, () => {
+      const layoutParams = makeThenableParams({ locale: "en", slug: "post" }, undefined, {
+        elementId: "layout:/[locale]",
+      });
+      expect(layoutParams.locale).toBe("en");
+      // A layout that never reads its params still has a tracked element.
+      void makeThenableParams({ locale: "en", slug: "post" }, undefined, {
+        elementId: "layout:/[locale]/blog",
+      });
+      const pageParams = makeThenableParams({ locale: "en", slug: "post" }, undefined, {
+        elementId: "__PAGE__",
+      });
+      expect(pageParams.slug).toBe("post");
+      const untracked = makeThenableParams({ locale: "en", slug: "post" });
+      expect(untracked.slug).toBe("post");
+    });
+
+    expect(state.varyParamsByElement).toEqual(
+      new Map([
+        ["layout:/[locale]", new Set(["locale"])],
+        ["layout:/[locale]/blog", new Set()],
+        ["__PAGE__", new Set(["slug"])],
+        // Registered up front: a route with static metadata reads nothing.
+        ["__HEAD__", new Set()],
+      ]),
+    );
+    expect(state.unattributedVaryParams).toEqual(new Set(["slug"]));
+    // The whole shell still varies on everything read.
+    expect(state.varyParams).toEqual(new Set(["locale", "slug"]));
     state.abortController.abort();
   });
 });

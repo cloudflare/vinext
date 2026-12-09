@@ -11,6 +11,9 @@ import { createHash, createHmac } from "node:crypto";
 import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 import { parseAst, type Plugin } from "vite";
 import vinext from "../packages/vinext/src/index.js";
+import { createUseCacheCallablePlugin } from "../packages/vinext/src/plugins/use-cache-callable.js";
+import { injectEmptyGenerateStaticParamsErrorFactory } from "../packages/vinext/src/plugins/empty-generate-static-params.js";
+import { EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT } from "../packages/vinext/src/shims/internal/empty-generate-static-params-error.js";
 import { APP_FIXTURE_DIR, RSC_ENTRIES } from "./helpers.js";
 
 // oxlint-disable-next-line typescript/no-explicit-any
@@ -29,6 +32,17 @@ async function getPlugins(options: { manualRsc?: boolean } = {}): Promise<Plugin
   }
   const resolved = await Promise.all(rawPlugins.map((plugin) => Promise.resolve(plugin)));
   return resolved.flat(Infinity).filter(Boolean) as Plugin[];
+}
+
+/** The directive plugins of an app with both an App Router and a Pages Router. */
+async function getHybridAppPlugins(): Promise<Plugin[]> {
+  const rsc = (await import("@vitejs/plugin-rsc")).default;
+  const directivePlugins = await createUseCacheCallablePlugin({
+    projectRoot: APP_FIXTURE_DIR,
+    cacheRuntime: "virtual:vinext-cache-runtime",
+    hasPagesRouter: () => true,
+  });
+  return [...rsc({ entries: RSC_ENTRIES }), ...directivePlugins];
 }
 
 const moduleId = path.join(APP_FIXTURE_DIR, "app", "unit-test-inline-cache.tsx");
@@ -230,6 +244,35 @@ describe("plugin-rsc inline use-cache references", () => {
     await unwrapHook(useCachePlugin.transform)!.call(rscContext, source, moduleId);
     await unwrapHook(useCachePlugin.transform)!.call(ssrContext, source, moduleId);
     expect(manager.serverReferences.metaMap.get(moduleId)).toBeUndefined();
+  });
+
+  it("only asks plugin-rsc to delete a claim vinext holds", async () => {
+    const plugins = await getPlugins();
+    const manager = await configurePluginRsc(plugins);
+    const useCachePlugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    const rscContext = { environment: { name: "rsc", mode: "build" } };
+    const deleteClaim = vi.spyOn(manager.serverReferences, "deleteClaim");
+    const plainSource = `export async function getData() { return 1; }`;
+
+    try {
+      // Never claimed: plugin-rsc's reference map is left as it is.
+      await unwrapHook(useCachePlugin.transform)!.call(rscContext, plainSource, moduleId);
+      expect(deleteClaim).not.toHaveBeenCalled();
+      expect(manager.serverReferences.metaMap.get(moduleId)).toBeUndefined();
+
+      await unwrapHook(useCachePlugin.transform)!.call(rscContext, fileCacheCode, moduleId);
+      expect(manager.serverReferences.metaMap.get(moduleId)).toBeDefined();
+
+      // Claimed, then the directive goes away: the claim is deleted once.
+      await unwrapHook(useCachePlugin.transform)!.call(rscContext, plainSource, moduleId);
+      await unwrapHook(useCachePlugin.transform)!.call(rscContext, plainSource, moduleId);
+      expect(deleteClaim.mock.calls).toEqual([["vinext:server-function-directives", moduleId]]);
+      expect(manager.serverReferences.metaMap.get(moduleId)).toBeUndefined();
+    } finally {
+      deleteClaim.mockRestore();
+    }
   });
 
   it("hands a file-level reference between vinext and rsc:use-server", async () => {
@@ -524,6 +567,221 @@ describe("plugin-rsc inline use-cache references", () => {
     },
   );
 
+  // Next.js fails the build with this error for a Client Component or any
+  // module it imports, including modules without a directive of their own.
+  it.each(["ssr", "client"])(
+    "rejects inline use-server functions in the %s graph",
+    async (environmentName) => {
+      const plugins = await getPlugins();
+      await configurePluginRsc(plugins);
+      const plugin = plugins.find(
+        (candidate) => candidate.name === "vinext:server-function-directives",
+      )!;
+      const transform = unwrapHook(plugin.transform)!;
+      const source = [
+        `export async function action(value) {`,
+        `  "use server";`,
+        `  return value;`,
+        `}`,
+        `export const label = "label";`,
+      ].join("\n");
+
+      await expect(
+        transform.call({ environment: { name: environmentName, mode: "build" } }, source, moduleId),
+      ).rejects.toThrow(
+        'It is not allowed to define inline "use server" annotated Server Actions in Client Components.\nTo use Server Actions in a Client Component, you can either export them from a separate file with "use server" at the top, or pass them down through props from a Server Component.',
+      );
+    },
+  );
+
+  it("leaves use-server functions to plugin-rsc in the rsc graph and in use-server modules", async () => {
+    const plugins = await getPlugins();
+    await configurePluginRsc(plugins);
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    const transform = unwrapHook(plugin.transform)!;
+    const inlineSource = [`export async function action() {`, `  "use server";`, `}`].join("\n");
+
+    await expect(
+      transform.call({ environment: { name: "rsc", mode: "build" } }, inlineSource, moduleId),
+    ).resolves.toBeUndefined();
+    await expect(
+      transform.call(
+        { environment: { name: "client", mode: "build" } },
+        `"use server";\n${inlineSource}`,
+        moduleId,
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  // Next.js ignores these directives in object literal getters and setters and
+  // in class constructors, though not in functions nested inside them.
+  it.each(["use server", "use cache"])(
+    "rejects inline %s functions only where Next.js compiles the directive",
+    async (directive) => {
+      const plugins = await getPlugins();
+      await configurePluginRsc(plugins);
+      const plugin = plugins.find(
+        (candidate) => candidate.name === "vinext:server-function-directives",
+      )!;
+      const transform = unwrapHook(plugin.transform)!;
+      const environment = { name: "client", mode: "build" };
+      const ignored = [
+        `export const value = {`,
+        `  get x() { "${directive}"; return 1; },`,
+        `  set x(value) { "${directive}"; },`,
+        `};`,
+        `export class Value { constructor() { "${directive}"; } }`,
+      ].join("\n");
+
+      await expect(transform.call({ environment }, ignored, moduleId)).resolves.toBeUndefined();
+      await expect(
+        transform.call(
+          { environment },
+          `export const value = { get x() { return async () => { "${directive}"; }; } };`,
+          moduleId,
+        ),
+      ).rejects.toThrow(/It is not allowed to define inline/);
+      await expect(
+        transform.call(
+          { environment },
+          `${ignored}\nexport class Later { async x() { "${directive}"; } }`,
+          moduleId,
+        ),
+      ).rejects.toThrow(/It is not allowed to define inline/);
+    },
+  );
+
+  // Next.js's server function transform skips these modules.
+  it.each([".mts", ".cts"])(
+    "leaves inline server functions in %s modules outside the rsc graph",
+    async (extension) => {
+      const plugins = await getPlugins();
+      await configurePluginRsc(plugins);
+      const plugin = plugins.find(
+        (candidate) => candidate.name === "vinext:server-function-directives",
+      )!;
+      const transform = unwrapHook(plugin.transform)!;
+      const id = path.join(APP_FIXTURE_DIR, "lib", `unit-test-inline${extension}`);
+      const environment = { name: "client", mode: "build" };
+
+      await expect(
+        transform.call(
+          { environment },
+          `export async function action() {\n  "use server";\n}`,
+          `${id}?v=1`,
+        ),
+      ).resolves.toBeUndefined();
+      await expect(transform.call({ environment }, inlineCacheCode, id)).resolves.toBeUndefined();
+    },
+  );
+
+  // In an app that also has a Pages Router, the browser and SSR graphs hold
+  // Pages Router modules too, which Next.js compiles outside its App Router
+  // layers and never rejects.
+  describe("with a Pages Router", () => {
+    const inlineServerCode = [`export async function action() {`, `  "use server";`, `}`].join(
+      "\n",
+    );
+    const clientReferenceId = path.join(APP_FIXTURE_DIR, "app", "unit-test-client.tsx");
+    const sharedId = path.join(APP_FIXTURE_DIR, "lib", "unit-test-shared.ts");
+    const pagesOnlyId = path.join(APP_FIXTURE_DIR, "lib", "unit-test-pages-only.ts");
+
+    async function setup() {
+      const plugins = await getHybridAppPlugins();
+      const manager = await configurePluginRsc(plugins);
+      manager.clientReferenceMetaMap[clientReferenceId] = {};
+      const plugin = plugins.find(
+        (candidate) => candidate.name === "vinext:server-function-directives",
+      )!;
+      return { transform: unwrapHook(plugin.transform)!, buildEnd: unwrapHook(plugin.buildEnd)! };
+    }
+
+    it("rejects a build's inline server functions only in modules its App Router graph reaches", async () => {
+      const { transform, buildEnd } = await setup();
+      const environment = { name: "client", mode: "build" };
+      await transform.call({ environment }, inlineServerCode, sharedId);
+      await transform.call({ environment }, inlineCacheCode, pagesOnlyId);
+      const imports: Record<string, string[]> = {
+        [clientReferenceId]: [],
+        [sharedId]: [],
+        [pagesOnlyId]: [],
+      };
+      const context = {
+        environment,
+        getModuleInfo: (id: string) =>
+          imports[id] && { importedIds: imports[id], dynamicallyImportedIds: [] },
+        error: (error: { message: string; id: string }) => {
+          throw Object.assign(new Error(error.message), { id: error.id });
+        },
+      };
+
+      expect(() => buildEnd.call(context)).not.toThrow();
+      imports[clientReferenceId] = [sharedId];
+      expect(() => buildEnd.call(context)).toThrow(
+        expect.objectContaining({
+          id: sharedId,
+          message: expect.stringContaining(
+            'It is not allowed to define inline "use server" annotated Server Actions in Client Components.',
+          ),
+        }),
+      );
+      imports[clientReferenceId] = [pagesOnlyId];
+      expect(() => buildEnd.call(context)).toThrow(/inline "use cache".*Client Component/);
+      // Rebuilt without the inline function, the module is no longer rejected.
+      await transform.call({ environment }, `export const value = 1;\n"use cache";`, pagesOnlyId);
+      expect(() => buildEnd.call(context)).not.toThrow();
+    });
+
+    it("rejects inline server functions in dev once an App Router importer is known", async () => {
+      const { transform } = await setup();
+      const importers = new Map<string, string[]>([[sharedId, []]]);
+      const environment = {
+        name: "client",
+        mode: "dev",
+        moduleGraph: {
+          getModuleById: (id: string) => ({
+            importers: new Set((importers.get(id) ?? []).map((importer) => ({ id: importer }))),
+          }),
+        },
+      };
+
+      await expect(
+        transform.call({ environment }, inlineServerCode, sharedId),
+      ).resolves.toBeUndefined();
+      importers.set(sharedId, [pagesOnlyId]);
+      importers.set(pagesOnlyId, [clientReferenceId]);
+      await expect(transform.call({ environment }, inlineServerCode, sharedId)).rejects.toThrow(
+        /inline "use server" annotated Server Actions in Client Components/,
+      );
+      await expect(
+        transform.call({ environment }, inlineCacheCode, clientReferenceId),
+      ).rejects.toThrow(/inline "use cache".*Client Component/);
+    });
+  });
+
+  it("checks Web Worker modules only in an app without a Pages Router", async () => {
+    const appPlugins = await getPlugins();
+    await configurePluginRsc(appPlugins);
+    const hybridPlugins = await getHybridAppPlugins();
+    await configurePluginRsc(hybridPlugins);
+    const workerApi = (plugins: Plugin[]) =>
+      // oxlint-disable-next-line typescript/no-explicit-any
+      (plugins.find((plugin) => plugin.name === "vinext:server-function-directives") as any).api;
+    const code = `export async function action() {\n  "use server";\n}`;
+
+    expect(() => workerApi(appPlugins).checkWorkerModule(parseAst(code), "/app/worker.ts")).toThrow(
+      /inline "use server" annotated Server Actions in Client Components/,
+    );
+    expect(() =>
+      workerApi(hybridPlugins).checkWorkerModule(parseAst(code), "/app/worker.ts"),
+    ).not.toThrow();
+    await expect(
+      workerApi(hybridPlugins).transformWorkerModule(inlineCacheCode, "/app/worker.ts", () => ""),
+    ).resolves.toBeUndefined();
+  });
+
   it("supports destructured file-level exports", async () => {
     const plugins = await getPlugins();
     await configurePluginRsc(plugins);
@@ -554,6 +812,24 @@ describe("plugin-rsc inline use-cache references", () => {
     expect(result!.code).toContain("registerCachedFunction($$import_getData");
   });
 
+  it("wraps a file-level cached layout's default export, like Next.js", async () => {
+    const plugins = await getPlugins();
+    await configurePluginRsc(plugins);
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    const transform = unwrapHook(plugin.transform)!;
+    const result = await transform.call(
+      { environment: { name: "rsc", mode: "build" } },
+      [
+        `"use cache";`,
+        `export default async function Layout({ children }) { return children; }`,
+      ].join("\n"),
+      path.join(APP_FIXTURE_DIR, "app", "cached-layout", "layout.tsx"),
+    );
+    expect(result!.code).toContain("registerCachedFunction(Layout");
+  });
+
   it("compiles cache modules shipped inside node_modules", async () => {
     const plugins = await getPlugins();
     await configurePluginRsc(plugins);
@@ -562,7 +838,7 @@ describe("plugin-rsc inline use-cache references", () => {
     )!;
     const packageId = path.join(APP_FIXTURE_DIR, "node_modules", "my-pkg", "index.js");
     const { filter } = plugin.transform as {
-      filter: { id: { include: RegExp; exclude: RegExp }; code: string };
+      filter: { id: { include: RegExp; exclude: RegExp }; code: RegExp };
     };
     expect(filter.id.include.test(packageId)).toBe(true);
     for (const extension of [".mjs", ".mts", ".jsx", ".ts", ".tsx"]) {
@@ -574,13 +850,34 @@ describe("plugin-rsc inline use-cache references", () => {
     }
     expect(filter.id.include.test(moduleId)).toBe(false);
     expect(filter.id.exclude.test(packageId)).toBe(false);
-    expect(filter.code).toBe("use cache");
+    expect(filter.code.test(fileCacheCode)).toBe(true);
+    expect(filter.code.test(`export const value = 1;`)).toBe(false);
     const result = await unwrapHook(plugin.transform)!.call(
       { environment: { name: "rsc", mode: "build" } },
       fileCacheCode,
       packageId,
     );
     expect(result!.code).toContain("registerCachedFunction(getData");
+  });
+
+  it("rejects inline use-server functions shipped inside node_modules outside the rsc graph", async () => {
+    const plugins = await getPlugins();
+    await configurePluginRsc(plugins);
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives:node-modules",
+    )!;
+    const packageId = path.join(APP_FIXTURE_DIR, "node_modules", "my-pkg", "index.js");
+    const source = [`export async function action() {`, `  "use server";`, `}`].join("\n");
+    const { filter } = plugin.transform as { filter: { code: RegExp } };
+    expect(filter.code.test(source)).toBe(true);
+    const transform = unwrapHook(plugin.transform)!;
+
+    await expect(
+      transform.call({ environment: { name: "client", mode: "build" } }, source, packageId),
+    ).rejects.toThrow(/inline "use server" annotated Server Actions in Client Components/);
+    await expect(
+      transform.call({ environment: { name: "rsc", mode: "build" } }, source, packageId),
+    ).resolves.toBeUndefined();
   });
 
   it("compiles app source modules of every ES module extension", async () => {
@@ -679,6 +976,60 @@ describe("plugin-rsc inline use-cache references", () => {
       ).rejects.toThrow(/non async function/);
     },
   );
+
+  it("leaves the empty generateStaticParams error factory of a file-level cache page alone", async () => {
+    // Next.js appends the factory after its server actions pass
+    // (chain_transforms.rs:317 then 362), so the module's "use cache" never
+    // sees it. vinext appends it first, in a pre transform.
+    const injected = injectEmptyGenerateStaticParamsErrorFactory(
+      [
+        `"use cache";`,
+        `export async function generateStaticParams() { return [{ slug: "a" }]; }`,
+        `export default async function Page() { return null; }`,
+      ].join("\n"),
+      moduleId,
+    );
+    expect(injected!.code).toContain(`export const ${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT} =`);
+
+    const code = await transformRsc(injected!.code);
+    expect(code).toContain(`export const ${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT} =`);
+    expect(code).not.toMatch(
+      new RegExp(
+        `registerCachedFunction\\([^;]*"[^"]*:${EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT}"`,
+      ),
+    );
+    expect(Object.keys(getCacheWrapperOptionsByName(code)).sort()).toEqual([
+      "default",
+      "generateStaticParams",
+    ]);
+  });
+
+  it("leaves the empty generateStaticParams error factory alone in the ssr graph", async () => {
+    // The factory is injected for every server consumer, the SSR graph's
+    // included, whose proxy compile validates exports separately.
+    const injected = injectEmptyGenerateStaticParamsErrorFactory(
+      [
+        `"use cache";`,
+        `export async function generateStaticParams() { return [{ slug: "a" }]; }`,
+        `export default async function Page() { return null; }`,
+      ].join("\n"),
+      moduleId,
+    );
+    const plugins = await getPlugins();
+    await configurePluginRsc(plugins);
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    // Before the fix this rejected with "unsupported non async function".
+    const result = await unwrapHook(plugin.transform)!.call(
+      { environment: { name: "ssr", mode: "build" } },
+      injected!.code,
+      moduleId,
+    );
+    expect(result?.code ?? "").not.toMatch(
+      /registerServerReference[^;]*__next_create_empty_gsp_error/,
+    );
+  });
 
   it.each(["rsc", "ssr", "client"])(
     "allows scalar route segment config exports from file-level cache pages in the %s graph",
@@ -1028,6 +1379,10 @@ describe("plugin-rsc inline use-cache references", () => {
         expect(calls).toBe(2);
       }
     },
+    // vinext:config scans the whole app-basic fixture (its app/ alone holds
+    // hundreds of routes): measured at 6-15 s on a loaded machine, past the
+    // 5 s default, while the cache calls take under 200 ms.
+    30_000,
   );
 
   it.each(["ssr", "client"])(

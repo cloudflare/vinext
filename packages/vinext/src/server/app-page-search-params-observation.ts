@@ -9,12 +9,20 @@ import {
   type ThenableParams,
   type ThenableParamsObserver,
 } from "vinext/shims/thenable-params";
+import type { SearchParamsGate } from "vinext/shims/search-params-gate";
 import type { AppPageSearchParams } from "./app-page-head.js";
 import { searchParamsToRecord } from "../utils/query.js";
 
 type ClientPageSsrSearchParamsOptions = {
   isForceStatic?: boolean;
   isPprFallbackShell?: boolean;
+  /**
+   * The render's SSR `useSearchParams()` gate, which a client page's
+   * `searchParams` wait on with Cache Components.
+   */
+  searchParamsGate?: SearchParamsGate;
+  /** Runs when the gate bails out a client page's `searchParams`, which hang. */
+  onSearchParamsHang?: () => Promise<never>;
 };
 
 function markAppPageSearchParamsAccess(): void {
@@ -48,7 +56,9 @@ export function createAppPageMetadataSearchParamsObserver(
 export function makeObservedAppPageSearchParamsThenable(
   pageSearchParams: AppPageSearchParams,
 ): ThenableParams<AppPageSearchParams> {
-  return makeThenableParams(pageSearchParams, createAppPageSearchParamsObserver());
+  return makeThenableParams(pageSearchParams, createAppPageSearchParamsObserver(), {
+    isSearchParams: true,
+  });
 }
 
 /**
@@ -98,7 +108,46 @@ function makeClientPageSsrSearchParamsThenableFromRecord(
   pageSearchParams: AppPageSearchParams,
   options: ClientPageSsrSearchParamsOptions,
 ): ThenableParams<AppPageSearchParams> {
-  return options.isForceStatic !== true && options.isPprFallbackShell !== true
-    ? makeObservedAppPageSearchParamsThenable(pageSearchParams)
-    : makeThenableParams(pageSearchParams);
+  if (options.isForceStatic === true || options.isPprFallbackShell === true) {
+    return makeThenableParams(pageSearchParams, undefined, { isSearchParams: true });
+  }
+  if (!options.searchParamsGate) return makeObservedAppPageSearchParamsThenable(pageSearchParams);
+  return makeThenableParams(
+    pageSearchParams,
+    createGatedClientPageSearchParamsObserver(options.searchParamsGate, options.onSearchParamsHang),
+    { isSearchParams: true },
+  );
+}
+
+/**
+ * With Cache Components, Next.js's prerender hands a client page `searchParams`
+ * that never resolve (`createSearchParamsFromClient`), and a route whose server
+ * render is static is stored with the page's Suspense boundary rendering in
+ * the browser (app-render.tsx). So awaiting them waits for the render's
+ * `useSearchParams()` gate: once the render is dynamic they resolve to the
+ * query, and the read counts as usual; once it settles static, they never
+ * settle, so the page can't catch the bail-out, and the render is aborted
+ * (`onHang`), which renders the nearest Suspense boundary in the browser.
+ * Reading a key synchronously still reads the query at once and marks the
+ * render dynamic.
+ */
+function createGatedClientPageSearchParamsObserver(
+  gate: SearchParamsGate,
+  onHang: (() => Promise<never>) | undefined,
+): ThenableParamsObserver {
+  // Created on the first continuation, so a page that never awaits them
+  // registers no hang.
+  let gated: Promise<unknown> | null = null;
+  return {
+    ...createAppPageSearchParamsObserver(),
+    deferContinuation(continueWith) {
+      gated ??= gate.decided.then(() => {
+        if (gate.decision === "bailout") {
+          return onHang?.() ?? new Promise<never>(() => {});
+        }
+        return continueWith();
+      });
+      return gated;
+    },
+  };
 }

@@ -1,21 +1,7 @@
 import type { IncomingHttpHeaders, OutgoingHttpHeaders } from "node:http";
 
-const ESCAPE_REGEX = /[&><\u2028\u2029]/;
+const CSP_NONCE_SOURCE_REGEX = /^'nonce-([A-Za-z0-9+/_-]+={0,2})'$/;
 type NodeHeaders = IncomingHttpHeaders | OutgoingHttpHeaders;
-
-function getNodeHeaderValue(
-  headers: NodeHeaders | null | undefined,
-  key: "content-security-policy" | "content-security-policy-report-only",
-): string | undefined {
-  const value = headers?.[key];
-  if (Array.isArray(value)) {
-    return value.join(", ");
-  }
-  if (value == null) {
-    return undefined;
-  }
-  return String(value);
-}
 
 export function getScriptNonceFromHeader(cspHeaderValue: string): string | undefined {
   const directives = cspHeaderValue.split(";").map((directive) => directive.trim());
@@ -32,24 +18,15 @@ export function getScriptNonceFromHeader(cspHeaderValue: string): string | undef
     return undefined;
   }
 
-  const nonce = directive
-    .split(" ")
-    .slice(1)
-    .map((source) => source.trim())
-    .find((source) => source.startsWith("'nonce-") && source.length > 8 && source.endsWith("'"))
-    ?.slice(7, -1);
-
-  if (!nonce) {
-    return undefined;
+  // The first well-formed nonce wins. A malformed one (anything outside the
+  // base64/base64url alphabet, such as `"><script>`) is skipped, so the
+  // request renders without it instead of failing, as Next.js does
+  // (server/app-render/get-script-nonce-from-header.tsx, CSP_NONCE_SOURCE_REGEX).
+  for (const source of directive.split(/\s+/).slice(1)) {
+    const match = CSP_NONCE_SOURCE_REGEX.exec(source.trim());
+    if (match) return match[1];
   }
-
-  if (ESCAPE_REGEX.test(nonce)) {
-    throw new Error(
-      "Nonce value from Content-Security-Policy contained HTML escape characters.\nLearn more: https://nextjs.org/docs/messages/nonce-contained-invalid-characters",
-    );
-  }
-
-  return nonce;
+  return undefined;
 }
 
 export function getScriptNonceFromHeaders(headers: Headers | null | undefined): string | undefined {
@@ -63,18 +40,18 @@ export function getScriptNonceFromHeaders(headers: Headers | null | undefined): 
   return getScriptNonceFromHeader(csp);
 }
 
+// Only a single string value is read: an array (a header sent more than once)
+// or a number yields no nonce, as in Next.js's getScriptNonceFromHeaders
+// (server/app-render/get-script-nonce-from-header.tsx:9-17, `typeof csp ===
+// 'string'`). An empty Content-Security-Policy falls back to the report-only
+// header there too (`||`).
 function getScriptNonceFromNodeHeaders(
   headers: NodeHeaders | null | undefined,
 ): string | undefined {
   const csp =
-    getNodeHeaderValue(headers, "content-security-policy") ??
-    getNodeHeaderValue(headers, "content-security-policy-report-only");
+    headers?.["content-security-policy"] || headers?.["content-security-policy-report-only"];
 
-  if (!csp) {
-    return undefined;
-  }
-
-  return getScriptNonceFromHeader(csp);
+  return typeof csp === "string" ? getScriptNonceFromHeader(csp) : undefined;
 }
 
 export function getScriptNonceFromNodeHeaderSources(

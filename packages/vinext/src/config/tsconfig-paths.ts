@@ -31,10 +31,75 @@ import { isUnknownRecord as isRecord } from "../utils/record.js";
 const TSCONFIG_FILES = ["tsconfig.json", "jsconfig.json"];
 const CONFIG_DIR_TEMPLATE_RE = /\$\{configDir\}/g;
 
+/**
+ * The `compilerOptions` Next.js passes to its SWC transform
+ * (packages/next/src/build/swc/options.ts), as tsconfig/jsconfig set them.
+ */
+export type SwcCompilerOptions = {
+  jsxImportSource?: string;
+  experimentalDecorators?: boolean;
+  emitDecoratorMetadata?: boolean;
+  useDefineForClassFields?: boolean;
+};
+
+const SWC_BOOLEAN_OPTIONS = [
+  "experimentalDecorators",
+  "emitDecoratorMetadata",
+  "useDefineForClassFields",
+] as const;
+
+/**
+ * The `compilerOptions` Rolldown's transform reads from the tsconfig Vite
+ * passes it (rolldown_common tsconfig_merge.rs, v1.2.9). A dev server only
+ * reads them at startup, and Vite reloads only for files named
+ * `tsconfig.json`, so the dev watcher compares them across the whole chain.
+ */
+const TRANSFORM_COMPILER_OPTIONS = [
+  "target",
+  "jsx",
+  "jsxFactory",
+  "jsxFragmentFactory",
+  "jsxImportSource",
+  "experimentalDecorators",
+  "emitDecoratorMetadata",
+  "useDefineForClassFields",
+  "strict",
+  "strictNullChecks",
+  "verbatimModuleSyntax",
+  "preserveValueImports",
+  "importsNotUsedAsValues",
+] as const;
+
 type TsconfigPathResolution = {
   aliases: Record<string, string>;
   baseUrl: string | null;
+  swcCompilerOptions: SwcCompilerOptions;
+  // The effective TRANSFORM_COMPILER_OPTIONS (own or inherited), as written;
+  // `null` is an explicit reset.
+  transformCompilerOptions: Record<string, unknown>;
 };
+
+function readTransformCompilerOptions(
+  compilerOptions: Record<string, unknown>,
+): Record<string, unknown> {
+  const options: Record<string, unknown> = {};
+  for (const key of TRANSFORM_COMPILER_OPTIONS) {
+    if (key in compilerOptions) options[key] = compilerOptions[key];
+  }
+  return options;
+}
+
+function readSwcCompilerOptions(compilerOptions: Record<string, unknown>): SwcCompilerOptions {
+  const options: SwcCompilerOptions = {};
+  if (typeof compilerOptions.jsxImportSource === "string") {
+    options.jsxImportSource = compilerOptions.jsxImportSource;
+  }
+  for (const key of SWC_BOOLEAN_OPTIONS) {
+    const value = compilerOptions[key];
+    if (typeof value === "boolean") options[key] = value;
+  }
+  return options;
+}
 
 function tsconfigPathCandidates(candidate: string): string[] {
   return candidate.endsWith(".json")
@@ -60,7 +125,7 @@ function resolveTsconfigPathCandidate(candidate: string): string | null {
  * packages/next/src/build/next-config-ts/transpile-config.ts, where parents
  * are iterated in order and later entries override earlier ones.
  */
-function normalizeExtends(extendsField: unknown): string[] {
+export function normalizeExtends(extendsField: unknown): string[] {
   if (typeof extendsField === "string") return [extendsField];
   if (Array.isArray(extendsField)) {
     return extendsField.filter((value): value is string => typeof value === "string");
@@ -72,16 +137,21 @@ function isRelativeExtends(specifier: string): boolean {
   return specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("\\");
 }
 
-function resolveTsconfigExtends(configPath: string, specifier: string): string | null {
+export function resolveTsconfigExtends(configPath: string, specifier: string): string | null {
   const fromDir = path.dirname(configPath);
   if (isRelativeExtends(specifier)) {
     return resolveTsconfigPathCandidate(path.resolve(fromDir, specifier));
   }
 
   const requireFromConfig = createRequire(configPath);
-  const candidates = [specifier, `${specifier}.json`, path.join(specifier, "tsconfig.json")];
+  const packageConfig = resolvePackageTsconfig(requireFromConfig, specifier);
+  if (packageConfig) return packageConfig;
 
-  for (const item of candidates) {
+  try {
+    const resolved = toSlash(requireFromConfig.resolve(specifier));
+    if (resolved.endsWith(".json")) return resolved;
+  } catch {}
+  for (const item of [`${specifier}.json`, path.join(specifier, "tsconfig.json")]) {
     try {
       return toSlash(requireFromConfig.resolve(item));
     } catch {}
@@ -90,19 +160,62 @@ function resolveTsconfigExtends(configPath: string, specifier: string): string |
   return null;
 }
 
+/**
+ * A package named by `extends` (`"shared-config"`, `"@org/config"`): its
+ * `exports` JSON entry, else its package.json `tsconfig` field, else its
+ * `tsconfig.json`. Next.js's `resolvePackageTsConfig`
+ * (packages/next/src/lib/typescript/loadTsConfig.ts).
+ */
+function resolvePackageTsconfig(
+  requireFromConfig: NodeJS.Require,
+  specifier: string,
+): string | null {
+  const parts = specifier.split("/");
+  if (parts.length !== (specifier.startsWith("@") ? 2 : 1)) return null;
+  try {
+    const packageJsonPath = toSlash(requireFromConfig.resolve(`${specifier}/package.json`));
+    const packageJson: unknown = JSON.parse(fs.readFileSync(packageJsonPath, "utf-8"));
+    if (!isRecord(packageJson)) return null;
+    if (packageJson.exports !== undefined) {
+      try {
+        const exported = toSlash(requireFromConfig.resolve(specifier));
+        if (exported.endsWith(".json")) return exported;
+      } catch {}
+    }
+    const packageDir = path.dirname(packageJsonPath);
+    const candidate =
+      typeof packageJson.tsconfig === "string"
+        ? path.resolve(packageDir, packageJson.tsconfig)
+        : path.join(packageDir, "tsconfig");
+    for (const item of candidate.endsWith(".json")
+      ? [candidate]
+      : [candidate, `${candidate}.json`]) {
+      if (fs.existsSync(item) && fs.statSync(item).isFile()) return item;
+    }
+  } catch {}
+  return null;
+}
+
 function materializeAliases(
   pathsConfig: Record<string, unknown>,
   baseUrl: string,
+  rootConfigDir: string,
 ): Record<string, string> {
   const aliases: Record<string, string> = {};
 
   for (const [find, rawTargets] of Object.entries(pathsConfig)) {
-    const target = Array.isArray(rawTargets)
+    const declaredTarget = Array.isArray(rawTargets)
       ? rawTargets.find((value): value is string => typeof value === "string")
       : typeof rawTargets === "string"
         ? rawTargets
         : null;
-    if (!target) continue;
+    if (!declaredTarget) continue;
+    // A leading `${configDir}` is the directory of the config the chain
+    // starts from (TypeScript 5.5); the result is absolute, so `baseUrl` no
+    // longer applies.
+    const target = declaredTarget.startsWith("${configDir}")
+      ? toSlash(path.join(rootConfigDir, declaredTarget.slice("${configDir}".length)))
+      : declaredTarget;
 
     if (find.includes("*") || target.includes("*")) {
       // Only support trailing wildcard (the common `"@/*": ["./src/*"]` form).
@@ -126,7 +239,7 @@ function materializeAliases(
 }
 
 function emptyResolution(): TsconfigPathResolution {
-  return { aliases: {}, baseUrl: null };
+  return { aliases: {}, baseUrl: null, swcCompilerOptions: {}, transformCompilerOptions: {} };
 }
 
 function loadResolutionFromTsconfigFile(
@@ -189,6 +302,11 @@ function readResolutionFromTsconfigFile(
       resolution = {
         aliases: { ...resolution.aliases, ...parent.aliases },
         baseUrl: parent.baseUrl ?? resolution.baseUrl,
+        swcCompilerOptions: { ...resolution.swcCompilerOptions, ...parent.swcCompilerOptions },
+        transformCompilerOptions: {
+          ...resolution.transformCompilerOptions,
+          ...parent.transformCompilerOptions,
+        },
       };
     }
   }
@@ -204,6 +322,14 @@ function readResolutionFromTsconfigFile(
         )
       : null;
   const baseUrl = ownBaseUrl ?? resolution.baseUrl;
+  const swcCompilerOptions = {
+    ...resolution.swcCompilerOptions,
+    ...(compilerOptions ? readSwcCompilerOptions(compilerOptions) : {}),
+  };
+  const transformCompilerOptions = {
+    ...resolution.transformCompilerOptions,
+    ...(compilerOptions ? readTransformCompilerOptions(compilerOptions) : {}),
+  };
 
   const pathsConfig =
     compilerOptions && isRecord(compilerOptions.paths) ? compilerOptions.paths : null;
@@ -211,6 +337,8 @@ function readResolutionFromTsconfigFile(
     return {
       aliases: resolution.aliases,
       baseUrl,
+      swcCompilerOptions,
+      transformCompilerOptions,
     };
   }
 
@@ -219,9 +347,11 @@ function readResolutionFromTsconfigFile(
   return {
     aliases: {
       ...resolution.aliases,
-      ...materializeAliases(pathsConfig, pathsBaseUrl),
+      ...materializeAliases(pathsConfig, pathsBaseUrl, rootConfigDir),
     },
     baseUrl,
+    swcCompilerOptions,
+    transformCompilerOptions,
   };
 }
 
@@ -248,6 +378,8 @@ export function loadTsconfigResolutionForRoot(projectRoot: string): TsconfigPath
         Object.entries(resolution.aliases).sort((a, b) => b[0].length - a[0].length),
       ),
       baseUrl: resolution.baseUrl,
+      swcCompilerOptions: resolution.swcCompilerOptions,
+      transformCompilerOptions: resolution.transformCompilerOptions,
     };
   }
   return emptyResolution();
@@ -258,6 +390,11 @@ export type NextTsconfig = {
   configPath: string | null;
   // Its explicit `compilerOptions.baseUrl` (own or inherited).
   baseUrl: string | null;
+  // The compiler options Next.js passes to SWC (own or inherited).
+  swcCompilerOptions: SwcCompilerOptions;
+  // The compiler options Rolldown's transform reads (own or inherited), which
+  // the dev watcher compares.
+  transformCompilerOptions?: Record<string, unknown>;
   // The candidate configs and every config the selected one extends, including
   // missing relative parents.
   watchFiles: string[];
@@ -277,10 +414,16 @@ export function loadNextTsconfig(projectRoot: string, configuredPath?: string): 
   ];
   const readConfigs = new Set<string>();
   const configPath = candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
-  const baseUrl = configPath
-    ? loadResolutionFromTsconfigFile(configPath, new Set(), readConfigs).baseUrl
-    : null;
-  return { configPath, baseUrl, watchFiles: [...new Set([...candidates, ...readConfigs])] };
+  const resolution = configPath
+    ? loadResolutionFromTsconfigFile(configPath, new Set(), readConfigs)
+    : emptyResolution();
+  return {
+    configPath,
+    baseUrl: resolution.baseUrl,
+    swcCompilerOptions: resolution.swcCompilerOptions,
+    transformCompilerOptions: resolution.transformCompilerOptions,
+    watchFiles: [...new Set([...candidates, ...readConfigs])],
+  };
 }
 
 /**

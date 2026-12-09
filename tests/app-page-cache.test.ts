@@ -6,7 +6,7 @@ import {
   finalizeAppPageHtmlCacheResponse,
   finalizeAppPageRscCacheResponse,
   readAppPageCacheResponse,
-  readAppPageFallbackShellCacheResponse,
+  serveAppPageFallbackShellCacheEntry,
   scheduleAppPageRscCacheWrite,
 } from "../packages/vinext/src/server/app-page-cache.js";
 import {
@@ -798,6 +798,139 @@ describe("app page cache helpers", () => {
     ]);
   });
 
+  it.each([
+    { isRscRequest: false, isStale: false },
+    { isRscRequest: false, isStale: true },
+    { isRscRequest: true, isStale: false },
+    { isRscRequest: true, isStale: true },
+  ])(
+    "misses a path's own shell stored under its page key without regenerating it (RSC: $isRscRequest, stale: $isStale)",
+    async ({ isRscRequest, isStale }) => {
+      const cacheOutcomes: AppPageCacheOutcomeMetric[] = [];
+      const reads: (ISRCacheEntry | null)[] = [];
+      // Beside the page's RSC payload, the shell has no document of its own.
+      const shell = buildISRCacheEntry(
+        buildCachedAppPageValue(
+          markAppPprDynamicFallbackShellHtml(isRscRequest ? "" : "<!DOCTYPE html><h1>shell"),
+        ),
+        isStale,
+      );
+
+      const response = await readAppPageCacheResponse({
+        cleanPathname: "/cached",
+        clearRequestContext() {
+          throw new Error("an own shell is not a page hit");
+        },
+        isRscRequest,
+        async isrGet() {
+          return shell;
+        },
+        isrHtmlKey(pathname) {
+          return "html:" + pathname;
+        },
+        isrRscKey(pathname) {
+          return "rsc:" + pathname;
+        },
+        async isrSet() {},
+        onPageEntryRead(cached) {
+          reads.push(cached);
+        },
+        recordCacheOutcome(metric) {
+          cacheOutcomes.push(metric);
+        },
+        revalidateSeconds: 60,
+        async renderFreshPageForCache() {
+          throw new Error("an own shell does not regenerate as a page");
+        },
+        scheduleBackgroundRegeneration() {
+          throw new Error("an own shell does not regenerate as a page");
+        },
+      });
+
+      expect(response).toBeNull();
+      // The request resumes the shell it read.
+      expect(reads).toEqual([shell]);
+      expect(cacheOutcomes).toEqual([
+        isRscRequest
+          ? { artifact: "rsc", cacheKey: "rsc:/cached", outcome: "miss", reason: "own-shell-entry" }
+          : {
+              artifact: "html",
+              cacheKey: "html:/cached",
+              outcome: "miss",
+              reason: "own-shell-entry",
+            },
+      ]);
+    },
+  );
+
+  it("doesn't take an RSC variant's read for the read of its page's own shell", async () => {
+    const reads: (ISRCacheEntry | null)[] = [];
+    const isrGet = vi.fn(async (_key: string) => null);
+
+    await readAppPageCacheResponse({
+      cleanPathname: "/cached",
+      clearRequestContext() {},
+      isRscRequest: true,
+      isrGet,
+      isrHtmlKey(pathname) {
+        return "html:" + pathname;
+      },
+      isrRscKey(pathname, _mountedSlotsHeader, renderMode) {
+        return renderMode && renderMode !== "navigation"
+          ? `rsc:${pathname}:${renderMode}`
+          : `rsc:${pathname}`;
+      },
+      async isrSet() {},
+      onPageEntryRead(cached) {
+        reads.push(cached);
+      },
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      revalidateSeconds: 60,
+      async renderFreshPageForCache() {
+        throw new Error("a miss does not regenerate");
+      },
+      scheduleBackgroundRegeneration() {
+        throw new Error("a miss does not regenerate");
+      },
+    });
+
+    expect(isrGet.mock.calls.map(([key]) => key)).toEqual([
+      `rsc:/cached:${APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL}`,
+    ]);
+    expect(reads).toEqual([]);
+  });
+
+  it("serves a page whose document renders a shell's marker inside it", async () => {
+    const response = await readAppPageCacheResponse({
+      cleanPathname: "/cached",
+      clearRequestContext() {},
+      isRscRequest: false,
+      async isrGet() {
+        return buildISRCacheEntry(
+          buildCachedAppPageValue(
+            `<html><body>${markAppPprDynamicFallbackShellHtml("<p>page</p>")}</body></html>`,
+          ),
+        );
+      },
+      isrHtmlKey(pathname) {
+        return "html:" + pathname;
+      },
+      isrRscKey(pathname) {
+        return "rsc:" + pathname;
+      },
+      async isrSet() {},
+      revalidateSeconds: 60,
+      async renderFreshPageForCache() {
+        throw new Error("a fresh page does not regenerate");
+      },
+      scheduleBackgroundRegeneration() {
+        throw new Error("a fresh page does not regenerate");
+      },
+    });
+
+    expect(response?.headers.get("x-vinext-cache")).toBe("HIT");
+  });
+
   it("serves cached HIT responses for query-bearing requests with negative searchParams proof", async () => {
     let didClearRequestContext = false;
 
@@ -1061,17 +1194,19 @@ describe("app page cache helpers", () => {
     expect(response?.headers.get("x-vinext-cache")).toBe("STALE");
     await scheduledRegenerations[0]();
     expect(isrHtmlKey).toHaveBeenCalledOnce();
+    // The document first: Next.js writes both parts as one entry
+    // (server/response-cache/index.ts, v16.4.6).
     expect(isrSetCalls).toEqual([
-      {
-        key: "rsc:/stale-html:none",
-        expireSeconds: 20,
-        linkHeader: undefined,
-        revalidateSeconds: 10,
-      },
       {
         key: "html:/stale-html",
         expireSeconds: 20,
         linkHeader: "</fresh.css>; rel=preload; as=style",
+        revalidateSeconds: 10,
+      },
+      {
+        key: "rsc:/stale-html:none",
+        expireSeconds: 20,
+        linkHeader: undefined,
         revalidateSeconds: 10,
       },
     ]);
@@ -1128,7 +1263,8 @@ describe("app page cache helpers", () => {
   );
 
   // Next.js keeps a page's document and RSC payload in one entry, so an RSC
-  // request regenerates the document too.
+  // request regenerates the document too, and both become readable at once
+  // (server/response-cache/index.ts, v16.4.6): the document is written first.
   // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
   it.each([
     {
@@ -1137,7 +1273,8 @@ describe("app page cache helpers", () => {
       html: "<h1>fresh</h1>",
       renderDocument: true,
       scheduledKey: "html:/stale",
-      stored: ["rsc:/stale", "html:/stale"],
+      servedCacheState: "STALE",
+      stored: ["html:/stale", "rsc:/stale"],
     },
     {
       label: "a navigation whose shell's special error has no document",
@@ -1145,6 +1282,7 @@ describe("app page cache helpers", () => {
       html: "",
       renderDocument: true,
       scheduledKey: "html:/stale",
+      servedCacheState: "STALE",
       stored: ["rsc:/stale"],
     },
     {
@@ -1153,6 +1291,7 @@ describe("app page cache helpers", () => {
       html: "<h1>fresh</h1>",
       renderDocument: false,
       scheduledKey: "rsc:/stale:prefetch-loading-shell",
+      servedCacheState: "STALE",
       stored: ["rsc:/stale:prefetch-loading-shell"],
     },
     {
@@ -1161,6 +1300,7 @@ describe("app page cache helpers", () => {
       html: "<h1>fresh</h1>",
       renderDocument: false,
       scheduledKey: "rsc:/stale:photo",
+      servedCacheState: "STALE",
       stored: ["rsc:/stale:photo"],
     },
     {
@@ -1169,11 +1309,13 @@ describe("app page cache helpers", () => {
       html: "<h1>fresh</h1>",
       renderDocument: false,
       scheduledKey: "rsc:/stale",
+      // It renders dynamically instead (cloudflare/vinext#4517).
+      servedCacheState: null,
       stored: ["rsc:/stale"],
     },
   ] as const)(
     "regenerates the document beside the RSC entry only for $label",
-    async ({ options, html, renderDocument, scheduledKey, stored }) => {
+    async ({ options, html, renderDocument, scheduledKey, servedCacheState, stored }) => {
       const scheduled: Array<{ key: string; renderFn: () => Promise<void> }> = [];
       const isrSet = vi.fn<AppPageCacheSetter>(async () => {});
       const renderFreshPageForCache = vi.fn(async () => ({
@@ -1213,7 +1355,7 @@ describe("app page cache helpers", () => {
         ...options,
       });
 
-      expect(response?.headers.get("x-vinext-cache")).toBe("STALE");
+      expect(response?.headers.get("x-vinext-cache") ?? null).toBe(servedCacheState);
       expect(scheduled.map(({ key }) => key)).toEqual([scheduledKey]);
       await scheduled[0].renderFn();
       expect(renderFreshPageForCache).toHaveBeenCalledWith({ renderDocument });
@@ -1222,6 +1364,63 @@ describe("app page cache helpers", () => {
       if (storedHtml) {
         expect(storedHtml.html).toBe("<h1>fresh</h1>");
         expect(storedHtml.rscData).toBeUndefined();
+      }
+    },
+  );
+
+  // Regression: cloudflare/vinext#4517, from Next.js #100854
+  // (test/production/app-dir/cache-components-static-navigation). Under PPR a
+  // navigation reuses a fresh stored payload, and renders a stale one
+  // dynamically while it regenerates in the background.
+  it.each([
+    { label: "fresh", isStale: false, cacheState: "HIT", regenerations: 0 },
+    { label: "stale", isStale: true, cacheState: null, regenerations: 1 },
+  ] as const)(
+    "answers a dynamic RSC request under PPR from a $label entry as Next.js does",
+    async ({ isStale, cacheState, regenerations }) => {
+      const scheduled: Array<() => Promise<void>> = [];
+      const recordCacheOutcome = vi.fn();
+      const response = await readAppPageCacheResponse({
+        cleanPathname: "/static",
+        clearRequestContext() {},
+        isDynamicRscRequest: true,
+        isRoutePPREnabled: true,
+        isRscRequest: true,
+        async isrGet() {
+          return buildISRCacheEntry(
+            buildCachedAppPageValue("", new TextEncoder().encode("stored-flight").buffer),
+            isStale,
+          );
+        },
+        isrHtmlKey(pathname) {
+          return "html:" + pathname;
+        },
+        isrRscKey(pathname) {
+          return "rsc:" + pathname;
+        },
+        isrSet: vi.fn<AppPageCacheSetter>(async () => {}),
+        recordCacheOutcome,
+        revalidateSeconds: 60,
+        async renderFreshPageForCache() {
+          return {
+            ...queryInvariantRegenObservations(),
+            usedDynamicApi: false,
+            html: "<h1>fresh</h1>",
+            rscData: new TextEncoder().encode("fresh-flight").buffer,
+            tags: [],
+          };
+        },
+        scheduleBackgroundRegeneration(_key, renderFn) {
+          scheduled.push(renderFn);
+        },
+      });
+
+      expect(response?.headers.get("x-vinext-cache") ?? null).toBe(cacheState);
+      expect(scheduled).toHaveLength(regenerations);
+      if (isStale) {
+        expect(recordCacheOutcome).toHaveBeenCalledWith(
+          expect.objectContaining({ outcome: "miss", reason: "stale-dynamic-rsc" }),
+        );
       }
     },
   );
@@ -1274,14 +1473,16 @@ describe("app page cache helpers", () => {
     expect(response?.headers.get("x-vinext-cache")).toBe("STALE");
     await scheduledRegenerations[0]();
 
+    // The document first: Next.js writes both parts as one entry
+    // (server/response-cache/index.ts, v16.4.6).
     expect(isrSetCalls).toEqual([
       {
-        key: "rsc:/config-and-fetch-revalidate:none",
+        key: "html:/config-and-fetch-revalidate",
         expireSeconds: undefined,
         revalidateSeconds: 3,
       },
       {
-        key: "html:/config-and-fetch-revalidate",
+        key: "rsc:/config-and-fetch-revalidate:none",
         expireSeconds: undefined,
         revalidateSeconds: 3,
       },
@@ -1335,64 +1536,69 @@ describe("app page cache helpers", () => {
       const cacheControl = renderCacheControl
         ? { revalidate: Infinity, expire: 600 }
         : { revalidate: Infinity };
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
       expect(isrSetCalls).toEqual([
-        ["rsc:/static", cacheControl],
         ["html:/static", cacheControl],
+        ["rsc:/static", cacheControl],
       ]);
     });
   }
 
-  it("serves stale static fallback shells without regenerating the shared shell key", async () => {
+  it("serves a stale static fallback shell and regenerates it", async () => {
     const debugCalls: Array<[string, string]> = [];
+    const scheduleRegeneration = vi.fn();
 
-    const response = await readAppPageFallbackShellCacheResponse({
+    const response = await serveAppPageFallbackShellCacheEntry({
       clearRequestContext() {},
-      async isrGet() {
-        return buildISRCacheEntry(
-          buildCachedAppPageValue("<html><head></head><body>stale shell</body></html>"),
-          true,
-          { revalidate: 60, expire: 300 },
-        );
-      },
+      cached: buildISRCacheEntry(
+        buildCachedAppPageValue("<html><head></head><body>stale shell</body></html>"),
+        true,
+        { revalidate: 60, expire: 300 },
+      ),
       isrDebug(event, detail) {
         debugCalls.push([event, detail]);
-      },
-      isrFallbackShellHtmlKey(pathname) {
-        return "html:" + pathname;
       },
       fallbackPathname: "/en/blog/[slug]",
       expireSeconds: 300,
       middlewareHeaders: new Headers({ "X-From-Middleware": "yes" }),
       revalidateSeconds: 60,
+      resumeDynamicShell() {
+        throw new Error("a static shell is not resumed");
+      },
+      scheduleRegeneration,
       rewriteHtml(html) {
         return html.replace("stale shell", "rewritten stale shell");
       },
     });
 
-    expect(response?.headers.get("x-vinext-cache")).toBe("STALE");
-    expect(response?.headers.get("x-from-middleware")).toBe("yes");
-    await expect(response?.text()).resolves.toContain("rewritten stale shell");
+    expect(response).toBeInstanceOf(Response);
+    const served = response as Response;
+    expect(served.headers.get("x-vinext-cache")).toBe("STALE");
+    expect(served.headers.get("x-from-middleware")).toBe("yes");
+    await expect(served.text()).resolves.toContain("rewritten stale shell");
     expect(debugCalls).toContainEqual(["STALE (fallback shell)", "/en/blog/[slug]"]);
+    expect(scheduleRegeneration).toHaveBeenCalledOnce();
   });
 
   it("does not serve a hard-expired static fallback shell", async () => {
+    const scheduleRegeneration = vi.fn();
     const clearRequestContext = vi.fn();
-    const response = await readAppPageFallbackShellCacheResponse({
+    const response = await serveAppPageFallbackShellCacheEntry({
       clearRequestContext,
-      async isrGet() {
-        return {
-          ...buildISRCacheEntry(
-            buildCachedAppPageValue("<html><head></head><body>expired shell</body></html>"),
-            true,
-          ),
-          isExpired: true,
-        };
-      },
-      isrFallbackShellHtmlKey(pathname) {
-        return `html:${pathname}`;
+      cached: {
+        ...buildISRCacheEntry(
+          buildCachedAppPageValue("<html><head></head><body>expired shell</body></html>"),
+          true,
+        ),
+        isExpired: true,
       },
       fallbackPathname: "/en/blog/[slug]",
+      resumeDynamicShell() {
+        throw new Error("a static shell is not resumed");
+      },
       revalidateSeconds: 60,
+      scheduleRegeneration,
       rewriteHtml(html) {
         return html;
       },
@@ -1402,40 +1608,183 @@ describe("app page cache helpers", () => {
     expect(clearRequestContext).not.toHaveBeenCalled();
   });
 
-  it("falls through when a cached fallback shell requires request-time resume", async () => {
+  it("falls through when a cached dynamic fallback shell has no resume data cache", async () => {
+    const scheduleRegeneration = vi.fn();
     const debugCalls: Array<[string, string]> = [];
+    const resumeDynamicShell = vi.fn(() => ({ isResumed: false, resume: null }));
 
-    const response = await readAppPageFallbackShellCacheResponse({
+    const response = await serveAppPageFallbackShellCacheEntry({
       clearRequestContext() {
         throw new Error("should not clear request context when falling through");
       },
-      async isrGet() {
-        return buildISRCacheEntry(
-          buildCachedAppPageValue(
-            markAppPprDynamicFallbackShellHtml(
-              "<html><head></head><body>dynamic shell</body></html>",
-            ),
+      cached: buildISRCacheEntry(
+        buildCachedAppPageValue(
+          markAppPprDynamicFallbackShellHtml(
+            "<html><head></head><body>dynamic shell</body></html>",
           ),
-        );
-      },
+        ),
+      ),
       isrDebug(event, detail) {
         debugCalls.push([event, detail]);
       },
-      isrFallbackShellHtmlKey(pathname) {
-        return "html:" + pathname;
-      },
       fallbackPathname: "/en/blog/[slug]",
+      resumeDynamicShell,
       revalidateSeconds: 60,
+      scheduleRegeneration,
       rewriteHtml(html) {
         return html;
       },
     });
 
     expect(response).toBeNull();
+    // A shell without a document prelude is empty, so its route renders blocking.
+    expect(resumeDynamicShell).toHaveBeenCalledWith(
+      expect.objectContaining({ postponed: undefined }),
+      false,
+    );
     expect(debugCalls).toContainEqual([
-      "MISS (dynamic fallback shell requires resume)",
+      "MISS (dynamic fallback shell without resume data cache)",
       "/en/blog/[slug]",
     ]);
+  });
+
+  it("resumes a cached dynamic fallback shell without a debug logger", async () => {
+    const scheduleRegeneration = vi.fn();
+    const resumeDynamicShell = vi.fn(() => ({ isResumed: true, resume: null }));
+
+    const response = await serveAppPageFallbackShellCacheEntry({
+      clearRequestContext() {
+        throw new Error("should not clear request context when resuming");
+      },
+      cached: buildISRCacheEntry({
+        ...buildCachedAppPageValue(
+          markAppPprDynamicFallbackShellHtml(
+            "<!DOCTYPE html><html><head></head><body>dynamic shell</body></html>",
+          ),
+        ),
+        postponed: '{"cache":{},"fetch":{}}',
+      }),
+      fallbackPathname: "/en/blog/[slug]",
+      resumeDynamicShell,
+      revalidateSeconds: 60,
+      scheduleRegeneration,
+      rewriteHtml(html) {
+        return html;
+      },
+    });
+
+    expect(response).toBeNull();
+    expect(resumeDynamicShell).toHaveBeenCalledWith(
+      expect.objectContaining({ postponed: '{"cache":{},"fetch":{}}' }),
+      true,
+    );
+  });
+
+  it("returns the prelude a dynamic fallback shell resumes from", async () => {
+    const debugCalls: Array<[string, string]> = [];
+    const resume = {
+      prelude: "<!DOCTYPE html><html><head></head><body>",
+      postponed: {},
+      browserSearch: "",
+    };
+    const response = await serveAppPageFallbackShellCacheEntry({
+      clearRequestContext() {
+        throw new Error("should not clear request context when resuming");
+      },
+      cached: buildISRCacheEntry({
+        ...buildCachedAppPageValue(
+          markAppPprDynamicFallbackShellHtml("<!DOCTYPE html><html><head></head><body>"),
+        ),
+        postponed: "2:{}",
+      }),
+      isrDebug(event, detail) {
+        debugCalls.push([event, detail]);
+      },
+      fallbackPathname: "/en/blog/[slug]",
+      resumeDynamicShell: () => ({ isResumed: true, resume }),
+      revalidateSeconds: 60,
+      scheduleRegeneration() {},
+      rewriteHtml(html) {
+        return html;
+      },
+    });
+
+    expect(response).toBe(resume);
+    expect(debugCalls).toContainEqual([
+      "RESUME (dynamic fallback shell prelude)",
+      "/en/blog/[slug]",
+    ]);
+  });
+
+  it("resumes a stale dynamic fallback shell and regenerates it", async () => {
+    const resumeDynamicShell = vi.fn(() => ({ isResumed: true, resume: null }));
+    const scheduleRegeneration = vi.fn();
+
+    const response = await serveAppPageFallbackShellCacheEntry({
+      clearRequestContext() {},
+      cached: buildISRCacheEntry(
+        {
+          ...buildCachedAppPageValue(
+            markAppPprDynamicFallbackShellHtml(
+              "<!DOCTYPE html><html><head></head><body>dynamic shell</body></html>",
+            ),
+          ),
+          postponed: '{"cache":{},"fetch":{}}',
+        },
+        true,
+      ),
+      fallbackPathname: "/en/blog/[slug]",
+      resumeDynamicShell,
+      revalidateSeconds: 60,
+      scheduleRegeneration,
+      rewriteHtml(html) {
+        return html;
+      },
+    });
+
+    expect(response).toBeNull();
+    expect(resumeDynamicShell).toHaveBeenCalledWith(
+      expect.objectContaining({ postponed: '{"cache":{},"fetch":{}}' }),
+      true,
+    );
+    expect(scheduleRegeneration).toHaveBeenCalledOnce();
+  });
+
+  it("does not resume a hard-expired dynamic fallback shell", async () => {
+    const scheduleRegeneration = vi.fn();
+    const debugCalls: Array<[string, string]> = [];
+    const resumeDynamicShell = vi.fn(() => ({ isResumed: true, resume: null }));
+
+    const response = await serveAppPageFallbackShellCacheEntry({
+      clearRequestContext() {
+        throw new Error("should not clear request context for an expired shell");
+      },
+      isrDebug(event, detail) {
+        debugCalls.push([event, detail]);
+      },
+      cached: {
+        ...buildISRCacheEntry({
+          ...buildCachedAppPageValue(
+            markAppPprDynamicFallbackShellHtml(
+              "<!DOCTYPE html><html><head></head><body>dynamic shell</body></html>",
+            ),
+          ),
+          postponed: '{"cache":{},"fetch":{}}',
+        }),
+        isExpired: true,
+      },
+      fallbackPathname: "/en/blog/[slug]",
+      resumeDynamicShell,
+      revalidateSeconds: 60,
+      scheduleRegeneration,
+      rewriteHtml(html) {
+        return html;
+      },
+    });
+
+    expect(response).toBeNull();
+    expect(resumeDynamicShell).not.toHaveBeenCalled();
+    expect(debugCalls).toContainEqual(["MISS (expired dynamic fallback shell)", "/en/blog/[slug]"]);
   });
 
   it("still schedules stale regeneration when the stale payload is unusable for this request", async () => {
@@ -2382,14 +2731,16 @@ describe("app page cache helpers", () => {
         document: { html: "<h1>fresh</h1>", linkHeader: "</fresh.css>; rel=preload; as=style" },
       },
       htmlUnproven: false,
+      // The document first: Next.js writes both parts as one entry, so once
+      // the payload hits, its document must hit too.
       stored: [
-        { key: "rsc:/rsc-miss", html: "", link: undefined, status: 200 },
         {
           key: "html:/rsc-miss",
           html: "<h1>fresh</h1>",
           link: "</fresh.css>; rel=preload; as=style",
           status: 200,
         },
+        { key: "rsc:/rsc-miss", html: "", link: undefined, status: 200 },
       ],
     },
     {
@@ -2800,11 +3151,13 @@ describe("app page special-error entries", () => {
         key,
         status: value.status,
       }));
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
       expect(stored).toEqual([
-        { headers: { location: "/target" }, key: "rsc:/stale", status: 307 },
         ...(isRscRequest
           ? []
           : [{ headers: { location: "/target" }, key: "html:/stale", status: 307 }]),
+        { headers: { location: "/target" }, key: "rsc:/stale", status: 307 },
       ]);
     },
   );
@@ -2858,7 +3211,11 @@ describe("app page regeneration failures", () => {
     });
   }
 
-  function freshPage(overrides: { cacheControl?: CacheControlMetadata; usedDynamicApi: boolean }) {
+  function freshPage(overrides: {
+    cacheControl?: CacheControlMetadata;
+    reportedError?: { error: unknown };
+    usedDynamicApi: boolean;
+  }) {
     return {
       ...queryInvariantRegenObservations(),
       html: "<h1>fresh</h1>",
@@ -2873,6 +3230,8 @@ describe("app page regeneration failures", () => {
     { failure: "throws", isRscRequest: true },
     { failure: "turns dynamic", isRscRequest: false },
     { failure: "turns dynamic", isRscRequest: true },
+    { failure: "reports an error", isRscRequest: false },
+    { failure: "reports an error", isRscRequest: true },
   ] as const)(
     "serves stale and re-stores only its own key when a regeneration $failure (RSC request: $isRscRequest)",
     async ({ failure, isRscRequest }) => {
@@ -2893,6 +3252,13 @@ describe("app page regeneration failures", () => {
         isrSet,
         async renderFreshPageForCache() {
           if (failure === "throws") throw new Error("regeneration failed");
+          // A Suspense boundary's error, which the page still renders around.
+          if (failure === "reports an error") {
+            return freshPage({
+              reportedError: { error: new Error("suspended failure") },
+              usedDynamicApi: false,
+            });
+          }
           return freshPage({ usedDynamicApi: true });
         },
         scheduled,
@@ -2902,7 +3268,9 @@ describe("app page regeneration failures", () => {
       await expect(scheduled[0]()).rejects.toThrow(
         failure === "throws"
           ? "regeneration failed"
-          : "Page changed from static to dynamic at runtime /stale",
+          : failure === "reports an error"
+            ? "suspended failure"
+            : "Page changed from static to dynamic at runtime /stale",
       );
       expect(isrSet).toHaveBeenCalledOnce();
       const [key, data, policy] = isrSet.mock.calls[0];
@@ -2914,6 +3282,38 @@ describe("app page regeneration failures", () => {
       });
     },
   );
+
+  // A PPR render that turned dynamic is excused its error, as `next build`'s
+  // check in vinext excuses it, so the regeneration is still stored.
+  it("stores a PPR regeneration that turned dynamic before reporting an error", async () => {
+    const scheduled: Array<() => Promise<void>> = [];
+    const isrSet = vi.fn<AppPageCacheSetter>(async () => {});
+
+    await readStale({
+      isRoutePPREnabled: true,
+      async isrGet() {
+        return buildISRCacheEntry(
+          buildCachedAppPageValue("<h1>stale</h1>", undefined, 200, staleObservation),
+          true,
+          { revalidate: 60 },
+        );
+      },
+      isrSet,
+      async renderFreshPageForCache() {
+        return freshPage({
+          reportedError: { error: new Error("hole failure") },
+          usedDynamicApi: true,
+        });
+      },
+      scheduled,
+    });
+
+    await expect(scheduled[0]()).resolves.toBeUndefined();
+    expect(isrSet.mock.calls.map(([key, data]) => [key, data.html])).toContainEqual([
+      "html:/stale",
+      "<h1>fresh</h1>",
+    ]);
+  });
 
   // Next.js fails a non-PPR regeneration whose render's revalidate is 0,
   // whether a dynamic API or its fetches or cacheLife set it
@@ -2979,13 +3379,15 @@ describe("app page regeneration failures", () => {
       const { isrSet, regeneration } = await regenerate(page, true);
 
       await expect(regeneration).resolves.toBeUndefined();
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
       expect(isrSet.mock.calls.map(([key, data, policy]) => [key, data.html, policy])).toEqual([
-        ["rsc:/stale", "", { cacheControl: { revalidate: 0 }, tags: ["_N_T_/stale"] }],
         [
           "html:/stale",
           "<h1>fresh</h1>",
           { cacheControl: { revalidate: 0 }, tags: ["_N_T_/stale"] },
         ],
+        ["rsc:/stale", "", { cacheControl: { revalidate: 0 }, tags: ["_N_T_/stale"] }],
       ]);
     });
 
@@ -3102,27 +3504,12 @@ describe("app page regeneration failures", () => {
       await expect(scheduled[0]()).resolves.toBeUndefined();
     }
 
-    it("warns and doesn't write the HTML key when the RSC write fails", async () => {
+    // Next.js writes the document and payload as one entry
+    // (server/response-cache/index.ts, v16.4.6), so the document is written
+    // first: once the fresh payload is read, its fresh document is too.
+    it("warns and doesn't write the RSC key when the HTML write fails", async () => {
       const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const { isrSet, previousHtml, previousRsc, store } = failingStore("rsc:/stale");
-
-      await regenerate(store, isrSet);
-
-      expect(consoleWarn).toHaveBeenCalledWith(
-        "[vinext] Failed to update prerender cache for rsc:/stale:",
-        expect.objectContaining({ message: "store failed" }),
-      );
-      // The RSC key is written first, and nothing follows its failed write.
-      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(["rsc:/stale"]);
-      expect(store.get("html:/stale")).toBe(previousHtml);
-      expect(store.get("rsc:/stale")).toBe(previousRsc);
-    });
-
-    // The fresh RSC beside the stale HTML leaves the stale HTML to regenerate
-    // on its next request.
-    it("warns and keeps the fresh RSC when the HTML write fails", async () => {
-      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const { isrSet, previousHtml, store } = failingStore("html:/stale");
+      const { isrSet, previousHtml, previousRsc, store } = failingStore("html:/stale");
 
       await regenerate(store, isrSet);
 
@@ -3130,14 +3517,28 @@ describe("app page regeneration failures", () => {
         "[vinext] Failed to update prerender cache for html:/stale:",
         expect.objectContaining({ message: "store failed" }),
       );
-      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(["rsc:/stale", "html:/stale"]);
-      const storedRsc = store.get("rsc:/stale")?.value.value;
-      expect(
-        storedRsc?.kind === "APP_PAGE" && storedRsc.rscData
-          ? new TextDecoder().decode(storedRsc.rscData)
-          : undefined,
-      ).toBe("fresh-flight");
+      // The HTML key is written first, and nothing follows its failed write.
+      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(["html:/stale"]);
       expect(store.get("html:/stale")).toBe(previousHtml);
+      expect(store.get("rsc:/stale")).toBe(previousRsc);
+    });
+
+    // The fresh HTML beside the stale RSC leaves the stale RSC to regenerate
+    // on its next request.
+    it("warns and keeps the fresh HTML when the RSC write fails", async () => {
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { isrSet, previousRsc, store } = failingStore("rsc:/stale");
+
+      await regenerate(store, isrSet);
+
+      expect(consoleWarn).toHaveBeenCalledWith(
+        "[vinext] Failed to update prerender cache for rsc:/stale:",
+        expect.objectContaining({ message: "store failed" }),
+      );
+      expect(isrSet.mock.calls.map(([key]) => key)).toEqual(["html:/stale", "rsc:/stale"]);
+      const storedHtml = store.get("html:/stale")?.value.value;
+      expect(storedHtml?.kind === "APP_PAGE" ? storedHtml.html : undefined).toBe("<h1>fresh</h1>");
+      expect(store.get("rsc:/stale")).toBe(previousRsc);
     });
   });
 

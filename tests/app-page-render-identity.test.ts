@@ -56,7 +56,7 @@ describe("createAppPageRenderIdentity", () => {
       targetMatchedPathname: "/interception-mw/en/foo/p/1",
       interceptionContext: "/interception-mw/en",
       interceptSourceMatchedUrl: "/interception-mw/en",
-      interceptSlotId: "slot:modal:/interception-mw/[locale]",
+      interceptSlotId: "slot:modal:/interception-mw/$d$locale",
     });
 
     expect(identity.displayPathname).toBe("/interception-mw/foo/p/1");
@@ -69,7 +69,7 @@ describe("createAppPageRenderIdentity", () => {
       displayPathname: "/photos/caf%C3%A9",
       interceptionContext: "/caf%C3%A9",
       interceptSourceMatchedUrl: "/caf%C3%A9",
-      interceptSlotId: "slot:modal:/café",
+      interceptSlotId: "slot:modal:/!Y2Fm6Q",
     });
 
     expect(identity.routeId).toBe("route:/café");

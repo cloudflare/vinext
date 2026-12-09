@@ -11,7 +11,7 @@ import path from "node:path";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { closeProdServer, createIsolatedFixture, startFixtureServer } from "./helpers.js";
 
 const APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/encoded-unreserved-app");
 const PAGES_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/encoded-unreserved-pages");
@@ -107,7 +107,11 @@ function defineCanonicalPathnameTests(target: Target): void {
       for (const source of ["/members/photo.png", "/%6Dembers/photo.png", "/members/photo%2Epng"]) {
         expect((await get(source)).status).toBe(403);
         const response = await image(source);
-        expect({ source, status: response.status }).toEqual({ source, status: 400 });
+        // Next.js 16.4.6's fetchInternalImage rejects a non-2xx internal
+        // response with that status (packages/next/src/server/image-optimizer.ts:975-987,
+        // vercel/next.js#97957), so middleware's 403 reaches the optimizer's
+        // answer. Next.js 16.2 read the denial's body as an image and gave 400.
+        expect({ source, status: response.status }).toEqual({ source, status: 403 });
       }
     },
   );
@@ -175,8 +179,8 @@ for (const [router, fixtureSourceDir] of [
       baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
     }, 120_000);
 
-    afterAll(() => {
-      server?.close();
+    afterAll(async () => {
+      await closeProdServer(server);
       if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
     });
 

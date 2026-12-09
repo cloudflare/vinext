@@ -470,7 +470,10 @@ test("natural stale regeneration persists content, redirect, and notFound transi
     .toBe(true);
 });
 
-test("cached notFound renders the custom 404 per request and stays consistent with data requests", async ({
+// `pages/404` is static in Next.js (getInitialProps or getServerSideProps on
+// it fails the build), so a cached notFound answers every request with the
+// same custom 404, whoever asks.
+test("cached notFound serves the static custom 404 and stays consistent with data requests", async ({
   request,
 }) => {
   const origin = `http://localhost:${APP_PORT}`;
@@ -479,15 +482,17 @@ test("cached notFound renders the custom 404 per request and stays consistent wi
   const alice = await request.get(`${origin}/revalidate-parity-target`, {
     headers: { "x-viewer": "alice-secret" },
   });
+  const aliceHtml = await alice.text();
   expect(alice.status()).toBe(404);
-  expect(await alice.text()).toContain("alice-secret");
+  expect(aliceHtml).toContain("404 - Page Not Found");
+  expect(aliceHtml).not.toContain("alice-secret");
 
   const bob = await request.get(`${origin}/revalidate-parity-target`, {
     headers: { "x-viewer": "bob" },
   });
   const bobHtml = await bob.text();
   expect(bob.status()).toBe(404);
-  expect(bobHtml).toContain("bob");
+  expect(bobHtml).toContain("404 - Page Not Found");
   expect(bobHtml).not.toContain("alice-secret");
 
   const data = await request.get(

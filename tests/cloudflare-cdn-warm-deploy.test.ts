@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Buffer } from "node:buffer";
 import fs from "node:fs";
 import os from "node:os";
@@ -321,6 +321,14 @@ function pagesPageProbeResponse() {
 }
 
 describe("Cloudflare CDN warmup deploy flow", () => {
+  // The first test to import deploy.ts pays for transforming its whole module
+  // graph: about 1 s idle, but past the unit project's 5 s default when the
+  // full suite loads the machine. Pay it once in a hook with its own budget so
+  // no single test inherits the cold import.
+  beforeAll(async () => {
+    await import("../packages/cloudflare/src/deploy.js");
+  }, 60_000);
+
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-cdn-warm-deploy-test-"));
     execFileSyncMock.mockReset();
@@ -1205,6 +1213,58 @@ describe("Cloudflare CDN warmup deploy flow", () => {
       wrangler.finalManifestSource!.slice("export default ".length, -2),
     ) as string;
     expect(JSON.parse(manifestJson)).toEqual({ buildId: "app-build-a", routes: {}, version: 1 });
+  });
+
+  // A Response Store can't be written from Node: the deploy seeds the
+  // prerendered fallback shells through the gateway of the version it
+  // uploaded, while that version is staged and before it is warmed.
+  it("seeds the final version through its version override before warming it", async () => {
+    writeTwoStageWorkerArtifact();
+    const wrangler = mockTwoStageWrangler();
+    const events: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const pathname = new URL(formatFetchUrl(input)).pathname;
+      if (new Headers(init?.headers).get(VINEXT_CACHEABILITY_PROBE_HEADER) === "1") {
+        return appPageProbeResponse("static-candidate", pathname);
+      }
+      if (isReadinessFetch(input)) return readinessResponse();
+      events.push(`warm:${pathname}`);
+      return cacheableHtml();
+    });
+    const seeds: { headers: Headers; targetUrl: string }[] = [];
+    const { deployWithCdnWarmup } = await import("../packages/cloudflare/src/deploy.js");
+
+    await deployWithCdnWarmup(tmpDir, [], {
+      cacheabilityProbe: true,
+      config: "dist/server/wrangler.json",
+      discoverWarmPlan: async () => ({
+        appPaths: ["/hot"],
+        buildId: "app-build-a",
+        buildIdentity: "app-build-a",
+        loadingShellPaths: [],
+        paths: ["/hot"],
+        routePatterns: appPageRoutePatterns(["/hot"], "/hot"),
+        rscPaths: [],
+      }),
+      seedUploadedVersion: async ({ headers, targetUrl }) => {
+        events.push("seed");
+        seeds.push({ headers: new Headers(headers), targetUrl });
+      },
+      warmCdnConcurrency: 1,
+      warmCdnPromotionDelay: 0,
+      warmCdnReadinessProbes: 1,
+      warmCdnRetries: 0,
+    });
+
+    expect(wrangler.promoted).toBe(true);
+    // Seeded once, the final version only, before its first warm request.
+    expect(events[0]).toBe("seed");
+    expect(events.filter((event) => event === "seed")).toHaveLength(1);
+    expect(events).toContain("warm:/hot");
+    expect(seeds[0]!.targetUrl).toBe("https://my-worker.example.workers.dev");
+    expect(seeds[0]!.headers.get("Cloudflare-Workers-Version-Overrides")).toBe(
+      `my-worker="${FINAL_VERSION}"`,
+    );
   });
 
   it("applies route selection after building the cacheability manifest", async () => {
@@ -3017,7 +3077,9 @@ describe("Cloudflare CDN warmup deploy flow", () => {
 
     expect(events).not.toContain("promote");
     expect(events).not.toContain("fetch:promoted:loading");
-    expect(events.filter((event) => event === "fetch:staged:loading")).toHaveLength(1);
+    // The staged RSC build ID mismatches while the CDN build ID matches, so
+    // the staged probe retries once (warmCdnRetries: 1) before failing.
+    expect(events.filter((event) => event === "fetch:staged:loading")).toHaveLength(2);
   });
 
   it("promotes after failed staged readiness only with the dangerous override", async () => {

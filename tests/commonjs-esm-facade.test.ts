@@ -2,9 +2,11 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  addCommonJsNamedExports,
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "../packages/vinext/src/plugins/commonjs-esm-facade.js";
+import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 import {
   originalPositionFor,
   type SourceMapPayload,
@@ -139,5 +141,68 @@ describe("commonJsEsmFacadeOptimizeDepsPlugin", () => {
     ].join("\n");
 
     expect(transform.handler.call(undefined, loaded, "/project/module.js")).toBeNull();
+  });
+});
+
+/** The names a module's `export { … }` statements export. */
+function exportedNames(code: string): string[] {
+  const names: string[] = [];
+  for (const statement of parseProgram(code).body) {
+    if (statement.type !== "ExportNamedDeclaration") continue;
+    for (const specifier of statement.specifiers) {
+      const exported = specifier.exported;
+      names.push(exported.type === "Identifier" ? exported.name : String(exported.value));
+    }
+  }
+  return names.sort();
+}
+
+// Ported from Next.js: test/e2e/module-ids/module-with-long-name.js, which
+// pages/index.js imports as `import { foo } from "../module-with-long-name"`.
+// https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/module-ids/module-with-long-name.js
+describe("addCommonJsNamedExports", () => {
+  it("exports the keys of an object literal assigned to module.exports", async () => {
+    const source = [
+      `module.exports = {`,
+      `  foo: 'the content of a module with a long name',`,
+      `  'bar': 1,`,
+      `  baz,`,
+      `}`,
+      `module.exports.qux = 2`,
+      `exports.quux = 3`,
+    ].join("\n");
+    const output = (await transformCommonJs(source, id))?.code;
+    if (output === undefined) throw new Error("vite-plugin-commonjs left the module unchanged");
+    // The plugin alone exports only the default and `exports.x` names.
+    expect(exportedNames(output)).toEqual(["default", "quux"]);
+
+    const named = addCommonJsNamedExports(source, output, id);
+    expect(named).toBeDefined();
+    expect(exportedNames(named!)).toEqual(["bar", "baz", "default", "foo", "quux", "qux"]);
+    expect(named).toContain(
+      "const __CJS__export_foo__ = (module.exports == null ? {} : module.exports).foo;",
+    );
+  });
+
+  it("adds nothing when the facade already has every name", async () => {
+    const source = `exports.a = 1;\nmodule.exports = function main() {};`;
+    const output = (await transformCommonJs(source, id))?.code;
+    expect(addCommonJsNamedExports(source, output!, id)).toBeUndefined();
+  });
+
+  it("adds names inside the facade, so an ES module's removal drops them", () => {
+    const output = [
+      `module.exports = { foo: 1 };`,
+      `export const a = 1;`,
+      `/* [vite-plugin-commonjs] export-statement-S */`,
+      `export { x as default }`,
+      `/* [vite-plugin-commonjs] export-statement-E */`,
+    ].join("\n");
+    const named = addCommonJsNamedExports(`module.exports = { foo: 1 };`, output, id);
+
+    expect(named).toContain("as foo");
+    expect(stripEsmCommonJsExportFacade(named!)).toBe(
+      `module.exports = { foo: 1 };\nexport const a = 1;\n`,
+    );
   });
 });

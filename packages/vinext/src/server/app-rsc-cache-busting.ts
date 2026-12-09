@@ -18,7 +18,6 @@ import {
   RSC_HEADER,
   VINEXT_INTERCEPTION_CONTEXT_HEADER,
   VINEXT_INTERCEPTION_ID_HEADER,
-  VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_MOUNTED_SLOTS_HEADER,
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_RSC_RENDER_MODE_HEADER,
@@ -47,7 +46,6 @@ type CreateRscRequestHeadersOptions = {
   interceptionContext?: string | null;
   interceptionId?: string | null;
   mountedSlotsHeader?: string | null;
-  mountedLayoutsHeader?: string | null;
   includePrefetchHeader?: boolean;
   renderMode?: AppRscRenderMode;
   fetchPriority?: "auto" | "high" | "low";
@@ -233,6 +231,69 @@ function computeLegacyRscCacheBustingSearchParam(headers: Headers): string {
   return input === null ? "" : fnv1a64(input);
 }
 
+// Ported from Next.js: hexHash in packages/next/src/shared/lib/hash.ts.
+function nextHexHash(input: string): string {
+  let hash = 5381;
+  for (let i = 0; i < input.length; i++) {
+    hash = ((hash << 5) + hash + input.charCodeAt(i)) & 0xffffffff;
+  }
+  return (hash >>> 0).toString(36).slice(0, 5);
+}
+
+/**
+ * Next.js's own `_rsc` hash input (createCacheBustingSearchParamInput in
+ * packages/next/src/shared/lib/router/utils/cache-busting-search-param.ts),
+ * which a Next.js client computes. It is accepted only where it names exactly
+ * the header set vinext's layout would: no vinext-only selector header, and no
+ * value whose `,` or literal `0` could be read in another position or as an
+ * absent header.
+ */
+function createNextCacheBustingInput(headers: Headers): string | null {
+  if (
+    headers.has(VINEXT_INTERCEPTION_CONTEXT_HEADER) ||
+    headers.has(VINEXT_INTERCEPTION_ID_HEADER) ||
+    headers.has(VINEXT_MOUNTED_SLOTS_HEADER) ||
+    headers.has(VINEXT_RSC_STATE_FINGERPRINT_HEADER) ||
+    normalizeRenderModeHeaderValue(headers.get(VINEXT_RSC_RENDER_MODE_HEADER)) !== null
+  ) {
+    return null;
+  }
+  const rawPrefetch = headers.get(NEXT_ROUTER_PREFETCH_HEADER);
+  // Next.js recognizes only these prefetch values and drops any other.
+  const prefetch =
+    rawPrefetch === "1" || rawPrefetch === "2" || rawPrefetch === "3" ? rawPrefetch : null;
+  const values = [
+    headers.get(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER),
+    headers.get(NEXT_ROUTER_STATE_TREE_HEADER),
+    headers.get(NEXT_URL_HEADER),
+  ];
+  if (prefetch === null && values.every((value) => value === null)) return null;
+  if (values.some((value) => value !== null && (value === "0" || value.includes(",")))) {
+    return null;
+  }
+  return [prefetch ?? "0", ...values.map((value) => value ?? "0")].join(",");
+}
+
+/**
+ * Whether `_rsc` is the hash a Next.js client computes for these headers: the
+ * truncated SHA-256 or, from a client without Web Crypto, the legacy hexHash.
+ * Next.js's server accepts both (base-server.ts).
+ */
+async function matchesNextRscCacheBustingSearchParam(
+  headers: Headers,
+  actualHash: string,
+): Promise<boolean> {
+  const input = createNextCacheBustingInput(headers);
+  if (input === null) return false;
+  if (actualHash === nextHexHash(input)) return true;
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return false;
+  const digest = await subtle.digest("SHA-256", textEncoder.encode(input));
+  return (
+    actualHash === encodeBase64Url(new Uint8Array(digest).subarray(0, CACHE_BUSTING_DIGEST_BYTES))
+  );
+}
+
 function getSearchPairsWithoutRscCacheBusting(url: URL): string[] {
   const rawQuery = url.search.startsWith("?") ? url.search.slice(1) : url.search;
   return rawQuery
@@ -360,11 +421,6 @@ export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions 
   if (options.mountedSlotsHeader !== undefined && options.mountedSlotsHeader !== null) {
     headers.set(VINEXT_MOUNTED_SLOTS_HEADER, options.mountedSlotsHeader);
   }
-  // Not part of the cache-busting hash: only a render that's never stored
-  // reads it (see app-mounted-layouts.ts).
-  if (options.mountedLayoutsHeader !== undefined && options.mountedLayoutsHeader !== null) {
-    headers.set(VINEXT_MOUNTED_LAYOUTS_HEADER, options.mountedLayoutsHeader);
-  }
 
   const renderMode = options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION;
   if (renderMode !== APP_RSC_RENDER_MODE_NAVIGATION) {
@@ -379,10 +435,8 @@ export function createRscRequestHeaders(options: CreateRscRequestHeadersOptions 
  * variant. Partial/intercepted/mounted-slot payloads remain contextual because
  * their bytes can legitimately differ from the destination's full route.
  *
- * The mounted layouts stay: they're in no cache key or Vary, and only a render
- * that's never stored reads them (see app-mounted-layouts.ts). A shared
- * dispatch that a next.config provider policy can store drops them before
- * this runs (app-rsc-handler.ts).
+ * The router state tree goes with the rest of the client's context, so the
+ * canonical request leaves out no layout the client holds and renders whole.
  */
 export function canonicalizePrewarmableRscRequestHeaders(headers: Headers): boolean {
   if (
@@ -419,9 +473,18 @@ export function canonicalizeDynamicShellRscRequestHeaders(headers: Headers): boo
     return false;
   }
   headers.delete(VINEXT_RSC_RENDER_MODE_HEADER);
-  // A prefetch seeds the client's prefetch cache, so it stays whole.
-  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
   return canonicalizePrewarmableRscRequestHeaders(headers);
+}
+
+/**
+ * Leave the client's router state out of a static-shell prefetch: the shell is
+ * the same whatever page asks for it, so it mustn't split its cache key, as
+ * Next.js keys a prefetched segment by its URL alone.
+ */
+export function omitStaticShellRouterStateHeaders(headers: Headers): void {
+  headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
+  headers.delete(NEXT_URL_HEADER);
+  headers.delete(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
 }
 
 /**
@@ -443,7 +506,6 @@ export function canonicalizeLoadingShellRscRequestHeaders(headers: Headers): boo
   headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
   headers.delete(NEXT_ROUTER_STATE_TREE_HEADER);
   headers.delete(NEXT_URL_HEADER);
-  headers.delete(VINEXT_MOUNTED_LAYOUTS_HEADER);
   headers.delete(VINEXT_RSC_STATE_FINGERPRINT_HEADER);
   return true;
 }
@@ -527,7 +589,15 @@ export async function createRscRedirectLocation(
   request: Request,
 ): Promise<string> {
   const requestUrl = new URL(request.url);
-  const destinationUrl = new URL(location, requestUrl);
+  let destinationUrl: URL;
+  try {
+    destinationUrl = new URL(location, requestUrl);
+  } catch {
+    // A config redirect param can make an external host invalid (see
+    // substituteDestinationParams). An unparsable Location is not a
+    // same-origin RSC target, so send it as is, as a document request gets it.
+    return location;
+  }
 
   if (destinationUrl.origin !== requestUrl.origin) {
     return destinationUrl.toString();
@@ -557,7 +627,8 @@ export async function resolveInvalidRscCacheBustingRequest(
   if (
     actualHash !== null &&
     (actualHash === expectedHash ||
-      actualHash === computeLegacyRscCacheBustingSearchParam(options.request.headers))
+      actualHash === computeLegacyRscCacheBustingSearchParam(options.request.headers) ||
+      (await matchesNextRscCacheBustingSearchParam(options.request.headers, actualHash)))
   ) {
     return null;
   }

@@ -147,6 +147,13 @@ function mockRes(): http.ServerResponse & {
     getHeader(name: string) {
       return headers[name.toLowerCase()];
     },
+    // http.ServerResponse API (OutgoingMessage.removeHeader): the edge path
+    // drops middleware's internal x-middleware-set-cookie copy from `res`
+    // (api-handler.ts), as Next.js's NodeNextResponse.removeHeader does
+    // (packages/next/src/server/base-http/node.ts:119).
+    removeHeader(name: string) {
+      delete headers[name.toLowerCase()];
+    },
     writeHead(status: number, hdrs?: Record<string, string>) {
       res.statusCode = status;
       res._statusCode = status;
@@ -1241,6 +1248,41 @@ describe("handleApiRoute", () => {
       expect(res._statusCode).toBe(200);
       expect(res._headers["set-cookie"]).toEqual(["one=1; Path=/", "two=2; Path=/"]);
       expect(res._body.toString()).toBe("ok");
+    });
+
+    // Ported from Next.js: packages/next/src/server/next-server.ts
+    // runEdgeFunction() and base-http/node.ts NodeNextResponse.appendHeader().
+    it("appends edge API headers after middleware's, skipping values already present", async () => {
+      const handler = vi.fn(() => {
+        const headers = new Headers({
+          "Cache-Control": "no-store",
+          "x-custom": "same",
+          "x-edge": "1",
+        });
+        headers.append("set-cookie", "mw=1; Path=/");
+        headers.append("set-cookie", "h=1; Path=/");
+        return new Response("ok", { headers });
+      });
+      const server = mockServer({
+        config: { runtime: "edge" },
+        default: handler,
+      });
+      const req = mockReq("GET", "/api/users", undefined, {
+        host: "example.com",
+      });
+      const res = mockRes();
+      // As flushed by the dev pipeline before the API route runs.
+      res.setHeader("cache-control", "private, max-age=7");
+      res.setHeader("x-custom", "same");
+      res.setHeader("set-cookie", ["mw=1; Path=/"]);
+
+      await handleApiRoute(server, req, res, "/api/users", [route("/api/users")]);
+
+      expect(res._statusCode).toBe(200);
+      expect(res._headers["cache-control"]).toEqual(["private, max-age=7", "no-store"]);
+      expect(res._headers["x-custom"]).toBe("same");
+      expect(res._headers["x-edge"]).toBe("1");
+      expect(res._headers["set-cookie"]).toEqual(["mw=1; Path=/", "h=1; Path=/"]);
     });
 
     it("streams edge API response bodies through the dev bridge", async () => {

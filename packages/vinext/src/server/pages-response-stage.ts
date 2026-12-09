@@ -1,4 +1,7 @@
-import { PRERENDER_REVALIDATE_HEADER } from "../utils/protocol-headers.js";
+import {
+  PRERENDER_REVALIDATE_HEADER,
+  PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
+} from "../utils/protocol-headers.js";
 import type { VinextResponseStageDispatchOptions } from "./multi-stage.js";
 import { getScriptNonceFromHeaderSources } from "./csp.js";
 import { MIDDLEWARE_SET_COOKIE_HEADER } from "./headers.js";
@@ -91,4 +94,29 @@ export function getPagesResponseStageCacheDisposition(
   const revalidateHeader = options.request.headers.get(PRERENDER_REVALIDATE_HEADER);
   if (options.authorizeOnDemandRevalidate?.(revalidateHeader) === true) return "bypass";
   return shouldDispatchPagesResponseStage(options) ? "shared" : "bypass";
+}
+
+/**
+ * Whether a request is an authorized on-demand revalidation
+ * (`res.revalidate()`) of a getStaticProps page that the page's cookie-less
+ * GET would dispatch as shared. Its own dispatch is bypassed, like any
+ * authenticated revalidation, but it renders the entry that GET reads, so a
+ * transport that stores pages can store it under that GET's identity, as
+ * Next.js stores the entry its revalidation renders. With
+ * `unstable_onlyGenerated`, that identity is also where the transport finds
+ * whether the page was generated (pages-handler.ts:553, v16.4.6).
+ */
+export function revalidatesSharedPagesPage(options: PagesResponseStageDispatchOptions): boolean {
+  const revalidateHeader = options.request.headers.get(PRERENDER_REVALIDATE_HEADER);
+  if (options.authorizeOnDemandRevalidate?.(revalidateHeader) !== true) return false;
+  if (options.routeDataKind !== "static") return false;
+  const headers = new Headers(options.request.headers);
+  headers.delete("cookie");
+  headers.delete(PRERENDER_REVALIDATE_HEADER);
+  headers.delete(PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER);
+  return shouldDispatchPagesResponseStage({
+    ...options,
+    authorizeOnDemandRevalidate: undefined,
+    request: new Request(options.request.url, { headers, method: "GET" }),
+  });
 }

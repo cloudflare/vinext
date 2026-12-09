@@ -204,22 +204,54 @@ export async function apiRouter(
   return getCachedRoutes(cacheKey, () => scanApiRoutes(pagesDir, matcher));
 }
 
-async function getCachedRoutes(cacheKey: string, scan: () => Promise<Route[]>): Promise<Route[]> {
+/**
+ * Whether pages/ holds any file with a configured page extension: a page, an
+ * API route, or a special file such as `_app`. A pages/ directory that only
+ * holds content read at runtime (e.g. Markdown) contributes nothing to the
+ * Pages Router. Scan failures count as having page files.
+ */
+export async function hasPagesRouterFiles(
+  pagesDir: string,
+  matcher: ValidFileMatcher,
+): Promise<boolean> {
+  try {
+    for await (const _file of scanWithExtensions("**/*", pagesDir, matcher.extensions)) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+async function getCachedRoutes(
+  cacheKey: string,
+  scan: () => Promise<Route[]>,
+  followsInvalidatedScan = false,
+): Promise<Route[]> {
   const cached = routeCache.get(cacheKey);
   if (cached) return cached;
 
-  const promise = (async () => {
-    while (true) {
-      const scanGeneration = routeCacheGeneration;
-      const routes = await scan();
-      // A watcher may invalidate while the async filesystem scan is still in
-      // flight. Every caller shares this guarded promise, so retry instead of
-      // returning or resurrecting an obsolete result for concurrent callers.
-      // Watcher invalidations arrive in finite bursts, so intentionally wait for
-      // a quiescent scan rather than bounding retries and publishing stale routes.
-      if (scanGeneration === routeCacheGeneration) return routes;
-    }
-  })();
+  const scanGeneration = routeCacheGeneration;
+  // A named function rather than an immediately invoked one: its body reads
+  // `promise` after the first await, when the constant is assigned, and
+  // TypeScript only treats reads inside a deferred function as such.
+  const scanOnce = async (): Promise<Route[]> => {
+    const routes = await scan();
+    if (followsInvalidatedScan || scanGeneration === routeCacheGeneration) return routes;
+    // A watcher or a new config lifecycle invalidated while the scan was in
+    // flight, so every caller sharing this promise reads the generation that
+    // is now current, once. The invalidation already dropped this promise from
+    // the cache, so callers after it never receive the obsolete result. A
+    // caller never chases a moving target, which would rescan without end
+    // while invalidations keep arriving (each new Vite server or builder in
+    // the same process invalidates in its config hook).
+    // The generation is shared by every pages directory, so an invalidation of
+    // another one leaves this promise cached; drop it rather than await itself.
+    if (routeCache.get(cacheKey) === promise) routeCache.delete(cacheKey);
+    return getCachedRoutes(cacheKey, scan, true);
+  };
+  const promise = scanOnce();
   routeCache.set(cacheKey, promise);
 
   try {

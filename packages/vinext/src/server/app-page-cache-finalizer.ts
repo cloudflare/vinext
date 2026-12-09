@@ -1,4 +1,4 @@
-import type { AppRscRenderMode } from "./app-rsc-render-mode.js";
+import { APP_RSC_RENDER_MODE_NAVIGATION, type AppRscRenderMode } from "./app-rsc-render-mode.js";
 import {
   applyCdnResponseHeaders,
   captureCdnResponsePolicyHeaders,
@@ -19,7 +19,8 @@ import {
   resolveRouteExpireSeconds,
   type AppPageCacheSetter,
 } from "./isr-cache.js";
-import type { CacheControlMetadata } from "vinext/shims/cache-handler";
+import type { AppPageSegmentData, CacheControlMetadata } from "vinext/shims/cache-handler";
+
 import { hasQueryInvariantRenderProof, type RenderObservation } from "./cache-proof.js";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { readStreamAsText } from "../utils/text-stream.js";
@@ -29,6 +30,7 @@ import {
   captureRouteCacheabilityResponsePolicy,
   deferRouteCacheability,
   isRouteCacheabilityEvaluation,
+  isRouteCacheabilityProbe,
   type RouteCacheabilityOutcome,
 } from "vinext/shims/cacheability-classification";
 import { getCdnCacheAdapter, type CdnAppPageDocument } from "vinext/shims/cdn-cache";
@@ -37,6 +39,33 @@ import {
   type AppPageRscRenderStatus,
 } from "./app-page-rsc-render-status.js";
 import type { AppPageStaticGenerationStatus } from "./app-page-static-generation-status.js";
+import { appPageRenderTurnedDynamic } from "./app-page-static-to-dynamic.js";
+
+/**
+ * Splits a page payload the cache stores into its segment responses
+ * (server/app-segment-data.ts), which its RSC entry carries. Present for a
+ * page without Cache Components, whose static or ISR payload Next.js splits
+ * as it prerenders it.
+ */
+export type CollectAppPageSegmentData = (
+  rscData: ArrayBuffer,
+) => Promise<AppPageSegmentData | null>;
+
+/** The RSC entry's value with the segments split from its payload, if any. */
+export async function withCollectedSegmentData<T extends { rscData?: ArrayBuffer | undefined }>(
+  value: T,
+  collect: CollectAppPageSegmentData | undefined,
+): Promise<T> {
+  if (!collect || !value.rscData) return value;
+  try {
+    const segmentData = await collect(value.rscData);
+    return segmentData ? { ...value, segmentData } : value;
+  } catch (error) {
+    // The entry is stored whole; a segment prefetch splits it when read.
+    console.error("[vinext] Segment data collection error:", error);
+    return value;
+  }
+}
 
 type AppPageDebugLogger = (event: string, detail: string) => void;
 type AppPageRscCacheKeyBuilder = (
@@ -68,6 +97,8 @@ type FinalizeAppPageCacheabilityEvaluationOptions = {
    * cacheable even when a cacheLife resolves during the render.
    */
   isStaticEligible: boolean;
+  /** Whether the render reported an error, which Next.js never stores. */
+  renderReportedError?: () => boolean;
   /** An RSC render's status, from its document's shell. */
   resolveRscRenderStatus?: () => Promise<AppPageRscRenderStatus>;
   /**
@@ -82,6 +113,7 @@ type FinalizeAppPageCacheabilityEvaluationOptions = {
 
 type FinalizeAppPageHtmlCacheResponseOptions = {
   bypassInterceptionContextCache?: boolean;
+  collectSegmentData?: CollectAppPageSegmentData;
   capturedDynamicUsageBeforeContextCleanup?: () => boolean;
   capturedRscDataPromise: Promise<ArrayBuffer> | null;
   cleanPathname: string;
@@ -101,6 +133,8 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
   interceptionId?: string | null;
   omitPendingDynamicCacheState?: boolean;
   preserveClientResponseHeaders?: boolean;
+  /** Whether the render reported an error, which Next.js never stores. */
+  renderReportedError?: () => boolean;
   expireSeconds?: number;
   isStaticEligible: boolean;
   revalidateSeconds: number | null;
@@ -113,11 +147,48 @@ type FinalizeAppPageHtmlCacheResponseOptions = {
   headers?: Record<string, string>;
   /** See FinalizeAppPageCacheabilityEvaluationOptions. Wins over `status`. */
   resolveStoredStatus?: () => AppPageStaticGenerationStatus | null;
+  /** Called when the render turns out dynamic, so its document isn't stored. */
+  onDynamicRender?: () => void;
+  /**
+   * The build generated the page statically, so a render that turns dynamic
+   * fails (app-page-static-to-dynamic.ts) instead of streaming unstored.
+   */
+  failsWhenTurnedDynamic?: boolean;
+  /**
+   * Called once with the document it stores, `"render-error"` for a render that
+   * reported an error, `"turned-dynamic"` for one that fails as it turned
+   * dynamic, or `null`: before its writes start, once the render is complete,
+   * or at once when the response is never stored here.
+   */
+  onStoreDecision?: (decision: AppPageStoreDecision) => void;
   waitUntil?: (promise: Promise<void>) => void;
 };
 
+/**
+ * A MISS as it is stored, and the policy a HIT of it sends. Next.js sends a
+ * MISS it stores as what it stored, with the entry's policy
+ * (build/templates/app-page-runtime.ts gives the response the cache entry's
+ * `cacheControl`; server/response-cache/utils.ts sends the stored string, or
+ * the stored RSC payload).
+ */
+export type AppPageStoredDocument = {
+  /** The entry's policy, or `null` to keep the response's headers. */
+  cacheControl: string | null;
+  /** The stored document. An RSC MISS sends the payload it rendered. */
+  html?: string;
+  tags: readonly string[];
+};
+
+/**
+ * What became of a MISS the render would store. Next.js's prerender of a page
+ * whose render reported an error returns the error instead of an entry
+ * (build/templates/app-page-runtime.ts, `'error' in result`).
+ */
+export type AppPageStoreDecision = AppPageStoredDocument | "render-error" | "turned-dynamic" | null;
+
 type ScheduleAppPageRscCacheWriteOptions = {
   bypassInterceptionContextCache?: boolean;
+  collectSegmentData?: CollectAppPageSegmentData;
   /** Hands the CDN adapter the page's document to store beside the response. */
   captureAdmittedDocument?: (document: CdnAppPageDocument | null) => void;
   capturedRscDataPromise: Promise<ArrayBuffer> | null;
@@ -138,6 +209,8 @@ type ScheduleAppPageRscCacheWriteOptions = {
   interceptionId?: string | null;
   mountedSlotsHeader?: string | null;
   omitPendingDynamicCacheState?: boolean;
+  /** Whether the render reported an error, which Next.js never stores. */
+  renderReportedError?: () => boolean;
   renderMode?: AppRscRenderMode;
   /**
    * The render's status, from its document's shell, and the page's document
@@ -148,6 +221,10 @@ type ScheduleAppPageRscCacheWriteOptions = {
   expireSeconds?: number;
   isStaticEligible: boolean;
   revalidateSeconds: number | null;
+  /** See FinalizeAppPageHtmlCacheResponseOptions. */
+  failsWhenTurnedDynamic?: boolean;
+  /** See FinalizeAppPageHtmlCacheResponseOptions. */
+  onStoreDecision?: (decision: AppPageStoreDecision) => void;
   waitUntil?: (promise: Promise<void>) => void;
 };
 
@@ -198,20 +275,47 @@ function finalizePendingCacheStateHeaders(
   setCacheStateHeaders(headers, "MISS");
 }
 
+/**
+ * The completed render's revalidate, as Next.js collects it into the render's
+ * `cacheControl`: the route's, lowered by the cacheLife the render resolved
+ * (a `"use cache"` scope's, or a `cacheLife()` call's).
+ */
+function resolveAppPageRenderRevalidate(options: {
+  requestCacheLife?: AppPageRequestCacheLife | null;
+  revalidateSeconds: number | null;
+}): number | null {
+  const { requestCacheLife, revalidateSeconds } = options;
+  if (requestCacheLife?.revalidate === undefined) return revalidateSeconds;
+  return revalidateSeconds === null
+    ? requestCacheLife.revalidate
+    : Math.min(revalidateSeconds, requestCacheLife.revalidate);
+}
+
+/**
+ * Whether a render without dynamic API use still turned dynamic: Next.js's
+ * runtime fails a page its build generated statically once the render's
+ * `cacheControl.revalidate` is 0 (build/templates/app-page-runtime.ts in
+ * 16.4.6, lines 1142-1163), which a zero cacheLife propagated from a
+ * `"use cache"` scope gives without any dynamic API. Its build lists such a
+ * page as dynamic, as one that used a dynamic API.
+ */
+function renderRevalidateReachedZero(options: {
+  requestCacheLife?: AppPageRequestCacheLife | null;
+  revalidateSeconds: number | null;
+}): boolean {
+  return appPageRenderTurnedDynamic({
+    revalidate: resolveAppPageRenderRevalidate(options),
+    usedDynamicApi: false,
+  });
+}
+
 function resolveAppPageCacheControl(options: {
   expireSeconds?: number;
   requestCacheLife?: AppPageRequestCacheLife | null;
   revalidateSeconds: number | null;
 }): CacheControlMetadata | null {
-  let revalidateSeconds = options.revalidateSeconds;
+  const revalidateSeconds = resolveAppPageRenderRevalidate(options);
   const requestCacheLife = options.requestCacheLife;
-
-  if (requestCacheLife?.revalidate !== undefined) {
-    revalidateSeconds =
-      revalidateSeconds === null
-        ? requestCacheLife.revalidate
-        : Math.min(revalidateSeconds, requestCacheLife.revalidate);
-  }
   const expireSeconds =
     requestCacheLife?.expire ?? resolveRouteExpireSeconds(revalidateSeconds, options.expireSeconds);
 
@@ -278,9 +382,10 @@ function finalizeEvaluatedAppPageResponse(
 
   const admit = (renderStatus?: AppPageRscRenderStatus): void => {
     const observationState = options.consumeRenderObservationState?.();
+    const requestCacheLife = options.getRequestCacheLife?.();
     const cacheControl = resolveAppPageCacheControl({
       expireSeconds: options.expireSeconds,
-      requestCacheLife: options.getRequestCacheLife?.(),
+      requestCacheLife,
       revalidateSeconds: options.revalidateSeconds,
     });
     const outcome: RouteCacheabilityOutcome = cacheControl
@@ -293,7 +398,14 @@ function finalizeEvaluatedAppPageResponse(
           ...(cacheControl.stale !== undefined ? { staleTimeSeconds: cacheControl.stale } : {}),
           tags: options.getPageTags(),
         }
-      : { cacheable: false, reason: "render did not produce a cache policy" };
+      : renderRevalidateReachedZero({
+            requestCacheLife,
+            revalidateSeconds: options.revalidateSeconds,
+          })
+        ? // Turned dynamic as a dynamic API use does: the probe lists the
+          // route dynamic, and a static candidate's render fails.
+          { cacheable: false, dynamicUsage: true, reason: "render revalidate reached 0" }
+        : { cacheable: false, reason: "render did not produce a cache policy" };
     const storedStatus = renderStatus ? null : (options.resolveStoredStatus?.() ?? null);
     const admitted = renderStatus
       ? applyRscRenderStatus(outcome, renderStatus)
@@ -329,6 +441,9 @@ function finalizeEvaluatedAppPageResponse(
         dynamicUsage: true,
         reason: "dynamic API used during render",
       };
+    } else if (options.renderReportedError?.() === true && !isRouteCacheabilityProbe()) {
+      // Only this render is unstorable. The deploy probe classifies the route.
+      ineligible = { cacheable: false, reason: "render reported an error", renderError: true };
     } else if (options.isStaticEligible === false) {
       ineligible = { cacheable: false, reason: "route is not statically generated" };
     } else if (
@@ -350,11 +465,23 @@ function finalizeEvaluatedAppPageResponse(
     // The document renders before the render's cacheLife and observations are
     // consumed, which its navigation cache metadata reads as an HTML request's
     // does.
-    void options.resolveRscRenderStatus().then(admit, () => {
-      options.consumeRenderObservationState?.();
-      settleAdmittedDocument(options.captureAdmittedDocument, null);
-      complete({ cacheable: false, reason: "render status could not be resolved" });
-    });
+    void options.resolveRscRenderStatus().then(
+      (renderStatus) => {
+        // The document rendered beside the payload can report an error too.
+        if (options.renderReportedError?.() === true && !isRouteCacheabilityProbe()) {
+          options.consumeRenderObservationState?.();
+          settleAdmittedDocument(options.captureAdmittedDocument, null);
+          complete({ cacheable: false, reason: "render reported an error", renderError: true });
+          return;
+        }
+        admit(renderStatus);
+      },
+      () => {
+        options.consumeRenderObservationState?.();
+        settleAdmittedDocument(options.captureAdmittedDocument, null);
+        complete({ cacheable: false, reason: "render status could not be resolved" });
+      },
+    );
   };
 
   if (!response.body) {
@@ -385,6 +512,8 @@ export function finalizeAppPageHtmlCacheResponse(
 ): Response {
   const probeResponse = finalizeEvaluatedAppPageResponse(response, options);
   if (probeResponse) {
+    // The CDN adapter stores the completed response, not this render.
+    options.onStoreDecision?.(null);
     if (options.capturedRscDataPromise) {
       const adapter = getCdnCacheAdapter();
       if (adapter.captureAppPageRscData) {
@@ -396,6 +525,7 @@ export function finalizeAppPageHtmlCacheResponse(
     return probeResponse;
   }
   if (options.bypassInterceptionContextCache === true) {
+    options.onStoreDecision?.(null);
     void options.capturedRscDataPromise?.catch(() => {});
     const headers = new Headers(response.headers);
     applyUncacheableVariantNoStoreHeaders(headers, {
@@ -426,6 +556,12 @@ export function finalizeAppPageHtmlCacheResponse(
     });
   }
 
+  let decided = false;
+  const decideStore = (stored: AppPageStoreDecision): void => {
+    if (decided) return;
+    decided = true;
+    options.onStoreDecision?.(stored);
+  };
   const cachePromise = (async () => {
     try {
       let cachedHtml = streamForCache ? await readStreamAsText(streamForCache) : "";
@@ -440,15 +576,33 @@ export function finalizeAppPageHtmlCacheResponse(
         options.consumeDynamicUsage()
       ) {
         options.isrDebug?.("HTML cache write skipped (dynamic usage during render)", htmlKey);
+        options.onDynamicRender?.();
+        if (options.failsWhenTurnedDynamic === true) decideStore("turned-dynamic");
+        return;
+      }
+      if (options.renderReportedError?.()) {
+        options.isrDebug?.("HTML cache write skipped (render reported an error)", htmlKey);
+        decideStore("render-error");
         return;
       }
 
+      const requestCacheLife = options.getRequestCacheLife?.();
       const cacheControl = resolveAppPageCacheControl({
         expireSeconds: options.expireSeconds,
-        requestCacheLife: options.getRequestCacheLife?.(),
+        requestCacheLife,
         revalidateSeconds: options.revalidateSeconds,
       });
       if (!cacheControl) {
+        if (
+          renderRevalidateReachedZero({
+            requestCacheLife,
+            revalidateSeconds: options.revalidateSeconds,
+          })
+        ) {
+          options.isrDebug?.("HTML cache write skipped (render revalidate reached 0)", htmlKey);
+          if (options.failsWhenTurnedDynamic === true) decideStore("turned-dynamic");
+          return;
+        }
         options.isrDebug?.("HTML cache write skipped (no cache policy)", htmlKey);
         return;
       }
@@ -485,6 +639,21 @@ export function finalizeAppPageHtmlCacheResponse(
         options.isrDebug?.("HTML cache write skipped (searchParams not proven unread)", htmlKey);
         return;
       }
+      // Next.js sends the document it stores, whose policy is now known: the
+      // render completed without dynamic usage, which the pending policy waits
+      // for (shims/cdn-cache.ts). It sends it once its entry, the payload
+      // included, is set (server/response-cache/index.ts, v16.4.6), so a
+      // navigation right after it hits. The segment data follows in a second
+      // write, so the response never waits on its collection: an entry
+      // without it is split when a segment is read.
+      const storeDecision = {
+        cacheControl:
+          options.preserveClientResponseHeaders === true
+            ? null
+            : appPageCacheControlHeader(cacheControl),
+        html: cachedHtml,
+        tags: pageTags,
+      };
       const writes = [
         options.isrSet(
           htmlKey,
@@ -499,20 +668,27 @@ export function finalizeAppPageHtmlCacheResponse(
         ),
       ];
 
-      if (rscData) {
-        writes.push(
-          options.isrSet(
-            rscKey,
-            buildAppPageCacheValue("", rscData, status, rscRenderObservation, storedHeaders),
-            { cacheControl, tags: pageTags },
-          ),
-        );
+      const rscValue = rscData
+        ? buildAppPageCacheValue("", rscData, status, rscRenderObservation, storedHeaders)
+        : undefined;
+      if (rscValue) {
+        writes.push(options.isrSet(rscKey, rscValue, { cacheControl, tags: pageTags }));
       }
 
       await Promise.all(writes);
       options.isrDebug?.("HTML cache written", htmlKey);
+      decideStore(storeDecision);
+
+      if (rscValue && status === 200 && options.collectSegmentData) {
+        const withSegments = await withCollectedSegmentData(rscValue, options.collectSegmentData);
+        if (withSegments !== rscValue) {
+          await options.isrSet(rscKey, withSegments, { cacheControl, tags: pageTags });
+        }
+      }
     } catch (cacheError) {
       console.error("[vinext] ISR cache write error:", cacheError);
+    } finally {
+      decideStore(null);
     }
   })();
 
@@ -533,6 +709,8 @@ export function finalizeAppPageRscCacheResponse(
 ): Response {
   const probeResponse = finalizeEvaluatedAppPageResponse(response, options);
   if (probeResponse) {
+    // The CDN adapter stores the completed response, not this render.
+    options.onStoreDecision?.(null);
     void options.capturedRscDataPromise?.catch(() => {});
     return probeResponse;
   }
@@ -579,8 +757,22 @@ export function scheduleAppPageRscCacheWrite(
     options.mountedSlotsHeader ||
     options.bypassInterceptionContextCache === true
   ) {
+    options.onStoreDecision?.(
+      options.failsWhenTurnedDynamic === true &&
+        options.dynamicUsedDuringBuild &&
+        !options.mountedSlotsHeader &&
+        options.bypassInterceptionContextCache !== true
+        ? "turned-dynamic"
+        : null,
+    );
     return false;
   }
+  let decided = false;
+  const decideStore = (decision: AppPageStoreDecision): void => {
+    if (decided) return;
+    decided = true;
+    options.onStoreDecision?.(decision);
+  };
 
   const rscKey = options.isrRscKey(
     options.cleanPathname,
@@ -595,6 +787,7 @@ export function scheduleAppPageRscCacheWrite(
 
       if (options.consumeDynamicUsage()) {
         options.isrDebug?.("RSC cache write skipped (dynamic usage during render)", rscKey);
+        if (options.failsWhenTurnedDynamic === true) decideStore("turned-dynamic");
         return;
       }
 
@@ -604,12 +797,29 @@ export function scheduleAppPageRscCacheWrite(
       // consumed, which its navigation cache metadata reads as an HTML
       // request's does.
       const renderStatus = (await options.resolveRscRenderStatus?.()) ?? { kind: "page" };
+      // Read after the document rendered beside the payload, which can report one too.
+      if (options.renderReportedError?.()) {
+        options.isrDebug?.("RSC cache write skipped (render reported an error)", rscKey);
+        decideStore("render-error");
+        return;
+      }
+      const requestCacheLife = options.getRequestCacheLife?.();
       const cacheControl = resolveAppPageCacheControl({
         expireSeconds: options.expireSeconds,
-        requestCacheLife: options.getRequestCacheLife?.(),
+        requestCacheLife,
         revalidateSeconds: options.revalidateSeconds,
       });
       if (!cacheControl) {
+        if (
+          renderRevalidateReachedZero({
+            requestCacheLife,
+            revalidateSeconds: options.revalidateSeconds,
+          })
+        ) {
+          options.isrDebug?.("RSC cache write skipped (render revalidate reached 0)", rscKey);
+          if (options.failsWhenTurnedDynamic === true) decideStore("turned-dynamic");
+          return;
+        }
         options.isrDebug?.("RSC cache write skipped (no cache policy)", rscKey);
         return;
       }
@@ -631,8 +841,20 @@ export function scheduleAppPageRscCacheWrite(
         options.isrDebug?.("RSC cache write skipped (unstorable special error)", rscKey);
         return;
       }
-      await options.isrSet(
-        rscKey,
+      // Next.js sends the payload it stores with the entry's policy, once the
+      // entry is set: its response cache awaits `incrementalCache.set` before
+      // it returns the entry (server/response-cache/index.ts, v16.4.6), so the
+      // next request hits. The segment data follows in a second write, so
+      // the response never waits on its collection: an entry without it is
+      // split when a segment is read.
+      const storeDecision = {
+        cacheControl:
+          options.preserveClientResponseHeaders === true
+            ? null
+            : appPageCacheControlHeader(cacheControl),
+        tags: pageTags,
+      };
+      const rscValue =
         renderStatus.kind === "special-error"
           ? buildAppPageCacheValue(
               "",
@@ -641,39 +863,60 @@ export function scheduleAppPageRscCacheWrite(
               rscRenderObservation,
               renderStatus.headers,
             )
-          : buildAppPageCacheValue("", rscData, 200, rscRenderObservation),
-        { cacheControl, tags: pageTags },
-      );
-      options.isrDebug?.("RSC cache written", rscKey);
+          : buildAppPageCacheValue("", rscData, 200, rscRenderObservation);
 
       // Next.js keeps a page's document and RSC payload in one entry, so an
-      // RSC miss stores the document as well.
-      // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
+      // RSC miss stores the document as well, and both parts become readable
+      // at once: incrementalCache.set writes the entry whole
+      // (server/response-cache/index.ts and build/templates/app-page.ts,
+      // v16.4.6). Two entries here, so the document is written first: once
+      // the payload hits, its document does too. Written after the payload's
+      // segment collection, an HTML request that followed the first payload
+      // HIT missed the document and rendered it again.
       const document = renderStatus.kind === "page" ? renderStatus.document : undefined;
-      if (!document || !options.isrHtmlKey || !options.createHtmlRenderObservation) return;
-      const htmlKey = options.isrHtmlKey(options.cleanPathname);
-      const htmlRenderObservation = options.createHtmlRenderObservation({
-        cacheTags: pageTags,
-        state: observationState,
-      });
-      if (!hasQueryInvariantRenderProof(htmlRenderObservation)) {
-        options.isrDebug?.("HTML cache write skipped (searchParams not proven unread)", htmlKey);
-        return;
+      if (document && options.isrHtmlKey && options.createHtmlRenderObservation) {
+        const htmlKey = options.isrHtmlKey(options.cleanPathname);
+        const htmlRenderObservation = options.createHtmlRenderObservation({
+          cacheTags: pageTags,
+          state: observationState,
+        });
+        if (hasQueryInvariantRenderProof(htmlRenderObservation)) {
+          await options.isrSet(
+            htmlKey,
+            buildAppPageCacheValue(
+              document.html,
+              undefined,
+              200,
+              htmlRenderObservation,
+              document.linkHeader ? { link: document.linkHeader } : undefined,
+            ),
+            { cacheControl, tags: pageTags },
+          );
+          options.isrDebug?.("HTML cache written", htmlKey);
+        } else {
+          options.isrDebug?.("HTML cache write skipped (searchParams not proven unread)", htmlKey);
+        }
       }
-      await options.isrSet(
-        htmlKey,
-        buildAppPageCacheValue(
-          document.html,
-          undefined,
-          200,
-          htmlRenderObservation,
-          document.linkHeader ? { link: document.linkHeader } : undefined,
-        ),
-        { cacheControl, tags: pageTags },
-      );
-      options.isrDebug?.("HTML cache written", htmlKey);
+
+      await options.isrSet(rscKey, rscValue, { cacheControl, tags: pageTags });
+      options.isrDebug?.("RSC cache written", rscKey);
+      decideStore(storeDecision);
+
+      // Only the page's own payload variant carries its segments.
+      if (
+        renderStatus.kind !== "special-error" &&
+        options.collectSegmentData &&
+        (options.renderMode === undefined || options.renderMode === APP_RSC_RENDER_MODE_NAVIGATION)
+      ) {
+        const withSegments = await withCollectedSegmentData(rscValue, options.collectSegmentData);
+        if (withSegments !== rscValue) {
+          await options.isrSet(rscKey, withSegments, { cacheControl, tags: pageTags });
+        }
+      }
     } catch (cacheError) {
       console.error("[vinext] ISR RSC cache write error:", cacheError);
+    } finally {
+      decideStore(null);
     }
   })();
 

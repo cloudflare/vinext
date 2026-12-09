@@ -9,11 +9,13 @@
  *      delete the generated ~1,900-line runtime catalog while keeping ESM import
  *      semantics intact.
  *   2. During production builds, fetches Google Fonts CSS + font files, caches
- *      them locally under `.vinext/fonts/`, and injects `_vinext.font` into
- *      statically analyzable font loader calls so fonts are served from the
- *      deployed origin rather than fonts.googleapis.com. Static calls also
- *      receive adjusted fallback CSS when Next.js-compatible fallback metrics
- *      exist for the selected Google Font.
+ *      them locally under `.vinext/fonts/`, writes the @font-face CSS as an
+ *      external `font.<hash>.css` stylesheet, and injects `_vinext.font`
+ *      (stylesheet URL + subset-filtered preload list) into statically
+ *      analyzable font loader calls so fonts are served from the deployed
+ *      origin rather than fonts.googleapis.com. Static calls also receive
+ *      adjusted fallback CSS when Next.js-compatible fallback metrics exist
+ *      for the selected Google Font.
  *
  * `createLocalFontsPlugin` — vinext:local-fonts
  *   When a source file calls localFont({ src: "./font.woff2" }) or
@@ -21,29 +23,67 @@
  *   won't resolve in the browser because the CSS is injected at runtime.
  *   This plugin rewrites those path strings into Vite asset import references
  *   so that both dev (/@fs/...) and prod (/assets/font-xxx.woff2) URLs are
- *   correct.
+ *   correct. Statically analyzable calls also receive the adjusted fallback
+ *   CSS (`adjustFontFallback`) computed from the font file.
  */
 
-import type { ESTree, Plugin } from "vite";
-import { parseProgram, SCRIPT_MODULE_ID_RE, scriptParserLanguage } from "./ast-utils.js";
+import type { ESTree, Plugin, Rollup } from "vite";
+import {
+  getAstName,
+  LEADING_TRIVIA_RE,
+  parseProgram,
+  SCRIPT_MODULE_ID_RE,
+  scriptParserLanguage,
+  walkAst,
+} from "./ast-utils.js";
 import { findAstBindingScope, walkAstScopes } from "./ast-scope.js";
 import path, { toSlash } from "pathslash";
 import fs from "node:fs";
-import { escapeRegExp } from "../utils/regex.js";
-import { lastSignificantChar } from "../utils/has-trailing-comma.js";
+import { createHash } from "node:crypto";
 import MagicString from "magic-string";
 import { magicStringTransformResult } from "./transform-result.js";
 import {
   buildFallbackFontFace,
   getFallbackFontOverrideMetrics,
 } from "../build/google-fonts/fallback-metrics.js";
+import {
+  getFallbackMetricsFromFontFile,
+  pickFontFileForFallbackGeneration,
+  readLocalFontMetrics,
+  type LocalFontMetrics,
+} from "../build/local-fonts/fallback-metrics.js";
 import { validateGoogleFontOptions } from "../build/google-fonts/validate.js";
 import { getFontAxes } from "../build/google-fonts/get-axes.js";
 import { buildGoogleFontsUrl } from "../build/google-fonts/build-url.js";
 import { findFontFilesInCss } from "../build/google-fonts/find-font-files-in-css.js";
 import { CONTENT_TYPES } from "../server/static-file-cache.js";
 import { ASSET_PREFIX_URL_DIR } from "../utils/asset-prefix.js";
+import { stripViteModuleQuery } from "../utils/path.js";
+import { APP_ROUTE_SCRIPT_MODULE_ID_RE } from "./app-route-runtime.js";
+import { fnv1a64 } from "../utils/hash.js";
+import { escapeRegExp } from "../utils/regex.js";
+import { generateLocalFontFaceCSS, type LocalFontSrc } from "vinext/shims/font-utils";
+import { getGoogleFontCss, type FontLoaderOptions } from "vinext/shims/font-google-base";
+import { getLocalFontCss, type LocalFontOptions } from "vinext/shims/font-local";
 import { fontOwnerKey } from "../build/font-owner-manifest.js";
+import {
+  FONT_PRELOAD_QUERY_PARAM,
+  restorePreloadedFontFiles,
+} from "../build/font-preload-files.js";
+import {
+  canUseFontCssModule,
+  fontCssOwnerFile,
+  fontCssRegistration,
+  relativeFontCssUrl,
+  setFontCss,
+  type FontCssStore,
+} from "./font-css.js";
+
+/**
+ * Where the App Router RSC transforms record the CSS modules of server font
+ * calls (see `plugins/font-css.ts`), and the shim module that registers them.
+ */
+export type FontCssOptions = { store: FontCssStore; fontUtilsPath: string };
 
 /**
  * Thrown when Google Fonts returns a non-2xx response. Distinct from a raw
@@ -85,18 +125,29 @@ const GOOGLE_FONT_UTILITY_EXPORTS = new Set([
  * `fetchAndCacheFont()` downloads font files into `<root>/.vinext/fonts/`
  * and writes an `@font-face` CSS snippet whose `src: url(...)` references
  * name each file relative to that cache directory, behind
- * `CACHED_FONT_DIR_TOKEN`. Before the CSS is embedded in the bundle as
- * `_vinext.font.selfHostedCSS`, `_rewriteCachedFontCssToServedUrls()`
+ * `CACHED_FONT_DIR_TOKEN`. Before the CSS is written out as the served
+ * `font.<hash>.css` stylesheet, `_rewriteCachedFontCssToServedUrls()`
  * replaces the token with this URL prefix, and the matching `writeBundle`
- * hook in `createGoogleFontsPlugin` copies the font files into
- * `<clientOutDir>/<assetsDir>/_vinext_fonts/` so the URL actually resolves
- * against the origin at request time.
+ * hook in `createGoogleFontsPlugin` copies the font files and stylesheet
+ * into `<clientOutDir>/<assetsDir>/_vinext_fonts/` so the URL actually
+ * resolves against the origin at request time.
  *
  * The leading `_` keeps the namespace distinct from Vite's content-hashed
  * asset names (which are emitted flat into `<assetsDir>/`) and from any
  * user-provided public files.
  */
 const VINEXT_FONT_URL_NAMESPACE = "_vinext_fonts";
+
+/**
+ * Filename pattern for the served @font-face stylesheet written next to the
+ * cached font files (`font.<contenthash>.css`). The content hash keeps the
+ * URL stable for CDN caching while still busting when the CSS changes (e.g.
+ * Google revs a font file URL after a cache refetch). Distinct from the
+ * `CACHED_FONT_CSS_FILE` intermediate, whose `url()`s still hold
+ * `CACHED_FONT_DIR_TOKEN` and must never be served.
+ */
+const SERVED_FONT_CSS_RE = /^font\.[0-9a-f]{8}\.css$/;
+
 const MAX_GOOGLE_FONTS_ERROR_BODY_LENGTH = 500;
 
 /**
@@ -136,12 +187,13 @@ function formatGoogleFontsErrorBody(body: string): string {
  * files to (and the dev middleware serves them from), by replacing
  * `CACHED_FONT_DIR_TOKEN` with `/<assetsDir>/_vinext_fonts`.
  *
- * This is called once per transform, before the CSS string is embedded in
- * the bundle as `_vinext.font.selfHostedCSS`. Every downstream consumer reads
- * from the same rewritten CSS: the injected `<style data-vinext-fonts>` block, the
- * HTML body's `<link rel="preload">` tags (via `collectFontPreloadsFromCSS`
- * in `shims/font-google-base.ts`), and the HTTP `Link:` response header
- * (via `buildAppPageFontLinkHeader` in `server/app-page-execution.ts`).
+ * This is called once per transform, before the CSS string is written out
+ * as the served `font.<hash>.css` stylesheet. Every downstream consumer
+ * reads from the same rewritten CSS: the `<link rel="stylesheet">` target
+ * itself, the HTML head's `<link rel="preload">` tags (via the
+ * `preloadUrls` list computed by `findFontFilesInCss`), and the HTTP
+ * `Link:` response header (via `buildAppPageFontLinkHeader` in
+ * `server/app-page-execution.ts`).
  *
  * The token is substituted with plain split/join: it is a fixed string
  * vinext wrote itself, so nothing about the checkout's path (spaces, quotes,
@@ -178,13 +230,6 @@ export function _rewriteCachedFontCssToServedUrls(
 const DEFAULT_ASSETS_DIR = ASSET_PREFIX_URL_DIR;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
-
-type GoogleFontNamedSpecifier = {
-  imported: string;
-  local: string;
-  isType: boolean;
-  raw: string;
-};
 
 // ── Helpers shared with index.ts ──────────────────────────────────────────────
 
@@ -354,84 +399,77 @@ export function generateGoogleFontsVirtualModule(
   return lines.join("\n");
 }
 
-// ── Import clause parsers ─────────────────────────────────────────────────────
+/** Font file extensions `next/font/local` paths are promoted to asset imports for. */
+const LOCAL_FONT_FILE_RE = /\.(?:woff2?|ttf|otf|eot)$/;
 
-function parseGoogleFontNamedSpecifiers(
-  specifiersStr: string,
-  forceType = false,
-): GoogleFontNamedSpecifier[] {
-  return specifiersStr
-    .split(",")
-    .map((spec) => spec.trim())
-    .filter(Boolean)
-    .map((raw) => {
-      const isType = forceType || raw.startsWith("type ");
-      const valueSpec = isType ? raw.replace(/^type\s+/, "") : raw;
-      const asParts = valueSpec.split(/\s+as\s+/);
-      const imported = asParts[0]?.trim() ?? "";
-      const local = (asParts[1] || asParts[0] || "").trim();
-      return { imported, local, isType, raw };
-    })
-    .filter((spec) => spec.imported.length > 0 && spec.local.length > 0);
+// ── AST helpers ───────────────────────────────────────────────────────────────
+
+type CallExpressionNode = Extract<ESTree.Node, { type: "CallExpression" }>;
+type ObjectExpressionNode = Extract<ESTree.Node, { type: "ObjectExpression" }>;
+
+/**
+ * Parse a module for the font transforms, or `null` when it is not a script
+ * module or does not parse. Vite's own transform rejects the same syntax
+ * error, so skipping the rewrite only leaves that error to it.
+ */
+function parseFontModule(code: string, id: string): ESTree.Program | null {
+  const lang = scriptParserLanguage(id);
+  if (!lang) return null;
+  try {
+    return parseProgram(code, { lang });
+  } catch {
+    return null;
+  }
 }
 
-function parseGoogleFontImportClause(clause: string): {
-  defaultLocal: string | null;
-  namespaceLocal: string | null;
-  named: GoogleFontNamedSpecifier[];
-} {
-  const trimmed = clause.trim();
+/**
+ * The single object-literal argument of a font loader call, e.g. the
+ * `{ subsets: ["latin"] }` in `Inter({ subsets: ["latin"] })`. Calls with
+ * no argument, a non-literal argument, or extra arguments are not
+ * statically analyzable and are left alone.
+ */
+function soleObjectArgument(call: CallExpressionNode): ObjectExpressionNode | null {
+  if (call.arguments.length !== 1) return null;
+  const arg = call.arguments[0];
+  return arg.type === "ObjectExpression" ? arg : null;
+}
 
-  if (trimmed.startsWith("type ")) {
-    const braceStart = trimmed.indexOf("{");
-    const braceEnd = trimmed.lastIndexOf("}");
-    if (braceStart === -1 || braceEnd === -1) {
-      return { defaultLocal: null, namespaceLocal: null, named: [] };
-    }
-    return {
-      defaultLocal: null,
-      namespaceLocal: null,
-      named: parseGoogleFontNamedSpecifiers(trimmed.slice(braceStart + 1, braceEnd), true),
-    };
-  }
+/**
+ * Where and how to add one more property to an options object literal: just
+ * before its closing `}`, with a `, ` separator unless the object is empty or
+ * already ends in a trailing comma. The gap between the last property and the
+ * `}` holds only whitespace, comments, and that optional comma, so skipping
+ * the trivia finds the comma even behind a comment (`{ a: 1, /* note *\/ }`),
+ * and a `//` inside a string value is never in the gap to begin with.
+ */
+function propertyInsertion(
+  code: string,
+  object: ObjectExpressionNode,
+): { at: number; separator: string } {
+  const at = object.end - 1;
+  const last = object.properties.at(-1);
+  if (!last) return { at, separator: "" };
+  const gap = code.slice(last.end, at);
+  const triviaLength = LEADING_TRIVIA_RE.exec(gap)?.[0].length ?? 0;
+  return { at, separator: gap[triviaLength] === "," ? "" : ", " };
+}
 
-  const braceStart = trimmed.indexOf("{");
-  const braceEnd = trimmed.lastIndexOf("}");
-  if (braceStart !== -1 && braceEnd !== -1) {
-    const beforeNamed = trimmed.slice(0, braceStart).trim().replace(/,\s*$/, "").trim();
-    return {
-      defaultLocal: beforeNamed || null,
-      namespaceLocal: null,
-      named: parseGoogleFontNamedSpecifiers(trimmed.slice(braceStart + 1, braceEnd)),
-    };
-  }
+function hasPropertyNamed(object: ObjectExpressionNode, name: string): boolean {
+  return object.properties.some(
+    (prop) => prop.type === "Property" && !prop.computed && getAstName(prop.key) === name,
+  );
+}
 
-  const commaIndex = trimmed.indexOf(",");
-  if (commaIndex !== -1) {
-    const defaultLocal = trimmed.slice(0, commaIndex).trim() || null;
-    const rest = trimmed.slice(commaIndex + 1).trim();
-    if (rest.startsWith("* as ")) {
-      return {
-        defaultLocal,
-        namespaceLocal: rest.slice("* as ".length).trim() || null,
-        named: [],
-      };
-    }
-  }
-
-  if (trimmed.startsWith("* as ")) {
-    return {
-      defaultLocal: null,
-      namespaceLocal: trimmed.slice("* as ".length).trim() || null,
-      named: [],
-    };
-  }
-
-  return {
-    defaultLocal: trimmed || null,
-    namespaceLocal: null,
-    named: [],
-  };
+/** Whether an options object opts out of preloading with `preload: false`. */
+function disablesPreload(object: ObjectExpressionNode): boolean {
+  return object.properties.some(
+    (prop) =>
+      prop.type === "Property" &&
+      !prop.computed &&
+      getAstName(prop.key) === "preload" &&
+      prop.value.type === "Literal" &&
+      prop.value.value === false,
+  );
 }
 
 function propertyNameToGoogleFontFamily(prop: string): string {
@@ -452,9 +490,8 @@ async function fetchAndCacheFont(
   cssUrl: string,
   family: string,
   cacheDir: string,
-): Promise<string> {
+): Promise<{ css: string; fontDir: string }> {
   // Use a hash of the URL for the cache key
-  const { createHash } = await import("node:crypto");
   const urlHash = createHash("md5").update(cssUrl).digest("hex").slice(0, 12);
   const fontDirName = `${family.toLowerCase().replace(/\s+/g, "-")}-${urlHash}`;
   const fontDir = path.join(cacheDir, fontDirName);
@@ -462,7 +499,7 @@ async function fetchAndCacheFont(
   // Check if already cached
   const cachedCSSPath = path.join(fontDir, CACHED_FONT_CSS_FILE);
   if (fs.existsSync(cachedCSSPath)) {
-    return fs.readFileSync(cachedCSSPath, "utf-8");
+    return { css: fs.readFileSync(cachedCSSPath, "utf-8"), fontDir };
   }
 
   const css = await downloadGoogleFont(cssUrl, family, fontDir, fontDirName);
@@ -473,7 +510,7 @@ async function fetchAndCacheFont(
   try {
     writeFileAtomically(cachedCSSPath, css);
   } catch {}
-  return css;
+  return { css, fontDir };
 }
 
 /**
@@ -498,7 +535,6 @@ async function downloadGoogleFont(
   fontDir: string,
   fontDirName: string,
 ): Promise<string> {
-  const { createHash } = await import("node:crypto");
   // Fetch CSS from Google Fonts (woff2 user-agent gives woff2 URLs)
   const cssResponse = await fetch(cssUrl, {
     headers: {
@@ -559,12 +595,11 @@ async function downloadGoogleFont(
     // than an absolute filesystem path keeps the checkout's location out of
     // the cache, so a `.vinext/` that is moved, copied, or restored into
     // another workspace still embeds URLs that `writeBundle` serves. No
-    // filesystem path may reach the bundle, the injected `<style
-    // data-vinext-fonts>` block, the HTML `<link rel="preload">` tags, or
-    // the HTTP `Link:` response header. An earlier version of this code
-    // claimed "Vite will resolve /@fs/ for dev, or asset for build", which
-    // was never true: the CSS is embedded as a JavaScript string literal and
-    // Vite's asset pipeline does not scan string literals. Do not resurrect
+    // filesystem path may reach the served stylesheet, the HTML `<link
+    // rel="preload">` tags, or the HTTP `Link:` response header. An earlier
+    // version of this code claimed "Vite will resolve /@fs/ for dev, or
+    // asset for build", which was never true: Vite's asset pipeline never
+    // scans this CSS. Do not resurrect
     // that assumption.
     css = css.split(fontUrl).join(`${CACHED_FONT_DIR_TOKEN}/${fontDirName}/${filename}`);
   }
@@ -584,163 +619,15 @@ async function downloadGoogleFont(
  *   files from transform (they contain `next/font/google` references that must
  *   not be rewritten).
  */
-
-/**
- * Scan `code` forward from `searchStart` for a `{...}` object literal that
- * may contain arbitrarily nested braces.  Returns `[objStart, objEnd]` where
- * `code[objStart] === '{'` and `code[objEnd - 1] === '}'`, or `null` if no
- * balanced object is found.
- *
- * String literals (single-quoted, double-quoted, and backtick template
- * literals including `${...}` interpolations) and comments (`//` and
- * `/* *\/`) are fully skipped so that brace or quote characters inside them do
- * not affect the depth count.
- */
-export function _findBalancedObject(code: string, searchStart: number): [number, number] | null {
-  // If a comment starts at `at`, return the index just past it; otherwise `at`.
-  const skipComment = (at: number): number => {
-    if (code[at] !== "/") return at;
-    if (code[at + 1] === "/") {
-      // A line comment ends at any ECMAScript line terminator.
-      let end = at + 2;
-      while (end < code.length && !/[\n\r\u2028\u2029]/.test(code[end])) end++;
-      return end;
-    }
-    if (code[at + 1] === "*") {
-      const end = code.indexOf("*/", at + 2);
-      return end === -1 ? code.length : end + 2;
-    }
-    return at;
-  };
-  let i = searchStart;
-  // Skip leading whitespace before the opening brace
-  while (
-    i < code.length &&
-    (code[i] === " " || code[i] === "\t" || code[i] === "\n" || code[i] === "\r")
-  ) {
-    i++;
-  }
-  if (i >= code.length || code[i] !== "{") return null;
-  const objStart = i;
-  let depth = 0;
-  while (i < code.length) {
-    const ch = code[i];
-    const afterComment = skipComment(i);
-    if (afterComment !== i) {
-      i = afterComment;
-    } else if (ch === '"' || ch === "'") {
-      // Skip a single- or double-quoted string literal, respecting backslash escapes.
-      const quote = ch;
-      i++;
-      while (i < code.length) {
-        const sc = code[i];
-        if (sc === "\\") {
-          i += 2; // skip escaped character
-        } else if (sc === quote) {
-          i++;
-          break;
-        } else {
-          i++;
-        }
-      }
-    } else if (ch === "`") {
-      // Skip a template literal, including ${...} interpolation blocks.
-      // We need to track brace depth inside interpolations so that a `}`
-      // that closes an interpolation isn't mistaken for closing the object.
-      i++; // consume the opening backtick
-      while (i < code.length) {
-        const tc = code[i];
-        if (tc === "\\") {
-          i += 2; // skip escape sequence
-        } else if (tc === "`") {
-          i++; // end of template literal
-          break;
-        } else if (tc === "$" && code[i + 1] === "{") {
-          // Enter a ${...} interpolation: scan forward tracking nested braces.
-          i += 2; // consume '${'
-          let exprDepth = 1;
-          while (i < code.length && exprDepth > 0) {
-            const ec = code[i];
-            const afterExprComment = skipComment(i);
-            if (afterExprComment !== i) {
-              i = afterExprComment;
-            } else if (ec === "{") {
-              exprDepth++;
-              i++;
-            } else if (ec === "}") {
-              exprDepth--;
-              i++;
-            } else if (ec === '"' || ec === "'") {
-              // Quoted string inside interpolation — skip it
-              const q = ec;
-              i++;
-              while (i < code.length) {
-                if (code[i] === "\\") {
-                  i += 2;
-                } else if (code[i] === q) {
-                  i++;
-                  break;
-                } else {
-                  i++;
-                }
-              }
-            } else if (ec === "`") {
-              // Nested template literal inside interpolation — skip it
-              // (simple depth-1 skip; deeply nested templates are rare in font options)
-              i++;
-              while (i < code.length) {
-                if (code[i] === "\\") {
-                  i += 2;
-                } else if (code[i] === "`") {
-                  i++;
-                  break;
-                } else {
-                  i++;
-                }
-              }
-            } else {
-              i++;
-            }
-          }
-        } else {
-          i++;
-        }
-      }
-    } else if (ch === "{") {
-      depth++;
-      i++;
-    } else if (ch === "}") {
-      depth--;
-      i++;
-      if (depth === 0) return [objStart, i];
-    } else {
-      i++;
-    }
-  }
-  return null; // unbalanced
-}
-
-/**
- * Given the index just past the closing `}` of an options object, skip
- * optional whitespace and return the index after the closing `)`.
- * Returns `null` if the next non-whitespace character is not `)`.
- */
-export function _findCallEnd(code: string, objEnd: number): number | null {
-  let i = objEnd;
-  while (
-    i < code.length &&
-    (code[i] === " " || code[i] === "\t" || code[i] === "\n" || code[i] === "\r")
-  ) {
-    i++;
-  }
-  if (i >= code.length || code[i] !== ")") return null;
-  return i + 1;
-}
-
-export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: string): Plugin {
+export function createGoogleFontsPlugin(
+  fontGoogleShimPath: string,
+  shimsDir: string,
+  fontCss?: FontCssOptions,
+): Plugin {
   // Vite does not bind `this` to the plugin object when calling hooks, so
   // plugin state must be held in closure variables rather than as properties.
-  const fontCache = new Map<string, string>(); // url -> local @font-face CSS
+  // url -> cached @font-face CSS (with filesystem paths) + its cache dir
+  const fontCache = new Map<string, { css: string; fontDir: string }>();
   let cacheDir = "";
 
   return {
@@ -756,8 +643,8 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
     // .vinext/fonts/ tree is served directly under the same URL prefix that
     // `_rewriteCachedFontCssToServedUrls()` embeds into the @font-face CSS
     // (`/<assetsDir>/_vinext_fonts/...`). Without this hook the rewritten
-    // URLs 404 — and once `_vinext.font.selfHostedCSS` is injected, the shim no longer
-    // emits the fonts.googleapis.com `<link>`, so a 404 here means no
+    // URLs 404 — and once `_vinext.font.selfHostedCSSUrl` is injected, the shim no
+    // longer emits the fonts.googleapis.com `<link>`, so a 404 here means no
     // glyphs render at all (no CDN fallback path).
     configureServer(server) {
       if (!cacheDir) return;
@@ -786,8 +673,9 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           if (err || !stat.isFile()) return next();
           const ext = path.extname(filePath).toLowerCase();
           // CONTENT_TYPES is the same map prod-server uses, so fonts get
-          // identical MIME types in dev and prod. fetchAndCacheFont only
-          // ever writes .woff2/.woff/.ttf/.otf/.eot, all of which are covered.
+          // identical MIME types in dev and prod. The cache only ever
+          // serves .woff2/.woff/.ttf/.otf/.eot font files and the
+          // `font.<hash>.css` stylesheet, all of which are covered.
           res.setHeader("Content-Type", CONTENT_TYPES[ext] ?? "application/octet-stream");
           res.setHeader("Cache-Control", "no-cache");
           res.setHeader("Access-Control-Allow-Origin", "*");
@@ -800,18 +688,21 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
       // Hook filter: only invoke JS when code contains 'next/font/google'.
       // This still eliminates nearly all Rust-to-JS calls since very few files
       // import from next/font/google.
+      // An Edge route's own module copy carries vinext's runtime qualifier
+      // (cloudflare/vinext#2935) and needs the same rewrite.
       filter: {
         id: {
-          include: /\.(tsx?|jsx?|mjs)$/,
+          include: APP_ROUTE_SCRIPT_MODULE_ID_RE,
         },
         code: "next/font/google",
       },
       async handler(code, id) {
         // Defensive guard — duplicates filter logic
         if (id.startsWith("\0")) return null;
-        if (!id.match(/\.(tsx?|jsx?|mjs)$/)) return null;
+        const sourceId = stripViteModuleQuery(id);
+        if (!sourceId.match(/\.(tsx?|jsx?|mjs)$/)) return null;
         if (!code.includes("next/font/google")) return null;
-        if (id.startsWith(shimsDir)) return null;
+        if (sourceId.startsWith(shimsDir)) return null;
 
         // Read the resolved `build.assetsDir` from the current Vite
         // environment so it can be closed over by the inner
@@ -821,122 +712,125 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
         // value through every font-loader call site it rewrites.
         const transformAssetsDir = this.environment?.config?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
 
+        const program = parseFontModule(code, id);
+        if (!program) return null;
+
         const s = new MagicString(code);
         let hasChanges = false;
         let proxyImportCounter = 0;
-        const overwrittenRanges: Array<[number, number]> = [];
         const fontLocals = new Map<string, string>();
         const proxyObjectLocals = new Set<string>();
+        // An App Router server module's self-hosted, owned calls become a CSS
+        // module of the module (see `plugins/font-css.ts`): their CSS, the
+        // module's owner key once one call is owned, and the imports that
+        // name the font files their preloads point at.
+        const ownerFile = fontCssOwnerFile(id);
+        const cssModuleCalls =
+          fontCss !== undefined && canUseFontCssModule(this.environment?.name, code);
+        const moduleCss: string[] = [];
+        let cssModuleOwnerKey: string | null = null;
+        const preloadImports: string[] = [];
+        // The CSS module's font files and the preloads naming them are always
+        // emitted as files, like next-font-loader's (`emitFile`), never
+        // inlined as data URLs by the server environments' default
+        // `assetsInlineLimit`: a preload needs a URL, and so does the cache.
+        // Vite drops the query from the built URL; dev serves files anyway.
+        const noInlineQuery = this.environment?.config?.command === "build" ? "?no-inline" : "";
 
-        // The clause is a sequence of either a brace block (`\{[^}]*?\}` —
-        // newlines allowed inside, but `[^}]` keeps it from spanning past
-        // the matching close brace) or a single non-`;` non-`\n` char.
-        // Effect: multi-line bracket imports (Prettier wraps past
-        // `printWidth`) match, but a preceding semicolon-less line
-        // (e.g. `import type { Metadata } from 'next'`) can't be swallowed
-        // into the clause via newline crossings. Both shapes used to fail
-        // silently — the rewrite was skipped because the resulting clause
-        // wasn't a valid single import.
-        const importRe =
-          /^[ \t]*import\s+((?:\{[^}]*?\}|[^;\n])+?)\s+from\s*(["'])next\/font\/google\2\s*;?/gm;
-        let importMatch;
-        while ((importMatch = importRe.exec(code)) !== null) {
-          const [fullMatch, clause] = importMatch;
-          const matchStart = importMatch.index;
-          const matchEnd = matchStart + fullMatch.length;
-          const parsed = parseGoogleFontImportClause(clause);
-          const utilityImports = parsed.named.filter(
-            (spec) => !spec.isType && GOOGLE_FONT_UTILITY_EXPORTS.has(spec.imported),
-          );
-          const fontImports = parsed.named.filter(
-            (spec) => !spec.isType && !GOOGLE_FONT_UTILITY_EXPORTS.has(spec.imported),
-          );
+        // Imports and re-exports are read from the program's top-level
+        // declarations, so a `next/font/google` mention in a comment or a
+        // string is never mistaken for one, a preceding semicolon-less line
+        // can't be merged into the clause, and a multi-line (Prettier-wrapped)
+        // bracket import is just another declaration. Rewrites only swap the
+        // module specifier: the clause stays verbatim, type-only specifiers
+        // included, for TypeScript to erase.
+        for (const node of program.body) {
+          if (node.type === "ImportDeclaration") {
+            if (node.source.value !== "next/font/google" || node.importKind === "type") continue;
+            let defaultLocal: string | null = null;
+            let namespaceLocal: string | null = null;
+            const fontNames: string[] = [];
+            const utilityNames: string[] = [];
+            for (const spec of node.specifiers) {
+              if (spec.type === "ImportDefaultSpecifier") {
+                defaultLocal = spec.local.name;
+              } else if (spec.type === "ImportNamespaceSpecifier") {
+                namespaceLocal = spec.local.name;
+              } else if (spec.importKind !== "type") {
+                const imported = getAstName(spec.imported);
+                if (imported === "default") {
+                  defaultLocal = spec.local.name;
+                } else if (imported && GOOGLE_FONT_UTILITY_EXPORTS.has(imported)) {
+                  utilityNames.push(imported);
+                } else if (imported) {
+                  fontNames.push(imported);
+                  fontLocals.set(spec.local.name, imported);
+                }
+              }
+            }
+            if (defaultLocal) proxyObjectLocals.add(defaultLocal);
 
-          if (parsed.defaultLocal) {
-            proxyObjectLocals.add(parsed.defaultLocal);
-          }
-          for (const fontImport of fontImports) {
-            fontLocals.set(fontImport.local, fontImport.imported);
-          }
+            if (fontNames.length > 0) {
+              const virtualId = encodeGoogleFontsVirtualId({
+                hasDefault: Boolean(defaultLocal),
+                fonts: Array.from(new Set(fontNames)),
+                utilities: Array.from(new Set(utilityNames)),
+              });
+              s.overwrite(node.source.start, node.source.end, JSON.stringify(virtualId));
+              hasChanges = true;
+              continue;
+            }
 
-          if (fontImports.length > 0) {
-            const virtualId = encodeGoogleFontsVirtualId({
-              hasDefault: Boolean(parsed.defaultLocal),
-              fonts: Array.from(new Set(fontImports.map((spec) => spec.imported))),
-              utilities: Array.from(new Set(utilityImports.map((spec) => spec.imported))),
-            });
-            s.overwrite(
-              matchStart,
-              matchEnd,
-              `import ${clause} from ${JSON.stringify(virtualId)};`,
-            );
-            overwrittenRanges.push([matchStart, matchEnd]);
-            hasChanges = true;
+            if (namespaceLocal) {
+              const proxyImportName = `__vinext_google_fonts_proxy_${proxyImportCounter++}`;
+              const replacementLines = [
+                `import ${proxyImportName} from ${JSON.stringify(fontGoogleShimPath)};`,
+              ];
+              if (defaultLocal) {
+                replacementLines.push(`var ${defaultLocal} = ${proxyImportName};`);
+              }
+              replacementLines.push(`var ${namespaceLocal} = ${proxyImportName};`);
+              s.overwrite(node.start, node.end, replacementLines.join("\n"));
+              proxyObjectLocals.add(namespaceLocal);
+              hasChanges = true;
+            }
             continue;
           }
 
-          if (parsed.namespaceLocal) {
-            const proxyImportName = `__vinext_google_fonts_proxy_${proxyImportCounter++}`;
-            const replacementLines = [
-              `import ${proxyImportName} from ${JSON.stringify(fontGoogleShimPath)};`,
-            ];
-            if (parsed.defaultLocal) {
-              replacementLines.push(`var ${parsed.defaultLocal} = ${proxyImportName};`);
+          if (node.type === "ExportNamedDeclaration") {
+            if (node.source?.value !== "next/font/google" || node.exportKind === "type") continue;
+            let hasDefault = false;
+            const fontNames: string[] = [];
+            const utilityNames: string[] = [];
+            for (const spec of node.specifiers) {
+              if (spec.exportKind === "type") continue;
+              const exported = getAstName(spec.local);
+              if (exported === "default") {
+                hasDefault = true;
+              } else if (exported && GOOGLE_FONT_UTILITY_EXPORTS.has(exported)) {
+                utilityNames.push(exported);
+              } else if (exported) {
+                fontNames.push(exported);
+              }
             }
-            replacementLines.push(`var ${parsed.namespaceLocal} = ${proxyImportName};`);
-            s.overwrite(matchStart, matchEnd, replacementLines.join("\n"));
-            overwrittenRanges.push([matchStart, matchEnd]);
-            proxyObjectLocals.add(parsed.namespaceLocal);
+            if (fontNames.length === 0) continue;
+
+            const virtualId = encodeGoogleFontsVirtualId({
+              hasDefault,
+              fonts: Array.from(new Set(fontNames)),
+              utilities: Array.from(new Set(utilityNames)),
+            });
+            s.overwrite(node.source.start, node.source.end, JSON.stringify(virtualId));
             hasChanges = true;
           }
         }
 
-        const exportRe = /^[ \t]*export\s*\{([^}]+)\}\s*from\s*(["'])next\/font\/google\2\s*;?/gm;
-        let exportMatch;
-        while ((exportMatch = exportRe.exec(code)) !== null) {
-          const [fullMatch, specifiers] = exportMatch;
-          const matchStart = exportMatch.index;
-          const matchEnd = matchStart + fullMatch.length;
-          const namedExports = parseGoogleFontNamedSpecifiers(specifiers);
-          const utilityExports = namedExports.filter(
-            (spec) => !spec.isType && GOOGLE_FONT_UTILITY_EXPORTS.has(spec.imported),
-          );
-          const fontExports = namedExports.filter(
-            (spec) => !spec.isType && !GOOGLE_FONT_UTILITY_EXPORTS.has(spec.imported),
-          );
-          if (fontExports.length === 0) continue;
-
-          const virtualId = encodeGoogleFontsVirtualId({
-            hasDefault: false,
-            fonts: Array.from(new Set(fontExports.map((spec) => spec.imported))),
-            utilities: Array.from(new Set(utilityExports.map((spec) => spec.imported))),
-          });
-          s.overwrite(
-            matchStart,
-            matchEnd,
-            `export { ${specifiers.trim()} } from ${JSON.stringify(virtualId)};`,
-          );
-          overwrittenRanges.push([matchStart, matchEnd]);
-          hasChanges = true;
-        }
-
-        async function injectSelfHostedCss(
-          callStart: number,
-          callEnd: number,
-          optionsStr: string,
-          family: string,
-          calleeSource: string,
-        ) {
-          // Parse options safely via AST — no eval/new Function
-          // oxlint-disable-next-line @typescript-eslint/no-explicit-any
-          let options: Record<string, any> = {};
-          try {
-            const parsed = parseStaticObjectLiteral(optionsStr);
-            if (!parsed) return; // Contains dynamic expressions, skip
-            options = parsed as Record<string, unknown>;
-          } catch {
-            return; // Can't parse options statically, skip
-          }
+        async function injectSelfHostedCss(options: ObjectExpressionNode, family: string) {
+          // Read the options straight off the AST — no eval/new Function.
+          // Anything dynamic (identifiers, calls, spreads...) makes the call
+          // not statically analyzable, so it is skipped.
+          const staticOptions = extractStaticValue(options);
+          if (staticOptions === undefined) return;
 
           // Validate the call against the bundled Google Fonts metadata
           // and resolve the actual axis values. This replaces an earlier
@@ -946,14 +840,14 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           // See issue #885.
           let validated;
           try {
-            validated = validateGoogleFontOptions(family, options);
+            validated = validateGoogleFontOptions(family, staticOptions as Record<string, unknown>);
           } catch (err) {
             // Validation errors are programmer errors (unknown family,
             // missing required weight on a static font, etc.). Re-throw
             // with the file path attached so Vite reports the offending
             // call site instead of a generic plugin error.
             const message = err instanceof Error ? err.message : String(err);
-            throw new Error(`[vinext:google-fonts] ${id}: ${message}`);
+            throw new Error(`[vinext:google-fonts] ${sourceId}: ${message}`);
           }
           const axes = getFontAxes(
             family,
@@ -964,11 +858,11 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           const cssUrl = buildGoogleFontsUrl(family, axes, validated.display);
 
           // Check cache
-          let localCSS = fontCache.get(cssUrl);
-          if (!localCSS) {
+          let cachedFont = fontCache.get(cssUrl);
+          if (!cachedFont) {
             try {
-              localCSS = await fetchAndCacheFont(cssUrl, family, cacheDir);
-              fontCache.set(cssUrl, localCSS);
+              cachedFont = await fetchAndCacheFont(cssUrl, family, cacheDir);
+              fontCache.set(cssUrl, cachedFont);
             } catch (err) {
               if (err instanceof GoogleFontsHttpError) {
                 // HTTP 4xx/5xx from Google means the URL is malformed or
@@ -978,7 +872,7 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
                 // through to a CDN URL that ships the same bad request
                 // to the browser.
                 throw new Error(
-                  `[vinext:google-fonts] ${id}: Google Fonts returned HTTP ${err.status} for ${err.url}.\n${formatGoogleFontsErrorBody(err.responseBody)}`,
+                  `[vinext:google-fonts] ${sourceId}: Google Fonts returned HTTP ${err.status} for ${err.url}.\n${formatGoogleFontsErrorBody(err.responseBody)}`,
                 );
               }
               // Network errors (offline, DNS, AbortError) and failed font
@@ -989,8 +883,8 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           }
 
           // Point the cached CSS's cache-relative font references at served
-          // URLs under `/<assetsDir>/_vinext_fonts/` so the
-          // embedded `_vinext.font.selfHostedCSS` string has origin-relative URLs that
+          // URLs under `/<assetsDir>/_vinext_fonts/` so the external
+          // stylesheet written below has origin-relative URLs that
           // the browser can actually resolve. The plugin's writeBundle hook
           // copies the referenced font files to the matching location under
           // the client output directory so the URLs serve 200s, not 404s.
@@ -1003,13 +897,46 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           // customizes `build.assetsDir` (e.g. to `"static"`) sees both
           // the CSS and the copy target move together — otherwise the
           // rewritten URLs would 404 in production.
+          const { css: localCSS, fontDir } = cachedFont;
           const servedCSS = _rewriteCachedFontCssToServedUrls(localCSS, transformAssetsDir);
+
+          // Decide which font files get a `<link rel="preload">`. Next.js
+          // keeps every subset's @font-face rule in the CSS — the browser
+          // only downloads files whose unicode-range matches page content —
+          // but preloads only the files whose `/* subset */` comment is in
+          // the requested `subsets`, and nothing at all for `preload: false`
+          // (issue #1897).
           const preloadUrls = findFontFilesInCss(
             servedCSS,
             validated.preload ? validated.subsets : undefined,
           )
             .filter((file) => file.preloadFontFile)
             .map((file) => file.googleFontFileUrl);
+
+          // Write the served @font-face CSS as an external stylesheet next
+          // to the cached font files so the HTML can reference a cacheable
+          // `<link rel="stylesheet">` instead of inlining the full block
+          // into every response, as Next.js does (issue #1897). In dev the
+          // configureServer middleware serves it straight from the cache
+          // dir; in build the writeBundle hook copies it into the client
+          // output alongside the font files. Stale content hashes from
+          // earlier builds are removed so the cache dir doesn't accumulate
+          // dead stylesheets. If the cache dir can't be written (read-only
+          // or full disk), the CSS is inlined instead, as before.
+          const servedCssFileName = `font.${createHash("md5").update(servedCSS).digest("hex").slice(0, 8)}.css`;
+          const servedCssPath = path.join(fontDir, servedCssFileName);
+          let selfHostedCSSUrl: string | undefined;
+          try {
+            for (const entry of fs.readdirSync(fontDir)) {
+              if (SERVED_FONT_CSS_RE.test(entry) && entry !== servedCssFileName) {
+                fs.rmSync(path.join(fontDir, entry), { force: true });
+              }
+            }
+            if (!fs.existsSync(servedCssPath)) {
+              writeFileAtomically(servedCssPath, servedCSS);
+            }
+            selfHostedCSSUrl = `/${transformAssetsDir || DEFAULT_ASSETS_DIR}/${VINEXT_FONT_URL_NAMESPACE}/${toSlash(path.relative(cacheDir, servedCssPath))}`;
+          } catch {}
           const fallbackMetrics =
             validated.adjustFontFallback === false
               ? undefined
@@ -1024,11 +951,69 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           const validatedFontStyle =
             validated.styles.length === 1 ? validated.styles[0] : undefined;
 
-          // Inject the internal transform-to-runtime payload into the options object.
+          // Inject the internal transform-to-runtime payload into the options
+          // object. The @font-face CSS itself is NOT embedded — the runtime
+          // only needs the stylesheet URL plus the subset-filtered preload
+          // list, which keeps the server bundle and the HTML small.
+          //
+          // A call of an App Router server module with an owner key ships
+          // its CSS as a CSS module instead, linked like any stylesheet of
+          // the route, so its rules stay out of the documents' inline style
+          // and every RSC payload (cloudflare/vinext#4975). In that CSS the
+          // font files are named relative to the cache, so Vite emits them
+          // as assets; the preloads import the same files, so they name the
+          // URLs the CSS loads.
+          const ownerKey =
+            typeof (staticOptions as Record<string, unknown>)._vinextOwner === "string"
+              ? ((staticOptions as Record<string, unknown>)._vinextOwner as string)
+              : null;
+          const cssModule = cssModuleCalls && ownerKey !== null;
+          let preloadUrlsSource = JSON.stringify(preloadUrls);
+          if (cssModule) {
+            const servedRoot = _rewriteCachedFontCssToServedUrls(
+              CACHED_FONT_DIR_TOKEN,
+              transformAssetsDir,
+            );
+            const preloadLocals = preloadUrls.map((url) => {
+              if (!url.startsWith(`${servedRoot}/`)) return JSON.stringify(url);
+              const local = `__vinext_google_font_preload_${preloadImports.length}`;
+              const file = path.join(cacheDir, url.slice(servedRoot.length + 1));
+              preloadImports.push(`import ${local} from ${JSON.stringify(file + noInlineQuery)};`);
+              return local;
+            });
+            preloadUrlsSource = `[${preloadLocals.join(", ")}]`;
+            // The same `_vinext.font` payload the call gets below, so the
+            // class names in the CSS are the ones the call returns.
+            const internalFont = {
+              ...(selfHostedCSSUrl ? { selfHostedCSSUrl } : { selfHostedCSS: servedCSS }),
+              ...(adjustedFallbackCSS ? { adjustedFallbackCSS } : {}),
+              ...(Number.isFinite(validatedFontWeight) ? { fontWeight: validatedFontWeight } : {}),
+              ...(validatedFontStyle
+                ? { fontStyle: validatedFontStyle as "normal" | "italic" }
+                : {}),
+            };
+            const css = getGoogleFontCss(
+              family,
+              { ...(staticOptions as FontLoaderOptions), _vinext: { font: internalFont } },
+              servedCSS,
+            );
+            const relativeRoot = relativeFontCssUrl(ownerFile, cacheDir);
+            moduleCss.push(
+              css.replace(
+                new RegExp(`url\\((['"]?)${escapeRegExp(servedRoot)}/([^'")]+)\\1\\)`, "g"),
+                (_match, quote: string, file: string) =>
+                  `url(${quote}${relativeRoot}/${file}${noInlineQuery}${quote})`,
+              ),
+            );
+            cssModuleOwnerKey = ownerKey;
+          }
           const internalFontProperties = [
-            `selfHostedCSS: ${JSON.stringify(servedCSS)}`,
-            `preloadUrls: ${JSON.stringify(preloadUrls)}`,
+            selfHostedCSSUrl
+              ? `selfHostedCSSUrl: ${JSON.stringify(selfHostedCSSUrl)}`
+              : `selfHostedCSS: ${JSON.stringify(servedCSS)}`,
+            `preloadUrls: ${preloadUrlsSource}`,
           ];
+          if (cssModule) internalFontProperties.push("cssModule: true");
           if (adjustedFallbackCSS) {
             internalFontProperties.push(
               `adjustedFallbackCSS: ${JSON.stringify(adjustedFallbackCSS)}`,
@@ -1043,27 +1028,11 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
           const injectedProperties = [
             `_vinext: { font: { ${internalFontProperties.join(", ")} } }`,
           ];
-          const closingBrace = optionsStr.lastIndexOf("}");
-          // Decide the separator from the last significant character before the
-          // closing brace. `lastSignificantChar` skips whitespace AND comments
-          // without being fooled by `//`/`/*` inside string literals (e.g. a URL
-          // or a path with a double slash), so a trailing comma hidden behind a
-          // comment is honoured and a `//` inside a value can never eat the real
-          // comma. Determine the separator to insert before the new property:
-          //   - Empty string if the object is empty ({ is the last significant char)
-          //   - Empty string if there's already a trailing comma (avoid double comma)
-          //   - ", " otherwise (before the new property)
-          const lastChar = lastSignificantChar(optionsStr.slice(0, closingBrace));
-          const separator = lastChar === "{" || lastChar === "," ? "" : ", ";
-          const optionsWithCSS =
-            optionsStr.slice(0, closingBrace) +
-            separator +
-            injectedProperties.join(", ") +
-            optionsStr.slice(closingBrace);
-
-          const replacement = `${calleeSource}(${optionsWithCSS})`;
-          s.overwrite(callStart, callEnd, replacement);
-          overwrittenRanges.push([callStart, callEnd]);
+          // Add the payload as one more property of the options object, right
+          // before its closing brace; see `propertyInsertion` for the
+          // separator.
+          const { at, separator } = propertyInsertion(code, options);
+          s.appendLeft(at, separator + injectedProperties.join(", "));
           hasChanges = true;
         }
 
@@ -1072,67 +1041,57 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
         // directly from `.vinext/fonts/` so the rewritten URLs resolve
         // against the dev origin; in build, the `writeBundle` hook copies
         // them into the client output directory.
-
-        // Match: Identifier( — where the argument starts with {
-        // The regex intentionally does NOT capture the options object; we use
-        // _findBalancedObject() to handle nested braces correctly.
-        const namedCallRe = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*(?=\{)/g;
-        let namedCallMatch;
-        while ((namedCallMatch = namedCallRe.exec(code)) !== null) {
-          const [fullMatch, localName] = namedCallMatch;
-          const importedName = fontLocals.get(localName);
-          if (!importedName) continue;
-
-          const callStart = namedCallMatch.index;
-          // The regex consumed up to (but not including) the '{' due to the
-          // lookahead — find the balanced object starting at the lookahead pos.
-          const openParenEnd = callStart + fullMatch.length;
-          const objRange = _findBalancedObject(code, openParenEnd);
-          if (!objRange) continue;
-          const optionsStr = code.slice(objRange[0], objRange[1]);
-          const callEnd = _findCallEnd(code, objRange[1]);
-          if (callEnd === null) continue;
-
-          if (overwrittenRanges.some(([start, end]) => callStart < end && callEnd > start)) {
-            continue;
+        //
+        // Font loader calls are `Inter({...})` for a named font import and
+        // `googleFonts.Inter({...})` for a default or namespace import. Being
+        // AST call expressions, commented-out calls and look-alikes inside
+        // strings are never rewritten.
+        const fontCalls: Array<{ options: ObjectExpressionNode; family: string }> = [];
+        walkAst(program, (node) => {
+          if (node.type !== "CallExpression") return;
+          const options = soleObjectArgument(node);
+          if (!options) return;
+          const callee = node.callee;
+          let family: string | null = null;
+          if (callee.type === "Identifier") {
+            const imported = fontLocals.get(callee.name);
+            if (imported) family = imported.replace(/_/g, " ");
+          } else if (
+            callee.type === "MemberExpression" &&
+            !callee.computed &&
+            callee.object.type === "Identifier" &&
+            proxyObjectLocals.has(callee.object.name) &&
+            callee.property.type === "Identifier"
+          ) {
+            family = propertyNameToGoogleFontFamily(callee.property.name);
           }
-
-          await injectSelfHostedCss(
-            callStart,
-            callEnd,
-            optionsStr,
-            importedName.replace(/_/g, " "),
-            localName,
-          );
+          if (!family) return;
+          fontCalls.push({ options, family });
+          // The options are static literals, so nothing below can be another
+          // font call.
+          return false;
+        });
+        for (const { options, family } of fontCalls) {
+          await injectSelfHostedCss(options, family);
         }
 
-        // Match: Identifier.Identifier( — where the argument starts with {
-        const memberCallRe =
-          /\b([A-Za-z_$][A-Za-z0-9_$]*)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*(?=\{)/g;
-        let memberCallMatch;
-        while ((memberCallMatch = memberCallRe.exec(code)) !== null) {
-          const [fullMatch, objectName, propName] = memberCallMatch;
-          if (!proxyObjectLocals.has(objectName)) continue;
-
-          const callStart = memberCallMatch.index;
-          const openParenEnd = callStart + fullMatch.length;
-          const objRange = _findBalancedObject(code, openParenEnd);
-          if (!objRange) continue;
-          const optionsStr = code.slice(objRange[0], objRange[1]);
-          const callEnd = _findCallEnd(code, objRange[1]);
-          if (callEnd === null) continue;
-
-          if (overwrittenRanges.some(([start, end]) => callStart < end && callEnd > start)) {
-            continue;
+        if (fontCss && cssModuleCalls) {
+          setFontCss(fontCss.store, ownerFile, "google", moduleCss);
+          if (cssModuleOwnerKey !== null) {
+            s.append(
+              [
+                "",
+                ...preloadImports,
+                fontCssRegistration({
+                  ownerFile,
+                  ownerKey: cssModuleOwnerKey,
+                  fontUtilsPath: fontCss.fontUtilsPath,
+                  kind: "google",
+                }),
+              ].join("\n"),
+            );
+            hasChanges = true;
           }
-
-          await injectSelfHostedCss(
-            callStart,
-            callEnd,
-            optionsStr,
-            propertyNameToGoogleFontFamily(propName),
-            `${objectName}.${propName}`,
-          );
         }
 
         if (!hasChanges) return null;
@@ -1176,9 +1135,10 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
         const assetsDir = this.environment.config?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
         const targetRoot = path.join(outDir, assetsDir, VINEXT_FONT_URL_NAMESPACE);
 
-        // Recursive copy of every cached font file. Skip the companion
-        // stylesheet artifact — that is only read by the build plugin
-        // itself, never served at runtime.
+        // Recursive copy of every cached font file plus the served
+        // `font.<hash>.css` stylesheets. Skip the cached stylesheet
+        // artifact — that is only read by the build plugin itself, never
+        // served at runtime.
         const stack: string[] = [cacheDir];
         while (stack.length > 0) {
           const dir = stack.pop();
@@ -1189,7 +1149,12 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
               stack.push(src);
               continue;
             }
-            if (!/\.(woff2?|ttf|otf|eot)$/i.test(entry.name)) continue;
+            if (
+              !/\.(woff2?|ttf|otf|eot)$/i.test(entry.name) &&
+              !SERVED_FONT_CSS_RE.test(entry.name)
+            ) {
+              continue;
+            }
             const relative = path.relative(cacheDir, src);
             const dest = path.join(targetRoot, relative);
             fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -1201,12 +1166,156 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
   } satisfies Plugin;
 }
 
+const RELATIVE_FONT_PATH_RE = /^\.\.?\//;
+
+/**
+ * Add `query` to the relative font file `url()`s of `localFont()` CSS
+ * (`generateLocalFontFaceCSS` writes them single-quoted and escaped). The
+ * CSS is changed rather than the `src` paths, whose extension picks each
+ * rule's `format()`.
+ */
+function withLocalFontUrlQuery(css: string, query: string): string {
+  if (!query) return css;
+  return css.replace(/url\('((?:\\.|[^'\\])*)'\)/g, (match, url: string) =>
+    RELATIVE_FONT_PATH_RE.test(url) && LOCAL_FONT_FILE_RE.test(url)
+      ? `url('${url}${query}')`
+      : match,
+  );
+}
+
+/**
+ * Find the font file Next.js would generate the `adjustFontFallback` face
+ * from for a `localFont()` options object: the source closest to normal
+ * weight/style, resolved against the calling module (Next.js resolves `src`
+ * relative to it too). Returns undefined when the call opts out with
+ * `adjustFontFallback: false`, or when its options or sources aren't
+ * statically analyzable relative paths; such calls keep the plain fallback
+ * stack.
+ */
+function resolveLocalFontFallbackSource(
+  optionsStr: string,
+  importer: string,
+): { file: string; category: "serif" | "sans-serif" } | undefined {
+  const options = parseStaticObjectLiteral(optionsStr);
+  if (!options || options.adjustFontFallback === false) return undefined;
+
+  // Like Next.js, a string `src` takes the top-level weight/style, while each
+  // entry of a `src` array only uses its own.
+  const { src } = options;
+  const entries: unknown[] = Array.isArray(src)
+    ? src
+    : typeof src === "string"
+      ? [{ path: src, weight: options.weight, style: options.style }]
+      : [src];
+  const sources: Array<{ path: string; weight?: string; style?: string }> = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") return undefined;
+    const { path: sourcePath, weight, style } = entry as Record<string, unknown>;
+    if (
+      typeof sourcePath !== "string" ||
+      !RELATIVE_FONT_PATH_RE.test(sourcePath) ||
+      (weight !== undefined && typeof weight !== "string") ||
+      (style !== undefined && typeof style !== "string")
+    ) {
+      return undefined;
+    }
+    sources.push({ path: sourcePath, weight, style });
+  }
+
+  const picked = pickFontFileForFallbackGeneration(sources);
+  if (!picked) return undefined;
+  return {
+    file: path.resolve(path.dirname(stripViteModuleQuery(importer)), picked.path),
+    category: options.adjustFontFallback === "Times New Roman" ? "serif" : "sans-serif",
+  };
+}
+
+/**
+ * Basename of the stylesheet a `localFont()` call's `@font-face` rules are
+ * extracted into. The module lives next to the calling module (so Vite
+ * resolves the rules' relative `url()`s against the same directory as the
+ * call's `src` paths) and is named by a hash of its CSS.
+ */
+const EXTRACTED_LOCAL_FONT_CSS_RE = /(?:^|\/)(__vinext_local_font_[0-9a-z]+\.css)(?:\?.*)?$/;
+
+/**
+ * Build the `@font-face` rules for a statically analyzable `localFont()`
+ * call, the way the runtime shim would, but at build time so they ship in a
+ * stylesheet like Next.js's extracted font CSS. The relative `src` paths are
+ * kept as written; Vite's CSS pipeline resolves them to the same asset URLs
+ * the rewritten asset imports produce. Returns undefined for calls whose
+ * options or sources the transform cannot read; those keep the runtime
+ * injection.
+ */
+function buildExtractedLocalFontFaceCSS(
+  optionsStr: string,
+  family: string,
+  adjustedFallbackCSS: string | undefined,
+): string | undefined {
+  const options = parseStaticObjectLiteral(optionsStr);
+  if (!options) return undefined;
+  const isOptionalString = (value: unknown) => value === undefined || typeof value === "string";
+  const { src, display, weight, style, declarations } = options;
+  if (![display, weight, style].every(isOptionalString)) return undefined;
+
+  const entries: unknown[] = Array.isArray(src) ? src : [src];
+  const sources: LocalFontSrc[] = [];
+  for (const entry of entries) {
+    const source =
+      typeof entry === "string" ? { path: entry } : (entry as Record<string, unknown> | null);
+    if (!source || typeof source !== "object") return undefined;
+    if (
+      typeof source.path !== "string" ||
+      !RELATIVE_FONT_PATH_RE.test(source.path) ||
+      !isOptionalString(source.weight) ||
+      !isOptionalString(source.style)
+    ) {
+      return undefined;
+    }
+    sources.push({
+      path: source.path,
+      weight: source.weight as string | undefined,
+      style: source.style as string | undefined,
+    });
+  }
+  if (sources.length === 0) return undefined;
+
+  if (
+    declarations !== undefined &&
+    !(
+      Array.isArray(declarations) &&
+      declarations.every(
+        (declaration) =>
+          declaration &&
+          typeof declaration === "object" &&
+          typeof (declaration as Record<string, unknown>).prop === "string" &&
+          typeof (declaration as Record<string, unknown>).value === "string",
+      )
+    )
+  ) {
+    return undefined;
+  }
+
+  const fontFaceCSS = generateLocalFontFaceCSS(
+    family,
+    {
+      display: display as string | undefined,
+      weight: weight as string | undefined,
+      style: style as string | undefined,
+      declarations: declarations as Array<{ prop: string; value: string }> | undefined,
+    },
+    sources,
+  );
+  return adjustedFallbackCSS ? `${fontFaceCSS}\n${adjustedFallbackCSS}` : fontFaceCSS;
+}
+
 /**
  * Create the `vinext:local-fonts` Vite plugin.
  *
  * Rewrites relative font file paths in `next/font/local` calls into Vite
  * asset import references so that both dev (/@fs/...) and prod
- * (/assets/font-xxx.woff2) URLs resolve correctly.
+ * (/assets/font-xxx.woff2) URLs resolve correctly, and passes the binding
+ * name and adjusted fallback `@font-face` to the runtime shim.
  *
  * @param shimsDir - Absolute path to the shims directory (with trailing
  *   separator). Used to skip vinext's own shim files from transform — they
@@ -1219,10 +1328,145 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
  *   mirrors `createGoogleFontsPlugin`, which takes `shimsDir` for the same
  *   reason.
  */
-export function createLocalFontsPlugin(shimsDir: string): Plugin {
+export const LOCAL_FONTS_PLUGIN_NAME = "vinext:local-fonts";
+
+export type LocalFontsPluginApi = {
+  /**
+   * Whether `id` is a stylesheet this plugin extracted from a `localFont()`
+   * call (any query). Next.js's font loader emits its CSS as a CSS module, so
+   * checks for first-party global CSS must not see it.
+   */
+  isExtractedFontStylesheet(id: string): boolean;
+};
+
+export function createLocalFontsPlugin(
+  shimsDir: string,
+  fontCss?: FontCssOptions,
+): Plugin<LocalFontsPluginApi> {
+  // Parsed fallback metrics keyed by font file path, so a font is read once
+  // even though every environment transforms the module that loads it.
+  // `null` records a file that couldn't be read as a font.
+  const fontMetricsCache = new Map<string, LocalFontMetrics | null>();
+  // Ids of the modules whose fallback CSS was generated from each font file.
+  const fontFileImporters = new Map<string, Set<string>>();
+  // Extracted `@font-face` stylesheets, keyed by basename: the module id the
+  // transform imports and the CSS it loads as.
+  const extractedFontCss = new Map<string, { id: string; css: string }>();
+  // The `.p` font files (see build/font-preload-files.ts) the server builds
+  // emitted, which the client build, built after them, emits for serving.
+  const serverPreloadedFontFiles = new Map<string, string | Uint8Array>();
+
+  function readFontMetrics(
+    context: Rollup.TransformPluginContext,
+    file: string,
+    importer: string,
+  ): LocalFontMetrics | undefined {
+    let metrics = fontMetricsCache.get(file);
+    if (metrics === undefined) {
+      let bytes: Buffer;
+      try {
+        bytes = fs.readFileSync(file);
+      } catch {
+        // The rewritten asset import reports the missing file.
+        return undefined;
+      }
+      try {
+        metrics = readLocalFontMetrics(bytes);
+      } catch (error) {
+        // Next.js logs the fontkit error and generates no fallback face.
+        metrics = null;
+        context.warn(`Failed to load font file: ${file}\n${String(error)}`);
+      }
+      fontMetricsCache.set(file, metrics);
+    }
+    context.addWatchFile(file);
+    let importers = fontFileImporters.get(file);
+    if (!importers) fontFileImporters.set(file, (importers = new Set()));
+    importers.add(importer);
+    return metrics ?? undefined;
+  }
+
   return {
-    name: "vinext:local-fonts",
+    name: LOCAL_FONTS_PLUGIN_NAME,
     enforce: "pre",
+
+    api: {
+      isExtractedFontStylesheet(id: string) {
+        const file = stripViteModuleQuery(id);
+        const match = EXTRACTED_LOCAL_FONT_CSS_RE.exec(file);
+        return match !== null && extractedFontCss.get(match[1])?.id === file;
+      },
+    },
+
+    watchChange(id) {
+      fontMetricsCache.delete(toSlash(id));
+    },
+
+    // The extracted stylesheets exist only in memory. Dev serves them under
+    // their root-relative URL, so resolve by basename and keep any query
+    // Vite added (`?direct`, `?inline`, ...).
+    resolveId: {
+      filter: { id: EXTRACTED_LOCAL_FONT_CSS_RE },
+      handler(source) {
+        const match = EXTRACTED_LOCAL_FONT_CSS_RE.exec(source);
+        const entry = match && extractedFontCss.get(match[1]);
+        if (!entry) return null;
+        const queryIndex = source.indexOf("?");
+        return queryIndex === -1 ? entry.id : entry.id + source.slice(queryIndex);
+      },
+    },
+
+    load: {
+      filter: { id: EXTRACTED_LOCAL_FONT_CSS_RE },
+      handler(id) {
+        // `?url` (and `?raw`) are answered by Vite's CSS and asset plugins,
+        // which load the stylesheet itself back through this hook.
+        if (/[?&](?:url|raw)\b/.test(id)) return null;
+        const match = EXTRACTED_LOCAL_FONT_CSS_RE.exec(id);
+        const entry = match && extractedFontCss.get(match[1]);
+        return entry ? entry.css : null;
+      },
+    },
+
+    // After vinext:css-url-assets-restore, which unmarks the same url()s.
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        const isClient = this.environment?.name === "client";
+        const emitted = new Set<string>();
+        restorePreloadedFontFiles(bundle, (asset) => {
+          emitted.add(asset.fileName);
+          this.emitFile({ type: "asset", fileName: asset.fileName, source: asset.source });
+          if (!isClient) serverPreloadedFontFiles.set(asset.fileName, asset.source);
+        });
+        if (!isClient) return;
+        // A server component's font files are served from the client output,
+        // where @vitejs/plugin-rsc copies the RSC build's assets. It copies
+        // those of the bundle the RSC build's `generateBundle` saw, which a
+        // file emitted there isn't part of, so the client build emits the
+        // server builds' `.p` files itself.
+        for (const [fileName, source] of serverPreloadedFontFiles) {
+          if (emitted.has(fileName) || fileName in bundle) continue;
+          this.emitFile({ type: "asset", fileName, source });
+        }
+        serverPreloadedFontFiles.clear();
+      },
+    },
+
+    hotUpdate({ file, modules }) {
+      const importerIds = fontFileImporters.get(toSlash(file));
+      if (!importerIds) return;
+      // Server environments only soft-invalidate a module that statically
+      // imports the changed font, reusing a transform result that still
+      // holds the old fallback CSS. Updating the importers hard-invalidates
+      // them so every environment regenerates it.
+      const affectedModules = new Set(modules);
+      for (const importerId of importerIds) {
+        const module = this.environment.moduleGraph.getModuleById(importerId);
+        if (module) affectedModules.add(module);
+      }
+      return [...affectedModules];
+    },
 
     transform: {
       // NOTE: node_modules is intentionally NOT excluded here. npm packages
@@ -1237,14 +1481,15 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
       // default-import check below keep this from touching unrelated modules.
       filter: {
         id: {
-          include: /\.(tsx?|jsx?|mjs)$/,
+          include: APP_ROUTE_SCRIPT_MODULE_ID_RE,
         },
         code: "next/font/local",
       },
       handler(code, id) {
         // Defensive guards — duplicate filter logic
         if (id.startsWith("\0")) return null;
-        if (!id.match(/\.(tsx?|jsx?|mjs)$/)) return null;
+        const sourceId = stripViteModuleQuery(id);
+        if (!sourceId.match(/\.(tsx?|jsx?|mjs)$/)) return null;
         if (!code.includes("next/font/local")) return null;
         // Skip vinext's own shim files — the font-local shim contains example
         // paths in comments that would be incorrectly rewritten. A precise
@@ -1252,71 +1497,207 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
         // substring) is required now that node_modules is no longer excluded,
         // so legitimate third-party packages whose path happens to contain
         // `font-local` are still transformed. Mirrors `createGoogleFontsPlugin`.
-        if (id.startsWith(shimsDir)) return null;
+        if (sourceId.startsWith(shimsDir)) return null;
 
-        // Verify there's actually a default import from next/font/local and
-        // remember its local binding so family payloads only attach to real
-        // localFont calls.
-        const importMatch =
-          /\bimport\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s*(['"])next\/font\/local\2/.exec(code);
-        if (!importMatch) return null;
-        const localFontIdentifier = importMatch[1];
+        // Find the default import from next/font/local and remember its local
+        // binding so family payloads only attach to real localFont calls.
+        const program = parseFontModule(code, id);
+        if (!program) return null;
+        let localFontIdentifier: string | null = null;
+        for (const node of program.body) {
+          if (node.type !== "ImportDeclaration" || node.source.value !== "next/font/local")
+            continue;
+          const defaultSpec = node.specifiers.find(
+            (spec) => spec.type === "ImportDefaultSpecifier",
+          );
+          if (defaultSpec) {
+            localFontIdentifier = defaultSpec.local.name;
+            break;
+          }
+        }
+        if (!localFontIdentifier) return null;
 
         const s = new MagicString(code);
         let hasChanges = false;
         let fontImportCounter = 0;
+        let fontCssImportCounter = 0;
         const imports: string[] = [];
+        // An App Router server module's statically read, owned calls become a
+        // CSS module of the module (see `plugins/font-css.ts`).
+        const ownerFile = fontCssOwnerFile(id);
+        const cssModuleCalls =
+          fontCss !== undefined && canUseFontCssModule(this.environment?.name, code);
+        const moduleCss: string[] = [];
+        let cssModuleOwnerKey: string | null = null;
+        const moduleKey = toSlash(path.relative(this.environment?.config?.root ?? "", ownerFile));
+        // The font files are always emitted as files, like next-font-loader's
+        // (`emitFile`), never inlined as data URLs by a server environment's
+        // default `assetsInlineLimit`: the imports below and the `url()`s of
+        // the extracted stylesheet and the CSS module. Vite drops the query
+        // from the built URL; dev serves files anyway.
+        const noInlineQuery = this.environment?.config?.command === "build" ? "?no-inline" : "";
+        // Like next-font-loader, a build gives the files of a preloaded font
+        // their own `.p` file, so a `preload: false` font sharing their bytes
+        // keeps a file nothing preloads (see build/font-preload-files.ts).
+        // The marker is the query's first param after `no-inline`, which Vite
+        // drops from the built URL.
+        const preloadQuery = noInlineQuery && `${noInlineQuery}&${FONT_PRELOAD_QUERY_PARAM}`;
+        // The options objects (and the source objects inside them) of the
+        // calls with `preload: false`. The walk reaches an object before its
+        // properties.
+        const noPreloadRanges: [number, number][] = [];
+        const fileQueryAt = (position: number) =>
+          noPreloadRanges.some(([start, end]) => position >= start && position < end)
+            ? noInlineQuery
+            : preloadQuery;
 
-        // Match font file paths in `path: "..."` or `src: "..."` properties.
-        // Captures: (1) property+colon prefix, (2) quote char, (3) the path.
-        const fontPathRe = /((?:path|src)\s*:\s*)(['"])([^'"]+\.(?:woff2?|ttf|otf|eot))\2/g;
+        walkAst(program, (node) => {
+          if (node.type === "ObjectExpression") {
+            if (disablesPreload(node)) noPreloadRanges.push([node.start, node.end]);
+            return;
+          }
+          // `path: "./font.woff2"` / `src: "./font.woff2"` — anywhere in the
+          // module, so options declared in a variable and passed to
+          // localFont() are covered too. Only real properties count: a path in
+          // a comment or inside another string is not touched.
+          if (node.type === "Property") {
+            if (node.computed || node.value.type !== "Literal") return;
+            const key = getAstName(node.key);
+            const fontPath = node.value.value;
+            if (key !== "path" && key !== "src") return;
+            if (typeof fontPath !== "string" || !LOCAL_FONT_FILE_RE.test(fontPath)) return;
 
-        let match;
-        while ((match = fontPathRe.exec(code)) !== null) {
-          const [fullMatch, prefix, _quote, fontPath] = match;
-          const varName = `__vinext_local_font_${fontImportCounter++}`;
+            // Import the font file — Vite resolves it as a static asset and
+            // returns the correct URL for both dev and prod.
+            const varName = `__vinext_local_font_${fontImportCounter++}`;
+            imports.push(
+              `import ${varName} from ${JSON.stringify(fontPath + fileQueryAt(node.start))};`,
+            );
+            // Replace: path: "./font.woff2" -> path: __vinext_local_font_0
+            s.overwrite(node.value.start, node.value.end, varName);
+            hasChanges = true;
+            return;
+          }
 
-          // Add an import for this font file — Vite resolves it as a static
-          // asset and returns the correct URL for both dev and prod.
-          imports.push(`import ${varName} from ${JSON.stringify(fontPath)};`);
+          // `const myFont = localFont({...})`: tell the runtime the binding
+          // name, which Next.js uses as the generated font family.
+          if (node.type !== "VariableDeclarator" || node.id.type !== "Identifier") return;
+          if (node.init?.type !== "CallExpression") return;
+          const callee = node.init.callee;
+          if (callee.type !== "Identifier" || callee.name !== localFontIdentifier) return;
+          const options = soleObjectArgument(node.init);
+          if (!options || hasPropertyNamed(options, "_vinext")) return;
 
-          // Replace: path: "./font.woff2" -> path: __vinext_local_font_0
-          const matchStart = match.index;
-          const matchEnd = matchStart + fullMatch.length;
-          s.overwrite(matchStart, matchEnd, `${prefix}${varName}`);
-          hasChanges = true;
-        }
-
-        const localFontCallRe = new RegExp(
-          String.raw`(?:^|[;{}\n])\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*${escapeRegExp(localFontIdentifier)}\s*\(\s*(?=\{)`,
-          "g",
-        );
-        const familyPayloadInsertions = new Set<number>();
-        let localFontCallMatch;
-        while ((localFontCallMatch = localFontCallRe.exec(code)) !== null) {
-          const bindingName = localFontCallMatch[1];
-          const objRange = _findBalancedObject(code, localFontCallRe.lastIndex);
-          if (!objRange) continue;
-          if (_findCallEnd(code, objRange[1]) === null) continue;
-
-          const insertAt = objRange[1] - 1;
-          if (familyPayloadInsertions.has(insertAt)) continue;
-          const optionsStr = code.slice(objRange[0], objRange[1]);
-          if (/(?:^|[,{])\s*_vinext\s*:/.test(optionsStr)) continue;
-
-          // Decide the separator from the last significant character before the
-          // closing brace (see injectSelfHostedCss): comment- and
-          // string-literal-aware, so a trailing comma hidden behind a comment is
-          // honoured and a `//` inside a value (e.g. a path) is not mistaken for
-          // a comment that would swallow the real comma → double comma.
-          const lastChar = lastSignificantChar(optionsStr.slice(0, -1));
-          const separator = lastChar === "{" || lastChar === "," ? "" : ", ";
-          s.appendLeft(
-            insertAt,
-            `${separator}_vinext: { font: { family: ${JSON.stringify(bindingName)} } }`,
+          const bindingName = node.id.name;
+          // The query of the call's font files in its stylesheets, matching
+          // their imports (the walk reaches `options` only after this).
+          const fileQuery = disablesPreload(options) ? noInlineQuery : preloadQuery;
+          // The exact source text of the options object, for the static
+          // readers below (`parseStaticObjectLiteral`).
+          const optionsStr = code.slice(options.start, options.end);
+          // Generate the `adjustFontFallback` face at build time, like
+          // Next.js: a `local()` Arial/Times New Roman face with metric
+          // overrides derived from the font file.
+          const internalFontProperties = [`family: ${JSON.stringify(bindingName)}`];
+          const fallbackSource = resolveLocalFontFallbackSource(optionsStr, id);
+          const fallbackMetrics = fallbackSource && readFontMetrics(this, fallbackSource.file, id);
+          let adjustedFallbackCSS: string | undefined;
+          if (fallbackSource && fallbackMetrics) {
+            adjustedFallbackCSS = buildFallbackFontFace(
+              bindingName,
+              getFallbackMetricsFromFontFile(fallbackMetrics, fallbackSource.category),
+            );
+            internalFontProperties.push(
+              `adjustedFallbackCSS: ${JSON.stringify(adjustedFallbackCSS)}`,
+            );
+          }
+          // Next.js emits the `@font-face` rules (and the fallback face) into
+          // the build's CSS, not into the HTML. Extract them into a
+          // stylesheet module the calling module imports, so Vite bundles
+          // them with the rest of the CSS in both dev and build, and tell the
+          // shim not to inject them again.
+          const extractedCSS = buildExtractedLocalFontFaceCSS(
+            optionsStr,
+            bindingName,
+            adjustedFallbackCSS,
           );
-          familyPayloadInsertions.add(insertAt);
+          // A statically read call gets its class identity here, from the
+          // calling module's path and the call's arguments, in every
+          // environment. Next.js names a call's classes after its CSS module
+          // (`__className_<hash>`, config/blocks/css/loaders/next-font.ts),
+          // which next-font-loader builds from that path and those arguments,
+          // so a server component and a client component using the same font
+          // export share the class. The runtime's own identity hashes the
+          // files' asset URLs, which a CSS module built now cannot know.
+          // `_vinextOwner` (server environments only) is left out.
+          const staticOptions = extractedCSS ? parseStaticObjectLiteral(optionsStr) : null;
+          const { _vinextOwner: ownerKey, ...fontOptions } = staticOptions ?? {};
+          const fontId = staticOptions
+            ? fnv1a64(
+                JSON.stringify([moduleKey, bindingName, fontOptions, adjustedFallbackCSS ?? ""]),
+              )
+            : undefined;
+          // A server module with an owner key ships the call's CSS (faces,
+          // fallback face, class and variable rules) as a CSS module, linked
+          // like the route's other CSS, so none of it rides in the documents'
+          // inline style or the RSC payloads (cloudflare/vinext#4975). The
+          // `src` paths stay as written, relative to the module, for Vite to
+          // resolve.
+          if (fontId && cssModuleCalls && typeof ownerKey === "string") {
+            moduleCss.push(
+              withLocalFontUrlQuery(
+                getLocalFontCss({
+                  ...(fontOptions as LocalFontOptions),
+                  _vinext: {
+                    font: {
+                      family: bindingName,
+                      id: fontId,
+                      ...(adjustedFallbackCSS ? { adjustedFallbackCSS } : {}),
+                    },
+                  },
+                }),
+                fileQuery,
+              ),
+            );
+            cssModuleOwnerKey = ownerKey;
+            internalFontProperties.push("cssModule: true");
+          } else if (extractedCSS) {
+            const basename = `__vinext_local_font_${fnv1a64(extractedCSS)}.css`;
+            const cssId = path.join(path.dirname(stripViteModuleQuery(id)), basename);
+            extractedFontCss.set(basename, {
+              id: cssId,
+              css: withLocalFontUrlQuery(extractedCSS, fileQuery),
+            });
+            // Imported by URL rather than for its side effect: the shim
+            // links it from the document head like the Google font
+            // stylesheet, which works whichever environment evaluates the
+            // call, including a server-only module the RSC CSS collection
+            // never sees (e.g. an `app/fonts.ts` imported by a layout).
+            const cssVar = `__vinext_local_font_css_${fontCssImportCounter++}`;
+            imports.push(`import ${cssVar} from ${JSON.stringify(`${cssId}?url`)};`);
+            internalFontProperties.push(`stylesheet: ${cssVar}`);
+          }
+          if (fontId) internalFontProperties.push(`id: ${JSON.stringify(fontId)}`);
+          const { at, separator } = propertyInsertion(code, options);
+          s.appendLeft(
+            at,
+            `${separator}_vinext: { font: { ${internalFontProperties.join(", ")} } }`,
+          );
           hasChanges = true;
+        });
+
+        if (fontCss && cssModuleCalls) {
+          setFontCss(fontCss.store, ownerFile, "local", moduleCss);
+          if (cssModuleOwnerKey !== null) {
+            s.append(
+              fontCssRegistration({
+                ownerFile,
+                ownerKey: cssModuleOwnerKey,
+                fontUtilsPath: fontCss.fontUtilsPath,
+                kind: "local",
+              }),
+            );
+          }
         }
 
         if (!hasChanges) return null;

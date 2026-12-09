@@ -9,8 +9,9 @@
  * over IPC. The parent then load-balances per-route fetches across the pool.
  *
  * `VINEXT_PRERENDER`, `NEXT_PHASE`, `VINEXT_PRERENDER_OUTDIR`, and the optional
- * `VINEXT_PRERENDER_RSC_ENTRY_PATH`, `VINEXT_PRERENDER_SERVER_DIR`, and
- * `VINEXT_PRERENDER_SERVER_ENTRY_PATH` are passed via the fork env so they are set
+ * `VINEXT_PRERENDER_RSC_ENTRY_PATH`, `VINEXT_PRERENDER_SERVER_DIR`,
+ * `VINEXT_PRERENDER_SERVER_ENTRY_PATH`, and `VINEXT_PRERENDER_CLIENT_DIR` are
+ * passed via the fork env so they are set
  * before any module loads (some server and user modules read the phase at
  * import time).
  */
@@ -32,6 +33,7 @@ async function main(): Promise<void> {
   const rscEntryPath = process.env.VINEXT_PRERENDER_RSC_ENTRY_PATH;
   const serverDir = process.env.VINEXT_PRERENDER_SERVER_DIR;
   const serverEntryPath = process.env.VINEXT_PRERENDER_SERVER_ENTRY_PATH;
+  const clientDir = process.env.VINEXT_PRERENDER_CLIENT_DIR;
   if (!outDir) {
     throw new Error("[vinext] prerender server worker: VINEXT_PRERENDER_OUTDIR not set");
   }
@@ -54,6 +56,7 @@ async function main(): Promise<void> {
     ...(rscEntryPath ? { rscEntryPath } : {}),
     ...(serverDir ? { serverDir } : {}),
     ...(serverEntryPath ? { serverEntryPath } : {}),
+    ...(clientDir ? { clientDir } : {}),
     noCompression: true,
     purpose: "prerender",
     silent: process.env.VINEXT_PRERENDER_SERVER_LOG !== "1",

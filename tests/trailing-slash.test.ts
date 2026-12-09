@@ -45,6 +45,19 @@ export default nextConfig;
   return tmpDir;
 }
 
+/**
+ * The first request to a fresh dev server compiles the RSC entry and the
+ * page graph, which can outlast a test's 5 s budget. Render the routes the
+ * tests hit once here, under the hook's own timeout, so each test measures
+ * the trailing-slash behaviour and not the cold compile.
+ */
+async function warmRoutes(baseUrl: string, pathnames: readonly string[]): Promise<void> {
+  for (const pathname of pathnames) {
+    const res = await fetch(`${baseUrl}${pathname}`, { redirect: "manual" });
+    await res.arrayBuffer();
+  }
+}
+
 describe("App Router trailingSlash: true (#1332)", () => {
   let tmpDir: string;
   let server: ViteDevServer;
@@ -53,7 +66,8 @@ describe("App Router trailingSlash: true (#1332)", () => {
   beforeAll(async () => {
     tmpDir = copyAppFixtureWithTrailingSlash("vinext-ts-true-", true);
     ({ server, baseUrl } = await startFixtureServer(tmpDir));
-  }, 60000);
+    await warmRoutes(baseUrl, ["/", "/about/"]);
+  }, 120_000);
 
   afterAll(async () => {
     await server?.close();
@@ -121,7 +135,8 @@ describe("App Router trailingSlash: false (#1332)", () => {
   beforeAll(async () => {
     tmpDir = copyAppFixtureWithTrailingSlash("vinext-ts-false-", false);
     ({ server, baseUrl } = await startFixtureServer(tmpDir));
-  }, 60000);
+    await warmRoutes(baseUrl, ["/", "/about"]);
+  }, 120_000);
 
   afterAll(async () => {
     await server?.close();

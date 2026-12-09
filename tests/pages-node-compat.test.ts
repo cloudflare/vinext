@@ -3,6 +3,7 @@ import { once } from "node:events";
 import {
   createPagesApiReqRes,
   createPagesReqRes,
+  parsePagesApiBody,
 } from "../packages/vinext/src/server/pages-node-compat.js";
 import type { NextApiHandler, NextApiRequest, NextApiResponse, PreviewData } from "next";
 
@@ -167,6 +168,27 @@ describe("Pages Node compat response", () => {
         expect.stringMatching(/^__next_preview_data=/),
       ]),
     );
+  });
+
+  it("seeds duplicate middleware cookies as they are and appends after them", () => {
+    const cookie = "d=1; Path=/";
+    const initialResponseHeaders = new Headers();
+    initialResponseHeaders.append("Set-Cookie", cookie);
+    initialResponseHeaders.append("Set-Cookie", cookie);
+    const { res } = createPagesReqRes({
+      body: undefined,
+      initialResponseHeaders,
+      middlewareSetCookies: [cookie, cookie],
+      query: {},
+      request: new Request("https://example.test/api/cookies"),
+      url: "/api/cookies",
+    });
+
+    expect(res.getHeader("Set-Cookie")).toEqual([cookie, cookie]);
+    res.appendHeader("Set-Cookie", cookie);
+    expect(res.getHeader("Set-Cookie")).toEqual([cookie, cookie, cookie]);
+    res.setHeader("Set-Cookie", [cookie, cookie]);
+    expect(res.getHeader("Set-Cookie")).toEqual([cookie, cookie]);
   });
 
   it("reads preview data from cookies emitted by setPreviewData", () => {
@@ -388,21 +410,23 @@ describe("Pages Node compat appendHeader", () => {
     expect(response.headers.get("x-list")).toBe("a, b, c");
   });
 
-  it("stores Set-Cookie like any other header", async () => {
+  // Next.js patchSetHeaderWithCookieSupport stores a deduped copy of a
+  // replaced Set-Cookie, so later pushes to the caller's array are not sent.
+  it("stores a deduped copy of a replaced Set-Cookie", async () => {
     const { res, responsePromise } = createApiResponse();
 
     res.appendHeader("Set-Cookie", "a=1; Path=/");
     expect(res.getHeader("Set-Cookie")).toBe("a=1; Path=/");
-    const cookies = ["b=1; Path=/"];
+    const cookies = ["b=1; Path=/", "b=1; Path=/"];
     res.appendHeader("x-unrelated", "1");
     res.setHeader("Set-Cookie", cookies);
     cookies.push("c=1; Path=/");
     res.appendHeader("Set-Cookie", "d=1; Path=/");
-    expect(res.getHeader("Set-Cookie")).toBe(cookies);
+    expect(res.getHeader("Set-Cookie")).toEqual(["b=1; Path=/", "d=1; Path=/"]);
 
     res.end();
     const response = await responsePromise;
-    expect(response.headers.getSetCookie()).toEqual(["b=1; Path=/", "c=1; Path=/", "d=1; Path=/"]);
+    expect(response.headers.getSetCookie()).toEqual(["b=1; Path=/", "d=1; Path=/"]);
   });
 
   it("keeps an existing scalar's type when appending to it", async () => {
@@ -415,5 +439,41 @@ describe("Pages Node compat appendHeader", () => {
     res.end();
     const response = await responsePromise;
     expect(response.headers.get("x-count")).toBe("123, later");
+  });
+});
+
+describe("parsePagesApiBody rejections", () => {
+  // Adapted from cloudflare/vinext#4371: answering while the upload is still
+  // unread crashes `wrangler dev` under concurrent load; Node drains it first.
+  function trackedUpload(): { request: Request; drained: () => boolean } {
+    const chunks = [new TextEncoder().encode("a".repeat(16)), new TextEncoder().encode("b")];
+    let done = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks.shift();
+        if (chunk) {
+          controller.enqueue(chunk);
+        } else {
+          done = true;
+          controller.close();
+        }
+      },
+    });
+    return {
+      request: new Request("http://localhost/api/upload", {
+        method: "POST",
+        headers: { "content-type": "text/plain", "content-length": "17" },
+        body,
+        duplex: "half",
+      } as RequestInit),
+      drained: () => done,
+    };
+  }
+
+  it("drains an oversized body before rejecting it with 413", async () => {
+    const { request, drained } = trackedUpload();
+
+    await expect(parsePagesApiBody(request, 4)).rejects.toMatchObject({ statusCode: 413 });
+    expect(drained()).toBe(true);
   });
 });

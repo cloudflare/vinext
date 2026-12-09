@@ -20,22 +20,32 @@
 // paths do not exist in Workers and must not leak from the build host, while an
 // emitted URL remains meaningful after relocating Node and Nitro output.
 import type { ESTree, Plugin, ResolvedConfig } from "vite";
+import type { PluginApi } from "@vitejs/plugin-rsc";
 import MagicString from "magic-string";
 import path, { toSlash } from "pathslash";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { setBoundedCacheEntry } from "../utils/bounded-cache.js";
 import { canonicalizeFilePath, isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
+import { mapMaybePromise } from "../utils/promise.js";
 import { VIRTUAL_MODULE_ID_RE, VIRTUAL_PREFIX } from "../utils/virtual-module.js";
 import {
   collectBindingNames,
+  findDirectivePrologueEnd,
   forEachAstChild,
+  IMPORT_META_URL_CANDIDATE_PATTERN,
+  IMPORT_META_URL_CANDIDATE_RE,
   isIdentifierNamed,
+  isImportMetaUrlNode,
+  JAVASCRIPT_TRIVIA_PATTERN,
   parseProgram,
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
 } from "./ast-utils.js";
+import { runPureTransform, type PureTransformOutput } from "./transform-offload.js";
 import {
+  buildDiscardsSourcemap,
   magicStringTransformResult,
   omitUnusedBuildSourcemap,
   type MagicStringTransformResult,
@@ -53,6 +63,13 @@ type RootPaths = {
   root: string;
   canonicalRoot: string;
   excludedRelativePrefixes: string[];
+  /** The directory client `import.meta.url` values are relative to. */
+  canonicalClientUrlRoot: () => string;
+};
+
+type RootPathsOptions = {
+  outputDirs?: string[];
+  getWorkspaceRoot?: (root: string) => string;
 };
 
 type ImportMetaUrlCacheEntry = {
@@ -64,7 +81,25 @@ type ImportMetaUrlCacheEntry = {
 
 type DependencyModuleCacheEntry = {
   canonicalRoot: string | undefined;
-  value: { canonicalId: string; isCommonJs: boolean } | null;
+  value: DependencyModule | null;
+};
+
+type DependencyModule = { canonicalId: string; isCommonJs: boolean };
+
+// Unbundled dev modules keep their source identity; bundled builds and the
+// dependency optimizer insert this capability's emitted-identity markers.
+type DependencyIdentity = "source" | "emitted";
+
+type DependencyRewriteCacheEntry = {
+  source: string;
+  isCommonJs: boolean;
+  // Holds the pending promise while the rewrite runs on a transform worker,
+  // so concurrent passes over the same dependency share one parse.
+  results: Map<DependencyIdentity, { value: PureTransformOutput }>;
+};
+
+type RscPluginWithApi = Plugin & {
+  api?: PluginApi;
 };
 
 export type ImportMetaUrlCapability = {
@@ -84,21 +119,21 @@ export type EmittedModuleFileNameResolver = (
 const MAX_DEPENDENCY_FORMAT_CACHE_ENTRIES = 512;
 const MAX_TRANSFORM_CACHE_ENTRIES = 2_048;
 
-// This block-comment expression cannot span an earlier closing delimiter. Keep
-// it deterministic: this regex runs in native hook filters and the JS fast
-// guard, so nested repetition around a lazy `.*?` would permit exponential
-// backtracking on repeated comments followed by a near-match.
-const BLOCK_COMMENT_PATTERN = String.raw`\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/`;
-const JAVASCRIPT_TRIVIA_PATTERN = String.raw`(?:\s|${BLOCK_COMMENT_PATTERN}|\/\/[^\r\n\u2028\u2029]*)*`;
-const UNICODE_IDENTIFIER_ESCAPE_PATTERN = String.raw`\\u(?:[\dA-Fa-f]{4}|\{[\dA-Fa-f]+\})`;
-const IMPORT_META_URL_CANDIDATE_PATTERN = String.raw`\bimport${JAVASCRIPT_TRIVIA_PATTERN}\.${JAVASCRIPT_TRIVIA_PATTERN}meta${JAVASCRIPT_TRIVIA_PATTERN}\??\.${JAVASCRIPT_TRIVIA_PATTERN}(?:u|${UNICODE_IDENTIFIER_ESCAPE_PATTERN})(?:r|${UNICODE_IDENTIFIER_ESCAPE_PATTERN})(?:l|${UNICODE_IDENTIFIER_ESCAPE_PATTERN})`;
-const IMPORT_META_URL_CANDIDATE_RE = new RegExp(IMPORT_META_URL_CANDIDATE_PATTERN, "u");
 const SOURCE_IDENTITY_FILTER_RE = new RegExp(
   `${IMPORT_META_URL_CANDIDATE_PATTERN}|__filename|__dirname`,
   "u",
 );
+const DYNAMIC_IMPORT_CANDIDATE_RE = new RegExp(
+  String.raw`\bimport${JAVASCRIPT_TRIVIA_PATTERN}\(`,
+  "u",
+);
 export function createImportMetaUrlPlugin(options: {
   getRoot: () => string | undefined;
+  /**
+   * The workspace root Turbopack makes client `import.meta.url` values
+   * relative to (`turbopack.root`). Defaults to the project root.
+   */
+  getWorkspaceRoot?: (root: string) => string;
   createEmittedModuleFileNameResolver?: (
     config: ResolvedConfig,
   ) => EmittedModuleFileNameResolver | undefined;
@@ -106,6 +141,7 @@ export function createImportMetaUrlPlugin(options: {
   let rootPaths: RootPaths | undefined;
   let outputDirs: string[] = [];
   let resolveEmittedModuleFileName: EmittedModuleFileNameResolver = (_, fileName) => fileName;
+  let rscManager: PluginApi["manager"] | undefined;
   // Keep path dependencies as separate equality fields so cache hits avoid
   // allocating and hashing a composite string containing both full paths.
   // Replacing the entry also bounds each raw id to one source/path combination.
@@ -115,6 +151,11 @@ export function createImportMetaUrlPlugin(options: {
   // retained across restarts. Cap the rare token-bearing dependency set to
   // avoid retaining arbitrary ids from long-running dev servers.
   const dependencyModuleCache = new Map<string, DependencyModuleCacheEntry>();
+  // A dependency rewrite depends only on its source, canonical path, module
+  // format, and identity kind; the emitted markers are fixed per capability.
+  // Keying by canonical path lets the RSC/SSR builds and the dependency
+  // optimizer share one parse. A source or format change replaces the entry.
+  const dependencyRewriteCache = new Map<string, DependencyRewriteCacheEntry>();
   // Raw CommonJS cannot contain import.meta before Rolldown lowers it. Keep
   // private per-capability string literals behind own getters, then replace
   // only those return values after lowering. Unlike a bare literal, a marker
@@ -146,6 +187,49 @@ export function createImportMetaUrlPlugin(options: {
     );
     return result;
   }
+  function rewriteDependencyModuleIdentity(
+    code: string,
+    dependency: DependencyModule,
+    identity: DependencyIdentity,
+    sourcemap: boolean,
+  ): PureTransformOutput {
+    const { canonicalId, isCommonJs } = dependency;
+    let entry = dependencyRewriteCache.get(canonicalId);
+    if (!entry || entry.source !== code || entry.isCommonJs !== isCommonJs) {
+      entry = { source: code, isCommonJs, results: new Map() };
+      setBoundedCacheEntry(dependencyRewriteCache, canonicalId, entry, MAX_TRANSFORM_CACHE_ENTRIES);
+    }
+    const cached = entry.results.get(identity);
+    if (cached) return cached.value;
+
+    // `sourcemap: false` only skips serializing the map from a worker; reading
+    // `map` later re-runs the rewrite in-process, so sharing the cached result
+    // with a pass that needs the map stays correct.
+    const value = runPureTransform(
+      "import-meta-url",
+      rewriteModuleIdentity,
+      [
+        code,
+        {
+          id: canonicalId,
+          importMetaUrlReplacement: mayContainImportMetaUrl(code)
+            ? identity === "source"
+              ? JSON.stringify(pathToFileURL(canonicalId).href)
+              : emittedModuleIdentity.importMetaUrlInitializer
+            : undefined,
+          cjsGlobalInitializers:
+            isCommonJs && mayContainServerCjsGlobal(code)
+              ? identity === "source"
+                ? sourcePathCjsGlobalInitializers(canonicalId)
+                : emittedModuleIdentity.cjsGlobalInitializers
+              : undefined,
+        },
+      ],
+      { sourcemap },
+    );
+    entry.results.set(identity, { value });
+    return value;
+  }
   function commonJsDependencyCanonicalId(id: string): string | null {
     const dependency = dependencyModule(id);
     return dependency?.isCommonJs ? dependency.canonicalId : null;
@@ -155,7 +239,10 @@ export function createImportMetaUrlPlugin(options: {
     const root = options.getRoot();
     if (!root) return rootPaths;
     if (!rootPaths || rootPaths.root !== root) {
-      rootPaths = createRootPaths(root, { outputDirs });
+      rootPaths = createRootPaths(root, {
+        outputDirs,
+        getWorkspaceRoot: options.getWorkspaceRoot,
+      });
     }
     return rootPaths;
   }
@@ -172,7 +259,12 @@ export function createImportMetaUrlPlugin(options: {
       ];
       resolveEmittedModuleFileName =
         options.createEmittedModuleFileNameResolver?.(config) ?? ((_, fileName) => fileName);
-      rootPaths = createRootPaths(root, { outputDirs });
+      rootPaths = createRootPaths(root, { outputDirs, getWorkspaceRoot: options.getWorkspaceRoot });
+      rscManager = (
+        config.plugins?.find((plugin) => plugin.name === "rsc:minimal") as
+          | RscPluginWithApi
+          | undefined
+      )?.api?.manager;
     },
     watchChange() {
       // Package scope and symlink targets can change while a dev server stays
@@ -194,32 +286,43 @@ export function createImportMetaUrlPlugin(options: {
         // direct hook callers and older Vite versions on the same cheap path.
         if (!mayContainSourceIdentityToken(code)) return null;
 
+        // plugin-rsc's write-less analysis builds reduce every module to its
+        // import specifiers. These rewrites only replace expressions and add
+        // `var` declarations (the runtime `node:*` imports are added to emitted
+        // chunks by renderChunk). The only specifier they can add is the
+        // canonical file URL from a project module's `import(import.meta.url)`,
+        // which is a separate module when the id has a query, so keep those.
+        // Requiring both signals keeps a user's own write-less build rewritten.
+        const isRscScanBuild =
+          rscManager?.isScanBuild === true && this.environment?.config?.build?.write === false;
+        if (
+          isRscScanBuild &&
+          !(mayContainImportMetaUrl(code) && DYNAMIC_IMPORT_CANDIDATE_RE.test(code))
+        ) {
+          return null;
+        }
+
         const cleanId = stripViteModuleQuery(id);
         const isServer = this.environment?.config?.consumer !== "client";
         if (isServer) {
           const dependency = dependencyModule(cleanId);
-          if (dependency) {
-            const importMetaUrlReplacement = mayContainImportMetaUrl(code)
-              ? this.environment.mode === "dev"
-                ? JSON.stringify(pathToFileURL(dependency.canonicalId).href)
-                : emittedModuleIdentity.importMetaUrlInitializer
-              : undefined;
-            const cjsGlobalInitializers =
-              dependency.isCommonJs && mayContainServerCjsGlobal(code)
-                ? this.environment.mode === "dev"
-                  ? sourcePathCjsGlobalInitializers(dependency.canonicalId)
-                  : emittedModuleIdentity.cjsGlobalInitializers
-                : undefined;
-            if (importMetaUrlReplacement !== undefined || cjsGlobalInitializers) {
-              return omitUnusedBuildSourcemap(
-                this.environment,
-                rewriteModuleIdentity(code, {
-                  id: dependency.canonicalId,
-                  importMetaUrlReplacement,
-                  cjsGlobalInitializers,
-                }),
-              );
-            }
+          if (
+            dependency &&
+            (mayContainImportMetaUrl(code) ||
+              (dependency.isCommonJs && mayContainServerCjsGlobal(code)))
+          ) {
+            // Bundled dependency identities are getters, never import specifiers.
+            if (isRscScanBuild) return null;
+            const environment = this.environment;
+            return mapMaybePromise(
+              rewriteDependencyModuleIdentity(
+                code,
+                dependency,
+                environment.mode === "dev" ? "source" : "emitted",
+                !buildDiscardsSourcemap(environment),
+              ),
+              (result) => omitUnusedBuildSourcemap(environment, result),
+            );
           }
         }
         if (isNodeModulesId(cleanId)) return null;
@@ -305,17 +408,17 @@ export function createImportMetaUrlPlugin(options: {
       handler(code, id) {
         if (!mayContainSourceIdentityToken(code)) return null;
         const dependency = dependencyModule(id);
-        if (!dependency) return null;
-        return rewriteModuleIdentity(code, {
-          id: dependency.canonicalId,
-          importMetaUrlReplacement: mayContainImportMetaUrl(code)
-            ? emittedModuleIdentity.importMetaUrlInitializer
-            : undefined,
-          cjsGlobalInitializers:
-            dependency.isCommonJs && mayContainServerCjsGlobal(code)
-              ? emittedModuleIdentity.cjsGlobalInitializers
-              : undefined,
-        });
+        if (
+          !dependency ||
+          !(
+            mayContainImportMetaUrl(code) ||
+            (dependency.isCommonJs && mayContainServerCjsGlobal(code))
+          )
+        ) {
+          return null;
+        }
+        // The optimizer has no Vite environment to say whether maps are kept.
+        return rewriteDependencyModuleIdentity(code, dependency, "emitted", true);
       },
     },
     renderChunk: {
@@ -516,7 +619,8 @@ function finalizeEmittedModuleIdentity(
   return magicStringTransformResult(output);
 }
 
-function rewriteModuleIdentity(
+// Exported for the transform-offload worker registry.
+export function rewriteModuleIdentity(
   code: string,
   options: {
     id: string;
@@ -547,12 +651,9 @@ function rewriteModuleIdentity(
   let changed = false;
 
   if (options.importMetaUrlReplacement !== undefined) {
-    const importMetaRanges = collectImportMetaUrlRanges(ast);
-    if (importMetaRanges.length > 0) {
-      for (const range of importMetaRanges) {
-        output.overwrite(range.start, range.end, options.importMetaUrlReplacement);
-        changed = true;
-      }
+    for (const range of collectImportMetaUrlRanges(ast)) {
+      output.overwrite(range.start, range.end, options.importMetaUrlReplacement);
+      changed = true;
     }
   }
 
@@ -570,14 +671,6 @@ function rewriteModuleIdentity(
 
 function isNodeModulesId(id: string): boolean {
   return id.includes("/node_modules/") || id.includes("\\node_modules\\");
-}
-
-function setBoundedCacheEntry<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
-  if (!cache.has(key) && cache.size >= limit) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) cache.delete(oldestKey);
-  }
-  cache.set(key, value);
 }
 
 function canonicalDependencyModuleId(
@@ -635,12 +728,19 @@ function isCommonJsDependency(canonicalId: string, allowUnpackaged: boolean): bo
   }
 }
 
-function createRootPaths(root: string, options: { outputDirs?: string[] } = {}): RootPaths {
+function createRootPaths(root: string, options: RootPathsOptions = {}): RootPaths {
   const canonicalRoot = canonicalizeFilePath(root);
+  // Finding the workspace root walks up the filesystem, so only do it for the
+  // first client module that reads import.meta.url.
+  let canonicalClientUrlRoot: string | undefined;
   return {
     root,
     canonicalRoot,
     excludedRelativePrefixes: excludedRelativePrefixes(canonicalRoot, options),
+    canonicalClientUrlRoot: () =>
+      (canonicalClientUrlRoot ??= options.getWorkspaceRoot
+        ? canonicalizeFilePath(options.getWorkspaceRoot(root))
+        : canonicalRoot),
   };
 }
 
@@ -710,14 +810,31 @@ function isExcludedRelativePath(relativePath: string, prefixes: string[]): boole
   );
 }
 
+// Turbopack's `encode_path` (turbopack-ecmascript/src/references/esm/meta.rs)
+// escapes these before its runtime encodes each segment, so they end up
+// encoded twice: `100%.ts` becomes `100%2525.ts`.
+const TURBOPACK_PATH_ESCAPES: Record<string, string> = {
+  "%": "%25",
+  "\\": "%5C",
+  "\n": "%0A",
+  "\r": "%0D",
+  "\t": "%09",
+};
+const TURBOPACK_PATH_ESCAPE_PATTERN = /[%\\\n\r\t]/g;
+
 function importMetaUrlValue(
   canonicalId: string,
   rootPaths: RootPaths,
   environment: ImportMetaUrlEnvironment,
 ): string {
   if (environment === "client") {
-    const relativePath = path.relative(rootPaths.canonicalRoot, canonicalId);
-    return `file:///ROOT/${relativePath}`;
+    // Turbopack doesn't expose build-machine paths to the browser: it names
+    // the module from its root under a placeholder `ROOT` directory and
+    // percent-encodes each segment (`placeholderFileUrl` in its runtime).
+    const relativePath = path
+      .relative(rootPaths.canonicalClientUrlRoot(), canonicalId)
+      .replace(TURBOPACK_PATH_ESCAPE_PATTERN, (char) => TURBOPACK_PATH_ESCAPES[char]);
+    return `file:///ROOT/${relativePath.split("/").map(encodeURIComponent).join("/")}`;
   }
 
   return pathToFileURL(canonicalId).href;
@@ -972,22 +1089,6 @@ function analyzeServerCjsGlobals(ast: ESTree.Program): ServerCjsAnalysis {
   return { reads, moduleBindings };
 }
 
-function isImportMetaNode(value: ESTree.Node): boolean {
-  return (
-    value.type === "MetaProperty" &&
-    isIdentifierNamed(value.meta, "import") &&
-    isIdentifierNamed(value.property, "meta")
-  );
-}
-
-function isImportMetaUrlNode(value: ESTree.Node): value is ESTree.MemberExpression {
-  return (
-    value.type === "MemberExpression" &&
-    isImportMetaNode(value.object) &&
-    isIdentifierNamed(value.property, "url")
-  );
-}
-
 // Accepts both import.meta.url (MemberExpression) and import.meta?.url
 // (ChainExpression wrapping a MemberExpression) so that the new URL() skip
 // correctly handles optional-chained base arguments.
@@ -1028,24 +1129,4 @@ function isChainExpressionWrappingImportMetaUrl(
 // `new window.URL(...)`. Matches Vite's own asset-detection scope.
 function isNewUrlExpression(value: ESTree.Node): value is ESTree.NewExpression {
   return value.type === "NewExpression" && isIdentifierNamed(value.callee, "URL");
-}
-
-function findDirectivePrologueEnd(ast: ESTree.Program): number {
-  // A shebang (`#!...`) lives outside ast.body but must stay the first bytes of
-  // the file, so the injection floor starts after it. Inserting at offset 0
-  // would move the shebang off line 1 and produce invalid output.
-  let end = ast.hashbang?.end ?? 0;
-
-  for (const statement of ast.body) {
-    if (
-      statement.type !== "ExpressionStatement" ||
-      statement.expression.type !== "Literal" ||
-      typeof statement.expression.value !== "string"
-    ) {
-      break;
-    }
-    end = statement.end;
-  }
-
-  return end;
 }

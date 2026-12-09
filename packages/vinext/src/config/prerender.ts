@@ -10,6 +10,7 @@ export {
   supportsCanonicalRscWarmup,
   cacheWarmupStatusSource,
   hasCacheAdapterPrerenderOutput,
+  cacheAdapterPrerenderOutputHoldsPages,
   finalizeCacheAdapterPrerenderOutput,
   requiresRouteCacheabilityProbeManifest,
   loadVinextCacheConfigFromViteConfig,
@@ -27,7 +28,11 @@ export type VinextPrerenderConfig =
        * App Router and Pages Router route that vinext can statically render.
        */
       routes: "*";
-      /** Maximum number of routes to render concurrently. */
+      /**
+       * Maximum number of routes to render concurrently, in total. Without it,
+       * each render server renders next.config's
+       * `experimental.staticGenerationMaxConcurrency` routes at once.
+       */
       concurrency?: number;
     };
 

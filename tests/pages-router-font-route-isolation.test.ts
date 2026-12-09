@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { build, createServer, type Plugin, type ViteDevServer } from "vite";
+import { createBuilder, createServer, type Plugin, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, sourceVinextWorkerDeps, startFixtureServer } from "./helpers.js";
@@ -17,6 +17,28 @@ const outDir = path.resolve(FIXTURE_DIR, "dist");
 const nodeModulesLink = path.join(FIXTURE_DIR, "node_modules");
 const FONTS = ["font-app", "font-a", "font-b", "font-error"];
 
+// The next/font shims keep the SSR font styles, stylesheet links and preloads
+// they collect, keyed by owner module, in `Symbol.for` slots on globalThis, so
+// every copy of the shims in one process shares them (font-google-base.ts,
+// font-local.ts, font-utils.ts). The production server's bundled shims and the
+// dev servers' shims register the same owner modules of this fixture, so the
+// built stylesheet links (`/_next/static/css/<hash>.css`) would follow the
+// dev requests. One process never runs both outside this test; empty the
+// slots between them. The Maps are cleared in place: each shim copy holds
+// its own reference to them.
+function clearSsrFontState() {
+  const slots = globalThis as unknown as Record<symbol, { clear?: () => void } | undefined>;
+  for (const key of [
+    "vinext.font.ssrFontStyles",
+    "vinext.font.ssrFontUrls",
+    "vinext.font.ssrFontPreloads",
+    "vinext.fontLocal.ssrFontStyles",
+    "vinext.fontLocal.ssrFontPreloads",
+  ]) {
+    slots[Symbol.for(key)]?.clear?.();
+  }
+}
+
 beforeAll(() => {
   fs.rmSync(nodeModulesLink, { recursive: true, force: true });
   fs.symlinkSync(path.resolve(import.meta.dirname, "../node_modules"), nodeModulesLink);
@@ -27,11 +49,31 @@ afterAll(() => {
   fs.rmSync(nodeModulesLink, { recursive: true, force: true });
 });
 
+// The page's @font-face rules: the inline `<style data-vinext-fonts>` block
+// plus the stylesheets the head links to. Statically analyzable localFont()
+// calls emit their rules as a `__vinext_local_font_<hash>.css` module (served
+// under that name in dev, bundled into a hashed `/_next/static/css/` file in a
+// build) instead of the inline block.
+async function fontFaceCss(baseUrl: string, html: string): Promise<string> {
+  const parts = [html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? ""];
+  const hrefs = new Set<string>();
+  for (const [tag] of html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/g)) {
+    const href = tag.match(/href="([^"]+)"/)?.[1];
+    if (href) hrefs.add(href.replaceAll("&amp;", "&"));
+  }
+  for (const href of hrefs) {
+    const res = await fetch(new URL(href, baseUrl));
+    expect({ href, status: res.status }).toEqual({ href, status: 200 });
+    parts.push(await res.text());
+  }
+  return parts.join("\n");
+}
+
 async function fontsOf(baseUrl: string, pathname: string, status = 200) {
   const res = await fetch(`${baseUrl}${pathname}`);
   expect(res.status).toBe(status);
   const html = await res.text();
-  const style = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? "";
+  const style = await fontFaceCss(baseUrl, html);
   const preloads = [...html.matchAll(/<link rel="preload"[^>]*as="font"[^>]*>/g)].join("\n");
   const link = res.headers.get("link") ?? "";
   // Match file names (`font-a-<hash>.woff2` built, `font-a.woff2` in dev), not
@@ -69,32 +111,16 @@ describe("Pages Router next/font is scoped to the requested page (production)", 
 
   beforeAll(async () => {
     fs.rmSync(outDir, { recursive: true, force: true });
-    const shared = {
+    // Build every environment the way `vinext build` does, so the SSR bundle
+    // names the font assets like the client build that serves them.
+    const builder = await createBuilder({
       root: FIXTURE_DIR,
-      configFile: false as const,
-      logLevel: "silent" as const,
-    };
-    await build({
-      ...shared,
+      configFile: false,
       plugins: [vinext()],
-      build: {
-        assetsInlineLimit: 0,
-        outDir: path.join(outDir, "server"),
-        ssr: "virtual:vinext-server-entry",
-        rolldownOptions: { output: { entryFileNames: "entry.js" } },
-      },
+      logLevel: "silent",
+      build: { assetsInlineLimit: 0 },
     });
-    await build({
-      ...shared,
-      plugins: [vinext()],
-      build: {
-        assetsInlineLimit: 0,
-        outDir: path.join(outDir, "client"),
-        manifest: true,
-        ssrManifest: true,
-        rolldownOptions: { input: "virtual:vinext-client-entry" },
-      },
-    });
+    await builder.buildApp();
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     ({ server } = await startProdServer({
@@ -109,6 +135,7 @@ describe("Pages Router next/font is scoped to the requested page (production)", 
 
   afterAll(() => {
     server?.close();
+    clearSsrFontState();
   });
 
   it("answers each page with _app's and its own fonts in any request order", async () => {
@@ -220,7 +247,7 @@ describe("Pages Router next/font of a lazily loaded component (Cloudflare dev)",
       expect(res.status).toBe(200);
       const html = await res.text();
       expect(html).toContain("Lazy heading");
-      const style = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? "";
+      const style = await fontFaceCss(baseUrl, html);
       if (request > 0) {
         expect({ request, style: /font-lazy[.-]/.test(style) }).toEqual({ request, style: true });
       }

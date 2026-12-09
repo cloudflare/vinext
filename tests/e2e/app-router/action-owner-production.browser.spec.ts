@@ -465,7 +465,7 @@ test.describe("production server action ownership", () => {
     const response = await postAction(page, "/ownership/report/public", app.actionIds.redirectTo, [
       "/ownership/report/admin/secret",
     ]);
-    expect(response.status).toBe(303);
+    expect(response.status).toBe(200);
     expect(response.headers["x-action-redirect"]).toBe("/ownership/report/admin/secret");
     expect(response.body).toBe("");
     expect(response.body).not.toContain("ADMIN_SECRET_MARKER_42");
@@ -475,7 +475,7 @@ test.describe("production server action ownership", () => {
     const response = await postAction(page, "/ownership/report/shared", app.actionIds.redirectTo, [
       "https://example.com/destination",
     ]);
-    expect(response.status).toBe(303);
+    expect(response.status).toBe(200);
     expect(response.headers["x-action-redirect"]).toBe("https://example.com/destination");
     expect(response.body).toBe("");
   });
@@ -563,9 +563,21 @@ test.describe("production server action ownership", () => {
 
   test("stops recursive forwarding after an owner rewrite", async ({ page }) => {
     const response = await postAction(page, "/ownership/report/public", app.actionIds.loop);
-    expect(response.status).toBe(200);
-    expect(response.body).toBe("{}");
+    expect(response.status).toBe(409);
+    expect(response.headers["x-nextjs-action-not-found"]).toBe("1");
+    expect(response.body).toBe("Server Action unavailable.");
     expect(response.body).not.toContain("LOOP_ACTION_EXECUTED");
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/action-forward-loop/action-forward-loop.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/action-forward-loop/action-forward-loop.test.ts
+  test("renders the action-not-found error when a rewrite sends the action POST to a route that does not bundle it", async ({
+    page,
+  }) => {
+    await page.goto(`${app.baseUrl}/ownership/forward-loop/with-action`);
+    await waitForAppRouterHydration(page);
+    await page.click("#run-action");
+    await expect(page.locator("#action-not-found-error")).toBeVisible();
   });
 
   test("decodes only route-owned Server Actions as argument references", async ({ page }) => {
@@ -591,6 +603,9 @@ test.describe("production server action ownership", () => {
     for (const parts of [
       reference(app.actionIds.describeArgument),
       reference(app.actionIds.inlineArgument),
+      // plugin-rsc resolves only `module#export`, so a trailing `#name` still
+      // decodes the owned action rather than this module's `default`.
+      reference(`${app.actionIds.inlineArgument}#default`),
       streamed("$R1", app.actionIds.inlineArgument),
       streamed("$x1", app.actionIds.inlineArgument),
     ]) {
@@ -604,9 +619,6 @@ test.describe("production server action ownership", () => {
     for (const parts of [
       reference(app.actionIds.protected),
       reference(pageComponentId),
-      // React retries a missing id without its last `#name`, keeping `name`
-      // as the export, which would reach this owned module's `default`.
-      reference(`${app.actionIds.inlineArgument}#default`),
       [
         ["0", JSON.stringify(["$h1"])],
         ["1", metadata(app.actionIds.describeArgument, "$@2")],
@@ -642,11 +654,18 @@ test.describe("production server action ownership", () => {
     const pageComponentId = app.actionIds.inlineArgument.replace(/#.*$/, "#default");
 
     // The action redirects with its description of the bound argument.
-    const owned = await postBoundAction(reference(app.actionIds.inlineArgument));
-    expect(owned.status).toBe(200);
-    expect(new URL(owned.url).searchParams.get("described")).toBe("FUNCTION_ARGUMENT");
+    for (const parts of [
+      reference(app.actionIds.inlineArgument),
+      // plugin-rsc resolves only `module#export`, so a trailing `#name` still
+      // decodes the owned action rather than this module's `default`.
+      reference(`${app.actionIds.inlineArgument}#default`),
+    ]) {
+      const owned = await postBoundAction(parts);
+      expect(owned.status).toBe(200);
+      expect(new URL(owned.url).searchParams.get("described")).toBe("FUNCTION_ARGUMENT");
+    }
 
-    // React resolves bound arguments through the route-scoped manifest, so an id
+    // Bound arguments resolve through the route's `onServerReference`, so an id
     // outside this route fails decoding as it does in Next.js.
     const streamed = (type: "$R3" | "$x3", id: string) =>
       [
@@ -657,7 +676,6 @@ test.describe("production server action ownership", () => {
     for (const parts of [
       reference(app.actionIds.protected),
       reference(pageComponentId),
-      reference(`${app.actionIds.inlineArgument}#default`),
       [
         ...reference(app.actionIds.inlineArgument),
         ["$ACTION_1:2", metadata(app.actionIds.protected)],

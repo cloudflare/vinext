@@ -7,6 +7,7 @@ import {
   markKnownDynamicAppRoute,
 } from "../packages/vinext/src/server/app-route-handler-runtime.js";
 import { NextRequest, NextURL } from "../packages/vinext/src/shims/server.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
 
 describe("app route handler runtime helpers", () => {
   it("collects exported route handler methods and auto-adds HEAD for GET", () => {
@@ -36,6 +37,70 @@ describe("app route handler runtime helpers", () => {
     expect(tracked.request.headers.get("x-test-ping")).toBe("pong");
     expect(tracked.didAccessDynamicRequest()).toBe(true);
     expect(accesses).toEqual(["request.headers"]);
+  });
+
+  // Next.js's static generation without Cache Components stops a handler at
+  // the first tracked read with a DynamicServerError, which the handler may
+  // catch (packages/next/src/server/route-modules/app-route/module.ts,
+  // trackDynamic; test/e2e/app-dir/dynamic-data).
+  it("throws a DynamicServerError at a tracked read during legacy static generation", () => {
+    const accesses: string[] = [];
+    const tracked = createTrackedAppRouteRequest(new Request("https://example.com/routes/url"), {
+      routePattern: "/routes/url",
+      onDynamicAccess(access) {
+        accesses.push(access);
+      },
+    });
+
+    const read = (property: () => unknown) =>
+      workUnitAsyncStorage.run({ type: "prerender-legacy" }, () => {
+        try {
+          property();
+        } catch (error) {
+          return (error as Error).message;
+        }
+        return null;
+      });
+    expect(read(() => tracked.request.url)).toBe(
+      "Dynamic server usage: Route /routes/url couldn't be rendered statically because it used `request.url`. See more info here: https://nextjs.org/docs/messages/dynamic-server-error",
+    );
+    expect(read(() => tracked.request.nextUrl.toString())).toContain("`nextUrl.toString`");
+    // vinext's host-derived reads mark the route dynamic without stopping it.
+    expect(read(() => tracked.request.nextUrl.hostname)).toBeNull();
+    expect(accesses).toEqual(["request.url", "nextUrl.toString", "nextUrl.hostname"]);
+    expect(tracked.didAccessDynamicRequest()).toBe(true);
+
+    // A request render only records the read.
+    expect(tracked.request.url).toBe("https://example.com/routes/url");
+  });
+
+  // Next.js hands a `force-dynamic` handler the NextRequest itself; only the
+  // other modes go through proxyNextRequest()
+  // (packages/next/src/server/route-modules/app-route/module.ts).
+  it("hands force-dynamic route handlers the unproxied NextRequest", () => {
+    const accesses: string[] = [];
+    const cf = { colo: "SYD" };
+    const request = new Request("https://example.com/demo?q=1", {
+      headers: { "x-test-ping": "pong" },
+    });
+    Object.defineProperty(request, "cf", { configurable: true, value: cf });
+    const tracked = createTrackedAppRouteRequest(request, {
+      requestMode: "force-dynamic",
+      onDynamicAccess(access) {
+        accesses.push(access);
+      },
+    });
+
+    // A Proxy is not a NextRequest of its own: the class's private fields
+    // and a native rewrap (`new Request(req)`) see the real request.
+    expect(tracked.request).toBeInstanceOf(NextRequest);
+    expect(new Request(tracked.request).headers.get("x-test-ping")).toBe("pong");
+    expect(tracked.request.headers.get("x-test-ping")).toBe("pong");
+    expect(tracked.request.nextUrl.searchParams.get("q")).toBe("1");
+    expect(Reflect.get(tracked.request, "cf")).toBe(cf);
+    expect(Object.getOwnPropertyDescriptor(tracked.request, "cf")?.value).toBe(cf);
+    expect(tracked.didAccessDynamicRequest()).toBe(false);
+    expect(accesses).toEqual([]);
   });
 
   it("stubs request-specific fields for force-static route handlers", () => {
@@ -208,6 +273,41 @@ describe("app route handler runtime helpers", () => {
 
     host.abort(new Error("client disconnected"));
     expect(reason).toBe(host.signal.reason);
+  });
+
+  // Ported from Next.js: trackDynamic() in
+  // packages/next/src/server/route-modules/app-route/module.ts, which rejects
+  // the route handler's request in a `private-cache` work unit like in a
+  // public one, although cookies() and headers() stay readable there.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/route-modules/app-route/module.ts
+  it('rejects request reads inside "use cache: private"', async () => {
+    const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const tracked = createTrackedAppRouteRequest(
+      new Request("https://example.com/demo?id=1", { headers: { cookie: "a=b" } }),
+    );
+    const read = (variant: string, readValue: () => unknown) =>
+      cacheContextStorage.run(
+        {
+          tags: [],
+          lifeConfigs: [],
+          nestedLifeConfigs: [],
+          variant,
+          hasExplicitRevalidate: false,
+          hasExplicitExpire: false,
+          dynamicNestedCacheError: undefined,
+        },
+        readValue,
+      );
+
+    expect(() => read("private", () => tracked.request.url)).toThrow(
+      '`request.url` can\'t be read inside `"use cache"`. Read it outside the cached function and pass what you need as an argument.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
+    expect(() => read("private", () => tracked.request.cookies)).toThrow(
+      "`request.cookies` can't be read inside",
+    );
+    expect(() => read("default", () => tracked.request.headers)).toThrow(
+      "`request.headers` can't be read inside",
+    );
   });
 
   it("tracks request.url access for query parsing", () => {

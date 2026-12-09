@@ -543,6 +543,41 @@ if (!process.env.NEXT_RUNTIME) require("no-runtime-dep")`;
     expect(client?.code).not.toContain("server()");
   });
 
+  // Ported from Next.js: test/e2e/import-meta-env/app/page.tsx
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/import-meta-env/app/page.tsx
+  // The server build failed to resolve the dead-branch require() before.
+  it("folds import.meta.env built-ins before require() hoisting", () => {
+    const source = `const env = import.meta.env
+if (!import.meta.env.SSR) {
+  require('this-server-only-package-does-not-exist')
+}
+if (import.meta.env.DEV && import.meta.env.PROD) {
+  require('this-impossible-package-does-not-exist')
+}
+if (import.meta.env['MODE'] !== 'production') require('dev-only-dep')
+const label = import.meta.env.SSR ? 'server' : require('client-label')
+const unknown = import.meta.env.UNKNOWN ? require('unknown-dep') : null`;
+    const server = { SSR: true, DEV: false, PROD: true, MODE: "production" };
+
+    const result = replaceConsumerEnvironmentConditions(source, { importMetaEnv: server });
+    expect(result?.code).not.toContain("this-server-only-package-does-not-exist");
+    expect(result?.code).not.toContain("this-impossible-package-does-not-exist");
+    expect(result?.code).not.toContain("dev-only-dep");
+    expect(result?.code).not.toContain("client-label");
+    expect(result?.code).toContain("'server'");
+    // Only the built-ins are known at compile time; other keys stay reads.
+    expect(result?.code).toContain("require('unknown-dep')");
+    expect(result?.code).toContain("const env = import.meta.env");
+
+    const client = replaceConsumerEnvironmentConditions(source, {
+      importMetaEnv: { SSR: false, DEV: true, PROD: false, MODE: "development" },
+    });
+    expect(client?.code).toContain("this-server-only-package-does-not-exist");
+    expect(client?.code).toContain("dev-only-dep");
+    expect(client?.code).toContain("client-label");
+    expect(client?.code).not.toContain("this-impossible-package-does-not-exist");
+  });
+
   it("keeps bare NEXT_RUNTIME reads whose value is used", () => {
     const source = `const runtime = process.env.NEXT_RUNTIME ?? "fallback"
 const name = process.env.NEXT_RUNTIME || "none"
@@ -638,6 +673,49 @@ if (process.env.NEXT_RUNTIME === "edge") require("global-edge")`,
     expect(run("server")?.code).not.toContain("edge-only");
     expect(run("client")?.code).toContain("edge-only");
     expect(run("client")?.code).not.toContain("server()");
+  });
+
+  it("folds the same conditions when it skips subtrees without window, process or import.meta", () => {
+    const source = `const unrelated = { a: [1, 2, 3], b() { return this.a.map((x) => x * 2) } }
+function outer() {
+  const helper = () => ({ deep: { deeper: [unrelated, 1] } })
+  return function inner() {
+    if (typeof window === "undefined") return helper()
+    if (process.env.NEXT_RUNTIME === "edge") import("edge-only")
+    return import.meta.env.SSR ? "server" : "client"
+  }
+}
+class Unrelated { method() { return [1, 2].filter(Boolean) } }
+export { outer, Unrelated }`;
+
+    const result = replaceConsumerEnvironmentConditions(
+      source,
+      {
+        typeofWindow: "undefined",
+        nextRuntime: "nodejs",
+        importMetaEnv: { SSR: true, DEV: false, PROD: true, MODE: "production" },
+      },
+      "file.js",
+    );
+
+    expect(result?.code).toContain("{ return helper() }");
+    expect(result?.code).not.toContain("edge-only");
+    expect(result?.code).toContain('return ("server")');
+    expect(result?.code).toContain(
+      "const unrelated = { a: [1, 2, 3], b() { return this.a.map((x) => x * 2) } }",
+    );
+    expect(result?.code).toContain(
+      "class Unrelated { method() { return [1, 2].filter(Boolean) } }",
+    );
+
+    // An escaped identifier hides the word the skip looks for; the fold
+    // still happens because every node is then walked.
+    const escaped = replaceConsumerEnvironmentConditions(
+      `function f() { if (proce\\u0073s.browser) clientOnly() }`,
+      { processBrowser: false },
+      "file.js",
+    );
+    expect(escaped?.code).toBe("function f() { ; }");
   });
 
   it("removes nested dead branches in the selected branch", () => {

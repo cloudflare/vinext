@@ -26,6 +26,19 @@ function getRawPath(
   });
 }
 
+test("matches the basePath root redirect like Next.js with i18n", async () => {
+  // Observed against real Next.js 16.2.7 (basePath + i18n, no trailingSlash):
+  // internal routes see the root after the default locale is inserted and
+  // stripped again, so only a basePath in another case still redirects.
+  const root = await getRawPath("/docs/?query=true");
+  expect(root.status).toBe(200);
+  expect(root.location).toBeUndefined();
+
+  const redirect = await getRawPath("/DOCS/?query=true");
+  expect(redirect.status).toBe(308);
+  expect(redirect.location).toBe("/docs?query=true");
+});
+
 test("preserves encoded params through basePath and default-locale rewrites", async ({
   request,
 }) => {
@@ -250,5 +263,22 @@ test("does not report URL-parser encoding as a hybrid Pages data rewrite", async
     expect(response.status, slug).toBe(200);
     expect(JSON.parse(response.body).pageProps, slug).toEqual({ params: { slug: expected } });
     expect(response.headers["x-nextjs-rewrite"], slug).toBeUndefined();
+  }
+});
+
+// Next.js router-server.ts sends a hybrid app's data miss to the App not-found
+// route: a 404 without the Pages-only JSON matched-path response.
+test("answers a hybrid data miss with a 404", async () => {
+  const html = (await getRawPath("/docs/pages-to-app/x")).body;
+  const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
+  expect(buildId).toBeTruthy();
+
+  for (const page of ["encoded-parity-missing", "fr/encoded-parity-missing"]) {
+    const response = await getRawPath(`/docs/_next/data/${buildId}/${page}.json`);
+    expect(response.status, page).toBe(404);
+    expect(response.headers["x-nextjs-matched-path"], page).toBeUndefined();
+    expect(response.headers["cache-control"], page).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   }
 });

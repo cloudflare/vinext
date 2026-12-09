@@ -66,6 +66,20 @@ function App(props: any) {
 }
 
 App.getInitialProps = async ({ Component, ctx }: any) => {
+  // A `pages/404` can't read the request in Next.js, but the custom App's
+  // getInitialProps still runs when the 404 is drawn under it. middleware.ts
+  // sets the same cookie on these paths with `?mwd`; Next.js sends it once.
+  if (
+    ctx.asPath?.startsWith("/missing-set-cookie") ||
+    ctx.asPath?.startsWith("/gsp-cookie/not-found-set-cookie")
+  ) {
+    ctx.res?.setHeader("Set-Cookie", ["d=1; Path=/", "d=1; Path=/"]);
+  }
+  // A replacement keeps middleware's cookie first; an appended copy follows.
+  if (ctx.asPath?.startsWith("/gsp-cookie/not-found-append-cookie")) {
+    ctx.res?.setHeader("Set-Cookie", "h=1; Path=/");
+    ctx.res?.appendHeader("Set-Cookie", "d=1; Path=/");
+  }
   if (ctx.asPath === "/gssp-not-found" && ctx.res) {
     ctx.res.setHeader("Cache-Control", "public, s-maxage=60");
   }

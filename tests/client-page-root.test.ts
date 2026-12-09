@@ -5,7 +5,11 @@ import {
   createClientPageSsrSearchParamsSource,
   makeClientPageSsrSearchParamsThenable,
 } from "../packages/vinext/src/server/app-page-search-params-observation.js";
-import { startCandidateSearchParamsGate } from "../packages/vinext/src/server/app-ssr-search-params-gate.js";
+import {
+  createClientPageSearchParamsHang,
+  resolveClientPageSearchParamsGate,
+  startCandidateSearchParamsGate,
+} from "../packages/vinext/src/server/app-ssr-search-params-gate.js";
 import {
   ClientPageRoot,
   createClientPageSearchParams,
@@ -17,12 +21,26 @@ import {
   isRenderDynamicLatched,
   runWithHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
+import { markDynamicUsage } from "../packages/vinext/src/shims/internal/headers-state.js";
 import { setNavigationContext, useSearchParams } from "../packages/vinext/src/shims/navigation.js";
 
 type SearchParamsProps = { searchParams: Promise<Record<string, string | string[]>> };
 
 function ReadingPage({ searchParams }: SearchParamsProps): React.ReactNode {
   const { q } = React.use(searchParams);
+  return React.createElement("p", null, `page:${String(q)}`);
+}
+
+const caughtSearchParams = new WeakMap<object, Promise<Record<string, string | string[]>>>();
+
+/** Catches its searchParams' rejection, as a page that doesn't trust them might. */
+function CatchingPage({ searchParams }: SearchParamsProps): React.ReactNode {
+  let caught = caughtSearchParams.get(searchParams);
+  if (!caught) {
+    caught = searchParams.catch(() => ({ q: "caught" }));
+    caughtSearchParams.set(searchParams, caught);
+  }
+  const { q } = React.use(caught);
   return React.createElement("p", null, `page:${String(q)}`);
 }
 
@@ -52,10 +70,20 @@ function inRequest<T>(fn: () => Promise<T>): Promise<T> {
   );
 }
 
-/** Set up SSR navigation state as handleSsr does for a candidate render. */
-function startCandidateSsr(options?: { isPprFallbackShell?: boolean }) {
+/**
+ * Set up SSR navigation state as handleSsr does for a candidate render, with
+ * Cache Components when `isCacheComponents` is set.
+ */
+function startCandidateSsr(options?: {
+  isPprFallbackShell?: boolean;
+  isCacheComponents?: boolean;
+}) {
   const searchParams = new URLSearchParams("q=secret");
   const gate = startCandidateSearchParamsGate();
+  const hang =
+    options?.isCacheComponents && !options.isPprFallbackShell
+      ? createClientPageSearchParamsHang(undefined, "/page")
+      : null;
   setNavigationContext({
     pathname: "/client",
     searchParams,
@@ -63,9 +91,18 @@ function startCandidateSsr(options?: { isPprFallbackShell?: boolean }) {
     searchParamsGate: gate.gate,
     getClientPageSearchParams: createClientPageSsrSearchParamsSource(searchParams, {
       isPprFallbackShell: options?.isPprFallbackShell,
+      searchParamsGate: options?.isCacheComponents ? gate.gate : undefined,
+      onSearchParamsHang: hang?.onHang,
     }),
   });
-  return gate;
+  return Object.assign(gate, { hang });
+}
+
+/** Settle a candidate gate as handleSsr does once SSR has read the whole payload. */
+async function settleCandidateGate(gate: ReturnType<typeof startCandidateSsr>) {
+  const ended = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+  const settled = gate.settleWhenConsumed(ended);
+  await new Response(gate.hang ? gate.hang.trackFlightConsumed(settled) : settled).text();
 }
 
 async function renderPage(
@@ -94,8 +131,8 @@ async function renderPage(
  * Render to HTML once everything settles. A page suspends the first time it
  * uses a searchParams promise React hasn't tracked yet.
  */
-async function renderMarkup(element: React.ReactNode): Promise<string> {
-  const stream = await renderToReadableStream(element);
+async function renderMarkup(element: React.ReactNode, signal?: AbortSignal): Promise<string> {
+  const stream = await renderToReadableStream(element, signal ? { signal } : undefined);
   await stream.allReady;
   return new Response(stream).text();
 }
@@ -218,6 +255,187 @@ describe("ClientPageRoot in SSR", () => {
       expect(received).toHaveLength(3);
       expect(received[0]).toBe(received[1]);
       expect(received[2]).not.toBe(received[0]);
+    });
+  });
+});
+
+// Like Next.js's prerender (`createSearchParamsFromClient` → `makeHangingPromise`),
+// a static render's client page searchParams never settle, and the render is
+// aborted so React renders the page's boundary in the browser.
+describe("ClientPageRoot in SSR with Cache Components", () => {
+  const inSuspense = (child: React.ReactNode) =>
+    React.createElement(
+      React.Suspense,
+      { fallback: React.createElement("p", null, "fallback") },
+      child,
+    );
+
+  it("renders a static render's page in the browser, as Next.js's prerender does", async () => {
+    await inRequest(async () => {
+      const gate = startCandidateSsr({ isCacheComponents: true });
+      const rendering = renderMarkup(
+        inSuspense(
+          React.createElement(ClientPageRoot, {
+            Component: ReadingPage as React.ComponentType<Record<string, unknown>>,
+            pageProps: { params: Promise.resolve({}) },
+          }),
+        ),
+        gate.hang?.signal,
+      );
+      await settleCandidateGate(gate);
+      const html = await rendering;
+
+      // The page's boundary renders in the browser, so the render stays
+      // static and its HTML never carries the query.
+      expect(html).toContain("fallback");
+      expect(html).not.toContain("secret");
+      expect(gate.gate.decision).toBe("bailout");
+      expect(isRenderDynamicLatched()).toBe(false);
+      expect(consumeDynamicUsage()).toBe(false);
+      expect(consumeRenderRequestApiUsage()).not.toContain("searchParams");
+    });
+  });
+
+  it("renders a static generation's page in the browser at once, like its useSearchParams()", async () => {
+    // A regeneration renders with no gate and no query to give the page.
+    await inRequest(async () => {
+      const searchParams = new URLSearchParams("q=secret");
+      const hang = createClientPageSearchParamsHang(undefined, "/page");
+      setNavigationContext({
+        pathname: "/client",
+        searchParams,
+        params: {},
+        isStaticGeneration: true,
+        getClientPageSearchParams: createClientPageSsrSearchParamsSource(searchParams, {
+          searchParamsGate: resolveClientPageSearchParamsGate(undefined, true),
+          onSearchParamsHang: hang.onHang,
+        }),
+      });
+      const rendering = renderMarkup(
+        inSuspense(
+          React.createElement(ClientPageRoot, {
+            Component: ReadingPage as React.ComponentType<Record<string, unknown>>,
+            pageProps: { params: Promise.resolve({}) },
+          }),
+        ),
+        hang.signal,
+      );
+      // SSR reads the whole payload.
+      const ended = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+      await new Response(hang.trackFlightConsumed(ended)).text();
+      const html = await rendering;
+
+      expect(html).toContain("fallback");
+      expect(html).not.toContain("secret");
+      expect(isRenderDynamicLatched()).toBe(false);
+      expect(consumeRenderRequestApiUsage()).not.toContain("searchParams");
+    });
+  });
+
+  it("reports a hung searchParams rejection after the abort as the abort", async () => {
+    const hang = createClientPageSearchParamsHang(undefined, "/page");
+    const rejection = hang.onHang().catch((error: unknown) => error);
+    // SSR reads the whole payload, so the hung render aborts.
+    const ended = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+    await new Response(hang.trackFlightConsumed(ended)).text();
+    const error = await rejection;
+
+    expect(error).toMatchObject({ name: "HangingPromiseRejectionError" });
+    expect(hang.reportedError(error)).toBe(hang.signal.reason);
+    expect(hang.signal.reason).toMatchObject({ reason: "searchParams" });
+    const other = new Error("render failed");
+    expect(hang.reportedError(other)).toBe(other);
+    hang.dispose();
+  });
+
+  it("never lets a static render's page catch the bail-out", async () => {
+    // The page's searchParams reject only once React aborts the render, so its
+    // catch branch runs but never reaches the stored HTML.
+    await inRequest(async () => {
+      const gate = startCandidateSsr({ isCacheComponents: true });
+      let caught: Promise<unknown> | undefined;
+      function RecordingCatchPage(props: SearchParamsProps): React.ReactNode {
+        caught ??= props.searchParams.catch(() => "caught");
+        return CatchingPage(props);
+      }
+      const rendering = renderMarkup(
+        React.createElement(
+          React.Fragment,
+          null,
+          inSuspense(
+            React.createElement(ClientPageRoot, {
+              Component: RecordingCatchPage as React.ComponentType<Record<string, unknown>>,
+              pageProps: { params: Promise.resolve({}) },
+            }),
+          ),
+          React.createElement("p", null, "static sibling"),
+        ),
+        gate.hang?.signal,
+      );
+      await settleCandidateGate(gate);
+      const html = await rendering;
+
+      await expect(caught).resolves.toBe("caught");
+      expect(html).toContain("fallback");
+      expect(html).toContain("static sibling");
+      expect(html).not.toContain("caught");
+      expect(html).not.toContain("secret");
+      expect(gate.gate.decision).toBe("bailout");
+      expect(isRenderDynamicLatched()).toBe(false);
+    });
+  });
+
+  it("aborts a hung render only once SSR has read the whole payload", async () => {
+    await inRequest(async () => {
+      const gate = startCandidateSsr({ isCacheComponents: true });
+      let flight!: ReadableStreamDefaultController<Uint8Array>;
+      const consumed = new Response(
+        gate.hang!.trackFlightConsumed(
+          new ReadableStream<Uint8Array>({ start: (controller) => (flight = controller) }),
+        ),
+      ).text();
+      const rendering = renderMarkup(
+        inSuspense(
+          React.createElement(ClientPageRoot, {
+            Component: CatchingPage as React.ComponentType<Record<string, unknown>>,
+            pageProps: { params: Promise.resolve({}) },
+          }),
+        ),
+        gate.hang?.signal,
+      );
+      // The gate bails out, but the payload is still streaming.
+      const ended = new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
+      await new Response(gate.settleWhenConsumed(ended)).text();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(gate.hang!.signal.aborted).toBe(false);
+
+      flight.close();
+      await consumed;
+      const html = await rendering;
+      expect(gate.hang!.signal.aborted).toBe(true);
+      expect(html).toContain("fallback");
+      expect(html).not.toContain("caught");
+    });
+  });
+
+  it("hands the page the query once the render is dynamic", async () => {
+    await inRequest(async () => {
+      const gate = startCandidateSsr({ isCacheComponents: true });
+      const rendering = renderMarkup(
+        inSuspense(
+          React.createElement(ClientPageRoot, {
+            Component: ReadingPage as React.ComponentType<Record<string, unknown>>,
+            pageProps: { params: Promise.resolve({}) },
+          }),
+        ),
+        gate.hang?.signal,
+      );
+      markDynamicUsage();
+      const html = await rendering;
+
+      expect(html).toContain("page:secret");
+      expect(gate.gate.decision).toBe("real");
+      expect(consumeRenderRequestApiUsage()).toContain("searchParams");
     });
   });
 });
@@ -719,6 +937,50 @@ describe("ClientPageRoot in the browser", () => {
 
         expect(await renderInBrowser(modules, feed, feedProps)).toContain("tab&quot;:&quot;hot");
         expect(await renderInBrowser(modules, photo, feedProps)).toContain("tab&quot;:&quot;new");
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/client-params-shallow-routing
+  // (vercel/next.js#99611). With Cache Components the page's searchParams
+  // promise is rebuilt whenever the URL's query changes, including on a
+  // shallow history.pushState/replaceState. It must already read as
+  // fulfilled, or use() suspends and the nearest fallback hides the page.
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/client-params-shallow-routing/client-params-shallow-routing.test.ts
+  it("does not suspend a client page's use(searchParams) with Cache Components", async () => {
+    vi.stubEnv("__NEXT_CACHE_COMPONENTS", "true");
+    try {
+      await withBrowserModules(async (modules) => {
+        const { renderToString } = await import("react-dom/server");
+        const snapshot = modules.navigation.createClientNavigationRenderSnapshot(
+          "http://localhost/feed?q=typed",
+          {},
+          "/feed?q=typed",
+        );
+        modules.navigation.activateNavigationSnapshot();
+        const Context = modules.navigation.getClientNavigationRenderContext();
+        if (!Context) throw new Error("Expected client navigation render context");
+
+        // renderToString never waits: a suspending page renders the fallback.
+        const html = renderToString(
+          React.createElement(
+            React.Suspense,
+            { fallback: "fallback" },
+            React.createElement(
+              Context.Provider,
+              { value: snapshot },
+              React.createElement(modules.ClientPageRoot, {
+                Component: QueryPage as React.ComponentType<Record<string, unknown>>,
+                pageProps: { params: {} },
+              }),
+            ),
+          ),
+        );
+
+        expect(html).not.toContain("fallback");
+        expect(html).toContain("q&quot;:&quot;typed");
       });
     } finally {
       vi.unstubAllEnvs();

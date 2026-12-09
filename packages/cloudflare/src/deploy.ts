@@ -28,6 +28,7 @@ import {
 import { runPrerender } from "vinext/internal/build/run-prerender";
 import { printBuildReport } from "vinext/internal/build/report";
 import { loadDotenv } from "vinext/internal/config/dotenv";
+import { validateMode } from "./previews-deploy.js";
 import {
   findVinextNextConfigInPlugins,
   loadNextConfig,
@@ -47,6 +48,7 @@ import {
   cacheWarmupStatusSource,
   finalizeCacheAdapterPrerenderOutput,
   hasCacheAdapterPrerenderOutput,
+  cacheAdapterPrerenderOutputHoldsPages,
   formatVinextPrerenderLabel,
   requiresRouteCacheabilityProbeManifest,
   resolveVinextPrerenderDecision,
@@ -61,12 +63,17 @@ import {
   getMissingDeps,
   type ProjectInfo,
 } from "vinext/internal/utils/project";
+import { resolveProjectWranglerPath } from "vinext/internal/utils/project-wrangler";
 import {
   resolveBuildOutputDefaultWorkerConfigPath,
   resolveBuildOutputDefaultWorkerDir,
 } from "./build-output.js";
 import { resolveTPRRoutes, selectRoutes, type TrafficEntry } from "./tpr.js";
 import { parseWranglerConfig } from "./wrangler-config.js";
+import {
+  convertBuildOutputWorkerToStaticExport,
+  writeStaticExportWranglerConfig,
+} from "./static-export-deploy.js";
 import { VINEXT_EXPECTED_WORKER_VERSION_HEADER } from "./version-headers.js";
 import {
   parseWarmCacheHeaderFlags,
@@ -112,6 +119,19 @@ import {
   type WranglerVersionTraffic,
 } from "./version-deploy.js";
 import { buildVersionAnnotationArgs, resolveVersionAnnotations } from "./version-annotations.js";
+import {
+  assertSkewProtectionRequirements,
+  buildWranglerVarArgs,
+  readBuildOutputSkewProtectionTarget,
+  resolveSkewProtectionVar,
+  VINEXT_SKEW_PROTECTION_VAR,
+  writeBuildOutputSkewProtectionVar,
+} from "./skew-protection.js";
+import { readKvPrerenderOutput, uploadKvPrerenderOutput } from "./cache/kv-prerender-output.js";
+import {
+  readResponseStorePrerenderOutput,
+  uploadResponseStorePrerenderOutput,
+} from "./cache/response-store-prerender-output.js";
 import { parseWorkerDeploymentUrl } from "./worker-deployment-url.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { normalizePathTrailingSlash } from "vinext/shims/url-utils";
@@ -138,6 +158,8 @@ export type DeployOptions = {
   target?: { type: "preview"; name?: string };
   /** Wrangler environment name from wrangler.jsonc env.<name> */
   env?: string;
+  /** Vite mode (and dotenv files) for Wrangler config projects; cf projects select it with env. */
+  mode?: string;
   /** Custom project name for the Worker */
   name?: string;
   /** Wrangler config path, relative to root unless absolute */
@@ -202,6 +224,14 @@ export type DeployOptions = {
   tprLimit?: number;
   /** TPR: analytics lookback window in hours (default: 24) */
   tprWindow?: number;
+  /** Route requests from older deployments to the Worker version that served them */
+  skewProtection?: boolean;
+  /** Skew protection: most recent Worker versions kept routable (default: 20) */
+  skewProtectionMaxVersions?: number;
+  /** Skew protection: oldest Worker version kept routable, in days (default: 7) */
+  skewProtectionMaxAgeDays?: number;
+  /** Worker variables added to the uploaded version (Wrangler `--var`) */
+  vars?: Readonly<Record<string, string>>;
 };
 
 export type DeploymentTool = "cf" | "wrangler";
@@ -209,6 +239,8 @@ export type DeploymentTool = "cf" | "wrangler";
 type ProjectViteApi = Pick<typeof import("vite"), "createBuilder" | "loadConfigFromFile">;
 
 type ProjectWranglerApi = {
+  /** Wrangler's raw config reader (TOML, JSON, JSONC); absent in old Wranglers. */
+  experimental_readRawConfig?(args: { config?: string }): { rawConfig: unknown };
   unstable_readConfig(
     args: { config?: string; env?: string },
     options: {
@@ -217,7 +249,9 @@ type ProjectWranglerApi = {
       useRedirectIfAvailable: true;
     },
   ): {
+    account_id?: string;
     configPath?: string;
+    preview_urls?: boolean;
     version_metadata?: { binding: string };
   };
 };
@@ -323,6 +357,7 @@ const deployArgOptions = {
   help: { type: "boolean", short: "h", default: false },
   preview: { type: "boolean", default: false },
   env: { type: "string" },
+  mode: { type: "string" },
   name: { type: "string" },
   config: { type: "string" },
   message: { type: "string" },
@@ -383,6 +418,9 @@ const deployArgOptions = {
   "tpr-coverage": { type: "string" },
   "tpr-limit": { type: "string" },
   "tpr-window": { type: "string" },
+  "skew-protection": { type: "boolean", default: false },
+  "skew-protection-max-versions": { type: "string" },
+  "skew-protection-max-age-days": { type: "string" },
 } as const;
 
 export function parseDeployArgs(args: string[]) {
@@ -438,6 +476,7 @@ export function parseDeployArgs(args: string[]) {
     help: values.help,
     preview: values.preview,
     env: values.env?.trim() || undefined,
+    mode: values.mode === undefined ? undefined : validateMode(values.mode),
     name: values.name?.trim() || undefined,
     config: values.config?.trim() || undefined,
     message: values.message?.trim(),
@@ -552,6 +591,21 @@ export function parseDeployArgs(args: string[]) {
       "traffic-aware-window",
       values["traffic-aware-window"] ?? values["tpr-window"],
     ),
+    skewProtection: values["skew-protection"],
+    skewProtectionMaxVersions:
+      values["skew-protection-max-versions"] === undefined
+        ? undefined
+        : parsePositiveIntegerArg(
+            values["skew-protection-max-versions"],
+            "--skew-protection-max-versions",
+          ),
+    skewProtectionMaxAgeDays:
+      values["skew-protection-max-age-days"] === undefined
+        ? undefined
+        : parsePositiveIntegerArg(
+            values["skew-protection-max-age-days"],
+            "--skew-protection-max-age-days",
+          ),
   };
 }
 
@@ -619,22 +673,105 @@ async function loadProjectViteApi(root: string): Promise<ProjectViteApi> {
 }
 
 async function loadProjectWranglerApi(root: string): Promise<ProjectWranglerApi> {
-  const req = createRequire(path.join(root, "package.json"));
-  let wranglerPath: string;
-  try {
-    wranglerPath = req.resolve("wrangler");
-  } catch {
-    const cloudflarePluginPath = req.resolve("@cloudflare/vite-plugin");
-    wranglerPath = createRequire(cloudflarePluginPath).resolve("wrangler");
+  // Shared with `vinext init`: the plugin's import-only `exports` makes
+  // `require.resolve("@cloudflare/vite-plugin")` throw, so the fallback to the
+  // plugin's Wrangler goes through its directory.
+  const wranglerPath = resolveProjectWranglerPath(root);
+  if (!wranglerPath) {
+    throw new Error(
+      "Could not find Wrangler in this project. Install it with `npm install -D wrangler`, or install @cloudflare/vite-plugin, which brings it.",
+    );
   }
   return (await import(/* @vite-ignore */ pathToFileURL(wranglerPath).href)) as ProjectWranglerApi;
+}
+
+/**
+ * Skew protection's requirements as the Wrangler config states them for the
+ * deployed environment: Preview URLs (`preview_urls`, false by default), the
+ * account and the Worker's name.
+ */
+async function readWranglerSkewProtectionTarget(
+  root: string,
+  options: Pick<DeployOptions, "config" | "env" | "name" | "preview">,
+): Promise<{
+  accountId: string | undefined;
+  previewUrls: boolean;
+  workerName: string | undefined;
+}> {
+  const env = options.env || (options.preview ? "preview" : undefined);
+  const wrangler = await loadProjectWranglerApi(root);
+  const previousCwd = process.cwd();
+  try {
+    // Wrangler resolves its generated deploy redirect relative to cwd.
+    process.chdir(root);
+    const config = wrangler.unstable_readConfig(
+      { config: options.config, env },
+      { hideWarnings: true, preserveOriginalMain: true, useRedirectIfAvailable: true },
+    );
+    return {
+      accountId: config.account_id || undefined,
+      previewUrls: config.preview_urls === true,
+      workerName: resolveWorkerNameForVersionOverride(
+        parseWranglerConfig(root, options.config),
+        options,
+      ),
+    };
+  } finally {
+    process.chdir(previousCwd);
+  }
+}
+
+/**
+ * The Worker variable skew protection needs on the version this deploy
+ * uploads, after checking every requirement. OpenNext's
+ * `getDeploymentMapping` (src/cli/commands/skew-protection.ts).
+ */
+async function prepareSkewProtection(
+  root: string,
+  deploymentTool: DeploymentTool,
+  deploymentId: string | undefined,
+  options: Pick<
+    DeployOptions,
+    "config" | "env" | "name" | "preview" | "skewProtectionMaxVersions" | "skewProtectionMaxAgeDays"
+  >,
+): Promise<string> {
+  const target =
+    deploymentTool === "cf"
+      ? {
+          ...readBuildOutputSkewProtectionTarget(root),
+          workerName: readBuildOutputWorkerName(root),
+        }
+      : await readWranglerSkewProtectionTarget(root, options);
+  const requirements = {
+    deploymentId,
+    previewUrls: target.previewUrls,
+    apiToken: process.env.CLOUDFLARE_API_TOKEN || undefined,
+    accountId: process.env.CLOUDFLARE_ACCOUNT_ID || target.accountId,
+    workerName: target.workerName,
+    configHint:
+      deploymentTool === "cf"
+        ? "`previewUrls: true` in cloudflare.config.ts"
+        : '`"preview_urls": true` in your Wrangler config',
+  };
+  assertSkewProtectionRequirements(requirements);
+  console.log("\n  Skew protection: reading the Worker's recent versions...");
+  return resolveSkewProtectionVar({
+    api: { accountId: requirements.accountId, apiToken: requirements.apiToken },
+    deploymentId: requirements.deploymentId,
+    workerName: requirements.workerName,
+    maxVersions: options.skewProtectionMaxVersions,
+    maxAgeDays: options.skewProtectionMaxAgeDays,
+  });
 }
 
 export function resolveViteBuildMode(
   deploymentTool: DeploymentTool,
   env: string | undefined,
+  mode?: string,
 ): string {
-  return deploymentTool === "cf" ? (env ?? "production") : "production";
+  // cf treats the environment as the Vite mode. Wrangler environments are deploy
+  // targets only, so Wrangler projects pick the Vite mode separately with --mode.
+  return deploymentTool === "cf" ? (env ?? "production") : (mode ?? "production");
 }
 
 async function loadDeployViteConfigMetadata(
@@ -727,7 +864,7 @@ export function validateWranglerEnvName(env: string): string {
 }
 
 export function buildWranglerDeployArgs(
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag" | "vars">,
 ): WranglerDeployArgs {
   const args = ["deploy"];
   const env = options.env || (options.preview ? "preview" : undefined);
@@ -740,8 +877,104 @@ export function buildWranglerDeployArgs(
   if (env) {
     args.push("--env", validateWranglerEnvName(env));
   }
+  args.push(...buildWranglerVarArgs(options.vars));
   args.push(...buildVersionAnnotationArgs(options));
   return { args, env };
+}
+
+/**
+ * Upload the KV bulk files a KV data cache's prerender output left (#562), so
+ * the deployed Worker answers prerendered routes from KV on their first
+ * request. A failure leaves those routes to render on demand, which is what
+ * they did before, so it warns instead of failing the deploy.
+ */
+async function uploadPrerenderedKvEntries(
+  root: string,
+  serverDir: string,
+  options: { config?: string; env?: string },
+): Promise<void> {
+  const output = readKvPrerenderOutput(serverDir);
+  if (!output) return;
+  console.log(
+    `\n  Writing ${output.entries} prerendered cache entr${output.entries === 1 ? "y" : "ies"} to KV (${output.binding})...`,
+  );
+  try {
+    const wranglerBin = resolveWranglerBin(root);
+    const written = await uploadKvPrerenderOutput(output, {
+      file: process.execPath,
+      argsPrefix: [wranglerBin],
+      cwd: root,
+      ...options,
+    });
+    console.log(`  Wrote ${written} entr${written === 1 ? "y" : "ies"} to KV.`);
+  } catch (error) {
+    console.warn(
+      `\n  Warning: could not write the prerendered routes to KV (${formatUnknownError(error)}).` +
+        "\n  They render on their first request instead. Check that the KV namespace in your Wrangler" +
+        " config has an `id` and that Wrangler is installed.",
+    );
+  }
+}
+
+/**
+ * Whether the local prerender leaves every page cached, which makes
+ * traffic-aware route selection pointless: a static export, or an adapter
+ * whose prerender output holds the pages (KV alone, Static Assets). A
+ * Response Store, or KV beside Workers Cache, packages only fallback shells,
+ * so its pages still need warming, and TPR still selects them.
+ */
+export function localPrerenderHoldsPages(options: {
+  cacheConfig: VinextCacheConfig | null | undefined;
+  nextOutput: string | undefined;
+  shouldPrerenderLocally: boolean;
+}): boolean {
+  return (
+    options.shouldPrerenderLocally &&
+    (options.nextOutput === "export" || cacheAdapterPrerenderOutputHoldsPages(options.cacheConfig))
+  );
+}
+
+/** Seeds one uploaded version, reached at `targetUrl` with `headers`. */
+type UploadedVersionSeeder = (target: {
+  targetUrl: string;
+  headers?: HeadersInit;
+}) => Promise<void>;
+
+/**
+ * The seeder for the fallback shells a Response Store data cache's prerender
+ * output left, or undefined when it left none. The deploy can't write a
+ * Response Store from Node, so it sends them to the uploaded version's
+ * gateway, which answers only this build's prerender secret. A failure leaves
+ * those shells to render on their first request, which is what they did
+ * before, so it warns instead of failing the deploy.
+ */
+export function createResponseStoreSeeder(
+  root: string,
+  serverDir: string,
+  upload: typeof uploadResponseStorePrerenderOutput = uploadResponseStorePrerenderOutput,
+): UploadedVersionSeeder | undefined {
+  const output = readResponseStorePrerenderOutput(serverDir);
+  if (!output) return undefined;
+  return async ({ targetUrl, headers }) => {
+    console.log(
+      `\n  Seeding ${output.entries} prerendered fallback shell${output.entries === 1 ? "" : "s"} into the Response Store...`,
+    );
+    try {
+      const written = await upload(output, {
+        targetUrl,
+        headers,
+        secret: readPrerenderSecret(root, serverDir),
+      });
+      console.log(
+        `  Seeded ${written} entr${written === 1 ? "y" : "ies"} into the Response Store.`,
+      );
+    } catch (error) {
+      console.warn(
+        `\n  Warning: could not seed the prerendered fallback shells into the Response Store (${formatUnknownError(error)}).` +
+          "\n  They render on their first request instead.",
+      );
+    }
+  };
 }
 
 export function resolveDeploymentTool(root: string): DeploymentTool {
@@ -879,7 +1112,7 @@ export function buildNodeCliInvocation(
 
 export function buildWranglerInvocation(
   root: string,
-  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag">,
+  options: Pick<DeployOptions, "preview" | "env" | "name" | "config" | "message" | "tag" | "vars">,
   nodeExecutable: string = process.execPath,
 ): { file: string; args: string[]; env: string | undefined } {
   const wranglerBin = resolveWranglerBin(root);
@@ -896,7 +1129,7 @@ export async function runWranglerDeploy(
   root: string,
   options: Pick<
     DeployOptions,
-    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag"
+    "preview" | "env" | "name" | "config" | "verbose" | "message" | "tag" | "vars"
   > & {
     promote?: boolean;
   },
@@ -1130,6 +1363,7 @@ type CdnWarmDeployOptions = Pick<
   | "verbose"
   | "message"
   | "tag"
+  | "vars"
   | "warmCdnTarget"
   | "warmCdnHeaders"
   | "warmCdnConcurrency"
@@ -1173,6 +1407,12 @@ type CdnWarmDeployOptions = Pick<
     }) => Promise<PrerenderWarmPlan>;
     /** Narrow the final warm requests without changing discovery or probe metadata. */
     selectWarmPlan?: (plan: PrerenderWarmPlan) => PrerenderWarmPlan;
+    /**
+     * Seed the uploaded version's caches before it is warmed: through its
+     * version override while staged, or at the production URL when it
+     * couldn't be staged. Called once; it handles its own failures.
+     */
+    seedUploadedVersion?: UploadedVersionSeeder;
   };
 
 type DeploymentControlPlaneOptions = Pick<
@@ -1483,6 +1723,7 @@ async function deployUploadedVersionWithCdnWarmup(
         remainingWarmPlan.loadingShellPaths.length
       : 1;
   let triggersApplied = options.triggersAlreadyApplied === true;
+  let uploadedVersionSeeded = false;
 
   function applyTriggers(): void {
     if (triggersApplied) return;
@@ -1526,6 +1767,10 @@ async function deployUploadedVersionWithCdnWarmup(
     if (targetUrl && versionHeaders) {
       const headers = withWarmCacheRequestHeaders(options.warmCdnHeaders, versionHeaders);
       try {
+        if (options.seedUploadedVersion && !uploadedVersionSeeded) {
+          uploadedVersionSeeded = true;
+          await options.seedUploadedVersion({ targetUrl, headers });
+        }
         if (!warmPlanDiscovered) {
           console.log("  CDN warmup: discovering paths from the staged Worker version...");
           await discoverWarmPlan(targetUrl, headers);
@@ -1787,6 +2032,14 @@ async function deployUploadedVersionWithCdnWarmup(
   }
   let postPromotionTargetUrl =
     resolveCdnWarmupTargetUrl(root, triggersDeployedUrl, options) ?? deployed.deployedUrl;
+  // A version that couldn't be staged is seeded once it serves.
+  if (options.seedUploadedVersion && !uploadedVersionSeeded && postPromotionTargetUrl) {
+    uploadedVersionSeeded = true;
+    await options.seedUploadedVersion({
+      targetUrl: postPromotionTargetUrl,
+      headers: withWarmCacheRequestHeaders(options.warmCdnHeaders),
+    });
+  }
   if (!warmPlanDiscovered && postPromotionTargetUrl) {
     try {
       console.log("  CDN warmup: discovering paths from the promoted Worker version...");
@@ -2338,6 +2591,7 @@ function assertPreviewDeployOptions(options: DeployOptions): void {
     warmCdnCertify: options.warmCdnCertify,
     warmCdnPromote: options.warmCdnPromote === false,
     experimentalTPR: options.experimentalTPR,
+    skewProtection: options.skewProtection,
   })
     .filter(([, isSet]) => isSet)
     .map(([option]) => option);
@@ -2374,6 +2628,11 @@ export async function deploy(options: DeployOptions): Promise<void> {
       "--config is not supported for cloudflare.config.ts projects. cf always uses cloudflare.config.ts in the project root; select a mode with --env instead.",
     );
   }
+  if (deploymentTool === "cf" && options.mode !== undefined) {
+    throw new Error(
+      "--mode is not supported for cloudflare.config.ts projects. Select the mode with --env instead.",
+    );
+  }
   // Staged warming and --no-promote upload with `versions upload`, never `wrangler deploy`.
   // Traffic-aware warming decides later and re-checks before falling back to `wrangler deploy`.
   const mayRunWranglerDeploy =
@@ -2382,7 +2641,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
     assertWranglerDeployAnnotations(options, readWranglerVersion(root));
   }
   const versionAnnotations = isPreview ? {} : resolveVersionAnnotations(root, options);
-  const viteMode = resolveViteBuildMode(deploymentTool, deployEnv);
+  const viteMode = resolveViteBuildMode(deploymentTool, deployEnv, options.mode);
   // Undefined keeps Vite's default vite.config.* lookup in the root.
   const viteConfigFile = options.viteConfig ? path.resolve(root, options.viteConfig) : undefined;
   const wranglerFallbackEnv = deploymentTool === "cf" ? undefined : deployEnv;
@@ -2438,6 +2697,17 @@ export async function deploy(options: DeployOptions): Promise<void> {
     throw new Error(`Vite config file not found: ${viteConfigFile}`);
   }
   const hasViteConfig = Boolean(viteConfigFile) || info.hasViteConfig;
+  // A static export ships no Worker script (#566), so the Cloudflare Vite
+  // plugin, the cache adapter and the image optimizer are not needed. The
+  // config file decides this early; an inline `vinext({ nextConfig })` can
+  // only be read once the Vite config is loaded, and is re-checked there.
+  const fileNextConfig = await withBuildContext(() =>
+    loadNextConfig(info.root, PHASE_PRODUCTION_BUILD),
+  );
+  const exportsStatically = fileNextConfig?.output === "export";
+  // cf deploys the Build Output the Cloudflare Vite plugin writes, so a
+  // cf project's static export still needs the plugin to build it.
+  const skipsCloudflarePlugin = exportsStatically && deploymentTool !== "cf";
   const missingScaffolding = [
     !hasViteConfig && "Vite config",
     !info.hasWranglerConfig && "Wrangler config",
@@ -2447,7 +2717,9 @@ export async function deploy(options: DeployOptions): Promise<void> {
       `Missing Cloudflare deployment setup: ${missingScaffolding.join(", ")}. Run \`vinext init --platform=cloudflare\` first.`,
     );
   }
-  const missingDeps = getMissingDeps(info);
+  const missingDeps = getMissingDeps(info).filter(
+    (dependency) => !(skipsCloudflarePlugin && dependency.name === "@cloudflare/vite-plugin"),
+  );
   if (missingDeps.length > 0) {
     throw new Error(
       `Missing deployment dependencies: ${missingDeps.map((dependency) => dependency.name).join(", ")}. Run \`vinext init --platform=cloudflare\` first.`,
@@ -2462,15 +2734,18 @@ export async function deploy(options: DeployOptions): Promise<void> {
   // Fail if an existing Vite config is missing the Cloudflare plugin.
   // This is the most common cause of "could not resolve virtual:vinext-rsc-entry"
   // errors — `vinext init --platform=cloudflare` adds it via an AST update.
-  if (hasViteConfig && !viteConfigHasCloudflarePlugin(root, viteConfigFile)) {
-    throw new Error(
-      formatMissingCloudflarePluginError({
-        isAppRouter: info.isAppRouter,
-        configFile: viteConfigFile,
-        initUpdatesConfig: !viteConfigFile,
-      }),
-    );
-  }
+  const assertCloudflarePlugin = () => {
+    if (hasViteConfig && !viteConfigHasCloudflarePlugin(root, viteConfigFile)) {
+      throw new Error(
+        formatMissingCloudflarePluginError({
+          isAppRouter: info.isAppRouter,
+          configFile: viteConfigFile,
+          initUpdatesConfig: !viteConfigFile,
+        }),
+      );
+    }
+  };
+  if (!skipsCloudflarePlugin) assertCloudflarePlugin();
 
   // Fail if the app uses ISR/caching but no cache adapter is configured. vinext
   // no longer scaffolds a KV cache handler into the Worker entry — the backend
@@ -2481,6 +2756,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
   // their Worker entry (setCacheHandler / setDataCacheHandler / setCdnCacheAdapter)
   // are still considered configured and must not be blocked.
   if (
+    !exportsStatically &&
     info.hasISR &&
     !viteConfigHasCacheAdapter(root, viteConfigFile) &&
     !workerEntryHasCacheHandler(root)
@@ -2493,7 +2769,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
     );
   }
 
-  if (!viteConfigHasImageAdapter(root, viteConfigFile)) {
+  if (!exportsStatically && !viteConfigHasImageAdapter(root, viteConfigFile)) {
     console.log();
     console.log(formatImageOptimizationHint(deploymentTool === "cf", viteConfigFile));
   }
@@ -2527,6 +2803,9 @@ export async function deploy(options: DeployOptions): Promise<void> {
       : await loadNextConfig(info.root, PHASE_PRODUCTION_BUILD);
     return resolveNextConfig(rawNextConfig, info.root);
   });
+  // An inline nextConfig replaces the file's: if it turns the static export
+  // off, the guards skipped above apply after all.
+  if (skipsCloudflarePlugin && nextConfig.output !== "export") assertCloudflarePlugin();
 
   const shouldLoadVinextPrerenderConfig = !options.prerenderAll && nextConfig.output !== "export";
   const vinextPrerenderConfig = shouldLoadVinextPrerenderConfig
@@ -2581,8 +2860,13 @@ export async function deploy(options: DeployOptions): Promise<void> {
     viteConfigMetadata.routeRootConfig,
   );
 
-  const canWarmTpr = options.experimentalTPR && !shouldPrerenderLocally && hasBuildIdentityHeader;
-  if (options.experimentalTPR && shouldPrerenderLocally) {
+  const prerenderHoldsPages = localPrerenderHoldsPages({
+    cacheConfig: viteConfigMetadata.cacheConfig,
+    nextOutput: nextConfig.output,
+    shouldPrerenderLocally,
+  });
+  const canWarmTpr = options.experimentalTPR && !prerenderHoldsPages && hasBuildIdentityHeader;
+  if (options.experimentalTPR && prerenderHoldsPages) {
     console.log("  TPR: Skipping route selection (all-route prerendering configured)");
   } else if (options.experimentalTPR && !hasBuildIdentityHeader) {
     console.log(
@@ -2610,12 +2894,30 @@ export async function deploy(options: DeployOptions): Promise<void> {
   if (tpr?.skipped) console.log(`  TPR: Skipped (${tpr.skipped})`);
   const tprRoutes = tpr?.routes ?? [];
   const tprMetadataCandidates = tpr?.metadataCandidates ?? [];
+  // Skew protection: the version this deploy uploads carries which Worker
+  // version serves each recent deploymentId. OpenNext passes it with
+  // `--var CF_DEPLOYMENT_MAPPING:...` (src/cli/commands/deploy.ts and
+  // upload.ts); cf uploads the Build Output config, so it goes in there.
+  let skewProtectionVars: Record<string, string> | undefined;
+  if (options.skewProtection && nextConfig.output === "export") {
+    console.warn(
+      "\n  Warning: --skew-protection is ignored for a static export: no Worker serves its requests.",
+    );
+  } else if (options.skewProtection) {
+    const value = await prepareSkewProtection(root, deploymentTool, nextConfig.deploymentId, {
+      ...options,
+      env: deployEnv,
+    });
+    if (deploymentTool === "cf") writeBuildOutputSkewProtectionVar(root, value);
+    else skewProtectionVars = { [VINEXT_SKEW_PROTECTION_VAR]: value };
+  }
   const wranglerOptions = {
     env: deploymentTool === "cf" ? viteMode : deployEnv,
     name: deploymentTool === "cf" ? readBuildOutputWorkerName(root) : options.name,
     config: options.config,
     verbose: options.verbose,
     deploymentTool,
+    vars: skewProtectionVars,
     ...versionAnnotations,
   };
   let shouldWarmTpr = tprRoutes.length + tprMetadataCandidates.length > 0;
@@ -2706,6 +3008,14 @@ export async function deploy(options: DeployOptions): Promise<void> {
         clientOutDir: prerenderOutputDirs?.clientOutDir,
         outDir: prerenderOutputDirs?.outDir,
       });
+      await uploadPrerenderedKvEntries(
+        root,
+        path.join(path.resolve(info.root, prerenderOutputDirs?.outDir ?? "dist"), "server"),
+        {
+          config: wranglerOptions.config,
+          env: deploymentTool === "cf" ? undefined : wranglerOptions.env,
+        },
+      );
     }
   }
 
@@ -2718,8 +3028,80 @@ export async function deploy(options: DeployOptions): Promise<void> {
     console.log("\n  Build complete.\n");
   }
 
+  // Step 7a: a static export has no Worker to run (#566). Deploy the exported
+  // directory with an assets-only config derived from the project's own: the
+  // cf Build Output's default Worker becomes an assets-only Worker, and
+  // Wrangler gets a generated assets-only config.
+  if (
+    nextConfig.output === "export" &&
+    deploymentTool === "cf" &&
+    convertBuildOutputWorkerToStaticExport(resolveBuildOutputDefaultWorkerDir(root))
+  ) {
+    if (options.warmCdnCache) {
+      console.log("  Skipping cache warming: a static export is served as static assets.");
+    }
+    console.log(
+      "\n  Static export: deploying the exported files as static assets (assets-only Build Output Worker).",
+    );
+    if (options.warmCdnPromote === false) {
+      const upload = runCfVersionUpload(root, wranglerOptions);
+      printDeployUrl("Version URL", upload.previewUrl ?? "(Preview URL not detected in cf output)");
+    } else {
+      printDeployUrl(
+        "Deployed to",
+        await runCfDeploy(root, { ...wranglerOptions, target: options.target }),
+      );
+    }
+    return;
+  }
+  if (nextConfig.output === "export" && deploymentTool === "wrangler") {
+    const wranglerApi = await loadProjectWranglerApi(root).catch(() => null);
+    const staticExportConfig = writeStaticExportWranglerConfig({
+      root,
+      configPath: options.config,
+      readToml: wranglerApi?.experimental_readRawConfig
+        ? (configPath) => wranglerApi.experimental_readRawConfig!({ config: configPath }).rawConfig
+        : undefined,
+      exportDir: path.resolve(
+        info.root,
+        prerenderOutputDirs?.clientOutDir ??
+          path.join(prerenderOutputDirs?.outDir ?? "dist", "client"),
+      ),
+    });
+    if (staticExportConfig) {
+      if (options.warmCdnCache) {
+        console.log("  Skipping cache warming: a static export is served as static assets.");
+      }
+      console.log(
+        `\n  Static export: deploying the exported files as static assets (${path.relative(root, staticExportConfig)}).`,
+      );
+      assertWranglerDeployAnnotations(options, readWranglerVersion(root));
+      const url = await runWranglerDeploy(root, {
+        ...wranglerOptions,
+        config: staticExportConfig,
+        promote: options.warmCdnPromote,
+      });
+      printDeployUrl(options.warmCdnPromote === false ? "Version URL" : "Deployed to", url);
+      return;
+    }
+    console.warn(
+      "\n  Warning: could not read the Wrangler config for an assets-only static export deploy" +
+        " (a TOML config needs a Wrangler with `experimental_readRawConfig`);" +
+        " deploying the project's Wrangler config as it is.",
+    );
+  }
+
   // Step 7: Deploy the entry Worker via the selected CLI.
   let url: string | undefined;
+  // A Response Store data cache's prerendered fallback shells, seeded into
+  // the version this deploy uploads.
+  const seedUploadedVersion =
+    shouldPrerenderLocally && prerenderDecision && nextConfig.output !== "export"
+      ? createResponseStoreSeeder(
+          root,
+          path.join(path.resolve(info.root, prerenderOutputDirs?.outDir ?? "dist"), "server"),
+        )
+      : undefined;
 
   if (shouldWarmCdnCache) {
     try {
@@ -2772,6 +3154,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
                 tprMetadataCandidates,
               )
           : undefined,
+        seedUploadedVersion,
         statusSource: warmupStatusSource,
         warmCdnConcurrency: options.warmCdnConcurrency,
         warmCdnTarget: warmCdnTarget ?? tpr?.targetUrl,
@@ -2818,6 +3201,23 @@ export async function deploy(options: DeployOptions): Promise<void> {
         ...wranglerOptions,
         promote: options.warmCdnPromote,
       });
+    }
+    if (seedUploadedVersion) {
+      // Without a staged version, the seed reaches the new version once it
+      // serves the production URL. A version uploaded without traffic, or a
+      // preview, has no URL that reaches it: seed it with --warm-cache, which
+      // stages it.
+      const seedTargetUrl = warmCdnTarget ?? (url.startsWith("https://") ? url : undefined);
+      if (isPreview || options.warmCdnPromote === false || !seedTargetUrl) {
+        console.log(
+          "\n  Skipping the Response Store fallback shell seed: no production URL reaches the uploaded version. They render on their first request; deploy with --warm-cache to seed the staged version.",
+        );
+      } else {
+        await seedUploadedVersion({
+          targetUrl: seedTargetUrl,
+          headers: withWarmCacheRequestHeaders(warmCdnHeaders),
+        });
+      }
     }
   }
 

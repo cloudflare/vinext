@@ -23,11 +23,17 @@ import {
   getAppRouteRenderEntryPath,
   classifyAppRoute,
   classifyAppRouteHandler,
-  classifyPagesRoute,
+  classifyPagesRouteFromBuild,
   extractExportConstString,
+  type PagesRouteClassification,
   extractMiddlewareMatcherConfig,
 } from "./report.js";
 import { classifyAppPageRouteStaticEligibility } from "./app-page-static-eligibility.js";
+import {
+  parsePagesBuildInfo,
+  type PagesBuildInfo,
+  type PagesPageExports,
+} from "../server/pages-build-info.js";
 import {
   buildUrlFromParams,
   localizePagesPath,
@@ -45,6 +51,7 @@ import { findDir } from "../utils/project.js";
 import { BLOCKED_PAGES, PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import {
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_SECRET_HEADER,
 } from "../server/headers.js";
 import { metadataRouteLinkSearch, scanMetadataFiles } from "../server/metadata-routes.js";
@@ -73,6 +80,9 @@ import { detectDomainLocale } from "../utils/domain-locale.js";
 import { normalizePathTrailingSlash } from "vinext/shims/url-utils";
 import { buildPagesDataHref } from "vinext/shims/internal/pages-data-url";
 import { resolveBuiltPagesEntryPath, resolveBuiltRscEntryPath } from "./server-entry.js";
+import { reportNextBuildError } from "./build-error-report.js";
+import { formatUserErrorStack } from "./user-error-report.js";
+import { throwEmptyGenerateStaticParamsError } from "vinext/shims/internal/empty-generate-static-params-error";
 import {
   matchesMiddlewarePathname,
   type MatcherConfig,
@@ -172,6 +182,30 @@ function readDiscoveryUserFailure(response: Response, text: string): string | nu
   }
 }
 
+/**
+ * The stack of the user function failure the endpoint reported, which the
+ * build prints the way Next.js prints a generateStaticParams error.
+ */
+function readDiscoveryUserFailureStack(text: string): string | null {
+  try {
+    const value = JSON.parse(text) as { stack?: unknown } | null;
+    return typeof value?.stack === "string" && value.stack.length > 0 ? value.stack : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A user function failure that came with its stack. */
+class DiscoveryUserFunctionError extends Error {
+  constructor(
+    message: string,
+    readonly userMessage: string,
+    readonly userStack: string,
+  ) {
+    super(message);
+  }
+}
+
 /** Framework manifests live in `<outDir>/server`, `dist/server` by default. */
 function resolveManifestDir(
   root: string,
@@ -199,6 +233,12 @@ type PrerenderPathDiscoveryOptions = {
   isResponsePolicyHeader?: CdnCacheAdapterCapabilities["isResponsePolicyHeader"];
   /** Include canonical RSC identities without claiming support for arbitrary Vary fields. */
   includeCanonicalRsc?: boolean;
+  /**
+   * The built page modules' exports the prerender phase read, which classify
+   * pages as Next.js's `isPageStatic` does. Without it, they are read from the
+   * discovery server, or each page's source when there is none.
+   */
+  pagesBuildInfo?: PagesBuildInfo;
   /** Execute dynamic path hooks against an already-uploaded Worker. */
   pathDiscoveryTarget?: {
     baseUrl: string;
@@ -240,7 +280,26 @@ function addPath(paths: string[], seen: Set<string>, pathname: string): void {
   paths.push(pathname);
 }
 
+function findDiscoveryUserFunctionError(error: unknown): DiscoveryUserFunctionError | null {
+  for (let current = error; current instanceof Error; current = current.cause) {
+    if (current instanceof DiscoveryUserFunctionError) return current;
+  }
+  return null;
+}
+
 function throwDiscoveryFailure(route: string, error: unknown): never {
+  // A user function that threw with its stack fails the build as Next.js
+  // reports it: the source-mapped error with its code frame, then
+  // `> Build error occurred` (build/user-error-report.ts).
+  const userError = findDiscoveryUserFunctionError(error);
+  if (userError) {
+    console.error(formatUserErrorStack(userError.userStack));
+    const [, name = "Error", userMessage = userError.userMessage] =
+      /^([A-Za-z_$][\w$]*): ([\s\S]*)$/.exec(userError.userMessage) ?? [];
+    const reported = new Error(userMessage, { cause: error });
+    reported.name = name;
+    throw reportNextBuildError(reported);
+  }
   const message = error instanceof Error ? error.message : String(error);
   if (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(message)) {
     throw new Error(
@@ -416,11 +475,15 @@ async function fetchDiscoveryEndpoint(
       const detail =
         userFailure ??
         (/cloudflare:|ERR_UNSUPPORTED_ESM_URL_SCHEME/i.test(text) ? text.trim() : "");
+      const userStack = userFailure === null ? null : readDiscoveryUserFailureStack(text);
+      const failureMessage = `path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`;
       lastError = redirected
         ? new Error(
             `path discovery returned a redirect (HTTP ${res.status}); refusing to follow it with the prerender secret`,
           )
-        : new Error(`path discovery returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+        : userFailure !== null && userStack !== null
+          ? new DiscoveryUserFunctionError(failureMessage, userFailure, userStack)
+          : new Error(failureMessage);
       // A newly applied route can briefly reach the previous Worker (404, or a
       // Pages redirect when its capability doesn't match this build), and
       // version-metadata validation rejects that mismatch with 503. Cloudflare
@@ -494,6 +557,36 @@ function resolveConfiguredRouteDirs(
   };
 }
 
+/**
+ * The built page modules' exports from the discovery server, retried like
+ * every discovery request while a staged Worker version propagates. Undefined
+ * when it can't answer, so pages are classified from their source.
+ */
+async function fetchDiscoveryPagesBuildInfo(
+  baseUrl: string,
+  secretHeaders: Record<string, string>,
+  retryOptions: PathDiscoveryRetryOptions | undefined,
+): Promise<PagesBuildInfo | undefined> {
+  let problem: string;
+  try {
+    const text = await fetchDiscoveryEndpoint(
+      `${baseUrl}${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH}`,
+      secretHeaders,
+      retryOptions,
+    );
+    const info = text === null ? null : parsePagesBuildInfo(JSON.parse(text));
+    if (info) return info;
+    problem = "answered with something other than the build info";
+  } catch (error) {
+    problem = `failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  console.warn(
+    `[vinext] Warning: ${VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH} ${problem}. ` +
+      "Pages are classified from their source instead.",
+  );
+  return undefined;
+}
+
 async function shouldStartPathDiscoveryServer(options: {
   appDir: string | null;
   pagesDir: string | null;
@@ -533,6 +626,8 @@ async function withPrerenderEndpoints<T>(fn: () => Promise<T>): Promise<T> {
 
 async function collectPagesPaths(options: {
   baseUrl: string | null;
+  /** Each page's built exports by route pattern; a missing page reads its source. */
+  builtPages: Readonly<Record<string, PagesPageExports>> | undefined;
   enumerateDynamicPaths: boolean;
   i18n: ResolvedNextConfig["i18n"];
   pagesDir: string;
@@ -568,7 +663,10 @@ async function collectPagesPaths(options: {
       continue;
     }
 
-    const { hasServerSideProps, hasStaticProps, type } = classifyPagesRoute(route.filePath);
+    const { hasServerSideProps, hasStaticProps, type } = classifyPagesRouteFromBuild(
+      route.filePath,
+      options.builtPages?.[route.pattern],
+    );
     if (type === "api") continue;
 
     if (!route.isDynamic) {
@@ -737,6 +835,8 @@ function resolvePagesNoFallbackOwner(options: {
 
 /** @internal */
 export async function resolvePagesWarmRouteMetadata(options: {
+  /** Each page's built exports by route pattern; a missing page reads its source. */
+  builtPages?: Readonly<Record<string, PagesPageExports>>;
   i18n: ResolvedNextConfig["i18n"];
   /** Host warm-up requests go to, whose i18n domain sets the default locale. */
   requestHostname?: string;
@@ -767,7 +867,7 @@ export async function resolvePagesWarmRouteMetadata(options: {
   const pageRoutes = await pagesRouter(options.pagesDir, options.pageExtensions);
   const exhaustedPaths = new Set<string>();
   const localeDependentPaths = new Set<string>();
-  const classifications = new Map<string, ReturnType<typeof classifyPagesRoute>>();
+  const classifications = new Map<string, PagesRouteClassification>();
   const dataPaths: string[] = [];
   const routePatterns: Record<string, PrerenderRoutePattern> = {};
   const dataRoutePatterns: Record<string, PrerenderRoutePattern> = {};
@@ -809,7 +909,10 @@ export async function resolvePagesWarmRouteMetadata(options: {
     }
     let classification = classifications.get(data.match.route.filePath);
     if (!classification) {
-      classification = classifyPagesRoute(data.match.route.filePath);
+      classification = classifyPagesRouteFromBuild(
+        data.match.route.filePath,
+        options.builtPages?.[data.match.route.pattern],
+      );
       classifications.set(data.match.route.filePath, classification);
     }
     const { hasServerSideProps, hasStaticProps } = classification;
@@ -916,7 +1019,12 @@ async function collectAppPaths(options: {
             // A shared layout's results serve every route under it, so its
             // root param errors name the first route that asks.
             if (route !== undefined) search.set("route", route);
-            if (rejectEmptyResults) search.set("rejectEmptyResults", "1");
+            if (rejectEmptyResults) {
+              search.set("rejectEmptyResults", "1");
+              // The server throws the module's anchored error itself
+              // (shims/internal/empty-generate-static-params-error.ts).
+              search.set("throwOnEmptyResults", "1");
+            }
             const text = await fetchDiscoveryEndpoint(
               `${options.baseUrl}/__vinext/prerender/static-params?${search}`,
               options.secretHeaders,
@@ -945,13 +1053,10 @@ async function collectAppPaths(options: {
           staticParamsCache.set(cacheKey, request);
         }
         const value = await request;
-        if (rejectEmptyResults && value?.length === 0) {
-          throw new Error(
-            "When using Cache Components, all `generateStaticParams` functions must return at least one result. " +
-              "This is to ensure that we can perform build-time validation that there is no other dynamic accesses that would cause a runtime error.\n\n" +
-              "Learn more: https://nextjs.org/docs/messages/empty-generate-static-params",
-          );
-        }
+        // A server that predates `throwOnEmptyResults` answers the empty
+        // result instead, so it is rejected here without a user frame.
+        if (rejectEmptyResults && value?.length === 0)
+          throwEmptyGenerateStaticParamsError(undefined);
         return value;
       };
     },
@@ -1541,13 +1646,17 @@ function annotateCacheabilityProbeSafety(
 function configuredRulesAffectWarmPath(
   pathname: string,
   rules: ReadonlyArray<NextRewrite>,
-  config: Pick<ResolvedNextConfig, "basePath" | "i18n" | "trailingSlash">,
+  config: Pick<ResolvedNextConfig, "basePath" | "i18n" | "skipProxyUrlNormalize" | "trailingSlash">,
 ): boolean {
   const canonicalPathname = normalizePathTrailingSlash(pathname, config.trailingSlash);
   const hostnames = [undefined, ...(config.i18n?.domains?.map((domain) => domain.domain) ?? [])];
+  const restoreRootTrailingSlash = shouldRestoreLocaleRootTrailingSlash(canonicalPathname, config);
   const matchPathnames = new Set(
     hostnames.map((hostname) =>
-      normalizeDefaultLocalePathname(canonicalPathname, config.i18n, { hostname }),
+      normalizeDefaultLocalePathname(canonicalPathname, config.i18n, {
+        hostname,
+        restoreRootTrailingSlash,
+      }),
     ),
   );
   return rules.some((rule) =>
@@ -1569,7 +1678,7 @@ function configuredRewritesCanReplaceWarmPath(
   pathname: string,
   rewrites: ResolvedNextConfig["rewrites"],
   hasNonDynamicRoute: boolean,
-  config: Pick<ResolvedNextConfig, "basePath" | "i18n" | "trailingSlash">,
+  config: Pick<ResolvedNextConfig, "basePath" | "i18n" | "skipProxyUrlNormalize" | "trailingSlash">,
   include: (rewrite: NextRewrite) => boolean,
 ): boolean {
   const applicableRewrites = [
@@ -1756,6 +1865,8 @@ export async function discoverPrerenderPathManifest(
   const candidateOnlyPathSet = new Set<string>();
   // Paths each Pages `fallback: false` route lists, from path discovery.
   let pagesNoFallbackListings: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+  let builtPages: Readonly<Record<string, PagesPageExports>> | undefined =
+    options.pagesBuildInfo?.pages;
   const fallbackRoutePatterns: PrerenderRoutePattern[] = [];
   let metadataRoutes = new Map<string, MetadataWarmRoute>();
   await withPrerenderEndpoints(async () => {
@@ -1853,8 +1964,14 @@ export async function discoverPrerenderPathManifest(
       }
 
       if (pagesDir) {
+        if (!builtPages && baseUrl) {
+          builtPages = (
+            await fetchDiscoveryPagesBuildInfo(baseUrl, secretHeaders, pathDiscoveryRetryOptions)
+          )?.pages;
+        }
         const pagesPathResult = await collectPagesPaths({
           baseUrl,
+          builtPages,
           enumerateDynamicPaths: options.candidatePathsOnly !== true,
           i18n: config.i18n,
           pagesDir,
@@ -1950,6 +2067,7 @@ export async function discoverPrerenderPathManifest(
   );
   const pagesWarmMetadata = pagesDir
     ? await resolvePagesWarmRouteMetadata({
+        builtPages,
         i18n: config.i18n,
         pagesDir,
         pageExtensions: config.pageExtensions,

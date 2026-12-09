@@ -19,6 +19,8 @@ type FixtureRevalidatorOptions = {
   /** Date the response from when regeneration started. */
   generatedAt?: boolean;
   failOnce?: boolean;
+  /** Stream the body, then fail before it ends. */
+  failMidBody?: boolean;
 };
 
 const DEFAULT_CACHE_CONTROL = "public, max-age=60, stale-while-revalidate=60";
@@ -206,6 +208,20 @@ const responseStoreOptions = {
       }
       if (options.generatedAt) {
         headers.set("X-Workers-Response-Store-Generated-At", String(startedAt));
+      }
+
+      if (options.failMidBody) {
+        const encoded = new TextEncoder().encode(body);
+        return new Response(
+          new ReadableStream({
+            async pull(controller) {
+              controller.enqueue(encoded);
+              await new Promise((resolve) => setTimeout(resolve, 10));
+              controller.error(new Error("Fixture mid-body regeneration failure"));
+            },
+          }),
+          { headers },
+        );
       }
 
       return new Response(body, { headers });

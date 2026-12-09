@@ -7,6 +7,7 @@
  * On click, prevents full page reload and triggers client-side
  * page swap via the router's navigation system.
  */
+import { addNavigationTransitionTypes } from "./internal/navigation-transition-types.js";
 import React, {
   forwardRef,
   useCallback,
@@ -30,6 +31,7 @@ import {
   type NavigationRuntime,
 } from "../client/navigation-runtime.js";
 import { isDangerousScheme, reportBlockedDangerousNavigation } from "./url-safety.js";
+import { enterNavigatorOperation } from "./internal/app-router-queue.js";
 import {
   canLinkIntentPrefetch,
   canLinkPrefetch,
@@ -37,7 +39,13 @@ import {
   type LinkPrefetchRouterMode,
 } from "./link-prefetch.js";
 import {
+  beginPrefetchSetup,
+  endPrefetchSetup,
+  toAppPrefetchDestination,
+} from "./internal/app-prefetch-setup.js";
+import {
   canonicalizeHrefPathname,
+  finishInterpolatedDoubleSlashPath,
   isAbsoluteOrProtocolRelativeUrl,
   normalizePathTrailingSlash,
   toCanonicalBrowserNavigationHref,
@@ -46,7 +54,6 @@ import {
 } from "./url-utils.js";
 import { addLocalePrefix, getDomainLocaleUrl, type DomainLocale } from "../utils/domain-locale.js";
 import { getI18nContext } from "./i18n-context.js";
-import { addNavigationTransitionTypes } from "./internal/navigation-transition-types.js";
 import type { VinextLinkPrefetchRoute, VinextNextData } from "../client/vinext-next-data.js";
 import {
   navigatePagesRouterLinkWithFallback,
@@ -61,9 +68,16 @@ import {
 import { interpolateDynamicRouteHref, resolveDynamicRouteHref } from "./internal/interpolate-as.js";
 import { markAppRouteDetectedOnPrefetch } from "./internal/app-route-detection.js";
 import {
+  attemptsStaticRequestFirst,
   canAutoPrefetchFullAppRoute,
+  hasAppRouteInstantConfig,
+  hasAppRouteInstantFalse,
+  isAppRoutePrefetchDisabled,
   resolveAutoAppRoutePrefetch,
   resolveFullAppRoutePrefetch,
+  createLinkPrefetchPartialError,
+  readAppRoutePartialPrefetching,
+  resolvePartialAppRoutePrefetch,
 } from "./internal/app-route-prefetch-policy.js";
 import { RouterContext } from "./internal/router-context.js";
 import { getCurrentBrowserLocale } from "./client-locale.js";
@@ -77,10 +91,17 @@ import { getCurrentRoutePathnameForWarning } from "./internal/route-pattern-for-
 import { normalizeRouterHref, resolvePagesRouterHref } from "./internal/normalize-router-href.js";
 import { formatUrlObject, formatUrlObjectWithValidation } from "./internal/format-url-object.js";
 import {
+  allocateAppPrefetchSortId,
+  bumpAppPrefetchFetch,
   cancelQueuedAppPrefetchFetch,
   getAppPrefetchFetchClaimSequence,
   isAppPrefetchFetchClaimed,
+  markGatedAppPrefetchFetch,
   scheduleAppPrefetchFetch,
+  runAfterAppPrefetchRevalidationCooldown,
+  APP_PREFETCH_PHASE_ROUTE_TREE,
+  APP_PREFETCH_PHASE_SHELL,
+  type AppPrefetchPhase,
 } from "./internal/app-prefetch-fetch-queue.js";
 
 type NavigateEvent = {
@@ -160,8 +181,14 @@ export type LinkProps<_RouteInferType = unknown> = {
   as?: string | UrlObject;
   /** Replace the current history entry instead of pushing */
   replace?: boolean;
-  /** Prefetch the page in the background (App Router default: auto, Pages Router default: true) */
-  prefetch?: boolean | "auto" | null;
+  /**
+   * Prefetch the page in the background (App Router default: auto, Pages
+   * Router default: true). In the App Router, "shell" is an alias for "auto"
+   * and "prefetch" for `true`. "navigation" prefetches up to where
+   * `navigation()` resolves; without Partial Prefetching that is the same as
+   * `true`, matching Next.js.
+   */
+  prefetch?: boolean | "auto" | "shell" | "prefetch" | "navigation" | null;
   /**
    * Unstable App Router option matching Next.js canary: an automatic prefetch
    * is upgraded to a full prefetch when the user shows navigation intent.
@@ -194,7 +221,12 @@ export type LinkProps<_RouteInferType = unknown> = {
   children?: React.ReactNode;
 } & Omit<AnchorHTMLAttributes<HTMLAnchorElement>, "href">;
 
-type LinkPrefetchMode = "disabled" | "auto" | "full" | "full-after-shell";
+/**
+ * "navigation" is a full prefetch to the Navigation stage
+ * (`prefetch="navigation"`), which only differs from "full" for a route that
+ * opts into Partial Prefetching.
+ */
+type LinkPrefetchMode = "disabled" | "auto" | "full" | "navigation" | "full-after-shell";
 
 declare global {
   // Window is an ambient interface from lib.dom; interface merging is required
@@ -224,13 +256,6 @@ export function useLinkStatus(): LinkStatusContextValue {
   return useContext(LinkStatusContext);
 }
 
-let linkPrefetchNavigationEpoch = 0;
-
-function notifyLinkNavigationStartAndCancelPrefetchSetup(): void {
-  linkPrefetchNavigationEpoch += 1;
-  notifyLinkNavigationStart();
-}
-
 // Register the link-status reset hook on the navigation runtime as soon as this
 // module evaluates on the client. `navigateClientSide` calls it at the start of
 // every App Router navigation (including router.push and shallow routing), so a
@@ -239,7 +264,7 @@ function notifyLinkNavigationStartAndCancelPrefetchSetup(): void {
 // it can be unit-tested without rendering a <Link>.
 if (typeof window !== "undefined") {
   registerNavigationRuntimeFunctions({
-    notifyLinkNavigationStart: notifyLinkNavigationStartAndCancelPrefetchSetup,
+    notifyLinkNavigationStart,
   });
 }
 
@@ -314,7 +339,11 @@ export function resolveLinkPrefetchMode(
   isDangerous: boolean,
 ): LinkPrefetchMode {
   if (isDangerous || prefetchProp === false) return "disabled";
-  if (prefetchProp === true) return "full";
+  // Next.js maps true/"prefetch" to the Prefetch stage and "navigation" to the
+  // Navigation stage. Without Partial Prefetching both are a full prefetch;
+  // "auto"/"shell"/null stay on the automatic (shell) stage.
+  if (prefetchProp === true || prefetchProp === "prefetch") return "full";
+  if (prefetchProp === "navigation") return "navigation";
   return "auto";
 }
 
@@ -377,7 +406,9 @@ function getLinkPrefetchRouterMode(): LinkPrefetchRouterMode {
  * fallback) to avoid blocking the main thread during initial page load.
  *
  * `owner` is the visible Link behind a viewport prefetch; see
- * `OwnedLinkPrefetch`.
+ * `OwnedLinkPrefetch`. `shallowPages` limits a shallow Pages Link's prefetch
+ * to the App Router marker: it fetches nothing. `onDispatched` hears, once,
+ * the request the prefetch sent or joined, or null when it sent none.
  */
 function prefetchUrl(
   href: string,
@@ -386,16 +417,21 @@ function prefetchUrl(
   pagesRouteHref?: string,
   locale?: string | false,
   owner?: LinkPrefetchInstance,
+  shallowPages = false,
+  pagesAsHref?: string,
+  onDispatched?: (fetchPromise: Promise<unknown> | null) => void,
 ): void {
   if (typeof window === "undefined") return;
-  const navigationEpoch = linkPrefetchNavigationEpoch;
 
   const prefetchHref = getLinkPrefetchHref({
     href,
     basePath: __basePath,
     currentOrigin: window.location.origin,
   });
-  if (prefetchHref == null) return;
+  if (prefetchHref == null) {
+    onDispatched?.(null);
+    return;
+  }
 
   const fullHref = toCanonicalBrowserNavigationHref(
     prefetchHref,
@@ -423,6 +459,7 @@ function prefetchUrl(
     target.pathname === window.location.pathname &&
     target.search === window.location.search
   ) {
+    onDispatched?.(null);
     return;
   }
   if (
@@ -436,10 +473,20 @@ function prefetchUrl(
     // Match Next.js's same-page query+hash behavior: the visible Link does not
     // issue its query RSC request during viewport prefetch. The click remains
     // authoritative and fetches the changed search state before scrolling.
+    onDispatched?.(null);
     return;
   }
 
   const runPrefetch = () => {
+    // Registered before the first await, so a navigation to this destination
+    // or a cache invalidation that happens while the modules below load
+    // cancels this setup (shared with router.prefetch(); see
+    // internal/app-prefetch-setup.ts).
+    const prefetchDestination = hasLinkAppNavigationRuntime()
+      ? toAppPrefetchDestination(prefetchHref)
+      : null;
+    const setup = prefetchDestination === null ? null : beginPrefetchSetup(prefetchDestination);
+    let dispatchedFetch: Promise<unknown> | null = null;
     void (async () => {
       if (hasLinkAppNavigationRuntime()) {
         if (isBotUserAgent(window.navigator?.userAgent ?? "")) return;
@@ -453,6 +500,7 @@ function prefetchUrl(
             {
               APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL,
               APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+              getStaticShellPrefetchRenderMode,
             },
             headersModule,
           ],
@@ -470,22 +518,32 @@ function prefetchUrl(
         // A pointer-intent prefetch and its click navigation can start in the
         // same event turn. If navigation won the module-loading race, do not
         // begin a second request after it consumes an equivalent cached route.
-        if (navigationEpoch !== linkPrefetchNavigationEpoch) return;
+        // A cache invalidation (router.refresh()) also voids this setup.
+        if (setup?.cancelled) return;
         const {
           getPrefetchInterceptionContext,
           getPrefetchCache,
           getPrefetchedUrls,
           getMountedSlotsHeader,
+          applyPrefetchRequestKindHeaders,
           createAppPrefetchRequestHeaders,
           discardLearningOnlyPrefetchCacheEntry,
+          ensureRouteTreeForPrefetch,
           fetchRouteTreeGatedPrefetch,
           hasFreshLearningOnlyPrefetchCacheEntry,
           hasSearchAgnosticPrefetchShellForRoute,
           hasPrefetchCacheEntryForNavigation,
           prefetchRscResponse,
+          prepareHeldSegmentsPrefetchSnapshot,
           prepareNavigationPrefetchSnapshot,
           promotePrefetchCacheEntryForNavigation,
+          readHeldSegmentsPrefetchStateTree,
           seedFullPrefetchFromVisitedResponse,
+          hasCoveringStaticShellPrefetch,
+          seedPrefetchFromSegmentCache,
+          findPendingStaticShellPrefetchForSearch,
+          waitForPendingStaticShellPrefetch,
+          fetchAppShellWithRuntimeFallback,
           hasNavigationFreshVisitedResponse,
           DYNAMIC_NAVIGATION_CACHE_TTL,
           PREFETCH_CACHE_TTL,
@@ -494,6 +552,7 @@ function prefetchUrl(
         const {
           NEXT_ROUTER_PREFETCH_HEADER,
           NEXT_ROUTER_SEGMENT_PREFETCH_HEADER,
+          NEXT_ROUTER_STATE_TREE_HEADER,
           VINEXT_MOUNTED_SLOTS_HEADER,
         } = headersModule;
         // Hybrid ownership: skip the App RSC prefetch when Pages owns the
@@ -514,17 +573,110 @@ function prefetchUrl(
           : null;
         const prefetchPolicyHref = rewrittenPrefetchHref ?? prefetchHref;
         const interceptionContext = getPrefetchInterceptionContext(fullHref);
+        // Like Next.js, a page that exports `prefetch = "force-disabled"` is
+        // never prefetched.
+        if (isAppRoutePrefetchDisabled(prefetchPolicyHref, interceptionContext)) return;
         const mountedSlotsHeader = getMountedSlotsHeader();
-        const autoPrefetch =
+        // A Partial Prefetching route's prefetch is planned from its tree's
+        // static-attempt hints, so the tree comes first, as Next.js's
+        // scheduler reads the route's cache entry before any segment.
+        if (
+          interceptionContext === null &&
+          process.env.NODE_ENV === "production" &&
+          String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+          readAppRoutePartialPrefetching(prefetchPolicyHref) === true
+        ) {
+          const treeOwned = createOwnedLinkPrefetch(owner);
+          await ensureRouteTreeForPrefetch({
+            fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
+              scheduleOwnedLinkPrefetch(
+                treeOwned,
+                (signal) =>
+                  fetchAppPrefetch(routeTreeRscUrl, {
+                    headers: routeTreeHeaders,
+                    priority,
+                    signal,
+                  }),
+                priority,
+                APP_PREFETCH_PHASE_ROUTE_TREE,
+              ),
+            fullHref,
+            headers: createAppPrefetchRequestHeaders({
+              fetchPriority: priority,
+              interceptionContext,
+            }),
+            interceptionContext,
+            mountedSlotsHeader,
+          });
+          if (setup?.cancelled) return;
+        }
+        // Like Next.js's segment cache scheduler, a route that opts into
+        // Partial Prefetching never gets a legacy full prefetch: a link asking
+        // for more than the shell is prefetched like the shell, up to the
+        // stage it asks for.
+        const partialPrefetch =
           mode === "auto"
+            ? null
+            : resolvePartialAppRoutePrefetch(
+                prefetchPolicyHref,
+                interceptionContext,
+                mode === "navigation" ? "navigation" : "prefetch",
+              );
+        if (partialPrefetch !== null) {
+          // Next.js prefetches a `<Link prefetch={true}>` to a Partial
+          // Prefetching route in two phases (scheduler.ts:2672-2686): the
+          // Shell phase's App Shell, the one an automatic prefetch of the
+          // route gets (with its own static attempt), then, once that
+          // settled, the Speculative phase's prefetch of this link's stage.
+          // Waits for the shell's request to settle, failed or not. Resolving
+          // with the request itself would adopt its rejection.
+          await new Promise<void>((resolve) => {
+            prefetchUrl(
+              href,
+              "auto",
+              priority,
+              pagesRouteHref,
+              locale,
+              owner,
+              shallowPages,
+              pagesAsHref,
+              (shellFetch) => {
+                resolve(
+                  shellFetch?.then(
+                    () => {},
+                    () => {},
+                  ),
+                );
+              },
+            );
+          });
+          if (setup?.cancelled) return;
+        }
+        if (mode === "navigation") mode = "full";
+        // Like Next.js, a route with an `unstable_instant` config ignores a
+        // full prefetch: it's prefetched as an automatic one.
+        if (
+          partialPrefetch !== null ||
+          (mode !== "auto" && hasAppRouteInstantConfig(prefetchPolicyHref, interceptionContext))
+        ) {
+          mode = "auto";
+        }
+        const autoPrefetch =
+          partialPrefetch ??
+          (mode === "auto"
             ? resolveAutoAppRoutePrefetch(prefetchPolicyHref, interceptionContext)
-            : resolveFullAppRoutePrefetch();
+            : resolveFullAppRoutePrefetch());
         if (!autoPrefetch.shouldPrefetch) return;
 
         const isOptimisticRouteShellPrefetch = !autoPrefetch.cacheForNavigation;
         const hasSearchParams = new URL(fullHref, window.location.href).search !== "";
+        // A static shell with search params is a runtime prefetch, which
+        // renders them.
         const isAutomaticSearchParamShell =
-          mode === "auto" && isOptimisticRouteShellPrefetch && hasSearchParams;
+          mode === "auto" &&
+          isOptimisticRouteShellPrefetch &&
+          hasSearchParams &&
+          autoPrefetch.staticShell !== true;
         // Only the Cache Components dynamic shell renders the page, with empty
         // search params. Without Cache Components, Next.js's automatic
         // prefetch never renders a page that may read searchParams
@@ -548,9 +700,11 @@ function prefetchUrl(
           // its first, loading-shell request is not.
           prefetchKind: mode === "full" || mode === "full-after-shell" ? "full" : "auto",
           renderMode: isOptimisticRouteShellPrefetch
-            ? fetchesDynamicShell
-              ? APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL
-              : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
+            ? autoPrefetch.staticShell === true
+              ? getStaticShellPrefetchRenderMode(autoPrefetch.prefetchStage)
+              : fetchesDynamicShell
+                ? APP_RSC_RENDER_MODE_PREFETCH_DYNAMIC_SHELL
+                : APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL
             : undefined,
         });
         if (mountedSlotsHeader) {
@@ -564,17 +718,24 @@ function prefetchUrl(
           autoPrefetch.cacheForNavigation
         ) {
           headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
-          headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/__PAGE__");
+          // The page's whole stored payload, as Next.js's segment cache asks
+          // for it (`/_full`, segment-cache/cache.ts).
+          headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "/_full");
         } else if (shouldSendSegmentPrefetchHeaders) {
           headers.set(NEXT_ROUTER_PREFETCH_HEADER, "1");
           headers.set(NEXT_ROUTER_SEGMENT_PREFETCH_HEADER, "1");
+        }
+        // A static attempt goes out as a static request; its runtime
+        // follow-up gets the runtime kind (below).
+        if (!attemptsStaticRequestFirst(autoPrefetch)) {
+          applyPrefetchRequestKindHeaders(headers, autoPrefetch.prefetchesAtRuntime === true);
         }
         const { additionalRscUrls, rscUrl } = await resolveAppPrefetchRscRequest({
           fullHref,
           headers,
           rewrittenPrefetchHref,
         });
-        if (navigationEpoch !== linkPrefetchNavigationEpoch) return;
+        if (setup?.cancelled) return;
         const cacheKey = AppElementsWire.encodeCacheKey(rscUrl, interceptionContext);
         const prefetched = getPrefetchedUrls();
         // The exact request is still fresh as a learning-only prefetch,
@@ -584,19 +745,69 @@ function prefetchUrl(
           autoPrefetch.dynamicStaleTime !== "full-prefetch" &&
           hasFreshLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext)
         ) {
-          joinOwnedLinkPrefetch(getPrefetchCache().get(cacheKey)?.fetchPromise, owner);
+          const joined = getPrefetchCache().get(cacheKey)?.fetchPromise;
+          joinOwnedLinkPrefetch(joined, owner, priority);
+          dispatchedFetch = joined ?? null;
           return;
         }
         if (autoPrefetch.cacheForNavigation) {
           discardLearningOnlyPrefetchCacheEntry(rscUrl, interceptionContext, mountedSlotsHeader);
         }
         const owned = createOwnedLinkPrefetch(owner);
-        const fetchFullRscPayload = () =>
+        const fetchPrefetchPayload = (phase?: AppPrefetchPhase) =>
           scheduleOwnedLinkPrefetch(
             owned,
             (signal) => fetchAppPrefetch(rscUrl, { headers, priority, signal }),
             priority,
+            phase,
           );
+        // A Cache Components static shell is never reused for navigation, so
+        // the `cacheForNavigation` route-tree gate below skips it. With
+        // `prefetchInlining`, Next.js still fetches the route tree (`/_tree`)
+        // first and the inlined segment bundle once it lands
+        // (segment-cache/scheduler.ts), so a second Link to the same href
+        // sees the bundle pending and spawns nothing, and the navigation
+        // copies the tree's prefetch hints into its history entry. Without
+        // inlining, a static shell is the route's segments: the tree, then
+        // each segment the cache misses, and the whole shell only when the
+        // server can't serve them one by one (design §4.4). A Partial
+        // Prefetching stage or a runtime prefetch is a render for the
+        // request, not segments, with inlining or without: Next.js's
+        // scheduler sends it as one request once the route's tree is known
+        // (scheduler.ts:1158-1171, `fetchSegmentPrefetchesUsingRuntimeRequest`
+        // in cache.ts). Gating it would request the tree again with the
+        // stage's render mode, and the tree's segments would stand in for the
+        // render, so the stage's content never arrived. `router.prefetch()`
+        // gates the same static shells only (app-router-navigation.ts).
+        const gateStaticShellViaRouteTree =
+          mode === "auto" &&
+          autoPrefetch.staticShell === true &&
+          autoPrefetch.prefetchStage === undefined &&
+          autoPrefetch.prefetchesAtRuntime !== true;
+        const fetchFullRscPayload = gateStaticShellViaRouteTree
+          ? (phase?: AppPrefetchPhase) =>
+              markGatedAppPrefetchFetch(
+                fetchRouteTreeGatedPrefetch({
+                  fetchFullRscPayload: () => fetchPrefetchPayload(phase),
+                  fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
+                    scheduleOwnedLinkPrefetch(
+                      owned,
+                      (signal) =>
+                        fetchAppPrefetch(routeTreeRscUrl, {
+                          headers: routeTreeHeaders,
+                          priority,
+                          signal,
+                        }),
+                      priority,
+                      APP_PREFETCH_PHASE_ROUTE_TREE,
+                    ),
+                  fullHref,
+                  headers,
+                  interceptionContext,
+                  mountedSlotsHeader,
+                }),
+              )
+          : fetchPrefetchPayload;
         const fetchLoadingShellForReuse = async (): Promise<void> => {
           const shellHeaders = createAppPrefetchRequestHeaders({
             interceptionContext,
@@ -639,7 +850,7 @@ function prefetchUrl(
             );
             shellEntry = shellCache.get(shellCacheKey);
           } else {
-            joinOwnedLinkPrefetch(shellEntry.fetchPromise, owner);
+            joinOwnedLinkPrefetch(shellEntry.fetchPromise, owner, priority);
           }
           await shellEntry?.pending?.catch(() => {});
         };
@@ -654,23 +865,44 @@ function prefetchUrl(
           if (mountedSlotsHeader) {
             probeHeaders.set(VINEXT_MOUNTED_SLOTS_HEADER, mountedSlotsHeader);
           }
-          const ownerLeaveCount = owner?.leaveCount;
-          const probeRscUrl = await createRscRequestUrl(fullHref, probeHeaders);
-          // The Link left meanwhile. The probe is best effort, so drop it.
-          if (owner && owner.leaveCount !== ownerLeaveCount) {
-            throw new DOMException("Prefetch is no longer wanted", "AbortError");
+          const held = new Map([[owner ?? null, owner?.leaveCount ?? 0]]);
+          heldAliasProbes.set(cacheKey, held);
+          const releaseHeld = () => {
+            if (heldAliasProbes.get(cacheKey) === held) heldAliasProbes.delete(cacheKey);
+          };
+          let probeRscUrl: string;
+          try {
+            probeRscUrl = await createRscRequestUrl(fullHref, probeHeaders);
+          } catch (error) {
+            releaseHeld();
+            throw error;
           }
-          return fetchAppPrefetch(probeRscUrl, {
-            method: "HEAD",
-            headers: probeHeaders,
-            priority,
+          return runAfterAppPrefetchRevalidationCooldown(() => {
+            releaseHeld();
+            // Every Link that wanted it left meanwhile. The probe is best
+            // effort, so drop it, and let a replacement Link probe again.
+            if (
+              !Array.from(held).some(
+                ([heldOwner, leaveCount]) =>
+                  heldOwner === null || heldOwner.leaveCount === leaveCount,
+              )
+            ) {
+              prefetched.delete(cacheKey);
+              throw new DOMException("Prefetch is no longer wanted", "AbortError");
+            }
+            return fetchAppPrefetch(probeRscUrl, {
+              method: "HEAD",
+              headers: probeHeaders,
+              priority,
+            });
           });
         };
         // A visible Link that reuses a pending request becomes one of its owners.
         // A full prefetch that joins a pending automatic one must not be left
         // with a learning-only result if that page renders dynamically.
         const onReuse = (entry: PrefetchCacheEntry, matchedCacheKey: string) => {
-          joinOwnedLinkPrefetch(entry.fetchPromise, owner);
+          joinOwnedLinkPrefetch(entry.fetchPromise, owner, priority);
+          dispatchedFetch = entry.fetchPromise ?? null;
           if (autoPrefetch.dynamicStaleTime === "full-prefetch") {
             promotePrefetchCacheEntryForNavigation(matchedCacheKey, entry);
           }
@@ -693,15 +925,21 @@ function prefetchUrl(
         if (hasNavigationCacheEntry) {
           if (
             !hasExactNavigationCacheEntry &&
-            !prefetched.has(cacheKey) &&
             additionalRscUrls.length > 0 &&
             autoPrefetch.prefetchShellFirst &&
-            mountedSlotsHeader === null
+            mountedSlotsHeader === null &&
+            // A Link that left while this prefetch was set up wants no probe.
+            (owner === undefined || owner.isVisible)
           ) {
-            prefetched.add(cacheKey);
-            void fetchAliasCacheHitProbe()
-              .then((response) => response.arrayBuffer())
-              .catch(() => {});
+            const heldProbe = heldAliasProbes.get(cacheKey);
+            if (heldProbe) {
+              heldProbe.set(owner ?? null, owner?.leaveCount ?? 0);
+            } else if (!prefetched.has(cacheKey)) {
+              prefetched.add(cacheKey);
+              void fetchAliasCacheHitProbe()
+                .then((response) => response.arrayBuffer())
+                .catch(() => {});
+            }
           }
           return;
         }
@@ -729,6 +967,53 @@ function prefetchUrl(
         ) {
           return;
         }
+        // A fresh shell of this URL from a stage at least as deep serves the
+        // prefetch, as Next.js's segment cache serves a shallower one.
+        if (
+          autoPrefetch.staticShell === true &&
+          !autoPrefetch.cacheForNavigation &&
+          hasCoveringStaticShellPrefetch(
+            rscUrl,
+            interceptionContext,
+            mountedSlotsHeader,
+            autoPrefetch.prefetchStage,
+            additionalRscUrls,
+          )
+        ) {
+          return;
+        }
+        // Another URL's shell serves this one when they agree on the params it
+        // read. A client rewrite's target isn't the URL the shell keys on.
+        const canReuseOtherShell =
+          autoPrefetch.staticShell === true && rewrittenPrefetchHref === null;
+        const seedFromOtherShell = () =>
+          seedPrefetchFromSegmentCache(rscUrl, interceptionContext, mountedSlotsHeader, fullHref);
+        if (canReuseOtherShell && seedFromOtherShell()) return;
+        // Another query string's shell still in flight serves this URL once
+        // it settles, so links to several query strings shown together share
+        // one request, as Next.js's segment cache keys a pending static
+        // prefetch without its search string. A runtime prefetch renders the
+        // request's search params, so it never waits on one.
+        const pendingSearchShell =
+          canReuseOtherShell && autoPrefetch.prefetchesAtRuntime !== true
+            ? findPendingStaticShellPrefetchForSearch(
+                rscUrl,
+                interceptionContext,
+                mountedSlotsHeader,
+                autoPrefetch.prefetchStage,
+              )
+            : null;
+        if (pendingSearchShell !== null) {
+          const ownerLeaveCount = owner?.leaveCount;
+          if (!(await waitForPendingStaticShellPrefetch(pendingSearchShell))) return;
+          // A navigation or an invalidation cancelled this prefetch, or the
+          // Link left the viewport or unmounted, while it waited.
+          if (setup?.cancelled) return;
+          if (owner && owner.leaveCount !== ownerLeaveCount) return;
+          if (seedFromOtherShell()) return;
+          // Another prefetch of the URL started while this one waited.
+          if (getPrefetchCache().has(cacheKey)) return;
+        }
         prefetched.add(cacheKey);
         // Next's `prefetchInlining` Segment Cache path fetches a route tree
         // and then one inlined segment payload. Vinext still caches the unified
@@ -747,34 +1032,87 @@ function prefetchUrl(
         const gateViaLoadingShell =
           (mode === "full-after-shell" || gateViaExplicitSearchShell) &&
           autoPrefetch.prefetchShellFirst;
+        // Whether a hover prefetch left out the segments the segment cache
+        // holds, which its snapshot then fills in from there.
+        let usesHeldSegments = false;
         const fetchPromise =
           autoPrefetch.cacheForNavigation && (gateViaRouteTree || gateViaLoadingShell)
-            ? (async () => {
-                if (gateViaLoadingShell) {
-                  await fetchLoadingShellForReuse();
-                  return fetchFullRscPayload();
-                }
-                return fetchRouteTreeGatedPrefetch({
-                  fetchFullRscPayload,
-                  fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
-                    scheduleOwnedLinkPrefetch(
+            ? markGatedAppPrefetchFetch(
+                (async () => {
+                  if (gateViaLoadingShell) {
+                    // Like Next.js's dynamic-on-hover, a hover after the
+                    // viewport's static shell asks only for the segments the
+                    // segment cache misses, with Next's navigation request
+                    // tree, and the payload is filled in from the cache
+                    // (test/e2e/app-dir/segment-cache/dynamic-on-hover). The
+                    // tree is in the cache-busting hash, so the request has
+                    // its own URL; the entry stays keyed by the canonical one.
+                    const heldStateTree =
+                      mode === "full-after-shell" && interceptionContext === null
+                        ? readHeldSegmentsPrefetchStateTree(fullHref)
+                        : null;
+                    if (heldStateTree !== null) {
+                      const heldHeaders = new Headers(headers);
+                      heldHeaders.set(NEXT_ROUTER_STATE_TREE_HEADER, heldStateTree);
+                      const heldRscUrl = await createRscRequestUrl(fullHref, heldHeaders);
+                      usesHeldSegments = true;
+                      return scheduleOwnedLinkPrefetch(
+                        owned,
+                        (signal) =>
+                          fetchAppPrefetch(heldRscUrl, { headers: heldHeaders, priority, signal }),
+                        priority,
+                      );
+                    }
+                    await fetchLoadingShellForReuse();
+                    return fetchFullRscPayload();
+                  }
+                  return fetchRouteTreeGatedPrefetch({
+                    fetchFullRscPayload: () => fetchFullRscPayload(),
+                    fetchRouteTree: (routeTreeRscUrl, routeTreeHeaders) =>
+                      scheduleOwnedLinkPrefetch(
+                        owned,
+                        (signal) =>
+                          fetchAppPrefetch(routeTreeRscUrl, {
+                            headers: routeTreeHeaders,
+                            priority,
+                            signal,
+                          }),
+                        priority,
+                        APP_PREFETCH_PHASE_ROUTE_TREE,
+                      ),
+                    fullHref,
+                    headers,
+                    interceptionContext,
+                    mountedSlotsHeader,
+                  });
+                })(),
+              )
+            : attemptsStaticRequestFirst(autoPrefetch)
+              ? fetchAppShellWithRuntimeFallback(
+                  fetchFullRscPayload(APP_PREFETCH_PHASE_SHELL),
+                  async () => {
+                    const runtimeHeaders = new Headers(headers);
+                    applyPrefetchRequestKindHeaders(runtimeHeaders, true);
+                    const runtimeRequest = await resolveAppPrefetchRscRequest({
+                      fullHref,
+                      headers: runtimeHeaders,
+                      rewrittenPrefetchHref,
+                    });
+                    return scheduleOwnedLinkPrefetch(
                       owned,
                       (signal) =>
-                        fetchAppPrefetch(routeTreeRscUrl, {
-                          headers: routeTreeHeaders,
+                        fetchAppPrefetch(runtimeRequest.rscUrl, {
+                          headers: runtimeHeaders,
                           priority,
                           signal,
                         }),
                       priority,
-                    ),
-                  fullHref,
-                  headers,
-                  interceptionContext,
-                  mountedSlotsHeader,
-                });
-              })()
-            : fetchFullRscPayload();
+                    );
+                  },
+                )
+              : fetchFullRscPayload();
         trackOwnedLinkPrefetch(owned, fetchPromise);
+        dispatchedFetch = fetchPromise;
         if (
           !__prefetchInlining &&
           mode === "full" &&
@@ -799,11 +1137,25 @@ function prefetchUrl(
                 : PREFETCH_CACHE_TTL,
             dynamicStaleTime: autoPrefetch.dynamicStaleTime,
             optimisticRouteShell: isOptimisticRouteShellPrefetch,
-            prefetchKind: isOptimisticRouteShellPrefetch ? "loading-shell" : "navigation",
-            prepareSnapshot: autoPrefetch.cacheForNavigation
-              ? prepareNavigationPrefetchSnapshot
-              : undefined,
+            prefetchKind:
+              autoPrefetch.staticShell === true
+                ? "static-shell"
+                : isOptimisticRouteShellPrefetch
+                  ? "loading-shell"
+                  : "navigation",
+            // A static shell that turns out to be the whole page is reused too.
+            prepareSnapshot:
+              autoPrefetch.cacheForNavigation || autoPrefetch.staticShell === true
+                ? (snapshot) =>
+                    usesHeldSegments
+                      ? prepareHeldSegmentsPrefetchSnapshot(fullHref, snapshot)
+                      : prepareNavigationPrefetchSnapshot(snapshot)
+                : undefined,
+            layoutsFromShell: () => usesHeldSegments,
             searchAgnosticShell: fetchesDynamicShell,
+            ...(autoPrefetch.prefetchStage === undefined
+              ? {}
+              : { stage: autoPrefetch.prefetchStage }),
           },
         );
       } else if (HAS_PAGES_ROUTER && window.__NEXT_DATA__) {
@@ -817,7 +1169,9 @@ function prefetchUrl(
         // The decision helper + prefetch action live in shims/internal/ so
         // this file does not pull in the router shim at module init time,
         // which would create a circular import and grow the SSR module graph.
-        const dataTarget = resolvePagesDataNavigationTarget(fullRouteHref, __basePath, { locale });
+        const dataTarget = shallowPages
+          ? null
+          : resolvePagesDataNavigationTarget(fullRouteHref, __basePath, { locale });
         if (dataTarget) {
           const middlewareDataHref =
             fullRouteHref === fullHref
@@ -825,15 +1179,29 @@ function prefetchUrl(
               : (getPagesMiddlewareDataHref(fullHref, __basePath, { locale }, fullRouteHref) ??
                 undefined);
           prefetchPagesData({ ...dataTarget, middlewareDataHref });
-        } else {
-          // The target is not a Pages Router route — mark it on the Pages
-          // Router `components` map if it matches an App Router route in the
-          // shared prefetch manifest. Mirrors Next.js's `_bfl` marker write at
-          // `packages/next/src/shared/lib/router/router.ts:2525`; the Next.js
-          // deploy test reads `window.next.router.components[<path>]` to
-          // assert prefetch detection. See issue #1526.
-          await markAppRouteDetectedOnPrefetch(fullHref, __basePath);
-
+        }
+        // Mark the `as` URL on the Pages Router `components` map when it
+        // matches an App Router route, even when `href` is a Pages route
+        // ("route as modal"). Mirrors Next.js's `_bfl` marker write in
+        // `prefetch()`; the Next.js deploy tests read
+        // `window.next.router.components[<as path>]`. See issue #1526.
+        // Next.js's Link prefetches its `as` without the locale, which it
+        // passes as an option.
+        const markerHref =
+          pagesAsHref === undefined
+            ? fullHref
+            : toCanonicalBrowserNavigationHref(
+                getLinkPrefetchHref({
+                  href: pagesAsHref,
+                  basePath: __basePath,
+                  currentOrigin: window.location.origin,
+                }) ?? prefetchHref,
+                window.location.href,
+                __basePath,
+                __trailingSlash,
+              );
+        await markAppRouteDetectedOnPrefetch(markerHref, __basePath, locale);
+        if (!dataTarget && !shallowPages) {
           // Legacy fallback: hint the browser to preload the HTML document.
           // Used in dev (no loader map populated) and for routes not in the
           // client loader map.
@@ -844,9 +1212,14 @@ function prefetchUrl(
           document.head.appendChild(link);
         }
       }
-    })().catch((error) => {
-      console.error("[vinext] RSC prefetch setup error:", error);
-    });
+    })()
+      .catch((error) => {
+        console.error("[vinext] RSC prefetch setup error:", error);
+      })
+      .finally(() => {
+        if (setup !== null) endPrefetchSetup(setup);
+        onDispatched?.(dispatchedFetch);
+      });
   };
 
   if (priority === "high" || hasLinkAppNavigationRuntime()) {
@@ -927,13 +1300,29 @@ type LinkPrefetchInstance = {
   ownedPrefetches: Set<OwnedLinkPrefetch>;
   /** How many times this Link has left the viewport or unmounted. */
   leaveCount: number;
+  /** The Pages `as` href without the Link's locale, when it differs from `href`. */
+  pagesAsHref?: string;
   pagesRouteHref?: string;
+  /**
+   * The queue order of this Link's prefetch requests (see
+   * `scheduleAppPrefetchFetch`), taken when it enters the viewport or is
+   * hovered.
+   */
+  prefetchSortId?: number;
   queuedViewportPrefetch: boolean;
   routerMode: LinkPrefetchRouterMode;
+  /** A shallow Pages Link: its prefetch only evaluates the App Router marker. */
+  shallowPages: boolean;
   viewportPrefetched: boolean;
 };
 
 const observedLinkPrefetches = new WeakMap<Element, LinkPrefetchInstance>();
+/**
+ * Alias HEAD probes waiting to be sent, by cache key, with each Link that wants
+ * one and its leave count when it asked (null for a prefetch with no Link). A
+ * Link that asks meanwhile shares the probe instead of skipping it.
+ */
+const heldAliasProbes = new Map<string, Map<LinkPrefetchInstance | null, number>>();
 const visibleLinkPrefetches = new Set<LinkPrefetchInstance>();
 const visibleAppPrefetchQueue: LinkPrefetchInstance[] = [];
 let visibleAppPrefetchDrainScheduled = false;
@@ -961,6 +1350,8 @@ type OwnedLinkPrefetch = {
   claimable?: Promise<Response>;
   /** The claim sequence when the last owner left; later claims are ignored. */
   droppedAt?: number;
+  /** The queue order of its requests, from the Link that created it. */
+  sortId?: number;
 };
 
 const ownedLinkPrefetches = new WeakMap<Promise<Response>, OwnedLinkPrefetch>();
@@ -982,7 +1373,11 @@ function createOwnedLinkPrefetch(
   owner: LinkPrefetchInstance | undefined,
 ): OwnedLinkPrefetch | undefined {
   if (owner === undefined) return undefined;
-  return { owners: new Set([owner]), requests: [] };
+  return {
+    owners: new Set([owner]),
+    requests: [],
+    ...(owner.prefetchSortId === undefined ? {} : { sortId: owner.prefetchSortId }),
+  };
 }
 
 function hasVisibleOwner(owned: OwnedLinkPrefetch): boolean {
@@ -1003,6 +1398,7 @@ function scheduleOwnedLinkPrefetch(
   owned: OwnedLinkPrefetch | undefined,
   fetcher: (signal: AbortSignal) => Promise<Response>,
   priority: "low" | "high",
+  phase?: AppPrefetchPhase,
 ): Promise<Response> {
   // A later stage of a dropped prefetch fails right away, which also removes
   // its cache entry.
@@ -1013,6 +1409,8 @@ function scheduleOwnedLinkPrefetch(
     fetcher,
     priority,
     owned && (() => isOwnedLinkPrefetchWanted(owned)),
+    owned?.sortId,
+    phase,
   );
   owned?.requests.push(request);
   return request;
@@ -1053,11 +1451,27 @@ function trackOwnedLinkPrefetch(
 function joinOwnedLinkPrefetch(
   fetchPromise: Promise<Response> | undefined,
   owner: LinkPrefetchInstance | undefined,
+  priority: "low" | "high" = "low",
 ): void {
   const owned = fetchPromise && ownedLinkPrefetches.get(fetchPromise);
   if (!owned || owner === undefined) return;
   owned.owners.add(owner);
   owner.ownedPrefetches.add(owned);
+  // A hovered Link that joins another Link's queued prefetch moves it ahead.
+  if (priority === "high") bumpOwnedLinkPrefetch(owned, owner.prefetchSortId);
+}
+
+/**
+ * Move a prefetch's queued requests ahead of the others, with the hover
+ * priority for a "high" one. Ported from Next.js's rescheduleLinkPrefetch
+ * (client/components/links.ts), which bumps a Link's prefetch task on hover.
+ */
+function bumpOwnedLinkPrefetch(
+  owned: OwnedLinkPrefetch,
+  sortId: number = allocateAppPrefetchSortId(),
+): void {
+  owned.sortId = Math.max(owned.sortId ?? 0, sortId);
+  for (const request of owned.requests) bumpAppPrefetchFetch(request, "high", owned.sortId);
 }
 
 /** Called when a Link leaves the viewport or unmounts. */
@@ -1076,9 +1490,17 @@ function releaseOwnedLinkPrefetches(instance: LinkPrefetchInstance): void {
 
 function drainVisibleAppPrefetchQueue(): void {
   visibleAppPrefetchDrainScheduled = false;
-  while (true) {
-    const instance = visibleAppPrefetchQueue.pop();
-    if (!instance) return;
+  const batch = visibleAppPrefetchQueue.splice(0);
+  // Like Next.js, the Link nearest the top of the document, the first the
+  // IntersectionObserver reported, is prefetched first. Next.js schedules the
+  // entries in reverse so the top one is the most recent (links.ts); here each
+  // request is scheduled only after its RSC URL is hashed, so the batch is
+  // sent in document order, for the top Links to take the free slots, and its
+  // sort IDs are taken in reverse, for the top one to leave the queue first.
+  for (let index = batch.length - 1; index >= 0; index -= 1) {
+    batch[index]!.prefetchSortId = allocateAppPrefetchSortId();
+  }
+  for (const instance of batch) {
     instance.queuedViewportPrefetch = false;
     if (!instance.isVisible || instance.routerMode !== "app") continue;
     prefetchUrl(instance.href, instance.mode, "low", instance.pagesRouteHref, undefined, instance);
@@ -1102,7 +1524,16 @@ function setVisibleLinkPrefetch(instance: LinkPrefetchInstance, isVisible: boole
     if (instance.routerMode === "app") {
       scheduleVisibleAppPrefetch(instance);
     } else {
-      prefetchUrl(instance.href, instance.mode, "low", instance.pagesRouteHref, instance.locale);
+      prefetchUrl(
+        instance.href,
+        instance.mode,
+        "low",
+        instance.pagesRouteHref,
+        instance.locale,
+        undefined,
+        instance.shallowPages,
+        instance.pagesAsHref,
+      );
     }
     instance.viewportPrefetched = true;
   } else {
@@ -1361,6 +1792,10 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   // it once after locale prefixing (for prefetch/navigation paths that bypass
   // basePath) and again after `withBasePath` for the rendered `href` attribute.
   const normalizedHref = normalizePathTrailingSlash(localizedHref, __trailingSlash);
+  // The `as` href without the locale, which Next.js's Link prefetches.
+  const prefetchAsHref = HAS_PAGES_ROUTER
+    ? normalizePathTrailingSlash(isDangerous ? "/" : resolvedHref, __trailingSlash)
+    : normalizedHref;
   const normalizedRouteHref = hasPagesHrefAsPair
     ? normalizePathTrailingSlash(
         applyLocaleToHref(isRouteDangerous ? "/" : prefetchRouteHrefRaw, locale),
@@ -1371,10 +1806,17 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   // that combining a non-empty basePath with the bare root (`/`) still
   // produces a canonical href under `trailingSlash: false` (e.g. `/foo`
   // rather than `/foo/`).
-  const fullHref = normalizePathTrailingSlash(
-    withBasePath(normalizedHref, __basePath),
-    __trailingSlash,
-  );
+  // A root catch-all whose first segment is empty interpolates to `//host/...`.
+  // Next.js renders it behind the basePath and locale as a plain string
+  // (`/docs//host/...`); only an unprefixed one stays protocol-relative. The
+  // dot segment keeps the URL helpers from treating it as an external URL.
+  const fullHref =
+    implicitDynamicRouteHref !== null && !isDangerous && resolvedHref.startsWith("//")
+      ? finishInterpolatedDoubleSlashPath(
+          withBasePath(applyLocaleToHref(`/.${resolvedHref}`, locale), __basePath),
+          __trailingSlash,
+        )
+      : normalizePathTrailingSlash(withBasePath(normalizedHref, __basePath), __trailingSlash);
 
   // On the server, everything below only allocates: effects never run, event
   // handlers and refs are not rendered, and no navigation can be pending. Pages
@@ -1426,14 +1868,14 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   // A shallow Pages navigation only mutates the current route's visible URL;
   // it must not issue a data prefetch for that URL. Besides wasting a request,
   // such a prefetch would run middleware/getServerSideProps even though the
-  // shallow transition itself deliberately skips them.
+  // shallow transition itself deliberately skips them. Its prefetch still
+  // evaluates the App Router marker for its `as` URL, as Next.js's does.
   const prefetchRouterMode = getLinkPrefetchRouterMode();
   const isShallowPagesLink = prefetchRouterMode === "pages" && shallow;
-  const effectivePrefetchProp = isShallowPagesLink ? false : prefetchProp;
-  const prefetchMode = resolveLinkPrefetchMode(effectivePrefetchProp, isPrefetchDangerous);
+  const prefetchMode = resolveLinkPrefetchMode(prefetchProp, isPrefetchDangerous);
   const shouldViewportPrefetch = canLinkPrefetch({
     nodeEnv: process.env.NODE_ENV,
-    prefetch: effectivePrefetchProp,
+    prefetch: prefetchProp,
     isDangerous: isPrefetchDangerous,
   });
 
@@ -1461,17 +1903,19 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       : normalizedHref;
     if (hrefToPrefetch == null) return;
 
+    // Without an IntersectionObserver, which every supported browser has, the
+    // Link can't be observed. It counts as visible while mounted, so it keeps
+    // its intent prefetches and drops the held ones when it unmounts.
     const observer = getSharedObserver();
-    if (!observer) return;
-
-    registerVisibleLinkPing();
+    if (observer) registerVisibleLinkPing();
     const instance: LinkPrefetchInstance = {
       href: hrefToPrefetch,
-      isVisible: false,
+      isVisible: observer === null,
       locale,
       mode: prefetchMode,
       ownedPrefetches: new Set(),
       leaveCount: 0,
+      pagesAsHref: prefetchAsHref === normalizedHref ? undefined : prefetchAsHref,
       pagesRouteHref:
         normalizedRouteHref === normalizedHref
           ? undefined
@@ -1482,13 +1926,14 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
             }) ?? undefined),
       queuedViewportPrefetch: false,
       routerMode: prefetchRouterMode,
+      shallowPages: isShallowPagesLink,
       viewportPrefetched: false,
     };
     observedLinkPrefetches.set(node, instance);
-    observer.observe(node);
+    observer?.observe(node);
 
     return () => {
-      observer.unobserve(node);
+      observer?.unobserve(node);
       observedLinkPrefetches.delete(node);
       visibleLinkPrefetches.delete(instance);
       instance.isVisible = false;
@@ -1498,17 +1943,18 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     shouldViewportPrefetch,
     prefetchMode,
     prefetchRouterMode,
+    isShallowPagesLink,
     normalizedHref,
     normalizedRouteHref,
+    prefetchAsHref,
     locale,
   ]);
 
   const prefetchOnIntent = useCallback(() => {
     if (
-      isShallowPagesLink ||
       !canLinkIntentPrefetch({
         nodeEnv: process.env.NODE_ENV,
-        prefetch: effectivePrefetchProp,
+        prefetch: prefetchProp,
         isDangerous: isPrefetchDangerous,
         routerMode: prefetchRouterMode,
       })
@@ -1516,12 +1962,24 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       return;
     }
     const intentMode = unstable_dynamicOnHover ? "full-after-shell" : prefetchMode;
+    const instance = internalRef.current
+      ? observedLinkPrefetches.get(internalRef.current)
+      : undefined;
     if (unstable_dynamicOnHover && internalRef.current) {
-      const instance = observedLinkPrefetches.get(internalRef.current);
       if (instance) {
         instance.mode = "full-after-shell";
       }
       void promotePrefetchEntriesForNavigation(normalizedHref);
+    }
+    const owner = instance?.routerMode === "app" ? instance : undefined;
+    // Next.js ignores intent on a Link that isn't visible yet
+    // (rescheduleLinkPrefetch in client/components/links.ts).
+    if (owner && !owner.isVisible) return;
+    if (owner) {
+      // The hover reschedules the Link's prefetch as the most recent one, with
+      // the hover priority, including requests its viewport prefetch queued.
+      owner.prefetchSortId = allocateAppPrefetchSortId();
+      for (const owned of owner.ownedPrefetches) bumpOwnedLinkPrefetch(owned, owner.prefetchSortId);
     }
     prefetchUrl(
       normalizedHref,
@@ -1529,15 +1987,22 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       "high",
       normalizedRouteHref === normalizedHref ? undefined : normalizedRouteHref,
       locale,
+      // Like Next.js's rescheduled intent task, the request is dropped if the
+      // Link leaves before it starts, e.g. while the revalidation cooldown
+      // holds it.
+      owner,
+      isShallowPagesLink,
+      prefetchAsHref === normalizedHref ? undefined : prefetchAsHref,
     );
   }, [
-    effectivePrefetchProp,
+    prefetchProp,
     isPrefetchDangerous,
     isShallowPagesLink,
     prefetchMode,
     prefetchRouterMode,
     normalizedHref,
     normalizedRouteHref,
+    prefetchAsHref,
     locale,
     unstable_dynamicOnHover,
   ]);
@@ -1572,10 +2037,10 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     [onTouchStart, schedulePrefetchOnIntent],
   );
 
-  const handleClick = async (
+  const handleClick = (
     e: MouseEvent<HTMLAnchorElement>,
     options: { skipLinkOnClick?: boolean } = {},
-  ) => {
+  ): Promise<void> | void => {
     pendingPagesIntentPrefetchRef.current?.();
     pendingPagesIntentPrefetchRef.current = null;
     // In legacyBehavior, the onClick prop on <Link> itself is ignored — the
@@ -1605,9 +2070,15 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     // Same-origin absolute URLs (e.g. http://localhost:3000/about) are
     // normalized to local paths so they get client-side navigation.
     let navigateHref = normalizedHref;
+    // Next.js `linkClicked` checks `isLocalURL` on the route href, not on the
+    // interpolated `as`. A local dynamic route can still interpolate to
+    // `//host/...` (an empty param); the Pages Router collapses the repeated
+    // slashes in that `as` like Next.js `resolveHref`, so never hard-navigate.
     if (isAbsoluteOrProtocolRelativeUrl(resolvedHref)) {
       const localPath = toSameOriginAppPath(resolvedHref, __basePath);
-      if (localPath == null) {
+      if (localPath != null) {
+        navigateHref = localPath;
+      } else if (implicitDynamicRouteHref === null) {
         // Truly external. Mirror Next.js `linkClicked`: when `replace` is set
         // we have to take over because the browser's default click navigation
         // pushes to history rather than replacing the current entry.
@@ -1618,7 +2089,6 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
         }
         return;
       }
-      navigateHref = localPath;
     }
 
     e.preventDefault();
@@ -1673,93 +2143,128 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       }
     }
 
+    // Next.js calls the navigator's navigate() here, after preventDefault()
+    // and onNavigate (client/app-dir/link.tsx); with the concurrent router
+    // queue it throws before any pending-link or router bookkeeping.
+    if (hasAppNavigationRuntime) enterNavigatorOperation();
+
     // Read the types at click time: after onClick and onNavigate, which may
     // still change them (as in Next.js), but before the module loads below
     // can yield.
     const clickTransitionTypes = transitionTypes ? [...transitionTypes] : undefined;
 
-    // Hybrid ownership check: when the App Router runtime is installed and
-    // the target URL is owned by the Pages Router, soft-navigating with RSC
-    // would either (a) hit the App catch-all, or (b) bounce off
-    // `renderPagesFallback` returning null for RSC requests. Either way the
-    // user lands on the wrong route. Pages only renders HTML documents or
-    // `_next/data` JSON, so the only correct path is a document navigation.
-    //
-    // We compare ownership here, not in `navigateClientSide`, because the
-    // document navigation is committed synchronously by the browser — there
-    // is no RSC stream to suspend on, so the soft-navigation bookkeeping
-    // (`setPending`, `setLinkForCurrentNavigation`) would be a no-op at best
-    // and a stale `useLinkStatus` indicator at worst.
-    const hybridOwnerModule =
-      HAS_PAGES_ROUTER && hasAppNavigationRuntime
-        ? (loadedHybridClientRouteOwnerModule ?? (await loadHybridClientRouteOwnerModule()))
-        : null;
-    const hybridOwner = hybridOwnerModule?.resolveHybridClientRouteOwner(navigateHref, __basePath);
-    if (
-      HAS_PAGES_ROUTER &&
-      hasAppNavigationRuntime &&
-      ["pages", "document"].includes(hybridOwner ?? "")
-    ) {
-      if (replace) {
+    // Next.js throws from the navigator inside the click handler, so the
+    // gate above runs before anything yields; what may wait on a module
+    // load runs after it, as a promise the caller can await.
+    const completeClickNavigation = async (): Promise<void> => {
+      // Hybrid ownership check: when the App Router runtime is installed and
+      // the target URL is owned by the Pages Router, soft-navigating with RSC
+      // would either (a) hit the App catch-all, or (b) bounce off
+      // `renderPagesFallback` returning null for RSC requests. Either way the
+      // user lands on the wrong route. Pages only renders HTML documents or
+      // `_next/data` JSON, so the only correct path is a document navigation.
+      //
+      // We compare ownership here, not in `navigateClientSide`, because the
+      // document navigation is committed synchronously by the browser — there
+      // is no RSC stream to suspend on, so the soft-navigation bookkeeping
+      // (`setPending`, `setLinkForCurrentNavigation`) would be a no-op at best
+      // and a stale `useLinkStatus` indicator at worst.
+      const hybridOwnerModule =
+        HAS_PAGES_ROUTER && hasAppNavigationRuntime
+          ? (loadedHybridClientRouteOwnerModule ?? (await loadHybridClientRouteOwnerModule()))
+          : null;
+      const hybridOwner = hybridOwnerModule?.resolveHybridClientRouteOwner(
+        navigateHref,
+        __basePath,
+      );
+      if (
+        HAS_PAGES_ROUTER &&
+        hasAppNavigationRuntime &&
+        ["pages", "document"].includes(hybridOwner ?? "")
+      ) {
+        if (replace) {
+          window.location.replace(absoluteFullHref);
+        } else {
+          window.location.assign(absoluteFullHref);
+        }
+        return;
+      }
+
+      // App Router: delegate to navigateClientSide which handles scroll save,
+      // hash-only changes, RSC fetch, and two-phase URL commit.
+      if (hasAppNavigationRuntime) {
+        const { navigateClientSide } = loadedNavigationModule ?? (await loadNavigationModule());
+        // Like Next.js in development with Cache Components, warn when a link
+        // that asks for more than the shell navigates to a route without
+        // Partial Prefetching: its prefetch is a legacy full one, with the
+        // route's dynamic data. It fires at navigation rather than prefetch
+        // time, so a page full of such links isn't one warning per link, and
+        // dev doesn't prefetch anyway (vercel/next.js#94672). A segment's
+        // `instant = false` opts the route out of the warning.
+        if (
+          process.env.NODE_ENV !== "production" &&
+          String(process.env.__NEXT_CACHE_COMPONENTS) === "true" &&
+          (prefetchMode === "full" || prefetchMode === "navigation") &&
+          readAppRoutePartialPrefetching(navigateHref) === false &&
+          !hasAppRouteInstantFalse(navigateHref)
+        ) {
+          console.error(
+            createLinkPrefetchPartialError(new URL(navigateHref, window.location.href).pathname),
+          );
+        }
+        const setter = setPendingRef.current;
+        // Register this link as the one driving the current navigation. This
+        // resets any previously-pending link (e.g. a different link clicked
+        // moments earlier) so only the last-clicked link shows a pending state.
+        if (setter) setLinkForCurrentNavigation(setter);
+        setPending(true);
+        React.startTransition(() => {
+          // Next.js adds the types inside the navigation's transition.
+          addNavigationTransitionTypes(clickTransitionTypes);
+          void navigateClientSide(
+            navigateHref,
+            replace ? "replace" : "push",
+            scroll,
+            false,
+            undefined,
+            clickTransitionTypes,
+            // Next.js reports the Link's prefetch prop as the transition's
+            // prefetch intent (client/app-dir/link.tsx).
+            prefetchProp === false ? "none" : prefetchProp === true ? "full" : "auto",
+          ).finally(() => {
+            setPending(false);
+            if (setter) clearLinkForCurrentNavigation(setter);
+          });
+        });
+        return;
+      } else if (HAS_PAGES_ROUTER) {
+        // Next.js only consumes onRouterTransitionStart in the App Router.
+        // Pages Router still executes instrumentation-client side effects
+        // during startup, but it does not invoke the named export on navigation.
+        // Pages Router: use the Router singleton
+        const Router = window.next?.appDir === true ? undefined : window.next?.router;
+        const pagesRouter = Router && "reload" in Router ? Router : undefined;
+        await navigatePagesRouterLinkWithFallback({
+          router: pagesRouter,
+          loadRouter: async () => (await import("next/router")).default,
+          navigation: {
+            href: pagesHrefForLink,
+            as: pagesAsForLink,
+            replace,
+            scroll,
+            shallow,
+            locale,
+            interpolateDynamicRoute: resolvedHref.startsWith("?"),
+          },
+          fallback: () => applyPagesNavigationFallback(absoluteFullHref, replace),
+        });
+      } else if (replace) {
         window.location.replace(absoluteFullHref);
       } else {
         window.location.assign(absoluteFullHref);
       }
-      return;
-    }
-
-    // App Router: delegate to navigateClientSide which handles scroll save,
-    // hash-only changes, RSC fetch, and two-phase URL commit.
-    if (hasAppNavigationRuntime) {
-      const { navigateClientSide } = loadedNavigationModule ?? (await loadNavigationModule());
-      const setter = setPendingRef.current;
-      // Register this link as the one driving the current navigation. This
-      // resets any previously-pending link (e.g. a different link clicked
-      // moments earlier) so only the last-clicked link shows a pending state.
-      if (setter) setLinkForCurrentNavigation(setter);
-      setPending(true);
-      React.startTransition(() => {
-        // Next.js adds the types inside the navigation's transition.
-        addNavigationTransitionTypes(clickTransitionTypes);
-        void navigateClientSide(
-          navigateHref,
-          replace ? "replace" : "push",
-          scroll,
-          false,
-          undefined,
-          clickTransitionTypes,
-        ).finally(() => {
-          setPending(false);
-          if (setter) clearLinkForCurrentNavigation(setter);
-        });
-      });
-      return;
-    } else if (HAS_PAGES_ROUTER) {
-      // Next.js only consumes onRouterTransitionStart in the App Router.
-      // Pages Router still executes instrumentation-client side effects
-      // during startup, but it does not invoke the named export on navigation.
-      // Pages Router: use the Router singleton
-      const Router = window.next?.appDir === true ? undefined : window.next?.router;
-      const pagesRouter = Router && "reload" in Router ? Router : undefined;
-      await navigatePagesRouterLinkWithFallback({
-        router: pagesRouter,
-        loadRouter: async () => (await import("next/router")).default,
-        navigation: {
-          href: pagesHrefForLink,
-          as: pagesAsForLink,
-          replace,
-          scroll,
-          shallow,
-          locale,
-          interpolateDynamicRoute: resolvedHref.startsWith("?"),
-        },
-        fallback: () => applyPagesNavigationFallback(absoluteFullHref, replace),
-      });
-    } else if (replace) {
-      window.location.replace(absoluteFullHref);
-    } else {
-      window.location.assign(absoluteFullHref);
-    }
+    };
+    return completeClickNavigation();
   };
 
   const linkStatusValue = React.useMemo(() => ({ pending }), [pending]);

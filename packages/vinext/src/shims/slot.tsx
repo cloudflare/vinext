@@ -22,6 +22,8 @@ import {
 } from "../server/bfcache-identity.js";
 import type { CacheEntryReuseProof } from "../server/cache-proof.js";
 import { RenderedPageEntryContext } from "./caught-not-found-boundaries.js";
+import { SegmentActivityContext } from "./internal/segment-activity-context.js";
+import { getSegmentReactKey } from "./internal/segment-react-key.js";
 import {
   getBfcacheIdMapContext,
   getBfcacheSegmentIdContext,
@@ -44,6 +46,15 @@ export { UNMATCHED_SLOT };
 export const ElementsContext = React.createContext<AppElements>(EMPTY_ELEMENTS);
 
 export const ChildrenContext = React.createContext<React.ReactNode>(null);
+
+/**
+ * During SSR, renders the stylesheets of the client references the files a
+ * Slot's element renders import, beside the element (see
+ * `renderElementStylesheets`). Unset in the browser.
+ */
+export const ElementStylesheetsContext = React.createContext<
+  ((elementId: string) => React.ReactNode) | null
+>(null);
 
 export const ParallelSlotsContext = React.createContext<Readonly<
   Record<string, React.ReactNode>
@@ -497,6 +508,7 @@ function BfcacheActivitySlotBoundary({
     id,
     latestActiveEntry,
   );
+  const isActive = React.useContext(SegmentActivityContext);
 
   return (
     <>
@@ -505,21 +517,40 @@ function BfcacheActivitySlotBoundary({
         // ids can exist under cacheComponents. Consumers should query by visible
         // scope when that distinction matters.
         <React.Activity
-          key={entry.stateKey}
+          key={getSegmentReactKey(entry.stateKey)}
           mode={entry.stateKey === activeStateKey ? "visible" : "hidden"}
         >
-          <BfcacheEntryProviders
-            entry={entry}
-            fallbackElements={elements}
-            fallbackSegmentId={id}
-            fallbackStateKeyMap={stateKeyMap}
-            retainedKeysReports={getRetainedKeysReports(entry.stateKey)}
-            SegmentContext={SegmentContext}
-          />
+          <SegmentActivityContext.Provider value={isActive && entry.stateKey === activeStateKey}>
+            <BfcacheEntryProviders
+              entry={entry}
+              fallbackElements={elements}
+              fallbackSegmentId={id}
+              fallbackStateKeyMap={stateKeyMap}
+              retainedKeysReports={getRetainedKeysReports(entry.stateKey)}
+              SegmentContext={SegmentContext}
+            />
+          </SegmentActivityContext.Provider>
         </React.Activity>
       ))}
     </>
   );
+}
+
+/**
+ * Keys a server-built boundary by its segment state key. The server tree
+ * passes the concrete key as a prop and leaves the React key to this client
+ * component, which keys structurally during SSR and resume and concretely in
+ * the browser (`getSegmentReactKey`). A key set in a server component travels
+ * in the Flight payload as is, so it can't differ between the two.
+ */
+export function SegmentKeyBoundary({
+  children,
+  segmentKey,
+}: {
+  children?: React.ReactNode;
+  segmentKey: string;
+}) {
+  return <React.Fragment key={getSegmentReactKey(segmentKey)}>{children}</React.Fragment>;
 }
 
 /**
@@ -543,11 +574,11 @@ export function BfcacheSegmentBoundary({
   const activeStateKey = resolveBfcacheSegmentStateKey(id, identityMap, bfcacheIdMap);
 
   if (!BfcacheSegmentIdContext || activeStateKey === undefined) {
-    return <React.Fragment key={stateKey}>{children}</React.Fragment>;
+    return <React.Fragment key={getSegmentReactKey(stateKey)}>{children}</React.Fragment>;
   }
   if (!isCacheComponentsEnabled()) {
     return (
-      <BfcacheSegmentIdContext.Provider key={activeStateKey} value={id}>
+      <BfcacheSegmentIdContext.Provider key={getSegmentReactKey(activeStateKey)} value={id}>
         {children}
       </BfcacheSegmentIdContext.Provider>
     );
@@ -678,7 +709,10 @@ function BfcacheSlotBoundary({ content, id }: { content: React.ReactNode; id: st
   // while dynamic layouts and slot branches remount.
   if (!isCacheComponentsEnabled()) {
     return (
-      <SegmentContext.Provider key={getNonCacheComponentsSegmentKey(id, activeStateKey)} value={id}>
+      <SegmentContext.Provider
+        key={getSegmentReactKey(getNonCacheComponentsSegmentKey(id, activeStateKey))}
+        value={id}
+      >
         {content}
       </SegmentContext.Provider>
     );
@@ -694,6 +728,47 @@ function BfcacheSlotBoundary({ content, id }: { content: React.ReactNode; id: st
       stateKeyMap={identityMap}
     />
   );
+}
+
+/** Names an elements record without keeping its element trees alive. */
+export type AppElementsRecordToken = object;
+
+const recordTokensByElements = new WeakMap<AppElements, AppElementsRecordToken>();
+
+/** The token naming `elements`, the same for every call with that record. */
+export function getElementsRecordToken(elements: AppElements): AppElementsRecordToken {
+  let token = recordTokensByElements.get(elements);
+  if (!token) {
+    token = {};
+    recordTokensByElements.set(elements, token);
+  }
+  return token;
+}
+
+// The ids each merged record kept from the previous one, each with the token
+// of the record that first rendered the kept element. A kept value is the only
+// proof the router retained an element: a server page's value can be a
+// primitive, which another page can return too.
+const retainedElementSourcesByElements = new WeakMap<
+  AppElements,
+  ReadonlyMap<string, AppElementsRecordToken>
+>();
+
+/**
+ * The token of the record that first rendered `id`'s element, when the merge
+ * that produced `elements` kept it from an earlier record. Null when
+ * `elements` rendered it.
+ */
+export function getRetainedElementSource(
+  elements: AppElements,
+  id: string,
+): AppElementsRecordToken | null {
+  return retainedElementSourcesByElements.get(elements)?.get(id) ?? null;
+}
+
+/** Whether the merge that produced `elements` kept `id`'s previous element. */
+export function isRetainedElement(elements: AppElements, id: string): boolean {
+  return getRetainedElementSource(elements, id) !== null;
 }
 
 export function mergeElements(
@@ -834,6 +909,20 @@ export function mergeElements(
     }
   }
 
+  // A restored history snapshot arrives as `next` with its retained elements
+  // already in it. They're still the elements that record retained, from the
+  // same source.
+  const retainedSources = new Map<string, AppElementsRecordToken>();
+  for (const id of preservedIdentityIds) {
+    retainedSources.set(id, getRetainedElementSource(prev, id) ?? getElementsRecordToken(prev));
+  }
+  for (const [id, source] of retainedElementSourcesByElements.get(next) ?? []) {
+    if (merged[id] !== undefined && merged[id] === next[id] && !retainedSources.has(id)) {
+      retainedSources.set(id, source);
+    }
+  }
+  if (retainedSources.size > 0) retainedElementSourcesByElements.set(merged, retainedSources);
+
   return merged;
 }
 
@@ -851,6 +940,7 @@ export function Slot({
 }) {
   const elements = React.useContext(ElementsContext);
   const recordPageEntry = React.useContext(RenderedPageEntryContext!);
+  const renderStylesheets = React.useContext(ElementStylesheetsContext);
 
   if (!Object.hasOwn(elements, id)) {
     // A head whose render placed its streamed tags in the head leaves no body
@@ -876,8 +966,10 @@ export function Slot({
   if (element === UNMATCHED_SLOT) {
     notFound();
   }
+  // An element that renders nothing still reaches its files' stylesheets.
+  const stylesheets = renderStylesheets?.(id);
   if (element === null) {
-    return null;
+    return stylesheets ?? null;
   }
   if (page === true) recordPageEntry?.(id, elements);
 
@@ -889,10 +981,19 @@ export function Slot({
     </RenderedSearchContext.Provider>
   );
 
-  return BfcacheIdMapContext && BfcacheSegmentIdContext ? (
-    <BfcacheSlotBoundary id={id} content={content} />
+  const rendered =
+    BfcacheIdMapContext && BfcacheSegmentIdContext ? (
+      <BfcacheSlotBoundary id={id} content={content} />
+    ) : (
+      content
+    );
+  return stylesheets ? (
+    <>
+      {stylesheets}
+      {rendered}
+    </>
   ) : (
-    content
+    rendered
   );
 }
 

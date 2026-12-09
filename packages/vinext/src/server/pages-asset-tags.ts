@@ -182,14 +182,19 @@ export function resolveClientModuleUrl(
   moduleId: string | null | undefined,
   basePath = "",
   assetPrefix = "",
-  _deploymentId?: string,
+  deploymentId?: string,
 ): string | undefined {
   const files = getManifestFilesForModule(resolveSsrManifest(manifest), moduleId);
   if (!files) return undefined;
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     if (!file || !file.endsWith(".js")) continue;
-    return assetServingUrlFromBaseAnchored(file, basePath, assetPrefix);
+    // Same `?dpl=` as the asset tags and chunk imports (#3437): the client
+    // `import()`s this URL, so it must match the URL the chunk was loaded under.
+    return appendDeploymentIdQuery(
+      assetServingUrlFromBaseAnchored(file, basePath, assetPrefix),
+      deploymentId,
+    );
   }
   return undefined;
 }
@@ -269,11 +274,12 @@ export function collectAssetTags(options: CollectAssetTagsOptions): string {
   const assetPrefix = options.assetPrefix ?? "";
   const href = (value: string): string => {
     const url = assetServingUrlFromBaseAnchored(value, basePath, assetPrefix);
-    // Native ESM resolves relative imports without inheriting the importing
-    // module's query string. Querying Pages JavaScript entries therefore gives
-    // the entry and its imports different module identities, which can execute
-    // the hydration bootstrap twice when a lazy page chunk imports shared code.
-    return value.endsWith(".js") ? url : appendDeploymentIdQuery(url, options.deploymentId);
+    // Native ESM keys modules by full URL and relative imports do not inherit
+    // the importer's query string. JavaScript is versioned here because the
+    // deployment-id chunk-imports plugin writes the same `?dpl=` into every
+    // import between client chunks (#3437), so an entry tag and a chunk import
+    // of the same file name one URL, as Next 16 does under Turbopack.
+    return appendDeploymentIdQuery(url, options.deploymentId);
   };
 
   // Load the set of lazy chunk filenames (only reachable via dynamic imports).

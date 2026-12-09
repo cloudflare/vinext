@@ -16,7 +16,13 @@ import {
 } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
-import { APP_FIXTURE_DIR, createIsolatedFixture, fetchRsc, testCacheDir } from "./helpers.js";
+import {
+  APP_FIXTURE_DIR,
+  createIsolatedFixture,
+  fetchRsc,
+  startFixtureServer,
+  testCacheDir,
+} from "./helpers.js";
 
 type BuiltAppHandler = (request: Request) => Promise<Response | string | null | undefined>;
 
@@ -31,6 +37,36 @@ type ClientManifestEntry = {
 
 function isBuiltAppHandler(value: unknown): value is BuiltAppHandler {
   return typeof value === "function";
+}
+
+// These tests call built handlers directly, as an embedding, so no server owns
+// the requests' background work (ISR writes, segment-data collection). Like a
+// host that owns the request's lifetime, the file hands the handlers a
+// waitUntil through Next.js's builtin request context and settles that work
+// before a test removes the build it loads modules from.
+const NEXT_REQUEST_CONTEXT_SYMBOL = Symbol.for("@next/request-context");
+const embedderBackgroundWork = new Set<Promise<unknown>>();
+const embedderRequestContext = {
+  waitUntil(promise: Promise<unknown>) {
+    embedderBackgroundWork.add(promise);
+  },
+};
+
+beforeAll(() => {
+  Reflect.set(globalThis, NEXT_REQUEST_CONTEXT_SYMBOL, { get: () => embedderRequestContext });
+});
+
+afterAll(() => {
+  Reflect.deleteProperty(globalThis, NEXT_REQUEST_CONTEXT_SYMBOL);
+});
+
+/** Settle the handlers' background work, including work it schedules in turn. */
+async function settleEmbedderBackgroundWork(): Promise<void> {
+  while (embedderBackgroundWork.size > 0) {
+    const pending = [...embedderBackgroundWork];
+    embedderBackgroundWork.clear();
+    await Promise.allSettled(pending);
+  }
 }
 
 /** List every file under `dir` (recursively) as sorted `/`-joined relative paths. */
@@ -72,6 +108,84 @@ function readAllJs(dir: string, skipDirs: readonly string[] = []): string {
   }
   return out;
 }
+
+// Ported from Next.js: test/production/app-dir/dangling-symlink-project-dir/
+// https://github.com/vercel/next.js/tree/canary/test/production/app-dir/dangling-symlink-project-dir
+describe("App Router convention discovery with dangling symlinks", () => {
+  it("discovers pages and a symlinked proxy in development and production", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-dangling-symlink-"));
+    const appDir = path.join(root, "src");
+    try {
+      fs.symlinkSync(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(root, "node_modules"),
+        "junction",
+      );
+      fs.mkdirSync(path.join(root, "src", "app"), { recursive: true });
+      fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
+      fs.writeFileSync(
+        path.join(root, "src", "app", "layout.tsx"),
+        "export default function Root({ children }) { return <html><body>{children}</body></html>; }",
+      );
+      fs.writeFileSync(
+        path.join(root, "src", "app", "page.tsx"),
+        "export default function Page() { return <p>symlink test page</p>; }",
+      );
+      fs.writeFileSync(
+        path.join(root, "src", "proxy-impl.ts"),
+        `import { NextResponse } from "next/server";
+export function proxy() {
+  const response = NextResponse.next();
+  response.headers.set("x-test-proxy", "symlinked");
+  return response;
+}`,
+      );
+      fs.symlinkSync("missing", path.join(root, "dangling-link"), "file");
+      fs.symlinkSync("missing.ts", path.join(root, "instrumentation.ts"), "file");
+      fs.symlinkSync("missing.ts", path.join(root, "src", "middleware.ts"), "file");
+      fs.symlinkSync("proxy-impl.ts", path.join(root, "src", "proxy.ts"), "file");
+
+      async function expectPage(baseUrl: string) {
+        const response = await fetch(baseUrl);
+        const html = await response.text();
+        expect(response.status, html).toBe(200);
+        expect(response.headers.get("x-test-proxy")).toBe("symlinked");
+        expect(html).toContain("symlink test page");
+      }
+
+      const dev = await startFixtureServer(root, { appDir });
+      try {
+        await expectPage(dev.baseUrl);
+      } finally {
+        await dev.server.close();
+      }
+
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [vinext({ appDir })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+      const { server } = await startProdServer({
+        host: "127.0.0.1",
+        port: 0,
+        outDir: path.join(root, "dist"),
+        silent: true,
+      });
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Missing TCP server address");
+        await expectPage(`http://127.0.0.1:${address.port}`);
+      } finally {
+        await server[Symbol.asyncDispose]();
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
 
 describe("App Router Production build", () => {
   let fixtureDir: string;
@@ -549,6 +663,72 @@ export default function Page() {
       );
       expect(group).toBeDefined();
       expect(fs.readFileSync(group!, "utf-8")).toContain("https://esm.sh/canvas-confetti@1.9.3");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  // Ported from test/e2e/app-dir/client-reference-side-effects: a "use client"
+  // module the page imports only for its side effects never renders, so, as
+  // with Turbopack, it never runs, even when a reference the same routes reach
+  // renders. Grouped with that reference, it ran whenever the group loaded.
+  it("keeps a side-effect-only client module out of the group of a rendered reference", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-group-side-effect-only-"));
+
+    try {
+      fs.symlinkSync(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(tmpDir, "node_modules"),
+        "junction",
+      );
+      fs.mkdirSync(path.join(tmpDir, "app"));
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "layout.tsx"),
+        `export default function Root({ children }: { children: React.ReactNode }) {
+  return <html><body>{children}</body></html>;
+}
+`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "side-effect-only.ts"),
+        `"use client";\nif (typeof window !== "undefined") (window as any).SIDE_EFFECT_ONLY_MARKER = true;\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "a.tsx"),
+        `"use client";\nexport function A() { return <p>A_MARKER</p>; }\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "b.tsx"),
+        `"use client";\nexport function B() { return <p>B_MARKER</p>; }\n`,
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "page.tsx"),
+        `import "./side-effect-only";
+import { A } from "./a";
+import { B } from "./b";
+export default function Page() {
+  return <main><A /><B /></main>;
+}
+`,
+      );
+
+      const builder = await createBuilder({
+        root: tmpDir,
+        configFile: false,
+        plugins: [vinext({ appDir: tmpDir })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const group = clientChunkFileByName(path.join(tmpDir, "dist", "client"), (name) =>
+        name.includes("client-reference-group"),
+      );
+      // The rendered references still share their group.
+      expect(group).toBeDefined();
+      const groupSource = fs.readFileSync(group!, "utf-8");
+      expect(groupSource).toContain("A_MARKER");
+      expect(groupSource).toContain("B_MARKER");
+      expect(groupSource).not.toContain("SIDE_EFFECT_ONLY_MARKER");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1069,7 +1249,7 @@ export default function Page() {
 
       expect(
         JSON.parse(fs.readFileSync(path.join(outDir, "server", "vinext-server.json"), "utf-8")),
-      ).toEqual({ prerenderSecret: sharedSecret, compress: true });
+      ).toEqual({ prerenderSecret: sharedSecret, compress: true, generateEtags: true });
       expect(
         fs.readFileSync(path.join(outDir, "server", "__vinext_build_values.js"), "utf-8"),
       ).toContain(sharedSecret);
@@ -1200,12 +1380,16 @@ export default function Page() {
       );
       fs.writeFileSync(
         path.join(tmpDir, "app", "log-build-id.tsx"),
+        // NextURL reached through the public API: next/server doesn't export
+        // the class itself at runtime.
         `"use client";
-import { NextURL } from "next/server";
+import { NextRequest } from "next/server";
 
 export function LogBuildId() {
   return (
-    <button onClick={() => console.log("client-next-url", new NextURL(location.href).buildId)}>
+    <button
+      onClick={() => console.log("client-next-url", new NextRequest(location.href).nextUrl.buildId)}
+    >
       log
     </button>
   );
@@ -1304,6 +1488,7 @@ export default function proxy(request: NextRequest) {
         logSpy.mockRestore();
       }
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1369,7 +1554,9 @@ export function GET(request) {
       const externals = JSON.parse(
         fs.readFileSync(path.join(tmpDir, "dist", "server", "vinext-externals.json"), "utf-8"),
       ) as string[];
-      expect(externals).toContain("typescript");
+      expect(externals).toEqual(
+        expect.arrayContaining(["typescript/unstable/sync", "typescript/unstable/fs"]),
+      );
 
       const built: { default?: unknown } = await import(
         `${pathToFileURL(path.join(tmpDir, "dist", "server", "index.js")).href}?t=${Date.now()}`
@@ -1388,6 +1575,7 @@ export function GET(request) {
         });
       }
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1421,11 +1609,109 @@ export function GET(request) {
         plugins: [vinext({ appDir: tmpDir })],
         logLevel: "silent",
       });
-      // `next build` (Turbopack) reports the missing export as a build issue.
-      await expect(builder.buildApp()).rejects.toThrow(
-        "./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
+      // `next build` (Turbopack) reports the missing export as a build issue,
+      // printed to stderr unindented. vinext prints it the same way and fails
+      // the build with a one-line error pointing at it, because Vite's CLI
+      // indents every line of an error a plugin throws
+      // (build/build-error-report.ts).
+      const printed: string[] = [];
+      const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+        printed.push(args.map(String).join(" "));
+      });
+      try {
+        await expect(builder.buildApp()).rejects.toThrow(
+          "Build failed with Error, reported above.",
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+      expect(printed.join("\n")).toContain(
+        "> Build error occurred\nError: ./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
       );
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 120000);
+
+  // Ported from Next.js:
+  // test/production/app-dir/use-cache-generate-static-params-server-action/use-cache-generate-static-params-server-action.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/production/app-dir/use-cache-generate-static-params-server-action/use-cache-generate-static-params-server-action.test.ts
+  // A Server Action returned from "use cache" must stay callable on the
+  // server, in generateStaticParams() during the prerender and in a render.
+  it('can call a server action returned from "use cache" during generateStaticParams', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-use-cache-gsp-action-"));
+
+    try {
+      fs.writeFileSync(path.join(tmpDir, "package.json"), `{"type":"module"}`);
+      fs.symlinkSync(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(tmpDir, "node_modules"),
+        "junction",
+      );
+      const pageDir = path.join(tmpDir, "app", "(group)", "static-params", "[slug]");
+      fs.mkdirSync(pageDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, "app", "layout.tsx"),
+        `export default function Root({ children }: { children: React.ReactNode }) {
+  return <html><body>{children}</body></html>;
+}
+`,
+      );
+      fs.writeFileSync(
+        path.join(pageDir, "actions.ts"),
+        `"use server";
+
+export async function getSlug() {
+  return "known";
+}
+`,
+      );
+      fs.writeFileSync(
+        path.join(pageDir, "page.tsx"),
+        `import { getSlug } from "./actions";
+
+async function getCachedAction() {
+  "use cache";
+  return getSlug;
+}
+
+export async function generateStaticParams() {
+  const action = await getCachedAction();
+  return [{ slug: await action() }];
+}
+
+export default async function Page({ params }: { params: Promise<{ slug: string }> }) {
+  const { slug } = await params;
+  return <p>{slug}</p>;
+}
+`,
+      );
+
+      const builder = await createBuilder({
+        root: tmpDir,
+        configFile: false,
+        plugins: [vinext({ appDir: tmpDir })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const result = await runPrerender({ root: tmpDir, concurrency: 1 });
+      expect(result?.routes).toContainEqual(
+        expect.objectContaining({ path: "/static-params/known", status: "rendered" }),
+      );
+
+      const built: { default?: unknown } = await import(
+        `${pathToFileURL(path.join(tmpDir, "dist", "server", "index.js")).href}?t=${Date.now()}`
+      );
+      expect(isBuiltAppHandler(built.default)).toBe(true);
+      if (!isBuiltAppHandler(built.default)) return;
+      const response = await built.default(new Request("http://localhost/static-params/known"));
+      expect(response).toBeInstanceOf(Response);
+      if (!(response instanceof Response)) return;
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("<p>known</p>");
+    } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1497,6 +1783,7 @@ export default async function OpenGraphImage() {
         /Metadata route returned 500/,
       );
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1612,6 +1899,7 @@ export default async function OpenGraphImage() {
       expect(response.status).toBe(200);
       expect(await response.text()).toContain("Top-level names");
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1691,7 +1979,7 @@ export default async function OpenGraphImage() {
       expect(rscModule.__hasPagesDir).toBe(true);
 
       // Verify the RSC handler can serve the App route under basePath
-      const appResponse = await rscModule.default(new Request("http://localhost/app/"));
+      const appResponse = await rscModule.default(new Request("http://localhost/app"));
       expect(appResponse.status).toBe(200);
       const appHtml = await appResponse.text();
       expect(appHtml).toContain("App Router");
@@ -1701,6 +1989,7 @@ export default async function OpenGraphImage() {
       const appScriptMatch = appHtml.match(/<script[^>]+type="module"[^>]+src="\/cdn\/[^"]+\.js"/);
       expect(appScriptMatch).toBeTruthy();
     } finally {
+      await settleEmbedderBackgroundWork();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 120000);
@@ -1754,7 +2043,8 @@ describe("use cache production argument isolation", () => {
     handler = built.default;
   }, 120000);
 
-  afterAll(() => {
+  afterAll(async () => {
+    await settleEmbedderBackgroundWork();
     if (root) fs.rmSync(root, { recursive: true, force: true });
   });
 

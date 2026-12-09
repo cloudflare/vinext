@@ -6,9 +6,24 @@ import {
   convertSegmentsToRouteParts,
   type AppRoute,
 } from "../routing/app-router.js";
-import { findSlotPageTreePosition } from "../routing/app-route-graph.js";
+import {
+  findSlotPageDirectorySegments,
+  findSlotPageTreePosition,
+  interceptLayoutSlotModuleList,
+  interceptLayoutSlotModulePaths,
+} from "../routing/app-route-graph.js";
+import { resolveShimRuntimeModule } from "./runtime-entry-module.js";
 import { createMetadataRouteEntriesSource } from "../server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../server/metadata-routes.js";
+import {
+  resolveAppRouteBuildRuntime,
+  type AppRouteRuntime,
+  type ReadMdxEsm,
+} from "../build/app-route-runtime.js";
+import {
+  isAppRouteRuntimeSharedModule,
+  withAppRouteRuntime,
+} from "../plugins/app-route-runtime.js";
 
 type AppRscManifestCode = {
   imports: string[];
@@ -52,6 +67,10 @@ type AppRscManifestCode = {
 type BuildAppRscManifestCodeOptions = {
   deferEagerImports?: boolean;
   routes: AppRoute[];
+  /** Precomputed effective runtimes aligned with `routes`. */
+  routeRuntimes?: readonly AppRouteRuntime[];
+  /** Reads the ESM of `.mdx` segments when `routeRuntimes` isn't given. */
+  readMdxEsm?: ReadMdxEsm | null;
   metadataRoutes?: MetadataFileRoute[];
   globalErrorPath?: string | null;
   /**
@@ -64,7 +83,37 @@ type BuildAppRscManifestCodeOptions = {
   globalNotFoundPath?: string | null;
   /** Optional `app/not-found.tsx` path, which renders without `app/layout`. */
   appNotFoundPath?: string | null;
+  /**
+   * Optional `app/layout.tsx` path. A route reveals it otherwise; an app with
+   * no App page has none, but its route miss still renders in that layout.
+   */
+  appLayoutPath?: string | null;
+  /** From experimental.explicitParallelRouteChildren; defaults to `true`, as in Next.js 16.4. */
+  explicitParallelRouteChildren?: boolean;
 };
+
+/**
+ * A slot sub-route whose `children` nothing matches renders Next.js's
+ * built-in parallel route default, which calls notFound(), when that layout
+ * has a `children` slot: always without
+ * `experimental.explicitParallelRouteChildren`, and with it only when ordinary
+ * route content declares `children`. Otherwise the layout has no `children`
+ * slot at all, which the route marks as `omitted`.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+ */
+function withParallelRouteDefaultChildren(
+  route: AppRoute,
+  explicitParallelRouteChildren: boolean,
+): AppRoute {
+  const childrenSlot = route.childrenSlot;
+  if (route.pagePath || !childrenSlot?.synthetic || childrenSlot.state !== "unmatched") {
+    return route;
+  }
+  if (explicitParallelRouteChildren && !childrenSlot.declared) {
+    return { ...route, childrenSlot: { ...childrenSlot, omitted: true } };
+  }
+  return { ...route, pagePath: resolveShimRuntimeModule("parallel-route-default") };
+}
 
 function findRootBoundaryRoute(routes: readonly AppRoute[]): AppRoute | undefined {
   return (
@@ -79,6 +128,20 @@ function hasAppDirectoryLayout(route: AppRoute): boolean {
 }
 
 /**
+ * `app/layout` when no route reveals it, as in an app with no App page. A
+ * route miss there still renders `app/not-found` in it, as Next.js's
+ * /_not-found page holds the app directory's layout whether or not any page
+ * shares it.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+ */
+function unrevealedAppLayoutPath(
+  routes: readonly AppRoute[],
+  appLayoutPath: string | null | undefined,
+): string | null {
+  return routes.some(hasAppDirectoryLayout) ? null : (appLayoutPath ?? null);
+}
+
+/**
  * `app/not-found` in an app without `app/layout`. Next.js' /_not-found page
  * renders it in a default layout there, rather than any route group's root
  * layout.
@@ -87,8 +150,10 @@ function hasAppDirectoryLayout(route: AppRoute): boolean {
 export function appDirectoryNotFoundPath(
   routes: readonly AppRoute[],
   appNotFoundPath: string | null | undefined,
+  appLayoutPath?: string | null,
 ): string | null {
-  return routes.some(hasAppDirectoryLayout) ? null : (appNotFoundPath ?? null);
+  if (routes.some(hasAppDirectoryLayout) || appLayoutPath) return null;
+  return appNotFoundPath ?? null;
 }
 
 // With app/layout, Next.js' /_not-found page holds only the app directory's
@@ -139,9 +204,40 @@ export function rootBoundaryFiles(routes: readonly AppRoute[]): string[] {
 export function rootBoundaryRouteFiles(
   routes: readonly AppRoute[],
   appNotFoundPath: string | null | undefined,
+  appLayoutPath?: string | null,
 ): string[] {
-  if (!routes.some(hasAppDirectoryLayout)) return appNotFoundPath ? [appNotFoundPath] : [];
+  if (!routes.some(hasAppDirectoryLayout)) {
+    const layoutPath = unrevealedAppLayoutPath(routes, appLayoutPath);
+    return [...(layoutPath ? [layoutPath] : []), ...(appNotFoundPath ? [appNotFoundPath] : [])];
+  }
   return [...rootRouteLayoutPaths(findRootBoundaryRoute(routes)), ...rootBoundaryFiles(routes)];
+}
+
+/**
+ * With `app/layout`, the files a route miss renders at any URL: the app
+ * directory's layout and its not-found. Next.js's /_not-found entry holds
+ * them, so their server actions run wherever a route miss renders; no route
+ * pattern names an unmatched URL. Without `app/layout`, see
+ * {@link appDirectoryNotFoundPath}.
+ * https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/build/webpack/loaders/next-app-loader/index.ts
+ */
+export function appLayoutRouteMissFiles(
+  routes: readonly AppRoute[],
+  unrevealed?: { appLayoutPath?: string | null; appNotFoundPath?: string | null },
+): string[] {
+  if (!routes.some(hasAppDirectoryLayout)) {
+    const layoutPath = unrevealedAppLayoutPath(routes, unrevealed?.appLayoutPath);
+    if (!layoutPath) return [];
+    const notFoundPath = unrevealed?.appNotFoundPath;
+    return [layoutPath, ...(notFoundPath ? [notFoundPath] : [])];
+  }
+  const rootRoute = findRootBoundaryRoute(routes);
+  const notFoundPath = rootRouteBoundaryPath(
+    rootRoute,
+    rootRoute?.notFoundPaths,
+    rootRoute?.notFoundPath,
+  );
+  return [...rootRouteLayoutPaths(rootRoute), ...(notFoundPath ? [notFoundPath] : [])];
 }
 
 type ImportAllocator = {
@@ -151,8 +247,11 @@ type ImportAllocator = {
    * that should be code-split out of the RSC entry's top-level evaluation
    * (page modules of static routes, and all route-handler modules). Returns the
    * loader variable name. Deduplicated independently of eager imports.
+   *
+   * With `runtime: "edge"`, the loader imports the Edge route's own copy of
+   * the module (see plugins/app-route-runtime.ts).
    */
-  getLazyLoaderVar(filePath: string): string;
+  getLazyLoaderVar(filePath: string, runtime?: AppRouteRuntime): string;
   importMap: ReadonlyMap<string, string>;
   imports: string[];
   importInitializers: string[];
@@ -185,12 +284,19 @@ function createImportAllocator(deferEagerImports: boolean): ImportAllocator {
       importMap.set(filePath, varName);
       return varName;
     },
-    getLazyLoaderVar(filePath) {
-      const existing = lazyMap.get(filePath);
+    getLazyLoaderVar(filePath, runtime) {
+      // Framework modules (such as the parallel-route-default shim) keep one
+      // identity in every runtime, as the runtime plugin keeps them canonical.
+      const qualifiedRuntime =
+        runtime === "edge" && !isAppRouteRuntimeSharedModule(filePath) ? runtime : undefined;
+      const key = qualifiedRuntime ? `${qualifiedRuntime}:${filePath}` : filePath;
+      const existing = lazyMap.get(key);
       if (existing) return existing;
 
       const varName = `load_${lazyIdx++}`;
-      const absPath = toSlash(filePath);
+      const absPath = qualifiedRuntime
+        ? withAppRouteRuntime(toSlash(filePath), qualifiedRuntime)
+        : toSlash(filePath);
       // `filePath` is a trusted filesystem-scan result (route.pagePath /
       // route.routePath), the same input and trust model as the eager
       // `import * as ${var} from ${JSON.stringify(absPath)}` in getImportVar
@@ -198,7 +304,7 @@ function createImportAllocator(deferEagerImports: boolean): ImportAllocator {
       // but this is a build-time codegen template with a JSON-encoded absolute
       // path, not runtime-attacker-controlled input — a false positive.
       imports.push(`const ${varName} = () => import(${JSON.stringify(absPath)});`);
-      lazyMap.set(filePath, varName);
+      lazyMap.set(key, varName);
       return varName;
     },
   };
@@ -265,6 +371,11 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
       for (const layoutPath of slot.configLayoutPaths ?? []) {
         imports.getLazyLoaderVar(layoutPath);
       }
+      for (const modulePath of interceptLayoutSlotModulePaths({
+        layoutSlots: slot.configLayoutSlots,
+      })) {
+        imports.getLazyLoaderVar(modulePath);
+      }
       if (slot.loadingPath) imports.getLazyLoaderVar(slot.loadingPath);
       for (const loadingPath of slot.loadingPaths ?? []) {
         imports.getLazyLoaderVar(loadingPath);
@@ -299,6 +410,9 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
         for (const loadingPath of ir.loadingPaths ?? []) {
           imports.getLazyLoaderVar(loadingPath);
         }
+        for (const modulePath of interceptLayoutSlotModulePaths(ir)) {
+          imports.getLazyLoaderVar(modulePath);
+        }
       }
     }
     for (const ir of route.siblingIntercepts ?? []) {
@@ -325,6 +439,9 @@ function registerRouteModules(routes: AppRoute[], imports: ImportAllocator): voi
       for (const loadingPath of ir.loadingPaths ?? []) {
         imports.getLazyLoaderVar(loadingPath);
       }
+      for (const modulePath of interceptLayoutSlotModulePaths(ir)) {
+        imports.getLazyLoaderVar(modulePath);
+      }
     }
   }
 }
@@ -340,8 +457,77 @@ function lazyLoaderArray(
   return `[${filePaths.map((filePath) => (filePath ? imports.getLazyLoaderVar(filePath) : "null")).join(", ")}]`;
 }
 
-function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string[] {
-  return routes.map((route) => {
+/**
+ * The slots an intercepting route's layouts render beside its page: which
+ * prop of each layout the page goes in, and for every other slot its layout
+ * and its segments' count, with their modules flattened as
+ * interceptLayoutSlotModuleList orders them (see InterceptLayoutSlot).
+ */
+function interceptLayoutSlotFields(
+  ir: Pick<AppRoute["siblingIntercepts"][number], "layoutPageSlots" | "layoutSlots">,
+  imports: ImportAllocator,
+): string {
+  return layoutSlotFields("interceptLayout", "InterceptLayout", ir, imports);
+}
+
+/**
+ * The slots the layouts of a parallel slot's active branch hold, emitted as
+ * interceptLayoutSlotFields emits an intercepting route's (see
+ * resolveSlotConfigLayouts).
+ */
+function configLayoutSlotFields(
+  slot: Pick<AppRoute["parallelSlots"][number], "configLayoutPageSlots" | "configLayoutSlots">,
+  imports: ImportAllocator,
+): string {
+  return layoutSlotFields(
+    "configLayout",
+    "ConfigLayout",
+    { layoutPageSlots: slot.configLayoutPageSlots, layoutSlots: slot.configLayoutSlots },
+    imports,
+  );
+}
+
+function layoutSlotFields(
+  prefix: string,
+  loaderPrefix: string,
+  ir: Pick<AppRoute["siblingIntercepts"][number], "layoutPageSlots" | "layoutSlots">,
+  imports: ImportAllocator,
+): string {
+  const slots = ir.layoutSlots ?? [];
+  const modulePaths = interceptLayoutSlotModuleList(ir);
+  return [
+    `${prefix}PageSlots: ${JSON.stringify(ir.layoutPageSlots ?? [])}`,
+    `${prefix}Slots: ${JSON.stringify(
+      slots.map((slot) => ({
+        isDefault: slot.isDefault,
+        layoutIndex: slot.layoutIndex,
+        name: slot.name,
+        segmentCount: slot.segments.length,
+      })),
+    )}`,
+    `${prefix}SlotModules: ${moduleArray(modulePaths.length)}`,
+    `__load${loaderPrefix}SlotModules: ${lazyLoaderArray(modulePaths, imports)}`,
+  ].join(", ");
+}
+
+function buildRouteEntries(
+  routes: AppRoute[],
+  allImports: ImportAllocator,
+  routeRuntimes: readonly AppRouteRuntime[],
+): string[] {
+  return routes.map((route, routeIdx) => {
+    // An Edge route loads its own runtime-qualified module graph, so its
+    // layouts, page and boundaries (and everything they import) observe
+    // `process.env.NEXT_RUNTIME === "edge"`, as in Next.js's separate Edge
+    // bundle (cloudflare/vinext#2935). Node.js routes keep the canonical graph.
+    const routeRuntime = routeRuntimes[routeIdx] ?? resolveAppRouteBuildRuntime(route);
+    const imports: ImportAllocator =
+      routeRuntime === "edge"
+        ? {
+            ...allImports,
+            getLazyLoaderVar: (filePath) => allImports.getLazyLoaderVar(filePath, "edge"),
+          }
+        : allImports;
     // Pre-compute static-sibling segment names for the matched route's
     // dynamic URL levels. The client router uses this to decide if a cached
     // dynamic-route prefetch can be reused when navigating to a static
@@ -350,8 +536,9 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
     const staticSiblings = route.isDynamic ? computeAppRouteStaticSiblings(routes, route) : [];
     // Root layouts also have eager namespace imports for route-miss boundary
     // rendering. Keep them in this positional loader array too so matched-route
-    // hydration has one uniform path; their dynamic import resolves from the
-    // module cache after the eager import rather than evaluating them twice.
+    // hydration has one uniform path; for a Node.js route their dynamic import
+    // resolves from the module cache after the eager import rather than
+    // evaluating them twice. An Edge route evaluates its own copy.
     const layoutLoaders = lazyLoaderArray(route.layouts, imports);
     const templateLoaders = lazyLoaderArray(route.templates, imports);
     const loadingPaths = route.loadingPaths ?? [];
@@ -373,6 +560,7 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
       interceptLayouts: ${moduleArray(ir.layoutPaths.length)},
       __loadInterceptLayouts: ${lazyLoaderArray(ir.layoutPaths, imports)},
       interceptLayoutSegments: ${JSON.stringify(ir.layoutSegments ?? [])},
+      ${interceptLayoutSlotFields(ir, imports)},
       interceptBranchSegments: ${JSON.stringify(ir.branchSegments ?? [])},
       interceptLoadings: ${moduleArray(ir.loadingPaths?.length ?? 0)},
       __loadInterceptLoadings: ${lazyLoaderArray(ir.loadingPaths ?? [], imports)},
@@ -408,6 +596,8 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
           interceptLayouts: ${moduleArray(ir.layoutPaths.length)},
           __loadInterceptLayouts: ${lazyLoaderArray(ir.layoutPaths, imports)},
           interceptLayoutSegments: ${JSON.stringify(ir.layoutSegments ?? [])},
+          ${interceptLayoutSlotFields(ir, imports)},
+          interceptBranchChildren: ${JSON.stringify(ir.branchChildren ?? [])},
           interceptBranchSegments: ${JSON.stringify(ir.branchSegments ?? [])},
           interceptLoadings: ${moduleArray(ir.loadingPaths?.length ?? 0)},
           __loadInterceptLoadings: ${lazyLoaderArray(ir.loadingPaths ?? [], imports)},
@@ -448,7 +638,9 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
         configLayouts: ${moduleArray(slot.configLayoutPaths?.length ?? 0)},
         __loadConfigLayouts: ${lazyLoaderArray(slot.configLayoutPaths ?? [], imports)},
         configLayoutTreePositions: ${JSON.stringify(slot.configLayoutTreePositions ?? [])},
+        ${configLayoutSlotFields(slot, imports)},
         pageTreePosition: ${findSlotPageTreePosition(slot) ?? "null"},
+        pageDirectorySegments: ${JSON.stringify(findSlotPageDirectorySegments(slot))},
         loading: null,
         __loadLoading: ${slot.loadingPath ? imports.getLazyLoaderVar(slot.loadingPath) : "null"},
         loadings: ${moduleArray(slot.loadingPaths?.length ?? 0)},
@@ -691,11 +883,20 @@ export function buildAppRscManifestCode(
 ): AppRscManifestCode {
   const imports = createImportAllocator(options.deferEagerImports === true);
   const metadataRoutes = options.metadataRoutes ?? [];
+  const explicitParallelRouteChildren = options.explicitParallelRouteChildren !== false;
+  const routes = options.routes.map((route) =>
+    withParallelRouteDefaultChildren(route, explicitParallelRouteChildren),
+  );
 
-  registerRouteModules(options.routes, imports);
-  const routeEntries = buildRouteEntries(options.routes, imports);
+  registerRouteModules(routes, imports);
+  const routeEntries = buildRouteEntries(
+    routes,
+    imports,
+    options.routeRuntimes ??
+      routes.map((route) => resolveAppRouteBuildRuntime(route, options.readMdxEsm)),
+  );
 
-  const rootRoute = findRootBoundaryRoute(options.routes);
+  const rootRoute = findRootBoundaryRoute(routes);
   const rootNotFoundPath = rootRouteBoundaryPath(
     rootRoute,
     rootRoute?.notFoundPaths,
@@ -711,16 +912,24 @@ export function buildAppRscManifestCode(
     rootRoute?.unauthorizedPaths,
     rootRoute?.unauthorizedPath,
   );
-  const rootNotFoundVar = rootNotFoundPath ? imports.getImportVar(rootNotFoundPath) : null;
+  // No route reveals app/layout, so app/not-found is its root not-found.
+  const appLayoutPath = unrevealedAppLayoutPath(routes, options.appLayoutPath);
+  const rootNotFoundFile =
+    rootNotFoundPath ?? (appLayoutPath ? (options.appNotFoundPath ?? null) : null);
+  const rootNotFoundVar = rootNotFoundFile ? imports.getImportVar(rootNotFoundFile) : null;
   const rootForbiddenVar = rootForbiddenPath ? imports.getImportVar(rootForbiddenPath) : null;
   const rootUnauthorizedVar = rootUnauthorizedPath
     ? imports.getImportVar(rootUnauthorizedPath)
     : null;
-  const rootLayoutVars = rootRouteLayoutPaths(rootRoute).map((layoutPath) =>
-    imports.getImportVar(layoutPath),
+  const rootLayoutVars = (appLayoutPath ? [appLayoutPath] : rootRouteLayoutPaths(rootRoute)).map(
+    (layoutPath) => imports.getImportVar(layoutPath),
   );
-  const hasAppRootLayout = options.routes.some(hasAppDirectoryLayout);
-  const appNotFoundPath = appDirectoryNotFoundPath(options.routes, options.appNotFoundPath);
+  const hasAppRootLayout = routes.some(hasAppDirectoryLayout) || appLayoutPath !== null;
+  const appNotFoundPath = appDirectoryNotFoundPath(
+    routes,
+    options.appNotFoundPath,
+    options.appLayoutPath,
+  );
   const appNotFoundVar = appNotFoundPath ? imports.getImportVar(appNotFoundPath) : null;
   const globalErrorVar = options.globalErrorPath
     ? imports.getImportVar(options.globalErrorPath)
@@ -737,18 +946,14 @@ export function buildAppRscManifestCode(
     imports.getImportVar(route.filePath);
   }
 
-  const namesByPattern = buildRootParamNamesByPattern(options.routes);
+  const namesByPattern = buildRootParamNamesByPattern(routes);
 
   return {
     imports: imports.imports,
     importInitializers: imports.importInitializers,
     routeEntries,
     metaRouteEntries: createMetadataRouteEntriesSource(metadataRoutes, imports.importMap),
-    generateStaticParamsEntries: buildGenerateStaticParamsEntries(
-      options.routes,
-      imports,
-      namesByPattern,
-    ),
+    generateStaticParamsEntries: buildGenerateStaticParamsEntries(routes, imports, namesByPattern),
     rootParamNameEntries: buildRootParamNameEntries(namesByPattern),
     rootNotFoundVar,
     rootForbiddenVar,

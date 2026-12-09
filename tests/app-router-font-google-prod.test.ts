@@ -3,6 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { beforeAll, afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { closeProdServer } from "./helpers.js";
 
 describe("App Router Production server self-hosted next/font/google headers", () => {
   // Regression for a bug where vinext's `next/font/google` self-hosting
@@ -171,22 +172,38 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     fontBaseUrl = `http://localhost:${port}`;
   }, 60000);
 
-  afterAll(() => {
-    fontServer?.close();
+  afterAll(async () => {
+    await closeProdServer(fontServer);
     fs.rmSync(fontOutDir, { recursive: true, force: true });
     fs.rmSync(fontCacheDir, { recursive: true, force: true });
     fs.rmSync(nodeModulesLink, { recursive: true, force: true });
   });
+
+  // Every @font-face rule the page loads: the stylesheets the head links to
+  // (Google fonts and extracted local fonts) plus the inline
+  // `<style data-vinext-fonts>` block.
+  async function loadFontCss(html: string): Promise<string> {
+    const parts = [...html.matchAll(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/g)].map(
+      (m) => m[1],
+    );
+    for (const [, href] of html.matchAll(
+      /<link rel="stylesheet"[^>]*href="(\/_next\/static\/[^"]+\.css[^"]*)"/g,
+    )) {
+      parts.push(await (await fetch(`${fontBaseUrl}${href}`)).text());
+    }
+    return parts.join("\n");
+  }
 
   it("emits served URLs in the HTTP Link response header (not filesystem paths)", async () => {
     const res = await fetch(`${fontBaseUrl}/`);
     expect(res.status).toBe(200);
     const link = res.headers.get("link");
     expect(link).toBeTruthy();
-    // Every preload in the Link header must reference the served URL
-    // namespace created by the fix. Before the fix, the header value was
+    // Every preload in the Link header must reference a served URL: the
+    // font files the server components' font CSS modules emit. Before the
+    // fix, the header value was
     // `</home/user/project/.vinext/fonts/geist-<hash>/geist-<hash>.woff2>`.
-    expect(link).toContain("/_next/static/_vinext_fonts/");
+    expect(link).toContain("/_next/static/media/geist-");
     expect(link).toMatch(/rel=preload/);
     expect(link).toMatch(/as=font/);
     expect(link).toMatch(/type=font\/woff2/);
@@ -201,9 +218,13 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     const res = await fetch(`${fontBaseUrl}/`);
     const html = await res.text();
     expect(html).toMatch(
-      /<link rel="preload"[^>]*href="\/_next\/static\/_vinext_fonts\/[^"]+\.woff2"[^>]*as="font"/,
+      /<link rel="preload"[^>]*href="\/_next\/static\/media\/geist-[^"]+\.woff2"[^>]*as="font"/,
     );
-    expect(html).not.toContain("?dpl=dpl-font-prod-test");
+    // Font files are immutable and stay query-free; only the stylesheet
+    // link carries the deployment id, like every other `_next/static` CSS.
+    for (const [preload] of html.matchAll(/<link rel="preload"[^>]*as="font"[^>]*>/g)) {
+      expect(preload).not.toContain("?dpl=dpl-font-prod-test");
+    }
     expect(html).not.toContain(FONT_FIXTURE_DIR);
     expect(html).not.toContain(".vinext/fonts");
   });
@@ -217,16 +238,19 @@ describe("App Router Production server self-hosted next/font/google headers", ()
       ...html.matchAll(/<link rel="preload"[^>]*href="([^"]+)"[^>]*as="font"/g),
     ].map((m) => m[1]);
     expect(preloadHrefs.length).toBeGreaterThan(0);
-    const googleFontHref = preloadHrefs.find((href) => href.includes("/_vinext_fonts/"));
-    const localFontHref = preloadHrefs.find((href) => !href.includes("/_vinext_fonts/"));
+    const isGoogleFont = (href: string) => href.includes("/geist-");
+    const googleFontHref = preloadHrefs.find(isGoogleFont);
+    const localFontHref = preloadHrefs.find((href) => !isGoogleFont(href) && href.endsWith(".ttf"));
     expect(googleFontHref).toBeDefined();
     expect(localFontHref).toBeDefined();
-    const styleMatch = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/);
-    expect(styleMatch).not.toBeNull();
-    const localFontFace = styleMatch![1]
+    const fontCss = await loadFontCss(html);
+    const localFontFace = fontCss
       .match(/@font-face\s*\{[^}]*\}/g)
       ?.find((fontFace) => fontFace.includes(localFontHref!));
     expect(localFontFace).toBeDefined();
+    // Byte-identical to the preload, deployment query included, so the
+    // browser reuses the preloaded file.
+    expect(localFontFace).toContain(`url(${localFontHref})`);
     expect(localFontFace).not.toContain("font-weight:");
     // The fixture mirrors #2793's 400/600/700 reproduction. Its omitted
     // local-font weight also matches the equivalent Next.js fixture:
@@ -237,11 +261,11 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     }
     for (const href of preloadHrefs) {
       expect(href).not.toContain("?");
-      expect(styleMatch![1]).toContain(href);
+      expect(fontCss).toContain(href);
       const fontRes = await fetch(`${fontBaseUrl}${href}`);
       expect(fontRes.status, href).toBe(200);
       expect(fontRes.headers.get("content-type")).toBe(
-        href === localFontHref
+        href.endsWith(".ttf")
           ? "font/ttf"
           : href.endsWith(".otf")
             ? "font/otf"
@@ -253,13 +277,34 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     }
     const linkHrefs = [...link!.matchAll(/<([^>]+)>; rel=preload; as=font/g)].map((m) => m[1]);
     expect(linkHrefs.length).toBeGreaterThan(0);
-    expect(linkHrefs.some((href) => href.includes("/_vinext_fonts/"))).toBe(true);
-    expect(linkHrefs.some((href) => !href.includes("/_vinext_fonts/"))).toBe(true);
+    expect(linkHrefs.some(isGoogleFont)).toBe(true);
+    expect(linkHrefs.some((href) => !isGoogleFont(href))).toBe(true);
     for (const href of linkHrefs) {
       expect(href).not.toContain("?");
-      expect(styleMatch![1]).toContain(href);
+      expect(fontCss).toContain(href);
       expect(preloadHrefs).toContain(href);
     }
+  });
+
+  it("serves next/font/local @font-face rules from a stylesheet, not inline", async () => {
+    // Next.js generates next/font/local's @font-face rules at build time and
+    // ships them in the build's CSS, including for a font declared in its own
+    // module (app/fonts.ts here):
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/next-font/with-font-declarations-file.test.ts
+    const html = await (await fetch(`${fontBaseUrl}/`)).text();
+    const inline = [...html.matchAll(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/g)]
+      .map((m) => m[1])
+      .join("\n");
+    for (const fontFace of inline.match(/@font-face\s*\{[^}]*\}/g) ?? []) {
+      expect(fontFace).not.toMatch(/localSans|declaredFont/);
+    }
+    // Its class and variable rules ship in the module's font CSS too (#4975).
+    expect(inline).not.toContain("--font-declared");
+    const fontCss = await loadFontCss(html);
+    expect(fontCss).toMatch(/--font-declared:\s*["']?declaredFont["']?,\s*sans-serif/);
+    expect(fontCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*'?localSans'?[;}]/);
+    expect(fontCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*'?declaredFont'?[;}]/);
+    expect(fontCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*'?localSans Fallback'?[;}]/);
   });
 
   it("does not preload a local font declared with preload: false", async () => {
@@ -274,17 +319,31 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     const html = await res.text();
     expect(html).toContain("Local font without preload");
 
-    const styleContent = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/)![1];
-    const noPreloadHref = styleContent.match(
-      /url\('(\/_next\/static\/media\/local\.[^']+\.woff2)'\)/,
-    )?.[1];
+    const fontCss = await loadFontCss(html);
+    const fileOf = (family: string) =>
+      fontCss
+        .match(/@font-face\s*\{[^}]*\}/g)
+        ?.find((fontFace) => new RegExp(`font-family:\\s*'?${family}'?[;}]`).test(fontFace))
+        ?.match(/url\(['"]?(\/_next\/static\/media\/local\.[^'")]+\.woff2)['"]?\)/)?.[1];
+    const noPreloadHref = fileOf("noPreload");
     expect(noPreloadHref).toBeDefined();
+    // The root layout's `declaredFont` (app/fonts.ts) loads the same bytes and
+    // is preloaded. As next-font-loader names a preloaded font's file
+    // `[hash].p.[ext]`, it gets its own file, so its preload doesn't cover
+    // this font's.
+    const declaredHref = fileOf("declaredFont");
+    expect(declaredHref).toBeDefined();
+    expect(declaredHref).not.toBe(noPreloadHref);
+    expect(declaredHref).toMatch(/\.p\.woff2$/);
+    expect(noPreloadHref).not.toMatch(/\.p\.woff2$/);
+    expect((await fetch(`${fontBaseUrl}${noPreloadHref}`)).status).toBe(200);
 
     const preloadHrefs = [
       ...html.matchAll(/<link rel="preload"[^>]*href="([^"]+)"[^>]*as="font"/g),
     ].map((m) => m[1]);
     // The other fonts on the page are still preloaded.
     expect(preloadHrefs.length).toBeGreaterThan(0);
+    expect(preloadHrefs).toContain(declaredHref);
     expect(preloadHrefs).not.toContain(noPreloadHref);
     expect(link).toMatch(/rel=preload; as=font/);
     expect(link).not.toContain(noPreloadHref!);
@@ -298,7 +357,7 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     const res = await fetch(`${fontBaseUrl}/`);
     const html = await res.text();
     const preload = html.match(
-      /<link rel="preload"[^>]*href="(\/_next\/static\/_vinext_fonts\/geist-mono-[^"]+)"[^>]*>/,
+      /<link rel="preload"[^>]*href="(\/_next\/static\/media\/geist-mono-[^"]+)"[^>]*>/,
     );
     expect(preload).not.toBeNull();
     const href = preload![1];
@@ -306,10 +365,12 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     expect(preload![0]).toContain('type="font/woff2"');
     expect(res.headers.get("link")).toContain(`<${href}>; rel=preload; as=font; type=font/woff2`);
 
-    const styleContent = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/)![1];
-    expect(styleContent).toContain(`url(${href}) format('woff2')`);
-    expect(styleContent).not.toContain("/l/font?");
-    expect(styleContent).not.toContain("fonts.gstatic.com");
+    const fontCss = await loadFontCss(html);
+    expect(fontCss).toMatch(
+      new RegExp(`url\\(${href.replaceAll(".", "\\.")}\\)\\s*format\\(["']woff2["']\\)`),
+    );
+    expect(fontCss).not.toContain("/l/font?");
+    expect(fontCss).not.toContain("fonts.gstatic.com");
 
     const fontRes = await fetch(`${fontBaseUrl}${href}`);
     expect(fontRes.status).toBe(200);
@@ -329,7 +390,7 @@ describe("App Router Production server self-hosted next/font/google headers", ()
       expect(fontDownloads).toContain(`https://fonts.gstatic.com/l/font?kit=geist-${ext}&v=1`);
       const preload = html.match(
         new RegExp(
-          `<link rel="preload"[^>]*href="(/_next/static/_vinext_fonts/geist-[^"]+\\.${ext})"[^>]*>`,
+          `<link rel="preload"[^>]*href="(/_next/static/media/geist-[^"]+\\.${ext})"[^>]*>`,
         ),
       );
       expect(preload, ext).not.toBeNull();
@@ -338,35 +399,41 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     }
   });
 
-  it("emits served URLs in the injected <style data-vinext-fonts> block", async () => {
-    // The injected @font-face CSS is the upstream source of truth the body
-    // `<link>` tags and HTTP `Link:` header are both derived from — a
-    // regression here would reproduce the bug across all three emission
-    // paths at once.
+  it("emits served URLs in the linked font stylesheet", async () => {
+    // The @font-face CSS is the upstream source of truth the body `<link>`
+    // tags and HTTP `Link:` header are both derived from — a regression here
+    // would reproduce the bug across all three emission paths at once.
     const res = await fetch(`${fontBaseUrl}/`);
     const html = await res.text();
-    const styleMatch = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/);
-    expect(styleMatch).not.toBeNull();
-    const styleContent = styleMatch![1];
-    expect(styleContent).toMatch(/url\(\/_next\/static\/_vinext_fonts\/[^)]+\.woff2\)/);
-    expect(styleContent).not.toContain("?dpl=");
-    expect(styleContent).not.toContain(FONT_FIXTURE_DIR);
-    expect(styleContent).not.toContain(".vinext/fonts");
+    const fontCss = await loadFontCss(html);
+    expect(fontCss).toMatch(/url\(\/_next\/static\/media\/geist-[^)]+\.woff2\)/);
+    expect(fontCss).not.toContain("?dpl=");
+    expect(fontCss).not.toContain(FONT_FIXTURE_DIR);
+    expect(fontCss).not.toContain(".vinext/fonts");
   });
 
-  it("serves the cached font files copied into the client output", async () => {
-    // Regression guard for the writeBundle copy hook: without it, the
-    // rewritten URLs would be syntactically correct but 404 at request
-    // time because the font files never leave `<root>/.vinext/fonts/`.
+  it("links the server components' font CSS instead of carrying its rules", async () => {
+    // Issue #4975: Next.js ships each next/font call's CSS as a CSS module of
+    // the route, so neither the document nor its inline flight data holds
+    // the rules (faces, fallback faces, class and variable rules), and the
+    // stylesheet is an immutable static asset.
     const res = await fetch(`${fontBaseUrl}/`);
     const html = await res.text();
-    const match = html.match(/\/_next\/static\/_vinext_fonts\/[^"]+\.woff2/);
-    expect(match).not.toBeNull();
-    const fontPath = match![0];
-    const fontRes = await fetch(`${fontBaseUrl}${fontPath}`);
-    expect(fontRes.status).toBe(200);
-    expect(fontRes.headers.get("content-type")).toBe("font/woff2");
-    expect(fontRes.headers.get("cache-control")).toContain("immutable");
+    expect(html).not.toContain("@font-face");
+    expect(html).not.toContain("<style data-vinext-fonts");
+    const hrefs = [...html.matchAll(/<link rel="stylesheet"[^>]*?href="([^"]+)"/g)].map(
+      (m) => m[1],
+    );
+    expect(hrefs.length).toBeGreaterThan(0);
+    for (const href of hrefs) {
+      const cssRes = await fetch(`${fontBaseUrl}${href}`);
+      expect(cssRes.status, href).toBe(200);
+      expect(cssRes.headers.get("content-type")).toContain("text/css");
+      expect(cssRes.headers.get("cache-control")).toContain("immutable");
+    }
+    const fontCss = await loadFontCss(html);
+    expect(fontCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*["']?Geist["']?[;}]/);
+    expect(fontCss).toMatch(/@font-face\s*\{[^}]*font-family:\s*["']?Geist Mono["']?[;}]/);
   });
 });
 

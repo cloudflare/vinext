@@ -1,15 +1,17 @@
 import { buildGoogleFontsUrl as buildUrlFromAxes } from "../build/google-fonts/build-url.js";
 import {
   addOwnedFontEntry,
+  addOwnedFontPreload,
   escapeCSSString,
   formatFontClassRule,
-  getFontMimeType,
+  isPreloadableFontUrl,
   listOwnedFontEntries,
   resolveSingleFaceStyle,
   runWithFontOwner,
   sanitizeCSSVarName,
   sanitizeFallback,
   type FontOwners,
+  type FontPreload,
   type FontStyle,
   type OwnedFontCollection,
 } from "./font-utils.js";
@@ -20,10 +22,13 @@ import {
  * Provides a compatible shim for Next.js Google Fonts.
  *
  * Two modes:
- * 1. **Dev / CDN mode** (default): Loads fonts from Google Fonts CDN via <link> tags.
- * 2. **Self-hosted mode** (production build): The vinext:google-fonts Vite plugin
- *    fetches font CSS + .woff2 files at build time, caches them locally, and injects
- *    @font-face CSS pointing at local assets. No requests to Google at runtime.
+ * 1. **CDN mode** (fallback for dynamic options): Loads fonts from the Google
+ *    Fonts CDN via <link> tags.
+ * 2. **Self-hosted mode** (static calls, dev + production build): The
+ *    vinext:google-fonts Vite plugin fetches font CSS + .woff2 files at build
+ *    time, caches them locally, writes the @font-face CSS as an external
+ *    stylesheet, and injects its URL plus a subset-filtered preload list.
+ *    No requests to Google at runtime.
  *
  * Usage:
  *   import { Inter } from 'next/font/google';
@@ -56,7 +61,7 @@ type _FontGlobal = typeof globalThis & {
   [_INJECTED_SELF_HOSTED_KEY]?: Set<string>;
   [_SSR_FONT_STYLES_KEY]?: OwnedFontCollection<string>;
   [_SSR_FONT_URLS_KEY]?: OwnedFontCollection<string>;
-  [_SSR_FONT_PRELOADS_KEY]?: OwnedFontCollection<{ href: string; type: string }>;
+  [_SSR_FONT_PRELOADS_KEY]?: OwnedFontCollection<FontPreload>;
 };
 const _g = globalThis as _FontGlobal;
 
@@ -83,14 +88,39 @@ export type FontResult = {
 };
 
 type InternalGoogleFontRuntimeOptions = {
-  selfHostedCSS?: string;
+  /**
+   * Served URL of the external `@font-face` stylesheet written by the build
+   * plugin (`/<assetsDir>/_vinext_fonts/<family>-<hash>/font.<hash>.css`).
+   * Preferred over `selfHostedCSS`: the CSS stays out of the HTML and the
+   * bundle, and the browser/CDN can cache it (issue #1897).
+   */
+  selfHostedCSSUrl?: string;
+  /**
+   * Subset-filtered font file URLs to emit as `<link rel="preload">`.
+   * Computed at build time from the `/* subset *\/` comments in the Google
+   * Fonts CSS against the caller's `subsets` option; empty when
+   * `preload: false`.
+   */
   preloadUrls?: string[];
+  /**
+   * Inline @font-face CSS, used instead of `selfHostedCSSUrl` only when the
+   * build could not write the stylesheet into the font cache.
+   */
+  selfHostedCSS?: string;
   adjustedFallbackCSS?: string;
   fontWeight?: number;
   fontStyle?: "normal" | "italic";
+  /**
+   * Set by the App Router RSC transform when the calling server module
+   * imports this call's CSS as a CSS module (see `plugins/font-css.ts`), so
+   * the server leaves its rules out of the documents' `<style>` and the RSC
+   * payloads. Next.js' font loader likewise turns each call into a CSS
+   * module (packages/next/src/build/webpack/loaders/next-font-loader).
+   */
+  cssModule?: boolean;
 };
 
-type FontLoaderOptions<T extends CssVariable | undefined = CssVariable | undefined> =
+export type FontLoaderOptions<T extends CssVariable | undefined = CssVariable | undefined> =
   FontOptions<T> & {
     /**
      * Internal payload injected by the vinext:google-fonts transform after
@@ -187,6 +217,7 @@ function createFontIdentity(
       normalizeStringOrBooleanOption(options.adjustFontFallback),
       normalizeStringSetOption(options.axes),
       options._vinext?.font?.selfHostedCSS ?? "",
+      options._vinext?.font?.selfHostedCSSUrl ?? "",
       options._vinext?.font?.fontWeight?.toString() ?? "",
       options._vinext?.font?.fontStyle ?? "",
     ].join("\0"),
@@ -199,10 +230,10 @@ function createFontIdentity(
  * In production this code path is dead. The build plugin
  * (`vinext:google-fonts` in `src/plugins/fonts.ts`) statically resolves
  * each font call's axis values against the bundled metadata, fetches the
- * Google Fonts CSS, and injects the resulting CSS as
- * `_vinext.font.selfHostedCSS` so the runtime never queries Google. The shim
- * only reaches this builder when the plugin's static parser bails (dynamic
- * options, eval-only shapes), which is dev-only.
+ * Google Fonts CSS, writes it as an external stylesheet, and injects its
+ * URL as `_vinext.font.selfHostedCSSUrl` so the runtime never queries
+ * Google. The shim only reaches this builder when the plugin's static
+ * parser bails (dynamic options, eval-only shapes), which is dev-only.
  *
  * The dev fallback intentionally has no metadata: shipping the 388 KB
  * `font-data.json` to the Worker bundle would dwarf the rest of the shim,
@@ -296,6 +327,18 @@ function injectClassNameRule(className: string, fontStyle: FontStyle): void {
   document.head.appendChild(styleElement);
 }
 
+/**
+ * The rule of a `variable` class. It only sets the CSS variable, not
+ * font-family, as Next.js' `.variable` classes do.
+ */
+function formatVariableClassRule(
+  variableClassName: string,
+  cssVarName: string,
+  fontFamily: string,
+): string {
+  return `.${variableClassName} { ${cssVarName}: ${fontFamily}; }\n`;
+}
+
 /** Track which variable class CSS rules have been injected. */
 const injectedVariableRules = (_g[_INJECTED_VARIABLE_RULES_KEY] ??= new Set<string>());
 
@@ -315,9 +358,7 @@ function injectVariableClassRule(
   cssVarName: string,
   fontFamily: string,
 ): void {
-  // Only set the CSS variable — do NOT set font-family.
-  // This matches Next.js behavior where .variable classes only define CSS variables.
-  const css = `.${variableClassName} { ${cssVarName}: ${fontFamily}; }\n`;
+  const css = formatVariableClassRule(variableClassName, cssVarName, fontFamily);
 
   // On server, store the CSS for SSR injection under the calling module
   if (typeof document === "undefined") {
@@ -370,7 +411,7 @@ const ssrFontPreloads = (_g[_SSR_FONT_PRELOADS_KEY] ??= new Map());
  * Returns an array of { href, type } objects for emitting
  * <link rel="preload" as="font" ...> tags.
  */
-export function getSSRFontPreloads(owners?: FontOwners): Array<{ href: string; type: string }> {
+export function getSSRFontPreloads(owners?: FontOwners): FontPreload[] {
   return listOwnedFontEntries(ssrFontPreloads, owners);
 }
 
@@ -378,13 +419,13 @@ export function getSSRFontPreloads(owners?: FontOwners): Array<{ href: string; t
  * Collect build-selected font file URLs for preload link generation.
  * Only collects on the server (SSR). Deduplicates by href.
  */
-function collectFontPreloads(urls: string[]): void {
+function collectFontPreloads(urls: string[], sizeAdjusted: boolean): void {
   if (typeof document !== "undefined") return; // client-side, skip
 
   for (const href of urls) {
-    if (href.startsWith("/")) {
-      addOwnedFontEntry(ssrFontPreloads, href, { href, type: getFontMimeType(href) });
-    }
+    // Root-relative, or absolute when Vite names an emitted font file on an
+    // absolute `assetPrefix` (a CSS module call's preloads, see loadFont).
+    if (isPreloadableFontUrl(href)) addOwnedFontPreload(ssrFontPreloads, href, sizeAdjusted);
   }
 }
 
@@ -395,9 +436,7 @@ const injectedSelfHosted = (_g[_INJECTED_SELF_HOSTED_KEY] ??= new Set<string>())
  * Inject self-hosted @font-face CSS (from the build plugin).
  * This replaces the CDN <link> tag with inline CSS.
  */
-function injectSelfHostedCSS(css: string, preloadUrls: string[] = []): void {
-  collectFontPreloads(preloadUrls);
-
+function injectSelfHostedCSS(css: string): void {
   if (typeof document === "undefined") {
     // SSR: add to collected styles
     addOwnedFontEntry(ssrFontStyles, `face:${css}`, css);
@@ -414,12 +453,111 @@ function injectSelfHostedCSS(css: string, preloadUrls: string[] = []): void {
   document.head.appendChild(style);
 }
 
+/**
+ * Reference the external self-hosted @font-face stylesheet written by the
+ * build plugin. On the server the URL is collected for SSR head injection
+ * (`<link rel="stylesheet">`); on the client a `<link>` tag is appended only
+ * when the SSR-rendered document doesn't already contain one.
+ */
+function injectSelfHostedStylesheet(url: string): void {
+  if (typeof document === "undefined") {
+    // SSR: collect for head injection under the calling module. Every module
+    // that loads the font registers, so each route's render links it.
+    addOwnedFontEntry(ssrFontUrls, url, url);
+    return;
+  }
+
+  if (injectedFonts.has(url)) return;
+  injectedFonts.add(url);
+
+  // Client: SSR already emitted the <link> in the initial HTML, so only
+  // append one for client-only loads (e.g. a font added during HMR).
+  if (document.querySelector(`link[rel="stylesheet"][href="${url}"]`)) return;
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = url;
+  document.head.appendChild(link);
+}
+
 type NextFont = Omit<FontResult, "variable"> & { variable?: undefined };
 type NextFontWithVariable = Omit<NextFont, "variable"> & { variable: string };
 
 export type FontLoader = <T extends CssVariable | undefined = undefined>(
   options?: FontLoaderOptions<T>,
 ) => T extends undefined ? NextFont : NextFontWithVariable;
+
+/** What a loader call of `family` with `options` resolves to. */
+function describeGoogleFont(family: string, options: FontLoaderOptions) {
+  const internal = options._vinext?.font;
+  const fallback = options.fallback ?? [];
+  // The adjusted fallback family name must match the font-family emitted by
+  // buildFallbackFontFace() in build/google-fonts/fallback-metrics.ts ('{family} Fallback').
+  // Keep these two sites in sync to prevent silent fallback mismatches.
+  const adjustedFallbackCSS =
+    options.adjustFontFallback === false ? undefined : internal?.adjustedFallbackCSS;
+  const adjustedFallback = adjustedFallbackCSS ? [`'${escapeCSSString(family)} Fallback'`] : [];
+  // Sanitize each fallback name to prevent CSS injection via crafted values
+  const fontFamily = [
+    `'${escapeCSSString(family)}'`,
+    ...adjustedFallback,
+    ...fallback.map(sanitizeFallback),
+  ].join(", ");
+  // Validate CSS variable name — reject anything that could inject CSS.
+  // Fall back to auto-generated name if invalid.
+  const defaultVarName = toVarName(family);
+  const cssVarName = options.variable
+    ? (sanitizeCSSVarName(options.variable) ?? defaultVarName)
+    : defaultVarName;
+  const id = createFontIdentity(family, options, cssVarName, fallback);
+  const classSegment = fontClassSegment(family);
+  return {
+    internal,
+    adjustedFallbackCSS,
+    fontFamily,
+    cssVarName,
+    className: `__font_${classSegment}_${id}`,
+    // In Next.js, `variable` returns a CLASS NAME that sets the CSS variable.
+    // Users apply this class to set the CSS variable on that element.
+    variableClassName: `__variable_${classSegment}_${id}`,
+    style: resolveSingleFaceStyle({
+      fontFamily,
+      weight: options.weight,
+      style: options.style,
+      internalWeight: internal?.fontWeight,
+      internalStyle: internal?.fontStyle,
+      google: true,
+    }),
+  };
+}
+
+/**
+ * The CSS a self-hosted loader call registers: the `@font-face` rules
+ * `fontFaceCSS` holds, its adjusted fallback face, and its class and variable
+ * rules. The App Router RSC transform of `vinext:google-fonts` serves it as a
+ * CSS module of the calling server module, as Next.js' font loader does.
+ *
+ * `options` carry the same `_vinext.font` payload the transform injects into
+ * the call, so the class names here are the ones the call returns at runtime.
+ * The faces come apart from it: the payload names the external stylesheet
+ * (`selfHostedCSSUrl`) instead of carrying them.
+ */
+export function getGoogleFontCss(
+  family: string,
+  options: FontLoaderOptions,
+  fontFaceCSS: string,
+): string {
+  const font = describeGoogleFont(family, options);
+  return [
+    fontFaceCSS,
+    font.adjustedFallbackCSS,
+    formatFontClassRule(font.className, font.style),
+    options.variable
+      ? formatVariableClassRule(font.variableClassName, font.cssVarName, font.fontFamily)
+      : undefined,
+  ]
+    .filter((css): css is string => Boolean(css))
+    .join("\n");
+}
 
 export function createFontLoader(family: string): FontLoader {
   return function fontLoader<T extends CssVariable | undefined = undefined>(
@@ -431,45 +569,41 @@ export function createFontLoader(family: string): FontLoader {
   function loadFont<T extends CssVariable | undefined = undefined>(
     options: FontLoaderOptions<T>,
   ): T extends undefined ? NextFont : NextFontWithVariable {
-    const internal = options._vinext?.font;
-    const fallback = options.fallback ?? [];
-    // The adjusted fallback family name must match the font-family emitted by
-    // buildFallbackFontFace() in build/google-fonts/fallback-metrics.ts ('{family} Fallback').
-    // Keep these two sites in sync to prevent silent fallback mismatches.
-    const adjustedFallback =
-      options.adjustFontFallback === false || !internal?.adjustedFallbackCSS
-        ? []
-        : [`'${escapeCSSString(family)} Fallback'`];
-    // Sanitize each fallback name to prevent CSS injection via crafted values
-    const fontFamily = [
-      `'${escapeCSSString(family)}'`,
-      ...adjustedFallback,
-      ...fallback.map(sanitizeFallback),
-    ].join(", ");
-    // Validate CSS variable name — reject anything that could inject CSS.
-    // Fall back to auto-generated name if invalid.
-    const defaultVarName = toVarName(family);
-    const cssVarName = options.variable
-      ? (sanitizeCSSVarName(options.variable) ?? defaultVarName)
-      : defaultVarName;
-    const id = createFontIdentity(family, options, cssVarName, fallback);
-    const classSegment = fontClassSegment(family);
-    const className = `__font_${classSegment}_${id}`;
-    // In Next.js, `variable` returns a CLASS NAME that sets the CSS variable.
-    // Users apply this class to set the CSS variable on that element.
-    const variableClassName = `__variable_${classSegment}_${id}`;
-    const style = resolveSingleFaceStyle({
+    const {
+      internal,
+      adjustedFallbackCSS,
       fontFamily,
-      weight: options.weight,
-      style: options.style,
-      internalWeight: internal?.fontWeight,
-      internalStyle: internal?.fontStyle,
-      google: true,
-    });
+      cssVarName,
+      className,
+      variableClassName,
+      style,
+    } = describeGoogleFont(family, options);
+    const result = {
+      className,
+      style,
+      ...(options.variable ? { variable: variableClassName } : {}),
+    } as T extends undefined ? NextFont : NextFontWithVariable;
 
-    if (internal?.selfHostedCSS) {
-      // Self-hosted mode: inject local @font-face CSS instead of CDN link
-      injectSelfHostedCSS(internal.selfHostedCSS, internal.preloadUrls);
+    if (typeof document === "undefined" && internal?.cssModule) {
+      // The calling server module imports this call's CSS as a CSS module
+      // (see getGoogleFontCss), which a render links: only the preloads are
+      // left to collect, still marked size-adjusted when a fallback face is.
+      collectFontPreloads(internal.preloadUrls ?? [], Boolean(adjustedFallbackCSS));
+      return result;
+    }
+
+    if (internal?.selfHostedCSSUrl) {
+      // Self-hosted mode: reference the external @font-face stylesheet and
+      // preload only the subset-filtered files the build plugin selected.
+      // Preload collection runs outside the stylesheet dedupe so a second
+      // loader call sharing the same stylesheet (same family/axes) but
+      // requesting different subsets still contributes its preloads.
+      injectSelfHostedStylesheet(internal.selfHostedCSSUrl);
+      collectFontPreloads(internal.preloadUrls ?? [], Boolean(adjustedFallbackCSS));
+    } else if (internal?.selfHostedCSS) {
+      // Inline fallback when the build could not write the stylesheet
+      collectFontPreloads(internal.preloadUrls ?? [], Boolean(adjustedFallbackCSS));
+      injectSelfHostedCSS(internal.selfHostedCSS);
     } else {
       // CDN mode: inject <link> to Google Fonts
       const url = buildGoogleFontsUrl(family, options);
@@ -481,8 +615,8 @@ export function createFontLoader(family: string): FontLoader {
       }
     }
 
-    if (options.adjustFontFallback !== false && internal?.adjustedFallbackCSS) {
-      injectSelfHostedCSS(internal.adjustedFallbackCSS);
+    if (adjustedFallbackCSS) {
+      injectSelfHostedCSS(adjustedFallbackCSS);
     }
 
     // Inject a CSS rule that maps className to font-family.
@@ -495,11 +629,7 @@ export function createFontLoader(family: string): FontLoader {
       injectVariableClassRule(variableClassName, cssVarName, fontFamily);
     }
 
-    return {
-      className,
-      style,
-      ...(options.variable ? { variable: variableClassName } : {}),
-    } as T extends undefined ? NextFont : NextFontWithVariable;
+    return result;
   }
 }
 

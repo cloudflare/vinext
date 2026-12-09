@@ -78,6 +78,7 @@ export async function generateClientEntry(
   options: {
     appPrefetchRoutes?: readonly VinextLinkPrefetchRoute[];
     appRouteHandlers?: readonly VinextLinkPrefetchRoute[];
+    clientRouterFilterIntercepts?: readonly string[];
     instrumentationClientPath?: string | null;
     middlewareMatcher?: StaticMiddlewareMatcher | undefined;
     reactPreamble?: boolean;
@@ -90,6 +91,14 @@ export async function generateClientEntry(
   const hasApp = appFilePath !== null;
   const appPrefetchRoutes = options.appPrefetchRoutes ?? [];
   const appRouteHandlers = options.appRouteHandlers ?? [];
+  const clientRouterFilterIntercepts = options.clientRouterFilterIntercepts ?? [];
+  // Static prefixes of the routes that dynamic interception routes intercept,
+  // for the client router filter (see client-router-filter.ts). Only apps
+  // with interception routes emit them.
+  const clientRouterFilterInterceptsScript =
+    clientRouterFilterIntercepts.length > 0
+      ? `window.__VINEXT_CLIENT_ROUTER_FILTER_INTERCEPTS__ = ${JSON.stringify(clientRouterFilterIntercepts)};\n`
+      : "";
   const pagesPrefetchRoutes: VinextPagesLinkPrefetchRoute[] =
     pageRoutes.map(toPagesLinkPrefetchRoute);
   const pagesSsgPatterns = (
@@ -113,6 +122,17 @@ export async function generateClientEntry(
   const instrumentationClientPath = options.instrumentationClientPath ?? null;
   const clientRedirects = toClientRedirects(nextConfig.redirects);
   const clientRewrites = toClientRewrites(nextConfig.rewrites);
+  // Static redirect sources of the client router filter, published only with
+  // `experimental.clientRouterFilterRedirects` (see client-router-filter.ts).
+  // `experimental.clientRouterFilter: false` turns the filter off, so a
+  // prefetch never marks a path as an App route (see client-router-filter.ts).
+  const clientRouterFilterRedirectsScript =
+    (nextConfig.clientRouterFilter
+      ? ""
+      : "window.__VINEXT_CLIENT_ROUTER_FILTER_DISABLED__ = true;\n") +
+    (nextConfig.clientRouterFilterRedirects.length > 0
+      ? `window.__VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__ = ${JSON.stringify(nextConfig.clientRouterFilterRedirects)};\n`
+      : "");
   const clientMiddlewareMatchers = compileClientMiddlewareMatchers(options.middlewareMatcher);
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
   const canonicalLocationPath = resolveClientRuntimeModule("canonical-location");
@@ -173,12 +193,16 @@ ${userInstrumentationImport}${reactPreambleImport}
 import "vinext/instrumentation-client";
 import React from "react";
 import { hydrateRoot } from "react-dom/client";
-import Router, {
+import Router from "next/router";
+import { PagesRouteAnnouncer } from "vinext/route-announcer";
+
+// next/router exports only Next.js's names; the entry's hooks ride on its
+// default (PAGES_CLIENT_ENTRY_HOOKS in shims/router.ts).
+const {
   wrapWithRouterContext,
   _initializePagesRouterReadyFromNextData,
   _registerPagesRouteAnnouncer,
-} from "next/router";
-import { PagesRouteAnnouncer } from "vinext/route-announcer";
+} = Router[Symbol.for("vinext.pagesClientEntryHooks")];
 
 // Mounted from the client entry only, as Next.js's client/index.tsx does.
 _registerPagesRouteAnnouncer(PagesRouteAnnouncer);
@@ -235,13 +259,13 @@ window.__VINEXT_LINK_PREFETCH_ROUTES__ = ${JSON.stringify(appPrefetchRoutes)};
 // App route handlers with hashed static segments, for the same ownership
 // decisions (see hashed-route-patterns.ts).
 window.__VINEXT_APP_ROUTE_HANDLERS__ = ${JSON.stringify(appRouteHandlers)};
-// Pages route manifest, exposed so the App Router runtime can decide when
+${clientRouterFilterInterceptsScript}// Pages route manifest, exposed so the App Router runtime can decide when
 // a soft-navigated URL is actually owned by Pages (and must hard-navigate
 // instead of issuing an RSC request). Set here AND in app-browser-entry.ts
 // so whichever entry runs first emits the Pages manifest.
 window.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = ${JSON.stringify(pagesPrefetchRoutes)};
 window.__VINEXT_CLIENT_REDIRECTS__ = ${JSON.stringify(clientRedirects)};
-window.__VINEXT_CLIENT_REWRITES__ = ${JSON.stringify(clientRewrites)};
+${clientRouterFilterRedirectsScript}window.__VINEXT_CLIENT_REWRITES__ = ${JSON.stringify(clientRewrites)};
 
 const nextDataElement = document.getElementById("__NEXT_DATA__");
 if (nextDataElement?.textContent) {
@@ -281,6 +305,22 @@ async function hydrate() {
     return;
   }
 
+  // _app loads before the page, as Next.js's hydrate() awaits the /_app
+  // entrypoint before the page's (client/index.tsx:836-891). The order is
+  // observable: each module's CSS is inserted when it evaluates, so loading
+  // the page first put the page's styles before _app's global CSS
+  // (test/e2e/css-features css-modules-ordering).
+  ${
+    hasApp
+      ? `
+  let AppComponent;
+  try {
+    const appModule = await appLoader();
+    AppComponent = appModule.default;
+  } catch {}
+  `
+      : ""
+  }
   const pageModule = await loader();
   const PageComponent = pageModule.default;
   if (!PageComponent) {
@@ -292,16 +332,14 @@ async function hydrate() {
   ${
     hasApp
       ? `
-  try {
-    const appModule = await appLoader();
-    const AppComponent = appModule.default;
+  if (AppComponent) {
     window.__VINEXT_APP__ = AppComponent;
     element = React.createElement(AppComponent, {
       ...props,
       Component: PageComponent,
       router: Router,
     });
-  } catch {
+  } else {
     element = React.createElement(PageComponent, pageProps);
   }
   `
@@ -309,6 +347,10 @@ async function hydrate() {
   element = React.createElement(PageComponent, pageProps);
   `
   }
+
+  // Load the next/dynamic modules the server rendered so hydration renders
+  // them in place instead of their loading state, like Next.js.
+  await window.__NEXT_PRELOADREADY?.(nextData.dynamicIds);
 
   let resolveHydrationCommit;
   const hydrationCommitted = new Promise((resolve) => {

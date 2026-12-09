@@ -6,6 +6,7 @@ import {
   createMetadataRouteEntriesSource,
   createMetadataRouteEntryData,
   createMetadataRouteEntrySource,
+  findMetadataImageProcessingError,
 } from "../packages/vinext/src/server/metadata-route-build-data.js";
 import type { MetadataFileRoute } from "../packages/vinext/src/server/metadata-routes.js";
 
@@ -159,6 +160,34 @@ describe("metadata route build data", () => {
     ).toThrow(
       `[vinext] Failed to read metadata image dimensions for ${corruptImagePath} (/corrupt/opengraph-image.png)`,
     );
+  });
+
+  it("reports a static metadata image that doesn't decode as next build does", () => {
+    // Turbopack's "Processing image failed" issue on the file's project path
+    // (test/e2e/app-dir/metadata-invalid-image-file).
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-metadata-route-"));
+    const faviconPath = path.join(root, "app", "favicon.ico");
+    fs.mkdirSync(path.dirname(faviconPath));
+    fs.writeFileSync(faviconPath, "malformed image content");
+    const favicon = createRoute({
+      type: "favicon",
+      filePath: faviconPath,
+      servedUrl: "/favicon.ico",
+      contentType: "image/x-icon",
+    });
+
+    const error = findMetadataImageProcessingError([createRoute({}), favicon], root);
+    expect(error?.message).toMatch(
+      /^\.\/app\/favicon\.ico\nProcessing image failed\nunable to decode image data\n/,
+    );
+    // Images that decode, and dynamic routes, which build none, pass.
+    expect(findMetadataImageProcessingError([createRoute({})], root)).toBeNull();
+    expect(
+      findMetadataImageProcessingError(
+        [{ ...favicon, isDynamic: true, filePath: path.join(root, "app", "icon.tsx") }],
+        root,
+      ),
+    ).toBeNull();
   });
 
   it("serializes dynamic metadata route entries with module and pattern wiring", () => {

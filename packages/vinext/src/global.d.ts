@@ -19,6 +19,7 @@
 import type { Root } from "react-dom/client";
 import type { OnRequestErrorHandler } from "./server/instrumentation";
 import type { InitialDevServerErrorPayload } from "./server/dev-initial-server-error";
+import type { ImageOptimizer } from "./server/image-optimization";
 import type { CachedRscResponse, PrefetchCacheEntry } from "vinext/shims/app-router-navigation";
 import type { ClientRedirect } from "./client/client-redirects";
 import type { ClientRewrites } from "./client/client-rewrites";
@@ -53,6 +54,15 @@ declare global {
      * for both the initial hydrate and subsequent `reactRoot.render()` calls.
      */
     __VINEXT_REACT_STRICT_MODE__: boolean | undefined;
+
+    /**
+     * Loads the next/dynamic modules the server rendered
+     * (`__NEXT_DATA__.dynamicIds`) so hydration renders them right away.
+     * Installed by `shims/dynamic.ts` when it loads; the Pages Router client
+     * entry and dev hydration script await it before `hydrateRoot()`, matching
+     * Next.js's `client/index.tsx`.
+     */
+    __NEXT_PRELOADREADY: ((ids?: readonly (string | number)[]) => Promise<void>) | undefined;
 
     /**
      * High-resolution timestamp recorded after client hydration is usable.
@@ -118,6 +128,15 @@ declare global {
     /** Resolved client-safe Pages Router redirects from next.config.js. */
     __VINEXT_CLIENT_REDIRECTS__: ClientRedirect[] | undefined;
 
+    /**
+     * Static redirect sources in the client router filter, set only with
+     * `experimental.clientRouterFilterRedirects`.
+     */
+    __VINEXT_CLIENT_ROUTER_FILTER_REDIRECTS__: string[] | undefined;
+
+    /** Set with `experimental.clientRouterFilter: false`. */
+    __VINEXT_CLIENT_ROUTER_FILTER_DISABLED__: true | undefined;
+
     /** Resolved client-safe rewrites from next.config.js. */
     __VINEXT_CLIENT_REWRITES__: ClientRewrites | undefined;
 
@@ -157,6 +176,18 @@ declare global {
      * Injected as an inline `<script>` by the dev/prod server.
      */
     __VINEXT_DEFAULT_LOCALE__: string | undefined;
+
+    /**
+     * The configured i18n default locale and domains, set by the App Router
+     * browser entry (which has no `__NEXT_DATA__`) so hybrid route ownership
+     * can match config rewrites against the default-locale-prefixed pathname.
+     */
+    __VINEXT_CONFIG_DEFAULT_LOCALE__:
+      | {
+          defaultLocale: string;
+          domains?: Array<{ domain: string; defaultLocale: string; http?: true }>;
+        }
+      | undefined;
 
     // ── App Router ──────────────────────────────────────────────────────────
 
@@ -252,6 +283,10 @@ declare global {
    */
   // oxlint-disable-next-line no-var
   var __VINEXT_INLINE_CSS__: Record<string, string> | undefined;
+
+  /** Build-time segment-cache prefetch hint trees, keyed by App Router pattern. */
+  // oxlint-disable-next-line no-var
+  var __VINEXT_PREFETCH_HINTS__: Record<string, unknown> | undefined;
 
   /**
    * Current active locale, set on `globalThis` for server-side SSR rendering
@@ -432,6 +467,12 @@ declare global {
       __VINEXT_DEPLOYMENT_ID?: string;
 
       /**
+       * `"false"` when `next.config.js` sets `generateEtags: false`, so no
+       * page gets an ETag.
+       */
+      __VINEXT_GENERATE_ETAGS?: string;
+
+      /**
        * `"true"` when `next.config.js` enables
        * `experimental.prefetchInlining`.
        */
@@ -442,6 +483,16 @@ declare global {
        * `next.config.js` → `cacheLife` (or legacy `experimental.cacheLife`).
        */
       __VINEXT_CACHE_LIFE_PROFILES?: string;
+
+      /**
+       * Seconds before a `"use cache"` fill is reported as stalled:
+       * `experimental.useCacheTimeout`, else 90% of
+       * `staticPageGenerationTimeout`.
+       */
+      __VINEXT_USE_CACHE_TIMEOUT?: string;
+
+      /** `next.config.js` → `staticPageGenerationTimeout` in seconds (default 60). */
+      __VINEXT_STATIC_PAGE_GENERATION_TIMEOUT?: string;
 
       /**
        * JSON-encoded array of `RemotePattern` objects from
@@ -487,6 +538,20 @@ declare global {
       __VINEXT_IMAGE_DANGEROUSLY_ALLOW_LOCAL_IP?: string;
 
       /**
+       * `"true"` or `"false"` — whether the default next/image loader may
+       * build a URL for a local source with a query string: `next.config.js`
+       * sets `images.localPatterns`, `images.loaderFile` or an
+       * `images.loader` other than `"default"`.
+       */
+      __VINEXT_IMAGE_ALLOW_LOCAL_QUERY?: string;
+
+      /**
+       * `next.config.js` → `images.loader` ("default" when unset), which
+       * picks next/legacy/image's built-in loader.
+       */
+      __VINEXT_IMAGE_LOADER?: string;
+
+      /**
        * Next.js-compatible version string. vinext mirrors Next.js's
        * `process.env.__NEXT_VERSION` define (from
        * `packages/next/src/client/next.ts` line 5) so library code that
@@ -513,6 +578,12 @@ declare module "node:http" {
     __vinextMiddlewareStatus?: number;
     /** Encoded request URL captured before Vite normalizes the pathname. */
     __vinextOriginalEncodedUrl?: string;
+    /**
+     * Set in dev when the request is outside `basePath`. Vite's base
+     * middleware would reject it; vinext routes it instead, applying only
+     * `basePath: false` rules (see `server/dev-base-path.ts`).
+     */
+    __vinextOutsideBasePath?: boolean;
   }
 }
 
@@ -548,9 +619,14 @@ declare module "virtual:vinext-pages-client-assets" {
 // Generated by vinext at build time from the `images` option in the vinext()
 // plugin config. `registerConfiguredImageOptimizer(env)` registers the configured
 // image optimizer (transform backend) on first call and is a no-op when nothing
-// is configured. See `image/image-adapters-virtual.ts` for the generator.
+// is configured; `createConfiguredImageOptimizer(env)` creates one for a Node
+// server to own. See `image/image-adapters-virtual.ts` for the generator.
 
 declare module "virtual:vinext-image-adapters" {
+  /** A new backend from the configured adapter, or null; Node servers own theirs. */
+  export function createConfiguredImageOptimizer(
+    env?: Record<string, unknown>,
+  ): ImageOptimizer | null;
   export function registerConfiguredImageOptimizer(env?: Record<string, unknown>): void;
 }
 

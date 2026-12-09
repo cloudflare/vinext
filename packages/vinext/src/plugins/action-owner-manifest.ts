@@ -4,7 +4,8 @@ import path from "pathslash";
 import type { Plugin, ResolvedConfig, Rollup } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
-import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
+import type { OutputRootExternals } from "../build/output-root-externals.js";
+import { withAppRouteRuntime } from "./app-route-runtime.js";
 import {
   addClientActionReachability,
   buildActionOwnerManifest,
@@ -35,8 +36,11 @@ export function createActionOwnerManifestPlugin(options: {
   getManager: (config: ResolvedConfig) => Promise<RscPluginManager | undefined>;
   getRoutes: () => readonly AppRoute[];
   getSharedRoots: () => readonly string[];
+  /** Where the build's import of the manifest is pointed at the emitted file. */
+  outputRootExternals: OutputRootExternals;
   onComplete?: () => void;
 }): Plugin {
+  options.outputRootExternals.add(ACTION_OWNER_MANIFEST_EXTERNALS);
   let config: ResolvedConfig;
   let routeReachability: ActionOwnerRouteReachability = new Map();
   let manifest: Record<string, string[]> = {};
@@ -47,14 +51,23 @@ export function createActionOwnerManifestPlugin(options: {
     configResolved(resolvedConfig) {
       config = resolvedConfig;
     },
-    resolveId(source) {
-      if (source !== ACTION_OWNER_MANIFEST_ID) return;
-      return this.environment.mode === "build"
-        ? { id: source, external: true }
-        : RESOLVED_ACTION_OWNER_MANIFEST_ID;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^virtual:vinext-action-owner-manifest$/ },
+      handler(source) {
+        if (source !== ACTION_OWNER_MANIFEST_ID) return;
+        return this.environment.mode === "build"
+          ? { id: source, external: true }
+          : RESOLVED_ACTION_OWNER_MANIFEST_ID;
+      },
     },
-    load(id) {
-      if (id === RESOLVED_ACTION_OWNER_MANIFEST_ID) return "export default null";
+    load: {
+      // RESOLVED_ACTION_OWNER_MANIFEST_ID. Without a native filter every module
+      // load of the build calls into JS.
+      filter: { id: /^\0virtual:vinext-action-owner-manifest$/ },
+      handler(id) {
+        if (id === RESOLVED_ACTION_OWNER_MANIFEST_ID) return "export default null";
+      },
     },
     outputOptions(output) {
       if (this.environment.name === "rsc" && output.dir) {
@@ -73,6 +86,11 @@ export function createActionOwnerManifestPlugin(options: {
           canonicalizeModuleId: options.canonicalizeModuleId,
           clientReferenceMetaMap: manager.clientReferenceMetaMap,
           getModuleInfo: (id) => getModuleInfo(this, id),
+          routeModuleIds: (id) => [
+            id,
+            withAppRouteRuntime(id, "edge"),
+            withAppRouteRuntime(id, "nodejs"),
+          ],
           routes: options.getRoutes(),
           serverReferenceMetaMap: manager.serverReferences.metaMap,
           sharedRoots: options.getSharedRoots(),
@@ -92,9 +110,6 @@ export function createActionOwnerManifestPlugin(options: {
         });
         manifest = buildActionOwnerManifest(routeReachability);
       }
-    },
-    renderChunk(code, chunk) {
-      return rewriteOutputRootExternals(code, chunk.fileName, ACTION_OWNER_MANIFEST_EXTERNALS);
     },
     buildApp: {
       order: "post",

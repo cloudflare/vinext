@@ -27,7 +27,7 @@ import { stripViteModuleQuery } from "../utils/path.js";
 
 const LITERAL_REQUIRE_RE = /\brequire\s*\(/;
 const CONDITIONAL_REQUIRE_SCRIPT_ID_RE = /\.vinext-require\.(?:js|jsx|ts|tsx)$/i;
-type LiteralRequire = {
+export type LiteralRequire = {
   argument: ESTree.Node;
   specifier: string;
 };
@@ -62,7 +62,7 @@ function isPackageSpecifier(specifier: string): boolean {
   );
 }
 
-function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
+export function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
   let ast: ESTree.Program;
   try {
     ast = parseProgram(code, { lang: scriptParserLanguage(id) ?? "jsx" });
@@ -188,28 +188,37 @@ export function createRequireConditionResolutionPlugin(
       resolveImport = createResolver(config, { isRequire: false });
       resolveRequire = createResolver(config, { isRequire: true });
     },
-    resolveId(source) {
-      if (virtualTargets.has(source)) return source;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build;
+      // the virtual ids all end `.vinext-require.<moduleType>`.
+      filter: { id: /\.vinext-require\.\w+$/ },
+      handler(source) {
+        if (virtualTargets.has(source)) return source;
+      },
     },
-    async load(id) {
-      const target = virtualTargets.get(id);
-      if (!target) return;
-      this.addWatchFile(target.file);
-      try {
-        return {
-          code: await readFile(target.file, "utf8"),
-          moduleType: target.moduleType,
-        };
-      } catch (error) {
-        const code =
-          typeof error === "object" && error !== null && "code" in error
-            ? Reflect.get(error, "code")
-            : undefined;
-        // Match Vite's filesystem loader: allow the normal load pipeline to
-        // produce its contextual missing-file error for stale or proxy ids.
-        if (code === "ENOENT" || code === "EISDIR") return;
-        throw error;
-      }
+    load: {
+      // As resolveId: only the `.vinext-require.<moduleType>` ids.
+      filter: { id: /\.vinext-require\.\w+$/ },
+      async handler(id) {
+        const target = virtualTargets.get(id);
+        if (!target) return;
+        this.addWatchFile(target.file);
+        try {
+          return {
+            code: await readFile(target.file, "utf8"),
+            moduleType: target.moduleType,
+          };
+        } catch (error) {
+          const code =
+            typeof error === "object" && error !== null && "code" in error
+              ? Reflect.get(error, "code")
+              : undefined;
+          // Match Vite's filesystem loader: allow the normal load pipeline to
+          // produce its contextual missing-file error for stale or proxy ids.
+          if (code === "ENOENT" || code === "EISDIR") return;
+          throw error;
+        }
+      },
     },
     transform: {
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },

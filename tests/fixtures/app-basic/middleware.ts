@@ -1,5 +1,5 @@
 import { headers as nextHeaders } from "next/headers";
-import { NextRequest, NextResponse, NextFetchEvent } from "next/server";
+import { NextRequest, NextResponse, type NextFetchEvent } from "next/server";
 import { recordMiddlewareInvocation } from "./instrumentation-state";
 import { REQUEST_SIGNAL_OVERRIDE_HEADER } from "./lib/request-signal-probe";
 
@@ -46,11 +46,23 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
 
   // Middleware cookies must precede the Pages API route's res.appendHeader
-  // cookies. Coverage: tests/app-router-production-server.test.ts
-  if (pathname === "/api/pages-append-header") {
+  // and res.setHeader cookies, and getServerSideProps' res.setHeader cookies.
+  // Coverage: tests/app-router-production-server.test.ts,
+  // tests/app-router-next-config-dev.test.ts
+  if (
+    pathname === "/api/pages-append-header" ||
+    pathname === "/api/pages-set-cookie-header" ||
+    pathname === "/pages-gssp-set-cookie"
+  ) {
     const response = NextResponse.next();
     response.cookies.set("mw", "1");
     return response;
+  }
+
+  // Redirected at request time only; the build prerenders the page itself.
+  // Coverage: tests/prerender.test.ts
+  if (pathname === "/prerender-middleware-redirect") {
+    return NextResponse.redirect(new URL("/about", request.url));
   }
 
   if (pathname === "/internal-header-secret.txt") {
@@ -164,6 +176,15 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite.spec.ts
   if (pathname.startsWith("/nextjs-compat/optimistic-rewrite/")) {
     const rest = pathname.slice("/nextjs-compat/optimistic-rewrite".length);
+    // A moved dataset redirects to the account of the same id.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    const moved = /^\/en\/datasets\/moved-([^/]+)$/.exec(rest);
+    if (moved) {
+      const target = request.nextUrl.clone();
+      target.pathname = `/nextjs-compat/optimistic-rewrite/en/accounts/${moved[1]}`;
+      target.search = "";
+      return NextResponse.redirect(target);
+    }
     if (!rest.startsWith("/en/") && !rest.startsWith("/ja/")) {
       const target = request.nextUrl.clone();
       target.pathname = `/nextjs-compat/optimistic-rewrite/ja${rest}`;
@@ -312,6 +333,20 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       httpOnly: true,
       maxAge: 600,
     });
+    return response;
+  }
+
+  // The Node Pages API handler's own headers must replace these, and the edge
+  // handler's must follow them, as in Next.js.
+  if (
+    pathname === "/api/middleware-header-precedence" ||
+    pathname === "/api/middleware-header-precedence-edge"
+  ) {
+    response.headers.set("WWW-Authenticate", 'Basic realm="middleware"');
+    response.headers.set("Proxy-Authenticate", 'Basic realm="middleware"');
+    response.headers.set("Cache-Control", "private, max-age=7");
+    response.headers.set("x-header-precedence", "middleware");
+    response.cookies.set("middleware-cookie", "1", { path: "/" });
     return response;
   }
 
@@ -533,6 +568,19 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     return res;
   }
 
+  // Used by Vitest: a 404's subresource check reads the request headers as
+  // middleware left them.
+  if (pathname === "/subresource-404/mw-add-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.set("sec-fetch-dest", "image");
+    return NextResponse.next({ request: { headers } });
+  }
+  if (pathname === "/subresource-404/mw-delete-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.delete("sec-fetch-dest");
+    return NextResponse.next({ request: { headers } });
+  }
+
   if (pathname === "/header-override-delete" || pathname === "/api/header-override-delete") {
     const headers = new Headers(request.headers);
     headers.delete("authorization");
@@ -730,6 +778,7 @@ export const config = {
   matcher: [
     "/about",
     "/api/request-signal",
+    "/prerender-middleware-redirect",
     "/exists-but-not-routed",
     "/pages-data-rewrite-source",
     "/middleware-redirect",
@@ -766,6 +815,7 @@ export const config = {
     "/headers/override-from-middleware",
     "/header-override-delete",
     "/api/header-override-delete",
+    "/subresource-404/:path*",
     "/api/session-refresh",
     "/api/auth-challenge",
     "/api/pages-auth-challenge",
@@ -773,6 +823,8 @@ export const config = {
     "/config-cookie-redirect",
     "/config-cookie-response",
     "/external-headers/:path*",
+    "/api/middleware-header-precedence",
+    "/api/middleware-header-precedence-edge",
     "/api/header-override-stray",
     "/header-response-merge",
     "/api/header-response-merge",
@@ -780,9 +832,11 @@ export const config = {
     "/api/pages-header-response-merge",
     "/api/pages-og",
     "/api/pages-append-header",
+    "/api/pages-set-cookie-header",
     "/api/pages-fallback-to-app/:path*",
     "/header-override-after-prior-access",
     "/pages-header-override-delete",
+    "/pages-gssp-set-cookie",
     "/revalidate-test",
     "/script-nonce/:path*",
     "/script-manual-nonce",

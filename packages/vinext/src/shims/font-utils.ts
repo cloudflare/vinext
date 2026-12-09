@@ -1,7 +1,22 @@
+import { INLINE_FONT_HREFS_ATTRIBUTE } from "../client/browser-globals.js";
+
 export type FontStyle = {
   fontFamily: string;
   fontWeight?: number;
   fontStyle?: string;
+};
+
+/** A font file the server renders a `<link rel="preload" as="font">` for. */
+export type FontPreload = {
+  href: string;
+  type: string;
+  /**
+   * Whether a declaration loading this file uses a metric-adjusted fallback.
+   * The Pages Router renders it as `data-next-font="size-adjust"` (or `""`),
+   * like Next.js's _document, which reads the `-s` marker its font loaders
+   * put in the file names of size-adjusted fonts (pages/_document.tsx).
+   */
+  sizeAdjusted?: boolean;
 };
 
 export type FontFaceStyleInput = {
@@ -12,6 +27,15 @@ export type FontFaceStyleInput = {
   internalStyle?: string;
   google?: boolean;
 };
+
+/**
+ * Whether a font URL can be preloaded from any page: root-relative, or an
+ * absolute HTTP(S) URL, as Vite names assets on an absolute `assetPrefix`.
+ * A relative path would resolve against each page's URL.
+ */
+export function isPreloadableFontUrl(href: string): boolean {
+  return href.startsWith("/") || /^https?:\/\//i.test(href);
+}
 
 /**
  * Escape a string for safe interpolation inside a CSS single-quoted string.
@@ -148,6 +172,126 @@ export function getFontMimeType(pathOrUrl: string): string {
   return "font/woff2";
 }
 
+// The font stylesheet URLs collected during SSR, rendered as
+// `<link rel="stylesheet">` by every router through `getSSRFontLinks()` in
+// the Google font shim, scoped to the route's font owners. Both shims write to
+// it, so it lives on a `Symbol.for` slot like the rest of the shims' shared
+// state.
+const _SSR_FONT_URLS_KEY = Symbol.for("vinext.font.ssrFontUrls");
+type _FontUrlsGlobal = typeof globalThis & {
+  [_SSR_FONT_URLS_KEY]?: OwnedFontCollection<string>;
+};
+
+/**
+ * Load a font stylesheet: collected for the server-rendered head under the
+ * calling module, or linked from the document on the client unless the server
+ * already rendered it.
+ */
+export function addFontStylesheet(url: string): void {
+  if (typeof document === "undefined") {
+    addOwnedFontEntry(
+      ((globalThis as _FontUrlsGlobal)[_SSR_FONT_URLS_KEY] ??= new Map()),
+      url,
+      url,
+    );
+    return;
+  }
+  for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
+    if (link.getAttribute("href")?.split("?")[0] === url.split("?")[0]) return;
+  }
+  // experimental.inlineCss holds the stylesheet in an inline style instead.
+  for (const style of document.querySelectorAll(`style[${INLINE_FONT_HREFS_ATTRIBUTE}]`)) {
+    if (style.getAttribute(INLINE_FONT_HREFS_ATTRIBUTE)?.split(" ").includes(url)) return;
+  }
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = url;
+  document.head.appendChild(link);
+}
+
+/**
+ * Validate a CSS property name for use in declarations.
+ *
+ * Only allows standard CSS property names (lowercase letters and hyphens)
+ * and custom properties (--prefixed). Rejects anything that could inject
+ * CSS rules via crafted property names.
+ */
+function sanitizeCSSProperty(prop: string): string | undefined {
+  if (/^(--)?[a-zA-Z][a-zA-Z0-9-]*$/.test(prop)) return prop;
+  return undefined;
+}
+
+export type LocalFontSrc = {
+  path: string;
+  weight?: string;
+  style?: string;
+};
+
+type LocalFontFaceOptions = {
+  display?: string;
+  weight?: string;
+  style?: string;
+  declarations?: Array<{ prop: string; value: string }>;
+};
+
+/**
+ * The `@font-face` rules for a `next/font/local` call. Shared by the
+ * `vinext:local-fonts` transform, which extracts them into a stylesheet at
+ * build time, and the runtime shim, which injects them for calls the
+ * transform could not analyze, so both produce the same CSS.
+ */
+export function generateLocalFontFaceCSS(
+  family: string,
+  options: LocalFontFaceOptions,
+  sources: LocalFontSrc[],
+): string {
+  const display = options.display ?? "swap";
+  const rules: string[] = [];
+
+  for (const src of sources) {
+    // Do not invent a default weight when neither level specifies one. The
+    // @font-face descriptor defaults to `auto`; emitting `400` instead clamps
+    // a variable font's `wght` axis. Next.js likewise omits it in this case.
+    const configuredWeight = src.weight ?? options.weight;
+    const weight =
+      configuredWeight === undefined
+        ? undefined
+        : (sanitizeFontDescriptorValue(configuredWeight) ?? "400");
+    const style = sanitizeFontDescriptorValue(src.style ?? options.style ?? "normal") ?? "normal";
+    const format = src.path.endsWith(".woff2")
+      ? "woff2"
+      : src.path.endsWith(".woff")
+        ? "woff"
+        : src.path.endsWith(".ttf")
+          ? "truetype"
+          : src.path.endsWith(".otf")
+            ? "opentype"
+            : "woff2";
+
+    rules.push(`@font-face {
+  font-family: '${escapeCSSString(family)}';
+  src: url('${escapeCSSString(src.path)}') format('${format}');
+${weight === undefined ? "" : `  font-weight: ${weight};\n`}  font-style: ${style};
+  font-display: ${display};
+}`);
+  }
+
+  // Add extra declarations if provided — sanitize prop/value to prevent injection
+  if (options.declarations) {
+    for (const decl of options.declarations) {
+      const safeProp = sanitizeCSSProperty(decl.prop);
+      const safeValue = sanitizeFontDescriptorValue(decl.value);
+      if (safeProp && safeValue) {
+        rules.push(
+          `@font-face { font-family: '${escapeCSSString(family)}'; ${safeProp}: ${safeValue}; }`,
+        );
+      }
+    }
+  }
+
+  return rules.join("\n");
+}
+
 /**
  * The global slot holding the owner key of the font loader call that is
  * running. The `vinext:font-owner` transform (see `plugins/fonts.ts`) passes
@@ -215,6 +359,23 @@ export function addOwnedFontEntry<T>(
 }
 
 /** The values a render owned by `owners` carries, in registration order. */
+/**
+ * Collect a font file for preloading under the calling module. A file can be
+ * shared by declarations with and without an adjusted fallback; like Next.js,
+ * which names the file once, it is marked adjusted if any of them uses one.
+ */
+export function addOwnedFontPreload(
+  collection: OwnedFontCollection<FontPreload>,
+  href: string,
+  sizeAdjusted: boolean,
+): void {
+  addOwnedFontEntry(collection, href, { href, type: getFontMimeType(href), sizeAdjusted });
+  const entry = collection.get(href);
+  if (sizeAdjusted && entry && !entry.value.sizeAdjusted) {
+    entry.value = { ...entry.value, sizeAdjusted: true };
+  }
+}
+
 export function listOwnedFontEntries<T>(
   collection: OwnedFontCollection<T>,
   owners?: FontOwners,
@@ -236,4 +397,40 @@ export function listOwnedFontEntries<T>(
 function hasAny(owners: ReadonlySet<string>, wanted: ReadonlySet<string>): boolean {
   for (const owner of owners) if (wanted.has(owner)) return true;
   return false;
+}
+
+/** A loader of a font owner's stylesheet module, whose default export renders its links. */
+export type FontCssLoader = () => Promise<{ default: unknown }>;
+
+const FONT_CSS_KEY = Symbol.for("vinext.font.css");
+
+/**
+ * The stylesheet loaders of the server modules whose font CSS is a CSS
+ * module of its own, by owner key. The App Router RSC transform of
+ * `vinext:google-fonts` and `vinext:local-fonts` registers one for each such
+ * module, so a render links the stylesheet instead of carrying its rules.
+ */
+function fontCssLoaders(): Map<string, FontCssLoader> {
+  const g = globalThis as typeof globalThis & { [FONT_CSS_KEY]?: Map<string, FontCssLoader> };
+  return (g[FONT_CSS_KEY] ??= new Map());
+}
+
+/** Register the stylesheet module of the font owner `owner`. */
+export function registerFontCss(owner: string, load: FontCssLoader): void {
+  fontCssLoaders().set(owner, load);
+}
+
+/**
+ * The stylesheet links (React nodes) of the modules in `owners`, or of every
+ * registered module without `owners`, in registration order, as the rules of
+ * `getSSRFontStyles` are.
+ */
+export async function getFontCss(owners?: FontOwners): Promise<unknown[]> {
+  const wanted = owners ? new Set(owners) : null;
+  const selected: FontCssLoader[] = [];
+  for (const [owner, load] of fontCssLoaders()) {
+    if (!wanted || wanted.has(owner)) selected.push(load);
+  }
+  const modules = await Promise.all(selected.map((load) => load()));
+  return modules.map((mod) => mod.default);
 }

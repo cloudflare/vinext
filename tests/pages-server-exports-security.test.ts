@@ -31,6 +31,11 @@ async function collectJavaScript(dir: string): Promise<string> {
   return sources.join("\n");
 }
 
+// Each case below runs a whole `buildApp` (server, SSR and client builds, then
+// the build lifecycle loading the built Pages modules), which takes seconds on
+// its own, like the shared build in beforeAll.
+const BUILD_TEST_TIMEOUT = 60_000;
+
 async function buildPagesFixture(
   pageSource: string,
   prefix: string,
@@ -183,15 +188,21 @@ describe("Pages Router server export isolation", () => {
     expect(clientJavaScript).not.toContain("readSecret");
   });
 
-  it("rejects page export-all declarations with the Next.js error", async () => {
-    const pageSource = `
+  it(
+    "rejects page export-all declarations with the Next.js error",
+    async () => {
+      const pageSource = `
 export * from "./other";
 export default function Page() { return null; }
 `;
-    await expect(buildPagesFixture(pageSource, "vinext-pages-export-all-parity-")).rejects.toThrow(
-      "Using `export * from '...'` in a page is disallowed. Please use `export { default } from '...'` instead.",
-    );
-  });
+      await expect(
+        buildPagesFixture(pageSource, "vinext-pages-export-all-parity-"),
+      ).rejects.toThrow(
+        "Using `export * from '...'` in a page is disallowed. Please use `export { default } from '...'` instead.",
+      );
+    },
+    BUILD_TEST_TIMEOUT,
+  );
 
   it.each([path.join("pages", "api.ts"), path.join("pages", "api", "index.ts")])(
     "allows export-all declarations in API page file %s",
@@ -207,16 +218,54 @@ export default function handler() {}
       );
       await fsp.rm(fixtureDir, { recursive: true, force: true });
     },
+    BUILD_TEST_TIMEOUT,
   );
 
-  it("rejects mixed SSR and SSG exports with the Next.js error", async () => {
-    const pageSource = `
+  it.each([
+    ["sitemap", "getStaticProps"],
+    ["robots", "getServerSideProps"],
+    ["manifest", "getStaticProps"],
+    ["icon", "getServerSideProps"],
+    ["opengraph-image", "getStaticProps"],
+    ["twitter-image", "getServerSideProps"],
+  ])(
+    "allows %s Pages routes to export %s",
+    async (fileName, dataExport) => {
+      // Ported from Next.js: test/e2e/pages-app-router-filenames/
+      // https://github.com/vercel/next.js/tree/canary/test/e2e/pages-app-router-filenames
+      const pageSource = `
+export async function ${dataExport}() {
+  return { props: { name: "${fileName}" } };
+}
+
+export default function Page({ name }: { name: string }) {
+  return <main>{name}</main>;
+}
+`;
+      const fixtureDir = await buildPagesFixture(
+        pageSource,
+        `vinext-pages-${fileName}-parity-`,
+        path.join("pages", `${fileName}.tsx`),
+      );
+      await fsp.rm(fixtureDir, { recursive: true, force: true });
+    },
+    BUILD_TEST_TIMEOUT,
+  );
+
+  it(
+    "rejects mixed SSR and SSG exports with the Next.js error",
+    async () => {
+      const pageSource = `
 export function getServerSideProps() { return { props: {} }; }
 export function getStaticProps() { return { props: {} }; }
 export default function Page() { return null; }
 `;
-    await expect(buildPagesFixture(pageSource, "vinext-pages-mixed-data-parity-")).rejects.toThrow(
-      "You can not use getStaticProps or getStaticPaths with getServerSideProps. To use SSG, please remove getServerSideProps",
-    );
-  });
+      await expect(
+        buildPagesFixture(pageSource, "vinext-pages-mixed-data-parity-"),
+      ).rejects.toThrow(
+        "You can not use getStaticProps or getStaticPaths with getServerSideProps. To use SSG, please remove getServerSideProps",
+      );
+    },
+    BUILD_TEST_TIMEOUT,
+  );
 });

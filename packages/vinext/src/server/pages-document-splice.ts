@@ -44,9 +44,31 @@ export function spliceDocumentHeadClose(html: string, token: string, insertion: 
   return spliceMarker(html, getDocumentHeadCloseMarker(token), insertion);
 }
 
-/** Put the generated hydration scripts where `<NextScript />` rendered. */
+const NEXT_SCRIPT_WRAPPER_CLOSE = "</span>";
+
+/**
+ * Put the generated hydration scripts where `<NextScript />` rendered. Its
+ * placeholder renders inside a `<span>` that carries its nonce and crossOrigin
+ * props; the span is replaced along with the placeholder, since Next.js's
+ * `<NextScript />` renders its scripts as a fragment. Scripts loaded later
+ * (afterInteractive, lazyOnload) are then siblings of `__NEXT_DATA__`.
+ */
 export function spliceDocumentScripts(html: string, token: string, scripts: string): string {
-  return spliceMarker(html, getDocumentScriptsPlaceholder(token), scripts);
+  const marker = getDocumentScriptsPlaceholder(token);
+  const index = html.indexOf(marker);
+  if (index === -1) return html;
+  let start = index;
+  let end = index + marker.length;
+  const wrapperStart = html.lastIndexOf("<span", index);
+  if (
+    wrapperStart !== -1 &&
+    /^<span\b[^<>]*>$/.test(html.slice(wrapperStart, index)) &&
+    html.startsWith(NEXT_SCRIPT_WRAPPER_CLOSE, end)
+  ) {
+    start = wrapperStart;
+    end += NEXT_SCRIPT_WRAPPER_CLOSE.length;
+  }
+  return html.slice(0, start) + scripts + html.slice(end);
 }
 
 /**

@@ -1,5 +1,6 @@
 declare module "virtual:vinext-request-stage" {
   export const handleRequestStage: import("./server/multi-stage.js").VinextRequestStageHandler;
+  export const requestStagePrerenderSecret: string | null;
 }
 
 declare module "virtual:vinext-response-stage" {

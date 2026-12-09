@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import type { Plugin, RunnableDevEnvironment, ViteDevServer } from "vite";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
@@ -111,6 +113,13 @@ describe("forwarded middleware context (App-only dev)", () => {
       appRouter: true,
       prependPlugins: [earlyDispatchPlugin],
     }));
+    // The first request to a fresh dev server compiles the middleware, the
+    // RSC entry and the page graph, which can outlast a test's 5 s budget.
+    // Send a plain request to the guarded path and the page once here so the
+    // tests measure the middleware behaviour, not the cold compile.
+    for (const pathname of ["/secret", "/"]) {
+      await (await fetch(`${baseUrl}${pathname}`)).arrayBuffer();
+    }
   }, 120_000);
 
   afterAll(async () => {
@@ -186,5 +195,50 @@ describe("forwarded middleware context (App-only dev)", () => {
     const html = await forged.text();
     expect(html).toContain("Public page");
     expect(html).not.toContain(GUARDED_MARKER);
+  });
+
+  // Ported from cloudflare/vinext#1943 (@james-elicx): a forged POST rewrite
+  // to an external URL must not proxy the request body or its credentials.
+  it("does not proxy a POST through a forged external rewrite", async () => {
+    let upstreamRequests = 0;
+    const upstream = http.createServer((request, response) => {
+      upstreamRequests++;
+      request.resume();
+      response.end("proxied");
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const { port } = upstream.address() as AddressInfo;
+    try {
+      const forged = await fetch(`${baseUrl}/`, {
+        method: "POST",
+        body: "sensitive-post-body",
+        headers: {
+          authorization: "Bearer should-not-forward",
+          "content-type": "text/plain",
+          ...forgedContext({ r: `http://127.0.0.1:${port}/probe` }),
+        },
+      });
+      await forged.arrayBuffer();
+      expect(upstreamRequests).toBe(0);
+    } finally {
+      await new Promise((resolve) => upstream.close(resolve));
+    }
+  });
+
+  // Ported from cloudflare/vinext#1943 (@james-elicx): the sealing key is
+  // emitted only into the server copy of the RSC entry, so no URL that serves
+  // the module to the browser, however the virtual id is spelled, carries it.
+  it("keeps the context key out of client-served copies of the RSC entry", async () => {
+    const virtualModuleUrls = [
+      "/@id/virtual:vinext-rsc-entry",
+      "/@id/__x00__virtual:vinext-rsc-entry",
+      "/@id/__x00__virtual%3Avinext-rsc-entry",
+      "/@id/%00virtual:vinext-rsc-entry",
+    ];
+    for (const url of virtualModuleUrls) {
+      const body = await (await fetch(`${baseUrl}${url}`)).text();
+      expect(body).not.toMatch(/devForwardedMiddlewareContextKey:\s*"/);
+      expect(body).not.toMatch(/\b[a-f0-9]{64}\b/i);
+    }
   });
 });

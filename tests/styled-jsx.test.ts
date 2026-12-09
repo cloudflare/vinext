@@ -165,8 +165,19 @@ describe("styled-jsx compatibility plugin", () => {
       expect.any(String),
       expect.objectContaining({
         filename: "/app/component.js",
+        disableNextSsg: true,
         styledJsx: { useLightningcss: false },
-        jsc: expect.objectContaining({ parser: { syntax: "ecmascript", jsx: true } }),
+        jsc: expect.objectContaining({
+          // Vite lowers syntax afterwards; SWC would default to ES5.
+          target: "esnext",
+          parser: {
+            syntax: "ecmascript",
+            dynamicImport: true,
+            decorators: false,
+            jsx: true,
+            importAssertions: true,
+          },
+        }),
       }),
     );
     expect(result.code).toContain("styled-jsx/style");
@@ -206,7 +217,15 @@ describe("styled-jsx compatibility plugin", () => {
     expect(transform).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({
-        jsc: expect.objectContaining({ parser: { syntax: "ecmascript", jsx: true } }),
+        jsc: expect.objectContaining({
+          parser: {
+            syntax: "ecmascript",
+            dynamicImport: true,
+            decorators: false,
+            jsx: true,
+            importAssertions: true,
+          },
+        }),
       }),
     );
   });
@@ -298,5 +317,52 @@ describe("styled-jsx compatibility plugin", () => {
     expect(result.code).toContain("jsxDEV");
     expect(result.code).not.toContain("$RefreshReg$");
     expect(result.code).not.toContain("$RefreshSig$");
+  });
+  // Ported from cloudflare/vinext#3422 / #2894: Next's compiler runs its
+  // `next_ssg` pass unless `disableNextSsg` is set, which deleted the
+  // data-fetching exports of every styled-jsx page.
+  it("keeps getServerSideProps in compiled pages", async () => {
+    const plugin = createStyledJsxPlugin(process.cwd());
+    const transformHook = plugin.transform as {
+      handler(source: string, id: string): Promise<{ code: string }>;
+    };
+
+    const result = await transformHook.handler(
+      "export default function Page({ color }) { return <style jsx>{`p{color:${color}}`}</style>; }\n" +
+        'export function getServerSideProps() { return { props: { color: "green" } }; }',
+      "/app/pages/index.js",
+    );
+
+    expect(result.code).toContain("getServerSideProps");
+    expect(result.code).toContain('"green"');
+  });
+
+  it("serves Next's styled-jsx registry to the Pages server render (#1556)", async () => {
+    const plugin = createStyledJsxPlugin(process.cwd());
+    const resolveId = plugin.resolveId as {
+      handler(this: unknown, source: string): Promise<string | null>;
+    };
+    const load = plugin.load as { handler(id: string): string | null };
+
+    const resolved = await resolveId.handler.call(
+      { environment: { name: "ssr" } },
+      "virtual:vinext-styled-jsx-runtime",
+    );
+
+    expect(resolved).toBe("\0virtual:vinext-styled-jsx-runtime");
+    expect(load.handler(resolved!)).toBe(
+      'export { StyleRegistry, createStyleRegistry } from "styled-jsx";\n',
+    );
+  });
+
+  it("serves a null styled-jsx registry when Next is not installed", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-no-next-"));
+    temporaryDirectories.push(root);
+    fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
+    const load = createStyledJsxPlugin(root).load as { handler(id: string): string | null };
+
+    expect(load.handler("\0virtual:vinext-styled-jsx-runtime")).toBe(
+      "export const StyleRegistry = null;\nexport const createStyleRegistry = null;\n",
+    );
   });
 });

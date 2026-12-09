@@ -120,6 +120,69 @@ export function compileConfigSource(source: string): CompiledConfigSource | null
   return compiled;
 }
 
+/** A source compiled at build time: `[source, regex, keys]`. */
+export type PrecompiledConfigSource = readonly [string, RegExp, PathKey[]];
+
+type ConfigSourceRule = { source: string };
+
+type ConfigSourceRules = {
+  redirects?: readonly ConfigSourceRule[];
+  rewrites?: {
+    beforeFiles?: readonly ConfigSourceRule[];
+    afterFiles?: readonly ConfigSourceRule[];
+    fallback?: readonly ConfigSourceRule[];
+  };
+  headers?: readonly ConfigSourceRule[];
+};
+
+/** Every distinct redirect, rewrite and header source in a resolved config. */
+export function collectConfigSources(config: ConfigSourceRules | null | undefined): string[] {
+  if (!config) return [];
+  const sources = new Set<string>();
+  for (const rules of [
+    config.redirects,
+    config.rewrites?.beforeFiles,
+    config.rewrites?.afterFiles,
+    config.rewrites?.fallback,
+    config.headers,
+  ]) {
+    for (const rule of rules ?? []) {
+      if (typeof rule?.source === "string") sources.add(rule.source);
+    }
+  }
+  return [...sources];
+}
+
+/**
+ * JavaScript source for an array of PrecompiledConfigSource, with each regex
+ * written as a literal. Generated entries embed it so the first request after
+ * a cold start reads the compiled sources instead of tokenizing and compiling
+ * every rule (#389), like the `regex` Next.js stores in routes-manifest.json.
+ * Invalid sources are left out; config loading already rejects them.
+ */
+export function precompiledConfigSourcesCode(sources: Iterable<string>): string {
+  const items: string[] = [];
+  for (const source of sources) {
+    const result = compileConfigSourceUncached(source);
+    if ("kind" in result) continue;
+    // RegExp#source is escaped so it is always a valid literal body.
+    items.push(
+      `[${JSON.stringify(source)}, /${result.re.source}/${result.re.flags}, ${JSON.stringify(result.keys)}]`,
+    );
+  }
+  return `[${items.join(", ")}]`;
+}
+
+/** Fill the compiled source cache from sources compiled at build time. */
+export function seedCompiledConfigSources(
+  entries: readonly PrecompiledConfigSource[] | null | undefined,
+): void {
+  if (!entries) return;
+  for (const [source, re, keys] of entries) {
+    if (!_compiledSourceCache.has(source)) _compiledSourceCache.set(source, { re, keys });
+  }
+}
+
 /**
  * Match a Next.js config source (from redirects/rewrites/headers) against a
  * pathname. Returns the named params or null.

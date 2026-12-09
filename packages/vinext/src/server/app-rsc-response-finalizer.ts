@@ -22,6 +22,15 @@ import {
 import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
 import { captureRouteCacheabilityResponsePolicy } from "vinext/shims/cacheability-classification";
+import { memoizeModuleLoader } from "../utils/memoize-module-loader.js";
+
+// Memoized lazy loaders (cloudflare/vinext#2663, @jlucaso1). The dynamic
+// imports keep these chunks out of the startup graph, but the module never
+// changes at runtime, so re-running import() on every request only pays
+// resolution again: with ESM loader hooks registered (Sentry, OpenTelemetry
+// via module.register()), each one is a synchronous hooks-thread round trip.
+// The RSC handler shares this loader rather than memoizing the module twice.
+export const loadConfigHeaders = memoizeModuleLoader(() => import("./config-headers.js"));
 
 type FinalizeAppRscResponseOptions = {
   basePath: string;
@@ -157,7 +166,7 @@ export async function applyAppRscConfigHeaders(
       })
     : pathname;
 
-  const { applyConfigHeadersToResponse } = await import("./config-headers.js");
+  const { applyConfigHeadersToResponse } = await loadConfigHeaders();
   applyConfigHeadersToResponse(headers, {
     configHeaders: options.configHeaders,
     pathname: matchPathname,

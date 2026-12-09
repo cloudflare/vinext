@@ -146,14 +146,20 @@ describe('"use client" page component: usePathname() SSR (issue #688)', () => {
     expect(html).toContain(`<script nonce="request-header">${RSC_BOOTSTRAP_PREFIX}`);
   });
 
-  it("returns 500 when the nonce contains HTML escape characters", async () => {
-    const res = await fetch(`${_baseUrl}${ROUTE}`, {
-      headers: {
-        "content-security-policy": `script-src 'nonce-"><script></script>"'`,
-      },
-    });
+  // Ported from Next.js: test/production/app-dir/subresource-integrity/subresource-integrity.test.ts
+  // ("ignores malformed nonce values without failing the request")
+  it("ignores malformed nonce values without failing the request", async () => {
+    for (const policy of [
+      `script-src 'nonce-"><script></script>"'`,
+      `script-src 'nonce-" onerror="alert(1)'`,
+    ]) {
+      const res = await fetch(`${_baseUrl}${ROUTE}`, {
+        headers: { "content-security-policy": policy },
+      });
 
-    expect(res.status).toBe(500);
+      expect(res.status).toBe(200);
+      expect(await res.text()).not.toMatch(/<script\b[^>]*\bnonce=/);
+    }
   });
 });
 

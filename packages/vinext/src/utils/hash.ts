@@ -64,13 +64,42 @@ export function fnv1a52(str: string): number {
   return (v3 & 15) * 281474976710656 + v2 * 4294967296 + v1 * 65536 + (v0 ^ (v3 >> 4));
 }
 
+type NodeCreateHash = typeof import("node:crypto").createHash;
+
+let nodeCreateHash: NodeCreateHash | null | undefined;
+
+// Read through `process.getBuiltinModule`, so nothing imports `node:crypto`
+// into the client graphs that reach this module.
+function getNodeCreateHash(): NodeCreateHash | null {
+  if (nodeCreateHash !== undefined) return nodeCreateHash;
+  const getBuiltinModule =
+    typeof process === "object" && process !== null
+      ? (process as unknown as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule
+      : undefined;
+  const nodeCrypto =
+    typeof getBuiltinModule === "function"
+      ? (getBuiltinModule("node:crypto") as { createHash?: NodeCreateHash } | undefined)
+      : undefined;
+  nodeCreateHash = typeof nodeCrypto?.createHash === "function" ? nodeCrypto.createHash : null;
+  return nodeCreateHash;
+}
+
 /**
- * Hex-encoded SHA-256 digest of a string's UTF-8 bytes, via Web Crypto so it
- * runs unchanged in Node.js, Workers and browsers. Used for cache keys built
- * from inputs a request can influence, where crafted inputs could collide
- * under a non-cryptographic hash like `fnv1a64`.
+ * Hex-encoded SHA-256 digest of a string's UTF-8 bytes. Used for cache keys
+ * built from inputs a request can influence, where crafted inputs could
+ * collide under a non-cryptographic hash like `fnv1a64`.
+ *
+ * On Node.js the digest is computed synchronously with `createHash`, and Web
+ * Crypto is used elsewhere, as Next.js's `hashString` does
+ * (packages/next/src/server/lib/incremental-cache/index.ts:144-153 in 16.4.6).
+ * The timing matters: `crypto.subtle.digest` settles on the thread pool, a
+ * new task, and the final pass of a Cache Components prerender gives the
+ * code one immediate. An `unstable_cache` call keyed through it missed that
+ * window and made a Route Handler with only cached IO dynamic.
  */
 export async function sha256Hex(input: string): Promise<string> {
+  const createHash = getNodeCreateHash();
+  if (createHash) return createHash("sha256").update(input, "utf8").digest("hex");
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }

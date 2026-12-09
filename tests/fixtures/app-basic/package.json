@@ -6,8 +6,13 @@
     "@vitejs/plugin-rsc": "catalog:",
     "fake-client-barrel": "file:./__test_packages__/fake-client-barrel",
     "fake-context-lib": "file:./__test_packages__/fake-context-lib",
+    "fake-copy-barrel": "file:./__test_packages__/fake-copy-barrel-v1",
+    "fake-copy-consumer": "workspace:*",
     "fake-css-lib": "file:./__test_packages__/fake-css-lib",
     "fake-css-module-lib": "file:./__test_packages__/fake-css-module-lib",
+    "fake-export-order-barrel": "file:./__test_packages__/fake-export-order-barrel",
+    "fake-instrumentation-inject": "file:./__test_packages__/fake-instrumentation-inject",
+    "fake-side-effect-free-barrel": "file:./__test_packages__/fake-side-effect-free-barrel",
     "fake-tsconfig-exact-lib": "file:./__test_packages__/fake-tsconfig-exact-lib",
     "react": "catalog:",
     "react-dom": "catalog:",
@@ -16,6 +21,10 @@
     "vite": "catalog:"
   },
   "devDependencies": {
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "typescript": "catalog:",
     "vite-plus": "catalog:"
   }
 }

@@ -190,6 +190,8 @@ export async function loadDevAppInitialProps(
       pathname: ctx.pathname,
       query: ctx.query,
       asPath: ctx.asPath,
+      // Next.js puts AppTree on the nested ctx too (render.tsx).
+      AppTree: ctx.appTree,
       locale: ctx.locale,
       locales: ctx.locales,
       defaultLocale: ctx.defaultLocale,

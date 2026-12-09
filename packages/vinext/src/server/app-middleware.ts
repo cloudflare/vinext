@@ -132,6 +132,31 @@ function requestWithoutFlightHeaders(request: Request, isolateBody = false): Req
   return cloneRequestWithHeaders(source, headers);
 }
 
+/**
+ * The request the matcher's `has`/`missing` conditions test: the middleware
+ * request with the inbound flight headers put back. Next.js matches the
+ * middleware against the request as it arrived (router-server.ts
+ * `checkMiddlewareMatch`) and strips the flight headers only from the request
+ * middleware sees (server/web/adapter.ts), so a matcher such as
+ * `missing: [{ type: "header", key: "Next-Router-Prefetch" }]` skips
+ * prefetches. Matched against the stripped request, that condition held for
+ * every request: middleware rewrote the prefetch too, and the navigation
+ * never saw the route it prefetched differ from the one it got.
+ *
+ * Body-less: the conditions read only headers, cookies, the query and the
+ * host, and the middleware request's body branch stays untouched.
+ */
+function middlewareMatcherRequest(middlewareRequest: Request, source: Request): Request {
+  let headers: Headers | null = null;
+  for (const name of FLIGHT_HEADERS) {
+    const value = source.headers.get(name);
+    if (value === null || middlewareRequest.headers.get(name) === value) continue;
+    headers ??= new Headers(middlewareRequest.headers);
+    headers.set(name, value);
+  }
+  return headers ? new Request(middlewareRequest.url, { headers }) : middlewareRequest;
+}
+
 function cancelRequestBody(request: Request): void {
   if (request.body && !request.body.locked) {
     void request.body.cancel().catch(() => {});
@@ -418,6 +443,7 @@ export async function applyAppMiddleware(
         i18nConfig: options.i18nConfig,
         isDataRequest: options.isDataRequest,
         isProxy: options.isProxy,
+        matcherRequest: middlewareMatcherRequest(middlewareRequest, options.request),
         module: options.module,
         normalizedPathname: cleanPathname,
         onMatch() {

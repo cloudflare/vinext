@@ -22,7 +22,7 @@ There are two main kinds of cache:
 - **Response / CDN cache:** rendered HTML for both routers, App Router RSC payloads, and Pages Router JSON data used for client-side navigation (`/_next/data/...`).
 - **Data cache:** cached `fetch` calls, `unstable_cache`, and functions marked with `"use cache"`.
 
-App Router uses `revalidatePath()` and `revalidateTag()` to invalidate cached content. Pages Router exposes `res.revalidate()` from API routes for on-demand page revalidation, with a current Response Store limitation described below. See [Which Pages Router pages are cached](#which-pages-router-pages-are-cached) and [Which App Router pages are cached](#which-app-router-pages-are-cached) for each router's cacheability rules.
+App Router uses `revalidatePath()` and `revalidateTag()` to invalidate cached content. Pages Router exposes `res.revalidate()` from API routes for on-demand page revalidation. See [Which Pages Router pages are cached](#which-pages-router-pages-are-cached) and [Which App Router pages are cached](#which-app-router-pages-are-cached) for each router's cacheability rules.
 
 Static files and browser caching are separate from these options. Cloudflare can cache built assets without enabling a vinext cache adapter.
 
@@ -359,6 +359,8 @@ npx @vinext/cloudflare deploy --warm-cache
 
 For an existing deployment serving 100% of traffic from one version, vinext uploads the new Worker, stages it at 0%, discovers routes through the staged Worker with its real bindings, checks readiness, and requests eligible responses to fill the configured cache before promoting the version. Unlike a local prerender and KV bulk upload, rendering happens in the deployed Worker. Static exports (`output: "export"`) still need local prerendered files.
 
+With Workers Response Store and a [prerender config](#static-assets-response-cache) (`prerender: true` or `--prerender-all`), the deploy also prerenders locally and seeds the data cache with the [fallback shells](#partial-prerendering) the build rendered. Warming can't fill those, because a shell is rendered only by the first request for a param that wasn't generated. vinext sends them to the staged version's gateway before it warms the pages. The gateway accepts only that build's prerender secret, which changes on every build, so the shells reach only the version that reads them. Without `--warm-cache`, the deploy seeds them through the production URL once the new version serves it. A preview, or a deploy with `--no-promote` and no `--warm-cache`, has no URL that reaches the new version, so its shells render on their first request. A failed seed is a warning, not a failed deploy. [Traffic-aware warming](#traffic-aware-warming) still selects the pages to warm, because the seed holds no pages. Every fallback shell is seeded either way: a shell stands in for paths that haven't been generated yet, which have no traffic to rank.
+
 The default warmup makes one fill request per admitted cache identity. Add `--warm-cache-certify` to require a second, header-only request that proves warmed entries are reusable before promotion. If staging or required warmup fails, the command stops rather than promoting an unverified version; inspect the deployment state before retrying. A first deployment cannot use this staged flow: deploy normally once, then enable warming on subsequent deploys. The command also needs a reachable production route or custom domain and a Worker name for staged version overrides; use `--warm-cache-target https://example.com` if the target origin cannot be inferred.
 
 Only discoverable, cacheable route identities are warmed; dynamic parameters and query variants are not all enumerated automatically. HTML, RSC, and Pages Router data use separate requests where applicable. For Workers Cache, a warm request does not guarantee a cache hit in every region. See [Cloudflare's Workers Caching documentation](https://developers.cloudflare.com/workers/cache/).
@@ -462,7 +464,7 @@ npx @vinext/cloudflare deploy --traffic-aware-warm-cache \
   --warm-cache-target https://example.com
 ```
 
-Use `--traffic-aware-warm-cache` on its own to select routes by traffic. Adding `--warm-cache` uses the full discovered warm plan instead of limiting it to the traffic-selected routes. Traffic-aware warming skips selection when all-route prerendering is configured, and normally skips warming when analytics or a safely stageable existing deployment are unavailable.
+Use `--traffic-aware-warm-cache` on its own to select routes by traffic. Adding `--warm-cache` uses the full discovered warm plan instead of limiting it to the traffic-selected routes. Traffic-aware warming skips selection when all-route prerendering already caches every page, which is the case for a static export, the KV data cache without a CDN adapter, and Static Assets. With Workers Response Store, or KV beside Workers Cache, the prerender caches no pages, so selection still runs. It normally skips warming when analytics or a safely stageable existing deployment are unavailable.
 
 Add `--warm-cache-certify` to require reusable cache hits for every selected entry before promotion. Certification fails if warming is skipped or no entries can be certified. Use `--no-promote` to leave the warmed version at 0% traffic for verification.
 
@@ -507,7 +509,9 @@ The interval belongs in the `getStaticProps()` result. Pages Router does not use
 
 For on-demand revalidation, call `await res.revalidate("/")` in a Pages Router API route. With KV or the default in-memory cache, this regenerates the stored page. With Workers Cache, it renders the page and purges the tagged edge responses so subsequent requests refill the cache.
 
-**Current Response Store limitation:** `res.revalidate()` does not invalidate stored Response Store page responses. The call can complete without refreshing the response that visitors receive. Time-based ISR is supported, but on-demand Pages Router invalidation needs additional adapter support.
+With Workers Response Store, the page renders once, as in Next.js, and visitors get that render. vinext stores it under the key of the page's request without cookies, the one every visitor shares. A page on a configured i18n domain keeps its host in that key, so the revalidation stores the page for the host it was sent to. The page's other stored responses can't come from that render: its `/_next/data` JSON, a `HEAD` response, and copies under other hosts. vinext purges those, edge copies included, before it stores the new page, and their next request renders them again.
+
+With `unstable_onlyGenerated`, the page is regenerated only when the Response Store already holds it under that key, as Next.js checks its cache first. Otherwise the call does nothing. A page counts as generated once a request or [cache warming](#cache-warming) has stored it, not when the build prerendered it, since the deploy doesn't seed pages into the Response Store. If the Response Store can't be read, the call fails rather than skip the page.
 
 ## Which App Router pages are cached
 
@@ -524,6 +528,45 @@ A static page defaults to `revalidate = false`, as in Next.js, unless a `revalid
 Dynamic APIs include `cookies()`, `headers()`, `connection()`, a `fetch` with `cache: "no-store"` outside a cache scope, and reading `searchParams`. Under `dynamic = "force-static"` they return empty values or don't count, so the page is still stored.
 
 `useSearchParams()` in a client component doesn't make a page dynamic. Under `dynamic = "force-static"` it returns empty search params in the HTML and the browser URL's after hydration, as in Next.js. Otherwise, in production, a cacheable page's HTML gets the nearest `<Suspense>` fallback and the browser renders the real value after hydration, as in Next.js. With no `<Suspense>` boundary above the call, the HTML request fails with Next.js's `useSearchParams() should be wrapped in a suspense boundary` error, where Next.js fails the build.
+
+## Prefetched static shells
+
+With `cacheComponents`, a production `<Link>` prefetch of a page gets the page's static shell, as in Next.js. That's the page rendered with `cookies()`, `headers()`, `connection()`, `searchParams` and short-lived `"use cache"` functions left at their `<Suspense>` fallbacks. vinext renders a page's shell on its first prefetch and stores it in the data cache with the page's `cacheLife` and tags, so `revalidatePath()` and `revalidateTag()` refresh it. A navigation shows a shell that has holes at once while the page renders, and uses a shell with none without another request.
+
+As with Next.js's `varyParams`, a shell records which params its render read. A prefetch of another URL of the same route reuses a shell that has holes, without a request, when the URL has the same values for those params, and so does a navigation to a URL with no prefetch of its own. A shell with no holes is the whole page, so it's reused only for the same path with another query string, and that navigation needs no request at all. For example, a page that reads only `category` shares one shell between `/shop/shoes/a` and `/shop/shoes/b`. vinext tracks the params for the whole shell, where Next.js tracks them per segment.
+
+An href with a query string gets the page's static shell too: like Next.js's, the shell never renders the query, so every query string of a page shares it, and a prefetch of another query string reuses it without a request, even while the first one is still in flight. A runtime prefetch (`unstable_instant`) renders the query, so each query string gets its own. An intercepted route and the dev server keep the loading-shell prefetch. A page under a `loading.tsx` boundary gets its static shell like any other page: the shell stops at the boundary only where the page itself suspends outside a `<Suspense>`.
+
+A static shell, like a runtime prefetch, leaves out a `"use cache"` function whose `stale` time is under 30 seconds: data that goes stale that fast isn't worth prefetching.
+
+### Partial Prefetching
+
+Set `partialPrefetching: true` next to `cacheComponents`, or export `const prefetch = "partial"` from a page or layout, and a route prefetches in stages, as in Next.js:
+
+- A `<Link>` with no `prefetch` prop gets the page's **App Shell**: the static shell without what follows `await prefetch()` or `await navigation()` from `next/cache`, and without `"use cache"` functions whose `stale` time is under five minutes. It's stored beside the static shell, with the same lifetime and tags. A fully static page is no longer prefetched whole by default; set `prefetch={true}` on links that should keep that.
+- `<Link prefetch={true}>` and `router.prefetch(href, { kind: "full" })` get the page rendered for the request: its cookies, headers and private caches render, `connection()` and uncached data stay at their `<Suspense>` fallbacks, and so does what follows `await navigation()`. It's never a full prefetch with the page's dynamic data, and it's never stored.
+- `<Link prefetch="navigation">` and `{ kind: "navigation" }` render what follows `await navigation()` too.
+
+The App Shell leaves every param but the route's root params (those at or above its root layout) to holes, so one shell serves every path that shares them, and it varies only on the root params it reads: a `/[locale]` app gets one shell per locale, as in Next.js.
+
+A route that doesn't opt in keeps the static shell for automatic prefetches and the full prefetch for `prefetch={true}`. In development, a navigation from a `prefetch={true}` link to such a route logs Next.js's error about dynamic data in the prefetch, since dev doesn't prefetch. `prefetch()` and `navigation()` throw without Cache Components and inside `"use cache"` or `unstable_cache()`; on a request, and in the static shell and the document's partial prerender, both resolve.
+
+## Partial prerendering
+
+With `cacheComponents`, vinext serves a production App Router page's document from a stored shell, as Next.js serves its partial prerender. The shell is the page rendered with `cookies()`, `headers()`, `connection()`, `searchParams`, `useSearchParams()`, uncached `fetch` calls, `"use cache: private"` functions and short-lived `"use cache"` functions left at their `<Suspense>` fallbacks. A request sends the stored shell at once, then renders only those holes and streams them into it. The rest of the page doesn't render again, and the browser hydrates the shell as it arrives.
+
+A request resumes the most specific shell its path has:
+
+- **The path's own shell**, which keeps every param. A path's first request renders the page in full. When that render is dynamic and returns a 200, the path's shell is produced in the background after it, for later requests to resume. A navigation's RSC request reads the cached values the shell was built with, so its payload matches the document. A stale shell is still sent while a fresh one renders in the background.
+- **A fallback shell**, which leaves out params `generateStaticParams` didn't produce for the path: `/blog/[slug]` for a slug that wasn't generated, or `/en/blog/[slug]` under a generated `en` locale. The first request that needs one renders it, blocking, and stores it. A path whose root param wasn't generated has no fallback shell, so it renders in full, as in Next.js.
+
+Like Next.js's prerender manifest, a fallback shell records the params generated under it, so a request decides from the stored shell whether its own path was generated, without calling `generateStaticParams`. A shell produced at runtime calls it once, when it renders. A route with parallel route slots records nothing, so its requests that need a fallback shell call it, as the build doesn't run a slot's `generateStaticParams`.
+
+Every query string shares a path's shell, as in Next.js: `/search?q=a` and `/search?q=b` resume the same shell, and only the holes that read the query render with it.
+
+### `ensureStatic = "navigation"`
+
+A page or layout that exports `ensureStatic = "navigation"` (or `unstable_ensureStatic`) must be fully static, as in Next.js. The build fails when its prerender leaves anything for request time, even behind `<Suspense>`, when a dynamic route has no `generateStaticParams`, or when it returns no params or leaves one of them out. Such a page has no fallback shells: a param the build didn't generate is rendered in full on its first request and stored, and its RSC requests read the stored payload too. Client-only IO stays allowed. vinext reports one error for any partial prerender, without pointing at the data that caused it, and dev checks only `generateStaticParams`.
 
 ## Query strings
 
@@ -554,7 +597,7 @@ vinext follows Next.js-style cache semantics:
 - An **expired** entry is not returned and must be regenerated.
 - `revalidatePath()` invalidates content associated with a path.
 - `revalidateTag()` invalidates content associated with a cache tag.
-- Pages Router's `res.revalidate()` requests on-demand page regeneration from an API route, subject to the [Response Store limitation above](#which-pages-router-pages-are-cached). As in Next.js, that regeneration ignores the stored page or route handler entry and the cached `"use cache"`, `fetch` and `unstable_cache` values. It renders in the foreground, stores the fresh results, and resolves only once the new entry is stored. Concurrent revalidations of the same page, route handler or metadata route share one render.
+- Pages Router's `res.revalidate()` requests on-demand page regeneration from an API route. [Which Pages Router pages are cached](#which-pages-router-pages-are-cached) says what it refreshes on each backend. As in Next.js, that regeneration ignores the stored page or route handler entry and the cached `"use cache"`, `fetch` and `unstable_cache` values. It renders in the foreground, stores the fresh results, and resolves only once the new entry is stored. Concurrent revalidations of the same page, route handler or metadata route share one render.
 
 With the KV or in-memory cache, when a background regeneration of an App Router page fails, the previous entry is kept and regeneration is retried later, as in Next.js.
 

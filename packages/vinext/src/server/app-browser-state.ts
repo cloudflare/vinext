@@ -60,6 +60,7 @@ export {
   createHistoryStateWithTreeSnapshotId,
   createHistoryStateWithNavigationMetadata,
   createHistoryStateWithPreviousNextUrl,
+  hasRouterHistoryState,
   isExternalHistoryState,
   isHistoryStateBfcacheVersionCurrent,
   readHistoryStateBfcacheIds,
@@ -799,10 +800,11 @@ export function createPendingNavigationCommitFromElements(
   options: CreatePendingNavigationCommitOptions & { nextElements: AppElements },
 ): PendingNavigationCommit {
   // The slots this response rendered are refetched at the URL it was
-  // committed for, the snapshot's pathname.
+  // committed for, the snapshot's pathname and query.
   const elements = bindAppElementsSlotRefreshPathname(
     options.nextElements,
     options.navigationSnapshot.pathname,
+    options.navigationSnapshot.search,
   );
   // Before any merge into the visible tree: a page still streaming when a
   // later navigation keeps its branch first renders under that navigation,

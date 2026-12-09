@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { onCLS, onFID, onLCP, onINP, onFCP, onTTFB, type MetricType } from "web-vitals";
+import { onCLS, onLCP, onINP, onFCP, onTTFB, type MetricType } from "web-vitals";
 
 type WebVitalsMetric = MetricType;
 type ReportWebVitalsCallback = (metric: WebVitalsMetric) => void;
@@ -16,11 +16,15 @@ export function useReportWebVitals(callback: ReportWebVitalsCallback): void {
       callbackRef.current(metric);
     };
 
-    onCLS(reportWebVitals);
-    onFID(reportWebVitals);
-    onLCP(reportWebVitals);
-    onINP(reportWebVitals);
-    onFCP(reportWebVitals);
+    // Like Next.js 16.4.6 (client/web-vitals.ts, web-vitals v6,
+    // vercel/next.js#97232): no FID, which web-vitals v6 dropped, and CLS,
+    // LCP, INP and FCP are also reported per soft navigation, each metric
+    // carrying the navigation it belongs to (`navigationId`, `navigationURL`)
+    // where the browser exposes soft navigations. TTFB has no soft report.
+    onCLS(reportWebVitals, { reportSoftNavs: true });
+    onLCP(reportWebVitals, { reportSoftNavs: true });
+    onINP(reportWebVitals, { reportSoftNavs: true });
+    onFCP(reportWebVitals, { reportSoftNavs: true });
     onTTFB(reportWebVitals);
   }, []);
 }

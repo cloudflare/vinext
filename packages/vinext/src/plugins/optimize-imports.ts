@@ -11,16 +11,40 @@
  * React.createContext() in RSC environments where createContext doesn't exist.
  */
 
-import type { ESTree, Plugin, Rollup } from "vite";
-import { createRequire } from "node:module";
+import type { DevEnvironment, ESTree, Plugin, Rollup } from "vite";
 import fs from "node:fs/promises";
-import path, { toSlash } from "pathslash";
+import path from "pathslash";
 import MagicString from "magic-string";
 import type { ResolvedNextConfig } from "../config/next-config.js";
-import { collectBindingNames, getAstName, parseProgram } from "./ast-utils.js";
+import {
+  collectBindingNames,
+  getAstName,
+  parseProgram,
+  scriptParserLanguage,
+} from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
+import { setBoundedCacheEntry } from "../utils/bounded-cache.js";
+import { hasNextJsCondition } from "../utils/next-js-condition.js";
+import { packageNameFromSpecifier } from "../utils/package-name.js";
 import { escapeRegExp } from "../utils/regex.js";
 import { VIRTUAL_MODULE_ID_RE } from "../utils/virtual-module.js";
+
+// Barrel entries cached per environment, importer and specifier. A miss only
+// costs one resolve, so a large app that cycles past it stays correct.
+const MAX_ENTRY_PATH_CACHE_ENTRIES = 4_096;
+
+/**
+ * Prefix of the private ids the transform emits for bare sub-package sources
+ * (`import * as Slot from "@radix-ui/react-slot"` reached through "radix-ui").
+ * Each id carries its barrel entry and original source, so resolveId resolves
+ * it from the barrel (pnpm only links sub-packages next to the barrel) without
+ * redirecting the plain specifier for every importer. A global redirect also
+ * captured plugin-rsc's bare-package probes of the same specifier, which then
+ * re-entered plugin-rsc and never converged (cloudflare/vinext#3483). The
+ * leading NUL keeps these ids out of those probes and out of dep scanning.
+ */
+const OPTIMIZED_IMPORT_PREFIX = "\0vinext:optimized-import:";
+const OPTIMIZED_IMPORT_RE = /^\0vinext:optimized-import:/;
 
 /**
  * Read a file's contents, returning null on any error.
@@ -37,12 +61,10 @@ async function readFileSafe(filepath: string): Promise<string | null> {
 /** Nested conditional exports value (string path or nested conditions). */
 type ExportsValue = string | { [condition: string]: ExportsValue };
 
-/** Minimal package.json shape for entry point resolution. */
+/** The package.json fields read to find a barrel's package and its root export. */
 type PackageJson = {
   name?: string;
   exports?: Record<string, ExportsValue>;
-  module?: string;
-  main?: string;
 };
 
 type BarrelExportEntry = {
@@ -64,24 +86,15 @@ type BarrelExportEntry = {
 
 type BarrelExportMap = Map<string, BarrelExportEntry>;
 
-/** Caches used by the optimize-imports plugin, scoped to a plugin instance. */
-type BarrelCaches = {
-  /** Barrel export maps keyed by resolved entry file path. */
-  exportMapCache: Map<string, BarrelExportMap>;
-  /**
-   * Maps sub-package specifiers to the barrel entry path they were derived from,
-   * keyed by environment name ("rsc" | "ssr") so that divergent RSC/SSR barrel
-   * entries don't cross-contaminate each other's sub-package origin mappings.
-   * Using a per-environment map is consistent with entryPathCache, which is
-   * already environment-keyed via the "rsc:"/"ssr:" prefix on its cache keys.
-   */
-  subpkgOrigin: Map<string, Map<string, string>>;
-};
-
 // Vite doesn't publicly type `this.environment` on plugin hooks yet.
-// This cast type is used consistently across resolveId and transform handlers
-// so that when Vite adds proper typing it can be removed in one place.
-type PluginCtx = { environment?: { name?: string } };
+// This cast type is used in the transform handler so that when Vite adds proper typing it can be removed in one place.
+type PluginCtx = {
+  environment?: {
+    name?: string;
+    config?: { resolve: { conditions?: readonly string[] } };
+    depsOptimizer?: DevEnvironment["depsOptimizer"];
+  };
+};
 
 /**
  * Packages whose barrel imports are automatically optimized.
@@ -174,6 +187,23 @@ export const DEFAULT_OPTIMIZE_PACKAGES: string[] = [
 ];
 
 /**
+ * Names of the packages whose barrel imports are optimized. Like Next.js, which
+ * adds them all to `transpilePackages` (packages/next/src/build/webpack-config.ts,
+ * `finalTranspilePackages`), the server keeps these packages in its bundle: a
+ * barrel resolved as external can't be rewritten and loads whole.
+ */
+export function getOptimizedPackageNames(
+  optimizePackageImports: readonly string[] = [],
+  { includeDefaults = true }: { includeDefaults?: boolean } = {},
+): string[] {
+  const names = [
+    ...(includeDefaults ? DEFAULT_OPTIMIZE_PACKAGES : []),
+    ...optimizePackageImports,
+  ].map(packageNameFromSpecifier);
+  return [...new Set(names.filter((name): name is string => name !== null))];
+}
+
+/**
  * Packages whose subpath imports (`pkg/Sub`) are also optimized, in the RSC
  * environment only. Their subpath entries are themselves barrels: heroui's
  * Toast imports `UNSTABLE_ToastQueue` from "react-aria-components/Toast", whose
@@ -241,134 +271,33 @@ export function createOptimizedImportSourceMatcher(
     importFromPattern.test(code);
 }
 
-const SSR_EXPORT_CONDITIONS: ReadonlySet<string> = new Set(["import", "module", "node", "default"]);
-const RSC_EXPORT_CONDITIONS: ReadonlySet<string> = new Set([
-  "react-server",
-  ...SSR_EXPORT_CONDITIONS,
-]);
-
-/**
- * Resolve a package.json exports value to a string entry path.
- *
- * Follows the resolution rule of Node, Vite, webpack and Turbopack: the
- * package's own key order decides, so the first key that is an active
- * condition wins, recursing into nested objects. The active conditions are
- * those of a server environment importing ESM ("import", "module", "node",
- * "default"). When `preferReactServer` is true (RSC environment),
- * "react-server" is active too, so packages like `react` and `react-dom`
- * resolve their RSC-compatible entry points.
- */
-function resolveExportsValue(value: ExportsValue, preferReactServer: boolean): string | null {
-  if (typeof value === "string") return value;
-  if (typeof value === "object" && value !== null) {
-    // The "react-server" condition is active only in the RSC environment. SSR
-    // renders with the full React runtime and must not resolve react-server entries.
-    const conditions = preferReactServer ? RSC_EXPORT_CONDITIONS : SSR_EXPORT_CONDITIONS;
-    for (const [key, nested] of Object.entries(value)) {
-      if (!conditions.has(key) || nested === undefined) continue;
-      const resolved = resolveExportsValue(nested, preferReactServer);
-      if (resolved) return resolved;
-    }
-  }
-  return null;
+/** The root export of a package.json `exports` field, which may omit the "." key. */
+export function getRootExport(exports: Record<string, ExportsValue>): ExportsValue | undefined {
+  return Object.keys(exports).some((key) => key.startsWith(".")) ? exports["."] : exports;
 }
 
 /**
- * Result of resolving a package, including the directory and parsed package.json.
- * Used internally by resolvePackageInfo.
+ * Whether the package that owns a resolved barrel entry uses the "next-js"
+ * condition in its root export. Walks up from the entry to the package.json
+ * named `packageName`, so a nested copy reads its own manifest.
  */
-type PackageInfo = {
-  pkgDir: string;
-  pkgJson: PackageJson;
-};
-
-/**
- * Resolve a package name to its directory and parsed package.json.
- * Handles packages with strict `exports` fields that don't expose `./package.json`
- * by first resolving the main entry, then walking up to find the package root.
- */
-async function resolvePackageInfo(
-  packageName: string,
-  projectRoot: string,
-): Promise<PackageInfo | null> {
-  try {
-    const req = createRequire(path.join(projectRoot, "package.json"));
-
-    // Try resolving package.json directly (works for packages without strict exports)
-    try {
-      const pkgJsonPath = req.resolve(`${packageName}/package.json`);
-      const pkgDir = path.dirname(pkgJsonPath);
-      const pkgJson = JSON.parse(await fs.readFile(pkgJsonPath, "utf-8")) as PackageJson;
-      return { pkgDir, pkgJson };
-    } catch {
-      // Package has strict exports — resolve main entry and walk up to find package.json
+async function packageUsesNextJsCondition(entry: string, packageName: string): Promise<boolean> {
+  let dir = path.dirname(entry);
+  for (;;) {
+    const content = await readFileSafe(path.join(dir, "package.json"));
+    if (content !== null) {
       try {
-        const mainEntry = req.resolve(packageName);
-        let dir = path.dirname(mainEntry);
-        // Walk up until we find package.json with matching name
-        for (let i = 0; i < 10; i++) {
-          const candidate = path.join(dir, "package.json");
-          try {
-            const parsed = JSON.parse(await fs.readFile(candidate, "utf-8")) as PackageJson;
-            if (parsed.name === packageName) {
-              return { pkgDir: dir, pkgJson: parsed };
-            }
-          } catch {
-            // file doesn't exist or isn't parseable — keep walking up
-          }
-          const parent = path.dirname(dir);
-          if (parent === dir) break;
-          dir = parent;
+        const pkgJson = JSON.parse(content) as PackageJson;
+        if (pkgJson.name === packageName) {
+          return pkgJson.exports ? hasNextJsCondition(getRootExport(pkgJson.exports)) : false;
         }
       } catch {
-        return null;
+        // Not a readable manifest: keep walking up.
       }
     }
-
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Resolve a package name to its ESM entry file path.
- * Checks `exports["."]` → `module` → `main`, then falls back to require.resolve.
- * Pass `preferReactServer: true` in the RSC environment to make the "react-server"
- * export condition active when resolving the barrel entry.
- */
-async function resolvePackageEntry(
-  packageName: string,
-  projectRoot: string,
-  preferReactServer: boolean,
-): Promise<string | null> {
-  try {
-    const info = await resolvePackageInfo(packageName, projectRoot);
-    if (!info) return null;
-    const { pkgDir, pkgJson } = info;
-
-    if (pkgJson.exports) {
-      // NOTE: Only the root export (".") is checked here. Subpath exports like
-      // "./Button" or "./*" are intentionally ignored — this function resolves
-      // the barrel entry point, not individual sub-module paths.
-      const dotExport = pkgJson.exports["."];
-      if (dotExport) {
-        const entryPath = resolveExportsValue(dotExport, preferReactServer);
-        if (entryPath) {
-          return path.resolve(pkgDir, entryPath);
-        }
-      }
-    }
-
-    const entryField = pkgJson.module ?? pkgJson.main;
-    if (typeof entryField === "string") {
-      return path.resolve(pkgDir, entryField);
-    }
-
-    const req = createRequire(path.join(projectRoot, "package.json"));
-    return toSlash(req.resolve(packageName));
-  } catch {
-    return null;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
   }
 }
 
@@ -408,7 +337,9 @@ async function buildExportMapFromFile(
 
   let ast: ESTree.Program;
   try {
-    ast = parseProgram(content);
+    // Raw source from disk: TypeScript barrels (e.g. workspace packages that
+    // export `.ts` directly) must be parsed as TypeScript.
+    ast = parseProgram(content, { lang: scriptParserLanguage(filePath) ?? "jsx" });
   } catch {
     return new Map();
   }
@@ -437,12 +368,20 @@ async function buildExportMapFromFile(
   function declarationNames(node: ESTree.Node | null): Set<string> {
     const names = new Set<string>();
     if (!node) return names;
+    // `declare` statements are TypeScript-only and have no runtime binding.
+    if ("declare" in node && node.declare) return names;
     if (node.type === "FunctionDeclaration" || node.type === "ClassDeclaration") {
       collectBindingNames(node.id, names);
     } else if (node.type === "VariableDeclaration") {
       for (const declaration of node.declarations) {
         collectBindingNames(declaration.id, names);
       }
+    } else if (node.type === "TSEnumDeclaration") {
+      // TypeScript emits every non-ambient enum, `const enum` included, as a
+      // runtime binding. Namespaces are left out on purpose: one holding only
+      // types emits nothing, so mapping it could rewrite an import to a module
+      // without that export. Importing one keeps the whole-barrel import.
+      collectBindingNames(node.id, names);
     }
     return names;
   }
@@ -460,6 +399,8 @@ async function buildExportMapFromFile(
     // oxlint-disable-next-line typescript/switch-exhaustiveness-check
     switch (node.type) {
       case "ImportDeclaration": {
+        // TypeScript erases type-only imports, so they bind no runtime value.
+        if (node.importKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (!rawSource) break;
         const source = normalizeSource(rawSource);
@@ -470,6 +411,7 @@ async function buildExportMapFromFile(
               break;
             case "ImportSpecifier":
               {
+                if (spec.importKind === "type") break;
                 const name = getAstName(spec.imported);
                 if (name === null) break;
                 importBindings.set(spec.local.name, {
@@ -493,10 +435,11 @@ async function buildExportMapFromFile(
       case "FunctionDeclaration":
       case "ClassDeclaration":
       case "VariableDeclaration":
+      case "TSEnumDeclaration":
         recordLocalDeclaration(node);
         break;
       case "ExportNamedDeclaration":
-        recordLocalDeclaration(node.declaration);
+        if (node.exportKind !== "type") recordLocalDeclaration(node.declaration);
         break;
       default:
         break;
@@ -508,6 +451,8 @@ async function buildExportMapFromFile(
     // oxlint-disable-next-line typescript/switch-exhaustiveness-check
     switch (node.type) {
       case "ExportAllDeclaration": {
+        // `export type * from` re-exports only types, which TypeScript erases.
+        if (node.exportKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (!rawSource) break;
 
@@ -525,8 +470,20 @@ async function buildExportMapFromFile(
             // Includes TypeScript-first (.ts/.tsx/.cts/.mts) and JSX (.jsx) extensions
             // for TypeScript-first internal libraries and monorepo packages that may
             // not compile to .js. Also includes .cjs for CommonJS-style re-export files.
+            // A JavaScript extension may name a TypeScript source, as in
+            // NodeNext-style `export * from "./value.js"` next to `value.ts`.
+            // Try the substitutions Vite's resolver does (`tryCleanFsResolve`),
+            // in its order.
+            const jsExtension = /\.(?:js|mjs|cjs|jsx)$/.exec(subPath)?.[0];
+            const tsSources = jsExtension
+              ? [
+                  subPath.slice(0, -jsExtension.length) + jsExtension.replace("js", "ts"),
+                  ...(jsExtension === ".js" ? [`${subPath.slice(0, -3)}.tsx`] : []),
+                ]
+              : [];
             const candidates = [
               subPath,
+              ...tsSources,
               `${subPath}.js`,
               `${subPath}.mjs`,
               `${subPath}.cjs`,
@@ -573,11 +530,15 @@ async function buildExportMapFromFile(
       }
 
       case "ExportNamedDeclaration": {
+        // Type-only exports (`export type { T }`, `export interface I {}`,
+        // `export declare const x`) have no runtime value to import.
+        if (node.exportKind === "type") break;
         const rawSource = typeof node.source?.value === "string" ? node.source.value : null;
         if (rawSource) {
           const source = normalizeSource(rawSource);
           // export { A, B } from "sub-pkg"
           for (const spec of node.specifiers) {
+            if (spec.exportKind === "type") continue;
             const exported = getAstName(spec.exported);
             const local = getAstName(spec.local);
             if (exported !== null) {
@@ -591,6 +552,7 @@ async function buildExportMapFromFile(
         } else if (node.specifiers.length > 0) {
           // export { X } — look up X in importBindings
           for (const spec of node.specifiers) {
+            if (spec.exportKind === "type") continue;
             const exported = getAstName(spec.exported);
             const local = getAstName(spec.local);
             if (exported === null || local === null) continue;
@@ -710,38 +672,64 @@ async function resolveFileId(
   importer: string,
 ): Promise<string | null> {
   const resolved = await ctx.resolve(source, importer, { skipSelf: true });
-  if (!resolved || resolved.external || !path.isAbsolute(resolved.id)) return null;
-  return resolved.id;
+  return resolved && !resolved.external && path.isAbsolute(resolved.id) ? resolved.id : null;
+}
+
+// A raw/url (or custom loader) query changes the module exports. Only Vite's
+// dependency version query can be removed before reading the barrel file.
+function canAnalyzeFileId(id: string): boolean {
+  if (!path.isAbsolute(id)) return false;
+  const query = id.indexOf("?");
+  return query === -1 || /^\?v=\w+$/.test(id.slice(query));
+}
+
+/**
+ * Resolve a barrel to the source file Vite loads for this importer, for
+ * export and directive analysis. Going through Vite applies the environment's
+ * conditions in the package's own `exports` key order (cloudflare/vinext#4851),
+ * aliases, and the copy installed next to the importer. Returns null for
+ * external, virtual and non-`?v=` query results, which keep their import.
+ */
+async function resolveBarrelEntry(
+  ctx: Pick<Rollup.PluginContext, "resolve">,
+  source: string,
+  importer: string,
+): Promise<string | null> {
+  const id = await resolveFileId(ctx, source, importer);
+  if (!id || !canAnalyzeFileId(id)) return null;
+  const query = id.indexOf("?");
+  const file = query === -1 ? id : id.slice(0, query);
+  const depsOptimizer = (ctx as PluginCtx).environment?.depsOptimizer;
+  if (depsOptimizer?.isOptimizedDepFile(id)) {
+    // Analyze the source Vite pre-bundled, not the prebundle: bundling erases
+    // directive boundaries and would expose client-only code to RSC again.
+    // Match by file, like Vite: nested copies are recorded under ids such as
+    // "parent > pkg".
+    const info = depsOptimizer.metadata.depInfoList.find((dep) => dep.file === file);
+    return info?.src && canAnalyzeFileId(info.src) ? info.src.replace(/\?.*$/, "") : null;
+  }
+  return file;
 }
 
 /**
  * Creates the vinext:optimize-imports Vite plugin.
  *
  * @param nextConfig - Resolved Next.js config (may be undefined before config hook runs).
- * @param getRoot - Returns the current project root (set by the vinext:config hook).
  */
 export function createOptimizeImportsPlugin(
   getNextConfig: () => ResolvedNextConfig | undefined,
-  getRoot: () => string,
 ): Plugin {
-  const barrelCaches: BarrelCaches = {
-    exportMapCache: new Map<string, BarrelExportMap>(),
-    subpkgOrigin: new Map<string, Map<string, string>>(),
-  };
-  // Cache resolved entry paths — resolvePackageEntry does require.resolve, file I/O,
-  // and dir-walking on every call; caching avoids repeating that work for each
-  // file that imports from the same barrel package.
+  /** Barrel export maps keyed by resolved entry file path. */
+  const exportMapCache = new Map<string, BarrelExportMap>();
+  // Barrel entries resolved per environment, importer and specifier: importers
+  // can see different installed copies or aliases of the same package, and
+  // each environment resolves its own conditions. Bounded: a long dev session
+  // keeps adding importers (renamed and deleted files included) between the
+  // rebuilds that clear it.
   const entryPathCache = new Map<string, string | null>();
   let optimizedPackages: Set<string> = new Set();
   let hasOptimizedImportSource: (code: string) => boolean = () => false;
   let hasOptimizedRscImportSource: (code: string) => boolean = () => false;
-  // Tracks barrel entries whose sub-package origins have already been registered,
-  // so repeated imports of the same barrel (across many files) don't redundantly
-  // iterate the full export map. Keys are `${envKey}:${barrelEntry}` so that RSC
-  // and SSR each maintain their own registration — if both environments share the
-  // same barrel entry path, RSC registering first must not prevent SSR from
-  // running its own inner loop and populating its own subpkgOrigin map.
-  const registeredBarrels = new Set<string>();
 
   // `satisfies Plugin` gives a structural type-check at the object literal in addition
   // to the `: Plugin` return type annotation on the function, catching hook name typos
@@ -765,31 +753,28 @@ export function createOptimizeImportsPlugin(
         SUBPATH_OPTIMIZE_PACKAGES,
       );
       // Clear all caches across rebuilds so stale data doesn't linger.
-      // exportMapCache and subpkgOrigin hold barrel AST analysis and sub-package
-      // origin mappings which may change if a dependency is updated mid-dev.
+      // exportMapCache holds barrel AST analysis, which may change if a
+      // dependency is updated mid-dev.
       entryPathCache.clear();
-      barrelCaches.exportMapCache.clear();
-      barrelCaches.subpkgOrigin.clear();
-      registeredBarrels.clear();
+      exportMapCache.clear();
     },
 
-    async resolveId(source) {
-      // Only apply on server environments (RSC/SSR). The client uses Vite's
-      // dep optimizer which handles barrel CJS→ESM conversion correctly.
-      if ((this as PluginCtx).environment?.name === "client") return;
-      // Resolve sub-package specifiers that were introduced by barrel optimization.
-      // In pnpm strict mode, sub-packages like @radix-ui/react-slot are only
-      // resolvable from the barrel package's location, not from user code.
-      // Use Vite's own resolver (not createRequire) so it picks the ESM entry.
-      // subpkgOrigin is keyed like the transform below, which registers every
-      // specifier it emits in its own environment's map. The other environment's
-      // map may hold specifiers this one never emits, such as packages behind a
-      // "use client" boundary in RSC.
-      const envKey = (this as PluginCtx).environment?.name === "rsc" ? "rsc" : "ssr";
-      const barrelEntry = barrelCaches.subpkgOrigin.get(envKey)?.get(source);
-      if (!barrelEntry) return;
-      const resolved = await this.resolve(source, barrelEntry, { skipSelf: true });
-      return resolved ?? undefined;
+    resolveId: {
+      // Only the private ids emitted by the transform below. Plain specifiers
+      // are never redirected: the app's own direct import of a sub-package must
+      // resolve from the app, and other plugins' probes from their importer.
+      filter: { id: OPTIMIZED_IMPORT_RE },
+      async handler(id, _importer, options) {
+        const [barrelEntry, source] = JSON.parse(id.slice(OPTIMIZED_IMPORT_PREFIX.length)) as [
+          string,
+          string,
+        ];
+        // In pnpm strict mode, sub-packages like @radix-ui/react-slot are only
+        // resolvable from the barrel package's location, not from user code.
+        // Vite's resolver applies this environment's conditions. The whole
+        // result (virtual ids, externals, meta) is returned as-is.
+        return this.resolve(source, barrelEntry, { ...options, skipSelf: true });
+      },
     },
 
     transform: {
@@ -797,7 +782,10 @@ export function createOptimizeImportsPlugin(
         id: {
           // Dev serves dependencies that are not pre-bundled (e.g. heroui, which
           // plugin-rsc excludes for server environments) with a `?v=` query.
-          include: /\.(tsx?|jsx?|mjs)(?:\?v=\w+)?$/,
+          // An Edge route's own module copy carries vinext's runtime qualifier
+          // (cloudflare/vinext#2935, plugins/app-route-runtime.ts).
+          include:
+            /\.(tsx?|jsx?|mjs)(?:\?v=\w+|\?(?:[^#]+&)?__vinext_app_runtime=(?:edge|nodejs)(?:&[^#]*)?)?$/,
           exclude: VIRTUAL_MODULE_ID_RE,
         },
         code: /\bimport\b[\s\S]*\bfrom\b/,
@@ -833,7 +821,6 @@ export function createOptimizeImportsPlugin(
 
         const s = new MagicString(code);
         let hasChanges = false;
-        const root = getRoot();
 
         for (const node of ast.body) {
           if (node.type !== "ImportDeclaration") continue;
@@ -846,31 +833,42 @@ export function createOptimizeImportsPlugin(
             isOptimizedSubpath(importSource, SUBPATH_OPTIMIZE_PACKAGES);
           if (!isSubpath && !packages.has(importSource)) continue;
 
-          // Build or retrieve the barrel export map for this package.
-          // Cache the resolved entry path to avoid repeated FS work.
-          // The cache key includes the environment prefix because RSC resolves the
-          // "react-server" export condition while SSR uses the standard conditions —
-          // the same package can have different barrel entry paths in each environment.
+          // Build or retrieve the barrel export map for this package. Both
+          // kinds of entry go through Vite's resolver from the importer: it
+          // applies the environment's conditions and `exports` patterns, and
+          // finds the copy of the package installed next to the importer.
           let barrelEntry: string | null | undefined;
           if (isSubpath) {
-            // Subpath entries go through Vite's resolver from the importer: it
-            // applies the environment's conditions and `exports` patterns, and
-            // finds the copy of the package nested next to the importer.
-            barrelEntry = await resolveFileId(this, importSource, id);
-            if (barrelEntry) barrelEntry = barrelEntry.replace(/\?.*$/, "");
+            barrelEntry = await resolveBarrelEntry(this, importSource, id);
           } else {
-            const cacheKey = `${preferReactServer ? "rsc" : "ssr"}:${importSource}`;
+            // With Cache Components, environments that resolve "next-js" leave
+            // imports of packages that use it to Vite, which picks the build
+            // (cloudflare/vinext#4302).
+            const skipNextJs =
+              getNextConfig()?.cacheComponents === true &&
+              env?.config?.resolve.conditions?.includes("next-js") === true;
+            const cacheKey = JSON.stringify([env?.name ?? "ssr", skipNextJs, id, importSource]);
             barrelEntry = entryPathCache.get(cacheKey);
             if (barrelEntry === undefined) {
-              barrelEntry = await resolvePackageEntry(importSource, root, preferReactServer);
-              entryPathCache.set(cacheKey, barrelEntry ?? null);
+              barrelEntry = await resolveBarrelEntry(this, importSource, id);
+              const packageName = packageNameFromSpecifier(importSource);
+              if (
+                barrelEntry &&
+                skipNextJs &&
+                packageName &&
+                (await packageUsesNextJsCondition(barrelEntry, packageName))
+              ) {
+                barrelEntry = null;
+              }
+              setBoundedCacheEntry(
+                entryPathCache,
+                cacheKey,
+                barrelEntry ?? null,
+                MAX_ENTRY_PATH_CACHE_ENTRIES,
+              );
             }
           }
-          const exportMap = await buildBarrelExportMap(
-            barrelEntry,
-            readFileSafe,
-            barrelCaches.exportMapCache,
-          );
+          const exportMap = await buildBarrelExportMap(barrelEntry, readFileSafe, exportMapCache);
           if (!exportMap || !barrelEntry) continue;
           // The module to import a name from in this environment, stopping at
           // the module that this environment replaces with references.
@@ -879,42 +877,6 @@ export function createOptimizeImportsPlugin(
             const boundary = preferReactServer ? entry?.rscBoundary : entry?.ssrBoundary;
             return boundary ? { source: boundary, isNamespace: false, originalName: name } : entry;
           };
-
-          // Register sub-package sources so resolveId can find them from
-          // the barrel's context (needed for pnpm strict hoisting).
-          // Only bare specifiers (npm packages) need this — absolute paths are
-          // already fully resolved and don't require context-aware resolution.
-          // Gate with registeredBarrels so files that all import from the same
-          // barrel don't each re-iterate the full export map.
-          // subpkgOrigin is keyed by environment ("rsc"/"ssr") so that divergent
-          // barrel entries (e.g. react-server vs import condition) stay isolated.
-          // registeredBarrels is likewise keyed by `${envKey}:${barrelEntry}` so
-          // that RSC and SSR each get their own registration — if both environments
-          // share the same barrel entry path (common when the package has no
-          // react-server export condition), RSC registers first, but SSR must still
-          // run the inner loop so it populates its own subpkgOrigin map.
-          const envKey = preferReactServer ? "rsc" : "ssr";
-          const registeredKey = `${envKey}:${barrelEntry}`;
-          // Subpath imports emit already-resolved ids for package sources below.
-          if (!isSubpath && !registeredBarrels.has(registeredKey)) {
-            registeredBarrels.add(registeredKey);
-            let envOriginMap = barrelCaches.subpkgOrigin.get(envKey);
-            if (!envOriginMap) {
-              envOriginMap = new Map<string, string>();
-              barrelCaches.subpkgOrigin.set(envKey, envOriginMap);
-            }
-            for (const name of exportMap.keys()) {
-              // Only the sources this environment can emit, so a package behind
-              // a boundary isn't registered.
-              const source = getEntry(name)!.source;
-              if (!source.startsWith("/") && !source.startsWith(".") && !envOriginMap.has(source)) {
-                // First barrel to register this specifier (within this environment) wins.
-                // Sub-package specifiers are keyed per environment so that RSC and SSR
-                // barrel entries don't cross-contaminate each other's resolution context.
-                envOriginMap.set(source, barrelEntry);
-              }
-            }
-          }
 
           // Check if ALL specifiers can be resolved. If any can't, leave the import unchanged.
           const specifiers: Array<{ local: string; imported: string }> = [];
@@ -974,14 +936,17 @@ export function createOptimizeImportsPlugin(
             continue;
           }
 
-          // A subpath entry that defines (or is the boundary for) every imported
-          // name gains nothing from a rewrite.
-          if (
-            isSubpath &&
-            specifiers.every(({ imported }) => getEntry(imported)?.source === barrelEntry)
-          ) {
-            continue;
-          }
+          // An entry that defines every imported name itself (like react-icons'
+          // entries) gains nothing from a rewrite, which would only bypass its
+          // prebundle. A subpath entry that is the boundary for every name is
+          // left alone too.
+          const entryDefinesEveryName = specifiers.every(({ imported }) => {
+            if (isSubpath) return getEntry(imported)?.source === barrelEntry;
+            const entry = exportMap.get(imported);
+            const boundary = preferReactServer ? entry?.rscBoundary : entry?.ssrBoundary;
+            return entry?.source === barrelEntry && !boundary;
+          });
+          if (entryDefinesEveryName) continue;
 
           // Package sources of a subpath entry resolve from the entry's own
           // location, which may hold a different version than the importer sees.
@@ -991,7 +956,15 @@ export function createOptimizeImportsPlugin(
               const source = getEntry(imported)?.source;
               if (!source || path.isAbsolute(source) || resolvedPackageSources.has(source))
                 continue;
-              const resolvedId = await resolveFileId(this, source, barrelEntry);
+              const resolved = await this.resolve(source, barrelEntry, { skipSelf: true });
+              // An external source (under `ssr.external: true`) stays a bare
+              // import, bound below to the entry it is resolved from: the same
+              // request the entry itself makes.
+              const resolvedId = resolved?.external
+                ? source
+                : resolved && path.isAbsolute(resolved.id)
+                  ? resolved.id
+                  : null;
               if (!resolvedId) {
                 allResolved = false;
                 break;
@@ -1013,14 +986,16 @@ export function createOptimizeImportsPlugin(
           for (const { local, imported } of specifiers) {
             const entry = getEntry(imported);
             if (!entry) continue;
-            // Sources in the export map are already absolute paths (for file references)
-            // or bare package specifiers — no further resolution needed.
-            // TODO: barrel sources without extensions (e.g. `"./chunk"`) produce
-            // extensionless absolute paths (e.g. `/node_modules/lodash-es/chunk`).
-            // Vite's resolver handles extension resolution on these paths, so this
-            // works in practice, but a future improvement would be to resolve the
-            // extension here (or verify via the barrel AST that the file exists).
-            const resolvedSource = resolvedPackageSources.get(entry.source) ?? entry.source;
+            // Sources in the export map are absolute paths (for file references)
+            // or bare package specifiers. Extensionless absolute paths (e.g.
+            // `/node_modules/lodash-es/chunk`) are left to Vite's resolver.
+            // Bare specifiers of a root barrel become private ids bound to the
+            // barrel; subpath barrels already resolved theirs above.
+            let resolvedSource = resolvedPackageSources.get(entry.source) ?? entry.source;
+            if (!path.isAbsolute(resolvedSource) && !resolvedSource.startsWith(".")) {
+              resolvedSource =
+                OPTIMIZED_IMPORT_PREFIX + JSON.stringify([barrelEntry, resolvedSource]);
+            }
             // Key on both resolved source and isNamespace: a named import and a
             // namespace import from the same sub-module must produce separate
             // import statements.

@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import { createBuilder } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { resolveInstalledPackage } from "../packages/vinext/src/utils/installed-package.js";
 import {
   getReportedSentryTransactions,
   recordSentryEnvelope,
@@ -60,9 +61,10 @@ describe("Sentry Node production instrumentation", () => {
         },
       }),
     );
-    const appRequire = createRequire(path.join(root, "package.json"));
-    expect(() => appRequire.resolve("next/package.json")).toThrow();
-    expect(() => appRequire.resolve("@opentelemetry/api")).toThrow();
+    // What the app installed, not what pnpm's bin shims expose on NODE_PATH
+    // (node_modules/.pnpm/node_modules holds every hoisted workspace package).
+    expect(() => resolveInstalledPackage(root, "next/package.json")).toThrow();
+    expect(() => resolveInstalledPackage(root, "@opentelemetry/api")).toThrow();
 
     fs.writeFileSync(
       path.join(root, "next.config.mjs"),
@@ -151,6 +153,8 @@ await new Promise((resolve) => setTimeout(resolve, 750));\n`,
           ...process.env,
           NODE_ENV: "production",
           NODE_OPTIONS: "",
+          // The built app must start with only its own node_modules.
+          NODE_PATH: "",
           SENTRY_DSN: `http://public@127.0.0.1:${address.port}/1`,
         },
         timeout: 30_000,

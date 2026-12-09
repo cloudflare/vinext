@@ -4,6 +4,22 @@ export type ScriptParserLanguage = "js" | "jsx" | "ts" | "tsx";
 
 const SCRIPT_MODULE_EXTENSION_RE = /^\.(?:[cm]?[jt]s|[jt]sx)$/i;
 export const SCRIPT_MODULE_ID_RE = /\.(?:[cm]?[jt]s|[jt]sx)(?:[?#].*)?$/i;
+
+// This block-comment expression cannot span an earlier closing delimiter. Keep
+// it deterministic: this regex runs in native hook filters and the JS fast
+// guard, so nested repetition around a lazy `.*?` would permit exponential
+// backtracking on repeated comments followed by a near-match.
+const BLOCK_COMMENT_PATTERN = String.raw`\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/`;
+export const JAVASCRIPT_TRIVIA_PATTERN = String.raw`(?:\s|${BLOCK_COMMENT_PATTERN}|\/\/[^\r\n\u2028\u2029]*)*`;
+const UNICODE_IDENTIFIER_ESCAPE_PATTERN = String.raw`\\u(?:[\dA-Fa-f]{4}|\{[\dA-Fa-f]+\})`;
+/**
+ * Source text that may be an `import.meta.url` (or `import.meta?.url`) read,
+ * tolerating whitespace, comments and unicode-escaped `url` between the tokens.
+ * Over-inclusive by design: a cheap native-filter/fast-guard pre-pass before an
+ * exact AST check. Compile with the `u` flag.
+ */
+export const IMPORT_META_URL_CANDIDATE_PATTERN = String.raw`\bimport${JAVASCRIPT_TRIVIA_PATTERN}\.${JAVASCRIPT_TRIVIA_PATTERN}meta${JAVASCRIPT_TRIVIA_PATTERN}\??\.${JAVASCRIPT_TRIVIA_PATTERN}(?:u|${UNICODE_IDENTIFIER_ESCAPE_PATTERN})(?:r|${UNICODE_IDENTIFIER_ESCAPE_PATTERN})(?:l|${UNICODE_IDENTIFIER_ESCAPE_PATTERN})`;
+export const IMPORT_META_URL_CANDIDATE_RE = new RegExp(IMPORT_META_URL_CANDIDATE_PATTERN, "u");
 /**
  * Cheap pre-parse gate for plugins that only transform *dynamic* `import(...)`.
  *
@@ -108,6 +124,21 @@ export function parseModuleRecord(code: string, lang: ParserOptions["lang"]): Mo
 }
 
 /**
+ * Parse `code` as {@link parseProgram} does, or return `null` on syntax
+ * errors, handing back the module record at once and the ESTree program only
+ * when `program` is read: oxc deserializes the JS AST lazily, on first read
+ * (oxc-parser src-js/wrap.js), and that deserialization is most of a parse's
+ * cost. For a caller that needs the program only for some modules.
+ */
+export function parseModuleLazily(
+  code: string,
+  options?: ParserOptions,
+): { readonly module: ModuleRecord; readonly program: ESTree.Program } | null {
+  const result = parseSync(PARSE_FILENAME, code, { ...PROGRAM_PARSER_DEFAULTS, ...options });
+  return result.errors.length > 0 ? null : result;
+}
+
+/**
  * One whitespace character or comment. Each alternative can only match one
  * way (a block comment stops at the first `*\/`, a line comment runs to the
  * line end), so repeating it cannot backtrack exponentially.
@@ -171,6 +202,86 @@ const SKIP_CHILD_KEYS = new Set(["type", "parent", "loc", "start", "end"]);
 
 export function isIdentifierNamed(value: ESTree.Node | null | undefined, name: string): boolean {
   return value?.type === "Identifier" && value.name === name;
+}
+
+function isImportMetaNode(value: ESTree.Node): boolean {
+  return (
+    value.type === "MetaProperty" &&
+    isIdentifierNamed(value.meta, "import") &&
+    isIdentifierNamed(value.property, "meta")
+  );
+}
+
+/** Matches the plain `import.meta.url` member expression (not `import.meta?.url`). */
+export function isImportMetaUrlNode(value: ESTree.Node): value is ESTree.MemberExpression {
+  return (
+    value.type === "MemberExpression" &&
+    isImportMetaNode(value.object) &&
+    isIdentifierNamed(value.property, "url")
+  );
+}
+
+/** Whether the module's directive prologue contains `directive` (e.g. `"use client"`). */
+export function hasDirective(ast: ESTree.Program, directive: string): boolean {
+  for (const statement of ast.body) {
+    if (
+      statement.type !== "ExpressionStatement" ||
+      !("directive" in statement) ||
+      typeof statement.directive !== "string"
+    ) {
+      return false;
+    }
+    if (statement.directive === directive) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the module's directive prologue holds a directive whose decoded
+ * value satisfies `matches`. Unlike {@link hasDirective}, which compares the
+ * raw text, `"use client"` counts as `use client`, as Next.js compares
+ * the cooked string value
+ * (crates/next-custom-transforms/src/transforms/react_server_components.rs:426-427).
+ */
+export function hasDirectiveMatching(
+  ast: ESTree.Program,
+  matches: (directive: string) => boolean,
+): boolean {
+  for (const statement of ast.body) {
+    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") {
+      return false;
+    }
+    const { expression } = statement;
+    if (expression.type === "Literal" && typeof expression.value === "string") {
+      if (matches(expression.value)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Offset just past a module's hashbang and directive prologue (`"use client"`,
+ * `"use server"`, ...). Code injected here keeps the shebang on line 1 and the
+ * directives first, so later directive detection still sees them.
+ */
+export function findDirectivePrologueEnd(ast: ESTree.Program): number {
+  // A shebang (`#!...`) lives outside ast.body but must stay the first bytes of
+  // the file, so the injection floor starts after it. Inserting at offset 0
+  // would move the shebang off line 1 and produce invalid output.
+  let end = ast.hashbang?.end ?? 0;
+
+  for (const statement of ast.body) {
+    if (
+      statement.type !== "ExpressionStatement" ||
+      statement.expression.type !== "Literal" ||
+      typeof statement.expression.value !== "string"
+    ) {
+      break;
+    }
+    end = statement.end;
+  }
+
+  return end;
 }
 
 export function getAstName(node: ESTree.Node | null | undefined): string | null {
@@ -253,6 +364,47 @@ export function forEachAstChild(node: ESTree.Node, callback: (child: ESTree.Node
 export function walkAst(node: ESTree.Node, visitor: (node: ESTree.Node) => boolean | void): void {
   if (visitor(node) === false) return;
   forEachAstChild(node, (child) => walkAst(child, visitor));
+}
+
+/**
+ * How many declarations in the module bind each name, in any scope. A name
+ * declared once is safe to follow without scope analysis: nothing shadows it.
+ */
+export function declarationCounts(program: ESTree.Program): Map<string, number> {
+  const counts = new Map<string, number>();
+  const declare = (node: ESTree.Node | null | undefined) => {
+    const names = new Set<string>();
+    collectBindingNames(node, names);
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  };
+  walkAst(program, (node) => {
+    // Only declarations can bind a name.
+    // oxlint-disable-next-line typescript/switch-exhaustiveness-check
+    switch (node.type) {
+      case "VariableDeclarator":
+        declare(node.id);
+        break;
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression":
+        if ("id" in node) declare(node.id);
+        for (const param of node.params) declare(param);
+        break;
+      case "ClassDeclaration":
+      case "ClassExpression":
+        declare(node.id);
+        break;
+      case "CatchClause":
+        declare(node.param);
+        break;
+      case "ImportDeclaration":
+        for (const specifier of node.specifiers) declare(specifier.local);
+        break;
+      default:
+        break;
+    }
+  });
+  return counts;
 }
 
 export function collectBindingNames(

@@ -15,6 +15,14 @@ export const metadata = {
 
 Development, bundling, and production builds run on Vite 8 instead of the Next.js compiler toolchain. Vite plugins can extend the build, while webpack plugins and framework-specific build internals do not carry over automatically.
 
+Like Next.js, vinext resolves the `next-js` package export condition when `cacheComponents` is enabled. Next.js resolves it in the code it bundles for the browser and the Node.js runtime, except middleware, `proxy.ts`, and `instrumentation.ts`. vinext resolves it in everything its `client`, `rsc`, and `ssr` environments bundle, so:
+
+- middleware, `proxy.ts`, `instrumentation.ts`, and routes with `runtime = "edge"`, which share an environment with other routes, resolve it too;
+- packages that Next.js loads unbundled but vinext bundles resolve it, such as `serverExternalPackages` on Cloudflare Workers and Pages Router dependencies bundled into the `ssr` environment;
+- dependencies that vinext leaves to another bundler, environment, or runtime don't, such as the ones Nitro bundles with its own conditions, a Pages Router app's Cloudflare Worker when its environment isn't named `ssr`, or, in Pages Router Node builds, the dependencies of native ESM packages loaded unbundled (the development server bundles them, so it resolves `next-js` there).
+
+When the condition is on, a package that uses `next-js` anywhere in its root export isn't split by `optimizePackageImports`, even if the environment resolves another branch of it. In Pages Router Node builds, a native ESM package that uses `next-js` anywhere in its `exports` or `imports` is bundled rather than loaded unbundled, even for an entry that doesn't use it.
+
 ## Build output file names
 
 Production client JS, CSS, and Web Worker files use hash-only names, so component and source file names never appear in public asset URLs:
@@ -48,6 +56,12 @@ npm install react@latest react-dom@latest react-server-dom-webpack@latest
 
 Keep `react-server-dom-webpack` in your own `package.json`, as `vinext init` sets it up. Without it, the App Router falls back to the copy bundled with `@vitejs/plugin-rsc`.
 
+### `react-dom/server` in Route Handlers and Server Components
+
+As in Next.js, Route Handlers and Server Components can render React to HTML through `react-dom/server.edge` or `react-dom/server.browser`, and a library that imports `react-dom/server` (such as `@react-email/render`) works there too. The render runs in the SSR environment with its React, and the Route Handler keeps running as a server module, so it can still call `"use server"` functions.
+
+Only the streaming APIs are available there, as in Next.js: `renderToReadableStream` and `resume`. `renderToString` and `renderToStaticMarkup` throw. Importing `react-dom/server` itself from your app code fails the build with Next.js's message; import `react-dom/server.edge`, or return the content as a Server Component.
+
 ## Deployment
 
 Cloudflare Workers is the primary native target. Standalone Node output and Nitro adapters cover other hosts. Next.js route config values such as `runtime` and `preferredRegion` don't choose where code runs, because runtime placement belongs to the selected deployment adapter. Outside `cacheComponents`, `runtime = "edge"` still opts an App Router page out of ISR, as it does in Next.js.
@@ -59,6 +73,8 @@ On Nitro, middleware runs for `public/` files on presets where Nitro's own serve
 ## Images
 
 Only the production image endpoint enforces `images.localPatterns`. The dev server serves any local source, because Vite serves statically imported images from their source paths, which no pattern names.
+
+On Cloudflare Workers, `/_next/image` fetches an allowed remote source with the Worker's `fetch()`, which cannot be pinned to an address checked beforehand as Next.js pins its Node.js request. The Worker rejects a private or loopback IP address and a `localhost` host, at each redirect too, unless `images.dangerouslyAllowLocalIP` is set, and leaves hostnames that resolve to private addresses to Cloudflare's network, which does not route a deployed Worker's subrequests there. A Worker run locally, with `wrangler dev` or the dev server's workerd, has no such protection: an allowed hostname that resolves to a private address is fetched.
 
 `images.localPatterns` and `images.remotePatterns` globs support only `*` and `**`. Next.js matches them with picomatch, which also accepts braces, `?` and character classes. In `remotePatterns` pathnames, `**` matches across segments wherever it appears, where picomatch treats a `**` inside a segment like `*`.
 
@@ -104,11 +120,23 @@ Under `dynamicParams = false`, Next.js checks a request against the params its b
 
 Like Next.js, a client navigation renders only below the layouts the client already holds, so a shared layout's server code doesn't run again. vinext does this only for renders it never stores: every render in development, and in production draft-mode requests and routes with `runtime = "edge"`, `dynamic = "force-dynamic"`, `revalidate = 0`, or a dynamic segment without `generateStaticParams`. A route that reads `cookies()` or `headers()` without route config renders every layout on each navigation in production, because vinext learns that it's dynamic only while rendering it, where Next.js knows from its build. In development the same route skips the held layouts. To skip them in production too, export `dynamic = "force-dynamic"` from the route's `layout.tsx`.
 
+## Partial prerendering
+
+With `cacheComponents`, vinext resumes stored shells as Next.js does (see [Partial prerendering](/docs/caching#partial-prerendering)), with these differences:
+
+- Next.js prerenders a route's shells at build. vinext renders a path in full on its first request and, when that render is dynamic, produces the path's own shell after it, and renders a fallback shell on the first request that needs it.
+- On a Workers Cache deployment, a path the deploy manifest certifies as static is dispatched without its query, unless a `next.config` header sets its cache policy, so a resumed shell's `useSearchParams()` holes, and a client page's `searchParams`, render in the browser, as the path's static render does.
+- Under Partial Prefetching (see [Partial Prefetching](/docs/caching#partial-prefetching)), Next.js prefetches each segment on its own and uses a static request when the shell holds every cache it needs. vinext prefetches the whole page in one request, and a `prefetch={true}` prefetch always renders for the request.
+
 ## Routing config
 
 Like Next.js, vinext doesn't check the regexes in `redirects`, `rewrites`, and `headers` sources, in `has` and `missing` values, or in middleware matchers for catastrophic backtracking. They run as written against request paths, headers, cookies, query values, and hosts, so avoid nested or overlapping repeats such as `(a+)+` in these patterns.
 
 Under `trailingSlash` or `skipTrailingSlashRedirect`, a middleware matcher source that keeps a slash after its last segment, such as `"/admin/"` or `"/admin/(.*)"`, runs middleware for `/admin/`. Next.js tests that request a second time without the slash, and when that test fails it answers with an empty `200` without running middleware or rendering the page. In both, a source that rejects slashed paths, such as `"/admin/((?!.*\\/$).*)"`, doesn't run middleware for a path like `/admin/users/`.
+
+## Rewrites and redirects
+
+A param in the host of an external rewrite or redirect destination, such as `https://:tenant.example.com/`, can only supply hostname characters. vinext percent-encodes it, so a value containing `/`, `?`, `#`, `@`, `\` or `:` makes the destination invalid: a rewrite gets a 500, and a redirect's `Location` has an invalid host the browser won't follow. Next.js inserts the value as is, so a request-controlled `has` capture can send a redirect, or a rewrite's proxy along with the request headers it forwards, to another host. Ordinary host labels behave the same in both. Put path segments in the destination path (`https://:host/:prefix/api`) rather than in a host param.
 
 ## Compatibility
 

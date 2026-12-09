@@ -32,6 +32,11 @@ import { isFetchForbiddenStandIn } from "../server/fetch-forbidden-method.js";
 import { compileConfigSource, execConfigSource, matchConfigPattern } from "./config-source.js";
 import { requestContextFromRequest, type RequestContext } from "./request-context.js";
 import { isExternalUrl } from "../utils/external-url.js";
+import {
+  getDomainLocaleOrigin,
+  isDomainLocaleUrl,
+  type DomainLocale,
+} from "../utils/domain-locale.js";
 import { canonicalizeLocalDestination } from "../routing/utils.js";
 import { attachRequestCfMetadata } from "../server/request-pipeline.js";
 import {
@@ -396,13 +401,30 @@ function _emptyParams(): Record<string, string> {
   return Object.create(null) as Record<string, string>;
 }
 
+function _getSafeHasParamName(condition: HasCondition): string {
+  // Mirrors Next.js matchHas/getSafeParamName: header keys are lowercased
+  // before keeping only ASCII letters; query/cookie keys keep case.
+  const key = condition.type === "header" ? condition.key.toLowerCase() : condition.key;
+  return key.replace(/[^A-Za-z]/g, "");
+}
+
 function _matchConditionValue(
   actualValue: string,
-  expectedValue: string | undefined,
+  condition: HasCondition,
 ): Record<string, string> | null {
+  const expectedValue = condition.value;
   // Next.js treats an omitted or empty condition value as a presence check.
-  // Its matchHas helper also requires the actual value to be non-empty.
-  if (!expectedValue) return actualValue ? _emptyParams() : null;
+  // Its matchHas helper also requires the actual value to be non-empty, and
+  // captures the matched value under the sanitized key (except for host).
+  if (!expectedValue) {
+    if (!actualValue) return null;
+    const params = _emptyParams();
+    if (condition.type !== "host") {
+      const paramName = _getSafeHasParamName(condition);
+      if (paramName) params[paramName] = actualValue;
+    }
+    return params;
+  }
 
   const re = _cachedConditionRegex(expectedValue);
   if (re) {
@@ -414,6 +436,8 @@ function _matchConditionValue(
       for (const [key, value] of Object.entries(match.groups)) {
         if (value !== undefined) params[key] = value;
       }
+    } else if (condition.type === "host" && match[0]) {
+      params.host = match[0];
     }
     return params;
   }
@@ -433,28 +457,35 @@ function matchSingleCondition(
     case "header": {
       const headerValue = ctx.headers.get(condition.key);
       if (headerValue === null) return null;
-      return _matchConditionValue(headerValue, condition.value);
+      return _matchConditionValue(headerValue, condition);
     }
     case "cookie": {
       if (!Object.hasOwn(ctx.cookies, condition.key)) return null;
       const cookieValue = ctx.cookies[condition.key];
-      return _matchConditionValue(cookieValue, condition.value);
+      return _matchConditionValue(cookieValue, condition);
     }
     case "query": {
       const queryValues = ctx.query.getAll(condition.key);
       if (queryValues.length === 0) return null;
       // Next.js checks presence against the parsed value, and a duplicate key
-      // is a truthy array even when its values are empty.
-      if (!condition.value && queryValues.length > 1) return _emptyParams();
+      // is a truthy array even when its values are empty. Capture the first
+      // value when non-empty to stay consistent with `#5094` and
+      // `URLSearchParams.get()`.
+      if (!condition.value && queryValues.length > 1) {
+        const params = _emptyParams();
+        const paramName = _getSafeHasParamName(condition);
+        if (paramName && queryValues[0]) params[paramName] = queryValues[0];
+        return params;
+      }
       // A value condition tests the first duplicate, the one
       // `URLSearchParams.get()` returns to middleware, route handlers and
       // `request.nextUrl`, so the condition and the destination agree on
       // which value the request carries. This deliberately differs from
       // Next.js `matchHas`, which tests the last duplicate value.
-      return _matchConditionValue(queryValues[0], condition.value);
+      return _matchConditionValue(queryValues[0], condition);
     }
     case "host": {
-      if (condition.value !== undefined) return _matchConditionValue(ctx.host, condition.value);
+      if (condition.value !== undefined) return _matchConditionValue(ctx.host, condition);
       return ctx.host === condition.key ? _emptyParams() : null;
     }
     default:
@@ -673,8 +704,8 @@ export function matchRedirect(
       break;
     }
     if (!shouldEvaluateRule(redirect.basePath, basePathState)) continue;
-    const params = matchConfigPattern(pathname, redirect.source);
-    if (params) {
+    const matched = execConfigSource(pathname, redirect.source);
+    if (matched) {
       onRuleSourceMatch?.(redirect);
       const conditionParams =
         redirect.has || redirect.missing
@@ -684,10 +715,11 @@ export function matchRedirect(
       return resolveRedirectMatch(
         redirect,
         {
-          ...params,
+          ...matched.params,
           ...conditionParams,
         },
         basePathState,
+        matched.unmatched.filter((key) => !(key in conditionParams)),
       );
     }
   }
@@ -921,16 +953,40 @@ function normalizeRedirectPathnameSlashes(destination: string): string {
   );
 }
 
+/**
+ * path-to-regexp compiles a repeat param with the `/` or `.` before it as one
+ * token, so Next.js emits neither for a param that matched nothing: `/old`
+ * redirects from `/old/:path*` to `/new`, not `/new/`. A pathname that is
+ * only the param keeps its root.
+ *
+ * An optional `:p?` is not such a token in a destination: Next.js URL-parses
+ * the destination before it compiles the pathname (parseDestination in
+ * prepare-destination.ts), so its `?` starts the query.
+ */
+function dropUnmatchedRepeatParams(destination: string, unmatchedParams: string[]): string {
+  if (unmatchedParams.length === 0) return destination;
+  const names = unmatchedParams.map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const tokenRe = new RegExp(`[/.]:(?:${names})\\*(?![A-Za-z0-9_])`, "g");
+  const pathStart = REDIRECT_ORIGIN_RE.exec(destination)?.[0].length ?? 0;
+  const pathEnd = pathStart + destination.slice(pathStart).search(/[?#]|$/);
+  const pathname = destination
+    .slice(pathStart, pathEnd)
+    .replace(tokenRe, (_token, offset: number) => (offset === 0 ? "/" : ""));
+  return destination.slice(0, pathStart) + pathname + destination.slice(pathEnd);
+}
+
 function resolveRedirectMatch(
   redirect: NextRedirect,
   params: Record<string, string>,
   basePathState: BasePathMatchState,
+  unmatchedParams: string[] = [],
 ): RedirectMatch {
-  const {
-    template: destination,
-    literalColon,
-    parsed,
-  } = parseRedirectDestinationTemplate(redirect, params, basePathState);
+  const { template, literalColon, parsed } = parseRedirectDestinationTemplate(
+    redirect,
+    params,
+    basePathState,
+  );
+  const destination = dropUnmatchedRepeatParams(template, unmatchedParams);
   // The authority is split off before substitution, so captures in the host
   // are never mistaken for pathname slashes.
   const origin = REDIRECT_ORIGIN_RE.exec(destination)?.[0] ?? "";
@@ -1103,7 +1159,8 @@ export function sanitizeDestination(dest: string): string {
  * Pass the match's
  * `destinationQuery` so substituted params keep their value boundaries;
  * without it the destination's own query is split. External destinations are returned untouched (a config redirect to another
- * origin should not leak the original request's query).
+ * origin should not leak the original request's query), except those on the
+ * app's own i18n `domains`, such as the domain default-locale redirects.
  *
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/server-route-utils.ts
  */
@@ -1111,8 +1168,13 @@ export function preserveRedirectDestinationQuery(
   destination: string,
   requestSearch: string,
   destinationQuery?: RedirectDestinationQueryPart[],
+  domainLocales?: readonly DomainLocale[],
 ): string {
-  if (requestSearch === "" || requestSearch === "?" || isExternalUrl(destination)) {
+  if (
+    requestSearch === "" ||
+    requestSearch === "?" ||
+    (isExternalUrl(destination) && !isDomainLocaleUrl(destination, domainLocales))
+  ) {
     return destination;
   }
 
@@ -1516,7 +1578,7 @@ function _escapeRegexString(value: string): string {
 /**
  * Apply Next.js i18n locale-prefix transformation to a set of redirect,
  * rewrite, or header rules. Mirrors the relevant slice of Next.js's `processRoutes`
- * (load-custom-routes.ts) with one deliberate divergence noted below.
+ * (load-custom-routes.ts).
  *
  * For each rule:
  *   - If `locale === false` or no i18n is configured, the rule is emitted
@@ -1525,21 +1587,18 @@ function _escapeRegexString(value: string): string {
  *     URL so a `:locale` segment in the source captures the prefix itself.
  *   - Otherwise an internal locale-capture variant is produced whose source
  *     starts with `/:nextInternalLocale(en|sv|nl)` so that locale-prefixed
- *     URLs match. For redirects only, a second variant prefixed with
- *     `/${defaultLocale}` is also emitted, matching Next.js exactly.
- *   - Headers get only that variant, exactly like Next.js. Every header
+ *     URLs match. For redirects only, literal default-locale variants come
+ *     first, matching Next.js exactly: one per domain (`/${domain.defaultLocale}`
+ *     → `http(s)://${domain}${basePath}${destination}`), then one for the
+ *     global `/${defaultLocale}` with the unprefixed destination.
+ *   - Like Next.js, the original unprefixed source is NOT kept. Every
  *     matcher caller splices the (domain-aware) default locale into
  *     unprefixed request paths first (`normalizeDefaultLocalePathname`,
  *     mirroring `resolve-routes.ts`), so `/about` is matched as `/en/about`.
  *     `/_next/*` paths are left unprefixed and therefore only match
- *     `locale: false` rules, as in Next.js.
- *   - **Vinext divergence (redirects/rewrites only)**: we ALSO retain the
- *     original (unprefixed) source, appended LAST so the locale-aware
- *     variants win when both forms could match. Their callers normalise
- *     default-locale paths too, so this is a legacy fallback. Headers never
- *     get it: it would apply rules Next.js skips (`/((?!api).*)` would match
- *     `/fr/api/x` as `fr/api/x`), and default-locale requests would match
- *     both variants, appending additive headers such as `Set-Cookie` twice.
+ *     `locale: false` rules, as in Next.js. An unprefixed copy would apply
+ *     rules Next.js skips: `/:path((?!api).*)` would match `/fr/api/x` as
+ *     `fr/api/x`, and `/:path*` would match `/_next/static/x.js`.
  *
  * Destinations that are local (start with `/`) are similarly rewritten with
  * `/:nextInternalLocale` for the locale-capture variant so the locale
@@ -1552,7 +1611,7 @@ export function applyLocaleToRoutes<T extends NextRedirect | NextRewrite | NextH
   routes: T[],
   i18n: NextI18nConfig | null | undefined,
   type: "redirect" | "rewrite" | "header",
-  options: { trailingSlash?: boolean } = {},
+  options: { trailingSlash?: boolean; basePath?: string } = {},
 ): T[] {
   if (!i18n || routes.length === 0) return routes;
 
@@ -1566,16 +1625,22 @@ export function applyLocaleToRoutes<T extends NextRedirect | NextRewrite | NextH
   // rather than `/:nextInternalLocale(en|fr)`.
   const suffixFor = (source: string): string => (source === "/" && !trailingSlash ? "" : source);
 
-  // For redirects, Next.js emits a per-default-locale literal variant
-  // (so that `/${defaultLocale}/old` redirects to the unprefixed destination
-  // and the default locale is implicitly stripped). For rewrites Next.js
+  // For redirects, Next.js emits a literal variant per default locale, so
+  // `/${defaultLocale}/old` redirects to the destination without the locale.
+  // Each domain's default redirects to that domain (absolute, with basePath),
+  // and these come before the global default, so they win when a domain's
+  // default equals it. The request host is not checked. For rewrites Next.js
   // emits only the `:nextInternalLocale` form. We mirror that distinction.
-  //
-  // The list is a single-element array today; domain-locale support (which
-  // Next.js wires up alongside `i18n.domains`) will append each domain's
-  // `defaultLocale` here once vinext mirrors that branch — tracked as part
-  // of #1336's follow-ups.
-  const defaultLocales: string[] = type === "redirect" ? [i18n.defaultLocale] : [];
+  const defaultLocales: Array<{ locale: string; base: string }> =
+    type === "redirect"
+      ? [
+          ...(i18n.domains ?? []).map((domain) => ({
+            locale: domain.defaultLocale,
+            base: getDomainLocaleOrigin(domain),
+          })),
+          { locale: i18n.defaultLocale, base: "" },
+        ]
+      : [];
 
   const out: T[] = [];
   for (const r of routes) {
@@ -1592,15 +1657,22 @@ export function applyLocaleToRoutes<T extends NextRedirect | NextRewrite | NextH
     // For each default locale, emit a literal `/${locale}/...` variant
     // whose destination does NOT carry a locale prefix (Next.js parity).
     if (!isExternal) {
-      for (const locale of defaultLocales) {
-        const localizedSource = `/${locale}${suffixFor(r.source)}`;
-        out.push({
+      for (const { locale, base } of defaultLocales) {
+        const localizedRoute = {
           ...r,
-          source: localizedSource,
+          source: `/${locale}${suffixFor(r.source)}`,
+        };
+        if (base && "destination" in localizedRoute && destination !== undefined) {
+          // A domain's default locale redirects to that domain, with the
+          // basePath already applied (load-custom-routes.ts).
+          const destinationBasePath = r.basePath === false ? "" : (options.basePath ?? "");
+          localizedRoute.destination = `${base}${destinationBasePath}${destination}`;
+        } else if (type === "redirect") {
           // Next.js prefixes this variant's destination with the basePath
           // without collapsing a bare `/`, so it redirects to `/docs/`.
-          ...(type === "redirect" ? { defaultLocaleVariant: true } : {}),
-        });
+          (localizedRoute as NextRedirect).defaultLocaleVariant = true;
+        }
+        out.push(localizedRoute);
       }
     }
 
@@ -1620,11 +1692,6 @@ export function applyLocaleToRoutes<T extends NextRedirect | NextRewrite | NextH
       internalRoute.destination = internalDestination;
     }
     out.push(internalRoute);
-
-    // Retain the original unprefixed source as a redirect/rewrite fallback.
-    // See the docblock above for why this differs from upstream Next.js and
-    // why headers never get it.
-    if (type !== "header") out.push(r);
   }
   return out;
 }

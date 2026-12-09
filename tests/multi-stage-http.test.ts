@@ -309,14 +309,16 @@ describe("generic HTTP multi-stage transport", () => {
     const first = await fetch(url, { headers: { "x-test-visitor": "visitor-a" } });
     const reader = first.body!.getReader();
     const firstChunk = await reader.read();
-    const firstChunkAt = performance.now();
+    // Date.now(): the response stage's process stamps the release on the
+    // same wall clock (`x-http-stage-stream-release-at`).
+    const firstChunkAt = Date.now();
     const chunks = firstChunk.done ? [] : [firstChunk.value];
     while (true) {
       const chunk = await reader.read();
       if (chunk.done) break;
       chunks.push(chunk.value);
     }
-    const completedAt = performance.now();
+    const completedAt = Date.now();
     const firstBody = new TextDecoder().decode(
       chunks.length === 1 ? chunks[0] : Uint8Array.from(chunks.flatMap((chunk) => [...chunk])),
     );
@@ -327,8 +329,14 @@ describe("generic HTTP multi-stage transport", () => {
     expect(first.headers.get("x-http-request-stage-pid")).not.toBe(
       first.headers.get("x-http-response-stage-pid"),
     );
-    expect(firstChunkAt).toBeLessThan(completedAt);
-    expect(completedAt - firstChunkAt).toBeGreaterThanOrEqual(180);
+    // The response stage holds every byte after the first ones until this
+    // instant. The first bytes arriving before it proves no stage buffered
+    // the body; the body ending at or after it proves the hold was real.
+    const releaseAt = Number(first.headers.get("x-http-stage-stream-release-at"));
+    expect(Number.isFinite(releaseAt) && releaseAt > 0).toBe(true);
+    expect(firstChunk.done).toBe(false);
+    expect(firstChunkAt).toBeLessThan(releaseAt);
+    expect(completedAt).toBeGreaterThanOrEqual(releaseAt);
 
     const second = await fetch(url, { headers: { "x-test-visitor": "visitor-b" } });
     const secondBody = await second.text();
@@ -348,9 +356,15 @@ describe("generic HTTP multi-stage transport", () => {
     expect(first.status, firstBody).toBe(200);
     expect(first.headers.get("x-http-stage-cache")).toBe("MISS");
     expect(first.headers.get("x-http-stage-visitor")).toBe("visitor-a");
+    // The page's lifetime is its token's `cacheLife({ revalidate: 60 })`, not
+    // the one-year static default: Next.js sends getCacheControlHeader of the
+    // render's collected cacheControl (server/lib/cache-control.ts, v16.4.6).
+    const firstPolicy = first.headers.get("cdn-cache-control");
+    expect(firstPolicy).toMatch(/^s-maxage=60(?:,|$)/);
     expect(second.status, secondBody).toBe(200);
     expect(second.headers.get("x-http-stage-cache")).toBe("HIT");
     expect(second.headers.get("x-http-stage-visitor")).toBe("visitor-b");
+    expect(second.headers.get("cdn-cache-control")).toBe(firstPolicy);
     expect(renderToken(secondBody)).toBe(renderToken(firstBody));
   });
 
@@ -463,7 +477,10 @@ describe("generic HTTP multi-stage transport", () => {
     ]);
   });
 
-  it("resolves config header collisions with response-stage Route Handlers by runtime", async () => {
+  // The Node side is an App Route Handler; the edge side is a Pages API route,
+  // since Cache Components rejects an edge App Route Handler. Next.js sends
+  // both runtimes' responses through the same paths as here.
+  it("resolves config header collisions with response-stage handlers by runtime", async () => {
     const results = [];
     for (const pathname of ["/api/config-header-collision", "/api/config-header-collision/edge"]) {
       const res = await fetch(`${requestServer.origin}${pathname}`);
@@ -486,6 +503,70 @@ describe("generic HTTP multi-stage transport", () => {
         challenge: "Bearer realm=config, Basic realm=handler",
       },
     ]);
+  });
+
+  // Next.js writes middleware response headers onto the Node response before a
+  // Pages API handler runs, so the handler's setHeader() replaces them while
+  // headers it leaves alone, and middleware's cookie, are kept.
+  it("lets a hybrid Node Pages API route's own headers replace middleware's", async () => {
+    const res = await fetch(`${requestServer.origin}/api/middleware-header-precedence`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("www-authenticate")).toBe('Bearer realm="handler"');
+    expect(res.headers.get("x-header-precedence")).toBe("handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    await expect(res.text()).resolves.toBe("unauthorized");
+  });
+
+  // Next.js runEdgeFunction() appends each edge response header onto the Node
+  // response that already holds middleware's, so both values are sent.
+  it("appends a hybrid edge Pages API route's headers after middleware's", async () => {
+    const res = await fetch(`${requestServer.origin}/api/middleware-header-precedence-edge`);
+    expect(res.status).toBe(401);
+    // The fixture's CDN adapter answers every private Cache-Control with no-store.
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("www-authenticate")).toBe(
+      'Basic realm="middleware", Bearer realm="handler"',
+    );
+    expect(res.headers.get("x-header-precedence")).toBe("middleware, handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    await expect(res.text()).resolves.toBe("unauthorized");
+  });
+
+  it("keeps middleware headers on a hybrid Pages API route's error response", async () => {
+    const res = await fetch(`${requestServer.origin}/api/middleware-header-precedence?throw=1`);
+    expect(res.status).toBe(500);
+    expect(res.headers.get("www-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.get("x-header-precedence")).toBe("middleware");
+    expect(res.headers.getSetCookie()).toEqual(["middleware-cookie=1; Path=/"]);
+  });
+
+  // Next.js apiResolver answers a thrown handler with sendError() on the same
+  // response, so the 500 keeps the headers the handler had already set.
+  it("keeps a thrown hybrid Pages API route's own headers on its 500", async () => {
+    const res = await fetch(
+      `${requestServer.origin}/api/middleware-header-precedence?throw=headers`,
+    );
+    expect(res.status).toBe(500);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("www-authenticate")).toBe('Bearer realm="handler"');
+    expect(res.headers.get("x-header-precedence")).toBe("handler");
+    expect(res.headers.get("proxy-authenticate")).toBe('Basic realm="middleware"');
+    expect(res.headers.getSetCookie()).toEqual([
+      "middleware-cookie=1; Path=/",
+      "handler-cookie=1; Path=/",
+    ]);
+    expect(res.headers.get("content-type")).toBeNull();
+    await expect(res.text()).resolves.toBe("Internal Server Error");
   });
 
   it("clears stale shared-cache policy when an admitted response becomes private", () => {

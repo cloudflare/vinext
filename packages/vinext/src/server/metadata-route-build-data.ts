@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import path from "pathslash";
 import { imageSize } from "image-size";
 import { routePatternParts } from "../routing/route-pattern.js";
 import {
@@ -31,6 +32,7 @@ type MetadataRouteEntryData = {
   isDynamic: boolean;
   routePrefix: string;
   routeSegments: readonly string[];
+  childrenFolderHasPage?: boolean;
   servedUrl: string;
   contentType: string;
   contentHash: string;
@@ -145,6 +147,7 @@ function createBaseEntryData(
     isDynamic: route.isDynamic,
     routePrefix: route.routePrefix,
     routeSegments: route.routeSegments ?? [],
+    ...(route.childrenFolderHasPage ? { childrenFolderHasPage: true } : {}),
     servedUrl: route.servedUrl,
     contentType: route.contentType,
     contentHash,
@@ -156,6 +159,34 @@ function readStaticMetadataImageDimensions(
   buffer: Buffer,
 ): ImageDimensions {
   return route.contentType.startsWith("image/") ? readMetadataImageDimensions(buffer, route) : {};
+}
+
+/**
+ * The first static metadata image under `root` whose bytes don't decode, as
+ * the error `next build` fails with, or null. Turbopack reads every static
+ * icon and image file's size and reports a file it can't decode as an issue
+ * titled "Processing image failed", described "unable to decode image data",
+ * on the file's project-relative path, which fails the build.
+ * https://github.com/vercel/next.js/blob/v16.4.6/turbopack/crates/turbopack-image/src/process/mod.rs (decode, ImageProcessingIssue)
+ * https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/metadata-invalid-image-file/metadata-invalid-image-file.test.ts
+ */
+export function findMetadataImageProcessingError(
+  routes: readonly MetadataFileRoute[],
+  root: string,
+): Error | null {
+  for (const route of routes) {
+    if (route.isDynamic || !route.contentType.startsWith("image/")) continue;
+    try {
+      imageSize(readMetadataRouteFile(route));
+    } catch (error) {
+      const reason = error instanceof Error && error.message ? `\n${error.message}` : "";
+      const file = path.relative(root, route.filePath);
+      return new Error(`./${file}\nProcessing image failed\nunable to decode image data${reason}`, {
+        cause: error,
+      });
+    }
+  }
+  return null;
 }
 
 /** The content hash a build gives a metadata route file for its links. */
@@ -227,6 +258,7 @@ export function createMetadataRouteEntrySource(input: MetadataRouteEntrySourceIn
   pushEntryProperty(lines, "isDynamic", entryData.isDynamic);
   pushEntryProperty(lines, "routePrefix", entryData.routePrefix);
   pushEntryProperty(lines, "routeSegments", entryData.routeSegments);
+  pushEntryProperty(lines, "childrenFolderHasPage", entryData.childrenFolderHasPage);
   pushEntryProperty(lines, "servedUrl", entryData.servedUrl);
   pushEntryProperty(lines, "contentType", entryData.contentType);
   pushEntryProperty(lines, "contentHash", entryData.contentHash);

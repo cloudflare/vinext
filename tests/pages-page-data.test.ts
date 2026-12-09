@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import type { ReactNode } from "react";
 import {
   getPagesRouteParams,
   matchesPagesStaticPath,
@@ -315,6 +316,7 @@ describe("Pages redirect prerender envelope", () => {
       );
       expect(await result.response.json()).toEqual({
         appValue: "preserved",
+        __N_SSG: true,
         pageProps: {
           __N_REDIRECT: "/target",
           __N_REDIRECT_STATUS: 307,
@@ -381,6 +383,25 @@ function createOptions(
 }
 
 describe("pages page data", () => {
+  // Ported from Next.js: test/e2e/catches-missing-getStaticProps/catches-missing-getStaticProps.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/catches-missing-getStaticProps/catches-missing-getStaticProps.test.ts
+  // render.tsx throws for getStaticPaths without getStaticProps, which fails
+  // `next build` when it renders the listed paths.
+  it("rejects a page that exports getStaticPaths without getStaticProps", async () => {
+    const getStaticPaths = vi.fn(() => ({ paths: ["/posts/post"], fallback: true }));
+    await expect(
+      resolvePagesPageData(
+        createOptions({
+          pageModule: { getStaticPaths },
+          route: { isDynamic: true },
+        }),
+      ),
+    ).rejects.toThrow(
+      "getStaticPaths was added without a getStaticProps in /posts/[slug]. Without getStaticProps, getStaticPaths does nothing",
+    );
+    expect(getStaticPaths).not.toHaveBeenCalled();
+  });
+
   it("preserves omitted and explicit false revalidation as indefinite", () => {
     expect(resolvePagesRevalidateSeconds({})).toBe(false);
     expect(resolvePagesRevalidateSeconds({ revalidate: false })).toBe(false);
@@ -431,6 +452,9 @@ describe("pages page data", () => {
         return { appValue: "preserved", pageProps: { discarded: true } };
       },
     });
+    // getStaticPaths needs getStaticProps (Next.js render.tsx:601-605); the
+    // fallback shell renders without running it.
+    const getStaticProps = vi.fn(() => ({ props: { fromStatic: true } }));
     const result = await resolvePagesPageData(
       createOptions({
         AppComponent,
@@ -439,6 +463,7 @@ describe("pages page data", () => {
           getStaticPaths() {
             return { fallback: true, paths: [] };
           },
+          getStaticProps,
         },
         route: { isDynamic: true },
       }),
@@ -450,6 +475,7 @@ describe("pages page data", () => {
       pageProps: {},
       props: { appValue: "preserved", pageProps: {} },
     });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it("preserves custom app props during stale ISR regeneration", async () => {
@@ -664,6 +690,7 @@ describe("pages page data", () => {
   });
 
   it("returns a notFound signal when getStaticPaths excludes a dynamic HTML path", async () => {
+    const getStaticProps = vi.fn(async () => ({ props: {} }));
     const result = await resolvePagesPageData(
       createOptions({
         pageModule: {
@@ -673,6 +700,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: "hello-world" } }],
             };
           },
+          getStaticProps,
         },
         params: { slug: "missing" },
         query: { slug: "missing" },
@@ -682,6 +710,7 @@ describe("pages page data", () => {
     );
 
     expect(result).toEqual({ kind: "notFound", noFallback: true });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -892,6 +921,7 @@ describe("pages page data", () => {
   });
 
   it("requires every dynamic key for mixed required and optional catch-all routes", async () => {
+    const getStaticProps = vi.fn(async () => ({ props: {} }));
     const result = await resolvePagesPageData(
       createOptions({
         pageModule: {
@@ -901,6 +931,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: [] } }],
             };
           },
+          getStaticProps,
         },
         params: { category: "guides" },
         query: { category: "guides" },
@@ -911,6 +942,7 @@ describe("pages page data", () => {
     );
 
     expect(result).toEqual({ kind: "notFound", noFallback: true });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it("accepts mixed required and empty optional catch-all params", async () => {
@@ -947,6 +979,7 @@ describe("pages page data", () => {
     ["false", false],
     ["empty array", []],
   ])("rejects required catch-all %s", async (_label, slug) => {
+    const getStaticProps = vi.fn(async () => ({ props: {} }));
     const result = await resolvePagesPageData(
       createOptions({
         pageModule: {
@@ -956,6 +989,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug } }],
             };
           },
+          getStaticProps,
         },
         params: { slug: ["guide"] },
         query: { slug: ["guide"] },
@@ -966,6 +1000,7 @@ describe("pages page data", () => {
     );
 
     expect(result).toEqual({ kind: "notFound", noFallback: true });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it("runs page getInitialProps with the original request URL and asPath", async () => {
@@ -1008,6 +1043,78 @@ describe("pages page data", () => {
     expect(result).toMatchObject({
       kind: "render",
       pageProps: { reqUrl: "/3", asPath: "/3" },
+    });
+  });
+
+  it("passes AppTree through custom app getInitialProps to page getInitialProps", async () => {
+    // Ported from Next.js: test/e2e/app-tree/app-tree.test.ts
+    // https://github.com/vercel/next.js/blob/v16.3.0-canary.80/test/e2e/app-tree/app-tree.test.ts
+    const appTree = vi.fn(() => "app-tree");
+    const Page = Object.assign(
+      function Page() {
+        return null;
+      },
+      {
+        getInitialProps(context: { AppTree?: (props: Record<string, unknown>) => ReactNode }) {
+          return { rendered: context.AppTree?.({ pageProps: {} }) };
+        },
+      },
+    );
+    const App = Object.assign(
+      function App() {
+        return null;
+      },
+      {
+        async getInitialProps(context: {
+          Component: typeof Page;
+          ctx: { AppTree?: (props: Record<string, unknown>) => ReactNode };
+        }) {
+          return { pageProps: context.Component.getInitialProps(context.ctx) };
+        },
+      },
+    );
+
+    const result = await resolvePagesPageData(
+      createOptions({
+        AppComponent: App,
+        createAppTree: appTree,
+        pageModule: { default: Page },
+      }),
+    );
+
+    expect(appTree).toHaveBeenCalledWith({ pageProps: {} });
+    expect(result).toMatchObject({
+      kind: "render",
+      pageProps: { rendered: "app-tree" },
+    });
+  });
+
+  it("passes AppTree directly to page getInitialProps without custom app getInitialProps", async () => {
+    // Ported from Next.js: test/e2e/app-tree/app-tree.test.ts
+    // https://github.com/vercel/next.js/blob/v16.3.0-canary.80/test/e2e/app-tree/app-tree.test.ts
+    const appTree = vi.fn(() => "default-app-tree");
+    const Page = Object.assign(
+      function Page() {
+        return null;
+      },
+      {
+        getInitialProps(context: { AppTree?: (props: Record<string, unknown>) => ReactNode }) {
+          return { rendered: context.AppTree?.({ pageProps: {} }) };
+        },
+      },
+    );
+
+    const result = await resolvePagesPageData(
+      createOptions({
+        createAppTree: appTree,
+        pageModule: { default: Page },
+      }),
+    );
+
+    expect(appTree).toHaveBeenCalledWith({ pageProps: {} });
+    expect(result).toMatchObject({
+      kind: "render",
+      pageProps: { rendered: "default-app-tree" },
     });
   });
 
@@ -1108,6 +1215,7 @@ describe("pages page data", () => {
   });
 
   it("returns JSON 404 envelope for data requests when getStaticPaths excludes a path", async () => {
+    const getStaticProps = vi.fn(async () => ({ props: {} }));
     const result = await resolvePagesPageData(
       createOptions({
         isDataReq: true,
@@ -1118,6 +1226,7 @@ describe("pages page data", () => {
               paths: [{ params: { slug: "hello-world" } }],
             };
           },
+          getStaticProps,
         },
         params: { slug: "missing" },
         query: { slug: "missing" },
@@ -1133,6 +1242,7 @@ describe("pages page data", () => {
     expect(result.response.status).toBe(404);
     expect(result.response.headers.get("content-type")).toBe("application/json");
     await expect(result.response.json()).resolves.toEqual({ notFound: true });
+    expect(getStaticProps).not.toHaveBeenCalled();
   });
 
   it("returns JSON 404 envelope for data requests when getStaticProps returns notFound", async () => {
@@ -1759,7 +1869,7 @@ describe("pages page data", () => {
     expect(renderIsrDocument).toHaveBeenCalledWith(
       expect.objectContaining({
         pageProps: { title: "fresh" },
-        props: { pageProps: { title: "fresh" } },
+        props: { pageProps: { title: "fresh" }, __N_SSG: true },
         revalidateSeconds: false,
       }),
     );
@@ -1834,7 +1944,7 @@ describe("pages page data", () => {
     expect(renderIsrDocument).toHaveBeenCalledWith(
       expect.objectContaining({
         pageProps: { pageProp: "from-page" },
-        props: { appProp: "from-app", pageProps: { pageProp: "from-page" } },
+        props: { appProp: "from-app", pageProps: { pageProp: "from-page" }, __N_SSG: true },
         revalidateSeconds: 60,
       }),
     );
@@ -1886,6 +1996,70 @@ describe("pages page data", () => {
     expect(appGip).not.toHaveBeenCalled();
   });
 
+  // Next.js preloads in renderToHTMLImpl, which a response-cache hit never
+  // reaches, and before getStaticProps on a miss.
+  it("preloads dynamic() before getStaticProps on a miss but not for an ISR cache hit", async () => {
+    const calls: string[] = [];
+    const flushPreloads = vi.fn(async () => {
+      calls.push("flushPreloads");
+    });
+    const pageModule = {
+      async getStaticProps() {
+        calls.push("getStaticProps");
+        return { props: {}, revalidate: 60 };
+      },
+    };
+    const hit = await resolvePagesPageData(
+      createOptions({
+        flushPreloads,
+        isrGet: vi.fn().mockResolvedValue({
+          isStale: false,
+          value: {
+            lastModified: 1,
+            cacheState: "fresh",
+            value: {
+              kind: "PAGES",
+              html: '<!DOCTYPE html><html><body><div id="__next"></div></body></html>',
+              pageData: {},
+              headers: undefined,
+              status: undefined,
+            },
+          },
+        }),
+        pageModule,
+      }),
+    );
+    expect(hit.kind).toBe("response");
+    expect(calls).toEqual([]);
+
+    const miss = await resolvePagesPageData(
+      createOptions({ flushPreloads, isrGet: vi.fn().mockResolvedValue(null), pageModule }),
+    );
+    expect(miss.kind).toBe("render");
+    expect(calls).toEqual(["flushPreloads", "getStaticProps"]);
+  });
+
+  it("preloads dynamic() before a page getInitialProps without an _app one", async () => {
+    const calls: string[] = [];
+    const result = await resolvePagesPageData(
+      createOptions({
+        flushPreloads: vi.fn(async () => {
+          calls.push("flushPreloads");
+        }),
+        pageModule: {
+          default: Object.assign(() => null, {
+            getInitialProps() {
+              calls.push("getInitialProps");
+              return {};
+            },
+          }),
+        },
+      }),
+    );
+    expect(result.kind).toBe("render");
+    expect(calls).toEqual(["flushPreloads", "getInitialProps"]);
+  });
+
   it("only runs _app.getInitialProps in the stale ISR regeneration path, not on the immediate stale response", async () => {
     let regenPromise: Promise<void> | null = null;
     const isrSet = vi.fn<ResolvePagesPageDataOptions["isrSet"]>(async () => {});
@@ -1896,7 +2070,12 @@ describe("pages page data", () => {
     let insideRegenContext = false;
     let foregroundGipCalls = 0;
     let regenGipCalls = 0;
+    const order: string[] = [];
+    const flushPreloads = vi.fn(async () => {
+      order.push(insideRegenContext ? "regen:flushPreloads" : "foreground:flushPreloads");
+    });
     const appGip = vi.fn().mockImplementation(() => {
+      order.push("getInitialProps");
       if (insideRegenContext) {
         regenGipCalls++;
       } else {
@@ -1913,6 +2092,7 @@ describe("pages page data", () => {
           },
           { getInitialProps: appGip },
         ),
+        flushPreloads,
         isrGet: vi.fn().mockResolvedValue({
           isStale: true,
           value: {
@@ -1961,6 +2141,10 @@ describe("pages page data", () => {
 
     // App GIP must run exactly once, inside the background regeneration callback.
     expect(regenGipCalls).toBe(1);
+    // Like Next.js, the stale response doesn't preload dynamic(), and the
+    // regeneration preloads before its data fetching.
+    expect(order.slice(0, 2)).toEqual(["regen:flushPreloads", "getInitialProps"]);
+    expect(order).not.toContain("foreground:flushPreloads");
     expect(appGip).toHaveBeenCalledOnce();
   });
 
@@ -2025,7 +2209,7 @@ describe("pages page data", () => {
       isrExpireSeconds: 300,
       isrRevalidateSeconds: 30,
       pageProps: { title: "hello" },
-      props: { pageProps: { title: "hello" } },
+      props: { pageProps: { title: "hello" }, __N_SSG: true },
       isFallback: false,
     });
   });
@@ -2387,6 +2571,9 @@ describe("pages page data", () => {
         pageModule: {
           async getStaticPaths() {
             return { fallback: false, paths: [{ params: { slug: "known" } }] };
+          },
+          async getStaticProps() {
+            return { props: {} };
           },
         },
         params: { slug: "unknown" },

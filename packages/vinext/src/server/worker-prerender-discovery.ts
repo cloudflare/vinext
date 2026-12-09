@@ -2,7 +2,12 @@ import type { ExecutionContextLike } from "vinext/shims/request-context";
 import {
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_NOT_FOUND_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
+  VINEXT_PRERENDER_PARAM_MATCHING_PATH,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_READINESS_HEADER,
   VINEXT_PRERENDER_READINESS_PATH,
   VINEXT_PRERENDER_SECRET_HEADER,
@@ -13,7 +18,11 @@ import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 const PRERENDER_DISCOVERY_PATHS = new Set([
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
   VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH,
+  VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
+  VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_METADATA_ROUTES_PATH,
+  VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
+  VINEXT_PRERENDER_SEGMENT_DATA_PATH,
   VINEXT_PRERENDER_READINESS_PATH,
 ]);
 
@@ -73,6 +82,28 @@ export function createWorkerPrerenderReadinessResponse(
       [VINEXT_PRERENDER_READINESS_HEADER]: "1",
     },
   });
+}
+
+/**
+ * Whether a Worker answers this request as the prerender's not-found
+ * endpoint: only the exact unprefixed path, only while `VINEXT_PRERENDER=1`,
+ * and only with the current build's capability, compared in constant time.
+ * Any other request for the path, including every request to a deployed
+ * Worker, is routed like any other.
+ */
+export function isWorkerPrerenderNotFoundRequest(
+  request: Request,
+  expectedSecret: string | null | undefined,
+): boolean {
+  if (typeof process === "undefined" || process.env.VINEXT_PRERENDER !== "1") return false;
+  if (!request.url.includes(VINEXT_PRERENDER_NOT_FOUND_PATH)) return false;
+  const providedSecret = request.headers.get(VINEXT_PRERENDER_SECRET_HEADER);
+  return (
+    !!expectedSecret &&
+    !!providedSecret &&
+    workerCapabilityMatches(providedSecret, expectedSecret) &&
+    new URL(request.url).pathname === VINEXT_PRERENDER_NOT_FOUND_PATH
+  );
 }
 
 /**

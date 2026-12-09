@@ -208,11 +208,36 @@ export type CdnCacheAdapter = {
   captureAppPageDocument?(): ((document: CdnAppPageDocument | null) => void) | undefined;
 
   /**
+   * Whether the edge's page read also finds a path's own PPR shell and hands
+   * it to the render's read of the shell instead of serving it. The data cache
+   * stores the shell under the page's document and RSC keys when its reads
+   * and writes name that part (`appPageShellPart`).
+   */
+  readonly pageReadsOwnShells?: boolean;
+
+  /**
    * Whether this adapter sends the 304 for a Pages render whose If-None-Match
    * matches. When it does, the render returns the page, so an adapter that
    * stores completed responses stores the page rather than the 304.
    */
   deferNotModifiedResponse?(): boolean;
+
+  /**
+   * Told when completed-response admission answers an App page whose render
+   * reported an error with a 500, as Next.js answers a failed prerender. An
+   * adapter that sends its MISS after admission sends that 500.
+   */
+  captureFailedRender?(): void;
+
+  /**
+   * Told, before an App page renders, whether the build generated its route
+   * statically, read from the prerender manifest (or, without one, the
+   * cacheability manifest). Next.js sends the MISS of such a page once it is
+   * stored and streams any other, so an adapter that sends its MISS after
+   * admission waits only for a static one. Not called when no manifest was
+   * loaded, where the adapter keeps its own rule.
+   */
+  captureStaticGeneration?(isStatic: boolean): void;
 
   /**
    * Validate provider-specific request routing before the application handles
@@ -232,6 +257,16 @@ export type CdnCacheAdapter = {
    * edge owns serving.
    */
   get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null>;
+
+  /**
+   * Read one segment response of the APP_PAGE entry this adapter's `get()`
+   * returned for `key` marked `segmentDataStoredApart`, as
+   * `CacheHandler.getSegment` does: the bytes, null when the entry has no
+   * such segment, a throw when the read fails.
+   *
+   * Default: the data cache's.
+   */
+  getSegment?(key: string, segmentKey: string): Promise<ArrayBuffer | null>;
 
   /** Also supplies build-time PAGES entries for pages without getStaticProps. */
   readonly hasPrerenderedPages?: boolean;
@@ -283,11 +318,33 @@ export type CdnCacheAdapter = {
    * purge through the request execution context (`ctx.waitUntil`).
    */
   revalidateTag(tags: string | string[], durations?: { expire?: number }): Promise<void>;
+
+  /**
+   * Pages Router `res.revalidate()` regenerated a page, whose fresh entry is
+   * already stored wherever this adapter stores pages, and `tag` is the
+   * page's path tag. Drop the responses the adapter keeps for the page under
+   * that tag, so the next request gets the regenerated page, as in Next.js.
+   * Unlike `revalidateTag`, no data cache invalidation runs alongside it.
+   *
+   * Default: `revalidateTag(tag)`, for an adapter whose stored responses live
+   * outside the data cache (an edge cache).
+   */
+  revalidateRegeneratedPage?(tag: string): Promise<void>;
 };
 
 // `finalizeAppPage*CacheResponse` historically stamped this exact value on the
 // streamed MISS response. Keep it identical so default behavior is unchanged.
 const PENDING_DYNAMIC_CACHE_CONTROL = "no-store, must-revalidate";
+
+// A brand rather than an `instanceof` check, since duplicated stage modules
+// each have their own class. A subclass may store pages elsewhere, so only the
+// default itself carries it.
+const READS_DATA_CACHE = Symbol.for("vinext.cdnCacheAdapter.readsDataCache");
+
+/** Whether an adapter's page reads are the data cache's, as the default's are. */
+export function cdnCacheAdapterReadsDataCache(adapter: CdnCacheAdapter): boolean {
+  return (adapter as { [READS_DATA_CACHE]?: unknown })[READS_DATA_CACHE] === true;
+}
 
 /**
  * Default origin-managed ISR strategy: store page artifacts in the data cache,
@@ -298,12 +355,21 @@ const PENDING_DYNAMIC_CACHE_CONTROL = "no-store, must-revalidate";
  */
 export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
   readonly ownsBackgroundRevalidation = true;
+  readonly [READS_DATA_CACHE]: boolean;
 
-  constructor(private readonly buildIdentity?: string) {}
+  constructor(private readonly buildIdentity?: string) {
+    this[READS_DATA_CACHE] = new.target === DefaultCdnCacheAdapter;
+  }
 
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     const { getDataCacheHandler } = await import("./cache-handler.js");
     return getDataCacheHandler().get(key, ctx);
+  }
+
+  async getSegment(key: string, segmentKey: string): Promise<ArrayBuffer | null> {
+    const { getDataCacheHandler } = await import("./cache-handler.js");
+    const handler = getDataCacheHandler();
+    return handler.getSegment ? handler.getSegment(key, segmentKey) : null;
   }
 
   async set(

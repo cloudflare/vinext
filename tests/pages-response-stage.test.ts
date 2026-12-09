@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   getPagesResponseStageCacheDisposition,
+  revalidatesSharedPagesPage,
   shouldDispatchPagesResponseStage,
 } from "../packages/vinext/src/server/pages-response-stage.js";
-import { PRERENDER_REVALIDATE_HEADER } from "../packages/vinext/src/utils/protocol-headers.js";
+import {
+  PRERENDER_REVALIDATE_HEADER,
+  PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
+} from "../packages/vinext/src/utils/protocol-headers.js";
 
 function shouldDispatch(
   init: RequestInit = {},
@@ -192,6 +196,64 @@ describe("Pages response-stage dispatch", () => {
         hasRequestAwareDocument: true,
         request: new Request("https://example.com/page"),
         routeDataKind: "none",
+      }),
+    ).toBe(true);
+  });
+});
+
+// Next.js stores the entry an on-demand revalidation renders, which the
+// page's ordinary GET reads (server/api-utils/node/api-resolver.ts:247,
+// v16.4.6): a revalidation renders as that GET when the GET is shared.
+describe("revalidatesSharedPagesPage", () => {
+  const authorize = (value: string | null) => value === "secret";
+  const revalidation = (headers: Record<string, string> = {}) =>
+    new Request("https://example.com/post", {
+      headers: { [PRERENDER_REVALIDATE_HEADER]: "secret", ...headers },
+      method: "HEAD",
+    });
+
+  it("renders an authorized revalidation of a getStaticProps page as its cookie-less GET", () => {
+    expect(
+      revalidatesSharedPagesPage({
+        authorizeOnDemandRevalidate: authorize,
+        request: revalidation({ Cookie: "__prerender_bypass=preview" }),
+        routeDataKind: "static",
+      }),
+    ).toBe(true);
+    // The revalidation itself stays out of the shared transport.
+    expect(
+      getPagesResponseStageCacheDisposition({
+        authorizeOnDemandRevalidate: authorize,
+        request: revalidation(),
+        routeDataKind: "static",
+      }),
+    ).toBe("bypass");
+  });
+
+  it.each([
+    ["an unauthorized header", { authorizeOnDemandRevalidate: () => false }],
+    ["a getServerSideProps page", { routeDataKind: "server" as const }],
+    ["a request-aware Document", { hasRequestAwareDocument: true }],
+    ["changed request headers", { requestHeadersChanged: true }],
+  ])("leaves %s to the purge", (_name, overrides) => {
+    expect(
+      revalidatesSharedPagesPage({
+        authorizeOnDemandRevalidate: authorize,
+        request: revalidation(),
+        routeDataKind: "static",
+        ...overrides,
+      }),
+    ).toBe(false);
+  });
+
+  // The transport answers whether the page was generated from what it holds
+  // under that GET's identity (pages-handler.ts:553, v16.4.6).
+  it("gives an unstable_onlyGenerated revalidation the GET's identity too", () => {
+    expect(
+      revalidatesSharedPagesPage({
+        authorizeOnDemandRevalidate: authorize,
+        request: revalidation({ [PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER]: "1" }),
+        routeDataKind: "static",
       }),
     ).toBe(true);
   });

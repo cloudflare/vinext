@@ -27,7 +27,7 @@ import { VINEXT_BUILD_LIFECYCLE_CONFIG } from "../packages/vinext/src/build/life
 import { emitPrerenderPathManifest } from "../packages/vinext/src/build/prerender-paths.js";
 import { runPrerender } from "../packages/vinext/src/build/run-prerender.js";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { buildAppFixture, createIsolatedFixture } from "./helpers.js";
 
 const APP_FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-build-outdir");
 const PAGES_FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-build-outdir");
@@ -82,7 +82,11 @@ async function listen(server: ViteDevServer): Promise<string> {
  * Build the fixture, then start a dev server on it, as `vinext build` then
  * `vinext dev` in the same project would.
  */
-async function buildThenServe(fixtureDir: string, plugins: () => PluginOption[]) {
+async function buildThenServe(
+  fixtureDir: string,
+  plugins: () => PluginOption[],
+  fsAllow?: string[],
+) {
   const config = {
     root: fixtureDir,
     configFile: false as const,
@@ -94,7 +98,7 @@ async function buildThenServe(fixtureDir: string, plugins: () => PluginOption[])
   return createServer({
     ...config,
     plugins: plugins(),
-    server: { port: 0, host: "127.0.0.1" },
+    server: { port: 0, host: "127.0.0.1", ...(fsAllow ? { fs: { allow: fsAllow } } : {}) },
   });
 }
 
@@ -135,6 +139,26 @@ describe("build.outDir", () => {
       ]),
     );
     expect(listFiles(path.join(outDir, "client")).some((file) => file.endsWith(".js"))).toBe(true);
+  }, 180_000);
+
+  // Like Next.js's `<distDir>/BUILD_ID`, the server metadata follows
+  // build.outDir, not the bundle dirs. buildAppFixture sets custom RSC, SSR
+  // and client dirs and roots build.outDir in the same temp dir, so a build
+  // leaves nothing in the fixture's `dist` for a concurrent build to clobber.
+  it("keeps the test helper's build, BUILD_ID included, out of the fixture's dist", async () => {
+    const fixtureDir = await isolatedFixture(APP_FIXTURE_SOURCE_DIR);
+    // The hybrid Pages Router bundle is only built by the build lifecycle.
+    fs.rmSync(path.join(fixtureDir, "pages"), { recursive: true });
+
+    const entryPath = await buildAppFixture(fixtureDir);
+    const outDir = path.dirname(path.dirname(entryPath));
+    temporaryDirs.push(outDir);
+
+    expect(fs.existsSync(path.join(fixtureDir, "dist"))).toBe(false);
+    expect(listFiles(path.join(outDir, "server"))).toEqual(
+      expect.arrayContaining(["index.js", "ssr/index.js", "BUILD_ID", "vinext-server.json"]),
+    );
+    expect(fs.readFileSync(path.join(outDir, "server", "BUILD_ID"), "utf-8").trim()).not.toBe("");
   }, 180_000);
 
   it("cleans, builds and prerenders a hybrid project under a relative build.outDir", async () => {
@@ -892,10 +916,25 @@ describe("build.outDir", () => {
     const nitroModule = (await import(
       pathToFileURL(path.join(fixtureDir, "node_modules/nitro/dist/vite.mjs")).href
     )) as { nitro(config?: Record<string, unknown>): Plugin[] };
-    const server = await buildThenServe(fixtureDir, () => [
-      vinext({ appDir: fixtureDir }),
-      nitroModule.nitro({ buildDir: path.join(fixtureDir, ".nitro") }),
-    ]);
+    // Nitro's dev worker loads its runtime (dist/runtime/internal/vite/
+    // dev-entry.mjs) through Vite by its real path, in the repo's pnpm store.
+    // In an installed project Vite allows that store itself: it reads
+    // virtualStoreDir from node_modules/.modules.yaml (resolveServerOptions
+    // in vite/src/node/server/index.ts). This fixture's node_modules is a
+    // hand-made symlink farm without that file, so allow the store the same
+    // way, or the runner fails with "Failed to load url ... dev-entry.mjs".
+    const pnpmStore = path.resolve(
+      fs.realpathSync(path.join(fixtureDir, "node_modules/nitro")),
+      "../../..",
+    );
+    const server = await buildThenServe(
+      fixtureDir,
+      () => [
+        vinext({ appDir: fixtureDir }),
+        nitroModule.nitro({ buildDir: path.join(fixtureDir, ".nitro") }),
+      ],
+      [fixtureDir, pnpmStore],
+    );
     try {
       const baseUrl = await listen(server);
       const files = listFiles(path.join(fixtureDir, ".output", "server"));

@@ -74,6 +74,7 @@ describe("AppElementsWire", () => {
     expect(decoded["slot:modal:/"]).toBe(UNMATCHED_SLOT);
     expect(AppElementsWire.readMetadata(decoded)).toEqual({
       artifactCompatibility: createArtifactCompatibilityEnvelope(),
+      closedParamNames: [],
       interception: null,
       interceptionContext: "/feed",
       layoutIds: [],
@@ -126,7 +127,7 @@ describe("AppElementsWire", () => {
   it("creates the canonical metadata entries for outgoing AppElements records", () => {
     const metadata = AppElementsWire.createMetadataEntries({
       interceptionContext: null,
-      layoutIds: ["layout:/(dashboard)"],
+      layoutIds: ["layout:/!KGRhc2hib2FyZCk"],
       rootLayoutTreePath: "/(dashboard)",
       routeGraphId: "route:/dashboard",
       routeId: AppElementsWire.encodeRouteId("/dashboard", null),
@@ -139,15 +140,15 @@ describe("AppElementsWire", () => {
 
     expect(metadata).toEqual({
       [APP_INTERCEPTION_CONTEXT_KEY]: null,
-      [APP_LAYOUT_IDS_KEY]: ["layout:/(dashboard)"],
-      [APP_ROOT_LAYOUT_KEY]: "/(dashboard)",
+      [APP_LAYOUT_IDS_KEY]: ["layout:/!KGRhc2hib2FyZCk"],
+      [APP_ROOT_LAYOUT_KEY]: "/!KGRhc2hib2FyZCk",
       [APP_ROUTE_KEY]: "route:/dashboard",
       [AppElementsWire.keys.routeGraphId]: "route:/dashboard",
       [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: {
-        "layout:/(dashboard)": "/dashboard",
+        "layout:/!KGRhc2hib2FyZCk": "/dashboard",
         "page:/dashboard": "/dashboard",
       },
-      [APP_SOURCE_PAGE_SEGMENTS_KEY]: ["(dashboard)", "page"],
+      [APP_SOURCE_PAGE_SEGMENTS_KEY]: ["!KGRhc2hib2FyZCk", "page"],
     });
   });
 
@@ -283,8 +284,8 @@ describe("AppElementsWire", () => {
       "route:/blog/[slug]",
       "route:/photos/42\0/feed",
       "page:/blog/[slug]",
-      "layout:/(marketing)/blog/[slug]",
-      "template:/(marketing)/blog/[slug]",
+      "layout:/!KG1hcmtldGluZyk/blog/$d$slug",
+      "template:/!KG1hcmtldGluZyk/blog/$d$slug",
       "slot:modal:/feed",
     ]);
 
@@ -340,6 +341,7 @@ describe("AppElementsWire", () => {
 
     expect(AppElementsWire.readMetadata(payload)).toEqual({
       artifactCompatibility: createArtifactCompatibilityEnvelope(),
+      closedParamNames: [],
       interception: null,
       interceptionContext: null,
       layoutIds: [],
@@ -399,6 +401,12 @@ describe("AppElementsWire", () => {
       path.join(sourceRoot, "server/app-elements-wire.ts"),
       path.join(sourceRoot, "server/app-elements-wire-key.ts"),
     ]);
+    const falsePositives: ReadonlyArray<readonly [string, string]> = [
+      [
+        path.join(sourceRoot, "server/isr-cache.ts"),
+        'const isRouteHandler = suffix === "route" || suffix.startsWith("route:");',
+      ],
+    ];
     const rawWireConstruction =
       /`(?:route|page|layout|template):\$\{|`slot:\$\{|["'](?:route|page|layout|template):["']\s*\+|["']slot:["']\s*\+|\.startsWith\(["'](?:slot|layout|page|route|template):["']\)/;
 
@@ -417,7 +425,12 @@ describe("AppElementsWire", () => {
         if (!entry.isFile() || !/\.(?:ts|tsx)$/.test(entry.name)) continue;
         if (allowed.has(fullPath)) continue;
 
-        const source = fs.readFileSync(fullPath, "utf8");
+        let source = fs.readFileSync(fullPath, "utf8");
+        // Look-alikes that aren't AppElements keys: an ISR artifact suffix
+        // ("route" or "route:<variant>") names a route handler's cache entry.
+        for (const [file, line] of falsePositives) {
+          if (fullPath === file) source = source.replace(line, "");
+        }
         if (rawWireConstruction.test(source)) {
           violations.push(path.relative(root, fullPath));
         }
@@ -457,7 +470,7 @@ describe("app elements payload helpers", () => {
     const metadata = readAppElementsMetadata(
       normalizeAppElements({
         [APP_INTERCEPTION_CONTEXT_KEY]: "/feed",
-        [APP_ROOT_LAYOUT_KEY]: "/(dashboard)",
+        [APP_ROOT_LAYOUT_KEY]: "/!KGRhc2hib2FyZCk",
         [APP_ROUTE_KEY]: "route:/dashboard",
         "route:/dashboard": React.createElement("div", null, "route"),
       }),
@@ -466,6 +479,83 @@ describe("app elements payload helpers", () => {
     expect(metadata.routeId).toBe("route:/dashboard");
     expect(metadata.interceptionContext).toBe("/feed");
     expect(metadata.rootLayoutTreePath).toBe("/(dashboard)");
+  });
+
+  // vary-params-base-dynamic: no segment response may carry `[teamSlug]`, so
+  // tree paths travel as segment request key parts and decode back on read.
+  it("writes tree paths without bracket pattern names and reads them back", () => {
+    const layoutId = AppElementsWire.encodeLayoutId("/[teamSlug]/[project]/(domains)");
+    const templateId = AppElementsWire.encodeTemplateId("/docs/[[...slug]]");
+    const slotId = AppElementsWire.encodeSlotId("modal", "/feed/@modal/(.)[id]");
+    expect(layoutId).toBe("layout:/$d$teamSlug/$d$project/!KGRvbWFpbnMp");
+    expect(templateId).toBe("template:/docs/$oc$slug");
+    expect(slotId).toBe("slot:modal:/feed/@modal/$di(.)$id");
+    expect(AppElementsWire.encodeLayoutId("/")).toBe("layout:/");
+    expect(AppElementsWire.parseElementKey(layoutId)).toEqual({
+      kind: "layout",
+      treePath: "/[teamSlug]/[project]/(domains)",
+    });
+    expect(AppElementsWire.parseElementKey(templateId)).toEqual({
+      kind: "template",
+      treePath: "/docs/[[...slug]]",
+    });
+    expect(AppElementsWire.parseElementKey(slotId)).toEqual({
+      kind: "slot",
+      name: "modal",
+      treePath: "/feed/@modal/(.)[id]",
+    });
+    expect(AppElementsWire.parseElementKey("layout:/[teamSlug]")).toBeNull();
+
+    const entries = AppElementsWire.createMetadataEntries({
+      interceptionContext: null,
+      layoutIds: [layoutId],
+      rootLayoutTreePath: "/[teamSlug]",
+      routeId: "route:/acme/dashboard",
+      sourcePage: "/[teamSlug]/[project]/page",
+    });
+    expect(JSON.stringify(entries)).not.toMatch(/\[(?:teamSlug|project)\]|%5B/);
+    const metadata = readAppElementsMetadata(
+      normalizeAppElements({
+        ...entries,
+        "route:/acme/dashboard": React.createElement("div", null, "route"),
+      }),
+    );
+    expect(metadata.rootLayoutTreePath).toBe("/[teamSlug]");
+    expect(metadata.sourcePage).toBe("/[teamSlug]/[project]/page");
+  });
+
+  it("reads folder tree paths from payloads cached before they were encoded", () => {
+    const metadata = readAppElementsMetadata(
+      normalizeAppElements({
+        [APP_INTERCEPTION_CONTEXT_KEY]: null,
+        [APP_ROOT_LAYOUT_KEY]: "/[locale]",
+        [APP_ROUTE_KEY]: "route:/en",
+        [APP_SOURCE_PAGE_SEGMENTS_KEY]: ["[locale]", "page"],
+        "route:/en": React.createElement("div", null, "route"),
+      }),
+    );
+    expect(metadata.rootLayoutTreePath).toBe("/[locale]");
+    expect(metadata.sourcePage).toBe("/[locale]/page");
+  });
+
+  it("round-trips closed params and omits an empty list", () => {
+    const closed = AppElementsWire.createMetadataEntries({
+      closedParamNames: ["lang", "slug"],
+      interceptionContext: null,
+      rootLayoutTreePath: "/",
+      routeId: "route:/catalog",
+    });
+    expect(readAppElementsMetadata(closed).closedParamNames).toEqual(["lang", "slug"]);
+
+    // An open route sends no key, so it can't carry a closed sibling's list.
+    const open = AppElementsWire.createMetadataEntries({
+      closedParamNames: [],
+      interceptionContext: null,
+      rootLayoutTreePath: "/",
+      routeId: "route:/catalog",
+    });
+    expect(Object.hasOwn(open, AppElementsWire.keys.closedParamNames)).toBe(false);
+    expect(readAppElementsMetadata(open).closedParamNames).toEqual([]);
   });
 
   it("defaults missing interception context metadata to null", () => {
@@ -975,7 +1065,10 @@ describe("buildOutgoingAppPayload", () => {
 
     expect(isAppElementsRecord(result)).toBe(true);
     if (isAppElementsRecord(result)) {
-      expect(result[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual(["(marketing)", "pricing", "page"]);
+      // Each folder travels as its segment request key part, as Next.js
+      // encodes a segment (segment-value-encoding.ts:64-75): `(marketing)`
+      // isn't URL-safe, so it's `!` + base64url.
+      expect(result[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual(["!KG1hcmtldGluZyk", "pricing", "page"]);
       expect(AppElementsWire.readMetadata(result).sourcePage).toBe("/(marketing)/pricing/page");
       expect(JSON.stringify(result)).not.toContain("__sourcePage");
       expect(JSON.stringify(result)).not.toContain("/(marketing)/pricing/page");

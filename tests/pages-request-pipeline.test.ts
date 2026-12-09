@@ -6,9 +6,20 @@ import {
   type MiddlewareResult,
   type PagesRenderOptions,
 } from "../packages/vinext/src/server/pages-request-pipeline.js";
-import { MIDDLEWARE_SKIP_HEADER } from "../packages/vinext/src/server/headers.js";
+import type { NextRewrite } from "../packages/vinext/src/config/next-config.js";
+import {
+  MIDDLEWARE_SKIP_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
+} from "../packages/vinext/src/server/headers.js";
+import { applyLocaleToRoutes } from "../packages/vinext/src/config/config-matchers.js";
+import { shouldRestoreLocaleRootTrailingSlash } from "../packages/vinext/src/server/pages-i18n.js";
 import { PRERENDER_REVALIDATE_HEADER } from "../packages/vinext/src/utils/protocol-headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+} from "../packages/vinext/src/shims/cdn-cache.js";
+import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
 import { NextRequest } from "../packages/vinext/src/shims/server.js";
 import {
   beginRouteCacheability,
@@ -498,6 +509,44 @@ describe("middleware", () => {
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/ssr-page-2");
   });
 
+  it.each([
+    ["/docs/", false, 307],
+    ["/docs/", true, 200],
+    ["/docs", false, 200],
+  ])(
+    "matches the i18n trailingSlash root redirect for raw %s (skipProxyUrlNormalize: %s)",
+    async (rawPathname, skipProxyUrlNormalize, status) => {
+      // resolve-routes.ts re-adds the root slash (`maybeAddTrailingSlash`)
+      // only when the raw request pathname, basePath included, ends with `/`
+      // and proxy URL normalization is on. Adapters compute that flag from the
+      // raw URL, which the basePath-stripped request no longer shows.
+      const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
+      const configRedirects = applyLocaleToRoutes(
+        [{ source: "/", destination: "/other/", permanent: false }],
+        i18nConfig,
+        "redirect",
+        { trailingSlash: true },
+      );
+      const result = await runPagesRequest(
+        makeRequest("/"),
+        baseDeps({
+          i18nConfig,
+          trailingSlash: true,
+          restoreLocaleRootTrailingSlash: shouldRestoreLocaleRootTrailingSlash(rawPathname, {
+            trailingSlash: true,
+            skipProxyUrlNormalize,
+          }),
+          configRedirects,
+          matchPageRoute: vi.fn().mockReturnValue({ route: { isDynamic: false, pattern: "/" } }),
+          renderPage: makeRenderPage(),
+        }),
+      );
+
+      const response = result.type === "response" ? result.response : null;
+      expect(response?.status ?? 200).toBe(status);
+    },
+  );
+
   it("locale-prefixes the final matched path on i18n data responses", async () => {
     const result = await runPagesRequest(
       makeRequest("/ssr-page"),
@@ -575,10 +624,21 @@ describe("middleware", () => {
     expect(result.response.headers.get("x-nextjs-matched-path")).toBeNull();
   });
 
-  it("returns middleware data misses as JSON with the requested matched path", async () => {
+  it("returns middleware data misses as a JSON 404 with the requested matched path", async () => {
+    // Next.js router-server.ts: a middleware app's data miss is `{}` with a 404,
+    // sent with the never-cache policy even under a matching next.config rule.
     const result = await runPagesRequest(
       makeRequest("/unknown"),
       baseDeps({
+        configHeaders: [
+          {
+            source: "/:path*",
+            headers: [
+              { key: "Cache-Control", value: "public, max-age=3600" },
+              { key: "x-config", value: "config" },
+            ],
+          },
+        ],
         isDataReq: true,
         isDataRequest: true,
         hasMiddleware: true,
@@ -590,10 +650,51 @@ describe("middleware", () => {
 
     expect(result.type).toBe("response");
     if (result.type !== "response") return;
-    expect(result.response.status).toBe(200);
+    expect(result.response.status).toBe(404);
     expect(result.response.headers.get("content-type")).toContain("application/json");
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/unknown");
+    expect(result.response.headers.get("x-config")).toBe("config");
+    expect(result.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
     expect(await result.response.text()).toBe("{}");
+  });
+
+  it("keeps staged edge cache headers off middleware data misses", async () => {
+    setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+    try {
+      const result = await runPagesRequest(
+        makeRequest("/unknown"),
+        baseDeps({
+          configHeaders: [
+            {
+              source: "/:path*",
+              headers: [{ key: "Cloudflare-CDN-Cache-Control", value: "max-age=3600" }],
+            },
+          ],
+          isDataReq: true,
+          isDataRequest: true,
+          hasMiddleware: true,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            responseHeaders: new Headers({ "CDN-Cache-Control": "max-age=3600" }),
+          }),
+          matchPageRoute: vi.fn().mockReturnValue(null),
+          renderPage: makeRenderPage(404, "not found"),
+        }),
+      );
+
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(result.response.status).toBe(404);
+      expect(result.response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(result.response.headers.get("cloudflare-cdn-cache-control")).toBeNull();
+      expect(result.response.headers.get("cdn-cache-control")).toBeNull();
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    }
   });
 
   it("keeps data misses as JSON 404 when generated wiring provides a no-op middleware", async () => {
@@ -915,6 +1016,7 @@ describe("middleware", () => {
       "/bar",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -1067,6 +1169,34 @@ describe("config headers", () => {
     if (result.type !== "response") return;
     expect(result.response.headers.get("X-Custom")).toBe("test");
   });
+
+  it.each(["middleware", "a config header"])(
+    "drops a prerender render error marker that %s sets",
+    async (source) => {
+      const marker = { key: "X-Vinext-Prerender-Render-Error", value: "1" };
+      const result = await runPagesRequest(
+        makeRequest("/foo"),
+        baseDeps(
+          source === "middleware"
+            ? {
+                hasMiddleware: true,
+                runMiddleware: makeMiddleware({
+                  responseHeaders: new Headers([[marker.key, marker.value]]),
+                }),
+                renderPage: makeRenderPage(200),
+              }
+            : {
+                configHeaders: [{ source: "/foo", headers: [marker] }],
+                renderPage: makeRenderPage(200),
+              },
+        ),
+      );
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(result.response.status).toBe(200);
+      expect(result.response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    },
+  );
 
   it("does not match percent-encoded static aliases", async () => {
     const result = await runPagesRequest(
@@ -1266,6 +1396,7 @@ describe("beforeFiles rewrites", () => {
       "/alias",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -1357,6 +1488,7 @@ describe("beforeFiles rewrites", () => {
       "/gssp",
       undefined,
       expect.any(Headers),
+      [],
     );
     expect(matchPageRoute).toHaveBeenCalledWith("/gssp", expect.any(Request));
   });
@@ -1400,6 +1532,7 @@ describe("beforeFiles rewrites", () => {
       "/rewrite-no-basePath",
       { reportNoFallback: true },
       expect.any(Headers),
+      [],
     );
     expect(proxyExternal).not.toHaveBeenCalled();
   });
@@ -1426,6 +1559,7 @@ describe("beforeFiles rewrites", () => {
       "/to",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -1456,6 +1590,7 @@ describe("beforeFiles rewrites", () => {
       "/to?keep=1&stage=1",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -1484,6 +1619,7 @@ describe("beforeFiles rewrites", () => {
       "/destination?first=1&second=2",
       undefined,
       expect.any(Headers),
+      [],
     );
     expect(result.response.headers.get("x-nextjs-rewrite")).toBe("/destination?first=1&second=2");
   });
@@ -1508,6 +1644,112 @@ describe("beforeFiles rewrites", () => {
     expect(matchPageRoute).toHaveBeenCalledWith("/to", expect.any(Request));
     expect(matchPageRoute).not.toHaveBeenCalledWith("/to#section", expect.any(Request));
   });
+
+  // Next.js inserts the default locale into the request pathname only; later
+  // rules match a config rewrite's destination as-is (resolve-routes.ts).
+  describe("i18n rewrite chains", () => {
+    const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
+    const localized = (rewrites: NextRewrite[]) =>
+      applyLocaleToRoutes<NextRewrite>(rewrites, i18nConfig, "rewrite");
+
+    async function renderedUrlFor(
+      pathname: string,
+      configRewrites: PagesPipelineDeps["configRewrites"],
+      overrides?: Partial<PagesPipelineDeps>,
+    ) {
+      const renderPage = makeRenderPage(200);
+      await runPagesRequest(
+        makeRequest(pathname),
+        baseDeps({ i18nConfig, configRewrites, renderPage, ...overrides }),
+      );
+      return renderPage.mock.calls[0]?.[1];
+    }
+
+    it.each([
+      ["beforeFiles", "beforeFiles"],
+      ["beforeFiles", "afterFiles"],
+      ["afterFiles", "afterFiles"],
+    ] as const)(
+      "does not continue a %s locale:false destination through a later %s ordinary rule",
+      async (firstPhase, secondPhase) => {
+        const configRewrites: PagesPipelineDeps["configRewrites"] = {
+          beforeFiles: [],
+          afterFiles: [],
+          fallback: [],
+        };
+        configRewrites[firstPhase].push({
+          source: "/en/start",
+          destination: "/middle",
+          locale: false,
+        });
+        configRewrites[secondPhase].push(
+          ...localized([{ source: "/middle", destination: "/final" }]),
+        );
+
+        expect(await renderedUrlFor("/start", configRewrites)).toBe("/middle");
+      },
+    );
+
+    it("does not continue a fallback locale:false destination through a later ordinary rule", async () => {
+      expect(
+        await renderedUrlFor(
+          "/start",
+          {
+            beforeFiles: [],
+            afterFiles: [],
+            fallback: [
+              { source: "/en/start", destination: "/middle", locale: false },
+              ...localized([{ source: "/middle", destination: "/final" }]),
+            ],
+          },
+          { isDataReq: true, isDataRequest: true },
+        ),
+      ).toBe("/middle");
+    });
+
+    it("continues a locale:false chain through the unprefixed destination", async () => {
+      expect(
+        await renderedUrlFor("/start", {
+          beforeFiles: [
+            { source: "/en/start", destination: "/middle", locale: false },
+            { source: "/middle", destination: "/final", locale: false },
+          ],
+          afterFiles: [],
+          fallback: [],
+        }),
+      ).toBe("/final");
+    });
+
+    it("continues a chain through locale-prefixed destinations", async () => {
+      expect(
+        await renderedUrlFor("/start", {
+          beforeFiles: localized([
+            { source: "/start", destination: "/middle" },
+            { source: "/middle", destination: "/final" },
+          ]),
+          afterFiles: [],
+          fallback: [],
+        }),
+      ).toBe("/en/final");
+    });
+
+    it("still inserts the default locale into a middleware rewrite target", async () => {
+      expect(
+        await renderedUrlFor(
+          "/start",
+          {
+            beforeFiles: localized([{ source: "/middle", destination: "/final" }]),
+            afterFiles: [],
+            fallback: [],
+          },
+          {
+            hasMiddleware: true,
+            runMiddleware: makeMiddleware({ continue: true, rewriteUrl: "/middle" }),
+          },
+        ),
+      ).toBe("/en/final");
+    });
+  });
 });
 
 // 10. Out-of-basePath reject when basePath: "/base" and hadBasePath: false and no configRewrite fired
@@ -1526,6 +1768,100 @@ describe("out-of-basePath rejection", () => {
     expect(result.response.status).toBe(404);
   });
 
+  // Next.js test/e2e/basepath/basepath.test.ts: "should add header without
+  // basePath when set to false" (the path is a 404 outside basePath).
+  it("keeps middleware and basePath: false config headers on the 404", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/add-header-no-basepath"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({ responseHeaders: new Headers({ "x-mw": "ran" }) }),
+        configHeaders: [
+          {
+            source: "/add-header-no-basepath",
+            basePath: false,
+            headers: [{ key: "x-hello", value: "world" }],
+          },
+          { source: "/add-header-no-basepath", headers: [{ key: "x-inside", value: "yes" }] },
+        ],
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(result.response.headers.get("x-mw")).toBe("ran");
+    expect(result.response.headers.get("x-hello")).toBe("world");
+    expect(result.response.headers.get("x-inside")).toBeNull();
+  });
+
+  it("applies the middleware status to the 404 outside basePath", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/outside"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({ status: 403 }),
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(403);
+  });
+
+  it("applies the middleware status to a missing build asset outside basePath", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/_next/static/missing.js"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({ status: 403 }),
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(403);
+  });
+
+  it("allows requests outside basePath when middleware rewrites them", async () => {
+    const renderPage = makeRenderPage(200);
+    const result = await runPagesRequest(
+      makeRequest("/outside"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({ rewriteUrl: "/inside" }),
+        renderPage,
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(200);
+    expect(renderPage).toHaveBeenCalledWith(
+      expect.any(Request),
+      "/inside",
+      undefined,
+      expect.any(Headers),
+      [],
+    );
+  });
+
+  it("redirects trailing slashes outside basePath without adding it", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/outside/"),
+      baseDeps({ basePath: "/base", hadBasePath: false }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(308);
+    expect(result.response.headers.get("location")).toBe("/outside");
+  });
+
   // Next.js rejects this config when it loads it. At runtime, the destination
   // is outside the basePath, so like Next.js' resolve-routes it resolves nothing.
   it("rejects requests a basePath: false rewrite keeps outside basePath", async () => {
@@ -1541,6 +1877,68 @@ describe("out-of-basePath rejection", () => {
           afterFiles: [],
           fallback: [],
         },
+        renderPage,
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(404);
+    expect(renderPage).not.toHaveBeenCalled();
+  });
+
+  // A basePath: false destination that spells the basePath is under it: like
+  // Next.js, its prefix decides, and it routes with the basePath removed
+  // (resolve-routes.ts:303-308, router-utils/filesystem.ts:705-716, v16.4.6).
+  it.each(["beforeFiles", "afterFiles"] as const)(
+    "serves a %s basePath: false destination that includes the basePath",
+    async (phase) => {
+      const renderPage = makeRenderPage(200);
+      const matchPageRoute = vi.fn((pathname: string) =>
+        pathname === "/inside" ? { route: { isDynamic: false, pattern: "/inside" } } : null,
+      );
+      const configRewrites: PagesPipelineDeps["configRewrites"] = {
+        beforeFiles: [],
+        afterFiles: [],
+        fallback: [],
+      };
+      configRewrites[phase].push({
+        source: "/outside",
+        destination: "/base/inside?x=1",
+        basePath: false,
+      });
+      const result = await runPagesRequest(
+        makeRequest("/outside"),
+        baseDeps({
+          basePath: "/base",
+          hadBasePath: false,
+          configRewrites,
+          matchPageRoute,
+          renderPage,
+        }),
+      );
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(result.response.status).toBe(200);
+      expect(renderPage).toHaveBeenCalledTimes(1);
+      expect(renderPage.mock.calls[0]?.[1]).toBe("/inside?x=1");
+    },
+  );
+
+  it("rejects requests a basePath: false afterFiles rewrite keeps outside basePath", async () => {
+    const renderPage = makeRenderPage(200);
+    const result = await runPagesRequest(
+      makeRequest("/outside"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        configRewrites: {
+          beforeFiles: [],
+          afterFiles: [{ source: "/outside", destination: "/inside", basePath: false }],
+          fallback: [],
+        },
+        matchPageRoute: vi.fn((pathname: string) =>
+          pathname === "/inside" ? { route: { isDynamic: false, pattern: "/inside" } } : null,
+        ),
         renderPage,
       }),
     );
@@ -1666,6 +2064,7 @@ describe("API routes", () => {
       "/api/users",
       null,
       expect.any(Headers),
+      [],
     );
     // API responses default a missing content-type to octet-stream, not text/html.
     expect(result.defaultContentType).toBe("application/octet-stream");
@@ -1775,6 +2174,50 @@ describe("API routes", () => {
     expect(result.type).toBe("response");
     expect(handleApi).toHaveBeenCalledOnce();
     expect(proxyExternal).not.toHaveBeenCalled();
+  });
+
+  it("sends middleware Set-Cookie without the internal x-middleware-set-cookie copy", async () => {
+    const renderPage = vi.fn(
+      async (
+        _req: Request,
+        _url: string,
+        _opts: PagesRenderOptions | undefined,
+        staged?: Headers,
+      ) => {
+        // The staged record keeps the internal copy: the response stage reads
+        // it to skip a shared cache entry (pages-response-stage.ts). Only the
+        // client response drops it.
+        expect(staged?.get("x-middleware-set-cookie")).toBe("session=1; Path=/");
+        expect(staged?.get("set-cookie")).toBe("session=1; Path=/");
+        return new Response("page", {
+          headers: [
+            ["content-type", "text/html"],
+            ["set-cookie", "page=1; Path=/"],
+            ["x-middleware-set-cookie", "page=1; Path=/"],
+          ],
+        });
+      },
+    );
+    const result = await runPagesRequest(
+      makeRequest("/page"),
+      baseDeps({
+        renderPage,
+        runMiddleware: makeMiddleware({
+          responseHeaders: [
+            ["set-cookie", "session=1; Path=/"],
+            ["x-middleware-set-cookie", "session=1; Path=/"],
+            ["x-from-middleware", "1"],
+          ],
+        }),
+      }),
+    );
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.headers.get("x-middleware-set-cookie")).toBeNull();
+    expect(result.response.headers.getSetCookie()).toEqual(["session=1; Path=/", "page=1; Path=/"]);
+    expect(result.response.headers.get("x-from-middleware")).toBe("1");
+    expect(await result.response.text()).toBe("page");
   });
 
   it("tags page renders with a text/html content-type default", async () => {
@@ -2156,6 +2599,7 @@ describe("serveFilesystemRoute", () => {
       "/api/rewritten",
       null,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2197,6 +2641,7 @@ describe("serveFilesystemRoute", () => {
       "/api/from-middleware",
       null,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2288,6 +2733,7 @@ describe("serveFilesystemRoute", () => {
       "/api/hello",
       null,
       expect.any(Headers),
+      [],
     );
     expect(pageResult.type).toBe("response");
     expect(renderPage).toHaveBeenCalledWith(
@@ -2295,6 +2741,7 @@ describe("serveFilesystemRoute", () => {
       "/about",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 });
@@ -2373,6 +2820,7 @@ describe("afterFiles rewrites", () => {
       "/after-control",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2406,6 +2854,7 @@ describe("afterFiles rewrites", () => {
       "/api/hello",
       null,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2431,6 +2880,7 @@ describe("afterFiles rewrites", () => {
       "/rewritten",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2457,6 +2907,7 @@ describe("afterFiles rewrites", () => {
       "/static-page",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2489,6 +2940,7 @@ describe("afterFiles rewrites", () => {
         "/caf%C3%A9?q=1",
         undefined,
         expect.any(Headers),
+        [],
       );
     }
   });
@@ -2520,6 +2972,7 @@ describe("afterFiles rewrites", () => {
       "/resolved#section",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2563,6 +3016,7 @@ describe("afterFiles rewrites", () => {
       "/ssg?slug=first",
       { isDataReq: true },
       expect.any(Headers),
+      [],
     );
     expect(result.response.headers.get(MIDDLEWARE_SKIP_HEADER)).toBeNull();
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/ssg");
@@ -2735,6 +3189,7 @@ describe("fallback rewrites on 404", () => {
       "/api/hello",
       null,
       expect.any(Headers),
+      [],
     );
   });
 
@@ -2798,6 +3253,7 @@ describe("fallback rewrites on 404", () => {
       "/resolved#section",
       undefined,
       expect.any(Headers),
+      [],
     );
   });
 });
@@ -2885,6 +3341,7 @@ describe("deferred error page re-render on 404", () => {
       "/fallback-target?from=fallback",
       undefined,
       expect.any(Headers),
+      [],
     );
     expect(result.response.headers.get("x-nextjs-rewrite")).toBe("/fallback-target?from=fallback");
   });
@@ -3470,5 +3927,107 @@ describe("wrapMiddlewareWithBasePath", () => {
     const wrapped = wrapMiddlewareWithBasePath(runMiddleware, "/root", true);
     await wrapped(makeRequest("/"), null, { isDataRequest: false });
     expect(runMiddleware.mock.calls[0][0].url).toBe("http://localhost/root");
+  });
+});
+
+// Next.js's processRoutes (load-custom-routes.ts) keeps only the localized
+// variants of an i18n redirect/rewrite (`/${defaultLocale}` redirects plus
+// `/:nextInternalLocale(...)`), never the unprefixed source, and resolve-routes
+// matches them against the default-locale-prefixed pathname.
+describe("i18n config rule locale variants", () => {
+  const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
+  const pageDeps = (overrides: Partial<PagesPipelineDeps>) =>
+    baseDeps({
+      i18nConfig,
+      matchPageRoute: vi.fn().mockReturnValue({ route: { isDynamic: false, pattern: "/page" } }),
+      renderPage: makeRenderPage(200, "page"),
+      ...overrides,
+    });
+
+  it.each([
+    ["/:path((?!api).*)", "/moved/:path", "/api/x", null],
+    ["/:path((?!api).*)", "/moved/:path", "/fr/api/x", null],
+    ["/:path((?!api).*)", "/moved/:path", "/about", "/moved/about"],
+    ["/:path((?!api).*)", "/moved/:path", "/fr/about", "/fr/moved/about"],
+    ["/((?!api).*)", "/moved", "/api/x", null],
+    ["/((?!api).*)", "/moved", "/fr/api/x", null],
+    ["/((?!api).*)", "/moved", "/about", "/moved"],
+    ["/((?!api).*)", "/moved", "/fr/about", "/fr/moved"],
+    ["/", "/home", "/", "/home"],
+    ["/", "/home", "/fr", "/fr/home"],
+  ])("redirect %s -> %s handles %s once", async (source, destination, pathname, location) => {
+    const configRedirects = applyLocaleToRoutes(
+      [{ source, destination, permanent: false }],
+      i18nConfig,
+      "redirect",
+    );
+    const result = await runPagesRequest(makeRequest(pathname), pageDeps({ configRedirects }));
+
+    // Unredirected `/api` paths continue to API routing.
+    const response = result.type === "response" ? result.response : null;
+    expect(response?.headers.get("location") ?? null).toBe(location);
+    if (location) expect(response?.status).toBe(307);
+    else expect(result.type).toBe(pathname.includes("/api/") ? "api" : "response");
+  });
+
+  it.each([
+    ["/api/x", "/api/x"],
+    // The API lookup URL drops the locale prefix.
+    ["/fr/api/x", "/api/x"],
+    ["/about", "/en/rewritten/about"],
+    ["/fr/about", "/fr/rewritten/about"],
+  ])("lookahead rewrite resolves %s to %s", async (pathname, resolvedUrl) => {
+    const beforeFiles = applyLocaleToRoutes(
+      [{ source: "/:path((?!api).*)", destination: "/rewritten/:path" }],
+      i18nConfig,
+      "rewrite",
+    );
+    const result = await runPagesRequest(
+      makeRequest(pathname),
+      baseDeps({
+        i18nConfig,
+        configRewrites: { beforeFiles, afterFiles: [], fallback: [] },
+      }),
+    );
+
+    if (result.type === "api") expect(result.apiUrl).toBe(resolvedUrl);
+    else if (result.type === "render") expect(result.resolvedUrl).toBe(resolvedUrl);
+    else throw new Error(`unexpected ${result.type} result`);
+  });
+
+  it("keeps /_next paths away from a localized catch-all rewrite", async () => {
+    const afterFiles = applyLocaleToRoutes(
+      [{ source: "/:path*", destination: "/catch/:path*" }],
+      i18nConfig,
+      "rewrite",
+    );
+    const result = await runPagesRequest(
+      makeRequest("/_next/static/x.js"),
+      pageDeps({
+        matchPageRoute: () => null,
+        renderPage: makeRenderPage(404, "custom page"),
+        configRewrites: { beforeFiles: [], afterFiles, fallback: [] },
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(await result.response.text()).toBe("Not Found");
+  });
+
+  it.each([
+    ["/legacy", "/new"],
+    ["/en/legacy", "/new"],
+    ["/fr/legacy", null],
+  ])("matches a locale:false /en source for %s", async (pathname, location) => {
+    const configRedirects = applyLocaleToRoutes(
+      [{ source: "/en/legacy", destination: "/new", permanent: false, locale: false }],
+      i18nConfig,
+      "redirect",
+    );
+    const result = await runPagesRequest(makeRequest(pathname), pageDeps({ configRedirects }));
+
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.headers.get("location")).toBe(location);
   });
 });

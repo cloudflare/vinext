@@ -21,7 +21,10 @@
 import path from "pathslash";
 import fs from "node:fs";
 import type { PrerenderResult, PrerenderRouteResult } from "./prerender.js";
+import type { PagesBuildInfo } from "../server/pages-build-info.js";
+import { VINEXT_PRERENDER_SECRET_HEADER } from "../server/headers.js";
 import {
+  fetchPagesBuildInfo,
   prerenderApp,
   prerenderPages,
   writePrerenderIndex,
@@ -32,12 +35,15 @@ import { pagesRouter, apiRouter } from "../routing/pages-router.js";
 import { appRouter } from "../routing/app-router.js";
 import { scanMetadataFiles } from "../server/metadata-routes.js";
 import { findDir } from "../utils/project.js";
+import { loadMdxEsmReader, pageExtensionsIncludeMdx } from "../utils/mdx-scan.js";
 import { injectPregeneratedConcretePaths } from "./inject-pregenerated-paths.js";
 import { rememberCurrentServerEntryImportMtime } from "../server/prod-server.js";
 import { startPrerenderProdServer, type PrerenderProdServer } from "./prerender-server-pool.js";
 import { enterPrerenderPhase } from "./prerender-phase.js";
+import { assertNoStaticExportInterceptionRoutes } from "./interception-static-export.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { resolveBuiltPagesEntryPath, resolveBuiltRscEntryPath } from "./server-entry.js";
+import { VINEXT_CLIENT_ENTRY_MANIFEST } from "../utils/client-entry-manifest.js";
 import type { VinextRouteRootConfig } from "../config/prerender.js";
 import { registerPrerenderCloudflareLoader } from "./prerender-cloudflare-loader.js";
 
@@ -53,14 +59,14 @@ class PrerenderProgress {
   private isTTY = process.stderr.isTTY;
   private lastLineLen = 0;
 
-  update(completed: number, total: number, route: string): void {
+  update(completed: number, total: number, route: string, router: "app" | "pages"): void {
     if (!this.isTTY) return;
     const pct = total > 0 ? Math.floor((completed / total) * 100) : 0;
     const bar = `[${"█".repeat(Math.floor(pct / 5))}${" ".repeat(20 - Math.floor(pct / 5))}]`;
     // Truncate long route names to keep the line under ~80 chars
     const maxRoute = 40;
     const routeLabel = route.length > maxRoute ? "…" + route.slice(-(maxRoute - 1)) : route;
-    const line = `Prerendering routes... ${bar} ${String(completed).padStart(String(total).length)}/${total} ${routeLabel}`;
+    const line = `Prerendering ${router} routes... ${bar} ${String(completed).padStart(String(total).length)}/${total} ${routeLabel}`;
     // Pad to overwrite previous line, then carriage-return (no newline)
     const padded = line.padEnd(this.lastLineLen);
     this.lastLineLen = line.length;
@@ -91,7 +97,7 @@ function readBuiltBuildId(serverDir: string): string | null {
 
 // ─── Shared runner ────────────────────────────────────────────────────────────
 
-type RunPrerenderOptions = {
+export type RunPrerenderOptions = {
   /** Project root directory. */
   root: string;
   /** Fully resolved Next.js config. Loaded from disk when omitted. */
@@ -116,33 +122,20 @@ type RunPrerenderOptions = {
    * Defaults to prerenderApp/prerenderPages internal defaults when omitted.
    */
   concurrency?: number;
+  /**
+   * The client environment's `publicDir`, whose files the client output keeps
+   * under the same paths. Defaults to `<root>/public`; `null` for none.
+   */
+  publicDir?: string | null;
 };
 
 /**
- * Run the prerender phase using pre-built production bundles.
- *
- * Scans routes, starts a local production server, renders every static/ISR
- * route via HTTP, writes output files to `dist/server/prerendered-routes/`
- * (non-export) or `dist/client/` (export), and prints a progress bar + summary
- * to stderr/stdout. Returns the full PrerenderResult so callers can pass it to
- * printBuildReport.
- *
- * Works for both plain Node and hosted builds by resolving the generated App
- * handler independently of any deployment facade that owns `index.js`.
- *
- * Hybrid projects (both `app/` and `pages/` present) run both prerender
- * phases sharing a single prod server instance. The merged results are written
- * to a single `dist/server/vinext-prerender.json`.
- *
- * If a required production bundle does not exist, an error is thrown directing
- * the user to run `vite build` first.
- */
-/**
  * Throw if any route is a `fatal` error (a thrown generateStaticParams /
- * getStaticPaths). These fail the build in ALL modes — default included —
- * matching `next build`, unlike intentionally-skipped dynamic/SSR routes and
- * non-fatal errors (e.g. transport failures), which only fail under
- * `output: 'export'`. Exported for direct unit testing. Refs cloudflare/vinext#1982
+ * getStaticPaths, or a render error). These fail the build in ALL modes —
+ * default included — matching `next build`, unlike intentionally-skipped
+ * dynamic/SSR routes and non-fatal errors (e.g. transport failures), which
+ * only fail under `output: 'export'`. Exported for direct unit testing. Refs
+ * cloudflare/vinext#1982
  */
 export function assertNoFatalPrerenderRoutes(routes: readonly PrerenderRouteResult[]): void {
   const fatalRoutes = routes.filter(
@@ -157,22 +150,100 @@ export function assertNoFatalPrerenderRoutes(routes: readonly PrerenderRouteResu
 }
 
 /**
- * Statically generate routes and return the prerender result.
+ * Build metadata in the client output directory that is not part of the site.
+ * A file `publicDir` holds at the same path is the app's own and stays, as
+ * Next.js copies all of `public/` into the export (and as the build's own
+ * `.vite/` cleanup keeps `public/.vite/`, cloudflare/vinext#4697).
  */
-export async function runPrerender(options: RunPrerenderOptions): Promise<PrerenderResult | null> {
+function isClientBuildMetadata(relativePath: string, publicDir: string | null): boolean {
+  if (relativePath === ".vite") return false;
+  const isMetadataPath =
+    relativePath.startsWith(".vite/") ||
+    relativePath === VINEXT_CLIENT_ENTRY_MANIFEST ||
+    relativePath === ".assetsignore";
+  if (!isMetadataPath) return false;
+  return !publicDir || !fs.existsSync(path.join(publicDir, relativePath));
+}
+
+/**
+ * With `output: "export"`, a custom `distDir` names the export destination,
+ * like Next.js' `hasCustomExportOutput()` (packages/next/src/export/utils.ts):
+ * the build itself still writes to its intermediate directory (`.next` there,
+ * `dist/` here), and the finished site is copied to `distDir`. The default
+ * `.next` keeps vinext's export in the client output directory.
+ *
+ * The destination is replaced, like Next.js clearing its export `outDir`, so
+ * it must not overlap the project root or the build output it is copied from.
+ */
+export function copyStaticExportToDistDir(options: {
+  root: string;
+  exportDir: string;
+  buildOutDir: string;
+  distDir: string;
+  /** See RunPrerenderOptions.publicDir. */
+  publicDir?: string | null;
+}): void {
+  const { root, exportDir, buildOutDir, distDir } = options;
+  const publicDir = options.publicDir === undefined ? path.join(root, "public") : options.publicDir;
+  if (distDir === ".next") return;
+  const destination = path.resolve(root, distDir);
+  // Next.js reserves these two as export destinations.
+  // Ported from Next.js: packages/next/src/export/index.ts (exportAppImpl)
+  for (const reserved of ["public", "static"]) {
+    if (destination === path.join(root, reserved)) {
+      throw new Error(
+        `The '${reserved}' directory is reserved in Next.js and can not be used as the export out directory. https://nextjs.org/docs/messages/can-not-output-to-${reserved}`,
+      );
+    }
+  }
+  const overlaps = (a: string, b: string) => {
+    const relative = path.relative(a, b);
+    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  };
+  if (
+    overlaps(destination, root) ||
+    overlaps(destination, buildOutDir) ||
+    overlaps(buildOutDir, destination) ||
+    overlaps(exportDir, destination) ||
+    // The export source inside the destination (exportDir "site/assets",
+    // distDir "site"): rmSync(destination) below would delete the source
+    // before cpSync reads it.
+    overlaps(destination, exportDir)
+  ) {
+    throw new Error(
+      `distDir "${distDir}" cannot be used as the static export destination: it overlaps the project root or vinext's build output (${path.relative(root, buildOutDir) || "."}/). Choose a separate directory, such as "out".`,
+    );
+  }
+  fs.rmSync(destination, { recursive: true, force: true });
+  fs.cpSync(exportDir, destination, {
+    recursive: true,
+    filter: (source) => !isClientBuildMetadata(path.relative(exportDir, source), publicDir),
+  });
+  // `.vite/` itself is walked so public files under it are kept; drop it when
+  // nothing of the app's ended up there.
+  try {
+    fs.rmdirSync(path.join(destination, ".vite"));
+  } catch {}
+}
+
+type PrerenderBundles = {
+  buildOutDir: string;
+  manifestDir: string;
+  configuredRscServerDir: string;
+  rscBundlePath: string;
+  pagesBundlePath: string;
+  clientDir: string;
+  serverDir: string;
+};
+
+/** Where the built bundles the local prerender server loads live. */
+function resolvePrerenderBundles(
+  options: Pick<
+    RunPrerenderOptions,
+    "root" | "pagesBundlePath" | "rscBundlePath" | "routeRootConfig"
+  >,
+): PrerenderBundles {
   const { root } = options;
-
-  // Detect directories
-  const appDir = findDir(root, "app", "src/app");
-  const pagesDir = findDir(root, "pages", "src/pages");
-
-  if (!appDir && !pagesDir) return null;
-
-  // The built Worker graph may import cloudflare:workers even when every page
-  // is static (for example the Cloudflare tracing integration). The Node-only
-  // prerender phase must not try to load its workerd-native module.
-  registerPrerenderCloudflareLoader();
-
   // Framework manifests and prerendered routes have one canonical location,
   // independent of where an adapter asks Vite to emit the executable RSC
   // graph: <outDir>/server, where outDir is Vite's `build.outDir` ("dist" by
@@ -192,11 +263,74 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // The emitted entry may live below its server root (for example
   // entries/app.js). Keep adjacent build metadata rooted at the configured
   // RSC output while resolving an explicit external entry from its own folder.
+  // The client build the local prerender server reads client manifests and
+  // stylesheets from. A host can move it out of <outDir>/client: Nitro writes
+  // it to its public directory (.output/public).
+  const clientDir = path.resolve(
+    root,
+    options.routeRootConfig?.clientOutDir ?? path.join(buildOutDir, "client"),
+  );
   const relativeEntryPath = path.relative(configuredRscServerDir, rscBundlePath);
   const serverDir =
     !relativeEntryPath.startsWith("../") && !path.isAbsolute(relativeEntryPath)
       ? configuredRscServerDir
       : path.dirname(rscBundlePath);
+  return {
+    buildOutDir,
+    manifestDir,
+    configuredRscServerDir,
+    rscBundlePath,
+    pagesBundlePath,
+    clientDir,
+    serverDir,
+  };
+}
+
+/**
+ * Statically generate routes and return the prerender result.
+ */
+/**
+ * Run the prerender phase using pre-built production bundles.
+ *
+ * Scans routes, starts a local production server, renders every static/ISR
+ * route via HTTP, writes output files to `dist/server/prerendered-routes/`
+ * (non-export) or `dist/client/` (export), and prints a progress bar + summary
+ * to stderr/stdout. Returns the full PrerenderResult so callers can pass it to
+ * printBuildReport.
+ *
+ * Works for both plain Node and hosted builds by resolving the generated App
+ * handler independently of any deployment facade that owns `index.js`.
+ *
+ * Hybrid projects (both `app/` and `pages/` present) run both prerender
+ * phases sharing a single prod server instance. The merged results are written
+ * to a single `dist/server/vinext-prerender.json`.
+ *
+ * If a required production bundle does not exist, an error is thrown directing
+ * the user to run `vite build` first.
+ */
+export async function runPrerender(options: RunPrerenderOptions): Promise<PrerenderResult | null> {
+  const { root } = options;
+
+  // Detect directories
+  const appDir = findDir(root, "app", "src/app");
+  const pagesDir = findDir(root, "pages", "src/pages");
+
+  if (!appDir && !pagesDir) return null;
+
+  // The built Worker graph may import cloudflare:workers even when every page
+  // is static (for example the Cloudflare tracing integration). The Node-only
+  // prerender phase must not try to load its workerd-native module.
+  registerPrerenderCloudflareLoader();
+
+  const {
+    buildOutDir,
+    manifestDir,
+    configuredRscServerDir,
+    rscBundlePath,
+    pagesBundlePath,
+    clientDir,
+    serverDir,
+  } = resolvePrerenderBundles(options);
 
   const config = options.nextConfig
     ? { ...options.nextConfig }
@@ -221,14 +355,20 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // In export mode, SSR routes and any dynamic routes without static params are
   // build errors rather than silently skipped.
   const mode = config.output === "export" ? "export" : "default";
+  // Validate the App Router graph before any server starts or the prerender
+  // phase is entered, so an unsupported static export fails cleanly.
+  const appRoutes = appDir ? await appRouter(appDir, config.pageExtensions) : null;
+  if (mode === "export" && appRoutes) {
+    assertNoStaticExportInterceptionRoutes(appRoutes);
+  }
   const allRoutes: PrerenderRouteResult[] = [];
   const allOutputFiles: string[] = [];
+  let pagesBuildInfo: PrerenderResult["pagesBuildInfo"];
 
-  // Count total renderable URLs across both phases upfront so we can show a
-  // single combined progress bar. We track completed ourselves and pass an
-  // offset into each phase's onProgress callback.
-  let totalUrls = 0;
-  let completedUrls = 0;
+  // One progress bar per phase. Each phase only learns its URL count once
+  // it has resolved its static params, so a combined bar would jump back from
+  // 100% to ~50% when the Pages phase of a hybrid build starts; a labelled bar
+  // per phase only ever moves forward.
   const progress = new PrerenderProgress();
 
   // Non-export builds write to dist/server/prerendered-routes/ so they are
@@ -254,6 +394,8 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   // and ensures both phases render against the same built bundle.
   let sharedProdServer: PrerenderProdServer | null = null;
   let sharedPrerenderSecret: string | undefined;
+  // Whether the App Router phase wrote the not-found page to 404.html.
+  let appWroteNotFound = false;
   // Match Next's static-worker phase while user modules execute. This wider
   // scope also covers shared-server startup; the nested router helpers restore
   // back to this value and this cleanup restores the ordinary caller phase.
@@ -267,6 +409,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
       sharedProdServer = await startPrerenderProdServer(buildOutDir, {
         rscEntryPath: rscBundlePath,
         serverDir,
+        clientDir,
       });
 
       // Read the prerender secret from vinext-server.json so it can be passed
@@ -275,14 +418,11 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     }
 
     // ── App Router phase ──────────────────────────────────────────────────────
-    if (appDir) {
-      const routes = await appRouter(appDir, config.pageExtensions);
+    if (appDir && appRoutes) {
+      const routes = appRoutes;
       const metadataRoutes = scanMetadataFiles(appDir, config.pageExtensions);
 
-      // We don't know the exact render-queue size until prerenderApp starts, so
-      // use the progress callback's `total` to update our combined total on the
-      // first tick from each phase.
-      let appTotal = 0;
+      let appCompleted = 0;
       const result = await prerenderApp({
         mode,
         routes,
@@ -294,21 +434,26 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         rscBundlePath,
         serverDir,
         buildOutDir,
+        clientDir,
+        root,
+        // An MDX segment's `instant` decides whether its Cache Components
+        // route may block, as the browser entry's instant config reads it.
+        readMdxEsm:
+          config.cacheComponents === true && pageExtensionsIncludeMdx(config.pageExtensions ?? [])
+            ? await loadMdxEsmReader(root)
+            : null,
         // For hybrid builds pass the shared prod server via internal field.
         // prerenderApp will use it instead of starting its own.
         ...(sharedProdServer ? { _prodServer: sharedProdServer } : {}),
         onProgress: ({ total, route }) => {
-          if (appTotal === 0) {
-            appTotal = total;
-            totalUrls += total;
-          }
-          completedUrls += 1;
-          progress.update(completedUrls, totalUrls, route);
+          appCompleted += 1;
+          progress.update(appCompleted, total, route, "app");
         },
       });
 
       allRoutes.push(...result.routes);
       if (result.outputFiles) allOutputFiles.push(...result.outputFiles);
+      appWroteNotFound = result.notFoundWritten;
     }
 
     // ── Pages Router phase ────────────────────────────────────────────────────
@@ -318,7 +463,7 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         apiRouter(pagesDir, config.pageExtensions),
       ]);
 
-      let pagesTotal = 0;
+      let pagesCompleted = 0;
       const result = await prerenderPages({
         mode,
         routes: pageRoutes,
@@ -328,25 +473,31 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
         skipManifest: true,
         config,
         concurrency: options.concurrency,
+        clientDir,
         // For hybrid builds pass the shared prod server; for single-router builds
         // fall back to the pages bundle path so prerenderPages starts its own.
         ...(sharedProdServer
-          ? { _prodServer: sharedProdServer, _prerenderSecret: sharedPrerenderSecret }
+          ? {
+              _prodServer: sharedProdServer,
+              _prerenderSecret: sharedPrerenderSecret,
+              // Next.js's export writes the App Router's prerendered not-found
+              // page to 404.html (moveExportedAppNotFoundTo404 in
+              // build/index.ts). The Pages Router's 404 page is kept when the
+              // App Router phase wrote none.
+              _appWroteNotFound: appWroteNotFound,
+            }
           : {
               pagesBundlePath,
             }),
         onProgress: ({ total, route }) => {
-          if (pagesTotal === 0) {
-            pagesTotal = total;
-            totalUrls += total;
-          }
-          completedUrls += 1;
-          progress.update(completedUrls, totalUrls, route);
+          pagesCompleted += 1;
+          progress.update(pagesCompleted, total, route, "pages");
         },
       });
 
       allRoutes.push(...result.routes);
       if (result.outputFiles) allOutputFiles.push(...result.outputFiles);
+      pagesBuildInfo = result.pagesBuildInfo;
     }
 
     // Close the shared server before checking it, so a render worker that
@@ -389,15 +540,10 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     progress.finish(rendered, skipped, errors);
   }
 
-  // A thrown generateStaticParams/getStaticPaths is a fatal build error in ANY
-  // mode (default included), matching Next.js — unlike intentionally-skipped
-  // dynamic/SSR routes. These are flagged `fatal` by prerenderApp/prerenderPages.
-  // Refs cloudflare/vinext#1982
-  assertNoFatalPrerenderRoutes(allRoutes);
-
   // In export mode, any error route means the build should fail — the app
-  // contains dynamic functionality that cannot be statically exported.
-  if (mode === "export" && errors > 0) {
+  // contains dynamic functionality that cannot be statically exported. When
+  // every error is fatal, the fatal check below reports them instead.
+  if (mode === "export" && allRoutes.some((r) => r.status === "error" && r.fatal !== true)) {
     const errorRoutes = allRoutes
       .filter((r): r is Extract<typeof r, { status: "error" }> => r.status === "error")
       .map((r) => `  ${r.route}: ${r.error}`)
@@ -409,6 +555,22 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
     );
   }
 
+  if (mode === "export") {
+    copyStaticExportToDistDir({
+      root,
+      exportDir: outDir,
+      buildOutDir,
+      distDir: config.distDir,
+      publicDir: options.publicDir,
+    });
+  }
+
+  // A thrown generateStaticParams/getStaticPaths, or a render error, fails the
+  // build in the default mode too, matching Next.js — unlike intentionally
+  // skipped dynamic/SSR routes. These are flagged `fatal` by
+  // prerenderApp/prerenderPages. Refs cloudflare/vinext#1982
+  assertNoFatalPrerenderRoutes(allRoutes);
+
   injectPregeneratedConcretePaths(root, rscBundlePath, manifestDir, [configuredRscServerDir]);
   if (fs.existsSync(rscBundlePath)) {
     rememberCurrentServerEntryImportMtime(rscBundlePath);
@@ -417,5 +579,69 @@ export async function runPrerender(options: RunPrerenderOptions): Promise<Preren
   return {
     routes: allRoutes,
     ...(allOutputFiles.length > 0 ? { outputFiles: allOutputFiles } : {}),
+    ...(pagesBuildInfo ? { pagesBuildInfo } : {}),
   };
+}
+
+/**
+ * What the built page, `_app` and `_error` modules export, for a build whose
+ * prerender phase didn't run. Next.js loads every page in every build to
+ * classify it (build/utils.ts:1039-1104 `isPageStatic`; build/index.ts:
+ * 2377-2387, 2422-2429 for `_app` and `_error`), so this starts the same local
+ * server the prerender phase uses, asks it once, and closes it.
+ *
+ * Undefined when the server can't load the bundle or answer; the build then
+ * classifies pages from their source, since classifying them alone shouldn't
+ * fail a build whose bundle already exists.
+ */
+export async function readBuiltPagesBuildInfo(
+  options: Pick<
+    RunPrerenderOptions,
+    "root" | "pagesBundlePath" | "rscBundlePath" | "routeRootConfig"
+  >,
+): Promise<PagesBuildInfo | undefined> {
+  const { root } = options;
+  const pagesDir = findDir(root, "pages", "src/pages");
+  if (!pagesDir) return undefined;
+  const appDir = findDir(root, "app", "src/app");
+
+  const { buildOutDir, rscBundlePath, pagesBundlePath, clientDir, serverDir } =
+    resolvePrerenderBundles(options);
+  // The same environment the prerender phase loads the bundle in: a Worker
+  // graph may import cloudflare:workers, and app code reads NEXT_PHASE.
+  registerPrerenderCloudflareLoader();
+  const restorePrerenderPhase = enterPrerenderPhase();
+  let server: PrerenderProdServer | null = null;
+  try {
+    // A hybrid build serves the Pages Router from the App Router bundle.
+    server = appDir
+      ? await startPrerenderProdServer(buildOutDir, {
+          rscEntryPath: rscBundlePath,
+          serverDir,
+          clientDir,
+        })
+      : await startPrerenderProdServer(path.dirname(path.dirname(pagesBundlePath)), {
+          serverDir: path.dirname(pagesBundlePath),
+          serverEntryPath: pagesBundlePath,
+          clientDir,
+        });
+    const secret = readPrerenderSecret(appDir ? serverDir : path.dirname(pagesBundlePath));
+    return await fetchPagesBuildInfo(
+      `http://127.0.0.1:${server.port}`,
+      secret ? { [VINEXT_PRERENDER_SECRET_HEADER]: secret } : {},
+    );
+  } catch (error) {
+    console.warn(
+      `[vinext] Warning: couldn't load the built Pages Router modules to classify pages (${
+        error instanceof Error ? error.message : String(error)
+      }). Classifying them from their source instead.`,
+    );
+    return undefined;
+  } finally {
+    try {
+      await server?.close();
+    } finally {
+      restorePrerenderPhase();
+    }
+  }
 }

@@ -143,6 +143,8 @@ export async function runMiddleware(
   isStaleDataRequest?: boolean,
   skipTrailingSlashRedirect?: boolean,
   restoreLocaleRootTrailingSlash?: boolean,
+  skipProxyUrlNormalize?: boolean,
+  hadBasePath = true,
 ): Promise<MiddlewareResult> {
   // Load the middleware module via the direct-call ModuleRunner.
   // This bypasses the hot channel entirely and is safe with all Vite plugin
@@ -156,9 +158,9 @@ export async function runMiddleware(
     basePath,
     filePath: middlewarePath,
     // The dev adapter restores the basePath it stripped before calling this,
-    // and treats every request as inside the basePath (it hardcodes
-    // `hadBasePath: true` in its PagesPipelineDeps too).
-    hadBasePath: true,
+    // so whether the request arrived under basePath cannot be derived from
+    // the request URL; the adapter passes it (dev-base-path.ts).
+    hadBasePath,
     i18nConfig,
     includeErrorDetails: process.env.NODE_ENV !== "production",
     isDataRequest,
@@ -168,6 +170,7 @@ export async function runMiddleware(
     normalizedPathname,
     request,
     restoreLocaleRootTrailingSlash,
+    skipProxyUrlNormalize,
     skipTrailingSlashRedirect,
     trailingSlash,
   });

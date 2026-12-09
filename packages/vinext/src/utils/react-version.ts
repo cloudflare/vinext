@@ -31,9 +31,19 @@ function getDependencyUpgradeDeps(
  */
 export const MINIMUM_REACT_VERSION: [number, number, number] = [19, 3, 1];
 
+/**
+ * Lowest React accepted for Pages Router builds, which load no RSDW, so the
+ * Flight fix above doesn't apply. The Pages renderer imports
+ * `renderToReadableStream` from `react-dom/server`, which resolves to the Node
+ * build on Node, and that build has had the Web Streams APIs since React 19.2
+ * (react.dev/blog/2025/10/01/react-19-2). Next.js's own Pages fixtures pin
+ * React 19.3.0, so the App Router floor would fail them.
+ */
+const PAGES_MINIMUM_REACT_VERSION: [number, number, number] = [19, 2, 0];
+
 export function getReactUpgradeDeps(
   root: string,
-  options: { fromManifest?: boolean; installing?: boolean } = {},
+  options: { fromManifest?: boolean; installing?: boolean; includeRsdw?: boolean } = {},
 ): string[] {
   if (options.fromManifest) {
     // Config-only init may have no node_modules. Compare the declared lower
@@ -65,19 +75,23 @@ export function getReactUpgradeDeps(
     }
     return [];
   }
+  const reactFloor =
+    options.includeRsdw === false ? PAGES_MINIMUM_REACT_VERSION : MINIMUM_REACT_VERSION;
   return getDependencyUpgradeDeps(root, {
     // An installed RSDW below the floor moves with React: RSDW pins its React
-    // peer to its own version.
-    "react-server-dom-webpack": {
-      minimumVersion: MINIMUM_REACT_VERSION,
-      upgrades: ["react@latest", "react-dom@latest", "react-server-dom-webpack@latest"],
-    },
+    // peer to its own version. Only the App Router loads RSDW.
+    ...(options.includeRsdw !== false && {
+      "react-server-dom-webpack": {
+        minimumVersion: MINIMUM_REACT_VERSION,
+        upgrades: ["react@latest", "react-dom@latest", "react-server-dom-webpack@latest"],
+      },
+    }),
     react: {
-      minimumVersion: MINIMUM_REACT_VERSION,
+      minimumVersion: reactFloor,
       upgrades: ["react@latest", "react-dom@latest"],
     },
     "react-dom": {
-      minimumVersion: MINIMUM_REACT_VERSION,
+      minimumVersion: reactFloor,
       upgrades: ["react@latest", "react-dom@latest"],
     },
   });
@@ -86,13 +100,12 @@ export function getReactUpgradeDeps(
 export function reactUpgradeRequiredMessage(
   installCommand: string,
   upgrades: string[],
-  pluginRscVersion?: string,
+  appRouter = true,
 ): string {
   return (
-    `vinext: App Router requires react, react-dom, and react-server-dom-webpack ${MINIMUM_REACT_VERSION.join(".")} or later.\n` +
-    (pluginRscVersion
-      ? `@vitejs/plugin-rsc ${pluginRscVersion} bundles an older react-server-dom-webpack, so install the latest in your app.\n`
-      : "") +
+    (appRouter
+      ? `vinext: App Router requires react, react-dom, and react-server-dom-webpack ${MINIMUM_REACT_VERSION.join(".")} or later.\n`
+      : `vinext: requires react and react-dom ${PAGES_MINIMUM_REACT_VERSION.join(".")} or later.\n`) +
     `Run: ${installCommand} ${upgrades.join(" ")}`
   );
 }

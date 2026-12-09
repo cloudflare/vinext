@@ -29,9 +29,15 @@ export function middleware(request: NextRequest) {
       }),
     );
   }
-  // Middleware cookies must precede the API route's res.appendHeader cookies.
+  // Middleware cookies must precede the API route's res.appendHeader and
+  // res.setHeader cookies, and getServerSideProps' res.setHeader cookies.
   // Coverage: tests/pages-router.test.ts
-  if (url.pathname === "/api/append-header") {
+  if (
+    url.pathname === "/api/append-header" ||
+    url.pathname === "/api/set-cookie-header" ||
+    url.pathname === "/api/edge-set-cookie" ||
+    (url.pathname === "/gssp-set-cookie" && url.searchParams.has("mwcookie"))
+  ) {
     const res = NextResponse.next();
     res.cookies.set("mw", "1");
     return res;
@@ -42,6 +48,30 @@ export function middleware(request: NextRequest) {
   if (url.pathname === "/api/edge-next-response-cookie") {
     const res = NextResponse.next();
     res.cookies.set("mw-edge", "1", { httpOnly: true, path: "/" });
+    return res;
+  }
+  // Middleware sets the same cookie the route sets; Next.js sends it once.
+  // The static custom 404 that answers the missing and notFound paths sets
+  // none, so they carry middleware's cookie alone.
+  // Coverage: tests/pages-router.test.ts
+  if (
+    (url.pathname === "/api/set-cookie-dedupe" ||
+      url.pathname === "/gssp-set-cookie" ||
+      url.pathname === "/gip-set-cookie" ||
+      url.pathname === "/missing-set-cookie" ||
+      url.pathname === "/encoded-isr/not-found-set-cookie" ||
+      url.pathname === "/encoded-isr/not-found-append-cookie") &&
+    url.searchParams.has("mwd")
+  ) {
+    const res = NextResponse.next();
+    res.cookies.set("d", "1");
+    return res;
+  }
+  // Two middleware cookies on a page that sets none; each is sent once.
+  if (url.pathname === "/gip-set-cookie" && url.searchParams.has("mw2")) {
+    const res = NextResponse.next();
+    res.cookies.set("a", "1");
+    res.cookies.set("b", "2");
     return res;
   }
   if (url.pathname === "/api/edge-request-signal") {
@@ -107,6 +137,20 @@ export function middleware(request: NextRequest) {
   // middleware runs (matching Next.js' `handleNextDataRequest` pipeline).
   response.headers.set("x-mw-pathname", url.pathname);
 
+  // The Node Pages API handler's own headers must replace these, and the edge
+  // handler's must follow them, as in Next.js.
+  if (
+    url.pathname === "/api/middleware-header-precedence" ||
+    url.pathname === "/api/middleware-header-precedence-edge"
+  ) {
+    response.headers.set("WWW-Authenticate", 'Basic realm="middleware"');
+    response.headers.set("Proxy-Authenticate", 'Basic realm="middleware"');
+    response.headers.set("Cache-Control", "private, max-age=7");
+    response.headers.set("x-header-precedence", "middleware");
+    response.cookies.set("middleware-cookie", "1", { path: "/" });
+    return response;
+  }
+
   // Same-origin redirect to a double-slash path. vinext must keep the
   // Location absolute so it never becomes protocol-relative.
   if (url.pathname === "/mw-redirect-double-slash") {
@@ -115,6 +159,12 @@ export function middleware(request: NextRequest) {
 
   // Redirect /old-page to /about
   if (url.pathname === "/old-page") {
+    return NextResponse.redirect(new URL("/about", request.url));
+  }
+
+  // Redirected at request time only; the build prerenders the page itself.
+  // Coverage: tests/prerender.test.ts
+  if (url.pathname === "/prerender-middleware-redirect") {
     return NextResponse.redirect(new URL("/about", request.url));
   }
 
@@ -240,6 +290,16 @@ export function middleware(request: NextRequest) {
   if (url.pathname === "/api/edge-search-params") {
     const target = request.nextUrl.clone();
     target.searchParams.set("foo", "bar");
+    return NextResponse.rewrite(target);
+  }
+
+  // Ported from Next.js: test/e2e/middleware-rewrites/app/middleware.js
+  // ("should preserve rewrite query and dynamic params in Pages API routes").
+  if (url.pathname === "/node-api-rewrite/bar") {
+    const target = request.nextUrl.clone();
+    target.pathname = "/api/request-url/bar/";
+    target.searchParams.set("added", "1");
+    target.searchParams.set("extra", "2");
     return NextResponse.rewrite(target);
   }
 
@@ -398,6 +458,19 @@ export function middleware(request: NextRequest) {
     return NextResponse.next({ request: { headers } });
   }
 
+  // Used by Vitest: a 404's subresource check reads the request headers as
+  // middleware left them.
+  if (url.pathname === "/subresource-404/mw-add-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.set("sec-fetch-dest", "image");
+    return NextResponse.next({ request: { headers } });
+  }
+  if (url.pathname === "/subresource-404/mw-delete-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.delete("sec-fetch-dest");
+    return NextResponse.next({ request: { headers } });
+  }
+
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);
     headers.delete("authorization");
@@ -456,6 +529,11 @@ export const config = {
     "/api/edge-search-params",
     "/api/edge-request-signal",
     "/api/append-header",
+    "/api/middleware-header-precedence",
+    "/api/middleware-header-precedence-edge",
+    "/api/set-cookie-header",
+    "/api/edge-set-cookie",
+    "/api/set-cookie-dedupe",
     "/edge-api-rewrite/:path*",
     "/((?!api|_next|favicon\\.ico|mw-object-gated).*)",
     {

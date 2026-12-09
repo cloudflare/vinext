@@ -132,6 +132,8 @@ describe("loadDevAppInitialProps", () => {
         asPath: "/posts/post",
       },
       ctx: {
+        // Next.js puts AppTree on the nested ctx too (cloudflare/vinext#2562).
+        AppTree: expect.any(Function),
         pathname: "/posts/[slug]",
         query: { slug: "post" },
         asPath: "/posts/post",

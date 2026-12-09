@@ -8,7 +8,8 @@ import {
   setCurrentForceDynamicFetchDefault,
   type FetchCacheMode,
 } from "vinext/shims/fetch-cache";
-import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
+import { runInWorkStoreScope, runWithWorkStoreRoute } from "vinext/shims/internal/work-store-scope";
+import { patternToNextRoute } from "../routing/route-pattern.js";
 import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
 import {
   consumeDynamicUsage,
@@ -44,6 +45,7 @@ import { readAppRouteHandlerCacheResponse } from "./app-route-handler-cache.js";
 import {
   applyDraftModeCachePolicy,
   executeAppRouteHandler,
+  runAppRouteHandler,
   type AppRouteDebugLogger,
   type AppRouteHandlerFunction,
   type AppRouteParams,
@@ -73,6 +75,12 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import { traceResponseStart } from "./response-start-tracing.js";
+import { prerenderAppRouteHandler } from "./app-route-handler-prerender.js";
+import {
+  getRenderedConcreteUrlPathsForRoute,
+  normalizePregeneratedPathname,
+} from "./pregenerated-concrete-paths.js";
+import { logRequestError } from "./request-error-log.js";
 
 type AppRouteHandlerDispatchRoute = {
   pattern: string;
@@ -223,26 +231,30 @@ async function runInRouteHandlerRevalidationContext(
     unstableCacheRevalidation: "foreground",
   });
 
+  // The regeneration runs outside dispatch, so it names its route itself.
+  const route = patternToNextRoute(options.routePattern);
   const revalidation = runWithRequestContext(requestContext, () =>
-    runInWorkStoreScope(async () => {
-      ensureFetchPatch();
-      setCurrentFetchSoftTags(
-        buildRouteHandlerPageCacheTags(options.cleanPathname, [], options.routeSegments),
-      );
-      // The revalidation render runs in a fresh request context, so the fetch
-      // defaults applied by `dispatchAppRouteHandler` must be re-applied here.
-      setCurrentFetchCacheMode(options.fetchCacheMode);
-      setCurrentFetchRevalidate(options.revalidateSeconds);
-      setCurrentForceDynamicFetchDefault(options.dynamicConfig === "force-dynamic");
-      try {
-        await renderFn();
-      } finally {
-        // Stale ISR regeneration invokes the route handler directly instead of
-        // going through executeAppRouteHandler(), so its fresh request context
-        // owns and drains any synchronous next/cache invalidations here.
-        await _drainPendingRevalidations();
-      }
-    }),
+    runInWorkStoreScope(() =>
+      runWithWorkStoreRoute(route, async () => {
+        ensureFetchPatch();
+        setCurrentFetchSoftTags(
+          buildRouteHandlerPageCacheTags(options.cleanPathname, [], options.routeSegments),
+        );
+        // The revalidation render runs in a fresh request context, so the fetch
+        // defaults applied by `dispatchAppRouteHandler` must be re-applied here.
+        setCurrentFetchCacheMode(options.fetchCacheMode);
+        setCurrentFetchRevalidate(options.revalidateSeconds);
+        setCurrentForceDynamicFetchDefault(options.dynamicConfig === "force-dynamic");
+        try {
+          await renderFn();
+        } finally {
+          // Stale ISR regeneration invokes the route handler directly instead of
+          // going through executeAppRouteHandler(), so its fresh request context
+          // owns and drains any synchronous next/cache invalidations here.
+          await _drainPendingRevalidations();
+        }
+      }),
+    ),
   );
   try {
     await revalidation;
@@ -254,7 +266,14 @@ async function runInRouteHandlerRevalidationContext(
 export async function dispatchAppRouteHandler(
   options: DispatchAppRouteHandlerOptions,
 ): Promise<Response> {
-  return traceResponseStart(await dispatchAppRouteHandlerImpl(options));
+  // Like Next.js's route module, whose work store names the route
+  // (server/route-modules/app-route/module.ts:1090,
+  // server/async-storage/work-store.ts:118).
+  return traceResponseStart(
+    await runWithWorkStoreRoute(patternToNextRoute(options.route.pattern), () =>
+      dispatchAppRouteHandlerImpl(options),
+    ),
+  );
 }
 
 async function dispatchAppRouteHandlerImpl(
@@ -400,6 +419,63 @@ async function dispatchAppRouteHandlerImpl(
   }
 
   const resolvedHandlerFn = isAppRouteHandlerFunction(handlerFn) ? handlerFn : undefined;
+  const isCacheComponents = String(process.env.__NEXT_CACHE_COMPONENTS) === "true";
+
+  // `next build` runs every GET Route Handler through its static generation
+  // (export/routes/app-route.ts). The build's prerender server answers the
+  // harness's request for one with the body to store, or a dynamic marker.
+  if (process.env.VINEXT_PRERENDER === "1" && method === "GET") {
+    const unlistedResponse = await rejectUnlistedParams();
+    if (unlistedResponse) return unlistedResponse;
+    const previousHeadersPhase = setHeadersAccessPhase("route-handler");
+    try {
+      return await prerenderAppRouteHandler({
+        cacheComponents: isCacheComponents,
+        handler,
+        hasHandlerFn: resolvedHandlerFn !== undefined,
+        routePattern: route.pattern,
+        run: () =>
+          runAppRouteHandler({
+            basePath: options.basePath,
+            consumeDynamicUsage,
+            draftModeSecret: options.draftModeSecret,
+            dynamicConfig: handler.dynamic,
+            handlerFn: resolvedHandlerFn!,
+            i18n: options.i18n,
+            trailingSlash: options.trailingSlash,
+            skipTrailingSlashRedirect: options.skipTrailingSlashRedirect,
+            markDynamicUsage,
+            middlewareRequestHeaders: options.middlewareRequestHeaders,
+            params: options.params === null ? null : makeThenableParams(options.params),
+            request: options.request,
+            routePattern: route.pattern,
+            setHeadersAccessPhase,
+          }),
+        consumeDynamicUsage,
+        getCollectedFetchTags,
+        reportError(error) {
+          logRequestError(`[vinext] Error prerendering route handler ${route.pattern}:`, error);
+        },
+      });
+    } finally {
+      getAndClearPendingCookies();
+      setHeadersAccessPhase(previousHeadersPhase);
+      options.clearRequestContext();
+    }
+  }
+
+  // Under Cache Components a Route Handler prerenders without any config, so
+  // one the build stored is served from its entry, as Next.js serves a route
+  // its prerender manifest lists. The entry carries its own lifetime.
+  const isPrerenderedCacheComponentsRoute =
+    isCacheComponents &&
+    revalidateSeconds === null &&
+    !hasNonStaticAppRouteHandlerMethods(handler) &&
+    handler.dynamic !== "force-dynamic" &&
+    getRenderedConcreteUrlPathsForRoute(route.pattern)?.has(
+      normalizePregeneratedPathname(options.cleanPathname),
+    ) === true;
+  const storedRevalidateSeconds = isPrerenderedCacheComponentsRoute ? Infinity : revalidateSeconds;
   const isOnDemandRevalidate = isOnDemandRevalidateRequest(
     options.request.headers.get(PRERENDER_REVALIDATE_HEADER),
   );
@@ -408,7 +484,7 @@ async function dispatchAppRouteHandlerImpl(
   // that.
   const isStoredRoute =
     options.bypassSharedCache !== true &&
-    revalidateSeconds !== null &&
+    storedRevalidateSeconds !== null &&
     !getRouteCacheabilityDynamicReason() &&
     shouldReadAppRouteHandlerCache({
       dynamicConfig: handler.dynamic,
@@ -418,12 +494,12 @@ async function dispatchAppRouteHandlerImpl(
       isDraftMode: isDraftMode || hasDraftModeTransition,
       isProduction,
       method,
-      revalidateSeconds,
+      revalidateSeconds: storedRevalidateSeconds,
     });
   const shouldReadRouteCache = isStoredRoute && !isOnDemandRevalidate;
   const revalidateReason = isOnDemandRevalidate
     ? "on-demand"
-    : shouldReadRouteCache && revalidateSeconds !== Infinity
+    : shouldReadRouteCache && storedRevalidateSeconds !== Infinity
       ? "stale"
       : undefined;
 
@@ -461,7 +537,8 @@ async function dispatchAppRouteHandlerImpl(
       requestUrl: options.request.url,
       revalidateSearchParams: options.searchParams,
       expireSeconds: options.expireSeconds,
-      revalidateSeconds,
+      revalidateSeconds: storedRevalidateSeconds,
+      revalidateFromEntry: isPrerenderedCacheComponentsRoute,
       routePattern: route.pattern,
       runInRevalidationContext(renderFn) {
         return runInRouteHandlerRevalidationContext(

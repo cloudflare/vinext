@@ -7,6 +7,8 @@ import {
   type NextURL,
 } from "vinext/shims/server";
 import { throwIfInsideCacheScope } from "vinext/shims/internal/headers-state";
+import { workUnitAsyncStorage } from "vinext/shims/internal/work-unit-async-storage";
+import { DynamicServerError } from "vinext/shims/navigation-errors";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
 import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-request-headers.js";
 import { addBasePathToPathname } from "../utils/base-path.js";
@@ -137,6 +139,8 @@ type TrackedAppRouteRequestOptions = {
   middlewareHeaders?: Headers | null;
   onDynamicAccess?: (access: AppRouteDynamicRequestAccess) => void;
   requestMode?: AppRouteRequestMode;
+  /** The route, as Next.js names it in a dynamic server usage error. */
+  routePattern?: string;
   /** Host signal for the client connection (UnifiedRequestContext.requestSignal). */
   signal?: AbortSignal;
   staticGenerationErrorMessage?: (expression?: string) => string;
@@ -325,13 +329,31 @@ export function createTrackedAppRouteRequest(
   ): void => {
     // A cached function's key does not cover the request it closes over, so
     // the reads Next.js's trackDynamic() tracks are rejected inside
-    // unstable_cache() and "use cache" like cookies()/headers() are. Next.js
-    // hands `force-dynamic` handlers the unproxied request, so that mode
-    // never rejects them. Ported from
+    // unstable_cache() and "use cache" like cookies()/headers() are, and
+    // also inside "use cache: private", which may read cookies()/headers().
+    // Next.js hands `force-dynamic` handlers the unproxied request, so that
+    // mode never rejects them. Ported from
     // packages/next/src/server/route-modules/app-route/module.ts.
-    if (trackedByNext && requestMode !== "force-dynamic") throwIfInsideCacheScope(access);
+    if (trackedByNext && requestMode !== "force-dynamic") {
+      throwIfInsideCacheScope(access, { rejectInPrivateUseCache: true });
+    }
     didAccessDynamicRequest = true;
     options.onDynamicAccess?.(access);
+    // Static generation without Cache Components (the build's prerender, or
+    // an ISR regeneration) stops at the first read Next.js tracks, with a
+    // DynamicServerError the handler may catch. The route is dynamic either
+    // way. Ported from Next.js 16.4.6:
+    // packages/next/src/server/route-modules/app-route/module.ts
+    // (trackDynamic, `prerender-legacy`).
+    if (
+      trackedByNext &&
+      requestMode === "auto" &&
+      workUnitAsyncStorage.getStore()?.type === "prerender-legacy"
+    ) {
+      throw new DynamicServerError(
+        `Route ${options.routePattern ?? "unknown route"} couldn't be rendered statically because it used \`${access}\`. See more info here: https://nextjs.org/docs/messages/dynamic-server-error`,
+      );
+    }
   };
 
   // The reads Next.js tracks in proxyNextRequest() and rejects for
@@ -501,6 +523,26 @@ export function createTrackedAppRouteRequest(
         ? Reflect.get(nextRequest, "cf", nextRequest)
         : sourceCfMetadata;
     const hasCfMetadata = sourceCfAccessor !== undefined || rawCfMetadata !== undefined;
+    if (requestMode === "force-dynamic") {
+      // Next.js hands a `force-dynamic` handler the NextRequest itself, not
+      // proxyNextRequest(): nothing is tracked, since the route never caches.
+      // Ported from packages/next/src/server/route-modules/app-route/module.ts.
+      if (
+        hasCfMetadata &&
+        Reflect.get(nextRequest, "cf", nextRequest) === undefined &&
+        Reflect.getOwnPropertyDescriptor(nextRequest, "cf")?.configurable !== false
+      ) {
+        // Keep the Workers metadata a rebuilt NextRequest would drop.
+        Object.defineProperty(nextRequest, "cf", {
+          configurable: true,
+          enumerable: sourceCfDescriptor?.enumerable ?? false,
+          ...(sourceCfAccessor
+            ? { get: () => Reflect.apply(sourceCfAccessor, requestWithOverrides, []) }
+            : { value: rawCfMetadata, writable: false }),
+        });
+      }
+      return nextRequest;
+    }
     const originalCfDescriptor =
       sourceCfDescriptor ?? Reflect.getOwnPropertyDescriptor(nextRequest, "cf");
     const accessCf = <T>(read: () => T, forceStaticValue: T): T => {

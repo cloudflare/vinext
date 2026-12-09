@@ -24,10 +24,13 @@ VINEXT_HARNESS_DIR="$(cd "${VINEXT_HARNESS_DIR}" && pwd)"
 VINEXT_PKG_DIR="${VINEXT_PKG_DIR:-${VINEXT_DIR}/packages/vinext}"
 VINEXT_PKG_DIR="$(cd "${VINEXT_PKG_DIR}" && pwd)"
 
-BUILD_LOG=".vinext-deploy-build.log"
-SERVER_LOG=".vinext-deploy-server.log"
-PID_FILE=".vinext-deploy-server.pid"
-PORT_FILE=".vinext-deploy-server.port"
+# The logs and cleanup scripts read these from the test app directory, so keep
+# them there even when the Next.js project lives in a subdirectory.
+TEST_APP_DIR="$(pwd)"
+BUILD_LOG="${TEST_APP_DIR}/.vinext-deploy-build.log"
+SERVER_LOG="${TEST_APP_DIR}/.vinext-deploy-server.log"
+PID_FILE="${TEST_APP_DIR}/.vinext-deploy-server.pid"
+PORT_FILE="${TEST_APP_DIR}/.vinext-deploy-server.port"
 DEBUG_ROOT_DIR="${VINEXT_DEPLOY_DEBUG_DIR:-${VINEXT_DIR}/reports/nextjs-deploy-debug}"
 DEBUG_RUN_DIR="${DEBUG_ROOT_DIR}/$(date +%s)-$$"
 
@@ -41,11 +44,11 @@ persist_debug_artifacts() {
   fi
 
   if [ -f "${BUILD_LOG}" ]; then
-    cp "${BUILD_LOG}" "${DEBUG_RUN_DIR}/${BUILD_LOG}"
+    cp "${BUILD_LOG}" "${DEBUG_RUN_DIR}/"
   fi
 
   if [ -f "${SERVER_LOG}" ]; then
-    cp "${SERVER_LOG}" "${DEBUG_RUN_DIR}/${SERVER_LOG}"
+    cp "${SERVER_LOG}" "${DEBUG_RUN_DIR}/"
   fi
 
   if [ -f "dist/server/entry.js" ]; then
@@ -132,14 +135,18 @@ server.listen(0, '127.0.0.1', () => {
 EOF
 }
 
-wait_for_http() {
-  local url="$1"
-  local attempts="${2:-120}"
+# Waits until the server accepts TCP connections without sending a request.
+# Like the Next.js harness, which waits for `next start`'s ready log, the tests
+# must see the server before any request has rendered app code: an HTTP probe
+# of `/` renders the app's not-found page inside its root layout, running the
+# module-level state a test reads on its own first request.
+wait_for_listener() {
+  local host="$1"
+  local port="$2"
+  local attempts="${3:-120}"
 
   for _ in $(seq 1 "${attempts}"); do
-    local status
-    status="$(curl -s -o /dev/null -w '%{http_code}' "${url}" || true)"
-    if [ -n "${status}" ] && [ "${status}" != "000" ]; then
+    if (exec 3<>"/dev/tcp/${host}/${port}") 2>/dev/null; then
       return 0
     fi
     sleep 1
@@ -252,14 +259,14 @@ cleanup_on_error() {
       build_log_tail="$(tail -80 "${BUILD_LOG}" 2>/dev/null || true)"
       echo "--- last 80 lines of ${BUILD_LOG} ---"
       printf '%s\n' "${build_log_tail}"
-      echo "--- end ${BUILD_LOG} (persisted to ${DEBUG_RUN_DIR}/${BUILD_LOG}) ---"
+      echo "--- end ${BUILD_LOG} (persisted to ${DEBUG_RUN_DIR}/$(basename "${BUILD_LOG}")) ---"
     fi
     if [ -f "${SERVER_LOG}" ]; then
       local server_log_tail
       server_log_tail="$(tail -40 "${SERVER_LOG}" 2>/dev/null || true)"
       echo "--- last 40 lines of ${SERVER_LOG} ---"
       printf '%s\n' "${server_log_tail}"
-      echo "--- end ${SERVER_LOG} (persisted to ${DEBUG_RUN_DIR}/${SERVER_LOG}) ---"
+      echo "--- end ${SERVER_LOG} (persisted to ${DEBUG_RUN_DIR}/$(basename "${SERVER_LOG}")) ---"
     fi
     echo "=== end vinext e2e deploy debug ==="
     echo
@@ -287,12 +294,53 @@ PORT="$(find_free_port)"
 DEPLOYMENT_URL="http://127.0.0.1:${PORT}"
 DEPLOYMENT_ID="${NEXT_DEPLOYMENT_ID:-vinext-local-${PORT}}"
 
+# Some Next.js fixtures are monorepos: the Next.js project lives in a
+# subdirectory, and the root build script reaches it with
+# `pnpm run --dir apps/web build` or `next build apps/web`. Dependencies are
+# installed at the test app root as usual, while vinext initializes, builds and
+# starts in the project directory, as a user would run it there. A root with its
+# own app or pages directory is the project itself; otherwise the project is the
+# only directory below it with a next.config file. (The root's own next.config
+# says nothing: Next.js's deploy harness writes one when the fixture has none.)
+PROJECT_DIR="$(node <<'EOF'
+const fs = require('node:fs')
+const path = require('node:path')
+
+const routeDirs = ['app', 'pages', 'src/app', 'src/pages']
+const configFile = /^next\.config\.(?:js|mjs|cjs|ts|mts|cts)$/
+
+function findProjectDirs(dir, depth, found) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isFile() && depth > 0 && configFile.test(entry.name)) found.add(dir)
+    if (
+      entry.isDirectory() &&
+      depth < 3 &&
+      entry.name !== 'node_modules' &&
+      !entry.name.startsWith('.')
+    ) {
+      findProjectDirs(path.join(dir, entry.name), depth + 1, found)
+    }
+  }
+  return found
+}
+
+let projectDir = '.'
+if (!routeDirs.some((dir) => fs.existsSync(dir))) {
+  const found = [...findProjectDirs('.', 0, new Set())]
+  if (found.length === 1) projectDir = found[0]
+}
+console.log(projectDir)
+EOF
+)"
+export VINEXT_PROJECT_DIR="${PROJECT_DIR}"
+
 {
   echo "vinext dir: ${VINEXT_DIR}"
   echo "vinext package dir: ${VINEXT_PKG_DIR}"
   echo "deploy url: ${DEPLOYMENT_URL}"
   echo "deployment id: ${DEPLOYMENT_ID}"
   echo "next test dir: ${NEXT_TEST_DIR:-unknown}"
+  echo "next project dir: ${PROJECT_DIR}"
 } > "${BUILD_LOG}"
 
 node <<'EOF' >> "${BUILD_LOG}" 2>&1
@@ -304,6 +352,8 @@ const historicalHarness =
   process.env.VINEXT_HARNESS_DIR &&
   path.resolve(process.env.VINEXT_HARNESS_DIR) !== path.resolve(vinextDir)
 const pkgPath = path.join(process.cwd(), 'package.json')
+// The Next.js project directory, which may sit below this install root.
+const projectDir = path.resolve(process.env.VINEXT_PROJECT_DIR || '.')
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
 const rootPkg = JSON.parse(fs.readFileSync(path.join(vinextDir, 'package.json'), 'utf8'))
 const vinextPkg = JSON.parse(
@@ -566,7 +616,7 @@ function dependencyBucketFor(name) {
 }
 
 function normalizeAppRouterReactDeps() {
-  if (!hasAppRouterDir(process.cwd())) return
+  if (!hasAppRouterDir(projectDir)) return
 
   for (const dep of reactRuntimePackages) {
     const bucket = dependencyBucketFor(dep) || 'devDependencies'
@@ -587,13 +637,17 @@ function normalizeAppRouterReactDeps() {
 // node_modules (vinext is installed via a `file:` symlink, so its transitive
 // deps live under `.vinext-local-package/node_modules`, which Node's ESM
 // resolver can't see from `<test-app>/dist/...`).
+// `@mdx-js/react` is not one of them: vinext never imports it, and installing
+// it changes what `next-mdx-import-source-file` resolves to (Turbopack picks
+// `@mdx-js/react` over `@next/mdx/mdx-components.js` when the app has it, and
+// its module-level createContext fails in React Server Components), so a
+// fixture gets it only when its test declares it, as in Next.js's harness.
 for (const dep of [
   'vite',
   '@vitejs/plugin-react',
   '@vitejs/plugin-rsc',
   'react-server-dom-webpack',
   '@mdx-js/rollup',
-  '@mdx-js/react',
   'ipaddr.js',
 ]) {
   if (!pkg.devDependencies[dep] && !pkg.dependencies?.[dep]) {
@@ -678,7 +732,7 @@ const tsConfigFilePatterns = [
 ]
 let hasTsConfig = false
 try {
-  const entries = fs.readdirSync(process.cwd(), { withFileTypes: true })
+  const entries = fs.readdirSync(projectDir, { withFileTypes: true })
   for (const entry of entries) {
     if (!entry.isFile()) continue
     if (tsConfigFilePatterns.some((rx) => rx.test(entry.name))) {
@@ -727,13 +781,36 @@ if [ ! -d "node_modules/vinext" ]; then
   echo "pnpm install failed: node_modules/vinext not found" >&2
   exit 1
 fi
-VINEXT_BIN="./node_modules/.bin/vinext"
+VINEXT_BIN="${TEST_APP_DIR}/node_modules/.bin/vinext"
 if [ ! -x "${VINEXT_BIN}" ]; then
   echo "pnpm install failed: ${VINEXT_BIN} not found or not executable" >&2
   exit 1
 fi
 if node -e "const pkg = require('./package.json'); process.exit(pkg.scripts && pkg.scripts.setup ? 0 : 1)" >/dev/null 2>&1; then
   run_pnpm run setup >> "${BUILD_LOG}" 2>&1
+fi
+
+cd "${PROJECT_DIR}"
+# vinext init records "type": "module" and its scripts in the project's
+# package.json. Next.js doesn't need one in the project directory
+# (`next build apps/web` reads the root's), so give it an empty one.
+if [ ! -f "package.json" ]; then
+  echo '{}' > "package.json"
+fi
+# The harness dependencies were installed at the root above, and Node resolves
+# them from the project directory through its parents. vinext init only checks
+# the project's own package.json, so it would install published vinext
+# packages there. Historical backfills run CLIs that predate --no-install, so
+# put no-op package managers first on init's PATH instead.
+INIT_PATH="${PATH}"
+if [ "${PROJECT_DIR}" != "." ]; then
+  INIT_STUB_DIR="${TEST_APP_DIR}/.vinext-init-bin"
+  mkdir -p "${INIT_STUB_DIR}"
+  for pm in npm pnpm yarn bun; do
+    printf '#!/bin/sh\nexit 0\n' > "${INIT_STUB_DIR}/${pm}"
+    chmod +x "${INIT_STUB_DIR}/${pm}"
+  done
+  INIT_PATH="${INIT_STUB_DIR}:${PATH}"
 fi
 
 # Run vinext init to set up the project for vinext: adds "type": "module",
@@ -747,17 +824,29 @@ fi
 # vinext loads CJS next.config.js in `"type": "module"` packages via a temp
 # .cjs sibling (see config/next-config.ts), so we don't rewrite the user's
 # config file here.
+#
+# The harness runs under jest, which sets NODE_ENV=test. Like Next.js's own
+# next-start mode (test/lib/next-modes/next-start.ts), the build must not
+# inherit it: a deployment builds with NODE_ENV unset.
+# VINEXT_E2E_NO_PRERENDER=1 builds without prerendering, as a Cloudflare deploy
+# that warms its cache instead does, so the runtime must produce every artifact.
+PRERENDER_BUILD_FLAG="--prerender-all"
+PRERENDER_INIT_FLAG="--prerender"
+if [ "${VINEXT_E2E_NO_PRERENDER:-}" = "1" ]; then
+  PRERENDER_BUILD_FLAG=""
+  PRERENDER_INIT_FLAG=""
+fi
 if [ "${VINEXT_HARNESS_DIR}" != "${VINEXT_DIR}" ]; then
-  "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1
-  "${VINEXT_BIN}" build --prerender-all >> "${BUILD_LOG}" 2>&1
+  PATH="${INIT_PATH}" "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force >> "${BUILD_LOG}" 2>&1
+  env -u NODE_ENV "${VINEXT_BIN}" build ${PRERENDER_BUILD_FLAG} >> "${BUILD_LOG}" 2>&1
 else
-  VITE_BIN="./node_modules/.bin/vite"
+  VITE_BIN="${TEST_APP_DIR}/node_modules/.bin/vite"
   if [ ! -x "${VITE_BIN}" ]; then
     echo "pnpm install failed: ${VITE_BIN} not found or not executable" >&2
     exit 1
   fi
-  "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force --prerender >> "${BUILD_LOG}" 2>&1
-  "${VITE_BIN}" build >> "${BUILD_LOG}" 2>&1
+  PATH="${INIT_PATH}" "${VINEXT_BIN}" init --platform=node --skip-check --skip-css-modules --force ${PRERENDER_INIT_FLAG} >> "${BUILD_LOG}" 2>&1
+  env -u NODE_ENV "${VITE_BIN}" build >> "${BUILD_LOG}" 2>&1
 fi
 
 # Next.js emits large-page-data warnings during build. Specific deploy tests
@@ -789,7 +878,7 @@ echo "${PORT}" > "${PORT_FILE}"
 SERVER_PID="$!"
 echo "${SERVER_PID}" > "${PID_FILE}"
 
-if ! wait_for_http "${DEPLOYMENT_URL}" 120; then
+if ! wait_for_listener 127.0.0.1 "${PORT}" 120; then
   echo "Timed out waiting for vinext server at ${DEPLOYMENT_URL}" >&2
   exit 1
 fi

@@ -1,6 +1,7 @@
 import MagicString from "magic-string";
 import type { ESTree, Plugin } from "vite";
-import { parseProgram } from "./ast-utils.js";
+import { parseProgram, scriptParserLanguage } from "./ast-utils.js";
+import { collectCommonJsExports } from "./cjs-use-client.js";
 import {
   commonJsPrependedBlocksEnd,
   EXPORT_FACADE_END,
@@ -69,6 +70,61 @@ function findEsmCommonJsExportFacade(output: string): [number, number] | undefin
   )
     ? [start, facadeEnd]
     : undefined;
+}
+
+const EXPORT_NAME_RE = /^[A-Za-z_$][\w$]*$/;
+
+/**
+ * Adds the named exports vite-plugin-commonjs leaves out of a CommonJS
+ * module's export facade. Returns `undefined` when there is nothing to add.
+ *
+ * The plugin exports a name only for an `exports.x = …` assignment, so
+ * `module.exports = { foo }` (or `module.exports.foo = …`) gives the module a
+ * default export alone, and `import { foo } from "./cjs"` failed the build
+ * with MISSING_EXPORT (Next.js's test/e2e/module-ids fixture). Next.js's
+ * bundlers read any property of `module.exports` for a named import
+ * (Turbopack's `interopEsm`), and Node finds these names with
+ * cjs-module-lexer; {@link collectCommonJsExports} reads them the same way.
+ * Each added export reads `module.exports` after the module ran, like the
+ * plugin's own members. They go inside the facade, so a module
+ * {@link stripEsmCommonJsExportFacade} treats as ESM loses them with it.
+ *
+ * `source` is the module the plugin transformed and `output` its result.
+ */
+export function addCommonJsNamedExports(
+  source: string,
+  output: string,
+  id: string,
+): string | undefined {
+  const start = output.lastIndexOf(EXPORT_FACADE_START);
+  if (start === -1) return undefined;
+  const end = output.indexOf(EXPORT_FACADE_END, start);
+  if (end === -1) return undefined;
+  const facade = output.slice(start, end);
+
+  let program: ESTree.Program;
+  try {
+    program = parseProgram(source, { lang: scriptParserLanguage(id) ?? "jsx" });
+  } catch {
+    return undefined;
+  }
+  const missing = [...collectCommonJsExports(program).names].filter(
+    (name) =>
+      name !== "default" &&
+      EXPORT_NAME_RE.test(name) &&
+      !facade.includes(`__CJS__export_${name}__`),
+  );
+  if (missing.length === 0) return undefined;
+
+  const added = missing
+    .map(
+      (name) =>
+        `const __CJS__export_${name}__ = (module.exports == null ? {} : module.exports).${name};\n` +
+        `export { __CJS__export_${name}__ as ${name} };\n`,
+    )
+    .join("");
+  // The facade's own `export { … }` may end the line: start on a new one.
+  return `${output.slice(0, end)}\n${added}${output.slice(end)}`;
 }
 
 /**

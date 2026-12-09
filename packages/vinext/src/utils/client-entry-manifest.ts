@@ -25,6 +25,12 @@ export type ClientEntryManifest = {
   appRouteManifest?: string;
   /** What each App Router client reference loads in the browser. */
   appClientReferenceChunks?: ClientReferenceChunks;
+  /**
+   * The `deploymentId` this client build baked into its chunk imports. The
+   * server versions every chunk URL it names with it, so a chunk is never
+   * loaded under two URLs (cloudflare/vinext#3437).
+   */
+  deploymentId?: string;
 };
 
 export function readClientEntryManifest(clientDir: string): ClientEntryManifest | undefined {
@@ -51,6 +57,9 @@ export function readClientEntryManifest(clientDir: string): ClientEntryManifest 
     if (isUnknownRecord(value.appClientReferenceChunks)) {
       // Written by vinext:client-entry-manifest in the same build.
       manifest.appClientReferenceChunks = value.appClientReferenceChunks as ClientReferenceChunks;
+    }
+    if (typeof value.deploymentId === "string" && value.deploymentId) {
+      manifest.deploymentId = value.deploymentId;
     }
 
     return manifest.pagesClientEntry || manifest.appBrowserEntry ? manifest : undefined;

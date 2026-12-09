@@ -4,6 +4,15 @@ import { finalizeStaticAssetsPrerenderOutput } from "./static-assets-adapter.bui
 export type StaticAssetsAdapterOptions = {
   /** Workers Static Assets binding name. @default "ASSETS" */
   binding?: string;
+  /**
+   * The most files a deploy may upload as Static Assets, every asset
+   * included. Cloudflare allows 20,000 per Worker version on Workers Free and
+   * 100,000 on Workers Paid
+   * (https://developers.cloudflare.com/workers/platform/limits/#static-assets).
+   * Static shells with segment prefetch data that would pass it are left to
+   * the data cache. @default 20000
+   */
+  maxAssetFiles?: number;
 };
 
 /**
@@ -22,6 +31,14 @@ export function staticAssetsAdapter(options?: StaticAssetsAdapterOptions) {
       "[vinext] staticAssetsAdapter({ binding }) must be a non-empty string binding name.",
     );
   }
+  if (
+    options?.maxAssetFiles !== undefined &&
+    !(Number.isSafeInteger(options.maxAssetFiles) && options.maxAssetFiles > 0)
+  ) {
+    throw new TypeError(
+      "[vinext] staticAssetsAdapter({ maxAssetFiles }) must be a positive whole number.",
+    );
+  }
   return {
     adapter: fileURLToPath(import.meta.resolve("./static-assets-adapter.runtime.js")),
     options,
@@ -35,7 +52,11 @@ export function staticAssetsAdapter(options?: StaticAssetsAdapterOptions) {
         clientOutDir: string;
         serverDir?: string;
       }) {
-        finalizeStaticAssetsPrerenderOutput(root, { clientOutDir, serverDir });
+        finalizeStaticAssetsPrerenderOutput(root, {
+          clientOutDir,
+          serverDir,
+          maxAssetFiles: options?.maxAssetFiles,
+        });
       },
     },
     capabilities: {

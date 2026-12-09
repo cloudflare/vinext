@@ -4,20 +4,30 @@ import {
   createVinextResponseStoreOptions,
 } from "../packages/cloudflare/src/cache/response-store-adapter.worker.js";
 import createResponseStoreDataCacheAdapter, {
+  captureResponseStoreAppPageDocument,
+  captureResponseStoreFailedRender,
   captureResponseStoreRscData,
+  captureResponseStoreStaticGeneration,
   deferResponseStoreAdmission,
 } from "../packages/cloudflare/src/cache/response-store-data.runtime.js";
 import createResponseStoreCdnCacheAdapter from "../packages/cloudflare/src/cache/response-store-cdn.runtime.js";
+import { encodeCloudflareCacheTag } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
+import {
+  encodeResponseStoreSeedEntries,
+  RESPONSE_STORE_SEED_PATH,
+} from "../packages/cloudflare/src/cache/response-store-seed.js";
 import { createCanonicalRscRequestHeaders } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
 import {
   VINEXT_RSC_VARY_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "../packages/vinext/src/server/headers.js";
+import { generateETag } from "../packages/vinext/src/server/http-conditional.js";
 
 const stages = vi.hoisted(() => ({ request: vi.fn(), response: vi.fn() }));
 
 vi.mock("virtual:vinext-request-stage", () => ({
   handleRequestStage: stages.request,
+  requestStagePrerenderSecret: "seed-secret",
 }));
 
 vi.mock("virtual:vinext-response-stage", () => ({
@@ -35,6 +45,120 @@ describe("Cloudflare Response Store Worker", () => {
     );
   });
 
+  // `vinext deploy` seeds the build's fallback shells through the uploaded
+  // version's gateway, which stores them as the data adapter's set() does.
+  describe("prerender seed endpoint", () => {
+    const shellKey = "app:build-a:/blog/[slug]:fallback-shell:html";
+    const seedRequest = (secret: string | null, method = "POST") =>
+      new Request(`https://example.com${RESPONSE_STORE_SEED_PATH}`, {
+        method,
+        headers: secret === null ? {} : { "x-vinext-prerender-secret": secret },
+        ...(method === "POST"
+          ? {
+              body: encodeResponseStoreSeedEntries([
+                {
+                  key: shellKey,
+                  value: {
+                    kind: "APP_PAGE",
+                    html: "<html>shell</html>",
+                    rscData: new TextEncoder().encode("shell-rsc").buffer,
+                    headers: undefined,
+                    postponed: undefined,
+                    status: undefined,
+                  },
+                  context: { revalidate: 60, tags: ["_N_T_/blog/[slug]"] },
+                },
+              ]),
+            }
+          : {}),
+      });
+    const createStore = () => {
+      const puts: { body: string; headers: Headers; url: string }[] = [];
+      const store = {
+        fetch: vi.fn(),
+        getTagExpiration: vi.fn(),
+        purge: vi.fn(),
+        put: vi.fn(async (request: Request, response: Response) => {
+          puts.push({ body: await response.text(), headers: response.headers, url: request.url });
+          return { backingStoreUpdated: true, edgePurgeAccepted: true };
+        }),
+        invalidate: vi.fn(),
+        refresh: vi.fn(),
+      };
+      return { puts, store };
+    };
+    const context = () => ({ passThroughOnException: vi.fn(), waitUntil: vi.fn() });
+
+    it("stores the entries the build's secret sends as data cache entries", async () => {
+      const { puts, store } = createStore();
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        seedRequest("seed-secret"),
+        {} as never,
+        context(),
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ written: 1 });
+      expect(stages.request).not.toHaveBeenCalled();
+      expect(puts).toHaveLength(1);
+      expect(new URL(puts[0]!.url).pathname).toMatch(/^\/__vinext_data\//);
+      expect(puts[0]!.headers.get("Cache-Control")).toBe(
+        "public, max-age=60, stale-while-revalidate=315360000",
+      );
+      expect(puts[0]!.headers.get("Cache-Tag")).toBe(encodeCloudflareCacheTag("_N_T_/blog/[slug]"));
+
+      // The data adapter reads the seeded shell back as its own.
+      store.fetch.mockImplementation(
+        async () =>
+          new Response(puts[0]!.body, {
+            headers: { "X-Workers-Response-Store": "BLOB-FRESH" },
+          }),
+      );
+      const entry = await createResponseStoreDataCacheAdapter().get(shellKey);
+      expect(entry?.value).toMatchObject({ kind: "APP_PAGE", html: "<html>shell</html>" });
+      expect(
+        new TextDecoder().decode((entry?.value as { rscData: ArrayBuffer } | undefined)?.rscData),
+      ).toBe("shell-rsc");
+    });
+
+    it.each([
+      ["a wrong secret", seedRequest("other-build")],
+      ["no secret", seedRequest(null)],
+      ["a GET", seedRequest("seed-secret", "GET")],
+    ])("answers %s with a 404 and stores nothing", async (_name, request) => {
+      const { store } = createStore();
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        request,
+        {} as never,
+        context(),
+      );
+
+      expect(response.status).toBe(404);
+      expect(store.put).not.toHaveBeenCalled();
+      expect(stages.request).not.toHaveBeenCalled();
+    });
+
+    it("rejects a body that isn't a seed", async () => {
+      const { store } = createStore();
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        new Request(`https://example.com${RESPONSE_STORE_SEED_PATH}`, {
+          method: "POST",
+          headers: { "x-vinext-prerender-secret": "seed-secret" },
+          body: JSON.stringify({ entries: [{ key: 1 }] }),
+        }),
+        {} as never,
+        context(),
+      );
+
+      expect(response.status).toBe(400);
+      expect(store.put).not.toHaveBeenCalled();
+    });
+  });
+
+  it("hands the render the path's own shell its page read finds", () => {
+    expect(createResponseStoreCdnCacheAdapter({}).pageReadsOwnShells).toBe(true);
+  });
+
   it("preserves explicit browser policy through the shared header builder", () => {
     const adapter = createResponseStoreCdnCacheAdapter({});
     expect(
@@ -46,6 +170,299 @@ describe("Cloudflare Response Store Worker", () => {
       "Cache-Control": "private, max-age=10",
       "Cloudflare-CDN-Cache-Control": "public, max-age=3600",
     });
+  });
+
+  // Next.js serves the page res.revalidate() regenerated from then on
+  // (server/api-utils/node/api-resolver.ts:247, v16.4.6). A Pages page lives
+  // in the Store as the responses the gateway stores under its path tag,
+  // which are dropped, edge copies included.
+  it("drops the stored page responses of a page res.revalidate() regenerated", async () => {
+    const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+    const store = {
+      fetch: vi.fn(),
+      getTagExpiration: vi.fn(),
+      purge: vi.fn(async () => mutationResult),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    createVinextResponseStoreHandler(store);
+    const adapter = createResponseStoreCdnCacheAdapter({});
+
+    await adapter.revalidateRegeneratedPage!("_N_T_/blog/post");
+    expect(store.purge).toHaveBeenCalledExactlyOnceWith({
+      tags: [encodeCloudflareCacheTag("_N_T_/blog/post")],
+    });
+
+    // revalidatePath() and revalidateTag() leave the Store to the data adapter.
+    store.purge.mockClear();
+    await adapter.revalidateTag("_N_T_/blog/post");
+    expect(store.purge).not.toHaveBeenCalled();
+    expect(store.invalidate).not.toHaveBeenCalled();
+  });
+
+  // Next.js renders a revalidated page once and serves what it stored
+  // (server/api-utils/node/api-resolver.ts:247, v16.4.6). The gateway stores
+  // the revalidation's render under the key the page's GET reads, after
+  // purging the page's other stored responses.
+  it("stores the page res.revalidate() regenerated where its GET reads it", async () => {
+    const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+    const calls: string[] = [];
+    const puts: { body: string; headers: Headers; options: unknown; url: string }[] = [];
+    const store = {
+      fetch: vi.fn(
+        async (_request: Request) =>
+          new Response(null, { headers: { "X-Workers-Response-Store": "MISS" }, status: 404 }),
+      ),
+      getTagExpiration: vi.fn(async () => 0),
+      purge: vi.fn(async () => {
+        calls.push("purge");
+        return mutationResult;
+      }),
+      put: vi.fn(async (request: Request, response: Response, options?: unknown) => {
+        calls.push("put");
+        puts.push({
+          body: await response.text(),
+          headers: response.headers,
+          options,
+          url: request.url,
+        });
+        return mutationResult;
+      }),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    const identityRequest = new Request("https://cache-identity.vinext.invalid/post");
+    const identityProps = {
+      kind: "pages-page",
+      requestHost: "cache-identity.vinext.invalid",
+      resolvedUrl: "/post",
+    };
+    const pageProps = { ...identityProps, requestHost: "example.com" };
+    stages.request.mockImplementation(async (request: Request, _env, _context, dispatch) => {
+      if (request.method === "HEAD") {
+        return dispatch(request, pageProps, {
+          cache: "bypass",
+          revalidatedCacheIdentity: { props: identityProps, request: identityRequest },
+        });
+      }
+      if (new URL(request.url).pathname === "/post") {
+        return dispatch(request, pageProps, {
+          cache: "shared",
+          cacheIdentity: {
+            props: identityProps,
+            regenerateFromDispatch: true,
+            request: identityRequest,
+          },
+        });
+      }
+      return dispatch(request, { kind: "pages-api" }, { cache: "bypass" });
+    });
+    let revalidated: Response | undefined;
+    stages.response.mockImplementation(
+      async (request: Request, _env, _context, _props, dispatchRequestStage) => {
+        if (request.method === "HEAD") {
+          return new Response("<html>fresh</html>", {
+            headers: {
+              "Cloudflare-CDN-Cache-Control": "public, max-age=60",
+              "Content-Type": "text/html; charset=utf-8",
+              "x-nextjs-cache": "REVALIDATED",
+              "x-vinext-revalidated-cache-tag": encodeURIComponent("_N_T_/post"),
+            },
+          });
+        }
+        if (new URL(request.url).pathname === "/post") return new Response("<html>render</html>");
+        revalidated = await dispatchRequestStage(
+          new Request("https://example.com/post", {
+            headers: { "x-prerender-revalidate": "secret" },
+            method: "HEAD",
+          }),
+        );
+        return new Response("revalidated");
+      },
+    );
+    const handler = createVinextResponseStoreHandler(store);
+    const context = { passThroughOnException: vi.fn(), waitUntil: vi.fn() };
+    await handler.fetch(
+      new Request("https://example.com/api/revalidate", { method: "POST" }),
+      {} as never,
+      context,
+    );
+
+    expect(calls).toEqual(["purge", "put"]);
+    expect(store.purge).toHaveBeenCalledExactlyOnceWith({
+      tags: [encodeCloudflareCacheTag("_N_T_/post")],
+    });
+    expect(puts).toHaveLength(1);
+    expect(puts[0].body).toBe("<html>fresh</html>");
+    expect(puts[0].headers.get("x-vinext-revalidated-cache-tag")).toBeNull();
+    expect(puts[0].headers.get("x-nextjs-cache")).toBeNull();
+    expect(puts[0].options).toMatchObject({
+      purgeExisting: true,
+      revalidator: { id: "vinext:response" },
+    });
+    // res.revalidate() sees the success, without the tag it would purge again.
+    expect(revalidated!.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+    expect(revalidated!.headers.get("x-vinext-revalidated-cache-tag")).toBeNull();
+    expect(await revalidated!.text()).toBe("<html>fresh</html>");
+
+    // The page's GET reads the key the revalidation stored under.
+    await handler.fetch(new Request("https://example.com/post"), {} as never, context);
+    expect(store.fetch.mock.calls.map(([request]) => request.url)).toContain(puts[0].url);
+  });
+
+  // Next.js regenerates an `unstable_onlyGenerated` page only when its
+  // response cache holds it, and otherwise answers 404 + REVALIDATED
+  // (route-modules/pages/pages-handler.ts:553, v16.4.6). The gateway asks the
+  // Store under the page's cookie-less GET identity.
+  describe("unstable_onlyGenerated revalidation", () => {
+    const identityRequest = new Request("https://cache-identity.vinext.invalid/post");
+    const identityProps = {
+      kind: "pages-page",
+      requestHost: "cache-identity.vinext.invalid",
+      resolvedUrl: "/post",
+    };
+    const run = async (lookup: () => Promise<Response>) => {
+      const mutationResult = { backingStoreUpdated: true, edgePurgeAccepted: true };
+      const store = {
+        fetch: vi.fn(async (_request: Request) => lookup()),
+        getTagExpiration: vi.fn(async () => 0),
+        purge: vi.fn(async () => mutationResult),
+        put: vi.fn(async () => mutationResult),
+        invalidate: vi.fn(),
+        refresh: vi.fn(),
+      };
+      stages.request.mockImplementation(async (request: Request, _env, _context, dispatch) =>
+        request.method === "HEAD"
+          ? dispatch(
+              request,
+              { ...identityProps, requestHost: "example.com" },
+              {
+                cache: "bypass",
+                revalidatedCacheIdentity: { props: identityProps, request: identityRequest },
+              },
+            )
+          : dispatch(request, { kind: "pages-api" }, { cache: "bypass" }),
+      );
+      const rendered: Request[] = [];
+      let revalidated: Response | undefined;
+      stages.response.mockImplementation(
+        async (request: Request, _env, _context, _props, dispatchRequestStage) => {
+          if (request.method === "HEAD") {
+            rendered.push(request);
+            return new Response("<html>fresh</html>", {
+              headers: {
+                "Cloudflare-CDN-Cache-Control": "public, max-age=60",
+                "Content-Type": "text/html; charset=utf-8",
+                "x-nextjs-cache": "REVALIDATED",
+                "x-vinext-revalidated-cache-tag": encodeURIComponent("_N_T_/post"),
+              },
+            });
+          }
+          revalidated = await dispatchRequestStage(
+            new Request("https://example.com/post", {
+              headers: {
+                "x-prerender-revalidate": "secret",
+                "x-prerender-revalidate-if-generated": "1",
+              },
+              method: "HEAD",
+            }),
+          );
+          return new Response("revalidated");
+        },
+      );
+      await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/api/revalidate", { method: "POST" }),
+        {} as never,
+        { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+      );
+      return { rendered, revalidated: revalidated!, store };
+    };
+
+    it("answers a page the Store doesn't hold with 404 + REVALIDATED, rendering nothing", async () => {
+      const { rendered, revalidated, store } = await run(
+        async () =>
+          new Response(null, { headers: { "X-Workers-Response-Store": "MISS" }, status: 404 }),
+      );
+
+      expect(revalidated.status).toBe(404);
+      expect(revalidated.headers.get("x-nextjs-cache")).toBe("REVALIDATED");
+      expect(rendered).toHaveLength(0);
+      expect(store.purge).not.toHaveBeenCalled();
+      expect(store.put).not.toHaveBeenCalled();
+    });
+
+    it("regenerates and stores a page the Store holds", async () => {
+      const { rendered, revalidated, store } = await run(
+        async () =>
+          new Response("<html>old</html>", {
+            headers: { "X-Workers-Response-Store": "BLOB-FRESH" },
+          }),
+      );
+
+      expect(store.fetch).toHaveBeenCalled();
+      // The render's own check reads the data cache, which doesn't hold the
+      // gateway's pages, so it renders as a plain revalidation.
+      expect(rendered).toHaveLength(1);
+      expect(rendered[0]!.headers.has("x-prerender-revalidate-if-generated")).toBe(false);
+      expect(revalidated.status).toBe(200);
+      expect(store.purge).toHaveBeenCalledOnce();
+      expect(store.put).toHaveBeenCalledOnce();
+    });
+
+    it("fails the call when the lookup fails, rather than skip a stored page", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const { rendered, revalidated, store } = await run(async () => {
+        throw new Error("Store unavailable");
+      });
+
+      expect(revalidated.status).toBe(500);
+      expect(rendered).toHaveLength(0);
+      expect(store.put).not.toHaveBeenCalled();
+    });
+  });
+
+  it("leaves a revalidation it can't store to res.revalidate()'s purge", async () => {
+    const store = {
+      fetch: vi.fn(),
+      getTagExpiration: vi.fn(),
+      purge: vi.fn(),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    stages.request.mockImplementation(async (request: Request, _env, _context, dispatch) =>
+      request.method === "HEAD"
+        ? dispatch(request, { kind: "pages-page" }, { cache: "bypass" })
+        : dispatch(request, { kind: "pages-api" }, { cache: "bypass" }),
+    );
+    let revalidated: Response | undefined;
+    stages.response.mockImplementation(
+      async (request: Request, _env, _context, _props, dispatchRequestStage) => {
+        if (request.method === "HEAD") {
+          return new Response("<html>fresh</html>", {
+            headers: {
+              "Cloudflare-CDN-Cache-Control": "public, max-age=60",
+              "x-vinext-revalidated-cache-tag": encodeURIComponent("_N_T_/post"),
+            },
+          });
+        }
+        revalidated = await dispatchRequestStage(
+          new Request("https://example.com/post", { method: "HEAD" }),
+        );
+        return new Response("revalidated");
+      },
+    );
+    await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/api/revalidate", { method: "POST" }),
+      {} as never,
+      { passThroughOnException: vi.fn(), waitUntil: vi.fn() },
+    );
+    expect(store.purge).not.toHaveBeenCalled();
+    expect(store.put).not.toHaveBeenCalled();
+    expect(revalidated!.headers.get("x-vinext-revalidated-cache-tag")).toBe(
+      encodeURIComponent("_N_T_/post"),
+    );
   });
 
   it.each(["unchanged", "vary", "header", "cookie", "status", "marker"])(
@@ -156,6 +573,83 @@ describe("Cloudflare Response Store Worker", () => {
       expect(htmlKey.headers.get(name.trim())).toBe("vinext-keyed");
       expect(rscKey.headers.get(name.trim())).toBe("vinext-keyed");
     }
+  });
+
+  // The Cache API ignores `Vary`, so each router-header combination needs a key
+  // of its own: a `/_tree` response must never answer a segment request, nor a
+  // segment the page's navigation payload. `_rsc` (a hash of those headers)
+  // and `dpl` select nothing; a segment request drops its whole query
+  // (server/app-segment-data.ts, SEGMENT_PREFETCH_CACHE_KEY_HEADERS).
+  it("keys the five router-header combinations apart, and none by `_rsc` or `dpl`", async () => {
+    const requests: Request[] = [];
+    const store = {
+      fetch: vi.fn(async (request: Request) => {
+        requests.push(request);
+        return new Response("cached", { headers: { "Cache-Control": "public, max-age=60" } });
+      }),
+      getTagExpiration: vi.fn(async () => 0),
+      purge: vi.fn(),
+      put: vi.fn(),
+      invalidate: vi.fn(),
+      refresh: vi.fn(),
+    };
+    const handler = createVinextResponseStoreHandler(store);
+    const context = { passThroughOnException: vi.fn(), waitUntil: vi.fn() };
+    const combinations: Record<string, Record<string, string>> = {
+      document: {},
+      navigation: { RSC: "1" },
+      prefetch: { RSC: "1", "Next-Router-Prefetch": "1" },
+      tree: { RSC: "1", "Next-Router-Prefetch": "1", "Next-Router-Segment-Prefetch": "/_tree" },
+      segment: {
+        RSC: "1",
+        "Next-Router-Prefetch": "1",
+        "Next-Router-Segment-Prefetch": "/$d$teamSlug/!KGRvbWFpbnMp/__PAGE__",
+      },
+    };
+    const keyOf = async (url: string, headers: Record<string, string>) => {
+      requests.length = 0;
+      const response = await handler.fetch(new Request(url, { headers }), {} as never, context);
+      await response.body?.cancel();
+      expect(requests).toHaveLength(1);
+      return requests[0]!.url;
+    };
+
+    const keys = new Map<string, string>();
+    for (const [name, headers] of Object.entries(combinations)) {
+      const key = await keyOf("https://example.com/acme/dashboard", headers);
+      keys.set(name, key);
+      expect(await keyOf("https://example.com/acme/dashboard?_rsc=abc12&dpl=dpl_1", headers)).toBe(
+        key,
+      );
+      expect(new URL(key).searchParams.has("_rsc")).toBe(false);
+      expect(new URL(key).searchParams.has("dpl")).toBe(false);
+    }
+    expect(new Set(keys.values()).size).toBe(5);
+
+    // No query selects segment data; elsewhere a user query still keys apart.
+    expect(
+      await keyOf("https://example.com/acme/dashboard?team=globex", combinations.segment!),
+    ).toBe(keys.get("segment"));
+    expect(
+      await keyOf("https://example.com/acme/dashboard?team=globex", combinations.navigation!),
+    ).not.toBe(keys.get("navigation"));
+    // Another segment, or another pathname, is another entry.
+    expect(
+      await keyOf("https://example.com/acme/dashboard", {
+        ...combinations.segment!,
+        "Next-Router-Segment-Prefetch": "/_index",
+      }),
+    ).not.toBe(keys.get("segment"));
+    expect(await keyOf("https://example.com/globex/portal", combinations.segment!)).not.toBe(
+      keys.get("segment"),
+    );
+    // The deployment id header leaves the key alone: keys are per Worker version.
+    expect(
+      await keyOf("https://example.com/acme/dashboard", {
+        ...combinations.segment!,
+        "x-deployment-id": "dpl_2",
+      }),
+    ).toBe(keys.get("segment"));
   });
 
   it("sanitizes response-stage props once on cache hits", async () => {
@@ -595,10 +1089,137 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     const dataEntry = [...entries.values()].find(
       (entry) => entry.options?.revalidator?.id === "vinext:data",
     );
-    expect(JSON.parse(String(dataEntry?.options?.revalidator?.args[1]))).toMatchObject({
+    expect(JSON.parse(String(dataEntry?.options?.revalidator?.args.at(-1)))).toMatchObject({
       props: { resolvedUrl: "/page?q=a" },
       request: { url: "https://example.com/page?q=a" },
     });
+    // Its replay stores a path's own shell under the page's keys, as the
+    // render that wrote it did. The RSC key is the page's other stored part:
+    // the router headers that select it are in the key, so `_rsc`, a hash of
+    // them, isn't (`cacheKeyUrl`).
+    const parts = JSON.parse(String(dataEntry?.options?.revalidator?.args[1])) as {
+      document: string;
+      rsc: string;
+    };
+    expect(parts.document).toBe(firstKey);
+    expect(parts.rsc).not.toBe(firstKey);
+    expect(new URL(parts.rsc).pathname).toBe("/page");
+    // It is the key the page's RSC navigation reads.
+    dispatchWithIdentity(true, { isRscRequest: true });
+    store.fetch.mockClear();
+    await (
+      await handler.fetch(
+        new Request("https://example.com/page?_rsc=abc", {
+          headers: createCanonicalRscRequestHeaders(),
+        }),
+        {} as never,
+        context(),
+      )
+    ).text();
+    expect(store.fetch.mock.calls[0]?.[0].url).toBe(parts.rsc);
+  });
+
+  // A data entry may be read in the part of a page a stored shell holds, which
+  // resuming the shell skips: its replay renders the page whole, or the cached
+  // function never runs and the regeneration fails with "did not rewrite data
+  // key". A shell regenerates as the render that misses it stores it.
+  it("replays a data entry's render whole, and a shell's as a miss renders it", async () => {
+    dispatchWithIdentity();
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const dataCache = createResponseStoreDataCacheAdapter();
+    stages.response.mockImplementation(async () => {
+      if (!(await dataCache.get("html:/[slug]"))) {
+        await dataCache.set(
+          "html:/[slug]",
+          { kind: "APP_PAGE", html: "<!--fallback-->", status: 200 } as never,
+          { revalidate: 60, tags: [] },
+        );
+      }
+      if (!(await dataCache.get("data:/page"))) {
+        await dataCache.set(
+          "data:/page",
+          { kind: "FETCH", data: { body: "", headers: {}, url: "" }, revalidate: 60 } as never,
+          { revalidate: 60, tags: [] },
+        );
+      }
+      return new Response("rendered", { headers: { "Cache-Control": "no-store" } });
+    });
+    await (
+      await handler.fetch(new Request("https://example.com/page"), {} as never, context())
+    ).text();
+
+    const regenerate = async (isShell: boolean) => {
+      const [url, entry] = [...entries.entries()].find(
+        ([, entry]) =>
+          entry.options?.revalidator?.id === "vinext:data" &&
+          entry.body.includes("APP_PAGE") === isShell,
+      )!;
+      stages.response.mockClear();
+      await createVinextResponseStoreOptions().regenerate(
+        {
+          args: entry.options!.revalidator!.args as string[],
+          id: "vinext:data",
+          reason: "stale",
+          request: new Request(url),
+        } as never,
+        { ctx: context(), env: {} } as never,
+      );
+      return stages.response.mock.calls[0]![5];
+    };
+
+    expect(await regenerate(false)).toEqual({ cache: "bypass", regeneratesDataEntry: true });
+    expect(await regenerate(true)).toEqual({ cache: "bypass" });
+  });
+
+  it("recomputes a data entry once when its replay reads it in two scopes", async () => {
+    dispatchWithIdentity();
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const dataCache = createResponseStoreDataCacheAdapter();
+    let computed = 0;
+    const reads: unknown[] = [];
+    stages.response.mockImplementation(async () => {
+      // As generateStaticParams and the page read one cached fetch.
+      for (let scope = 0; scope < 2; scope++) {
+        const read = await dataCache.get("data:/page");
+        reads.push(read?.value);
+        if (!read) {
+          computed++;
+          await dataCache.set(
+            "data:/page",
+            { kind: "FETCH", data: { body: String(computed), headers: {}, url: "" } } as never,
+            { revalidate: 60, tags: [] },
+          );
+        }
+      }
+      return new Response("rendered", { headers: { "Cache-Control": "no-store" } });
+    });
+    await (
+      await handler.fetch(new Request("https://example.com/page"), {} as never, context())
+    ).text();
+    const [dataKey, dataEntry] = [...entries.entries()].find(
+      ([, entry]) => entry.options?.revalidator?.id === "vinext:data",
+    )!;
+    computed = 0;
+    reads.length = 0;
+
+    const regenerated = await createVinextResponseStoreOptions().regenerate(
+      {
+        args: dataEntry.options!.revalidator!.args as string[],
+        id: "vinext:data",
+        reason: "stale",
+        request: new Request(dataKey),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+
+    expect(computed).toBe(1);
+    expect(reads).toEqual([
+      undefined,
+      expect.objectContaining({ data: expect.objectContaining({ body: "1" }) }),
+    ]);
+    expect(await regenerated.text()).toContain('"body":"1"');
   });
 
   // A Pages page's custom _app can read the request host, so it regenerates
@@ -717,37 +1338,608 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     ]);
   });
 
-  it("serves clients holding different layouts from one entry", async () => {
-    // Only a render that's never stored reads a navigation's mounted layouts,
-    // so they select no entry.
-    dispatchWithIdentity(false);
-    stages.response.mockImplementation(
-      async () => new Response("rendered", { headers: { "Cache-Control": "public, max-age=60" } }),
-    );
-    const { entries, store } = createMemoryStore();
-    const handler = createVinextResponseStoreHandler(store);
+  describe("a path's own shell", () => {
+    const shell = (html: string) => ({
+      kind: "APP_PAGE" as const,
+      html,
+      rscData: undefined,
+      headers: undefined,
+      postponed: "state",
+      status: undefined,
+    });
+    const shellContext = (part: "document" | "rsc") => ({
+      appPageShellPart: part,
+      cacheControl: { revalidate: 60 },
+      revalidate: 60,
+      tags: ["_N_T_/page"],
+    });
+    const dynamicResponse = () =>
+      new Response("dynamic", { headers: { "Cache-Control": "private, no-store" } });
 
-    const cacheStates: Array<string | null> = [];
-    for (const mountedLayouts of ["0123456789abcdef", "fedcba9876543210"]) {
+    async function fetchPage(
+      handler: ReturnType<typeof createVinextResponseStoreHandler>,
+      url = "https://example.com/page",
+    ) {
       const ctx = context();
-      const response = await handler.fetch(
-        new Request("https://example.com/page", {
-          headers: { RSC: "1", "X-Vinext-Mounted-Layouts": mountedLayouts },
-        }),
-        {} as never,
-        ctx,
-      );
-      cacheStates.push(response.headers.get("X-Vinext-Cache"));
-      await response.text();
+      const response = await handler.fetch(new Request(url), {} as never, ctx);
+      const body = await response.text();
       await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+      return { body, response };
     }
 
-    expect(cacheStates).toEqual(["MISS", "HIT"]);
-    expect(stages.response).toHaveBeenCalledOnce();
-    expect(
-      (stages.response.mock.calls[0]![0] as Request).headers.get("x-vinext-mounted-layouts"),
-    ).toBe("0123456789abcdef");
-    expect(entries.size).toBe(1);
+    it("is stored under its page's keys and read through the gateway's read", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      const reads: unknown[] = [];
+      stages.response.mockImplementation(async () => {
+        const read = await dataCache.get("html:/page", { appPageShellPart: "document" });
+        reads.push(read?.value);
+        if (!read) {
+          await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+          await dataCache.set("rsc:/page", shell(""), shellContext("rsc"));
+        }
+        return dynamicResponse();
+      });
+
+      const first = await fetchPage(handler);
+      // The shell's read was the gateway's.
+      expect(store.fetch).toHaveBeenCalledTimes(1);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const stored = [...entries.entries()];
+      expect(stored.map(([url]) => url)).toContain(pageKey);
+      expect(stored).toHaveLength(2);
+      // The RSC part leaves its edge copy, as the page's other part does.
+      expect(stored.map(([url, entry]) => [url === pageKey, entry.options?.purgeExisting])).toEqual(
+        [
+          [true, true],
+          [false, false],
+        ],
+      );
+      for (const [, entry] of stored) {
+        expect(entry.headers.get("X-Vinext-Response-Store-Page-Shell")).toBe("1");
+        expect(entry.options?.revalidator?.id).toBe("vinext:data");
+        // A shell regenerates as one, under the page's keys.
+        expect(JSON.parse(String(entry.options?.revalidator?.args[1]))).toEqual({
+          document: pageKey,
+          ownShell: true,
+          rsc: stored.find(([url]) => url !== pageKey)![0],
+          shell: true,
+        });
+      }
+
+      // Every query shares the page's shell, which is never served.
+      const second = await fetchPage(handler, "https://example.com/page?q=a");
+      expect(second.body).toBe("dynamic");
+      expect(store.fetch).toHaveBeenCalledTimes(2);
+      expect(reads).toEqual([undefined, shell("<!--shell-->")]);
+      expect(first.body).toBe("dynamic");
+    });
+
+    it("hands an RSC navigation its page's RSC part through the gateway's read", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        await dataCache.set("rsc:/page", shell("rsc-shell"), shellContext("rsc"));
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const rscKey = [...entries.keys()].find((url) => url !== pageKey)!;
+      stages.request.mockImplementation(
+        (request: Request, _env, _context, dispatchResponseStage) => {
+          const props = { ...pageProps("/page"), isRscRequest: true };
+          return dispatchResponseStage(request, props, {
+            cache: "shared",
+            cacheIdentity: {
+              props,
+              queryFree: true,
+              request: new Request("https://example.com/page?_rsc", {
+                headers: createCanonicalRscRequestHeaders(),
+              }),
+            },
+          });
+        },
+      );
+      const reads: unknown[] = [];
+      stages.response.mockImplementationOnce(async () => {
+        reads.push((await dataCache.get("rsc:/page", { appPageShellPart: "rsc" }))?.value);
+        return dynamicResponse();
+      });
+
+      const navigation = await fetchPage(handler, "https://example.com/page?_rsc");
+
+      expect(navigation.body).toBe("dynamic");
+      expect(reads).toEqual([shell("rsc-shell")]);
+      // The RSC part's read was the gateway's.
+      expect(store.fetch.mock.calls.slice(1).map(([request]) => request.url)).toEqual([rscKey]);
+    });
+
+    it("regenerates under its page's keys", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      stages.response.mockImplementation(async () => {
+        const read = await dataCache.get("html:/page", { appPageShellPart: "document" });
+        if (!read) {
+          await dataCache.set("html:/page", shell("<!--fresh-->"), shellContext("document"));
+          await dataCache.set("rsc:/page", shell("fresh"), shellContext("rsc"));
+        }
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const rscKey = [...entries.keys()].find((url) => url !== pageKey)!;
+      entries.delete(rscKey);
+
+      const regenerated = await createVinextResponseStoreOptions().regenerate(
+        {
+          args: entries.get(pageKey)!.options!.revalidator!.args as string[],
+          id: "vinext:data",
+          reason: "stale",
+          request: new Request(pageKey),
+        } as never,
+        { ctx: context(), env: {} } as never,
+      );
+
+      // The regeneration returns the document part for the Store to store
+      // under its key, and stores the RSC part under the page's RSC key.
+      expect(regenerated.headers.get("X-Vinext-Response-Store-Page-Shell")).toBe("1");
+      expect(await regenerated.text()).toContain("<!--fresh-->");
+      expect(entries.get(rscKey)?.body).toContain("fresh");
+    });
+
+    it("regenerates both parts when the Store regenerates one", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      let version = "first";
+      const documentStates: unknown[] = [];
+      stages.response.mockImplementation(async () => {
+        const read = await dataCache.get("html:/page", { appPageShellPart: "document" });
+        documentStates.push(read && (read.cacheState ?? "fresh"));
+        if (!read || read.cacheState === "stale") {
+          await dataCache.set("html:/page", shell(`<!--${version}-->`), shellContext("document"));
+          await dataCache.set("rsc:/page", shell(version), shellContext("rsc"));
+        }
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const rscKey = [...entries.keys()].find((url) => url !== pageKey)!;
+      version = "second";
+
+      const regenerated = await createVinextResponseStoreOptions().regenerate(
+        {
+          args: entries.get(rscKey)!.options!.revalidator!.args as string[],
+          id: "vinext:data",
+          reason: "stale",
+          request: new Request(rscKey),
+        } as never,
+        { ctx: context(), env: {} } as never,
+      );
+
+      // The document part, fresh to the Store, reads stale to the regeneration.
+      expect(documentStates).toEqual([null, "stale"]);
+      expect(await regenerated.text()).toContain("second");
+      expect(entries.get(pageKey)?.body).toContain("<!--second-->");
+    });
+
+    it("fails a shell's read when the Store can't say what its page's key holds", async () => {
+      dispatchWithIdentity();
+      const { store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const reads: PromiseSettledResult<unknown>[] = [];
+      stages.response.mockImplementation(async () => {
+        store.fetch.mockRejectedValueOnce(new Error("unavailable"));
+        reads.push(
+          ...(await Promise.allSettled([dataCache.get("rsc:/page", { appPageShellPart: "rsc" })])),
+        );
+        return dynamicResponse();
+      });
+
+      await fetchPage(handler);
+
+      // A page may be stored there, so a shell isn't written over it.
+      expect(reads).toEqual([{ status: "rejected", reason: new Error("unavailable") }]);
+    });
+
+    it("purges a shell's edge copies when its page is stored over it", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        await dataCache.set("rsc:/page", shell(""), shellContext("rsc"));
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const rscKey = [...entries.keys()].find((url) => url !== pageKey)!;
+      stages.response.mockImplementationOnce(async () => {
+        captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+        return new Response("page", { headers: { "Cache-Control": "public, max-age=60" } });
+      });
+
+      await fetchPage(handler);
+
+      expect(entries.get(pageKey)?.body).toBe("page");
+      expect(entries.get(rscKey)?.body).toBe("rsc");
+      expect([pageKey, rscKey].map((url) => entries.get(url)?.options?.purgeExisting)).toEqual([
+        true,
+        true,
+      ]);
+    });
+
+    it("purges a shell's edge copies when its admitted page is stored over it", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        await dataCache.set("rsc:/page", shell(""), shellContext("rsc"));
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const rscKey = [...entries.keys()].find((url) => url !== pageKey)!;
+      stages.response.mockImplementationOnce(async () => {
+        captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+        const response = new Response("page", {
+          headers: { "Cache-Control": "public, max-age=60" },
+        });
+        return deferResponseStoreAdmission(response, async (admitted) => admitted) ?? response;
+      });
+
+      await fetchPage(handler);
+
+      expect(entries.get(pageKey)?.body).toBe("page");
+      expect(entries.get(rscKey)?.body).toBe("rsc");
+      expect([pageKey, rscKey].map((url) => entries.get(url)?.options?.purgeExisting)).toEqual([
+        true,
+        true,
+      ]);
+    });
+
+    it("purges a shell's other part the render found when its page is stored over it", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      // An RSC navigation finds no RSC part, and reads the shell's document.
+      dispatchWithIdentity(true, { isRscRequest: true });
+      const reads: unknown[] = [];
+      stages.response.mockImplementationOnce(async () => {
+        reads.push((await dataCache.get("html:/page", { appPageShellPart: "document" }))?.value);
+        captureResponseStoreAppPageDocument()?.({ html: "page" });
+        return new Response("rsc", { headers: { "Cache-Control": "public, max-age=60" } });
+      });
+
+      await fetchPage(handler);
+
+      expect(reads).toEqual([shell("<!--shell-->")]);
+      expect(entries.get(pageKey)?.body).toBe("page");
+      expect(entries.get(pageKey)?.options?.purgeExisting).toBe(true);
+    });
+
+    it("re-renders a warm-up whose page's RSC part is a shell", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        await dataCache.set("rsc:/page", shell(""), shellContext("rsc"));
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const rscKey = [...entries.keys()].find((url) => url !== pageKey)!;
+      const rscShell = entries.get(rscKey)!;
+      // The document is stored, its RSC part is still the shell's.
+      entries.set(pageKey, {
+        body: "page",
+        headers: new Headers({ "Cache-Control": "public, max-age=60" }),
+        options: undefined,
+        status: 200,
+      });
+      entries.set(rscKey, rscShell);
+      const reads: unknown[] = [];
+      stages.response.mockImplementationOnce(async () => {
+        reads.push((await dataCache.get("html:/page", { appPageShellPart: "document" }))?.value);
+        captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+        return new Response("page", { headers: { "Cache-Control": "public, max-age=60" } });
+      });
+
+      const warmup = context();
+      const response = await handler.fetch(
+        new Request("https://example.com/page", {
+          headers: { "user-agent": "vinext-cloudflare-cdn-warm" },
+        }),
+        {} as never,
+        warmup,
+      );
+      await response.text();
+
+      // The render reads the document's page from the Store, not a shell.
+      expect(reads).toEqual([
+        expect.objectContaining({ kind: "APP_PAGE", html: "", postponed: undefined }),
+      ]);
+      expect(entries.get(rscKey)?.body).toBe("rsc");
+      // Only the shell's edge copy is purged.
+      expect([pageKey, rscKey].map((url) => entries.get(url)?.options?.purgeExisting)).toEqual([
+        undefined,
+        true,
+      ]);
+    });
+
+    it("renders a page whose key holds a warm-up's shell for a dispatch storing only its own part", async () => {
+      dispatchWithIdentity(false);
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      // A warm-up stores both parts, so the path's shell lands under the key.
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        return dynamicResponse();
+      });
+      const warmup = context();
+      await (
+        await handler.fetch(
+          new Request("https://example.com/page", {
+            headers: { "user-agent": "vinext-cloudflare-cdn-warm" },
+          }),
+          {} as never,
+          warmup,
+        )
+      ).text();
+      await Promise.all(warmup.waitUntil.mock.calls.map(([promise]) => promise));
+      expect([...entries.values()].some((entry) => entry.body.includes("<!--shell-->"))).toBe(true);
+      stages.response.mockImplementationOnce(
+        async () => new Response("page", { headers: { "Cache-Control": "public, max-age=60" } }),
+      );
+
+      const { body, response } = await fetchPage(handler);
+
+      expect(body).toBe("page");
+      expect(response.headers.get("x-vinext-cache")).not.toBe("HIT");
+    });
+
+    it("leaves a shell it can't read to the render's read", async () => {
+      dispatchWithIdentity();
+      const { store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const stored = store.fetch.getMockImplementation()!;
+      store.fetch.mockImplementationOnce(async (request: Request) => {
+        const response = await stored(request);
+        const body = new ReadableStream({
+          pull(controller) {
+            controller.error(new Error("reset"));
+          },
+        });
+        return new Response(body, response);
+      });
+      const reads: unknown[] = [];
+      stages.response.mockImplementationOnce(async () => {
+        reads.push((await dataCache.get("html:/page", { appPageShellPart: "document" }))?.value);
+        return dynamicResponse();
+      });
+
+      await fetchPage(handler);
+
+      expect(reads).toEqual([shell("<!--shell-->")]);
+      expect(store.fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it("leaves a shell its gateway's lookup failed to read to the render's read", async () => {
+      dispatchWithIdentity();
+      const { store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      store.fetch.mockRejectedValueOnce(new Error("unavailable"));
+      const reads: unknown[] = [];
+      stages.response.mockImplementationOnce(async () => {
+        reads.push((await dataCache.get("html:/page", { appPageShellPart: "document" }))?.value);
+        return dynamicResponse();
+      });
+
+      await fetchPage(handler);
+
+      expect(reads).toEqual([shell("<!--shell-->")]);
+    });
+
+    it("purges a shell the render found after its gateway's lookup failed", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+        await dataCache.set("rsc:/page", shell(""), shellContext("rsc"));
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const rscKey = [...entries.keys()].find((url) => url !== pageKey)!;
+      store.fetch.mockRejectedValueOnce(new Error("unavailable"));
+      stages.response.mockImplementationOnce(async () => {
+        await dataCache.get("html:/page", { appPageShellPart: "document" });
+        captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+        return new Response("page", { headers: { "Cache-Control": "public, max-age=60" } });
+      });
+
+      await fetchPage(handler);
+
+      expect(entries.get(pageKey)?.body).toBe("page");
+      expect([pageKey, rscKey].map((url) => entries.get(url)?.options?.purgeExisting)).toEqual([
+        true,
+        true,
+      ]);
+    });
+
+    it("regenerates a shell under the data cache's keys with both of its parts", async () => {
+      dispatchWithIdentity(false);
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      let version = "first";
+      const documentStates: unknown[] = [];
+      stages.response.mockImplementation(async () => {
+        const read = await dataCache.get("html:/page", { appPageShellPart: "document" });
+        documentStates.push(read && (read.cacheState ?? "fresh"));
+        if (!read || read.cacheState === "stale") {
+          await dataCache.set("html:/page", shell(`<!--${version}-->`), shellContext("document"));
+          await dataCache.set("rsc:/page", shell(version), shellContext("rsc"));
+        }
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const [documentKey, rscKey] = [...entries.keys()];
+      expect(new URL(documentKey!).pathname).toContain("__vinext_data");
+      version = "second";
+
+      const regenerated = await createVinextResponseStoreOptions().regenerate(
+        {
+          args: entries.get(rscKey!)!.options!.revalidator!.args as string[],
+          id: "vinext:data",
+          reason: "stale",
+          request: new Request(rscKey!),
+        } as never,
+        { ctx: context(), env: {} } as never,
+      );
+
+      expect(documentStates).toEqual([null, "stale"]);
+      expect(await regenerated.text()).toContain("second");
+      expect(entries.get(documentKey!)?.body).toContain("<!--second-->");
+    });
+
+    it("reads a shell's parts as they are in a replay of another entry", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      const documentStates: unknown[] = [];
+      stages.response.mockImplementation(async () => {
+        const read = await dataCache.get("html:/page", { appPageShellPart: "document" });
+        documentStates.push(read && (read.cacheState ?? "fresh"));
+        if (!read) {
+          await dataCache.set("html:/page", shell("<!--shell-->"), shellContext("document"));
+          await dataCache.set("rsc:/page", shell(""), shellContext("rsc"));
+        }
+        await dataCache.set(
+          "data:/page",
+          { kind: "FETCH", data: { body: "", headers: {}, url: "" }, revalidate: 60 } as never,
+          { revalidate: 60, tags: [] },
+        );
+        return dynamicResponse();
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      const dataKey = [...entries.entries()].find(
+        ([, entry]) => !entry.headers.has("X-Vinext-Response-Store-Page-Shell"),
+      )![0];
+      const fetches = store.fetch.mock.calls.length;
+
+      await createVinextResponseStoreOptions().regenerate(
+        {
+          args: entries.get(dataKey)!.options!.revalidator!.args as string[],
+          id: "vinext:data",
+          reason: "stale",
+          request: new Request(dataKey),
+        } as never,
+        { ctx: context(), env: {} } as never,
+      );
+
+      // The replay reads the shell under its page's key, still fresh.
+      expect(store.fetch.mock.calls[fetches]![0].url).toBe(pageKey);
+      expect(documentStates).toEqual([null, "fresh"]);
+    });
+
+    it.each([
+      ["a Route Handler", false, { isRscRequest: false, kind: "app-route-handler" }],
+      ["an App page", true, {}],
+    ])("serves %s that sets a shell's marker itself", async (_name, withIdentity, overrides) => {
+      dispatchWithIdentity(withIdentity, overrides);
+      stages.response.mockImplementation(
+        async () =>
+          new Response("route", {
+            headers: {
+              "Cache-Control": "public, max-age=60",
+              "X-Vinext-Response-Store-Page-Shell": "1",
+            },
+          }),
+      );
+      const { store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+
+      await fetchPage(handler, "https://example.com/route");
+      const second = await fetchPage(handler, "https://example.com/route");
+
+      expect(second.body).toBe("route");
+      expect(second.response.headers.get("X-Vinext-Cache")).toBe("HIT");
+      expect(stages.response).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves a page stored under its page's key to the render", async () => {
+      dispatchWithIdentity();
+      const { entries, store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+      const dataCache = createResponseStoreDataCacheAdapter();
+      stages.response.mockImplementationOnce(async () => {
+        captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+        return new Response("html", { headers: { "Cache-Control": "public, max-age=60" } });
+      });
+      await fetchPage(handler);
+      const pageKey = store.fetch.mock.calls[0]![0].url;
+      // The document's entry is gone, its RSC payload's stays.
+      entries.delete(pageKey);
+      const reads: unknown[] = [];
+      stages.response.mockImplementationOnce(async () => {
+        reads.push(
+          (await dataCache.get("html:/page", { appPageShellPart: "document" }))?.value,
+          (await dataCache.get("rsc:/page", { appPageShellPart: "rsc" }))?.value,
+        );
+        return dynamicResponse();
+      });
+
+      await fetchPage(handler);
+
+      expect(reads).toEqual([
+        undefined,
+        expect.objectContaining({ kind: "APP_PAGE", html: "", postponed: undefined }),
+      ]);
+      expect(store.purge).not.toHaveBeenCalled();
+    });
   });
 
   it("stores both parts of a page only under a query-free identity", async () => {
@@ -1154,5 +2346,539 @@ describe("Cloudflare Response Store Worker query-free cache identity", () => {
     );
     expect(regenerated.status).toBe(403);
     expect(await regenerated.text()).toBe("regenerated");
+  });
+
+  // Next.js's ETag hashes the page it sends, so a regeneration that renders
+  // the same page keeps the validator its clients hold.
+  it("stores a page with Next.js's ETag of its payload", async () => {
+    dispatchWithIdentity();
+    let body = "page";
+    stages.response.mockImplementation(async (request: Request) => {
+      const isWarmup = request.headers.get("user-agent") === "vinext-cloudflare-cdn-warm";
+      if (isWarmup) {
+        captureResponseStoreRscData(Promise.resolve(new TextEncoder().encode("rsc").buffer));
+      }
+      // The stored ETag replaces one the render set.
+      const response = new Response(body, {
+        headers: {
+          "Cache-Control": "public, max-age=60",
+          ...(isWarmup ? {} : { ETag: 'W/"rendered"' }),
+        },
+      });
+      return isWarmup
+        ? response
+        : (deferResponseStoreAdmission(response, async (admitted) => admitted) ?? response);
+    });
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    const missContext = context();
+    const miss = await handler.fetch(
+      new Request("https://example.com/a"),
+      {} as never,
+      missContext,
+    );
+    await miss.text();
+    await Promise.all(missContext.waitUntil.mock.calls.map(([promise]) => promise));
+    body = "\uFEFFwarmed";
+    const warmup = await handler.fetch(
+      new Request("https://example.com/b", {
+        headers: { "user-agent": "vinext-cloudflare-cdn-warm" },
+      }),
+      {} as never,
+      context(),
+    );
+    await warmup.text();
+
+    const stored = [...entries.values()];
+    // Next.js decodes the rendered page as a stream, which drops a BOM. It
+    // sends a page's RSC payload from a Buffer, without an ETag. The warm-up
+    // stores the RSC payload before its document.
+    expect(stored.map((entry) => entry.headers.get("ETag"))).toEqual([
+      generateETag("page"),
+      null,
+      generateETag("warmed"),
+    ]);
+    const hit = await handler.fetch(
+      new Request("https://example.com/a", {
+        headers: { "Cache-Control": "max-age=0", "If-None-Match": generateETag("page") },
+      }),
+      {} as never,
+      context(),
+    );
+    expect(hit.status).toBe(304);
+    expect(hit.headers.get("X-Vinext-Cache")).toBe("HIT");
+
+    body = "page";
+    const regenerated = await createVinextResponseStoreOptions().regenerate(
+      {
+        args: stored[0]!.options!.revalidator!.args as string[],
+        id: "vinext:response",
+        reason: "stale",
+        request: new Request("https://example.com/a"),
+      } as never,
+      { ctx: context(), env: {} } as never,
+    );
+    expect(regenerated.headers.get("ETag")).toBe(generateETag("page"));
+    expect(await regenerated.text()).toBe("page");
+  });
+
+  // Next.js sends a route handler's ETag, if it sets one, and a page's RSC
+  // payload without one, so the store's per-revision ETag never reaches a HIT.
+  it.each([
+    ["a route handler", { isRscRequest: false, kind: "app-route-handler" }, null],
+    [
+      "a route handler that sets an ETag",
+      { isRscRequest: false, kind: "app-route-handler" },
+      'W/"app"',
+    ],
+    ["a page's RSC payload", { isRscRequest: true }, null],
+  ])("sends %s with its own ETag on a HIT", async (_name, overrides, etag) => {
+    dispatchWithIdentity(false, overrides);
+    stages.response.mockImplementation(
+      async () =>
+        new Response("payload", {
+          headers: { "Cache-Control": "public, max-age=60", ...(etag ? { ETag: etag } : {}) },
+        }),
+    );
+    const { store } = createMemoryStore();
+    // The store gives an entry without an ETag a per-revision one.
+    const fetch = store.fetch;
+    store.fetch = vi.fn(async (request: Request) => {
+      const response = await fetch(request);
+      if (response.status !== 200 || response.headers.has("ETag")) return response;
+      const headers = new Headers(response.headers);
+      headers.set("ETag", 'W/"entry:1"');
+      return new Response(response.body, { headers, status: response.status });
+    });
+    const handler = createVinextResponseStoreHandler(store);
+
+    await (
+      await handler.fetch(new Request("https://example.com/a"), {} as never, context())
+    ).text();
+    const hit = await handler.fetch(
+      new Request("https://example.com/a", {
+        headers: { "Cache-Control": "max-age=0", "If-None-Match": "*" },
+      }),
+      {} as never,
+      context(),
+    );
+
+    expect(hit.headers.get("X-Vinext-Cache")).toBe("HIT");
+    expect(hit.status).toBe(200);
+    expect(hit.headers.get("ETag")).toBe(etag);
+    expect([...hit.headers.keys()].some((name) => name.includes("without-etag"))).toBe(false);
+    expect(await hit.text()).toBe("payload");
+  });
+
+  // Next.js gives a Pages page its ETag whatever its status.
+  it.each([401, 403])("stores a Pages page with status %i with its ETag", async (status) => {
+    dispatchWithIdentity(true, {
+      isDataRequest: false,
+      kind: "hybrid-pages",
+      resourceKind: "page",
+    });
+    stages.response.mockImplementation(
+      async () =>
+        new Response("denied", { headers: { "Cache-Control": "public, max-age=60" }, status }),
+    );
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+
+    await (
+      await handler.fetch(new Request("https://example.com/a"), {} as never, context())
+    ).text();
+    expect([...entries.values()][0]?.headers.get("ETag")).toBe(generateETag("denied"));
+
+    const hit = await handler.fetch(
+      new Request("https://example.com/a", {
+        headers: { "Cache-Control": "max-age=0", "If-None-Match": generateETag("denied") },
+      }),
+      {} as never,
+      context(),
+    );
+    expect(hit.headers.get("X-Vinext-Cache")).toBe("HIT");
+    expect(hit.status).toBe(304);
+  });
+
+  // With `generateEtags: false`, Next.js sends a page without an ETag, so it
+  // never answers a conditional request with a 304.
+  it("gives a page no ETag with generateEtags: false", async () => {
+    vi.stubEnv("__VINEXT_GENERATE_ETAGS", "false");
+    try {
+      dispatchWithIdentity();
+      stages.response.mockImplementation(
+        async () => new Response("page", { headers: { "Cache-Control": "public, max-age=60" } }),
+      );
+      const { entries, store } = createMemoryStore();
+      // The store gives an entry without an ETag a per-revision one.
+      const fetch = store.fetch;
+      store.fetch = vi.fn(async (request: Request) => {
+        const response = await fetch(request);
+        if (response.status !== 200) return response;
+        const headers = new Headers(response.headers);
+        headers.set("ETag", 'W/"entry:1"');
+        return new Response(response.body, { headers, status: response.status });
+      });
+      const handler = createVinextResponseStoreHandler(store);
+
+      await (
+        await handler.fetch(new Request("https://example.com/page"), {} as never, context())
+      ).text();
+      expect([...entries.values()][0]?.headers.has("ETag")).toBe(false);
+
+      const hit = await handler.fetch(
+        new Request("https://example.com/page", {
+          headers: { "Cache-Control": "max-age=0", "If-None-Match": "*" },
+        }),
+        {} as never,
+        context(),
+      );
+      expect(hit.status).toBe(200);
+      expect(hit.headers.get("X-Vinext-Cache")).toBe("HIT");
+      expect(hit.headers.has("ETag")).toBe(false);
+      expect(await hit.text()).toBe("page");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps a page's own ETag with generateEtags: false but never sends a 304", async () => {
+    vi.stubEnv("__VINEXT_GENERATE_ETAGS", "false");
+    try {
+      dispatchWithIdentity();
+      stages.response.mockImplementation(
+        async () =>
+          new Response("page", {
+            headers: { "Cache-Control": "public, max-age=60", ETag: '"own"' },
+          }),
+      );
+      const { store } = createMemoryStore();
+      const handler = createVinextResponseStoreHandler(store);
+
+      await (
+        await handler.fetch(new Request("https://example.com/page"), {} as never, context())
+      ).text();
+      const hit = await handler.fetch(
+        new Request("https://example.com/page", {
+          headers: { "Cache-Control": "max-age=0", "If-None-Match": '"own"' },
+        }),
+        {} as never,
+        context(),
+      );
+      expect(hit.status).toBe(200);
+      expect(hit.headers.get("X-Vinext-Cache")).toBe("HIT");
+      expect(hit.headers.get("ETag")).toBe('"own"');
+      expect(await hit.text()).toBe("page");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // Next.js's response cache buffers an App page it stores into the string it
+  // sends, so a MISS carries the page's ETag and answers a matching request
+  // with a 304 (server/response-cache/utils.ts, server/send-payload.ts).
+  it.each([
+    ["admitted", true],
+    ["filled", false],
+  ])("sends an App page MISS it stores %s with its ETag", async (_name, admitted) => {
+    dispatchWithIdentity();
+    stages.response.mockImplementation(async () => {
+      const response = new Response("page", {
+        headers: { "Cache-Control": "public, max-age=60" },
+      });
+      return admitted
+        ? (deferResponseStoreAdmission(response, async (completed) => completed) ?? response)
+        : response;
+    });
+    const { store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const etag = generateETag("page");
+
+    const missContext = context();
+    const miss = await handler.fetch(
+      new Request("https://example.com/a"),
+      {} as never,
+      missContext,
+    );
+    expect(miss.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(miss.headers.get("ETag")).toBe(etag);
+    expect(await miss.text()).toBe("page");
+    await Promise.all(missContext.waitUntil.mock.calls.map(([promise]) => promise));
+
+    // A conditional request that misses gets its 304 once the page is stored.
+    stages.response.mockClear();
+    const conditionalContext = context();
+    const conditionalMiss = await handler.fetch(
+      new Request("https://example.com/b", {
+        headers: { "Cache-Control": "max-age=0", "If-None-Match": etag },
+      }),
+      {} as never,
+      conditionalContext,
+    );
+    await Promise.all(conditionalContext.waitUntil.mock.calls.map(([promise]) => promise));
+    expect(stages.response).toHaveBeenCalledTimes(1);
+    expect(conditionalMiss.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(conditionalMiss.status).toBe(304);
+    expect(conditionalMiss.headers.get("ETag")).toBe(etag);
+  });
+
+  // Next.js sends the string it stored, so a MISS and the HIT after it carry
+  // the same ETag: admission strips this request's client trace metadata, and
+  // the MISS sends the admitted body.
+  it("sends an admitted App page MISS as the body it stores", async () => {
+    dispatchWithIdentity(false);
+    stages.response.mockImplementation(async () => {
+      const response = new Response("page<meta trace>", {
+        headers: { "Cache-Control": "public, max-age=60" },
+      });
+      return (
+        deferResponseStoreAdmission(response, async (completed) => {
+          await completed.arrayBuffer();
+          return new Response("page", { headers: { "Cache-Control": "public, max-age=60" } });
+        }) ?? response
+      );
+    });
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const ctx = context();
+
+    const miss = await handler.fetch(new Request("https://example.com/page"), {} as never, ctx);
+    expect(await miss.text()).toBe("page");
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+    expect(miss.headers.get("ETag")).toBe(generateETag("page"));
+    expect([...entries.values()][0]?.headers.get("ETag")).toBe(generateETag("page"));
+  });
+
+  it("answers a conditional App page MISS with a 304 after admission", async () => {
+    dispatchWithIdentity(false);
+    stages.response.mockImplementation(async () => {
+      const response = new Response("page", {
+        headers: { "Cache-Control": "public, max-age=60" },
+      });
+      return deferResponseStoreAdmission(response, async (completed) => completed) ?? response;
+    });
+    const { entries, store } = createMemoryStore();
+    const handler = createVinextResponseStoreHandler(store);
+    const ctx = context();
+
+    const response = await handler.fetch(
+      new Request("https://example.com/page", {
+        headers: { "Cache-Control": "max-age=0", "If-None-Match": generateETag("page") },
+      }),
+      {} as never,
+      ctx,
+    );
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+
+    expect(response.status).toBe(304);
+    expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(response.headers.get("ETag")).toBe(generateETag("page"));
+    // It carries the stored page's policy, not the pending one.
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=60");
+    expect([...entries.values()][0]?.headers.get("ETag")).toBe(generateETag("page"));
+  });
+
+  it("sends an App page MISS admission rejects without an ETag", async () => {
+    dispatchWithIdentity();
+    stages.response.mockImplementation(async () => {
+      const response = new Response("page", {
+        headers: { "Cache-Control": "public, max-age=60" },
+      });
+      return (
+        deferResponseStoreAdmission(response, async (completed) => {
+          // Completion can discover a late dynamic API and reject admission.
+          await completed.arrayBuffer();
+          return new Response(null, { headers: { "Cache-Control": "no-store" } });
+        }) ?? response
+      );
+    });
+    const { store } = createMemoryStore();
+    const ctx = context();
+
+    const response = await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/page", {
+        headers: { "Cache-Control": "max-age=0", "If-None-Match": generateETag("page") },
+      }),
+      {} as never,
+      ctx,
+    );
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe("page");
+    expect(store.put).not.toHaveBeenCalled();
+  });
+
+  // Next.js answers a prerender whose render reported an error with a 500 it
+  // never stores (build/templates/app-page-runtime.ts, `'error' in
+  // cacheEntry`). Admission answers it so and tells the adapter, which sends
+  // that 500 rather than the streamed page.
+  it.each([
+    ["document", {}, "<html>error.tsx</html>"],
+    ["RSC payload", { isRscRequest: true }, ""],
+  ])(
+    "sends the 500 admission answers an App page %s whose render reported an error with",
+    async (_name, overrides, body) => {
+      dispatchWithIdentity(false, overrides);
+      stages.response.mockImplementation(async () => {
+        const response = new Response("<html>error.tsx</html>", {
+          headers: { "Cache-Control": "public, max-age=60" },
+        });
+        return (
+          deferResponseStoreAdmission(response, async (completed) => {
+            await completed.arrayBuffer();
+            captureResponseStoreFailedRender();
+            return new Response(body || null, {
+              headers: {
+                "Cache-Control": "private, no-cache, no-store, max-age=0, must-revalidate",
+              },
+              status: 500,
+            });
+          }) ?? response
+        );
+      });
+      const { store } = createMemoryStore();
+      const ctx = context();
+
+      const response = await createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/page"),
+        {} as never,
+        ctx,
+      );
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+
+      expect(response.status).toBe(500);
+      expect(response.headers.has("X-Vinext-Cache")).toBe(false);
+      expect(response.headers.has("ETag")).toBe(false);
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(await response.text()).toBe(body);
+      expect(store.put).not.toHaveBeenCalled();
+    },
+  );
+
+  // Next.js stores an RSC MISS before it sends it, as the stored payload with
+  // the entry's policy and no ETag.
+  it("sends an admitted App page RSC MISS with its admitted policy", async () => {
+    dispatchWithIdentity(false, { isRscRequest: true });
+    stages.response.mockImplementation(async () => {
+      const response = new Response("rsc", { headers: { "Cache-Control": "public, max-age=60" } });
+      return deferResponseStoreAdmission(response, async (completed) => completed) ?? response;
+    });
+    const { store } = createMemoryStore();
+    const ctx = context();
+
+    const response = await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/page"),
+      {} as never,
+      ctx,
+    );
+    expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=60");
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe("rsc");
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+  });
+
+  // Next.js buffers only a page it generates statically, and streams a dynamic
+  // one. A render without a shared policy streams ahead of its admission.
+  it("streams an App page MISS without a shared policy ahead of admission", async () => {
+    dispatchWithIdentity(false);
+    let releaseAdmission!: () => void;
+    const admissionGate = new Promise<void>((resolve) => {
+      releaseAdmission = resolve;
+    });
+    stages.response.mockImplementation(async () => {
+      const response = new Response("page");
+      return (
+        deferResponseStoreAdmission(response, async (completed) => {
+          await admissionGate;
+          return completed;
+        }) ?? response
+      );
+    });
+    const { store } = createMemoryStore();
+    const ctx = context();
+
+    const response = await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/page"),
+      {} as never,
+      ctx,
+    );
+    expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe("page");
+    releaseAdmission();
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+  });
+
+  // Next.js buffers a MISS only for a route its prerender manifest lists
+  // (`isSSG`). Once the build's classification is known, it decides whether
+  // the MISS waits for admission, over the policy the render declared.
+  it.each([
+    { cacheControl: "s-maxage=60, stale-while-revalidate", isStatic: false, waits: false },
+    { cacheControl: "no-store, must-revalidate", isStatic: true, waits: true },
+  ])(
+    "lets the build's classification decide whether a MISS waits for admission (static: $isStatic)",
+    async ({ cacheControl, isStatic, waits }) => {
+      dispatchWithIdentity(false);
+      let releaseAdmission!: () => void;
+      const admissionGate = new Promise<void>((resolve) => {
+        releaseAdmission = resolve;
+      });
+      stages.response.mockImplementation(async () => {
+        captureResponseStoreStaticGeneration(isStatic);
+        const response = new Response("page", { headers: { "Cache-Control": cacheControl } });
+        return (
+          deferResponseStoreAdmission(response, async (completed) => {
+            await admissionGate;
+            return completed;
+          }) ?? response
+        );
+      });
+      const { store } = createMemoryStore();
+      const ctx = context();
+
+      const pending = createVinextResponseStoreHandler(store).fetch(
+        new Request("https://example.com/page"),
+        {} as never,
+        ctx,
+      );
+      const timeout = Symbol("timeout");
+      const settled = await Promise.race([
+        pending,
+        new Promise<typeof timeout>((resolve) => setTimeout(() => resolve(timeout), 50)),
+      ]);
+      expect(settled === timeout).toBe(waits);
+      releaseAdmission();
+      const response = await pending;
+      expect(response.headers.get("X-Vinext-Cache")).toBe("MISS");
+      expect(await response.text()).toBe("page");
+      await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
+    },
+  );
+
+  it("sends an App page's RSC payload MISS without an ETag", async () => {
+    dispatchWithIdentity(false, { isRscRequest: true });
+    stages.response.mockImplementation(async () => {
+      const response = new Response("rsc", {
+        headers: { "Cache-Control": "public, max-age=60" },
+      });
+      return deferResponseStoreAdmission(response, async (completed) => completed) ?? response;
+    });
+    const { store } = createMemoryStore();
+    const ctx = context();
+
+    const response = await createVinextResponseStoreHandler(store).fetch(
+      new Request("https://example.com/page"),
+      {} as never,
+      ctx,
+    );
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe("rsc");
+    await Promise.all(ctx.waitUntil.mock.calls.map(([promise]) => promise));
   });
 });

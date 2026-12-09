@@ -17,6 +17,11 @@ import {
   appIsrRscKey,
   appIsrRouteKey,
   isrGet,
+  isrGetFallbackShell,
+  isrGetFallbackShellSegment,
+  isrGetReadsFallbackShells,
+  isrReadRouteTreeSkeleton,
+  isrPageReadsFindOwnShells,
   isrSet,
   buildPagesCacheValue,
   buildAppPageCacheValue,
@@ -25,9 +30,15 @@ import {
   coalesceOnDemandRevalidation,
   coalesceOnDemandResponse,
 } from "../packages/vinext/src/server/isr-cache.js";
+import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+  type CdnCacheAdapter,
+} from "../packages/vinext/src/shims/cdn-cache.js";
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { fnv1a64 } from "../packages/vinext/src/utils/hash.js";
 import { buildPageCacheTags } from "../packages/vinext/src/server/implicit-tags.js";
+import { markAppPprDynamicFallbackShellHtml } from "../packages/vinext/src/server/app-ppr-fallback-shell.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import {
   createRequestContext,
@@ -202,8 +213,9 @@ describe("App Router ISR cache key primitives", () => {
   it("builds separate html, rsc, and route keys from the normalized pathname", () => {
     delete process.env.__VINEXT_BUILD_ID;
 
-    expect(appIsrHtmlKey("/about/")).toBe("app:v2:/about:html");
-    expect(appIsrRscKey("/about/")).toBe("app:v2:/about:rsc");
+    expect(appIsrHtmlKey("/about/")).toBe("app:v3:/about:html");
+    expect(appIsrRscKey("/about/")).toBe("app:v3:/about:rsc");
+    // Route-handler entries didn't change with the page v3 format, so their keys stay v2.
     expect(appIsrRouteKey("/api/feed")).toBe("app:v2:/api/feed:route");
     expect(appIsrRouteKey("/api/feed/")).toBe("app:v2:/api/feed:route:trailing-slash");
   });
@@ -211,12 +223,12 @@ describe("App Router ISR cache key primitives", () => {
   it("includes the build id when present", () => {
     process.env.__VINEXT_BUILD_ID = "build-42";
 
-    expect(appIsrHtmlKey("/dashboard")).toBe("app:v2:build-42:/dashboard:html");
+    expect(appIsrHtmlKey("/dashboard")).toBe("app:v3:build-42:/dashboard:html");
   });
 
   it("supports explicit build ids when deriving suffixed app keys", () => {
     expect(appIsrCacheKey("/dashboard", "html", "build-42")).toBe(
-      "app:v2:build-42:/dashboard:html",
+      "app:v3:build-42:/dashboard:html",
     );
   });
 
@@ -265,12 +277,35 @@ describe("App Router ISR cache key primitives", () => {
     await expect(isrGet(appIsrRouteKey("/api/feed/"))).resolves.toBeNull();
   });
 
+  // v3 stores a page's own PPR shell under the page keys. A v2 reader would
+  // serve that shell as the finished page, so a rollback with a stable build
+  // id must not reach v3 page entries, nor v3 code reach v2 ones. Route-handler
+  // entries didn't change, so they stay v2 and reachable across the deploy.
+  it("keeps v2 App page entries unreachable and v2 route entries reachable when the build id stays stable", async () => {
+    process.env.__VINEXT_BUILD_ID = "stable-build";
+    setCacheHandler(new MemoryCacheHandler());
+    const v2Value = buildAppPageCacheValue("<html>v2</html>");
+    for (const v2Key of [
+      "app:v2:stable-build:/dashboard:html",
+      "app:v2:stable-build:/dashboard:rsc",
+      "app:v2:stable-build:/api/feed:route",
+    ]) {
+      await isrSet(v2Key, v2Value, { cacheControl: { revalidate: 3600 } });
+    }
+
+    expect(appIsrHtmlKey("/dashboard")).toBe("app:v3:stable-build:/dashboard:html");
+    await expect(isrGet(appIsrHtmlKey("/dashboard"))).resolves.toBeNull();
+    await expect(isrGet(appIsrRscKey("/dashboard"))).resolves.toBeNull();
+    expect(appIsrRouteKey("/api/feed")).toBe("app:v2:stable-build:/api/feed:route");
+    await expect(isrGet(appIsrRouteKey("/api/feed"))).resolves.not.toBeNull();
+  });
+
   it("hashes long pathname keys while preserving the cache entry suffix", () => {
     delete process.env.__VINEXT_BUILD_ID;
 
     const key = appIsrRscKey("/" + "a".repeat(250));
 
-    expect(key).toMatch(/^app:v2:__hash:[0-9a-f]{64}:rsc$/);
+    expect(key).toMatch(/^app:v3:__hash:[0-9a-f]{64}:rsc$/);
   });
 
   it("keys mounted-slot RSC variants by normalized mounted-slot header", () => {
@@ -280,7 +315,7 @@ describe("App Router ISR cache key primitives", () => {
     const second = appIsrRscKey("/feed", "slot:sidebar:/ slot:modal:/");
 
     expect(first).toBe(second);
-    expect(first).toMatch(/^app:v2:\/feed:rsc:slots:[0-9a-f]{64}$/);
+    expect(first).toMatch(/^app:v3:\/feed:rsc:slots:[0-9a-f]{64}$/);
   });
 
   it("bounds RSC cache-key cardinality against attacker-supplied mounted-slot values", () => {
@@ -297,7 +332,7 @@ describe("App Router ISR cache key primitives", () => {
     }
     // All 1000 distinct attacker values collapse to the same "no slots" key.
     expect(keys.size).toBe(1);
-    expect(keys.values().next().value).toBe("app:v2:/feed:rsc");
+    expect(keys.values().next().value).toBe("app:v3:/feed:rsc");
   });
 
   it("caps cache-key cardinality when an attacker pads the mounted-slots header", () => {
@@ -313,7 +348,7 @@ describe("App Router ISR cache key primitives", () => {
       keys.add(appIsrRscKey("/feed", tokens));
     }
     expect(keys.size).toBe(1);
-    expect(keys.values().next().value).toBe("app:v2:/feed:rsc");
+    expect(keys.values().next().value).toBe("app:v3:/feed:rsc");
   });
 
   it("keys intercepted RSC variants by source context", () => {
@@ -325,7 +360,7 @@ describe("App Router ISR cache key primitives", () => {
 
     expect(fromFeed).not.toBe(fromGallery);
     expect(fromFeed).not.toBe(direct);
-    expect(fromFeed).toMatch(/^app:v2:\/photos\/42:rsc:source:[0-9a-f]{64}:slots:[0-9a-f]{64}$/);
+    expect(fromFeed).toMatch(/^app:v3:\/photos\/42:rsc:source:[0-9a-f]{64}:slots:[0-9a-f]{64}$/);
   });
 
   it("keys supplemental RSC variants by their verified interception id", () => {
@@ -347,7 +382,7 @@ describe("App Router ISR cache key primitives", () => {
     );
 
     expect(modal).not.toBe(drawer);
-    expect(modal).toMatch(/^app:v2:\/photos\/42:rsc:source:[0-9a-f]{64}:selector:[0-9a-f]{64}$/);
+    expect(modal).toMatch(/^app:v3:\/photos\/42:rsc:source:[0-9a-f]{64}:selector:[0-9a-f]{64}$/);
   });
 
   // The source is matched on its raw segments, so `/%66eed` does not reach a
@@ -375,11 +410,11 @@ describe("App Router ISR cache key primitives", () => {
     delete process.env.__VINEXT_BUILD_ID;
 
     expect(appIsrRscKey("/feed", null, APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL)).toBe(
-      "app:v2:/feed:rsc:prefetch-loading-shell",
+      "app:v3:/feed:rsc:prefetch-loading-shell",
     );
     expect(
       appIsrRscKey("/feed", "slot:modal:/", APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL),
-    ).toMatch(/^app:v2:\/feed:rsc:slots:[0-9a-f]{64}:prefetch-loading-shell$/);
+    ).toMatch(/^app:v3:\/feed:rsc:slots:[0-9a-f]{64}:prefetch-loading-shell$/);
   });
 });
 
@@ -542,6 +577,34 @@ describe("MemoryCacheHandler tag invalidation durability", () => {
     vi.useRealTimers();
   });
 
+  // A path's own shell shares its page's key. Its producer reads the key, then
+  // writes; a page another request stores in between must survive the write.
+  it("never lets a path's own shell replace a page stored after the shell's read", async () => {
+    const handler = new MemoryCacheHandler();
+    const key = appIsrHtmlKey("/posts/one");
+    const shell = (html: string) =>
+      buildAppPageCacheValue(markAppPprDynamicFallbackShellHtml(html));
+    const shellWrite = { appPageShellPart: "document", revalidate: false, tags: [] };
+
+    expect(await handler.get(key, { appPageShellPart: "document" })).toBeNull();
+    await handler.set(key, buildAppPageCacheValue("<p>page</p>"), { revalidate: false, tags: [] });
+    await handler.set(key, shell("<p>shell</p>"), shellWrite);
+    expect((await handler.get(key))?.value).toMatchObject({ html: "<p>page</p>" });
+
+    // A shell still replaces a shell, and anything replaces a shell.
+    const other = appIsrHtmlKey("/posts/two");
+    await handler.set(other, shell("<p>old shell</p>"), shellWrite);
+    await handler.set(other, shell("<p>new shell</p>"), shellWrite);
+    expect((await handler.get(other))?.value).toMatchObject({
+      html: markAppPprDynamicFallbackShellHtml("<p>new shell</p>"),
+    });
+    await handler.set(other, buildAppPageCacheValue("<p>page</p>"), {
+      revalidate: false,
+      tags: [],
+    });
+    expect((await handler.get(other))?.value).toMatchObject({ html: "<p>page</p>" });
+  });
+
   // Next.js keeps every tag invalidation in an unbounded map, so an entry
   // stored before an invalidation is never served again, however many other
   // tags are revalidated later.
@@ -632,6 +695,40 @@ describe("coalesceOnDemandResponse", () => {
     expect(canceled).toBe(true);
     expect(response?.body).toBeNull();
     expect(response?.headers.get("x-test")).toBe("1");
+  });
+
+  it("preserves a HEAD response when cancelling the unused body rejects", async () => {
+    const bodyError = new Error("render stream failed");
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(bodyError);
+      },
+    });
+    const [readBody, unusedBody] = body.tee();
+    await expect(new Response(readBody).text()).rejects.toBe(bodyError);
+
+    const response = await coalesceOnDemandResponse(
+      "coalesce-head-errored-body",
+      "HEAD",
+      async () => new Response(unusedBody, { status: 202, headers: { etag: '"test"' } }),
+    );
+
+    expect(response?.status).toBe(202);
+    expect(response?.headers.get("etag")).toBe('"test"');
+    expect(response?.body).toBeNull();
+  });
+
+  it("still reports errors reading a GET response body", async () => {
+    const bodyError = new Error("render stream failed");
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(bodyError);
+      },
+    });
+
+    await expect(
+      coalesceOnDemandResponse("coalesce-get-errored-body", "GET", async () => new Response(body)),
+    ).rejects.toBe(bodyError);
   });
 
   it.each([204, 205, 304])("copies a bodyless %s response", async (status) => {
@@ -1180,5 +1277,196 @@ describe("Pages cache pathname identity", () => {
       variants.map((variant) => pagesIsrCacheKey(pathname, "build-a", variant)),
     );
     expect(new Set(keys).size).toBe(keys.length);
+  });
+});
+
+// A shell is read from the data cache first, then from the adapter that
+// packages the build's shells, so one of its segments stored apart is asked of
+// them in the same order.
+describe("isrGetFallbackShellSegment", () => {
+  afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
+
+  function packagedAdapter(bytes: ArrayBuffer | null) {
+    const getSegment = vi.fn(async () => bytes);
+    setCdnCacheAdapter({
+      async get() {
+        return null;
+      },
+      getSegment,
+    } as unknown as CdnCacheAdapter);
+    return getSegment;
+  }
+
+  it("reads the data cache's segment without asking the packaged adapter", async () => {
+    const handler = Object.assign(new MemoryCacheHandler(), {
+      getSegment: vi.fn(async () => new TextEncoder().encode("data").buffer),
+    });
+    setCacheHandler(handler);
+    const packaged = packagedAdapter(new TextEncoder().encode("packaged").buffer);
+
+    const bytes = await isrGetFallbackShellSegment("shell-key", "/_index");
+
+    expect(new TextDecoder().decode(bytes!)).toBe("data");
+    expect(handler.getSegment).toHaveBeenCalledWith("shell-key", "/_index");
+    expect(packaged).not.toHaveBeenCalled();
+  });
+
+  it("asks the packaged adapter when the data cache has no such segment", async () => {
+    const handler = Object.assign(new MemoryCacheHandler(), {
+      getSegment: vi.fn(async () => null),
+    });
+    setCacheHandler(handler);
+    const packaged = packagedAdapter(new TextEncoder().encode("packaged").buffer);
+
+    const bytes = await isrGetFallbackShellSegment("shell-key", "/_index");
+
+    expect(new TextDecoder().decode(bytes!)).toBe("packaged");
+    expect(packaged).toHaveBeenCalledWith("shell-key", "/_index");
+  });
+});
+
+// `/_tree` sends the skeleton stored with the page's entry: from its segment
+// map, or read on its own from a store that keeps segments apart.
+describe("isrReadRouteTreeSkeleton", () => {
+  afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
+
+  function entryHandler(value: Record<string, unknown>) {
+    return Object.assign(new MemoryCacheHandler(), {
+      get: vi.fn(async () => ({
+        lastModified: Date.now(),
+        value: { kind: "APP_PAGE", html: "", rscData: new ArrayBuffer(0), ...value },
+      })),
+      getSegment: vi.fn(async (_key: string, segmentKey: string) =>
+        segmentKey === "/_tree" ? new TextEncoder().encode("apart").buffer : null,
+      ),
+    });
+  }
+
+  it("reads the skeleton from the entry's segment map", async () => {
+    const handler = entryHandler({
+      segmentData: { "/_tree": new TextEncoder().encode("map").buffer },
+    });
+    setCacheHandler(handler);
+
+    const skeleton = await isrReadRouteTreeSkeleton("page-key", false);
+
+    expect(new TextDecoder().decode(skeleton!)).toBe("map");
+    expect(handler.getSegment).not.toHaveBeenCalled();
+  });
+
+  it("reads the skeleton of an entry stored apart on its own", async () => {
+    const handler = entryHandler({ segmentDataStoredApart: true });
+    setCacheHandler(handler);
+
+    const skeleton = await isrReadRouteTreeSkeleton("page-key", false);
+
+    expect(new TextDecoder().decode(skeleton!)).toBe("apart");
+    expect(handler.getSegment).toHaveBeenCalledWith("page-key", "/_tree");
+  });
+
+  it("has no skeleton for an entry without segments", async () => {
+    setCacheHandler(entryHandler({}));
+    await expect(isrReadRouteTreeSkeleton("page-key", false)).resolves.toBeNull();
+  });
+});
+
+describe("isrGetFallbackShell", () => {
+  afterEach(() => setCdnCacheAdapter(new DefaultCdnCacheAdapter()));
+
+  it.each([
+    { age: 30, state: { isStale: true } },
+    { age: 90, state: { isStale: true } },
+    { age: 150, state: { isStale: true, isExpired: true } },
+  ])("serves a packaged shell stale until it expires ($age s old)", async ({ age, state }) => {
+    setCacheHandler(new MemoryCacheHandler());
+    setCdnCacheAdapter({
+      async get() {
+        return {
+          lastModified: Date.now() - age * 1000,
+          cacheControl: { revalidate: 60, expire: 120 },
+          value: buildAppPageCacheValue("<html>shell</html>"),
+        };
+      },
+    } as unknown as CdnCacheAdapter);
+
+    const entry = await isrGetFallbackShell(appIsrFallbackShellKey("/posts/[slug]", "html"));
+
+    expect(entry).toMatchObject(state);
+    expect(entry?.isExpired).toBe(state.isExpired);
+  });
+
+  it("reads a missing shell once through the default adapter a data adapter registers", async () => {
+    const handler = new MemoryCacheHandler();
+    const get = vi.spyOn(handler, "get");
+    setCacheHandler(handler);
+    // As `cache: { data: kvDataAdapter() }` registers it, for its build identity.
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter("build-42"));
+
+    // Its page read reads the data cache, where shells are stored.
+    expect(isrGetReadsFallbackShells()).toBe(true);
+    await expect(isrGetFallbackShell(appIsrHtmlKey("/posts/hello"))).resolves.toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it("knows the default adapter another copy of its module registered", async () => {
+    vi.resetModules();
+    const copy = await import("../packages/vinext/src/shims/cdn-cache.js");
+    expect(copy.DefaultCdnCacheAdapter).not.toBe(DefaultCdnCacheAdapter);
+    // As a duplicated stage module registers it first.
+    setCdnCacheAdapter(new copy.DefaultCdnCacheAdapter("build-42"));
+
+    expect(isrGetReadsFallbackShells()).toBe(true);
+  });
+
+  it("reads a subclass of the default adapter for a shell the data cache doesn't have", async () => {
+    setCacheHandler(new MemoryCacheHandler());
+    const edgeGet = vi.fn(async () => null);
+    // A subclass that stores pages at an edge.
+    class EdgeCdnCacheAdapter extends DefaultCdnCacheAdapter {
+      override get = edgeGet;
+    }
+    setCdnCacheAdapter(new EdgeCdnCacheAdapter());
+
+    expect(isrGetReadsFallbackShells()).toBe(false);
+    await expect(isrGetFallbackShell(appIsrHtmlKey("/posts/hello"))).resolves.toBeNull();
+    expect(edgeGet).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads an edge adapter for a shell the data cache doesn't have", async () => {
+    setCacheHandler(new MemoryCacheHandler());
+    const edgeGet = vi.fn(async () => null);
+    setCdnCacheAdapter({ get: edgeGet } as unknown as CdnCacheAdapter);
+
+    expect(isrGetReadsFallbackShells()).toBe(false);
+    await expect(isrGetFallbackShell(appIsrHtmlKey("/posts/hello"))).resolves.toBeNull();
+    expect(edgeGet).toHaveBeenCalledTimes(1);
+  });
+
+  it("names the page part a path's own shell is read and stored under", async () => {
+    const handler = new MemoryCacheHandler();
+    const get = vi.spyOn(handler, "get");
+    setCacheHandler(handler);
+
+    await isrGetFallbackShell(appIsrHtmlKey("/posts/hello"), "document");
+    await isrGetFallbackShell(appIsrFallbackShellKey("/posts/[slug]", "html"));
+
+    expect(get.mock.calls[0]?.[1]).toEqual({ appPageShellPart: "document" });
+    expect(get.mock.calls[1]?.[1]).toBeUndefined();
+  });
+
+  it("knows which page reads find a path's own shell", () => {
+    // The default adapter's page read reads the data cache.
+    expect(isrPageReadsFindOwnShells()).toBe(true);
+    setCdnCacheAdapter(new DefaultCdnCacheAdapter("build-42"));
+    expect(isrPageReadsFindOwnShells()).toBe(true);
+
+    // An edge's page read finds the shell only when it hands it to the render.
+    setCdnCacheAdapter({ get: vi.fn(async () => null) } as unknown as CdnCacheAdapter);
+    expect(isrPageReadsFindOwnShells()).toBe(false);
+    setCdnCacheAdapter({
+      get: vi.fn(async () => null),
+      pageReadsOwnShells: true,
+    } as unknown as CdnCacheAdapter);
+    expect(isrPageReadsFindOwnShells()).toBe(true);
   });
 });

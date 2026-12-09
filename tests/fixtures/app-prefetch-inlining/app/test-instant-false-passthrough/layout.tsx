@@ -1,0 +1,25 @@
+// This layout has prefetching disabled because it performs uncached dynamic
+// I/O (connection()). Static parents above it inline through it into the
+// static child below: its slot in the bundle is null but the chain isn't
+// broken.
+import { Suspense, type ReactNode } from "react";
+import { connection } from "next/server";
+
+export const instant = false;
+export const prefetch = "force-disabled";
+
+async function DynamicContent() {
+  await connection();
+  return <p id="layout-instant-false-passthrough">Dynamic layout</p>;
+}
+
+export default function InstantFalsePassthroughLayout({ children }: { children: ReactNode }) {
+  return (
+    <div>
+      <Suspense fallback={<p>Loading...</p>}>
+        <DynamicContent />
+      </Suspense>
+      {children}
+    </div>
+  );
+}

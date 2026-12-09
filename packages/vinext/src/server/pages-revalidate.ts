@@ -123,7 +123,13 @@ export async function performOnDemandRevalidate(
   // artifact that the authenticated HEAD request just produced.
   const regeneratedTag = res.headers.get(VINEXT_REVALIDATED_CACHE_TAG_HEADER);
   if (regeneratedTag) {
-    await getCdnCacheAdapter().revalidateTag(decodeURIComponent(regeneratedTag));
+    const tag = decodeURIComponent(regeneratedTag);
+    const adapter = getCdnCacheAdapter();
+    // An adapter that stores page responses beside the data cache (Workers
+    // Response Store) drops only those, keeping the fresh data entry.
+    await (adapter.revalidateRegeneratedPage
+      ? adapter.revalidateRegeneratedPage(tag)
+      : adapter.revalidateTag(tag));
   }
 }
 

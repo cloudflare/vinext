@@ -11,14 +11,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, expectTypeOf } from "vite-plus/test";
+import { describe, it, expect, expectTypeOf, vi } from "vite-plus/test";
 import {
   findVinextCacheConfigInPlugins,
   generateCdnCacheAdapterModule,
   loadVinextCacheConfigFromViteConfig,
   generateCacheAdaptersModule,
+  canLoadCacheHandlerNatively,
   isConfiguredCdnResponsePolicyHeader,
   hasBuildIdentityResponseHeader,
+  hasCacheAdapterPrerenderOutput,
+  cacheAdapterPrerenderOutputHoldsPages,
   hasUncachedRequestRouting,
   hasVerbatimResponseVary,
   supportsCanonicalRscWarmup,
@@ -39,6 +42,8 @@ import { createValidFileMatcher } from "../packages/vinext/src/routing/file-matc
 import { kvDataAdapter } from "../packages/cloudflare/src/cache/kv-data-adapter.js";
 import { cdnAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.js";
 import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
+import { staticAssetsAdapter } from "../packages/cloudflare/src/cache/static-assets-adapter.js";
+import { localPrerenderHoldsPages } from "../packages/cloudflare/src/deploy.js";
 import {
   responseStoreAdapter,
   type ResponseStoreAdapterOptions,
@@ -182,6 +187,178 @@ describe("generateCacheAdaptersModule", () => {
     expect(code).not.toContain('", error);');
   });
 
+  it("waits for a Workers env before registering an env-requiring data adapter", async () => {
+    // Node runs (`vinext build` prerender, `vinext start`) call the registrar
+    // without env. An adapter that needs a Workers binding cannot exist there,
+    // so it must be skipped silently, and still register once env arrives.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-cache-adapters-"));
+    try {
+      const stub = path.join(dir, "stub.mjs");
+      fs.writeFileSync(
+        stub,
+        [
+          "export const log = { data: [], cdn: 0 };",
+          "export default function factory() {}",
+          "export function instantiateCacheAdapter(_factory, { env }, slot) {",
+          "  if (slot === 'data' && env == null) throw new Error('missing binding');",
+          "  return env;",
+          "}",
+          "export function registerDataCacheHandler(create) { log.data.push(create()); }",
+          "export function registerCdnCacheAdapter(create) { create(); log.cdn++; }",
+        ].join("\n"),
+      );
+      const code = generateCacheAdaptersModule({
+        data: { adapter: stub, requiresEnv: true },
+        cdn: { adapter: stub },
+      }).replace(/"vinext\/shims\/[^"]+"/g, JSON.stringify(stub));
+      const registrar = path.join(dir, "registrar.mjs");
+      fs.writeFileSync(registrar, code);
+      const { registerConfiguredCacheAdapters: register } = await import(registrar);
+      const { log } = await import(stub);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        register();
+        register(undefined);
+        expect(log).toEqual({ data: [], cdn: 1 });
+
+        const env = { VINEXT_KV_CACHE: {} };
+        register(env);
+        register(env);
+        expect(log).toEqual({ data: [env], cdn: 1 });
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("registers next.config's cacheHandler in each export shape Next.js accepts", async () => {
+    // Next.js loads `cacheHandler` with interopDefault and constructs it with
+    // the incremental cache's options (server/lib/incremental-cache/index.ts).
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-next-cache-handler-"));
+    try {
+      const stub = path.join(dir, "stub.mjs");
+      fs.writeFileSync(
+        stub,
+        [
+          "export const log = [];",
+          "export function registerDataCacheHandler(create) { log.push(create()); }",
+        ].join("\n"),
+      );
+      const handlerClass = (label: string) =>
+        `class Handler { constructor(options) { this.label = ${JSON.stringify(label)}; this.options = options; } async get() { return null; } async set() {} }`;
+      const handlers = {
+        "esm.mjs": `export default ${handlerClass("esm default export")};`,
+        "cjs.cjs": `module.exports = ${handlerClass("cjs module exports")};`,
+        "cjs-default.cjs": `Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = ${handlerClass("cjs default export")};`,
+      };
+      const { log } = await import(stub);
+      for (const [file, source] of Object.entries(handlers)) {
+        const handlerPath = path.join(dir, file);
+        fs.writeFileSync(handlerPath, source);
+        const code = generateCacheAdaptersModule(undefined, {
+          path: handlerPath,
+          maxMemoryCacheSize: 1024,
+        }).replace(/"vinext\/shims\/[^"]+"/g, JSON.stringify(stub));
+        const registrar = path.join(dir, `registrar-${file}.mjs`);
+        fs.writeFileSync(registrar, code);
+        const { registerConfiguredCacheAdapters } = await import(registrar);
+        registerConfiguredCacheAdapters();
+      }
+      expect(log.map((handler: { label: string }) => handler.label)).toEqual([
+        "esm default export",
+        "cjs module exports",
+        "cjs default export",
+      ]);
+      expect(log[0].options).toMatchObject({ maxMemoryCacheSize: 1024, revalidatedTags: [] });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads a CommonJS cacheHandler with Node's require inside Vite's module runner", async () => {
+    // Next.js imports `cacheHandler` natively (next-server.ts
+    // `dynamicImportEsmDefault`). Vite's module runner, which evaluates the
+    // dev server's modules, has no `module` for a CommonJS file.
+    const { runnerImport } = await import("vite");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-native-cache-handler-"));
+    const globalKey = "__vinextNativeCacheHandlerLog";
+    try {
+      const stub = path.join(dir, "stub.mjs");
+      fs.writeFileSync(
+        stub,
+        `export function registerDataCacheHandler(create) { (globalThis[${JSON.stringify(globalKey)}] ??= []).push(create()); }`,
+      );
+      const handlerPath = path.join(dir, "cache-handler.js");
+      fs.writeFileSync(
+        handlerPath,
+        `module.exports = class Handler { constructor() { this.label = "cjs"; } async get() { return null; } async set() {} };`,
+      );
+      const writeRegistrar = (name: string, loadNatively: boolean) => {
+        const registrar = path.join(dir, name);
+        fs.writeFileSync(
+          registrar,
+          generateCacheAdaptersModule(undefined, { path: handlerPath, loadNatively }).replace(
+            /"vinext\/shims\/[^"]+"/g,
+            JSON.stringify(stub),
+          ),
+        );
+        return registrar;
+      };
+      const inlineConfig = { configFile: false as const, root: dir, logLevel: "silent" as const };
+
+      const native = await runnerImport<{ registerConfiguredCacheAdapters(): void }>(
+        writeRegistrar("registrar-native.mjs", true),
+        inlineConfig,
+      );
+      native.module.registerConfiguredCacheAdapters();
+      expect(
+        (Reflect.get(globalThis, globalKey) as Array<{ label: string }>).map((h) => h.label),
+      ).toEqual(["cjs"]);
+
+      // The bundled form (`import * as`) is what a build uses; the runner
+      // can't evaluate the CommonJS file that way.
+      await expect(
+        runnerImport(writeRegistrar("registrar-bundled.mjs", false), inlineConfig),
+      ).rejects.toThrow();
+    } finally {
+      Reflect.deleteProperty(globalThis, globalKey);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads only JavaScript cacheHandler files natively", () => {
+    expect(canLoadCacheHandlerNatively("/app/cache-handler.js")).toBe(true);
+    expect(canLoadCacheHandlerNatively("/app/cache-handler.cjs")).toBe(true);
+    expect(canLoadCacheHandlerNatively("/app/cache-handler.mjs")).toBe(true);
+    expect(canLoadCacheHandlerNatively("/app/cache-handler.ts")).toBe(false);
+  });
+
+  it("lets a cache.data adapter take the slot over next.config's cacheHandler", () => {
+    const code = generateCacheAdaptersModule(
+      { data: { adapter: "my-data-adapter" } },
+      { path: "/app/cache-handler.js" },
+    );
+    expect(code).toContain(`import __vinextDataAdapterFactory from "my-data-adapter";`);
+    expect(code).not.toContain("/app/cache-handler.js");
+  });
+
+  it("keeps the cdn adapter beside next.config's cacheHandler", () => {
+    const code = generateCacheAdaptersModule(
+      { cdn: { adapter: "my-cdn-adapter" } },
+      { path: "/app/cache-handler.js" },
+    );
+    expect(code).toContain(
+      `import * as __vinextNextCacheHandlerModule from "/app/cache-handler.js";`,
+    );
+    expect(code).toContain(`import __vinextCdnAdapterFactory from "my-cdn-adapter";`);
+    expect(code).toContain(
+      "export function registerConfiguredCacheAdapters(env) {\n  __vinextRegisterNextConfigCacheHandler();",
+    );
+  });
+
   it("escapes adapter specifiers so absolute paths are safe", () => {
     // require.resolve() yields an absolute path which may contain characters
     // that must not break the generated import statement.
@@ -266,6 +443,8 @@ describe("kvDataAdapter builder", () => {
       buildIdentity: "response-header",
       warmup: "data-cache",
     });
+    // The KV namespace only exists on the Workers runtime (#3132).
+    expect(descriptor.requiresEnv).toBe(true);
     expect(hasBuildIdentityResponseHeader({ data: descriptor })).toBe(true);
     expect(cacheWarmupStatusSource({ data: descriptor })).toBe("data-cache");
     expect(
@@ -519,6 +698,48 @@ describe("responseStoreAdapter builder", () => {
     expect(hasBuildIdentityResponseHeader(descriptor)).toBe(true);
     expect(hasVerbatimResponseVary(descriptor)).toBe(false);
     expect(supportsCanonicalRscWarmup(descriptor)).toBe(false);
+  });
+
+  it("packages the build's prerender output, so deploy prerenders locally", () => {
+    // The data adapter writes the fallback shells `vinext deploy` seeds
+    // through the uploaded version's gateway.
+    expect(typeof responseStoreAdapter().data.output.finalizePrerenderOutput).toBe("function");
+    expect(hasCacheAdapterPrerenderOutput(responseStoreAdapter())).toBe(true);
+  });
+
+  // Traffic-aware route selection is pointless only when the local prerender
+  // leaves every page cached. A Response Store's output holds fallback shells
+  // alone, so its pages still need warming and TPR still selects them.
+  it("keeps traffic-aware warming when the prerender output holds no pages", () => {
+    expect(cacheAdapterPrerenderOutputHoldsPages(responseStoreAdapter())).toBe(false);
+    expect(
+      cacheAdapterPrerenderOutputHoldsPages({
+        cdn: workersCacheCdnAdapter(),
+        data: kvDataAdapter(),
+      }),
+    ).toBe(false);
+    expect(cacheAdapterPrerenderOutputHoldsPages({ data: kvDataAdapter() })).toBe(true);
+    expect(cacheAdapterPrerenderOutputHoldsPages({ cdn: staticAssetsAdapter() })).toBe(true);
+    expect(cacheAdapterPrerenderOutputHoldsPages(null)).toBe(false);
+
+    const holds = (cacheConfig: Parameters<typeof localPrerenderHoldsPages>[0]["cacheConfig"]) =>
+      localPrerenderHoldsPages({ cacheConfig, nextOutput: "", shouldPrerenderLocally: true });
+    expect(holds(responseStoreAdapter())).toBe(false);
+    expect(holds({ data: kvDataAdapter() })).toBe(true);
+    expect(
+      localPrerenderHoldsPages({
+        cacheConfig: responseStoreAdapter(),
+        nextOutput: "export",
+        shouldPrerenderLocally: true,
+      }),
+    ).toBe(true);
+    expect(
+      localPrerenderHoldsPages({
+        cacheConfig: { data: kvDataAdapter() },
+        nextOutput: "",
+        shouldPrerenderLocally: false,
+      }),
+    ).toBe(false);
   });
 
   it("can keep Response Store inside the application Worker", () => {

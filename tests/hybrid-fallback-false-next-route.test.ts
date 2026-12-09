@@ -56,18 +56,20 @@ const targets: Array<[string, () => Promise<Target>]> = [
       });
       await builder.buildApp();
       const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
-      const { server } = await startProdServer({
+      const started = await startProdServer({
         host: "127.0.0.1",
         port: 0,
         outDir: path.join(root, "dist"),
         noCompression: true,
       });
-      const address = (server as http.Server).address();
+      const address = (started.server as http.Server).address();
       if (!address || typeof address === "string") throw new Error("Server did not bind");
       return {
         baseUrl: `http://127.0.0.1:${address.port}`,
         async close() {
-          await new Promise<void>((resolve) => server.close(() => resolve()));
+          // Settles the requests' background work (segment data collection
+          // loads its module from dist) before the build output is removed.
+          await started.close();
           await fs.rm(root, { recursive: true, force: true });
         },
       };
@@ -131,7 +133,10 @@ describe.each(targets)("hybrid Pages fallback: false miss (%s)", (_name, start) 
 
     const resumed = await data("/pages-closed/unlisted");
     expect(resumed.status).toBe(200);
-    await expect(resumed.json()).resolves.toEqual({ pageProps: { rest: ["unlisted"] } });
+    await expect(resumed.json()).resolves.toEqual({
+      pageProps: { rest: ["unlisted"] },
+      __N_SSG: true,
+    });
   });
 
   // The Pages client holds the rejecting page for the path, so a data 404

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import React from "react";
 import { renderToReadableStream } from "react-dom/server.edge";
 import {
@@ -15,7 +15,21 @@ import {
   createArtifactCompatibilityGraphVersion,
   RSC_PAYLOAD_SCHEMA_VERSION,
 } from "../packages/vinext/src/server/artifact-compatibility.js";
-import { renderAppPageLifecycle } from "../packages/vinext/src/server/app-page-render.js";
+import {
+  createRuntimePayloadMetadata,
+  renderAppPageLifecycle,
+} from "../packages/vinext/src/server/app-page-render.js";
+import { trackStagedPrerenderCacheTask } from "../packages/vinext/src/shims/internal/staged-prerender-cache-tasks.js";
+import { workUnitAsyncStorage } from "../packages/vinext/src/shims/internal/work-unit-async-storage.js";
+import { RenderStage } from "../packages/vinext/src/shims/internal/staged-rendering.js";
+import { runInWorkStoreScope } from "../packages/vinext/src/shims/internal/work-store-scope.js";
+import {
+  APP_RUNTIME_PREFETCH_KEY,
+  APP_SHELL_BYTE_LENGTH_KEY,
+  APP_STATIC_STAGE_BYTE_LENGTH_KEY,
+} from "../packages/vinext/src/server/app-elements-wire.js";
+import { generateETag } from "../packages/vinext/src/server/http-conditional.js";
+import { PRERENDER_BINDINGS_UNAVAILABLE_KEY } from "../packages/vinext/src/server/prerender-bindings-unavailable.js";
 import {
   createAppPageLayoutGate,
   registerAppPageLayoutGate,
@@ -55,11 +69,13 @@ import {
   NEXT_ROUTER_STALE_TIME_HEADER,
   VINEXT_DYNAMIC_STALE_TIME_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_RSC_COMPLETION_METADATA_HEADER,
   VINEXT_RSC_REDIRECT_HEADER,
   VINEXT_STALE_TIME_PENDING_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { extractRscCompletionMetadata } from "../packages/vinext/src/server/rsc-completion-metadata.js";
+import { markUnreadSlotFallbackError } from "../packages/vinext/src/server/prerender-render-error.js";
 import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache.js";
 import type { IsrWritePolicy } from "../packages/vinext/src/server/isr-cache.js";
 import type { InitialNavigationCacheMetadata } from "../packages/vinext/src/server/app-ssr-stream.js";
@@ -306,7 +322,10 @@ describe("clearRequestContext timing — issue #660", () => {
     expect(contextCleared).toHaveLength(1);
   });
 
-  it("does not call clearRequestContext before the ISR-cacheable HTML stream body is consumed", async () => {
+  // Next.js stores an ISR page before it sends it, so its render reads the
+  // whole body first: the context is cleared once that body is consumed, before
+  // the response returns, and never while the render still streams.
+  it("clears the request context of an ISR-cacheable HTML render once its body is consumed", async () => {
     const common = createCommonOptions();
     const contextCleared: string[] = [];
 
@@ -333,13 +352,9 @@ describe("clearRequestContext timing — issue #660", () => {
       revalidateSeconds: 30,
     });
 
-    // Context must NOT be cleared yet — stream hasn't been consumed.
-    expect(contextCleared).toHaveLength(0);
-
-    // Consume the stream.
-    await response.text();
-
-    // Context must be cleared after the stream is fully consumed.
+    // The stored MISS was buffered, so its stream has been consumed once.
+    expect(contextCleared).toHaveLength(1);
+    await expect(response.text()).resolves.toBe("<html>cached</html>");
     expect(contextCleared).toHaveLength(1);
   });
 });
@@ -425,6 +440,387 @@ describe("form state rendering", () => {
 });
 
 describe("app page render lifecycle", () => {
+  it("marks a prerender HTML response whose render reports an error", async () => {
+    const renderHtml = (isPrerender: boolean, revalidateSeconds: number | null = null) =>
+      renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender,
+        isProduction: true,
+        revalidateSeconds,
+        renderToReadableStream(_element, options) {
+          // A Suspense boundary's error, which the page still renders around.
+          options?.onError?.(new Error("suspended failure"), undefined, undefined);
+          return createStream(["flight-data"]);
+        },
+      });
+
+    for (const revalidateSeconds of [null, 60]) {
+      const response = await renderHtml(true, revalidateSeconds);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      await response.text();
+    }
+
+    const runtimeResponse = await renderHtml(false);
+    expect(runtimeResponse.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await runtimeResponse.text();
+
+    // And when the error boundary recovers the shell's error.
+    const recovered = await renderAppPageLifecycle({
+      ...createCommonOptions().options,
+      isPrerender: true,
+      isProduction: true,
+      loadSsrHandler: async () => ({
+        async handleSsr(
+          _rscStream: ReadableStream<Uint8Array>,
+          _navContext: unknown,
+          _fontData: unknown,
+          options?: { onSsrError?: (error: unknown) => unknown },
+        ) {
+          options?.onSsrError?.(new Error("shell failure"));
+          return {
+            htmlStream: createStream(['<html id="__next_error__"></html>']),
+            metadataReady: Promise.resolve(),
+            capturedRscData: null,
+            shellErrorRecovered: true,
+          };
+        },
+      }),
+    });
+    expect(recovered.status).toBe(500);
+    expect(recovered.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await recovered.text();
+  });
+
+  // A slot's not-found, forbidden or unauthorized file is built as its
+  // boundary's fallback before the slot calls the signal, which Next.js never
+  // does for a slot. What it throws there, such as headers() on a
+  // `dynamic = "error"` route, fails the prerender only once the document
+  // reads it, as Next.js's HTML render counts the errors it reads.
+  it("marks a prerender for a slot fallback's error only when the document reads it", async () => {
+    const renderWithSlotFallbackError = (documentReadsFallback: boolean) => {
+      const common = createCommonOptions();
+      const accessError = Object.assign(new Error('headers() on a `dynamic = "error"` route'), {
+        digest: "slot-fallback-access",
+      });
+      return renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        renderToReadableStream(_element, options) {
+          // The route wiring notes the fallback's throw as the RSC render
+          // builds it, before the render reports it.
+          markUnreadSlotFallbackError(accessError);
+          options?.onError?.(accessError, undefined, undefined);
+          return createStream(["flight-data"]);
+        },
+        loadSsrHandler: async () => {
+          const base = await common.loadSsrHandler();
+          return {
+            async handleSsr(
+              rscStream: ReadableStream<Uint8Array>,
+              navContext: unknown,
+              fontData: unknown,
+              options?: { onSsrError?: (error: unknown) => unknown },
+            ) {
+              // The document reads the Flight error as a new error with its digest.
+              if (documentReadsFallback) {
+                options?.onSsrError?.(
+                  Object.assign(new Error("redacted"), { digest: accessError.digest }),
+                );
+              }
+              return base.handleSsr(rscStream, navContext, fontData, options as never);
+            },
+          };
+        },
+      });
+    };
+
+    const unread = await renderWithSlotFallbackError(false);
+    expect(unread.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await unread.text();
+
+    const read = await renderWithSlotFallbackError(true);
+    expect(read.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await read.text();
+  });
+
+  // Like Next.js's `workStore.invalidDynamicUsageError` (app-render.tsx), a
+  // timed-out "use cache" fill that user code caught still fails the
+  // prerender, dynamic or not (test/e2e/app-dir/use-cache-hanging).
+  it("marks and logs a prerender whose render recorded an invalid dynamic usage error", async () => {
+    const timeout = new Error('Route "/static": A `"use cache"` function took too long');
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const isDynamic of [false, true]) {
+        let recorded: unknown = timeout;
+        const response = await runWithHeadersContext(
+          headersContextFromRequest(new Request("https://example.test/static")),
+          () =>
+            renderAppPageLifecycle({
+              ...createCommonOptions().options,
+              isPrerender: true,
+              isProduction: true,
+              consumeInvalidDynamicUsageError() {
+                const error = recorded;
+                recorded = null;
+                return error;
+              },
+              renderToReadableStream() {
+                if (isDynamic) markDynamicUsage();
+                return createStream(["flight-data"]);
+              },
+            }),
+        );
+        expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+        await response.text();
+      }
+      expect(errorLog).toHaveBeenCalledWith(timeout);
+
+      // A runtime render leaves the error to the dev reporter.
+      const runtime = await renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender: false,
+        isProduction: true,
+        consumeInvalidDynamicUsageError: () => timeout,
+      });
+      expect(runtime.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      await runtime.text();
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
+  it("leaves unmarked a prerender that turned dynamic or a PPR fallback shell's aborted render", async () => {
+    const reportError = (usesDynamicApi: boolean) => ({
+      renderToReadableStream(
+        _element: unknown,
+        options?: { onError?: (error: unknown, ...rest: unknown[]) => unknown },
+      ) {
+        if (usesDynamicApi) markDynamicUsage();
+        options?.onError?.(new Error("suspended failure"), undefined, undefined);
+        return createStream(["flight-data"]);
+      },
+    });
+    const inRequest = <T>(render: () => Promise<T>) =>
+      runWithHeadersContext(
+        headersContextFromRequest(new Request("https://example.test/posts/post")),
+        render,
+      );
+
+    for (const revalidateSeconds of [null, 60]) {
+      const dynamic = await inRequest(() =>
+        renderAppPageLifecycle({
+          ...createCommonOptions().options,
+          isPrerender: true,
+          isProduction: true,
+          revalidateSeconds,
+          ...reportError(true),
+        }),
+      );
+      expect(dynamic.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      await dynamic.text();
+    }
+
+    const recovered = await inRequest(() =>
+      renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender: true,
+        isProduction: true,
+        loadSsrHandler: async () => ({
+          async handleSsr(
+            _rscStream: ReadableStream<Uint8Array>,
+            _navContext: unknown,
+            _fontData: unknown,
+            options?: { onSsrError?: (error: unknown) => unknown },
+          ) {
+            markDynamicUsage();
+            options?.onSsrError?.(new Error("shell failure"));
+            return {
+              htmlStream: createStream(['<html id="__next_error__"></html>']),
+              metadataReady: Promise.resolve(),
+              capturedRscData: null,
+              shellErrorRecovered: true,
+            };
+          },
+        }),
+      }),
+    );
+    expect(recovered.status).toBe(500);
+    expect(recovered.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await recovered.text();
+
+    // A fallback shell's render is marked until its abort ends it on purpose.
+    for (const [signal, marker] of [
+      [new AbortController().signal, "1"],
+      [AbortSignal.abort(), null],
+    ] as const) {
+      const shell = await renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender: true,
+        isProduction: true,
+        pprFallbackShellSignal: signal,
+        ...reportError(false),
+      });
+      expect(shell.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(marker);
+      await shell.text();
+    }
+  });
+
+  it("marks the error page of a speculative prerender whose shell throws", async () => {
+    const renderPage = (usesDynamicApi = false) => {
+      const common = createCommonOptions();
+      common.renderErrorBoundaryResponse.mockImplementation(
+        async () => new Response("error page", { status: 500 }),
+      );
+      return renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        isSpeculativePrerender: true,
+        loadSsrHandler: async () => ({
+          async handleSsr(
+            _rscStream: ReadableStream<Uint8Array>,
+            _navContext: unknown,
+            _fontData: unknown,
+            options?: { onSsrError?: (error: unknown) => unknown },
+          ) {
+            if (usesDynamicApi) markDynamicUsage();
+            const error = new Error("shell failed");
+            options?.onSsrError?.(error);
+            throw error;
+          },
+        }),
+      });
+    };
+
+    const response = await renderPage();
+    expect(response.status).toBe(500);
+    expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+
+    // Not once the render turned dynamic.
+    await runWithHeadersContext(
+      headersContextFromRequest(new Request("https://example.test/posts/post")),
+      async () => {
+        const dynamic = await renderPage(true);
+        expect(dynamic.status).toBe(500);
+        expect(dynamic.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      },
+    );
+  });
+
+  it("keeps a prerender's error when a redirect replaces the page's shell", async () => {
+    const common = createCommonOptions();
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isPrerender: true,
+      isProduction: true,
+      renderPageSpecialError: async (specialError) =>
+        new Response(null, { status: specialError.statusCode }),
+      renderToReadableStream(_element, options) {
+        options?.onError?.(new Error("render failed"), undefined, undefined);
+        return createStream(["flight-data"]);
+      },
+      loadSsrHandler: async () => ({
+        async handleSsr(
+          _rscStream: ReadableStream<Uint8Array>,
+          _navContext: unknown,
+          _fontData: unknown,
+          ssrOptions?: {
+            sideStream?: ReadableStream<Uint8Array>;
+            capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
+          },
+        ) {
+          // Captured as the SSR entry does, so an ISR render prerenders the redirect.
+          if (ssrOptions?.capturedRscDataRef && ssrOptions.sideStream) {
+            ssrOptions.capturedRscDataRef.value = new Response(ssrOptions.sideStream).arrayBuffer();
+          }
+          throw Object.assign(new Error("NEXT_REDIRECT"), {
+            digest: "NEXT_REDIRECT;replace;/login;307;",
+          });
+        },
+      }),
+    });
+    expect(response.status).toBe(307);
+    expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+  });
+
+  it("leaves to the RSC render an error SSR relays from it", async () => {
+    // As in Next.js, which recovers the server error behind the digest of the
+    // error the Flight client rebuilds.
+    const renderPage = (rscError: Error) => {
+      const common = createCommonOptions();
+      common.createRscOnErrorHandler.mockImplementation(() => () => "rsc-digest");
+      return renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        renderToReadableStream(_element, options) {
+          options?.onError?.(rscError, undefined, undefined);
+          return createStream(["flight-data"]);
+        },
+        loadSsrHandler: async () => ({
+          async handleSsr(
+            _rscStream: ReadableStream<Uint8Array>,
+            _navContext: unknown,
+            _fontData: unknown,
+            options?: { onSsrError?: (error: unknown) => unknown },
+          ) {
+            options?.onSsrError?.(
+              Object.assign(new Error("An error occurred in the Server Components render."), {
+                digest: "rsc-digest",
+              }),
+            );
+            return createStream(["<html>page</html>"]);
+          },
+        }),
+      });
+    };
+
+    const bindingError = new Error("Cloudflare bindings are unavailable");
+    Object.defineProperty(bindingError, Symbol.for(PRERENDER_BINDINGS_UNAVAILABLE_KEY), {
+      value: true,
+    });
+    const binding = await renderPage(bindingError);
+    expect(binding.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await binding.text();
+
+    const failed = await renderPage(new Error("render failed"));
+    expect(failed.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await failed.text();
+  });
+
+  it("marks a prerender RSC response whose render reports an error late", async () => {
+    const renderRsc = (isPrerender: boolean) =>
+      renderAppPageLifecycle({
+        ...createCommonOptions().options,
+        isPrerender,
+        isRscRequest: true,
+        renderToReadableStream(_element, options) {
+          let sent = false;
+          return new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) {
+                // A Suspense boundary's error, after the response started.
+                options?.onError?.(new Error("late failure"), undefined, undefined);
+                controller.close();
+                return;
+              }
+              controller.enqueue(new TextEncoder().encode("flight-data"));
+              sent = true;
+            },
+          });
+        },
+      });
+
+    const response = await renderRsc(true);
+    expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+    await expect(response.text()).resolves.toContain("flight-data");
+
+    const runtimeResponse = await renderRsc(false);
+    expect(runtimeResponse.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await runtimeResponse.text();
+  });
+
   it("answers an RSC request with the special response of a layout that threw in the render", async () => {
     const common = createCommonOptions();
     const { element, gate } = createGatedElements(["layout:/", "layout:/posts"]);
@@ -455,6 +851,193 @@ describe("app page render lifecycle", () => {
       statusCode: 404,
     });
     expect(cancelled).toBe(true);
+  });
+
+  it("sends a staged navigation's static stage byte length with its payload, like Next.js", async () => {
+    // Next.js: generateStagedDynamicFlightRenderResultNode
+    // (app-render.tsx:953-1131) sends `l` and `a` (app-render.tsx:751-755).
+    const renderStaged = async (stagesNavigation: boolean, isRscRequest = true) => {
+      const common = createCommonOptions();
+      const { element, gate } = createGatedElements(["layout:/"]);
+      let sent: Record<string, unknown> | null = null;
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        element,
+        isRscRequest,
+        stagesNavigation,
+        renderToReadableStream(outgoing) {
+          sent = outgoing as Record<string, unknown>;
+          gate.settle("layout:/");
+          return createStream(["flight-data"]);
+        },
+      });
+      const body = await response.text();
+      if (isRscRequest) expect(body).toContain("flight-data");
+      return sent as Record<string, unknown> | null;
+    };
+
+    const staged = await renderStaged(true);
+    // The whole payload was written in the shell's static stage.
+    await expect(staged?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(11);
+    await expect(staged?.[APP_SHELL_BYTE_LENGTH_KEY]).resolves.toBe(11);
+
+    // A dynamic document's initial payload carries them too
+    // (app-render.tsx:2215-2216).
+    const document = await renderStaged(true, false);
+    await expect(document?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(11);
+
+    const unstaged = await renderStaged(false);
+    expect(unstaged).not.toBeNull();
+    expect(unstaged && Object.hasOwn(unstaged, APP_STATIC_STAGE_BYTE_LENGTH_KEY)).toBe(false);
+  });
+
+  it("counts only what a staged navigation wrote in its static stages, like Next.js", async () => {
+    // Next.js's countShellAndStaticStageBytes (app-render.tsx:1101-1106): the
+    // shell is what ShellStatic wrote, the static stage what Static closed on.
+    // Sync IO in a static stage ends it, so what follows is dynamic
+    // (sync-io.ts, getSyncIOMode app-render.tsx:5472-5479). A stage's bytes
+    // flushed a task later still count in it, as Next.js's Node Flight flushes
+    // them inside the stage's task (app-render.tsx:1997-2000).
+    const renderStaged = async (withSyncIO: boolean) => {
+      const common = createCommonOptions();
+      const { element, gate } = createGatedElements(["layout:/"]);
+      let sent: Record<string, unknown> | null = null;
+      let cachedFill = false;
+      // Sync IO is tracked inside a work store, as the dispatch runs the render.
+      const response = await runInWorkStoreScope(() =>
+        renderAppPageLifecycle({
+          ...common.options,
+          element,
+          isRscRequest: true,
+          stagesNavigation: true,
+          renderToReadableStream(outgoing) {
+            sent = outgoing as Record<string, unknown>;
+            gate.settle("layout:/");
+            const store = workUnitAsyncStorage.getStore();
+            const stages = store?.type === "request" ? store.stagedRendering : null;
+            if (!stages) throw new Error("not a staged render");
+            const encode = (text: string) => new TextEncoder().encode(text);
+            // A cache fill slower than a task still lands in its stage.
+            void trackStagedPrerenderCacheTask(
+              () =>
+                new Promise<void>((resolve) => {
+                  setTimeout(() => {
+                    cachedFill = true;
+                    resolve();
+                  }, 30);
+                }),
+            );
+            return new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(encode("shell"));
+                await stages.waitForStage(RenderStage.Static);
+                if (withSyncIO) Date.now();
+                // vinext's Flight (its edge build) flushes on setTimeout(0),
+                // after the stage's task: the stage waits for it to go quiet.
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                controller.enqueue(encode(cachedFill ? "static" : "miss"));
+                await stages.waitForStage(RenderStage.Dynamic);
+                controller.enqueue(encode("dynamic"));
+                controller.close();
+              },
+            });
+          },
+        }),
+      );
+      expect(await response.text()).toContain("dynamic");
+      return sent as Record<string, unknown> | null;
+    };
+
+    const staged = await renderStaged(false);
+    await expect(staged?.[APP_SHELL_BYTE_LENGTH_KEY]).resolves.toBe(5);
+    await expect(staged?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(11);
+
+    const interrupted = await renderStaged(true);
+    await expect(interrupted?.[APP_SHELL_BYTE_LENGTH_KEY]).resolves.toBe(5);
+    await expect(interrupted?.[APP_STATIC_STAGE_BYTE_LENGTH_KEY]).resolves.toBe(5);
+  });
+
+  it("embeds a Partial Prefetching route's runtime prefetch in its staged navigation, like Next.js", async () => {
+    // Next.js's `p` (app-render.tsx:1010-1071, 1139-1191): a lazily sent
+    // stream, `~` or `#` then the runtime prefetch's Flight bytes, closed
+    // empty when that render fails.
+    const renderEmbedding = async (runtimePrefetch: () => Promise<Response | null>) => {
+      const common = createCommonOptions();
+      const { element, gate } = createGatedElements(["layout:/"]);
+      let sent: Record<string, unknown> | null = null;
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        element,
+        isRscRequest: true,
+        stagesNavigation: true,
+        partialPrefetching: true,
+        renderEmbeddedRuntimePrefetch: runtimePrefetch,
+        renderToReadableStream(outgoing) {
+          sent = outgoing as Record<string, unknown>;
+          gate.settle("layout:/");
+          return createStream(["flight-data"]);
+        },
+      });
+      await response.text();
+      const stream = (sent as Record<string, unknown> | null)?.[APP_RUNTIME_PREFETCH_KEY];
+      expect(stream).toBeInstanceOf(ReadableStream);
+      return new Uint8Array(await new Response(stream as ReadableStream<Uint8Array>).arrayBuffer());
+    };
+
+    const complete = await renderEmbedding(
+      async () => new Response("runtime", { headers: { "X-Vinext-Static-Shell": "complete" } }),
+    );
+    expect(complete[0]).toBe(0x23);
+    expect(new TextDecoder().decode(complete.slice(1))).toBe("runtime");
+
+    const partial = await renderEmbedding(
+      async () => new Response("runtime", { headers: { "X-Vinext-Static-Shell": "partial" } }),
+    );
+    expect(partial[0]).toBe(0x7e);
+
+    const failed = await renderEmbedding(async () => {
+      throw new Error("runtime prefetch failed");
+    });
+    expect(failed.byteLength).toBe(0);
+    const unavailable = await renderEmbedding(async () => null);
+    expect(unavailable.byteLength).toBe(0);
+  });
+
+  it("starts the embedded runtime prefetch once the navigation's cache fills settled, like Next.js", async () => {
+    // Next.js's startRuntimePrefetchRender awaits cacheSignal.cacheReady()
+    // (app-render.tsx:1045-1054), so the runtime prefetch reads filled caches.
+    const common = createCommonOptions();
+    const { element, gate } = createGatedElements(["layout:/"]);
+    let filled = false;
+    let filledAtPrefetch: boolean | null = null;
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      element,
+      isRscRequest: true,
+      stagesNavigation: true,
+      partialPrefetching: true,
+      renderEmbeddedRuntimePrefetch: async () => {
+        filledAtPrefetch = filled;
+        return new Response("runtime", { headers: { "X-Vinext-Static-Shell": "complete" } });
+      },
+      renderToReadableStream() {
+        // A "use cache" fill that outlasts the render's stages.
+        void trackStagedPrerenderCacheTask(
+          () =>
+            new Promise<void>((resolve) => {
+              setTimeout(() => {
+                filled = true;
+                resolve();
+              }, 50);
+            }),
+        );
+        gate.settle("layout:/");
+        return createStream(["flight-data"]);
+      },
+    });
+    await response.text();
+    await vi.waitFor(() => expect(filledAtPrefetch).not.toBeNull());
+    expect(filledAtPrefetch).toBe(true);
   });
 
   it("streams an RSC request once its held layouts rendered", async () => {
@@ -607,13 +1190,19 @@ describe("app page render lifecycle", () => {
     expect(common.isrSet).toHaveBeenCalledOnce();
   });
 
-  it("streams lazy HTML while pending dynamic usage determines the cache write", async () => {
+  function lazyDynamicRender(
+    revalidateSeconds: number | null,
+    overrides: Partial<
+      Omit<Parameters<typeof renderAppPageLifecycle>[0], "element" | "prepareElement">
+    > = {},
+    turnsDynamic = true,
+  ) {
     const common = createCommonOptions();
     const streamGate = createDeferred();
     let dynamicUsed = false;
-
     const responsePromise = renderAppPageLifecycle({
       ...common.options,
+      ...overrides,
       omitPendingDynamicCacheState: true,
       consumeDynamicUsage() {
         const value = dynamicUsed;
@@ -626,15 +1215,22 @@ describe("app page render lifecycle", () => {
           return new ReadableStream<Uint8Array>({
             async pull(controller) {
               await streamGate.promise;
-              dynamicUsed = true;
+              dynamicUsed = turnsDynamic;
               controller.enqueue(new TextEncoder().encode("<html>dynamic</html>"));
               controller.close();
             },
           });
         },
       }),
-      revalidateSeconds: 60,
+      revalidateSeconds,
     });
+    return { common, responsePromise, streamGate };
+  }
+
+  // A speculative write, for a page with no revalidate, streams: Next.js
+  // classifies the route at build and streams a dynamic one.
+  it("streams lazy HTML while pending dynamic usage determines a speculative cache write", async () => {
+    const { common, responsePromise, streamGate } = lazyDynamicRender(null);
 
     const timeout = Symbol("timeout");
     const response = await Promise.race([
@@ -647,9 +1243,293 @@ describe("app page render lifecycle", () => {
       throw new Error("Expected renderAppPageLifecycle to return a Response before stream pull");
     }
 
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBeNull();
     streamGate.resolve();
+    await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+    await Promise.all(common.waitUntilPromises.splice(0));
+    expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  // Next.js buffers a MISS only for a route its prerender manifest lists
+  // (build/templates/app-page-runtime.ts, `isSSG`, `ssgCacheKey`), so the
+  // build's classification, once loaded, decides it over the route policy.
+  describe("build-time static generation", () => {
+    async function settlesBeforeTheBody(response: Promise<Response>): Promise<boolean> {
+      const timeout = Symbol("timeout");
+      const settled = await Promise.race([
+        response,
+        new Promise<typeof timeout>((resolve) => setTimeout(() => resolve(timeout), 50)),
+      ]);
+      return settled !== timeout;
+    }
+
+    it("buffers the MISS of an ISR route the prerender manifest lists, and stores it", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(
+        60,
+        { staticGeneration: "static" },
+        false,
+      );
+
+      expect(await settlesBeforeTheBody(responsePromise)).toBe(false);
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(common.isrSet).toHaveBeenCalled();
+      const html = await response.text();
+      expect(html).toBe("<html>dynamic</html>");
+      expect(response.headers.get("ETag")).toBe(generateETag(html));
+      expect(response.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
+      expect(response.headers.get("x-vinext-cache")).toBe("MISS");
+    });
+
+    // A route whose prerender turned dynamic inside a Suspense boundary is
+    // left out of the manifest, so Next.js streams it, its revalidate aside.
+    it("streams the MISS of an ISR route the prerender manifest leaves out, which turns dynamic", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(60, {
+        staticGeneration: "dynamic",
+      });
+
+      expect(await settlesBeforeTheBody(responsePromise)).toBe(true);
+      const response = await responsePromise;
+      expect(response.headers.has("ETag")).toBe(false);
+      streamGate.resolve();
+      await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+      await Promise.all(common.waitUntilPromises.splice(0));
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    // A static route without a revalidate is listed too, so its MISS waits
+    // where the route policy alone would only write it speculatively.
+    it("buffers the MISS of a listed route without a revalidate", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(
+        null,
+        { staticGeneration: "static" },
+        false,
+      );
+
+      expect(await settlesBeforeTheBody(responsePromise)).toBe(false);
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+      await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+    });
+
+    function lazyRscRender(staticGeneration: "static" | "dynamic", isDynamicRscRequest = false) {
+      const common = createCommonOptions();
+      const streamGate = createDeferred();
+      const responsePromise = renderAppPageLifecycle({
+        ...common.options,
+        isProduction: true,
+        isRscRequest: true,
+        isDynamicRscRequest,
+        revalidateSeconds: 60,
+        staticGeneration,
+        renderToReadableStream() {
+          return new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              await streamGate.promise;
+              controller.enqueue(new TextEncoder().encode("flight-data"));
+              controller.close();
+            },
+          });
+        },
+      });
+      return { common, responsePromise, streamGate };
+    }
+
+    it("buffers the RSC MISS of a listed route and streams an unlisted one", async () => {
+      const listed = lazyRscRender("static");
+      expect(await settlesBeforeTheBody(listed.responsePromise)).toBe(false);
+      listed.streamGate.resolve();
+      await expect((await listed.responsePromise).text()).resolves.toContain("flight-data");
+      await Promise.all(listed.common.waitUntilPromises.splice(0));
+
+      const unlisted = lazyRscRender("dynamic");
+      expect(await settlesBeforeTheBody(unlisted.responsePromise)).toBe(true);
+      unlisted.streamGate.resolve();
+      await expect((await unlisted.responsePromise).text()).resolves.toContain("flight-data");
+      await Promise.all(unlisted.common.waitUntilPromises.splice(0));
+    });
+
+    // Under PPR, an RSC request for a path the build didn't prerender whole is
+    // Next.js's `isDynamicRSCRequest`: it has no cache key and streams, though
+    // its route is listed (a Cache Components route with a shell).
+    it("streams a dynamic RSC request of a listed route, unstored", async () => {
+      const dynamicRsc = lazyRscRender("static", true);
+      expect(await settlesBeforeTheBody(dynamicRsc.responsePromise)).toBe(true);
+      const response = await dynamicRsc.responsePromise;
+      expect(response.headers.has("ETag")).toBe(false);
+      dynamicRsc.streamGate.resolve();
+      await expect(response.text()).resolves.toContain("flight-data");
+      await Promise.all(dynamicRsc.common.waitUntilPromises.splice(0));
+      expect(dynamicRsc.common.isrSet).not.toHaveBeenCalled();
+    });
+
+    // Ported from Next.js 16.4.6:
+    // test/e2e/app-dir/on-demand-prerender-error-boundary/on-demand-prerender-error-boundary.test.ts
+    // ("handles $api with Suspense=$withSuspense during on-demand prerendering")
+    // A page the build generated statically fails once its runtime render
+    // turns dynamic, with the route's error boundary, and nothing is stored
+    // (build/templates/app-page-runtime.ts:1142-1163).
+    const STATIC_TO_DYNAMIC = "Page changed from static to dynamic at runtime";
+
+    it("fails the MISS of a listed route that turns dynamic while it streams", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(60, {
+        staticGeneration: "static",
+      });
+
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response.headers.has("ETag")).toBe(false);
+      await expect(response.text()).resolves.toContain(`boundary:${STATIC_TO_DYNAMIC}`);
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    it("fails the MISS of a listed route that turned dynamic before its shell", async () => {
+      const common = createCommonOptions();
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        consumeDynamicUsage: () => true,
+        isProduction: true,
+        revalidateSeconds: 60,
+        staticGeneration: "static",
+      });
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      await expect(response.text()).resolves.toContain(`boundary:${STATIC_TO_DYNAMIC}`);
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    it("answers the RSC MISS of a listed route that turned dynamic with an empty 500", async () => {
+      const common = createCommonOptions();
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        consumeDynamicUsage: () => true,
+        isProduction: true,
+        isRscRequest: true,
+        revalidateSeconds: 60,
+        staticGeneration: "static",
+      });
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      await expect(response.text()).resolves.toBe("");
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    // Next.js fails on the render's `cacheControl.revalidate === 0`, not on a
+    // dynamic API: a `"use cache"` scope whose cacheLife revalidates after 0
+    // lowers the render's revalidate to 0 with no dynamic API used
+    // (server/use-cache/use-cache-wrapper.ts propagates it to the
+    // prerender-legacy store, app-render.tsx collects it).
+    it("fails the MISS of a listed route whose render's revalidate reached 0", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(
+        60,
+        { staticGeneration: "static", getRequestCacheLife: () => ({ revalidate: 0 }) },
+        false,
+      );
+
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      expect(response.headers.has("ETag")).toBe(false);
+      await expect(response.text()).resolves.toContain(`boundary:${STATIC_TO_DYNAMIC}`);
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    it("answers the RSC MISS of a listed route whose render's revalidate reached 0 with a 500", async () => {
+      const common = createCommonOptions();
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        getRequestCacheLife: () => ({ revalidate: 0 }),
+        isProduction: true,
+        isRscRequest: true,
+        revalidateSeconds: 60,
+        staticGeneration: "static",
+      });
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(500);
+      expect(common.isrSet).not.toHaveBeenCalled();
+    });
+
+    // An unlisted route turned dynamic at build: its render streams as it
+    // rendered, unstored.
+    it("streams the MISS of an unlisted route whose render's revalidate reached 0", async () => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(
+        60,
+        { staticGeneration: "dynamic", getRequestCacheLife: () => ({ revalidate: 0 }) },
+        false,
+      );
+
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+      expect(common.isrSet).not.toHaveBeenCalled();
+      expect(common.renderErrorBoundaryResponse).not.toHaveBeenCalled();
+    });
+
+    // A PPR route's shell expects its dynamic holes, and an unlisted route
+    // turned dynamic at build, so neither fails. Nor does a draft mode request
+    // (test/e2e/app-dir/draft-mode, "should read other cookies when draft
+    // mode enabled") or a server action's render: Next.js renders them as a
+    // request-specific render, not as a prerender.
+    it.each([
+      ["a PPR route", { isRoutePPREnabled: true, staticGeneration: "static" as const }],
+      ["an unlisted route", { staticGeneration: "dynamic" as const }],
+      ["a draft mode request", { isDraftMode: true, staticGeneration: "static" as const }],
+      // test/e2e/app-dir/actions/app-action-progressive-enhancement.test.ts
+      // ("should support headers and cookies without JS (runtime: node)").
+      [
+        "a progressive server action's render",
+        { isProgressiveActionRender: true, staticGeneration: "static" as const },
+      ],
+    ])("streams %s that turns dynamic", async (_name, overrides) => {
+      const { common, responsePromise, streamGate } = lazyDynamicRender(60, overrides);
+
+      streamGate.resolve();
+      const response = await responsePromise;
+      await Promise.all(common.waitUntilPromises.splice(0));
+
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("<html>dynamic</html>");
+      expect(common.renderErrorBoundaryResponse).not.toHaveBeenCalled();
+    });
+  });
+
+  // Without a manifest (dev, or a server built without a prerender step), the
+  // route policy stands in for the build's classification: Next.js stores an
+  // ISR page before it sends it, so the response waits for the render, and one
+  // that turned dynamic is sent as it rendered, unstored.
+  it("sends an ISR render that turned dynamic once complete, unstored and uncached", async () => {
+    const { common, responsePromise, streamGate } = lazyDynamicRender(60);
+
+    const timeout = Symbol("timeout");
+    await expect(
+      Promise.race([
+        responsePromise,
+        new Promise<typeof timeout>((resolve) => setTimeout(() => resolve(timeout), 50)),
+      ]),
+    ).resolves.toBe(timeout);
+    streamGate.resolve();
+    const response = await responsePromise;
+
+    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    expect(response.headers.get("x-vinext-cache")).toBeNull();
+    expect(response.headers.has("ETag")).toBe(false);
     await expect(response.text()).resolves.toBe("<html>dynamic</html>");
     await Promise.all(common.waitUntilPromises.splice(0));
     expect(common.isrSet).not.toHaveBeenCalled();
@@ -703,7 +1583,11 @@ describe("app page render lifecycle", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("text/x-component");
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    // Next.js 16.4.6 buffers the MISS of a page it generates statically and
+    // sends it with the entry's policy (build/templates/app-page-runtime.ts:
+    // 2089-2109, `isSSG` with a numeric revalidate). Without a prerender
+    // manifest the route policy stands in for `isSSG`.
+    expect(response.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
     await expect(response.text()).resolves.toBe("flight-data");
 
@@ -740,7 +1624,9 @@ describe("app page render lifecycle", () => {
     {
       label: "an adapter that keeps origin page entries",
       createAdapter: () => new DefaultCdnCacheAdapter(),
-      keys: ["rsc:/posts/post", "html:/posts/post"],
+      // The document first: Next.js writes both parts as one entry
+      // (server/response-cache/index.ts, v16.4.6).
+      keys: ["html:/posts/post", "rsc:/posts/post"],
     },
     {
       label: "an edge adapter",
@@ -805,6 +1691,11 @@ describe("app page render lifecycle", () => {
         });
       },
       revalidateSeconds: 60,
+      // The build found the route dynamic, so its MISS streams, as Next.js
+      // 16.4.6 streams a page its prerender manifest doesn't list (`isSSG`
+      // false, build/templates/app-page-runtime.ts:614-619, 2089-2092); a
+      // listed one would wait for its whole render.
+      staticGeneration: "dynamic",
     });
 
     expect(response.status).toBe(200);
@@ -1392,8 +2283,48 @@ describe("app page render lifecycle", () => {
       expect(common.isrSet).not.toHaveBeenCalled();
       expect(clearRequestContext).toHaveBeenCalled();
       expect(consoleError).toHaveBeenCalledWith(
-        'useSearchParams() should be wrapped in a suspense boundary at page "/search". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout',
+        expect.stringMatching(
+          /^useSearchParams\(\) should be wrapped in a suspense boundary at page "\/search"\. Read more: https:\/\/nextjs\.org\/docs\/messages\/missing-suspense-with-csr-bailout\n/,
+        ),
       );
+      expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+
+  it("fails a prerender with a 500 that fails the build when useSearchParams() bails out outside Suspense", async () => {
+    // Next.js logs the hook's stack and rethrows the bail-out, which fails
+    // `next build` (app-render.tsx:10371-10378 in 16.4.6). The build's
+    // prerender only fails a speculative route whose 500 carries the marker.
+    const common = createCommonOptions();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const bailout = new BailoutToCSRError("useSearchParams()");
+    bailout.stack = `Error: ${bailout.message}\n    at SearchParams (app/page.js:6:3)`;
+
+    try {
+      const response = await renderAppPageLifecycle({
+        ...common.options,
+        isPrerender: true,
+        isProduction: true,
+        async loadSsrHandler() {
+          return {
+            async handleSsr() {
+              throw bailout;
+            },
+          };
+        },
+        routePattern: "/",
+      });
+
+      expect(response.status).toBe(500);
+      expect(response.headers.get(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe("1");
+      expect(common.renderErrorBoundaryResponse).not.toHaveBeenCalled();
+      expect(common.isrSet).not.toHaveBeenCalled();
+      expect(consoleError).toHaveBeenCalledWith(
+        'useSearchParams() should be wrapped in a suspense boundary at page "/". Read more: https://nextjs.org/docs/messages/missing-suspense-with-csr-bailout\n    at SearchParams (app/page.js:6:3)',
+      );
+      await response.text();
     } finally {
       consoleError.mockRestore();
     }
@@ -1865,7 +2796,9 @@ describe("app page render lifecycle", () => {
     });
 
     expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    // The request isn't in draft mode, so Next.js 16.4.6 buffers the MISS and
+    // sends the entry's policy (build/templates/app-page-runtime.ts:2083-2109).
+    expect(response.headers.get("cache-control")).toBe("s-maxage=30, stale-while-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
     expect(response.headers.get("set-cookie")).toBe("draft=1; Path=/");
     await expect(response.text()).resolves.toBe("<html>page</html>");
@@ -2915,7 +3848,9 @@ describe("ISR storage of a page's special error", () => {
     });
 
     expect(response.status).toBe(404);
-    expect(response.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    // Stored with its status, the MISS is sent with the entry's policy, as
+    // Next.js 16.4.6 sends a buffered entry (app-page-runtime.ts:2089-2109).
+    expect(response.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
     await expect(response.text()).resolves.toBe("page:404");
     await Promise.all(common.waitUntilPromises);
@@ -3305,7 +4240,9 @@ describe("ISR storage of a page's special error", () => {
     await expect(response.text()).resolves.toBe("page:404");
   });
 
-  it("doesn't mark a special error from a speculative prerender", async () => {
+  // As Next.js's build does, a route without segment config writes its
+  // special error too.
+  it("marks a special error from a speculative prerender", async () => {
     const common = createCommonOptions();
 
     const { markers, response } = await recordPrerenderSpecialErrors(() =>
@@ -3320,7 +4257,7 @@ describe("ISR storage of a page's special error", () => {
     );
 
     expect(response.status).toBe(404);
-    expect(markers).toEqual([]);
+    expect(markers).toEqual([{ headers: {}, status: 404 }]);
     await response.text();
   });
 
@@ -3957,6 +4894,356 @@ describe("ISR storage of a page's special error", () => {
   });
 });
 
+// Next.js renders an ISR page at runtime as it does in `next build`, so a render
+// that reports an error, even one a Suspense boundary caught, throws: Next
+// answers with a 500 and stores nothing. vinext streams a live miss, so it
+// keeps its 200, but stores nothing either.
+// Ported from Next.js: packages/next/src/server/app-render/app-render.tsx
+// (renderToHTMLOrFlightImpl's digestErrorsMap and ssrErrors checks)
+describe("runtime ISR renders that report an error", () => {
+  const encoder = new TextEncoder();
+  type SsrOptions = {
+    capturedRscDataRef?: { value: Promise<ArrayBuffer> | null };
+    onSsrError?: (error: unknown) => unknown;
+    sideStream?: ReadableStream<Uint8Array>;
+  };
+
+  // A render whose error, if it reports one, comes from a Suspense boundary
+  // after the shell: only once the test calls `release()`. Its document closes
+  // once it has read the whole Flight stream, as handleSsr's does.
+  const lateRender = (reportsError: "flight" | "document" | false = "flight") => {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const renderToReadableStream = (
+      _element: unknown,
+      options?: { onError?: (error: unknown, ...rest: unknown[]) => unknown },
+    ) =>
+      new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(encoder.encode("flight-data"));
+          await released;
+          if (reportsError === "flight") {
+            options?.onError?.(new Error("suspended failure"), undefined, undefined);
+          }
+          controller.close();
+        },
+      });
+    const loadSsrHandler = vi.fn(async () => ({
+      async handleSsr(
+        rscStream: ReadableStream<Uint8Array>,
+        _navContext: unknown,
+        _fontData: unknown,
+        options?: SsrOptions,
+      ) {
+        if (options?.capturedRscDataRef && options.sideStream) {
+          options.capturedRscDataRef.value = new Response(options.sideStream).arrayBuffer();
+        }
+        const flight = new Response(rscStream).arrayBuffer();
+        return new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(encoder.encode("<html>"));
+            await flight;
+            // A client component's server-only error, inside Suspense.
+            if (reportsError === "document") options?.onSsrError?.(new Error("client failure"));
+            controller.enqueue(encoder.encode("page</html>"));
+            controller.close();
+          },
+        });
+      },
+    }));
+    return { loadSsrHandler, release, renderToReadableStream };
+  };
+
+  for (const isRscRequest of [false, true]) {
+    // Next.js 16.4.6 buffers an SSG page's MISS until its entry is stored, so
+    // an error a Suspense boundary reports after the shell still reaches the
+    // response: the response cache entry carries it and the page answers a
+    // 500 it never stores (build/templates/app-page-runtime.ts:1862, the
+    // `'error' in cacheEntry` branch).
+    it(`answers a live miss that reports an error with a 500 it never stores (${isRscRequest ? "RSC" : "HTML"})`, async () => {
+      const render = async (reportsError: boolean) => {
+        const common = createCommonOptions();
+        const late = lateRender(reportsError && "flight");
+        const responsePromise = renderAppPageLifecycle({
+          ...common.options,
+          isProduction: true,
+          isRscRequest,
+          loadSsrHandler: late.loadSsrHandler,
+          renderToReadableStream: late.renderToReadableStream,
+          revalidateSeconds: 60,
+        });
+        // The MISS waits for the whole render, so the error is released
+        // while it waits.
+        late.release();
+        const response = await responsePromise;
+        await response.arrayBuffer();
+        await Promise.all(common.waitUntilPromises);
+        return { isrSet: common.isrSet, response };
+      };
+
+      const failed = await render(true);
+      expect(failed.response.status).toBe(500);
+      expect(failed.isrSet).not.toHaveBeenCalled();
+      // Only a build's prerender reads the marker.
+      expect(failed.response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+      expect((await render(false)).isrSet).toHaveBeenCalled();
+    });
+  }
+
+  it.each([
+    { name: "HTML", isRscRequest: false },
+    { name: "RSC", isRscRequest: true },
+    // The payload's own document renders beside it, and only it fails.
+    { name: "RSC whose document", isRscRequest: true, reportsError: "document" as const },
+    // An edge render without a revalidate export is evaluated, not written,
+    // and never gets a lifetime, so only its refusal's reason is checked.
+    { name: "edge HTML", isEdgeRuntime: true, isRscRequest: false, revalidateSeconds: null },
+  ])(
+    "never admits a live $name miss that reports an error to a CDN cache",
+    async ({
+      isEdgeRuntime,
+      isRscRequest,
+      reportsError = "flight" as const,
+      revalidateSeconds = 60,
+    }) => {
+      const admit = async (reports: boolean, mode: "admit" | "probe" = "admit") => {
+        const common = createCommonOptions();
+        const late = lateRender(reports && reportsError);
+        const state: RouteCacheabilityState = {
+          captureDeadlineAt: Date.now() + 10_000,
+          mode,
+          route: { kind: "app-page", pattern: "/posts/[slug]" },
+        };
+        const executionContext: ExecutionContextLike = { waitUntil() {} };
+        Reflect.set(executionContext, CACHEABILITY_REQUEST_STATE, state);
+        const requestContext = createRequestContext({
+          executionContext,
+          headersContext: headersContextFromRequest(new Request("https://example.test/posts/post")),
+        });
+        const response = await runWithRequestContext(requestContext, () =>
+          renderAppPageLifecycle({
+            ...common.options,
+            isCacheCandidate: reportsError === "document",
+            isEdgeRuntime,
+            isProduction: true,
+            isRscRequest,
+            loadSsrHandler: late.loadSsrHandler,
+            renderToReadableStream: late.renderToReadableStream,
+            revalidateSeconds,
+          }),
+        );
+        late.release();
+        await response.arrayBuffer();
+        return state.completion;
+      };
+
+      await expect(admit(true)).resolves.toMatchObject({
+        cacheable: false,
+        reason: "render reported an error",
+      });
+      if (revalidateSeconds === null) return;
+      await expect(admit(false)).resolves.toMatchObject({ cacheable: true });
+      // The deploy probe classifies the route, not this one render.
+      await expect(admit(true, "probe")).resolves.toMatchObject({ cacheable: true });
+    },
+  );
+
+  it("never stores an RSC miss whose stored document reports an error", async () => {
+    const render = async (reportsError: boolean) => {
+      const common = createCommonOptions();
+      const late = lateRender(reportsError && "document");
+      const responsePromise = renderAppPageLifecycle({
+        ...common.options,
+        isCacheCandidate: true,
+        isProduction: true,
+        isRscRequest: true,
+        loadSsrHandler: late.loadSsrHandler,
+        renderToReadableStream: late.renderToReadableStream,
+        revalidateSeconds: 60,
+      });
+      // The MISS waits for its store decision (Next.js 16.4.6 buffers an SSG
+      // page's MISS), so the render is released while it waits.
+      late.release();
+      const response = await responsePromise;
+      await response.text();
+      await Promise.all(common.waitUntilPromises);
+      // The document rendered to be stored beside the payload.
+      expect(late.loadSsrHandler).toHaveBeenCalledOnce();
+      return common.isrSet.mock.calls.map(([key]) => key);
+    };
+
+    await expect(render(true)).resolves.toEqual([]);
+    // The document first: Next.js writes both parts as one entry
+    // (server/response-cache/index.ts, v16.4.6).
+    await expect(render(false)).resolves.toEqual(["html:/posts/post", "rsc:/posts/post"]);
+  });
+
+  // A render no client waits on is whole before it answers, so the error is
+  // released while it waits.
+  it("answers a render no client waits on with a 500 it never stores", async () => {
+    const common = createCommonOptions();
+    const late = lateRender();
+    setTimeout(late.release, 10);
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isProduction: true,
+      loadSsrHandler: late.loadSsrHandler,
+      renderToReadableStream: late.renderToReadableStream,
+      renderWholeDocument: true,
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has(VINEXT_PRERENDER_RENDER_ERROR_HEADER)).toBe(false);
+    await response.text();
+    await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  it("answers a render no client waits on that reports no error with its 200", async () => {
+    const common = createCommonOptions();
+    const late = lateRender(false);
+    setTimeout(late.release, 10);
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isProduction: true,
+      loadSsrHandler: late.loadSsrHandler,
+      renderToReadableStream: late.renderToReadableStream,
+      renderWholeDocument: true,
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(200);
+    await response.text();
+    await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet).toHaveBeenCalled();
+  });
+
+  // Its special error rejects the shell while a Suspense boundary of its
+  // Flight render reports an error.
+  it.each([
+    { name: "notFound()", digest: "NEXT_NOT_FOUND", status: 404 },
+    { name: "redirect()", digest: "NEXT_REDIRECT;replace;/target;307;", status: 307 },
+  ])(
+    "answers a render no client waits on whose $name escaped beside an error with its 500",
+    async ({ digest, status }) => {
+      const render = async (reportsError: boolean, turnsDynamic = false) => {
+        const common = createCommonOptions();
+        const late = lateRender(reportsError && "flight");
+        setTimeout(late.release, 10);
+        // The boundary reads cookies() only as its document streams.
+        let boundaryUsedDynamicApi = false;
+        const response = await renderAppPageLifecycle({
+          ...common.options,
+          consumeDynamicUsage: vi.fn(() => boundaryUsedDynamicApi),
+          peekDynamicUsage: vi.fn(() => boundaryUsedDynamicApi),
+          isProduction: true,
+          loadSsrHandler: async () => ({
+            async handleSsr(
+              _rscStream: ReadableStream<Uint8Array>,
+              _navContext: unknown,
+              _fontData: unknown,
+              options?: SsrOptions,
+            ): Promise<ReadableStream<Uint8Array>> {
+              if (options?.capturedRscDataRef && options.sideStream) {
+                options.capturedRscDataRef.value = new Response(options.sideStream).arrayBuffer();
+              }
+              throw Object.assign(new Error(digest), { digest });
+            },
+          }),
+          renderPageSpecialError: async (specialError) =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  await new Promise((resolve) => setTimeout(resolve, 0));
+                  if (turnsDynamic) boundaryUsedDynamicApi = true;
+                  controller.enqueue(new TextEncoder().encode("page:special"));
+                  controller.close();
+                },
+              }),
+              {
+                headers: specialError.kind === "redirect" ? { Location: "/target" } : {},
+                status: specialError.statusCode,
+              },
+            ),
+          renderToReadableStream: late.renderToReadableStream,
+          renderWholeDocument: true,
+          revalidateSeconds: 60,
+        });
+        await response.text();
+        await Promise.all(common.waitUntilPromises);
+        return {
+          cacheControl: response.headers.get("cache-control"),
+          location: response.headers.get("location"),
+          status: response.status,
+          stored: common.isrSet.mock.calls.length,
+        };
+      };
+
+      await expect(render(true)).resolves.toEqual({
+        cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate",
+        location: null,
+        status: 500,
+        stored: 0,
+      });
+      await expect(render(false)).resolves.toMatchObject({ status, stored: 2 });
+      // As in `next build`, a render that turned dynamic doesn't fail on its error.
+      await expect(render(true, true)).resolves.toMatchObject({ status, stored: 0 });
+    },
+  );
+
+  // As in `next build`, a render that turned dynamic doesn't fail on its error.
+  it("keeps the 200 of a render no client waits on when it turned dynamic", async () => {
+    const common = createCommonOptions();
+    const late = lateRender();
+    setTimeout(late.release, 10);
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      consumeDynamicUsage: vi.fn(() => true),
+      isProduction: true,
+      loadSsrHandler: late.loadSsrHandler,
+      renderToReadableStream: late.renderToReadableStream,
+      renderWholeDocument: true,
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(200);
+    await response.text();
+    await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet).not.toHaveBeenCalled();
+  });
+
+  it("stores a render whose only error is a navigation signal", async () => {
+    const common = createCommonOptions();
+    const notFoundError = Object.assign(new Error("NEXT_HTTP_ERROR_FALLBACK;404"), {
+      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+    });
+
+    const response = await renderAppPageLifecycle({
+      ...common.options,
+      isProduction: true,
+      renderToReadableStream(_element, options) {
+        options?.onError?.(notFoundError, undefined, undefined);
+        return createStream(["flight-data"]);
+      },
+      revalidateSeconds: 60,
+    });
+
+    expect(response.status).toBe(200);
+    await response.text();
+    await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet).toHaveBeenCalled();
+  });
+});
+
 describe("routes that are not statically generated", () => {
   // Next.js classifies a dynamic-segment route without generateStaticParams as
   // dynamic (ƒ). A page-level "use cache" + cacheLife still reuses its data
@@ -4192,7 +5479,11 @@ describe("static routes under the default revalidate = false", () => {
     ]);
   });
 
-  it("does not send static headers on an RSC miss that can still turn dynamic", async () => {
+  // Next.js 16.4.6 buffers an SSG page's MISS until its entry is stored, so
+  // the render can no longer turn dynamic when headers go out, and a
+  // `revalidate = false` entry is sent with the one-year policy
+  // (build/templates/app-page-runtime.ts:2089-2117, CACHE_ONE_YEAR_SECONDS).
+  it("sends static headers on an RSC miss only once its entry is stored", async () => {
     const common = createCommonOptions();
 
     const response = await renderAppPageLifecycle({
@@ -4203,10 +5494,10 @@ describe("static routes under the default revalidate = false", () => {
     });
 
     expect(response.headers.get("x-vinext-cache")).toBe("MISS");
-    expect(response.headers.get("cache-control")).not.toBe(STATIC_CACHE_CONTROL);
-    expect(response.headers.get("cache-control")).toContain("no-store");
+    expect(response.headers.get("cache-control")).toBe(STATIC_CACHE_CONTROL);
     await response.arrayBuffer();
     await Promise.all(common.waitUntilPromises);
+    expect(common.isrSet.mock.calls.map(([key]) => key)).toEqual(["rsc:/posts/post"]);
   });
 
   // The literal route and the `[]` generateStaticParams route both render
@@ -4246,6 +5537,49 @@ describe("static routes under the default revalidate = false", () => {
     expect(response.headers.get("cache-control")).toBe(STATIC_CACHE_CONTROL);
     expect(response.headers.get("x-vinext-cache")).toBe("STATIC");
     await response.arrayBuffer();
+  });
+});
+
+describe("createRuntimePayloadMetadata", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("resolves a runtime prefetch's sorted vary params and floored stale time on finish, like Next.js", async () => {
+    // Next.js's staleTimeIterable.close() and finishAccumulatingVaryParams in
+    // the task after the runtime prerender's last stage (app-render.tsx:1997-2003).
+    const state = {
+      abortController: new AbortController(),
+      varyParams: new Set(["slug", "?", "id"]),
+    };
+    let peeks = 0;
+    const metadata = createRuntimePayloadMetadata(state, () => {
+      peeks++;
+      return { stale: 42.9 };
+    });
+    // Reads after creation still count: nothing resolves before finish.
+    state.varyParams.add("lang");
+    let settled = false;
+    void metadata.varyParams.then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    metadata.finish();
+    metadata.finish();
+    await expect(metadata.varyParams).resolves.toEqual(["?", "id", "lang", "slug"]);
+    await expect(metadata.staleTime).resolves.toBe(42);
+    expect(peeks).toBe(1);
+  });
+
+  it("falls back to staleTimes.static and settles when the render aborts", async () => {
+    vi.stubEnv("__NEXT_CLIENT_ROUTER_STATIC_STALETIME", "180");
+    const state = { abortController: new AbortController(), varyParams: null };
+    const metadata = createRuntimePayloadMetadata(state, () => undefined);
+    state.abortController.abort();
+    await expect(metadata.varyParams).resolves.toEqual([]);
+    await expect(metadata.staleTime).resolves.toBe(180);
   });
 });
 
@@ -4321,7 +5655,10 @@ describe("outgoing RSC payload metadata", () => {
       return response.headers.get("cache-control");
     };
 
-    expect(await render({ "page:/test": "test-page" })).toContain("s-maxage=60");
+    // These renders run as development, where every whole payload is
+    // `no-store` (#2995, vercel/next.js#97505). The partial payload still
+    // takes the uncacheable path, which sends its own header.
+    expect(await render({ "page:/test": "test-page" })).toBe("no-store");
     expect(
       await render({
         [APP_SKIPPED_LAYOUT_IDS_KEY]: ["layout:/"],
@@ -4360,8 +5697,8 @@ describe("outgoing RSC payload metadata", () => {
     process.env.__VINEXT_BUILD_ID = "deploy-test";
     const { options, getCapturedElement } = createRscOptions({
       element: {
-        [APP_ROOT_LAYOUT_KEY]: "/(shop)",
-        "layout:/(shop)": "shop-layout",
+        [APP_ROOT_LAYOUT_KEY]: "/!KHNob3Ap",
+        "layout:/!KHNob3Ap": "shop-layout",
         "page:/shop": "shop-page",
       },
     });
@@ -4380,12 +5717,12 @@ describe("outgoing RSC payload metadata", () => {
       schemaVersion: ARTIFACT_COMPATIBILITY_SCHEMA_VERSION,
       graphVersion: createArtifactCompatibilityGraphVersion({
         routePattern: "/test",
-        rootBoundaryId: "/(shop)",
+        rootBoundaryId: "/!KHNob3Ap",
       }),
       deploymentVersion: "deploy-test",
       appElementsSchemaVersion: APP_ELEMENTS_SCHEMA_VERSION,
       rscPayloadSchemaVersion: RSC_PAYLOAD_SCHEMA_VERSION,
-      rootBoundaryId: "/(shop)",
+      rootBoundaryId: "/!KHNob3Ap",
       renderEpoch: null,
     });
   });
@@ -4611,5 +5948,140 @@ describe("dev error reporting for invalid dynamic usage — issue #1195", () => 
     expect(consoleErrorSpy).not.toHaveBeenCalled();
 
     consoleErrorSpy.mockRestore();
+  });
+});
+
+describe("buffered stored MISS", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  function render(
+    overrides: Partial<
+      Omit<Parameters<typeof renderAppPageLifecycle>[0], "element" | "prepareElement">
+    > = {},
+    ssrHtml = "<html>page</html>",
+  ) {
+    const common = createCommonOptions();
+    return {
+      common,
+      response: renderAppPageLifecycle({
+        ...common.options,
+        isProduction: true,
+        loadSsrHandler: async () => ({
+          async handleSsr() {
+            return createStream([ssrHtml]);
+          },
+        }),
+        revalidateSeconds: 60,
+        ...overrides,
+      }),
+    };
+  }
+
+  // Next.js stores an ISR MISS before it sends it, and sends the string it
+  // stored with its ETag and the entry's policy, answering a matching
+  // If-None-Match with a 304 (server/response-cache/utils.ts,
+  // server/send-payload.ts).
+  it("sends a stored MISS with its ETag and policy, and a 304 when it matches", async () => {
+    const plain = render();
+    const sent = await plain.response;
+    await Promise.all(plain.common.waitUntilPromises.splice(0));
+    expect(plain.common.isrSet).toHaveBeenCalled();
+    const html = await sent.text();
+    const etag = generateETag(html);
+    expect(sent.status).toBe(200);
+    expect(sent.headers.get("ETag")).toBe(etag);
+    expect(sent.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
+    expect(sent.headers.get("x-vinext-cache")).toBe("MISS");
+
+    const conditional = render({ conditionalRequest: { ifNoneMatch: etag } });
+    const notModified = await conditional.response;
+    await Promise.all(conditional.common.waitUntilPromises.splice(0));
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("ETag")).toBe(etag);
+    expect(await notModified.text()).toBe("");
+  });
+
+  // Next.js answers a prerender whose render reported an error after its shell
+  // with a 500 carrying the error boundary output it rendered, never stored and
+  // without an ETag (build/templates/app-page-runtime.ts, `'error' in
+  // cacheEntry`).
+  it("answers a stored MISS whose render reported an error with a 500", async () => {
+    const failing = render(
+      {
+        renderToReadableStream(_element, options) {
+          // An error past the shell, which error.tsx renders around.
+          options?.onError?.(new Error("late failure"), undefined, undefined);
+          return createStream(["flight-data"]);
+        },
+      },
+      "<html>error.tsx</html>",
+    );
+    const response = await failing.response;
+    await Promise.all(failing.common.waitUntilPromises.splice(0));
+
+    expect(failing.common.isrSet).not.toHaveBeenCalled();
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has("x-vinext-cache")).toBe(false);
+    expect(response.headers.has("ETag")).toBe(false);
+    expect(await response.text()).toBe("<html>error.tsx</html>");
+  });
+
+  // Next.js buffers a stored MISS whatever generateEtags says; the flag only
+  // drops the ETag (server/send-payload.ts).
+  it("buffers a stored MISS with generateEtags: false, without an ETag", async () => {
+    vi.stubEnv("__VINEXT_GENERATE_ETAGS", "false");
+    const plain = render();
+    const sent = await plain.response;
+    await Promise.all(plain.common.waitUntilPromises.splice(0));
+    expect(plain.common.isrSet).toHaveBeenCalled();
+    expect(sent.headers.has("ETag")).toBe(false);
+    expect(sent.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
+    await expect(sent.text()).resolves.toBe("<html>page</html>");
+  });
+
+  // Next.js stores an RSC MISS before it sends it, and sends the stored payload,
+  // a Buffer, with the entry's policy and no ETag (build/templates/
+  // app-page-runtime.ts sends `RenderResult.fromStatic(cachedData.rscData)`).
+  it("sends a stored RSC MISS with the entry's policy and no ETag", async () => {
+    const rsc = render({ isRscRequest: true });
+    const sent = await rsc.response;
+    await Promise.all(rsc.common.waitUntilPromises.splice(0));
+    expect(rsc.common.isrSet).toHaveBeenCalledWith(
+      "rsc:/posts/post",
+      expect.objectContaining({ kind: "APP_PAGE" }),
+      expect.anything(),
+    );
+    expect(sent.status).toBe(200);
+    expect(sent.headers.has("ETag")).toBe(false);
+    expect(sent.headers.get("cache-control")).toBe("s-maxage=60, stale-while-revalidate");
+    expect(sent.headers.get("x-vinext-cache")).toBe("MISS");
+    await expect(sent.text()).resolves.toContain("flight-data");
+  });
+
+  // Next.js answers a failed prerender's Flight request with an empty 500, so
+  // the router discards it and loads the document instead.
+  it("answers a stored RSC MISS whose render reported an error with an empty 500", async () => {
+    const failing = render({
+      isRscRequest: true,
+      renderToReadableStream(_element, options) {
+        options?.onError?.(new Error("late failure"), undefined, undefined);
+        return createStream(["flight-data"]);
+      },
+    });
+    const response = await failing.response;
+    await Promise.all(failing.common.waitUntilPromises.splice(0));
+
+    expect(failing.common.isrSet).not.toHaveBeenCalled();
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.has("x-vinext-cache")).toBe(false);
+    await expect(response.text()).resolves.toBe("");
   });
 });

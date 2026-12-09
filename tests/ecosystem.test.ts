@@ -167,10 +167,12 @@ describe("nuqs", () => {
     expect(optimizedAdapter).not.toContain("vinext.navigationRuntime");
     expect(optimizedAdapter).not.toContain("node_modules/.pnpm/next@");
 
-    // Served to the browser, the bare import resolves to vinext's shim module.
+    // Served to the browser, the bare import resolves to vinext's public
+    // next/navigation facade (shims/next/navigation.ts), which re-exports the
+    // shim, so the library shares the app's shim module.
     const served = await fetch(`${baseUrl}/node_modules/.vite/deps/${optimizedAdapterFile}`);
     expect(served.status).toBe(200);
-    expect(await served.text()).toMatch(/from "[^"]*\/vinext\/dist\/shims\/navigation\.js"/);
+    expect(await served.text()).toMatch(/from "[^"]*\/vinext\/dist\/shims\/next\/navigation\.js"/);
   });
 });
 

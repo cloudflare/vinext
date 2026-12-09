@@ -93,6 +93,11 @@ export function createMiddlewareServerOnlyPlugin(options: {
     // then by hook order — pre-enforce hooks always beat normal-enforce ones
     // regardless of hook-level order.
     enforce: "pre",
+    // Only server environments other than RSC (see the resolveId hook), so
+    // the RSC and browser builds don't call into JS for each of their imports.
+    applyToEnvironment(environment) {
+      return isServerEnvironment(environment) && environment.name !== "rsc";
+    },
 
     buildStart() {
       // Reseed at the start of every build so consecutive `vite build`

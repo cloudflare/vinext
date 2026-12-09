@@ -235,6 +235,7 @@ export function trimRouteToInterceptSlotOwner<TRoute extends TrimmableRoute>(
 type RenderableWholeRoute = TrimmableRoute & {
   childrenSlot?: { ownerTreePath: string; state?: string } | null;
   page?: unknown;
+  pageIsDefault?: boolean;
 };
 
 /**
@@ -261,6 +262,10 @@ export function toWholeInterceptingRouteRender<TRoute extends RenderableWholeRou
   return {
     ...trimmed,
     page: ownerDefault,
+    // Whichever layout owns the children slot, the owner's default is what
+    // its children render: Next.js's `__DEFAULT__` segment (next-app-loader's
+    // `setSyntheticDefault` gives the interception host's children one).
+    pageIsDefault: ownerDefault != null,
     ...(childrenSlot &&
       ownsChildrenSlot && {
         childrenSlot: { ...childrenSlot, state: ownerDefault ? "default" : "unmatched" },

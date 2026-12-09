@@ -30,12 +30,9 @@ import {
   proxyExternalRequest,
 } from "../config/config-matchers.js";
 import { buildMiddlewarePrefetchSkipResponse } from "./pages-data-route.js";
-import {
-  cloneRequestWithHeaders,
-  cloneRequestWithUrl,
-  normalizeTrailingSlash,
-} from "./request-pipeline.js";
+import { cloneRequestWithUrl, normalizeTrailingSlash } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
+import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -51,12 +48,11 @@ import {
 } from "../utils/asset-prefix.js";
 import {
   detectPathnameLocale,
-  extractLocaleFromUrl,
   normalizeDefaultLocalePathname,
   stripI18nLocaleForApiRoute,
 } from "./pages-i18n.js";
 import { mergeRewriteQuery } from "../utils/query.js";
-import { restoreBasePath } from "../utils/base-path.js";
+import { resolveConfigRewriteBasePath, restoreBasePath } from "../utils/base-path.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import { publicFileRouteKey } from "../utils/public-file-path.js";
@@ -66,9 +62,9 @@ import {
 } from "./revalidation-request.js";
 import {
   methodNotAllowedResponse,
-  notFoundStaticAssetResponse,
   sanitizeMethodNotAllowedHeaders,
 } from "./http-error-responses.js";
+import { isNonHtmlSubresourceRequest } from "./non-html-sec-fetch-dest.js";
 import {
   markRouteCacheabilityDynamic,
   resetRouteCacheability,
@@ -80,12 +76,12 @@ import {
   setFrameworkRequestRoute,
 } from "./request-tracing.js";
 import {
+  MIDDLEWARE_SET_COOKIE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PRERENDER_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
-import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 
 function ruleUsesUnkeyedRequestCondition(rule: NextRedirect | NextRewrite): boolean {
   return [...(rule.has ?? []), ...(rule.missing ?? [])].some(
@@ -115,6 +111,8 @@ export type PagesRenderOptions = {
   isDataReq?: boolean;
   renderErrorPageOnMiss?: boolean;
   originalUrl?: string;
+  /** Render the 404 page without matching the URL, as the prerender's not-found endpoint does. */
+  notFoundPage?: boolean;
   /**
    * Patterns of `fallback: false` routes that rejected this path. Route
    * matching skips them, as Next.js's resolve-routes.ts skips `invokedOutputs`.
@@ -365,6 +363,8 @@ export type PagesPipelineDeps = {
         resolvedUrl: string,
         options?: PagesRenderOptions,
         stagedHeaders?: Headers,
+        /** Middleware's Set-Cookie values among `stagedHeaders`. */
+        middlewareSetCookies?: readonly string[],
       ) => Promise<Response>)
     | null;
   handleApi?:
@@ -373,6 +373,8 @@ export type PagesPipelineDeps = {
         apiUrl: string,
         ctx: unknown,
         stagedHeaders: Headers,
+        /** Middleware's Set-Cookie values among `stagedHeaders`. */
+        middlewareSetCookies: readonly string[],
       ) => Promise<Response>)
     | null;
   /**
@@ -449,7 +451,16 @@ export type PagesPipelineResult =
   // pre-refactor behavior.
   // `configAnswered`: a next.config redirect or external rewrite answered the
   // request itself, so no page or API route ran.
-  | { type: "response"; response: Response; defaultContentType?: string; configAnswered?: true }
+  // `finalCachePolicy` marks a response whose Cache-Control the pipeline owns
+  // (an unmatched data request's never-cache 404). A caller that restores an
+  // outer policy over a shared artifact must leave it as is.
+  | {
+      type: "response";
+      response: Response;
+      defaultContentType?: string;
+      configAnswered?: true;
+      finalCachePolicy?: true;
+    }
   // `handled`: an adapter-supplied callback (e.g. Node public-file serving) already
   // wrote the response to its own output; the adapter should just return.
   | { type: "handled" }
@@ -458,6 +469,8 @@ export type PagesPipelineResult =
       resolvedUrl: string;
       renderOptions: PagesRenderOptions | undefined;
       stagedHeaders: HeaderRecord;
+      /** Middleware's Set-Cookie values, without next.config header cookies. */
+      middlewareSetCookies: string[];
       /** Post-middleware request headers — dev adapters apply these to req.headers before SSR. */
       requestHeaders: Headers;
       middlewareStatus: number | undefined;
@@ -475,6 +488,8 @@ export type PagesPipelineResult =
       /** True only when next.config rewrites changed API resolution. */
       configRewriteFired: boolean;
       stagedHeaders: HeaderRecord;
+      /** Middleware's Set-Cookie values, without next.config header cookies. */
+      middlewareSetCookies: string[];
       /** Post-middleware request headers — dev adapters apply these to req.headers before API handler. */
       requestHeaders: Headers;
       middlewareStatus: number | undefined;
@@ -484,6 +499,33 @@ export type PagesPipelineResult =
   // `render`/`api` intent via `hasAppDir`, not here. Kept as forward-compat surface
   // for a future pipeline-level passthrough; prod/worker adapters never observe it.
   | { type: "next" };
+
+/**
+ * The status a direct request receives for a source the image endpoint runs
+ * through the pipeline without rendering: the pipeline's own response, else
+ * middleware's status or the page's, a missing page being a 404. An API route
+ * answers what its handler returns, which is no file either way, so it counts
+ * as a success. Null when the pipeline served the request itself.
+ */
+export function pagesImageSourceStatus(
+  result: PagesPipelineResult,
+  pageExists: (pathname: string) => boolean,
+): number | null {
+  switch (result.type) {
+    case "response":
+      return result.response.status;
+    case "render":
+      return (
+        result.middlewareStatus ??
+        (pageExists(result.resolvedUrl.split("#", 1)[0].split("?", 1)[0]) ? 200 : 404)
+      );
+    case "api":
+      return result.middlewareStatus ?? 200;
+    case "handled":
+    case "next":
+      return null;
+  }
+}
 
 /**
  * Run the Pages Router request pipeline.
@@ -554,14 +596,9 @@ export async function runPagesRequest(
   // Step 3: Build pre-middleware request context
   const reqCtx: RequestContext = requestContextFromRequest(request);
   const requestHostname = i18nConfig ? url.hostname : "";
-  const requestConfigMatchPathname = i18nConfig
-    ? normalizeDefaultLocalePathname(requestConfigPathname, i18nConfig, {
-        hostname: requestHostname,
-      })
-    : requestConfigPathname;
-  // Header matching re-adds the root's trailing slash exactly where Next.js
+  // Config matching re-adds the root's trailing slash exactly where Next.js
   // does, so a root rule's `/:nextInternalLocale(...)/` source matches.
-  const requestHeaderMatchPathname = i18nConfig
+  const requestConfigMatchPathname = i18nConfig
     ? normalizeDefaultLocalePathname(requestConfigPathname, i18nConfig, {
         hostname: requestHostname,
         restoreRootTrailingSlash: deps.restoreLocaleRootTrailingSlash,
@@ -586,6 +623,7 @@ export async function runPagesRequest(
           redirect.destination,
           deps.rawSearch ?? search,
           redirect.destinationQuery,
+          i18nConfig?.domains,
         ),
       );
       return {
@@ -600,17 +638,6 @@ export async function runPagesRequest(
   }
 
   // Step 5: Middleware
-  // Read before middleware runs: its request-header override can drop the
-  // prerender step's 404 marker, which is Vinext's, not the app's.
-  const isPrerenderNotFound = isPrerenderNotFoundRequest(request);
-  // The path binds the marker to that request, as in the page handler: a
-  // same-origin subrequest that forwards the incoming headers still matches
-  // its own route.
-  const isPrerenderNotFoundPath =
-    isPrerenderNotFound &&
-    isPrerenderNotFoundPathname(
-      i18nConfig ? extractLocaleFromUrl(pathname, i18nConfig).url : pathname,
-    );
   const originalResolvedUrl = pathname + search;
   let resolvedUrl = originalResolvedUrl;
   let resolvedPathnameIsRequestPathname = true;
@@ -624,14 +651,15 @@ export async function runPagesRequest(
   });
   const middlewareHeaders: HeaderRecord = {};
   // Middleware's own cookies, which Next.js keeps ahead of an external
-  // rewrite's upstream cookies.
+  // rewrite's upstream cookies and of a handler's res.setHeader("Set-Cookie").
+  // Config headers are staged into middlewareHeaders later and are excluded.
   let middlewareCookies: string[] = [];
   const mergeConfigHeadersIntoEarlyResponse = (response: Response): Response => {
     if (configHeaders.length === 0) return response;
     const matchedConfigHeaders: HeaderRecord = {};
     applyConfigHeadersToHeaderRecord(matchedConfigHeaders, {
       configHeaders,
-      pathname: requestHeaderMatchPathname,
+      pathname: requestConfigMatchPathname,
       requestContext: reqCtx,
       basePathState,
       middlewareHeaders: response.headers,
@@ -755,6 +783,8 @@ export async function runPagesRequest(
     // Collect middleware response headers (Set-Cookie as array, same logic as both prod copies)
     if (result.responseHeaders) {
       for (const [key, value] of result.responseHeaders) {
+        // vinext's own marker, which middleware can't forge.
+        if (key.toLowerCase() === VINEXT_PRERENDER_RENDER_ERROR_HEADER) continue;
         if (key === "set-cookie") {
           const existing = middlewareHeaders[key];
           if (Array.isArray(existing)) {
@@ -791,21 +821,24 @@ export async function runPagesRequest(
   }
 
   // Step 6: Unpack middleware request headers
+  // Unpacking strips every x-middleware-* signal from the staged record. The
+  // page render still gets middleware's internal cookie copy among its staged
+  // headers: the response stage reads it to skip the shared cache entry
+  // (pages-response-stage.ts). The client response never carries it.
+  const middlewareSetCookieCopy = middlewareHeaders[MIDDLEWARE_SET_COOKIE_HEADER];
+  const stagedRenderHeaders = (): Headers => {
+    const headers = headersFromRecord(middlewareHeaders);
+    if (middlewareSetCookieCopy === undefined) return headers;
+    for (const value of [middlewareSetCookieCopy].flat()) {
+      headers.append(MIDDLEWARE_SET_COOKIE_HEADER, value);
+    }
+    return headers;
+  };
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
     middlewareHeaders,
     request,
   );
   request = postMwReq;
-  if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
-    // The page handler reads the marker from this request, against the
-    // rewritten path. Keep it only on the 404 request itself, whatever a
-    // middleware request-header override did, so a subrequest that forwards
-    // the marker renders its rewrite destination.
-    const headers = new Headers(request.headers);
-    if (isPrerenderNotFoundPath) headers.set(VINEXT_PRERENDER_NOT_FOUND_HEADER, "1");
-    else headers.delete(VINEXT_PRERENDER_NOT_FOUND_HEADER);
-    request = cloneRequestWithHeaders(request, headers);
-  }
   const pathnameForResolvedUrl = (value: string): string => value.split("#", 1)[0].split("?", 1)[0];
   const rewriteRequestContext = (): RequestContext => ({
     ...postMwReqCtx,
@@ -815,10 +848,27 @@ export async function runPagesRequest(
 
   const matchResolvedPathname = (p: string): string =>
     i18nConfig ? normalizeDefaultLocalePathname(p, i18nConfig, { hostname: requestHostname }) : p;
+  // Next.js inserts the default locale into the request pathname (and
+  // NextURL's forceLocale into middleware rewrite targets), but later rules
+  // match a config rewrite's destination as-is (resolve-routes.ts). Without
+  // this, `/a` -> `/b` followed by `/en/b` -> `/c` chained on a default-locale
+  // request where Next.js stops at `/b`.
+  let configRewriteFired = false;
   const configSourcePathname = (): string =>
     resolvedPathnameIsRequestPathname
       ? requestConfigMatchPathname
-      : matchResolvedPathname(resolvedPathname);
+      : configRewriteFired
+        ? resolvedPathname
+        : matchResolvedPathname(resolvedPathname);
+  const matchConfigRewrite = (rewrite: NextRewrite): string | null =>
+    matchRewrite(
+      configSourcePathname(),
+      [rewrite],
+      rewriteRequestContext(),
+      currentBasePathState(),
+      configSourcePathname(),
+      conditionalRewriteCacheability,
+    );
   const matchedPathnameForRoute = (routePattern: string | undefined): string => {
     const matchedPathname = routePattern ? patternToNextFormat(routePattern) : resolvedPathname;
     if (!i18nConfig) return matchedPathname;
@@ -860,7 +910,7 @@ export async function runPagesRequest(
   if (configHeaders.length) {
     applyConfigHeadersToHeaderRecord(middlewareHeaders, {
       configHeaders,
-      pathname: requestHeaderMatchPathname,
+      pathname: requestConfigMatchPathname,
       requestContext: reqCtx,
       basePathState,
       recordCacheability: deps.recordCacheability,
@@ -904,22 +954,15 @@ export async function runPagesRequest(
   // Step 9: beforeFiles rewrites
   // Next.js server-utils.ts applies every beforeFiles rule in sequence and
   // continues afterFiles/fallback rules until a destination resolves.
-  let configRewriteFired = false;
   for (const rewrite of configRewrites.beforeFiles ?? []) {
-    const rewritten = matchRewrite(
-      configSourcePathname(),
-      [rewrite],
-      rewriteRequestContext(),
-      currentBasePathState(),
-      configSourcePathname(),
-      conditionalRewriteCacheability,
-    );
+    const rewritten = matchConfigRewrite(rewrite);
     if (rewritten) {
       if (isExternalUrl(rewritten)) return proxyConfigRewrite(rewritten);
-      resolvedUrl = mergeRewriteQuery(resolvedUrl, rewritten);
+      const destination = resolveConfigRewriteBasePath(rewritten, rewrite, basePath);
+      resolvedUrl = mergeRewriteQuery(resolvedUrl, destination.destination);
       resolvedPathname = pathnameForResolvedUrl(resolvedUrl);
       resolvedPathnameIsRequestPathname = false;
-      resolvedPathnameHasBasePath = !basePath || rewrite.basePath !== false;
+      resolvedPathnameHasBasePath = destination.hasBasePath;
       configRewriteFired = true;
     }
   }
@@ -941,19 +984,27 @@ export async function runPagesRequest(
   // Like Next.js, only a pathname under the basePath resolves to a file, API
   // route, or page. A rewrite's destination decides this, not the request.
   const isOutsideBasePathUnclaimed = () => basePath && !resolvedPathnameHasBasePath;
+  // A subresource (an image, a font...) gets the plain-text 404 too, as in
+  // Next.js's router-server.ts `isNonHtmlSecFetchDest()` check.
+  const isPlainTextNotFound = () =>
+    isMissingBuildAsset() ||
+    isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"));
   // Like Next.js, keep the routing response headers (config headers and
-  // middleware next() headers) on the outside-basePath 404.
+  // middleware next() headers) and the middleware status on the
+  // outside-basePath 404, as on any other response.
   const outOfBasePathNotFound = (): PagesPipelineResult => ({
     type: "response",
-    response: isMissingBuildAsset()
-      ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders))
-      : mergeHeaders(
-          new Response("This page could not be found", {
-            status: 404,
-            headers: { "Content-Type": "text/html; charset=utf-8" },
-          }),
-          middlewareHeaders,
-        ),
+    response: finalizeMissingStaticAssetResponse(
+      mergeHeaders(
+        new Response("This page could not be found", {
+          status: 404,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+        middlewareHeaders,
+        middlewareStatus,
+      ),
+      isPlainTextNotFound(),
+    ),
   });
 
   const handleResolvedApiRoute = async (): Promise<PagesPipelineResult | null> => {
@@ -981,6 +1032,7 @@ export async function runPagesRequest(
         apiLookupUrl,
         deps.ctx ?? null,
         headersFromRecord(middlewareHeaders),
+        middlewareCookies,
       );
       const merged = mergeHeaders(
         response,
@@ -1008,6 +1060,7 @@ export async function runPagesRequest(
       apiUrl: apiLookupUrl,
       configRewriteFired,
       stagedHeaders: middlewareHeaders,
+      middlewareSetCookies: middlewareCookies,
       requestHeaders: request.headers,
       middlewareStatus,
     };
@@ -1065,22 +1118,16 @@ export async function runPagesRequest(
     let outcome: { match: PageRouteMatch | null } | undefined;
     while (cursor.next < cursor.rules.length) {
       const rewrite = cursor.rules[cursor.next++];
-      const rewritten = matchRewrite(
-        configSourcePathname(),
-        [rewrite],
-        rewriteRequestContext(),
-        currentBasePathState(),
-        configSourcePathname(),
-        conditionalRewriteCacheability,
-      );
+      const rewritten = matchConfigRewrite(rewrite);
       if (!rewritten) continue;
       if (isExternalUrl(rewritten)) {
         return { result: await proxyConfigRewrite(rewritten) };
       }
-      resolvedUrl = mergeRewriteQuery(resolvedUrl, rewritten);
+      const destination = resolveConfigRewriteBasePath(rewritten, rewrite, basePath);
+      resolvedUrl = mergeRewriteQuery(resolvedUrl, destination.destination);
       resolvedPathname = pathnameForResolvedUrl(resolvedUrl);
       resolvedPathnameIsRequestPathname = false;
-      resolvedPathnameHasBasePath = !basePath || rewrite.basePath !== false;
+      resolvedPathnameHasBasePath = destination.hasBasePath;
       configRewriteFired = true;
       const filesystemResult = await serveFilesystemRoute(resolvedPathname, cursor.phase);
       if (filesystemResult) return { result: filesystemResult };
@@ -1094,13 +1141,8 @@ export async function runPagesRequest(
   };
 
   // Step 12: afterFiles rewrites
-  // The prerender step's request for the 404 page is a route miss, as in
-  // Next.js, even where a top-level dynamic route would match it. The page
-  // handler agrees, so the miss defers to fallback rewrites like any other.
   let pageMatch =
-    !isOutsideBasePathUnclaimed() &&
-    deps.matchPageRoute &&
-    !(resolvedPathnameIsRequestPathname && isPrerenderNotFoundPath)
+    !isOutsideBasePathUnclaimed() && deps.matchPageRoute
       ? deps.matchPageRoute(resolvedPathname, request)
       : null;
   // matchPageRoute is a route-table scan; only re-run it below if afterFiles
@@ -1195,32 +1237,32 @@ export async function runPagesRequest(
     // Convert staged middleware headers to a Web Headers object for renderPage.
     // Adapters that need to inject per-request values (e.g. CSP nonces) into the
     // rendered HTML can access them via this argument.
-    let stagedHeaders = headersFromRecord(middlewareHeaders);
+    let stagedHeaders = stagedRenderHeaders();
 
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
     }
-    let response = await deps.renderPage(request, resolvedUrl, initialRenderOptions, stagedHeaders);
+    let response = await deps.renderPage(
+      request,
+      resolvedUrl,
+      initialRenderOptions,
+      stagedHeaders,
+      middlewareCookies,
+    );
 
     // Fallback rewrites if 404 + deferred
     let matchedFallbackRewrite = false;
     if (response.status === 404 && shouldDeferErrorPageOnMiss && fallbackCursor.rules.length) {
       while (fallbackCursor.next < fallbackCursor.rules.length) {
         const rewrite = fallbackCursor.rules[fallbackCursor.next++];
-        const fallbackRewrite = matchRewrite(
-          configSourcePathname(),
-          [rewrite],
-          rewriteRequestContext(),
-          currentBasePathState(),
-          configSourcePathname(),
-          conditionalRewriteCacheability,
-        );
+        const fallbackRewrite = matchConfigRewrite(rewrite);
         if (!fallbackRewrite) continue;
         if (isExternalUrl(fallbackRewrite)) return proxyConfigRewrite(fallbackRewrite);
-        resolvedUrl = mergeRewriteQuery(resolvedUrl, fallbackRewrite);
+        const destination = resolveConfigRewriteBasePath(fallbackRewrite, rewrite, basePath);
+        resolvedUrl = mergeRewriteQuery(resolvedUrl, destination.destination);
         resolvedPathname = pathnameForResolvedUrl(resolvedUrl);
         resolvedPathnameIsRequestPathname = false;
-        resolvedPathnameHasBasePath = !basePath || rewrite.basePath !== false;
+        resolvedPathnameHasBasePath = destination.hasBasePath;
         configRewriteFired = true;
         const fallbackFilesystemResult = await serveFilesystemRoute(resolvedPathname, "fallback");
         if (fallbackFilesystemResult) return fallbackFilesystemResult;
@@ -1237,6 +1279,7 @@ export async function runPagesRequest(
           resolvedUrl,
           reportsNoFallback(renderPageMatch) ? { reportNoFallback: true } : undefined,
           stagedHeaders,
+          middlewareCookies,
         );
         matchedFallbackRewrite = true;
         if (response.status !== 404 || response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)) {
@@ -1278,7 +1321,7 @@ export async function runPagesRequest(
         renderPageMatch = resumed.match;
         resumedPastNoFallback = true;
       }
-      stagedHeaders = headersFromRecord(middlewareHeaders);
+      stagedHeaders = stagedRenderHeaders();
       response = await deps.renderPage(
         request,
         resolvedUrl,
@@ -1291,6 +1334,7 @@ export async function runPagesRequest(
           : // Nothing else answers: the rejecting page renders its own 404.
             { ...rejectingRenderOptions, noFallbackRejected: rejected },
         stagedHeaders,
+        middlewareCookies,
       );
       if (!resumed) break;
     }
@@ -1309,25 +1353,44 @@ export async function runPagesRequest(
 
     // Deferred 404 re-render
     if (response.status === 404 && shouldDeferErrorPageOnMiss && !matchedFallbackRewrite) {
-      response = await deps.renderPage(request, resolvedUrl, undefined, stagedHeaders);
+      response = await deps.renderPage(
+        request,
+        resolvedUrl,
+        undefined,
+        stagedHeaders,
+        middlewareCookies,
+      );
     }
 
     const matchedPathHeaders = { ...middlewareHeaders };
+    // Next.js router-server.ts answers a middleware app's data miss with a
+    // JSON 404 naming the requested path instead of rendering the 404 page.
     if (
       (isDataReq || isDataRequest) &&
       deps.hasMiddleware &&
       !renderPageMatch &&
       response.status === 404 &&
-      (middlewareStatus === undefined || middlewareStatus === 200 || middlewareStatus === 404)
+      (middlewareStatus === undefined || middlewareStatus === 200 || middlewareStatus === 404) &&
+      // Next.js answers a subresource's data miss with the plain-text 404
+      // before its middleware soft miss, as the page handler did.
+      !isPlainTextNotFound()
     ) {
       const headers = new Headers(response.headers);
       headers.set("content-type", "application/json");
       headers.set("x-nextjs-matched-path", matchResolvedPathname(pathname));
-      const notFoundResponse = new Response("{}", { status: 200, headers });
+      const notFoundResponse = mergeHeaders(
+        new Response("{}", { status: 404, headers }),
+        matchedPathHeaders,
+        undefined,
+      );
+      // Applied after the merge, so staged config or middleware headers can't
+      // restore a cacheable policy (including adapter-owned edge headers).
+      applyCdnResponseHeaders(notFoundResponse.headers, { cacheControl: NEVER_CACHE_CONTROL });
       return {
         type: "response",
-        response: mergeHeaders(notFoundResponse, matchedPathHeaders, undefined),
+        response: notFoundResponse,
         defaultContentType: "application/json",
+        finalCachePolicy: true,
       };
     }
     if (
@@ -1399,6 +1462,7 @@ export async function runPagesRequest(
           : undefined,
     // A resumed intent's headers replace the flushed ones, so keep each set.
     stagedHeaders: { ...middlewareHeaders },
+    middlewareSetCookies: middlewareCookies,
     requestHeaders: request.headers,
     middlewareStatus,
     isDataReq,

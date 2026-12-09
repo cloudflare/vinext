@@ -286,6 +286,26 @@ describe("cache callable Flight transport", () => {
     ).resolves.toEqual(["acme", "eu"]);
   });
 
+  // Like Next.js (app-render/encryption.ts), a closure over a plain function
+  // fails with Flight's message instead of reaching the cache function
+  // (test/e2e/app-dir/use-cache-close-over-function).
+  it("fails a capture Flight can't serialize with Flight's message", async () => {
+    const fn = vi.fn(async (captures: unknown) => captures);
+    const cached = registerCachedFunction(fn, "test:function-capture", "", {
+      captureCount: 1,
+      serverReferenceId: "test#function-capture",
+    });
+    const envelope = encryptCacheCaptures("test#function-capture", [() => 42]);
+
+    await expect(envelope.encrypted).rejects.toThrow(
+      /Functions cannot be passed directly to Client Components/,
+    );
+    await expect(cached(envelope)).rejects.toThrow(
+      /Functions cannot be passed directly to Client Components/,
+    );
+    expect(fn).not.toHaveBeenCalled();
+  });
+
   it("never decrypts the first argument of a function without captures", async () => {
     const value = { type: "use-cache-captures", encrypted: "plain-data" };
     const cached = registerCachedFunction(async (arg: unknown) => arg, "test:no-captures", "", {

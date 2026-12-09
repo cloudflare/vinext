@@ -8,9 +8,12 @@ import { isNextStaticPath } from "../utils/asset-prefix.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import {
   handleConfiguredImageOptimization,
+  imageSourceStatusResponse,
   invalidImageSourceResponse,
   isImageSourceBodyStatus,
+  isImageSourceErrorResponse,
   markImageBuildAsset,
+  markInternalImageUpstream,
   type ImageConfig,
   type ImageOptimizationSignal,
 } from "./image-optimization.js";
@@ -18,6 +21,7 @@ import { VINEXT_PRERENDER_SPECIAL_ERROR_HEADER } from "./headers.js";
 import type { VinextAssetFetcher } from "./multi-stage.js";
 import { attachRequestCfMetadata, cloneRequestWithUrl } from "./request-pipeline.js";
 import { readStaticFileSignal, readStaticFileSignalRequestHeaders } from "./static-file-signal.js";
+import { fetchWorkerRemoteImage } from "./worker-remote-image.js";
 import { createStaticAssetRequest, mergeHeaders } from "./worker-utils.js";
 
 export type WorkerImageSourceOptions = {
@@ -28,7 +32,9 @@ export type WorkerImageSourceOptions = {
   /**
    * Run `sourceRequest`, a GET without the caller's headers, through the
    * application pipeline and return the public file it selects with a 2xx
-   * outcome, or null.
+   * outcome, the pipeline's own 2xx response marked with
+   * `markInternalImageUpstream` when it selects none, a response carrying the
+   * pipeline's status otherwise, or null.
    */
   fetchPublicFile(sourceRequest: Request): Promise<Response | null>;
 };
@@ -76,7 +82,8 @@ function resolveNextStaticFile(
 /**
  * Fetch a local image source. Build output is fetched from the asset binding,
  * which serves it before the Worker and its middleware. Any other source is
- * served only when the application pipeline selects a public file for it.
+ * what the application pipeline answers for it with a 2xx: the public file it
+ * selects, or its own response (an external rewrite, a route handler).
  */
 export async function fetchWorkerImageSource(
   imageUrl: string,
@@ -111,9 +118,13 @@ export async function fetchWorkerImageSource(
   const sourceResponse = await options.fetchPublicFile(
     attachRequestCfMetadata(new Request(sourceUrl, { signal: request.signal }), request),
   );
-  if (sourceResponse && isImageSourceBodyStatus(sourceResponse.status)) return sourceResponse;
-  if (sourceResponse) cancelResponseBody(sourceResponse);
-  return invalidImageSourceResponse();
+  if (sourceResponse === null) return invalidImageSourceResponse();
+  if (isImageSourceErrorResponse(sourceResponse)) return sourceResponse;
+  if (isImageSourceBodyStatus(sourceResponse.status)) return sourceResponse;
+  cancelResponseBody(sourceResponse);
+  // Like Next.js' fetchInternalImage, keep the status the source was answered
+  // with, such as middleware's denial or a missing file's 404.
+  return imageSourceStatusResponse(sourceResponse.status);
 }
 
 /**
@@ -136,21 +147,59 @@ export function withStagedCacheControl(asset: Response, cacheControl: string | n
  * Return the public file a framework static-file signal selects, provided the
  * pipeline answered with a body-bearing 2xx outcome. The file is fetched with middleware's
  * request header overrides, as resolveStaticAssetSignal fetches it, and keeps
- * the Cache-Control the pipeline staged.
+ * the Cache-Control the pipeline staged. Any other 2xx outcome, such as an
+ * external rewrite's proxied response or a route handler's image, is the
+ * source itself, as Next.js' fetchInternalImage serves whatever 2xx body the
+ * router answers. Otherwise, return the image endpoint's answer for the
+ * pipeline's status.
  */
 export function fetchSignalledPublicFile(
   response: Response,
   sourceRequest: Request,
   assets: VinextAssetFetcher,
-): Promise<Response> | null {
+): Promise<Response> {
   const signal = isImageSourceBodyStatus(response.status) ? readStaticFileSignal(response) : null;
+  // A bodiless 2xx, such as the placeholder a split request stage answers for
+  // a source only the response stage renders, keeps the status answer below.
+  if (signal === null && isImageSourceBodyStatus(response.status) && response.body !== null) {
+    // The image handler reads it whole, up to images.maximumResponseBody.
+    return Promise.resolve(markInternalImageUpstream(response));
+  }
   const requestHeaders = readStaticFileSignalRequestHeaders(response);
   const stagedCacheControl = response.headers.get("Cache-Control");
   cancelResponseBody(response);
-  if (signal === null) return null;
+  if (signal === null) return Promise.resolve(imageSourceStatusResponse(response.status));
   return Promise.resolve(
     assets.fetch(createStaticAssetRequest(signal, sourceRequest, requestHeaders)),
   ).then((asset) => withStagedCacheControl(asset, stagedCacheControl));
+}
+
+/**
+ * Handle a Worker image request with the configured optimizer. A remote
+ * source images.remotePatterns (or images.domains) allows is fetched with
+ * {@link fetchWorkerRemoteImage}, as Next.js' default loader sends it through
+ * the endpoint; any other source with `fetchLocalSource`.
+ */
+export function handleWorkerImageOptimization(
+  request: Request,
+  fetchLocalSource: (sourceUrl: string, request: Request) => Promise<Response>,
+  allowedWidths: number[] | undefined,
+  imageConfig: ImageConfig | undefined,
+): Promise<Response> {
+  return handleConfiguredImageOptimization(
+    request,
+    (sourceUrl, sourceRequest) =>
+      /^https?:\/\//i.test(sourceUrl)
+        ? fetchWorkerRemoteImage(sourceUrl, {
+            dangerouslyAllowLocalIP: imageConfig?.dangerouslyAllowLocalIP === true,
+            maximumResponseBody: imageConfig?.maximumResponseBody ?? 50_000_000,
+            maximumRedirects: imageConfig?.maximumRedirects ?? 3,
+          })
+        : fetchLocalSource(sourceUrl, sourceRequest),
+    allowedWidths,
+    imageConfig,
+    { allowRemote: true },
+  );
 }
 
 /**
@@ -169,7 +218,7 @@ export async function serveWorkerImageOptimization(
   const imageUrl = new URL(request.url);
   imageUrl.search = signal.search;
   const imageRequest = cloneRequestWithUrl(request, imageUrl.href);
-  const response = await handleConfiguredImageOptimization(
+  const response = await handleWorkerImageOptimization(
     // Format negotiation reads the request headers after middleware's overrides.
     signal.requestHeaders
       ? new Request(imageRequest, { headers: signal.requestHeaders })

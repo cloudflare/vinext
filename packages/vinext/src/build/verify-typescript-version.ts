@@ -54,7 +54,7 @@ export function isOlderThanMinimumTypeScript(version: string): boolean {
   return match[4] !== undefined;
 }
 
-function hasTypeScriptFile(dir: string, visited = new Set<string>()): boolean {
+export function hasTypeScriptFile(dir: string, visited = new Set<string>()): boolean {
   // Next's recursiveReadDir follows directory links; a cycle stops here.
   let realDir: string;
   try {

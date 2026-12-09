@@ -13,6 +13,7 @@
  *    config exports.
  */
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 import { describe, it, expect, afterEach } from "vite-plus/test";
 import {
   generateImageAdaptersModule,
@@ -28,7 +29,10 @@ import {
   generateAppRequestRscEntry,
   generateRscEntry,
 } from "../packages/vinext/src/entries/app-rsc-entry.js";
-import { readPagesRouterEntrySource } from "./worker-entry-source.js";
+import {
+  readPagesRouterEntrySource,
+  readWorkerImageOptimizationSource,
+} from "./worker-entry-source.js";
 import { imagesOptimizer } from "../packages/cloudflare/src/images/images-optimizer.js";
 import createCloudflareImageOptimizer from "../packages/cloudflare/src/images/images-optimizer.runtime.js";
 
@@ -40,6 +44,7 @@ describe("generateImageAdaptersModule", () => {
   it("emits a no-op registrar when no optimizer is configured", () => {
     for (const images of [undefined, {}, { optimizer: undefined }]) {
       const code = generateImageAdaptersModule(images);
+      expect(code).toContain("export function createConfiguredImageOptimizer() { return null; }");
       expect(code).toContain("export function registerConfiguredImageOptimizer() {}");
       expect(code).not.toContain("import");
       expect(code).not.toContain("setImageOptimizer");
@@ -50,9 +55,7 @@ describe("generateImageAdaptersModule", () => {
     const code = generateImageAdaptersModule({ optimizer: { adapter: "my-image-adapter" } });
     expect(code).toContain(`import __vinextImageOptimizerFactory from "my-image-adapter";`);
     expect(code).toContain(`import { setImageOptimizer } from "vinext/server/image-optimization";`);
-    expect(code).toContain(
-      "setImageOptimizer(__vinextImageOptimizerFactory({ env, options: undefined }));",
-    );
+    expect(code).toContain("return __vinextImageOptimizerFactory({ env, options: undefined });");
   });
 
   it("inlines descriptor options and forwards them to the factory", () => {
@@ -63,8 +66,51 @@ describe("generateImageAdaptersModule", () => {
       },
     });
     expect(code).toContain(
-      `setImageOptimizer(__vinextImageOptimizerFactory({ env, options: {"binding":"MY_IMAGES"} }));`,
+      `return __vinextImageOptimizerFactory({ env, options: {"binding":"MY_IMAGES"} });`,
     );
+  });
+
+  it("creates Node backends without global registration and registers Workers only once", () => {
+    const code = generateImageAdaptersModule({
+      optimizer: { adapter: "my-image-adapter", options: { binding: "MY_IMAGES" } },
+    });
+    const env = { IMAGES: {} };
+    const factoryCalls: { env: unknown; options: unknown }[] = [];
+    const registrations: unknown[] = [];
+    const loadModule = () =>
+      runInNewContext(
+        code.replace(/^import .*\n/gm, "").replace(/^export /gm, "") +
+          "\n({ createConfiguredImageOptimizer, registerConfiguredImageOptimizer });",
+        {
+          process: { env: {} },
+          __vinextImageOptimizerFactory: (input: { env: unknown; options: unknown }) => {
+            factoryCalls.push(input);
+            return { id: factoryCalls.length };
+          },
+          setImageOptimizer: (optimizer: unknown) => registrations.push(optimizer),
+        },
+      ) as {
+        createConfiguredImageOptimizer(env: unknown): unknown;
+        registerConfiguredImageOptimizer(env: unknown): void;
+      };
+
+    const nodeModule = loadModule();
+    const firstBackend = nodeModule.createConfiguredImageOptimizer(env);
+    const secondBackend = nodeModule.createConfiguredImageOptimizer(env);
+    expect(firstBackend).not.toBe(secondBackend);
+    expect(factoryCalls).toEqual([
+      { env, options: { binding: "MY_IMAGES" } },
+      { env, options: { binding: "MY_IMAGES" } },
+    ]);
+    nodeModule.registerConfiguredImageOptimizer(env);
+    expect(factoryCalls).toHaveLength(2);
+    expect(registrations).toEqual([]);
+
+    const workerModule = loadModule();
+    workerModule.registerConfiguredImageOptimizer(env);
+    workerModule.registerConfiguredImageOptimizer(env);
+    expect(factoryCalls).toHaveLength(3);
+    expect(registrations).toEqual([{ id: 3 }]);
   });
 
   it("guards against double registration", () => {
@@ -134,7 +180,7 @@ describe("image optimizer registry", () => {
     expect(transformCalled).toBe(true);
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Type")).toBe("image/webp");
-    expect(response.headers.get("Cache-Control")).toContain("immutable");
+    expect(response.headers.get("Cache-Control")).toBe("public, max-age=14400, must-revalidate");
   });
 
   it("preserves `this` for an optimizer implemented as a class instance", async () => {
@@ -372,7 +418,10 @@ describe("registration is wired into the router/runtime entries", () => {
     const code = readPagesRouterEntrySource();
     expect(code).toContain('from "virtual:vinext-image-adapters"');
     expect(code).toContain("registerConfiguredImageOptimizer(env)");
-    expect(code).toContain("handleConfiguredImageOptimization(");
+    // Through the Worker helper, which runs the configured optimizer and
+    // fetches an allowed remote source as Next.js' default loader does.
+    expect(code).toContain("handleWorkerImageOptimization(");
+    expect(readWorkerImageOptimizationSource()).toContain("handleConfiguredImageOptimization(");
     // No longer wires the Cloudflare Images binding inline.
     expect(code).not.toContain("env.IMAGES");
   });

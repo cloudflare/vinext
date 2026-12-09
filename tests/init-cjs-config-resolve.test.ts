@@ -77,13 +77,15 @@ export default function Page() { return <p>{tailwindConfig.theme.tokenMarker}</p
 // extensionlessly. `.cts` is covered defensively for TypeScript CJS configs;
 // Next.js has matching .cts PostCSS config coverage.
 describe("vinext init CJS config extensionless import", () => {
+  // A full five-stage App Router build, measured at ~33 s on an idle
+  // machine, like the other buildApp() tests' 120 s budget.
   it("resolves an extensionless import of a renamed tailwind.config.cjs", async () => {
     await buildAppWithExtensionlessTailwindConfig(
       "tailwind.config.cjs",
       `module.exports = { content: ["./app/**/*.{ts,tsx}"], theme: { tokenMarker: "tailwind-cjs-token" } };`,
       "tailwind-cjs-token",
     );
-  }, 30000);
+  }, 120_000);
 
   it("resolves an extensionless import of a TypeScript tailwind.config.cts", async () => {
     // .cts is not produced by `vinext init`, but Next.js supports TypeScript
@@ -96,5 +98,5 @@ const config: TailwindConfig = { content: ["./app/**/*.{ts,tsx}"], theme: { toke
 module.exports = config;`,
       "tailwind-cts-token",
     );
-  }, 30000);
+  }, 120_000);
 });

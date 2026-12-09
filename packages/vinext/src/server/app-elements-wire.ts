@@ -15,18 +15,67 @@ import type { BfcacheSegmentIdentity } from "./bfcache-identity.js";
 import { compareStrings } from "../utils/compare.js";
 import { isUnknownRecord } from "../utils/record.js";
 import {
+  createAppElementsWireLayoutId,
   createAppElementsWireSlotId,
+  createAppElementsWireTemplateId,
+  decodeAppElementsWireTreePath,
+  encodeAppElementsWireTreePath,
   isAppElementsWireSlotId,
   parseAppElementsWireElementKey,
   type AppElementsWireElementKey,
 } from "./app-elements-wire-key.js";
+import {
+  createSegmentRequestKeyPartFromFolderName,
+  parseSegmentRequestKeyPart,
+} from "./app-segment-request-key.js";
 
 const APP_INTERCEPTION_SEPARATOR = "\0";
 const LEGACY_APP_SOURCE_PAGE_KEY = "__sourcePage";
 
 export const APP_ARTIFACT_COMPATIBILITY_KEY = "__artifactCompatibility";
 export const APP_CACHE_ENTRY_REUSE_PROOF_KEY = "__cacheEntryReuseProof";
+/**
+ * The route params whose values decide whether the route exists at all
+ * (`dynamicParams = false`, or a `not-found` param matching), even when no
+ * segment reads them. Like Next.js's `PrefetchHint.IsClosedParam`, it keeps
+ * the client from predicting the route for another value of one of them.
+ */
+const APP_CLOSED_PARAM_NAMES_KEY = "__closedParams";
 export const APP_DYNAMIC_STALE_TIME_KEY = "__dynamicStaleTime";
+/**
+ * A staged navigation response's byte counts (Next.js's `l` and `a`,
+ * app-render.tsx:751-755, v16.4.6): promises of how many bytes of the raw
+ * response the render wrote by the end of its Static and ShellStatic stages,
+ * so the client can cache the static stage alone (`cachedNavigations`).
+ */
+export const APP_STATIC_STAGE_BYTE_LENGTH_KEY = "__staticStageByteLength";
+export const APP_SHELL_BYTE_LENGTH_KEY = "__shellByteLength";
+/**
+ * A runtime prefetch's Next.js `w` (app-render.tsx:757-759 and 1966-1973,
+ * v16.4.6): a promise of whether the request's session data (cookies(),
+ * headers()) unblocked content in the shell, so the shell is the requester's
+ * own. Its `a` is {@link APP_SHELL_BYTE_LENGTH_KEY}: where the session shell
+ * ends in the response, or null when the link's data (params, search params)
+ * added nothing after it and the whole response is the shell.
+ */
+export const APP_SHELL_USED_SESSION_DATA_KEY = "__shellUsedSessionData";
+/**
+ * A Partial Prefetching navigation's embedded runtime prefetch (Next.js's
+ * `p`, app-render.tsx:1010-1071 and 1139-1191, v16.4.6): a stream Flight
+ * sends lazily, whose first byte marks the payload partial (`~`) or complete
+ * (`#`) and whose rest is a runtime prefetch payload rendered through
+ * NavigationRuntime with the caches the navigation filled. It closes empty
+ * when that render fails. Only on a staged navigation of a route that uses
+ * Partial Prefetching.
+ */
+export const APP_RUNTIME_PREFETCH_KEY = "__runtimePrefetch";
+/**
+ * In an embedded runtime prefetch payload: a promise of its stale time in
+ * seconds (Next.js's `s`), and of the params it varies on, sorted, `?` for
+ * search params (Next.js's vary params).
+ */
+export const APP_STALE_TIME_KEY = "__staleTime";
+export const APP_VARY_PARAMS_KEY = "__varyParams";
 export const APP_INTERCEPTION_KEY = "__interception";
 export const APP_INTERCEPTION_CONTEXT_KEY = "__interceptionContext";
 export const APP_LAYOUT_IDS_KEY = "__layoutIds";
@@ -141,6 +190,17 @@ export type AppElementsSlotBinding = Readonly<{
    * (reuseActiveSegmentInDefaultSlot)
    */
   refreshPathname?: string;
+  /**
+   * The browser query of that navigation, `""` or starting with `?`, recorded
+   * with `refreshPathname`. A slot an earlier page left keeps rendering with
+   * that page's query, so its refresh asks for it again: Next.js refetches a
+   * reused segment at its canonical URL, query included, and renders it with
+   * the search it was rendered with (`refreshState.canonicalUrl`,
+   * `refreshState.renderedSearch`).
+   * Ref: packages/next/src/client/components/segment-cache/render-tree.ts
+   * (reuseActiveSegmentInDefaultSlot)
+   */
+  refreshSearch?: string;
   slotId: string;
   state: AppElementsSlotBindingState;
 }>;
@@ -162,22 +222,59 @@ export function isSameOriginRefreshPathname(value: unknown): value is string {
 }
 
 /**
- * Records the pathname a response was fetched for on each active slot it
- * rendered. Slots that already carry one keep it: they came from an earlier
- * response through a client merge. Returns the same elements when nothing
- * changes, and a shallow copy otherwise, so a cached payload is not mutated.
+ * Whether a value is a browser query a refresh can append to a refresh
+ * pathname: empty, or `?` followed by no `#` and no control character.
+ */
+function isRefreshSearch(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value === "") return true;
+  if (!value.startsWith("?")) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f || value[index] === "#") return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a value is a refresh pathname followed by an optional refresh
+ * query, as `resolveActiveRoutePaths` joins them.
+ */
+export function isSameOriginRefreshPath(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const queryIndex = value.indexOf("?");
+  if (queryIndex === -1) return isSameOriginRefreshPathname(value);
+  return (
+    isSameOriginRefreshPathname(value.slice(0, queryIndex)) &&
+    isRefreshSearch(value.slice(queryIndex))
+  );
+}
+
+/**
+ * Records the URL a response was fetched for, its pathname and its query, on
+ * each active slot it rendered. Slots that already carry one keep it: they
+ * came from an earlier response through a client merge. Returns the same
+ * elements when nothing changes, and a shallow copy otherwise, so a cached
+ * payload is not mutated.
  */
 export function bindAppElementsSlotRefreshPathname(
   elements: AppElements,
   refreshPathname: string,
+  refreshSearch = "",
 ): AppElements {
   const bindings = elements[APP_SLOT_BINDINGS_KEY];
-  if (!Array.isArray(bindings) || !isSameOriginRefreshPathname(refreshPathname)) return elements;
+  if (
+    !Array.isArray(bindings) ||
+    !isSameOriginRefreshPathname(refreshPathname) ||
+    !isRefreshSearch(refreshSearch)
+  ) {
+    return elements;
+  }
   let changed = false;
   const bound = (bindings as readonly AppElementsSlotBinding[]).map((binding) => {
     if (binding.state !== "active" || binding.refreshPathname !== undefined) return binding;
     changed = true;
-    return { ...binding, refreshPathname };
+    return { ...binding, refreshPathname, ...(refreshSearch !== "" ? { refreshSearch } : {}) };
   });
   return changed ? { ...elements, [APP_SLOT_BINDINGS_KEY]: bound } : elements;
 }
@@ -259,6 +356,7 @@ export type AppElementsBfcacheSegmentIdentities = Readonly<Record<string, Bfcach
 type AppElementsMetadata = {
   artifactCompatibility: ArtifactCompatibilityEnvelope;
   cacheEntryReuseProof?: CacheEntryReuseProof;
+  closedParamNames: readonly string[];
   dynamicStaleTimeSeconds?: number;
   interception: AppElementsInterception | null;
   interceptionContext: string | null;
@@ -275,6 +373,7 @@ type AppElementsMetadata = {
 };
 
 type AppElementsWireMetadataInput = {
+  closedParamNames?: readonly string[];
   dynamicStaleTimeSeconds?: number;
   interception?: AppElementsInterception | null;
   interceptionContext: string | null;
@@ -289,6 +388,7 @@ type AppElementsWireMetadataInput = {
 };
 
 type AppElementsWireMetadataEntries = Readonly<{
+  [APP_CLOSED_PARAM_NAMES_KEY]?: readonly string[];
   [APP_DYNAMIC_STALE_TIME_KEY]?: number;
   [APP_ROUTE_KEY]: string;
   [APP_ROUTE_GRAPH_ID_KEY]?: string;
@@ -319,12 +419,18 @@ export type AppOutgoingElements = Readonly<
     | number
     | readonly string[]
     | readonly AppElementsSlotBinding[]
+    // A staged render's values Flight sends once its stages are done (byte
+    // lengths, session data use, stale time, vary params) and its embedded
+    // runtime prefetch stream.
+    | Promise<boolean | number | null | readonly string[]>
+    | ReadableStream<Uint8Array>
   >
 >;
 
 type AppElementsWireKeys = {
   readonly artifactCompatibility: typeof APP_ARTIFACT_COMPATIBILITY_KEY;
   readonly cacheEntryReuseProof: typeof APP_CACHE_ENTRY_REUSE_PROOF_KEY;
+  readonly closedParamNames: typeof APP_CLOSED_PARAM_NAMES_KEY;
   readonly dynamicStaleTime: typeof APP_DYNAMIC_STALE_TIME_KEY;
   readonly interception: typeof APP_INTERCEPTION_KEY;
   readonly interceptionContext: typeof APP_INTERCEPTION_CONTEXT_KEY;
@@ -405,13 +511,8 @@ function createAppPayloadPageId(routePath: string, interceptionContext: string |
   return appendInterceptionContext(`page:${routePath}`, interceptionContext);
 }
 
-function createAppPayloadLayoutId(treePath: string): string {
-  return `layout:${treePath}`;
-}
-
-function createAppPayloadTemplateId(treePath: string): string {
-  return `template:${treePath}`;
-}
+const createAppPayloadLayoutId = createAppElementsWireLayoutId;
+const createAppPayloadTemplateId = createAppElementsWireTemplateId;
 
 function createAppPayloadCacheKey(rscUrl: string, interceptionContext: string | null): string {
   return appendInterceptionContext(rscUrl, interceptionContext);
@@ -446,10 +547,15 @@ function isSourcePageSegments(value: unknown): value is readonly string[] {
   );
 }
 
+// Each folder name travels as its segment request key part (`[teamSlug]` →
+// `$d$teamSlug`), like the tree paths in element ids, so no payload carries a
+// bracket pattern name.
 function encodeSourcePageSegments(sourcePage: string | null | undefined): readonly string[] | null {
   if (typeof sourcePage !== "string" || !sourcePage.startsWith("/")) return null;
   const segments = sourcePage.slice(1).split("/");
-  return isSourcePageSegments(segments) ? segments : null;
+  return isSourcePageSegments(segments)
+    ? segments.map(createSegmentRequestKeyPartFromFolderName)
+    : null;
 }
 
 function createAppElementsWireMetadataEntries(
@@ -464,10 +570,19 @@ function createAppElementsWireMetadataEntries(
       : {}),
     [APP_INTERCEPTION_CONTEXT_KEY]: input.interceptionContext,
     [APP_LAYOUT_IDS_KEY]: layoutIds,
-    [APP_ROOT_LAYOUT_KEY]: input.rootLayoutTreePath,
+    [APP_ROOT_LAYOUT_KEY]:
+      input.rootLayoutTreePath === null
+        ? null
+        : encodeAppElementsWireTreePath(input.rootLayoutTreePath),
     ...(input.dynamicStaleTimeSeconds === undefined
       ? {}
       : { [APP_DYNAMIC_STALE_TIME_KEY]: input.dynamicStaleTimeSeconds }),
+    // Omitted when empty: an absent list reads as [], an open route. The
+    // client keeps no metadata key across payloads, so a navigation to an
+    // open sibling drops a closed sibling's list.
+    ...(input.closedParamNames && input.closedParamNames.length > 0
+      ? { [APP_CLOSED_PARAM_NAMES_KEY]: [...input.closedParamNames] }
+      : {}),
     // Omitted when empty: an absent map round-trips as {} and means "no carried
     // identity proof", so consumers fall back to a fresh-mint identity rather
     // than inferring a binding from transport shape.
@@ -663,12 +778,23 @@ function parseSlotBindings(
       );
     }
 
+    const refreshSearch = entry.refreshSearch;
+    if (
+      refreshSearch !== undefined &&
+      (refreshPathname === undefined || !isRefreshSearch(refreshSearch))
+    ) {
+      throw new Error(
+        "[vinext] Invalid __slotBindings in App Router payload: expected refresh queries",
+      );
+    }
+
     slotBindings.push({
       ...(activeRouteId !== undefined ? { activeRouteId } : {}),
       ...(interceptionId !== undefined ? { interceptionId } : {}),
       ...(interceptionSourceMatchedUrl !== undefined ? { interceptionSourceMatchedUrl } : {}),
       ownerLayoutId,
       ...(refreshPathname !== undefined ? { refreshPathname } : {}),
+      ...(refreshSearch !== undefined && refreshSearch !== "" ? { refreshSearch } : {}),
       slotId,
       state,
     });
@@ -809,7 +935,15 @@ function readSourcePageMetadata(value: unknown): string | null {
     return value.startsWith("/") ? value : null;
   }
   if (!isSourcePageSegments(value)) return null;
-  return `/${value.join("/")}`;
+  const folderNames: string[] = [];
+  for (const part of value) {
+    const folderName = parseSegmentRequestKeyPart(part);
+    // A part that is no request key is a folder name from a payload cached
+    // before the parts were encoded.
+    if (folderName === null) return `/${value.join("/")}`;
+    folderNames.push(folderName);
+  }
+  return `/${folderNames.join("/")}`;
 }
 
 function createMissingCacheEntryReuseProof(): CacheEntryReuseProof {
@@ -926,6 +1060,12 @@ export function readAppElementsMetadata(
   if (rootLayoutTreePath !== null && typeof rootLayoutTreePath !== "string") {
     throw new Error("[vinext] Invalid __rootLayout in App Router payload: expected string or null");
   }
+  // The wire carries the tree path as segment request key parts. A value that
+  // does not decode is a folder path from a payload cached before that.
+  const decodedRootLayoutTreePath =
+    rootLayoutTreePath === null
+      ? null
+      : (decodeAppElementsWireTreePath(rootLayoutTreePath) ?? rootLayoutTreePath);
 
   const layoutIds = parseLayoutIds(elements[APP_LAYOUT_IDS_KEY]);
   const skippedLayoutIds = parseSkippedLayoutIds(elements[APP_SKIPPED_LAYOUT_IDS_KEY]);
@@ -938,6 +1078,10 @@ export function readAppElementsMetadata(
   const cacheEntryReuseProof = parseCacheEntryReuseProofMetadata(
     elements[APP_CACHE_ENTRY_REUSE_PROOF_KEY],
   );
+  const closedParamNamesValue = elements[APP_CLOSED_PARAM_NAMES_KEY];
+  const closedParamNames = Array.isArray(closedParamNamesValue)
+    ? closedParamNamesValue.filter((name): name is string => typeof name === "string")
+    : [];
   const dynamicStaleTime = elements[APP_DYNAMIC_STALE_TIME_KEY];
   const dynamicStaleTimeSeconds =
     typeof dynamicStaleTime === "number" &&
@@ -959,13 +1103,14 @@ export function readAppElementsMetadata(
   return {
     artifactCompatibility,
     ...(cacheEntryReuseProof ? { cacheEntryReuseProof } : {}),
+    closedParamNames,
     ...(dynamicStaleTimeSeconds === undefined ? {} : { dynamicStaleTimeSeconds }),
     interception,
     interceptionContext: interceptionContext ?? null,
     layoutIds,
     routeGraphId,
     routeId,
-    rootLayoutTreePath,
+    rootLayoutTreePath: decodedRootLayoutTreePath,
     bfcacheSegmentIdentities,
     retainedElementIds,
     skippedLayoutIds,
@@ -988,6 +1133,7 @@ export const AppElementsWire: AppElementsWireCodec = {
   keys: {
     artifactCompatibility: APP_ARTIFACT_COMPATIBILITY_KEY,
     cacheEntryReuseProof: APP_CACHE_ENTRY_REUSE_PROOF_KEY,
+    closedParamNames: APP_CLOSED_PARAM_NAMES_KEY,
     dynamicStaleTime: APP_DYNAMIC_STALE_TIME_KEY,
     interception: APP_INTERCEPTION_KEY,
     interceptionContext: APP_INTERCEPTION_CONTEXT_KEY,

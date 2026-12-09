@@ -360,12 +360,31 @@ describe("Next.js compat: global-error (production preview)", () => {
     expect(html).not.toContain("Something went wrong!");
   });
 
+  // Unlike the page fixtures above, which are `force-dynamic` as Next.js's own
+  // are (test/e2e/app-dir/global-error/basic/app/metadata-error-*), these
+  // layouts' pages are static, and prerender.test.ts relies on that. Their
+  // first request statically generates them, and Next.js answers a static
+  // render that reported an error with a 500 of the recovered document,
+  // never stored or cached (renderToHTMLOrFlightImpl, app-render.tsx:2843-2909
+  // in 16.4.6: `res.statusCode = 500` and the result's `error`; then
+  // build/templates/app-page-runtime.ts handleResponse's `'error' in
+  // cacheEntry` branch). `next build` fails on them instead
+  // (app-render.tsx:2860, `isBuildTimePrerendering`). The shell still
+  // recovers: the page renders and the error stays out of the document.
+  function expectFailedStaticRender(res: Response): void {
+    expect(res.status).toBe(500);
+    expect(res.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(res.headers.get("x-nextjs-cache")).toBeNull();
+  }
+
   it("layout generateMetadata() errors stream a recoverable shell for the local boundary", async () => {
     const { res, html } = await fetchHtml(
       baseUrl,
       "/nextjs-compat/layout-metadata-error-with-boundary",
     );
-    expect(res.status).toBe(200);
+    expectFailedStaticRender(res);
     expect(html).toContain("layout metadata page rendered");
     expect(html).not.toContain("Layout metadata error");
     expect(html).not.toContain("Local layout metadata error boundary");
@@ -376,7 +395,7 @@ describe("Next.js compat: global-error (production preview)", () => {
       baseUrl,
       "/nextjs-compat/layout-metadata-error-without-boundary",
     );
-    expect(res.status).toBe(200);
+    expectFailedStaticRender(res);
     expect(html).toContain("layout metadata page rendered");
     expect(html).not.toContain("Layout metadata error");
     expect(html).not.toContain("Something went wrong!");
@@ -387,7 +406,7 @@ describe("Next.js compat: global-error (production preview)", () => {
       baseUrl,
       "/nextjs-compat/layout-viewport-error-with-boundary",
     );
-    expect(res.status).toBe(200);
+    expectFailedStaticRender(res);
     expect(html).toContain("layout viewport page rendered");
     expect(html).not.toContain("Local layout viewport error boundary");
     expect(html).not.toContain('data-testid="global-error"');
@@ -398,9 +417,50 @@ describe("Next.js compat: global-error (production preview)", () => {
       baseUrl,
       "/nextjs-compat/layout-viewport-error-without-boundary",
     );
-    expect(res.status).toBe(200);
+    expectFailedStaticRender(res);
     expect(html).toContain("layout viewport page rendered");
     expect(html).not.toContain('data-testid="global-error"');
     expect(html).not.toContain("Layout viewport error");
   });
+
+  // The same layouts over a `force-dynamic` page, as Next.js's own fixtures
+  // are (test/e2e/app-dir/global-error/basic/app/metadata-error-*/page.js):
+  // a dynamic render's metadata error doesn't fail it, so the recovered shell
+  // streams as a 200 and the boundary activates in the browser
+  // (app-render.tsx renders the metadata outlet inside the boundaries;
+  // lib/metadata/metadata.tsx, v16.4.6).
+  it.each([
+    {
+      label: "layout generateMetadata() errors, local boundary",
+      pathname: "/nextjs-compat/layout-metadata-error-with-boundary-dynamic",
+      rendered: "layout metadata page rendered",
+      hidden: ["Layout metadata error", "Local layout metadata error boundary"],
+    },
+    {
+      label: "layout generateMetadata() errors, global-error",
+      pathname: "/nextjs-compat/layout-metadata-error-without-boundary-dynamic",
+      rendered: "layout metadata page rendered",
+      hidden: ["Layout metadata error", "Something went wrong!"],
+    },
+    {
+      label: "layout generateViewport() errors, local boundary",
+      pathname: "/nextjs-compat/layout-viewport-error-with-boundary-dynamic",
+      rendered: "layout viewport page rendered",
+      hidden: ["Local layout viewport error boundary", 'data-testid="global-error"'],
+    },
+    {
+      label: "layout generateViewport() errors, global-error",
+      pathname: "/nextjs-compat/layout-viewport-error-without-boundary-dynamic",
+      rendered: "layout viewport page rendered",
+      hidden: ["Layout viewport error", 'data-testid="global-error"'],
+    },
+  ])(
+    "$label on a dynamic page stream a recoverable 200 shell",
+    async ({ pathname, rendered, hidden }) => {
+      const { res, html } = await fetchHtml(baseUrl, pathname);
+      expect(res.status).toBe(200);
+      expect(html).toContain(rendered);
+      for (const text of hidden) expect(html).not.toContain(text);
+    },
+  );
 });

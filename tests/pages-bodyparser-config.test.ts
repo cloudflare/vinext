@@ -419,7 +419,7 @@ describe("handleApiRoute body parser config (Node/dev path)", () => {
 
 // ── Workers/prod path: pages-api-route.ts ────────────────────────────────
 
-type PagesApiRouteModule = PagesApiRouteMatch["route"]["module"];
+type PagesApiRouteModule = NonNullable<PagesApiRouteMatch["route"]["module"]>;
 
 function createMatch(
   handler: PagesApiRouteModule["default"],

@@ -1,3 +1,4 @@
+import { decodeAppElementsWireTreePath } from "../packages/vinext/src/server/app-elements-wire-key.js";
 import { describe, expect, it } from "vite-plus/test";
 import {
   NAVIGATION_TRACE_SCHEMA_VERSION,
@@ -18,6 +19,7 @@ import {
   type InterceptionSnapshot,
   type RootBoundaryTransition,
 } from "../packages/vinext/src/server/navigation-planner.js";
+import { GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID } from "../packages/vinext/src/server/app-fallback-renderer.js";
 import type {
   GraphVersion,
   RootBoundaryId,
@@ -136,6 +138,12 @@ function createTestRouteManifest(routes: readonly TestManifestRoute[]): RouteMan
       routeHandlerId: null,
       slotIds,
       templateIds: [],
+      treeSegments: patternParts.map((part) => {
+        if (!part.startsWith(":")) return part;
+        if (part.endsWith("*")) return `[[...${part.slice(1, -1)}]]`;
+        if (part.endsWith("+")) return `[...${part.slice(1, -1)}]`;
+        return `[${part.slice(1)}]`;
+      }),
     });
 
     for (const binding of routeSlotBindings) {
@@ -182,7 +190,11 @@ function createTestRouteManifest(routes: readonly TestManifestRoute[]): RouteMan
       rootBoundaries.set(rootBoundaryId, {
         id: rootBoundaryId,
         layoutId: rootLayoutId,
-        treePath: route.rootBoundaryId?.replace(/^root-boundary:/, "") ?? "/",
+        treePath:
+          route.rootBoundaryId === null
+            ? "/"
+            : (decodeAppElementsWireTreePath(route.rootBoundaryId.replace(/^root-boundary:/, "")) ??
+              "/"),
       });
     }
   }
@@ -729,14 +741,14 @@ describe("navigationPlanner root-boundary decisions", () => {
     (lane) => {
       const routeManifest = createTestRouteManifest([
         {
-          layoutIds: ["layout:/(pin)"],
+          layoutIds: ["layout:/!KHBpbik"],
           pattern: "/pin",
-          rootBoundaryId: "root-boundary:/(pin)",
+          rootBoundaryId: "root-boundary:/!KHBpbik",
         },
         {
-          layoutIds: ["layout:/(site)"],
+          layoutIds: ["layout:/!KHNpdGUp"],
           pattern: "/",
-          rootBoundaryId: "root-boundary:/(site)",
+          rootBoundaryId: "root-boundary:/!KHNpdGUp",
         },
       ]);
       const currentSnapshot: RouteSnapshot = {
@@ -771,6 +783,47 @@ describe("navigationPlanner root-boundary decisions", () => {
       expect(decision.trace.entries[0]?.fields.nextRootLayoutTreePath).toBe("/(site)");
     },
   );
+
+  // Regression: cloudflare/vinext#4233. A route-miss document rendered by
+  // app/global-not-found replaces the root layout, so a <Link> out of it (or a
+  // navigation into it) loads a new document, as in Next.js 4007b6bce.
+  it.each([
+    ["leaving", GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID, "/"],
+    ["entering", "/", GLOBAL_NOT_FOUND_ROOT_BOUNDARY_ID],
+  ])("hard-navigates when %s the global-not-found document", (_label, currentRoot, nextRoot) => {
+    const routeManifest = createTestRouteManifest([
+      { layoutIds: ["layout:/"], pattern: "/", rootBoundaryId: "root-boundary:/" },
+    ]);
+    const currentSnapshot: RouteSnapshot = {
+      ...createRouteSnapshot(currentRoot),
+      displayUrl: currentRoot === "/" ? "https://example.com/" : "https://example.com/missing",
+      layoutIds: currentRoot === "/" ? ["layout:/"] : [],
+      matchedUrl: currentRoot === "/" ? "/" : "/missing",
+      routeId: currentRoot === "/" ? "route:/" : "route:/missing",
+    };
+    const targetSnapshot: RouteSnapshot = {
+      ...createRouteSnapshot(nextRoot),
+      displayUrl: nextRoot === "/" ? "https://example.com/" : "https://example.com/missing",
+      layoutIds: nextRoot === "/" ? ["layout:/"] : [],
+      matchedUrl: nextRoot === "/" ? "/" : "/missing",
+      routeId: nextRoot === "/" ? "route:/" : "route:/missing",
+    };
+
+    for (const manifest of [routeManifest, null]) {
+      const decision = planFlightResponseFromSnapshots({
+        currentSnapshot,
+        routeManifest: manifest,
+        targetSnapshot,
+      });
+
+      expect(decision.kind).toBe("hardNavigate");
+      if (decision.kind !== "hardNavigate") {
+        throw new Error("Expected hardNavigate decision");
+      }
+      expect(decision.reason).toBe("rootBoundaryChanged");
+      expect(decision.url).toBe(targetSnapshot.displayUrl);
+    }
+  });
 
   it("hard-navigates different rendered roots even before the manifest is available", () => {
     const decision = planFlightResponseFromSnapshots({
@@ -1116,9 +1169,9 @@ describe("navigationPlanner root-boundary decisions", () => {
   });
 
   it("replaces the slots the whole intercepting route renders, whatever the direct target leaves in its default", () => {
-    const layoutIds = ["layout:/", "layout:/club/[slug]"];
+    const layoutIds = ["layout:/", "layout:/club/$d$slug"];
     const asideSlot = "slot:aside:/";
-    const modalSlot = "slot:modal:/club/[slug]";
+    const modalSlot = "slot:modal:/club/$d$slug";
     const currentSnapshot: RouteSnapshot = {
       ...createRouteSnapshot(
         "/",
@@ -1126,7 +1179,7 @@ describe("navigationPlanner root-boundary decisions", () => {
         [],
         [
           createSlotBinding(asideSlot, "layout:/", "default"),
-          createSlotBinding(modalSlot, "layout:/club/[slug]", "active"),
+          createSlotBinding(modalSlot, "layout:/club/$d$slug", "active"),
         ],
       ),
       displayUrl: "https://example.com/club/static/pics/1",
@@ -1145,7 +1198,7 @@ describe("navigationPlanner root-boundary decisions", () => {
       ...targetSnapshot,
       slotBindings: [
         createSlotBinding(asideSlot, "layout:/", "default"),
-        createSlotBinding(modalSlot, "layout:/club/[slug]", "default"),
+        createSlotBinding(modalSlot, "layout:/club/$d$slug", "default"),
       ],
     });
 
@@ -1172,7 +1225,7 @@ describe("navigationPlanner root-boundary decisions", () => {
       matchedUrl: "/club/static",
       routeId: "route:/club/static",
     };
-    const ownerLayoutIds = ["layout:/", "layout:/(shared)/club/[slug]"];
+    const ownerLayoutIds = ["layout:/", "layout:/!KHNoYXJlZCk/club/$d$slug"];
     const wholeSnapshot = (id: string): RouteSnapshot => ({
       ...createRouteSnapshot("/", ownerLayoutIds),
       displayUrl: `https://example.com/club/static/pics/${id}`,
@@ -1200,7 +1253,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     // A direct target under another root layout.
     const fromSource = planFlightResponseFromSnapshots({
       currentSnapshot: sourceSnapshot,
-      routeManifest: routeManifest(["layout:/(direct)"], "root-boundary:/(direct)"),
+      routeManifest: routeManifest(["layout:/!KGRpcmVjdCk"], "root-boundary:/!KGRpcmVjdCk"),
       targetSnapshot: wholeSnapshot("1"),
     });
     expect(fromSource.kind).toBe("proposeCommit");
@@ -1212,7 +1265,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     const betweenTargets = planFlightResponseFromSnapshots({
       currentSnapshot: wholeSnapshot("1"),
       routeManifest: routeManifest(
-        ["layout:/", "layout:/(direct)/club/[slug]/pics/[id]"],
+        ["layout:/", "layout:/!KGRpcmVjdCk/club/$d$slug/pics/$d$id"],
         "root-boundary:/",
       ),
       targetSnapshot: wholeSnapshot("2"),
@@ -1227,7 +1280,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     const unproven = planFlightResponseFromSnapshots({
       currentSnapshot: sourceSnapshot,
       routeManifest: routeManifest(["layout:/"], "root-boundary:/"),
-      targetSnapshot: { ...wholeSnapshot("1"), layoutIds: ["layout:/(shared)/club/[slug]"] },
+      targetSnapshot: { ...wholeSnapshot("1"), layoutIds: ["layout:/!KHNoYXJlZCk/club/$d$slug"] },
     });
     expect(unproven.kind).toBe("proposeCommit");
     if (unproven.kind !== "proposeCommit") throw new Error("Expected proposeCommit decision");
@@ -1237,7 +1290,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     // Nor does a root layout the manifest doesn't know.
     const underUnknownRoot = (id: string): RouteSnapshot => ({
       ...wholeSnapshot(id),
-      layoutIds: ["layout:/(other)", "layout:/(other)/club/[slug]"],
+      layoutIds: ["layout:/!KG90aGVyKQ", "layout:/!KG90aGVyKQ/club/$d$slug"],
       rootBoundaryId: "/(other)",
     });
     const unknownRoot = planFlightResponseFromSnapshots({
@@ -1259,7 +1312,7 @@ describe("navigationPlanner root-boundary decisions", () => {
     const wholeSnapshot: RouteSnapshot = {
       ...createRouteSnapshot(
         "/",
-        ["layout:/", "layout:/(shared)/club/[slug]"],
+        ["layout:/", "layout:/!KHNoYXJlZCk/club/$d$slug"],
         [],
         [createSlotBinding(peekSlot, "layout:/", "default")],
       ),
@@ -1305,7 +1358,7 @@ describe("navigationPlanner root-boundary decisions", () => {
       },
       {
         id: "route:/club/[slug]/pics/[id]",
-        layoutIds: ["layout:/", "layout:/(shared)/club/[slug]"],
+        layoutIds: ["layout:/", "layout:/!KHNoYXJlZCk/club/$d$slug"],
         pattern: "/club/:slug/pics/:id",
         rootBoundaryId: "root-boundary:/",
       },
@@ -1849,20 +1902,20 @@ describe("navigationPlanner root-boundary decisions", () => {
   it("approves manifest-declared dynamic interception topology with concrete wire route ids", () => {
     const routeManifest = createTestRouteManifest([
       {
-        layoutIds: ["layout:/", "layout:/[locale]", "layout:/[locale]/feed"],
+        layoutIds: ["layout:/", "layout:/$d$locale", "layout:/$d$locale/feed"],
         pattern: "/:locale/feed",
         rootBoundaryId: "root-boundary:/",
         interceptions: [
           {
-            ownerLayoutId: "layout:/[locale]/feed",
-            slotId: "slot:modal:/[locale]/feed",
+            ownerLayoutId: "layout:/$d$locale/feed",
+            slotId: "slot:modal:/$d$locale/feed",
             sourcePattern: "/:locale/feed",
             targetPattern: "/:locale/photos/:id",
           },
         ],
       },
       {
-        layoutIds: ["layout:/", "layout:/[locale]", "layout:/[locale]/photos"],
+        layoutIds: ["layout:/", "layout:/$d$locale", "layout:/$d$locale/photos"],
         pattern: "/:locale/photos/:id",
         rootBoundaryId: "root-boundary:/",
       },
@@ -1877,13 +1930,13 @@ describe("navigationPlanner root-boundary decisions", () => {
         null,
         [],
         [],
-        [createSlotBinding("slot:modal:/[locale]/feed", "layout:/[locale]/feed", "active")],
+        [createSlotBinding("slot:modal:/$d$locale/feed", "layout:/$d$locale/feed", "active")],
       ),
       displayUrl: "https://example.com/en/photos/42",
       interception: createInterceptionSnapshot({
         sourceMatchedUrl: "/en/feed",
         sourceRouteId: "route:/en/feed",
-        slotId: "slot:modal:/[locale]/feed",
+        slotId: "slot:modal:/$d$locale/feed",
         targetMatchedUrl: "/en/photos/42",
         targetRouteId: "route:/en/photos/42",
       }),
@@ -1905,8 +1958,8 @@ describe("navigationPlanner root-boundary decisions", () => {
     expect(decision.proposal.reason).toBe("interceptedCurrentRootBoundary");
     expect(decision.proposal.preserveElementIds).toEqual([
       "layout:/",
-      "layout:/[locale]",
-      "layout:/[locale]/feed",
+      "layout:/$d$locale",
+      "layout:/$d$locale/feed",
     ]);
   });
 

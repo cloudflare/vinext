@@ -1,23 +1,35 @@
 import { createRequire } from "node:module";
-import path, { toSlash } from "pathslash";
-import { pathToFileURL } from "node:url";
+import path from "pathslash";
 import type { ESTree, Plugin } from "vite";
 import { NODE_MODULES_PATH_RE, stripViteModuleQuery } from "../utils/path.js";
 import { parseProgram, SCRIPT_MODULE_ID_RE, walkAst } from "./ast-utils.js";
-
-type NextSwcModule = {
-  loadBindings(): Promise<unknown>;
-  transform(
-    source: string,
-    options: Record<string, unknown>,
-  ): Promise<{ code: string; map?: string }>;
-};
+import {
+  createNextSwcLoader,
+  nextSwcTransformOptions,
+  type NextSwcLoader,
+  type NextSwcModule,
+} from "./next-swc.js";
 
 type StyledJsxPluginOptions = {
   importModule?: (url: string) => Promise<NextSwcModule>;
+  /** Share another plugin's loader, so both use one compiler instance. */
+  loader?: NextSwcLoader;
 };
 
-const STYLED_JSX_IMPORT_RE = /^styled-jsx(?:\/.*)?$/;
+/**
+ * Exports Next's `StyleRegistry`/`createStyleRegistry` for the Pages server
+ * render, or nulls when no `next` package provides styled-jsx.
+ */
+export const STYLED_JSX_RUNTIME_ID = "virtual:vinext-styled-jsx-runtime";
+const RESOLVED_STYLED_JSX_RUNTIME_ID = `\0${STYLED_JSX_RUNTIME_ID}`;
+// styled-jsx's `require("react")` in a server build that leaves React external.
+const RESOLVED_STYLED_JSX_REACT_ID = "\0vinext:styled-jsx-react";
+// `styled-jsx` and its subpaths, the Pages runtime virtual module, and the
+// `react` request styled-jsx's own files make.
+const STYLED_JSX_RESOLVE_RE = /^(?:styled-jsx(?:\/.*)?|virtual:vinext-styled-jsx-runtime|react)$/;
+const RESOLVED_STYLED_JSX_RUNTIME_RE =
+  /^\0(?:virtual:vinext-styled-jsx-runtime|vinext:styled-jsx-react)$/;
+const STYLED_JSX_PACKAGE_FILE_RE = /[\\/]node_modules[\\/]styled-jsx[\\/]/;
 // Browser-side entry points: compiled `<style jsx>` imports `styled-jsx/style`,
 // and App Router style registries import `styled-jsx`.
 const STYLED_JSX_RUNTIME_IDS = ["styled-jsx", "styled-jsx/style"];
@@ -58,78 +70,49 @@ function hasStyledJsxTag(source: string, id: string): boolean {
   return found;
 }
 
+/**
+ * The styled-jsx requests a Pages Router dependency loaded from node_modules
+ * receives the server bundle's styled-jsx for, so its `<style jsx>` rules
+ * reach the registry the Pages render collects (server/pages-styled-jsx.ts).
+ * Next.js's require hook pins the same three to the copy its server renders
+ * with, whatever styled-jsx the app installs
+ * (packages/next/src/server/require-hook.ts:24, v16.4.6). None when no `next`
+ * package provides styled-jsx: the bundle then has none to share.
+ */
+export function styledJsxExternalSpecifiers(
+  loader: Pick<NextSwcLoader, "getNextRequire">,
+): string[] {
+  try {
+    if (!loader.getNextRequire()?.resolve("styled-jsx/style")) return [];
+  } catch {
+    return [];
+  }
+  return ["styled-jsx", "styled-jsx/style", "styled-jsx/style.js"];
+}
+
 function createProjectRequire(projectRoot: string) {
   return createRequire(path.join(projectRoot, "package.json"));
-}
-
-function resolveNextPackageJson(projectRoot: string): string | null {
-  try {
-    return toSlash(createProjectRequire(projectRoot).resolve("next/package.json"));
-  } catch {
-    return null;
-  }
-}
-
-function parserOptions(id: string): Record<string, unknown> {
-  const extension = path.extname(stripViteModuleQuery(id));
-  if (extension === ".ts" || extension === ".tsx") {
-    return { syntax: "typescript", tsx: extension === ".tsx", decorators: true };
-  }
-  return { syntax: "ecmascript", jsx: true };
 }
 
 export function createStyledJsxPlugin(
   initialProjectRoot: string,
   options: StyledJsxPluginOptions = {},
 ): Plugin {
-  let projectRoot = initialProjectRoot;
   let development = false;
-  let nextPackageJson: string | null | undefined;
-  let nextRequire: NodeJS.Require | null | undefined;
-  let compilerPromise: Promise<NextSwcModule> | null = null;
-  const importModule = options.importModule ?? ((url: string) => import(url));
-
-  function getNextPackageJson(): string | null {
-    if (nextPackageJson === undefined) nextPackageJson = resolveNextPackageJson(projectRoot);
-    return nextPackageJson;
-  }
-
-  function getNextRequire(): NodeJS.Require | null {
-    if (nextRequire === undefined) {
-      const packageJson = getNextPackageJson();
-      nextRequire = packageJson ? createRequire(packageJson) : null;
-    }
-    return nextRequire;
-  }
-
-  async function getCompiler(): Promise<NextSwcModule> {
-    if (!compilerPromise) {
-      const requireFromNext = getNextRequire();
-      if (!requireFromNext) {
-        throw new Error(
-          "[vinext] styled-jsx requires an installed next package so vinext can use its matching compiler.",
-        );
-      }
-      const compilerPath = requireFromNext.resolve("next/dist/build/swc");
-      compilerPromise = importModule(pathToFileURL(compilerPath).href).then(async (compiler) => {
-        await compiler.loadBindings();
-        return compiler;
-      });
-    }
-    return compilerPromise;
-  }
+  // The installed Next.js SWC compiler, shared with `compiler.emotion`
+  // (plugins/emotion.ts) when vinext passes its loader in.
+  const loader =
+    options.loader ??
+    createNextSwcLoader(initialProjectRoot, { importModule: options.importModule });
+  const getNextRequire = () => loader.getNextRequire();
+  const getNextPackageJson = () => loader.getNextPackageJson();
 
   return {
     name: "vinext:styled-jsx",
     enforce: "pre",
     configResolved(config) {
       development = config.command === "serve";
-      if (config.root !== projectRoot) {
-        projectRoot = config.root;
-        nextPackageJson = undefined;
-        nextRequire = undefined;
-        compilerPromise = null;
-      }
+      loader.setProjectRoot(config.root);
 
       const clientOptimizeDeps = config.environments.client?.optimizeDeps;
       const requireFromNext = development && clientOptimizeDeps ? getNextRequire() : null;
@@ -150,8 +133,35 @@ export function createStyledJsxPlugin(
       }
     },
     resolveId: {
-      filter: { id: STYLED_JSX_IMPORT_RE },
-      async handler(source, _importer, resolveOptions) {
+      filter: { id: STYLED_JSX_RESOLVE_RE },
+      async handler(source, importer, resolveOptions) {
+        if (source === "react") {
+          // The server bundle compiles in styled-jsx (FRAMEWORK_PACKAGES in
+          // pages-node-externals.ts), and its CommonJS dist loads React with
+          // `require("react")`. With React external, Rolldown emits that as
+          // `createRequire(import.meta.url)("react")`, resolved from wherever
+          // the bundle sits, not from the project: a bundle written outside
+          // it can't find React. Next.js's server never compiles styled-jsx
+          // in; Node loads it from `next`'s dependencies, so its React comes
+          // from the same install (build/handle-externals.ts:279). Routing the
+          // request through an ES module in the bundle makes it an `import`
+          // of React, which the bundle's other React imports share.
+          if (
+            development ||
+            this.environment.name === "client" ||
+            !importer ||
+            !STYLED_JSX_PACKAGE_FILE_RE.test(importer)
+          ) {
+            return null;
+          }
+          const resolved = await this.resolve(source, importer, {
+            ...resolveOptions,
+            skipSelf: true,
+          });
+          // A bundled React (Workers) is already part of the module graph.
+          return resolved?.external ? RESOLVED_STYLED_JSX_REACT_ID : resolved;
+        }
+        if (source === STYLED_JSX_RUNTIME_ID) return RESOLVED_STYLED_JSX_RUNTIME_ID;
         const packageJson = getNextPackageJson();
         if (development && packageJson && this.environment.name === "client") {
           // An absolute path would bypass the dev dependency optimizer and
@@ -165,10 +175,35 @@ export function createStyledJsxPlugin(
         } catch {}
 
         try {
-          return createProjectRequire(projectRoot).resolve(source);
+          return createProjectRequire(loader.getProjectRoot()).resolve(source);
         } catch {
           return null;
         }
+      },
+    },
+    load: {
+      filter: { id: RESOLVED_STYLED_JSX_RUNTIME_RE },
+      handler(id) {
+        if (id === RESOLVED_STYLED_JSX_REACT_ID) {
+          // `require()` of this module returns its namespace: React's named
+          // exports for `React.createContext`, and `default` for styled-jsx's
+          // `_interopDefaultLegacy(React)["default"]`.
+          return 'export * from "react";\nexport { default } from "react";\n';
+        }
+        if (id !== RESOLVED_STYLED_JSX_RUNTIME_ID) return null;
+        // The Pages server render wraps each page in this registry so
+        // `<style jsx>` rules reach the SSR HTML (server/pages-styled-jsx.ts).
+        // The bare `styled-jsx` import goes through resolveId above, so it is
+        // the same Next-owned instance the compiled `styled-jsx/style` imports
+        // use. Without Next's styled-jsx nothing can compile `<style jsx>`
+        // (the transform below throws), so there is nothing to collect.
+        let hasRuntime = false;
+        try {
+          hasRuntime = Boolean(getNextRequire()?.resolve("styled-jsx"));
+        } catch {}
+        return hasRuntime
+          ? 'export { StyleRegistry, createStyleRegistry } from "styled-jsx";\n'
+          : "export const StyleRegistry = null;\nexport const createStyleRegistry = null;\n";
       },
     },
     transform: {
@@ -184,29 +219,16 @@ export function createStyledJsxPlugin(
         const hasStyledJsxCss = STYLED_JSX_CSS_RE.test(source);
         const hasStyledJsxElement = !hasStyledJsxCss && hasStyledJsxTag(source, id);
         if (!hasStyledJsxCss && !hasStyledJsxElement) return null;
-        if (!getNextRequire()) {
-          throw new Error(
-            "[vinext] styled-jsx requires an installed next package so vinext can use its matching compiler.",
-          );
-        }
-        const compiler = await getCompiler();
-        const result = await compiler.transform(source, {
-          filename: stripViteModuleQuery(id),
-          sourceMaps: true,
-          module: { type: "es6" },
-          styledJsx: { useLightningcss: false },
-          jsc: {
-            parser: parserOptions(id),
-            transform: {
-              react: {
-                runtime: "automatic",
-                development,
-                useBuiltins: true,
-              },
-              optimizer: { simplify: false },
-            },
-          },
-        });
+        const compiler = await loader.getCompiler("styled-jsx");
+        // The shared options keep `disableNextSsg: true` (see next-swc.ts).
+        const result = await compiler.transform(
+          source,
+          nextSwcTransformOptions({
+            id,
+            development,
+            compilerOptions: loader.getCompilerOptions(),
+          }),
+        );
         return { code: result.code, map: result.map ?? null };
       },
     },

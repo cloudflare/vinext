@@ -4,6 +4,10 @@ import {
   runWithRootParamsScope,
   type RootParams,
 } from "vinext/shims/root-params";
+import {
+  readEmptyGenerateStaticParamsErrorFactory,
+  throwEmptyGenerateStaticParamsError,
+} from "vinext/shims/internal/empty-generate-static-params-error";
 import { patternToNextRoute } from "../routing/route-pattern.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { shareIsolatePromise } from "./isolate-shared-promise.js";
@@ -19,6 +23,11 @@ type GenerateStaticParamsFunction = (input: { params: RootParams }) => unknown;
 type AppPrerenderStaticParamsResolverInput = {
   params: RootParams;
   rejectEmptyResults?: boolean;
+  /**
+   * Under Cache Components an empty result throws, from the module's
+   * compiler-injected factory (build/static-paths/app.ts:795,812).
+   */
+  throwOnEmptyResults?: boolean;
   /**
    * The route being built, as a vinext pattern. A root param error names it,
    * as Next.js names its work store's route.
@@ -98,6 +107,11 @@ export function createAppPrerenderStaticParamsResolver(
   // awaited lazy function, then non-functions are dropped. The request that
   // starts the shared resolution stays alive until it settles.
   let resolvedFns: GenerateStaticParamsFunction[] | null = null;
+  // Each module's compiler-injected empty result error factory, by the
+  // generateStaticParams it exports (app-segments.ts:102-109 in Next.js).
+  const emptyErrorFactories = new Map<GenerateStaticParamsFunction, () => Error>();
+  const rejectEmptyResult = (fn: GenerateStaticParamsFunction): never =>
+    throwEmptyGenerateStaticParamsError(emptyErrorFactories.get(fn));
   let resolvePromise: Promise<GenerateStaticParamsFunction[]> | null = null;
   const resolveFns = (): Promise<GenerateStaticParamsFunction[]> => {
     if (resolvedFns) return Promise.resolve(resolvedFns);
@@ -112,7 +126,10 @@ export function createAppPrerenderStaticParamsResolver(
                 mod && typeof mod === "object"
                   ? (mod as { generateStaticParams?: unknown }).generateStaticParams
                   : undefined;
-              return isGenerateStaticParamsFunction(fn) ? fn : null;
+              if (!isGenerateStaticParamsFunction(fn)) return null;
+              const createEmptyParamsError = readEmptyGenerateStaticParamsErrorFactory(mod);
+              if (createEmptyParamsError) emptyErrorFactories.set(fn, createEmptyParamsError);
+              return fn;
             }),
           );
           resolvedFns = maybeFns.filter((fn): fn is GenerateStaticParamsFunction => fn !== null);
@@ -145,6 +162,7 @@ export function createAppPrerenderStaticParamsResolver(
         if (!Array.isArray(result)) {
           return invalidGenerateStaticParamsResult("generateStaticParams must return an array");
         }
+        if (result.length === 0 && input.throwOnEmptyResults) rejectEmptyResult(single);
         for (const item of result) {
           if (!isRootParams(item)) {
             return invalidGenerateStaticParamsResult(
@@ -174,6 +192,7 @@ export function createAppPrerenderStaticParamsResolver(
           return invalidGenerateStaticParamsResult("generateStaticParams must return an array");
         }
         if (result.length === 0) {
+          if (input.throwOnEmptyResults) rejectEmptyResult(generateStaticParams);
           if (input.rejectEmptyResults) return [];
           if (hasParentSets) nextParamSets.push(parentParams);
           continue;
@@ -204,6 +223,7 @@ type CallAppPrerenderStaticParamsOptions = {
   /** The route being built, when the pattern is a shared layout's key. */
   route?: string;
   rootParamNamesByPattern: Record<string, readonly string[] | undefined>;
+  throwOnEmptyResults?: boolean;
 };
 
 export async function callAppPrerenderStaticParams(
@@ -212,10 +232,11 @@ export async function callAppPrerenderStaticParams(
   const picked = pickRootParams(options.params, options.rootParamNamesByPattern[options.pattern]);
   const route = options.route ?? options.pattern;
   return runWithRootParamsScope(picked, () =>
-    options.fn(
-      options.rejectEmptyResults
-        ? { params: options.params, rejectEmptyResults: true, route }
-        : { params: options.params, route },
-    ),
+    options.fn({
+      params: options.params,
+      route,
+      ...(options.rejectEmptyResults ? { rejectEmptyResults: true } : {}),
+      ...(options.throwOnEmptyResults ? { throwOnEmptyResults: true } : {}),
+    }),
   );
 }

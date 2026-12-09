@@ -5,7 +5,7 @@ import {
   type RouteCacheabilityOutcome,
   type RouteCacheabilityState,
 } from "vinext/shims/cacheability-classification";
-import { hasSharedCacheCredentials } from "vinext/shims/cdn-cache";
+import { getCdnCacheAdapter, hasSharedCacheCredentials } from "vinext/shims/cdn-cache";
 import {
   applyCdnResponseBuildIdentityHeaders,
   applyCdnResponseHeaders,
@@ -47,6 +47,15 @@ import {
 } from "./cacheability-manifest.js";
 import { applyResponseStagePolicyHeaders } from "./response-stage-policy.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { generatesETags } from "./http-conditional.js";
+import { resolveAppPageStaticGeneration } from "./app-page-static-generation.js";
+import { isPrerenderedAppRoutePattern } from "./pregenerated-concrete-paths.js";
+import { createAppPageStaticToDynamicError } from "./app-page-static-to-dynamic.js";
+import {
+  failedPrerenderResponse,
+  readAppPageConditionalRequest,
+  sendAppPageDocument,
+} from "./app-page-etag.js";
 
 type CacheabilityProbeRouteState =
   | "dynamic"
@@ -218,6 +227,7 @@ export function createWorkerCacheabilityAdmissionContext(
           }
         : { policy: "deny" },
       captureDeadlineAt: Date.now() + CACHEABILITY_PROBE_TIMEOUT_MS,
+      conditionalRequest: readAppPageConditionalRequest(request),
       credentialedRequest,
       mode: "admit",
       applyCompletedResponsePolicy: options?.applyCompletedResponsePolicy,
@@ -241,6 +251,7 @@ export function createWorkerCacheabilityAdmissionContext(
           }
         : { policy: "deny" },
     captureDeadlineAt: Date.now() + CACHEABILITY_PROBE_TIMEOUT_MS,
+    conditionalRequest: readAppPageConditionalRequest(request),
     credentialedRequest,
     mode: "admit",
     applyCompletedResponsePolicy: options?.applyCompletedResponsePolicy,
@@ -708,13 +719,15 @@ function completedRouteOutcome(
   return outcome && tags && outcome.tags !== tags ? { ...outcome, tags } : outcome;
 }
 
-function staticToDynamicResponse(route: CacheabilityManifestRoute): Response {
+function staticToDynamicResponse(route: CacheabilityManifestRoute, pathname?: string): Response {
   const headers = new Headers({ "Content-Type": "text/plain; charset=utf-8" });
   applyCdnResponseHeaders(headers, { cacheControl: NO_STORE_CACHE_CONTROL });
-  return new Response(
-    `[vinext] Route ${route.pattern} changed from static to dynamic after deployment.`,
-    { headers, status: 500 },
-  );
+  // Next.js's error, which the Node server's renders throw too. The completed
+  // response has no error boundary output to send, since the renderer
+  // rendered the page before the manifest's classification failed it.
+  const error = createAppPageStaticToDynamicError(pathname ?? route.pattern);
+  console.error(error);
+  return new Response(error.message, { headers, status: 500 });
 }
 
 function cacheabilityEvaluationFailureResponse(pattern: string): Response {
@@ -869,6 +882,20 @@ async function finalizeWorkerCacheabilityAdmission(
       return responseWithCachePolicy(response, response.body, null, browserCacheControl);
     }
   }
+  // Next.js buffers and stores a page only when its prerender manifest lists
+  // the route (`isSSG`, build/templates/app-page-runtime.ts), and streams any
+  // other. When the build's prerender list was loaded, it decides here as it
+  // does for the render: a route it leaves out streams unadmitted, whatever
+  // state the cacheability manifest gives its path. Without that list, the
+  // cacheability manifest checked above is the fallback; its `runtime-check`
+  // state still admits, since it is what lets an on-demand ISR path in.
+  if (
+    state.route.kind === "app-page" &&
+    isPrerenderedAppRoutePattern(pageRoute.pattern) !== undefined &&
+    resolveAppPageStaticGeneration(pageRoute.pattern) === "dynamic"
+  ) {
+    return responseWithCachePolicy(response, response.body, null, browserCacheControl);
+  }
 
   if (state.forcedDynamicReason) {
     return responseWithCachePolicy(response, response.body, null, browserCacheControl);
@@ -910,6 +937,17 @@ async function finalizeWorkerCacheabilityAdmission(
     return responseWithCachePolicy(response, captured.body, null, browserCacheControl);
   }
   const outcome = completedRouteOutcome(response, state, rendererOutcome);
+  // Next.js answers a prerender whose render reported an error with a 500 it
+  // never stores: a document keeps the error boundary output it rendered, a
+  // Flight response is empty. The adapter that sends a MISS after admission
+  // is told, so it sends this 500 too.
+  // Ported from Next.js 16.4.6: packages/next/src/build/templates/app-page-runtime.ts
+  // (handleResponse's `'error' in cacheEntry` branch)
+  if (state.route.kind === "app-page" && outcome?.renderError === true) {
+    if (representation !== "html") await captured.body?.cancel().catch(() => {});
+    getCdnCacheAdapter().captureFailedRender?.();
+    return failedPrerenderResponse(response, representation === "html" ? captured.body : null);
+  }
   if (outcome?.cacheable !== true || !outcome.cacheControl) {
     // Next.js throws a static-to-dynamic error only when the runtime render
     // actually observed dynamic usage. An absent outcome can also mean the
@@ -924,7 +962,7 @@ async function finalizeWorkerCacheabilityAdmission(
       // The replacement 500 does not consume the captured replay stream. Its
       // cancellation releases the isolate-wide byte reservation immediately.
       await captured.body?.cancel().catch(() => {});
-      return staticToDynamicResponse(manifestRoute);
+      return staticToDynamicResponse(manifestRoute, admission.routePathname);
     }
     return responseWithCachePolicy(response, captured.body, null, browserCacheControl);
   }
@@ -950,17 +988,30 @@ async function finalizeWorkerCacheabilityAdmission(
   ) {
     return responseWithCachePolicy(response, captured.body, null, browserCacheControl);
   }
-  return responseWithCachePolicy(
-    response,
+  const admittedBody =
     representation === "html" && state.clientTraceMetadataMarker
       ? await stripSharedHtmlClientTraceMetadata(captured.body, state.clientTraceMetadataMarker)
-      : captured.body,
+      : captured.body;
+  // Next.js sends an App page's document it stores as the string it stored,
+  // with that string's ETag, and answers a request it matches with a 304
+  // (server/response-cache/utils.ts, server/send-payload.ts). The stored
+  // string is the one without this request's client trace metadata.
+  const etagHtml =
+    state.route.kind === "app-page" && representation === "html" && generatesETags()
+      ? await new Response(admittedBody).text()
+      : null;
+  const admitted = responseWithCachePolicy(
+    response,
+    etagHtml ?? admittedBody,
     outcome,
     browserCacheControl,
     // The body is complete, so the response can take the status and stale
     // time its render resolved, as Next.js sends a buffered cache entry.
     rendererOutcome ?? undefined,
   );
+  return etagHtml === null
+    ? admitted
+    : sendAppPageDocument(admitted, etagHtml, state.conditionalRequest);
 }
 
 export async function finalizeWorkerCacheabilityResponse(

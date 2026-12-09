@@ -26,9 +26,19 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path, { toSlash } from "pathslash";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { preprocessCSS, type PreprocessCSSResult, type ResolvedConfig } from "vite";
+import MagicString from "magic-string";
+import {
+  createIdResolver,
+  normalizePath,
+  preprocessCSS,
+  type Plugin,
+  type PreprocessCSSResult,
+  type ResolvedConfig,
+  type SassPreprocessorOptions,
+} from "vite";
 import { markCssUrlAssetReferences, rebaseCssUrlAssetReferences } from "../build/css-url-assets.js";
-import { NODE_MODULES_PATH_RE } from "../utils/path.js";
+import { NODE_MODULES_PATH_RE, stripViteModuleQuery } from "../utils/path.js";
+import { SASS_MODULE_EXCLUDED_ID_RE } from "./sass-install-check.js";
 
 type AdditionalData = string | ((source: string, filename: string) => string | Promise<string>);
 
@@ -38,6 +48,594 @@ type VitePreprocessorOptions = {
   // oxlint-disable-next-line typescript/no-explicit-any
   [key: string]: any;
 };
+
+// Vite's own additionalData type, which may also return `{ content, map }`.
+type ViteSassAdditionalData = NonNullable<SassPreprocessorOptions["additionalData"]>;
+type ViteSassAdditionalDataFunction = Exclude<ViteSassAdditionalData, string>;
+
+const SASS_STYLESHEET_RE = /\.(?:scss|sass)(?:$|[?#])/;
+const CSS_IMPORT_PATH_RE = /^~[^\s"')]+\.css(?:[?#][^\s"')]*)?$/;
+
+type SassTildeReplacement = {
+  start: number;
+  end: number;
+  value: string;
+};
+
+/**
+ * webpack's css-loader resolves `~pkg/file.css` in a CSS `@import` that Sass
+ * leaves for it (Sass keeps `@import` of a `.css` file, a `url()` or a
+ * media-qualified target as a plain CSS import). Vite's PostCSS import step
+ * reads the target as a path and fails with ENOENT, so vinext strips the
+ * tilde before Sass compiles. Next.js reference:
+ * test/e2e/app-dir/scss/npm-import-tilde.
+ */
+export function normalizeSassTildeCssImport(
+  source: string,
+  importer: string | undefined,
+  root: string,
+): string | null {
+  if (!source.startsWith("~") || !importer || !SASS_STYLESHEET_RE.test(importer)) return null;
+
+  const stripped = source.slice(1);
+  if (!stripped) return null;
+
+  return stripped.startsWith("/") ? normalizePath(path.resolve(root, `.${stripped}`)) : stripped;
+}
+
+type SassToken =
+  /** `/* … *\/` or `// …` (up to, not including, the newline). */
+  | { kind: "comment"; end: number; terminated: boolean }
+  /** A quoted string; `close` is the index of its closing quote. */
+  | { kind: "string"; end: number; close: number }
+  | { kind: "char"; end: number };
+
+/**
+ * The token starting at `index`, shared by every scan over Sass source below.
+ * A `//` starts a line comment only outside parentheses (`url(//cdn…)`) and
+ * not right after a `:` (`http://…`). Strings honour backslash escapes. An
+ * unterminated comment or string runs to the end of `code`.
+ */
+function scanSassToken(code: string, index: number, parentheses: number): SassToken {
+  const char = code[index];
+  const next = code[index + 1];
+
+  if (char === "/" && next === "*") {
+    const close = code.indexOf("*/", index + 2);
+    return close === -1
+      ? { kind: "comment", end: code.length, terminated: false }
+      : { kind: "comment", end: close + 2, terminated: true };
+  }
+
+  if (char === "/" && next === "/" && parentheses === 0 && code[index - 1] !== ":") {
+    const newline = code.indexOf("\n", index + 2);
+    return newline === -1
+      ? { kind: "comment", end: code.length, terminated: false }
+      : { kind: "comment", end: newline, terminated: true };
+  }
+
+  if (char === '"' || char === "'") {
+    let close = index + 1;
+    while (close < code.length) {
+      if (code[close] === "\\") {
+        close += 2;
+        continue;
+      }
+      if (code[close] === char) break;
+      close++;
+    }
+    return { kind: "string", end: Math.min(close + 1, code.length), close };
+  }
+
+  return { kind: "char", end: index + 1 };
+}
+
+function startsTildeCssImportTarget(statement: string, start: number): boolean {
+  let index = start;
+  while (index < statement.length) {
+    while (/\s/.test(statement[index] ?? "")) index++;
+
+    // Called after a top-level `,`, so the comment rules' parentheses and `:`
+    // conditions always hold here.
+    const token = scanSassToken(statement, index, 0);
+    if (token.kind !== "comment") break;
+    if (!token.terminated) return false;
+    index = token.end;
+  }
+
+  const quote = statement[index];
+  if (quote === '"' || quote === "'") {
+    const end = statement.indexOf(quote, index + 1);
+    return end !== -1 && CSS_IMPORT_PATH_RE.test(statement.slice(index + 1, end));
+  }
+
+  if (statement.slice(index, index + 4).toLowerCase() !== "url(") return false;
+  index += 4;
+  while (/\s/.test(statement[index] ?? "")) index++;
+
+  const urlQuote = statement[index];
+  if (urlQuote === '"' || urlQuote === "'") {
+    const end = statement.indexOf(urlQuote, index + 1);
+    return end !== -1 && CSS_IMPORT_PATH_RE.test(statement.slice(index + 1, end));
+  }
+
+  const end = statement.indexOf(")", index);
+  return end !== -1 && CSS_IMPORT_PATH_RE.test(statement.slice(index, end).trimEnd());
+}
+
+function isSassStatementStart(code: string, index: number, indentedSyntax: boolean): boolean {
+  for (let current = index - 1; current >= 0;) {
+    const char = code[current];
+    if (indentedSyntax && (char === "\n" || char === "\r")) return true;
+    if (/\s/.test(char)) {
+      current--;
+      continue;
+    }
+
+    if (char === "/" && code[current - 1] === "*") {
+      const start = code.lastIndexOf("/*", current - 2);
+      if (start === -1) return false;
+      current = start - 1;
+      continue;
+    }
+
+    const lineStart = code.lastIndexOf("\n", current) + 1;
+    const lineComment = code.lastIndexOf("//", current);
+    if (lineComment >= lineStart && code[lineComment - 1] !== ":") {
+      current = lineComment - 1;
+      continue;
+    }
+
+    return char === "{" || char === ";" || char === "}";
+  }
+  return true;
+}
+
+function rewriteImportStatement(
+  statement: string,
+  statementStart: number,
+  id: string,
+  root: string,
+  replacements: SassTildeReplacement[],
+): string {
+  let output = "";
+  let parentheses = 0;
+  let expectsTarget = true;
+
+  for (let index = 0; index < statement.length;) {
+    const char = statement[index];
+    const token = scanSassToken(statement, index, parentheses);
+
+    if (token.kind === "comment") {
+      output += statement.slice(index, token.end);
+      index = token.end;
+      continue;
+    }
+
+    if (token.kind === "string") {
+      const value = statement.slice(index + 1, token.close);
+      const normalized =
+        expectsTarget && CSS_IMPORT_PATH_RE.test(value)
+          ? normalizeSassTildeCssImport(value, id, root)
+          : null;
+      output += normalized ? `${char}${normalized}${char}` : statement.slice(index, token.end);
+      if (expectsTarget) {
+        expectsTarget = false;
+        if (normalized) {
+          replacements.push({
+            start: statementStart + index + 1,
+            end: statementStart + token.close,
+            value: normalized,
+          });
+        }
+      }
+      index = token.end;
+      continue;
+    }
+
+    if (expectsTarget && statement.slice(index, index + 4).toLowerCase() === "url(") {
+      const valueStart = index + 4;
+      let contentStart = valueStart;
+      while (/\s/.test(statement[contentStart] ?? "")) contentStart++;
+      const quoted = statement[contentStart] === '"' || statement[contentStart] === "'";
+      if (!quoted) {
+        const close = statement.indexOf(")", contentStart);
+        if (close !== -1) {
+          let contentEnd = close;
+          while (contentEnd > contentStart && /\s/.test(statement[contentEnd - 1] ?? "")) {
+            contentEnd--;
+          }
+          const value = statement.slice(contentStart, contentEnd);
+          const normalized = CSS_IMPORT_PATH_RE.test(value)
+            ? normalizeSassTildeCssImport(value, id, root)
+            : null;
+          if (normalized) {
+            output += `${statement.slice(index, contentStart)}${normalized}${statement.slice(contentEnd, close + 1)}`;
+            expectsTarget = false;
+            replacements.push({
+              start: statementStart + contentStart,
+              end: statementStart + contentEnd,
+              value: normalized,
+            });
+            index = close + 1;
+            continue;
+          }
+        }
+        expectsTarget = false;
+      }
+    }
+
+    if (!expectsTarget && parentheses === 0 && char === ",") {
+      expectsTarget = startsTildeCssImportTarget(statement, index + 1);
+    }
+
+    if (char === "(") parentheses++;
+    if (char === ")") parentheses = Math.max(0, parentheses - 1);
+
+    output += char;
+    index++;
+  }
+
+  return output;
+}
+
+/**
+ * The end of the `@import` statement whose keyword ends at `start`: just past
+ * its top-level `;`, or, in indented syntax, at the newline that ends it. A
+ * `;` or newline inside a string, comment or parentheses doesn't end it.
+ */
+function findSassImportStatementEnd(code: string, start: number, indentedSyntax: boolean): number {
+  let parentheses = 0;
+  let end = start;
+  while (end < code.length) {
+    const token = scanSassToken(code, end, parentheses);
+    if (token.kind !== "char") {
+      end = token.end;
+      continue;
+    }
+    const current = code[end];
+    if (current === "(") {
+      parentheses++;
+    } else if (current === ")") {
+      parentheses = Math.max(0, parentheses - 1);
+    } else if (current === ";" && parentheses === 0) {
+      return end + 1;
+    } else if (current === "\n" && indentedSyntax && parentheses === 0) {
+      return end;
+    }
+    end++;
+  }
+  return end;
+}
+
+/**
+ * Each `@import` statement of a Sass stylesheet, as its `[start, end)` range.
+ * An `@import` inside a string, a comment or parentheses, or a longer at-rule
+ * name such as `@imports`, is not one.
+ */
+function* sassImportStatements(
+  code: string,
+  indentedSyntax: boolean,
+): Generator<{ start: number; end: number }> {
+  let parentheses = 0;
+
+  for (let index = 0; index < code.length;) {
+    const char = code[index];
+    const token = scanSassToken(code, index, parentheses);
+
+    if (token.kind !== "char") {
+      index = token.end;
+      continue;
+    }
+
+    if (char === "(") parentheses++;
+    if (char === ")") parentheses = Math.max(0, parentheses - 1);
+
+    if (
+      char === "@" &&
+      code.slice(index, index + 7) === "@import" &&
+      isSassStatementStart(code, index, indentedSyntax) &&
+      !/[\w-]/.test(code[index + 7] ?? "")
+    ) {
+      const end = findSassImportStatementEnd(code, index + 7, indentedSyntax);
+      yield { start: index, end };
+      index = end;
+      continue;
+    }
+
+    index++;
+  }
+}
+
+function isIndentedSassId(id: string): boolean {
+  return /\.sass(?:$|[?#])/.test(id);
+}
+
+function rewriteSassTildeCssImportsWithReplacements(
+  code: string,
+  id: string,
+  root: string,
+): { code: string; replacements: SassTildeReplacement[] } | null {
+  let output = "";
+  let changed = false;
+  let copied = 0;
+  const replacements: SassTildeReplacement[] = [];
+
+  for (const { start, end } of sassImportStatements(code, isIndentedSassId(id))) {
+    const statement = code.slice(start, end);
+    const rewritten = rewriteImportStatement(statement, start, id, root, replacements);
+    changed ||= rewritten !== statement;
+    output += code.slice(copied, start) + rewritten;
+    copied = end;
+  }
+
+  return changed ? { code: output + code.slice(copied), replacements } : null;
+}
+
+// A target Sass keeps as a plain CSS `@import` (sass-lang.com/documentation/
+// at-rules/import#plain-css-imports): a `.css` URL, an `http://`/`https://`
+// or protocol-relative URL, or a URL followed by a media query.
+const SASS_PLAIN_CSS_URL_RE = /(?:\.css|^(?:https?:)?\/\/.*)$/i;
+// What css-loader leaves alone instead of resolving (Next's cssFileResolve,
+// build/webpack/config/blocks/css/loaders/file-resolve.ts): a root-relative
+// path or a URL with a scheme. Sass interpolation can't be resolved before
+// Sass runs.
+const UNRESOLVED_CSS_IMPORT_RE = /^(?:\/|[a-z][a-z\d+.-]*:)|#\{/i;
+
+export type SassPlainCssImport = {
+  /** The import target as written. */
+  value: string;
+  /** Offset of the target in the stylesheet. */
+  start: number;
+};
+
+/**
+ * The plain CSS `@import`s of a Sass stylesheet whose targets a bundler
+ * resolves as modules: the targets Sass leaves in its output for Vite's CSS
+ * pipeline, minus root-relative paths and URLs with a scheme.
+ */
+export function findSassPlainCssImports(code: string, id: string): SassPlainCssImport[] {
+  const imports: SassPlainCssImport[] = [];
+
+  for (const { start, end } of sassImportStatements(code, isIndentedSassId(id))) {
+    let parentheses = 0;
+    // Each comma-separated target starts after `@import` or a top-level `,`.
+    let segmentStart = start + 7;
+    for (let index = segmentStart; index <= end;) {
+      const token = index < end ? scanSassToken(code, index, parentheses) : null;
+      if (token && token.kind !== "char") {
+        index = token.end;
+        continue;
+      }
+      const char = code[index];
+      if (token && char === "(") parentheses++;
+      if (token && char === ")") parentheses = Math.max(0, parentheses - 1);
+      if (!token || (char === "," && parentheses === 0)) {
+        const target = readSassImportTarget(code, segmentStart, index);
+        if (target?.value && !UNRESOLVED_CSS_IMPORT_RE.test(target.value)) imports.push(target);
+        segmentStart = index + 1;
+      }
+      index++;
+    }
+  }
+
+  return imports;
+}
+
+/**
+ * The plain CSS target of the `@import` target list entry in
+ * `code[start, end)`, or null when Sass loads it as a Sass import.
+ */
+function readSassImportTarget(code: string, start: number, end: number): SassPlainCssImport | null {
+  let index = start;
+  while (index < end) {
+    if (/\s/.test(code[index]!)) {
+      index++;
+      continue;
+    }
+    const token = scanSassToken(code, index, 0);
+    if (token.kind !== "comment") break;
+    index = token.end;
+  }
+
+  // The rest of the entry, after the URL: a media query makes the import plain.
+  const hasModifiers = (from: number) => code.slice(from, end).replace(/;\s*$/, "").trim() !== "";
+
+  const quote = code[index];
+  if (quote === '"' || quote === "'") {
+    const token = scanSassToken(code, index, 0);
+    if (token.kind !== "string" || token.close >= end) return null;
+    const value = code.slice(index + 1, token.close);
+    if (!SASS_PLAIN_CSS_URL_RE.test(value) && !hasModifiers(token.end)) return null;
+    return { value, start: index + 1 };
+  }
+
+  if (code.slice(index, index + 4).toLowerCase() !== "url(") return null;
+  let valueStart = index + 4;
+  while (/\s/.test(code[valueStart] ?? "")) valueStart++;
+  const urlQuote = code[valueStart];
+  if (urlQuote === '"' || urlQuote === "'") {
+    const token = scanSassToken(code, valueStart, 0);
+    if (token.kind !== "string" || token.close >= end) return null;
+    return { value: code.slice(valueStart + 1, token.close), start: valueStart + 1 };
+  }
+  const close = code.indexOf(")", valueStart);
+  if (close === -1 || close >= end) return null;
+  return { value: code.slice(valueStart, close).trimEnd(), start: valueStart };
+}
+
+function renderSassTildeRewrite(
+  code: string,
+  id: string,
+  root: string,
+): { code: string; map: ReturnType<MagicString["generateMap"]> } | null {
+  const rewritten = rewriteSassTildeCssImportsWithReplacements(code, id, root);
+  if (!rewritten) return null;
+
+  const output = new MagicString(code);
+  for (const replacement of rewritten.replacements) {
+    output.overwrite(replacement.start, replacement.end, replacement.value);
+  }
+  return {
+    code: output.toString(),
+    map: output.generateMap({ hires: "boundary", source: id, includeContent: true }),
+  };
+}
+
+export function rewriteSassTildeCssImports(code: string, id: string, root: string): string | null {
+  return rewriteSassTildeCssImportsWithReplacements(code, id, root)?.code ?? null;
+}
+
+/**
+ * `additionalData` is prepended inside Sass, after the transform plugin below
+ * has run, so tilde CSS imports it injects are rewritten here.
+ */
+export function wrapSassTildeAdditionalData(
+  additionalData: string,
+  root: string,
+  syntax?: "scss" | "sass",
+): string;
+export function wrapSassTildeAdditionalData(
+  additionalData: ViteSassAdditionalDataFunction,
+  root: string,
+  syntax?: "scss" | "sass",
+): ViteSassAdditionalDataFunction;
+export function wrapSassTildeAdditionalData(
+  additionalData: ViteSassAdditionalData,
+  root: string,
+  syntax?: "scss" | "sass",
+): ViteSassAdditionalData;
+export function wrapSassTildeAdditionalData(
+  additionalData: ViteSassAdditionalData,
+  root: string,
+  syntax: "scss" | "sass" = "scss",
+): ViteSassAdditionalData {
+  if (typeof additionalData === "string") {
+    const syntheticFilename = path.join(root, `__vinext_additional_data.${syntax}`);
+    return rewriteSassTildeCssImports(additionalData, syntheticFilename, root) ?? additionalData;
+  }
+
+  const wrapped: ViteSassAdditionalDataFunction = async (source: string, filename: string) => {
+    const combined = await additionalData(source, filename);
+    if (typeof combined === "string") {
+      return rewriteSassTildeCssImports(combined, filename, root) ?? combined;
+    }
+
+    const rewritten = rewriteSassTildeCssImports(combined.content, filename, root);
+    if (rewritten === null) return combined;
+
+    // The user's map is kept as is instead of being composed with the
+    // rewrite's map (vinext has no source-map remapping dependency). The
+    // rewrite only shortens import targets in place and never adds or removes
+    // a line, so the map stays accurate line by line; only columns after a
+    // rewritten target on that same `@import` line drift by the removed `~`.
+    return { ...combined, content: rewritten };
+  };
+  return wrapped;
+}
+
+/**
+ * Rewrites tilde CSS imports in Sass entry stylesheets before `vite:css`
+ * compiles them. Partials Sass loads itself go through the tilde
+ * `FileImporter` (createSassTildeImporter) instead.
+ */
+export function createSassTildeCssImportPlugin(): Plugin {
+  let root: string;
+
+  return {
+    name: "vinext:sass-tilde-css-imports",
+    enforce: "pre",
+
+    configResolved(config) {
+      root = config.root;
+    },
+
+    transform: {
+      filter: { id: SASS_STYLESHEET_RE, code: "@import" },
+      handler(code, id) {
+        const rewritten = renderSassTildeRewrite(code, id, root);
+        if (!rewritten) return null;
+        return rewritten;
+      },
+    },
+  };
+}
+
+/** Next's message for an `@import` that can't be resolved. */
+export function sassCssImportNotFoundMessage(root: string, id: string, target: string): string {
+  return (
+    `./${path.relative(root, stripViteModuleQuery(id))}\n` +
+    `Module not found: Can't resolve '${target}'\n` +
+    "\nhttps://nextjs.org/docs/messages/module-not-found"
+  );
+}
+
+/**
+ * Fails a Sass entry stylesheet whose plain CSS `@import` can't be resolved,
+ * with Next's "Module not found" message.
+ *
+ * webpack's css-loader resolves the `@import`s Sass leaves in its output and
+ * reports `Module not found: Can't resolve '<target>'`, as Turbopack does
+ * (test/e2e/app-dir/scss/npm-import-bad). Vite's CSS pipeline only logs
+ * "Unable to resolve `@import`" and then fails reading the bare target as a
+ * file (ENOENT), which no longer names the import. The Sass importer API never
+ * sees plain CSS imports, so this reads the stylesheet before `vite:css`
+ * compiles it and resolves each target with the options Vite's own CSS
+ * `@import` resolution uses (`createCSSResolvers` in Vite's css plugin: the
+ * `css` resolver for PostCSS, the `sass` one for Lightning CSS). Registered
+ * after vinext:sass-tilde-css-imports, so `~pkg/x.css` is checked as
+ * `pkg/x.css`. Partials Sass loads itself are left to Vite.
+ */
+export function createSassCssImportResolutionPlugin(): Plugin {
+  let config: ResolvedConfig;
+  let resolve: ReturnType<typeof createIdResolver> | undefined;
+
+  return {
+    name: "vinext:sass-css-import-resolution",
+    enforce: "pre",
+
+    configResolved(resolvedConfig) {
+      config = resolvedConfig;
+    },
+
+    transform: {
+      // `?raw`, `?url` and worker requests never reach Vite's CSS pipeline.
+      filter: {
+        id: { include: SASS_STYLESHEET_RE, exclude: SASS_MODULE_EXCLUDED_ID_RE },
+        code: "@import",
+      },
+      async handler(code, id) {
+        const imports = findSassPlainCssImports(code, id);
+        if (imports.length === 0) return null;
+
+        resolve ??=
+          config.css.transformer === "lightningcss"
+            ? createIdResolver(config, {
+                extensions: [".scss", ".sass", ".css"],
+                mainFields: ["sass", "style"],
+                conditions: ["sass", "style", "development|production"],
+                tryIndex: true,
+                tryPrefix: "_",
+                preferRelative: true,
+              })
+            : createIdResolver(config, {
+                extensions: [".css"],
+                mainFields: ["style"],
+                conditions: ["style", "development|production"],
+                tryIndex: false,
+                preferRelative: true,
+              });
+
+        const importer = stripViteModuleQuery(id);
+        for (const target of imports) {
+          if (await resolve(this.environment, target.value, importer)) continue;
+          this.error(sassCssImportNotFoundMessage(config.root, id, target.value), target.start);
+        }
+        return null;
+      },
+    },
+  };
+}
 
 export type SassTsconfigPathAlias = {
   find: string;

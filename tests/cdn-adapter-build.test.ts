@@ -163,7 +163,7 @@ describe("Cloudflare CDN adapter build output", () => {
       sidecarImport.test(await readStaticClosure(serverDir, manifest, responseStageEntry!)),
     ).toBe(true);
     expect(await fs.readFile(path.join(root, "dist/server", sidecarName), "utf8")).toBe(
-      "delete globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS;\n",
+      "delete globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS;\ndelete globalThis.__VINEXT_PRERENDERED_APP_ROUTES;\n",
     );
   });
 

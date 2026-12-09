@@ -177,3 +177,63 @@ describe("runWithExecutionContext", () => {
     });
   });
 });
+
+describe("Next.js builtin request context", () => {
+  const NEXT_REQUEST_CONTEXT_SYMBOL = Symbol.for("@next/request-context");
+
+  function withBuiltinContext(get: () => unknown, fn: () => void): void {
+    Reflect.set(globalThis, NEXT_REQUEST_CONTEXT_SYMBOL, { get });
+    try {
+      fn();
+    } finally {
+      Reflect.deleteProperty(globalThis, NEXT_REQUEST_CONTEXT_SYMBOL);
+    }
+  }
+
+  it("hands background work to the host's waitUntil when no ctx is in scope", () => {
+    const received: Promise<unknown>[] = [];
+    const host = {
+      waitUntil(this: unknown, promise: Promise<unknown>) {
+        expect(this).toBe(host);
+        received.push(promise);
+      },
+    };
+    withBuiltinContext(
+      () => host,
+      () => {
+        const work = Promise.resolve("background");
+        const ctx = getRequestExecutionContext();
+        expect(ctx).not.toBeNull();
+        ctx!.waitUntil(work);
+        expect(received).toEqual([work]);
+      },
+    );
+  });
+
+  it("keeps an ExecutionContext in scope ahead of the builtin one", () => {
+    const ctx = makeCtx();
+    withBuiltinContext(
+      () => ({ waitUntil: () => {} }),
+      () => {
+        void runWithExecutionContext(ctx, () => {
+          expect(getRequestExecutionContext()).toBe(ctx);
+        });
+      },
+    );
+  });
+
+  it("is ignored when the host provides no waitUntil", () => {
+    withBuiltinContext(
+      () => ({}),
+      () => {
+        expect(getRequestExecutionContext()).toBeNull();
+      },
+    );
+    withBuiltinContext(
+      () => undefined,
+      () => {
+        expect(getRequestExecutionContext()).toBeNull();
+      },
+    );
+  });
+});

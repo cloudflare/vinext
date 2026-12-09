@@ -55,6 +55,12 @@ export type UnifiedRequestContext = {
    * clone follows it. Null for requests vinext creates itself (regeneration).
    */
   requestSignal: AbortSignal | null;
+  /**
+   * The Host of a Pages Router request, which has no headers context. Read by
+   * adapters that address their own platform reads under the request's host,
+   * such as @vinext/cloudflare's Static Assets cache (#5161).
+   */
+  requestHost?: string | null;
 
   // ── cache-for-request.ts ──────────────────────────────────────────
   /** Per-request cache for cacheForRequest(). Keyed by factory function reference. */
@@ -140,7 +146,7 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     actionRevalidationKind: 0,
     isOnDemandRevalidate: false,
     pendingCdnTagInvalidations: [],
-    pendingRevalidatedTags: new Set<string>(),
+    pendingRevalidatedTags: new Map<string, number>(),
     pendingRevalidations: new Set<Promise<void>>(),
     dynamicUsageDetected: false,
     // Seed from a pre-populated dynamicUsageDetected, since `...opts` below only
@@ -156,8 +162,13 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     serverContext: null,
     serverInsertedHTMLCallbacks: [],
     requestScopedCacheLife: null,
+    resumeDataCacheCollector: null,
+    resumeDataCacheSeed: null,
     unstableCacheRevalidation: "foreground",
     _privateCache: null,
+    // Created eagerly, so the shallow-cloned scopes of one request share it
+    // (cache-runtime.ts `CacheInvocationState`).
+    _cacheInvocations: { pending: new Map(), completed: new Map() },
     currentRequestTags: [],
     currentFetchSoftTags: [],
     currentFetchCacheMode: null,
@@ -165,7 +176,6 @@ export function createRequestContext(opts?: Partial<UnifiedRequestContext>): Uni
     currentForceDynamicFetchDefault: false,
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
-    refreshStaleFetchesInForeground: false,
     isFetchDedupeActive: false,
     currentFetchDedupeEntries: new Map(),
     nextFetchId: 1,
@@ -444,9 +454,10 @@ export function runWithUnifiedStateMutation<T>(
   // NOTE: This is a shallow clone. Object/array fields (afterContext, pendingSetCookies,
   // serverInsertedHTMLCallbacks, currentRequestTags, ssrHeadChildren,
   // pendingCdnTagInvalidations), Set
-  // fields (renderRequestApiUsage, pendingRevalidatedTags, pendingRevalidations,
+  // fields (renderRequestApiUsage, pendingRevalidations,
   // dynamicFetchUrls),
-  // Map fields (_privateCache, appPageRouteHeads),
+  // Map fields (_privateCache, _cacheInvocations, appPageRouteHeads,
+  // pendingRevalidatedTags),
   // requestCache WeakMap, and object fields (headersContext,
   // i18nContext, serverContext, ssrContext, executionContext,
   // requestScopedCacheLife, renderDynamicLatch) still share references with

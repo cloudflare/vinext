@@ -2,8 +2,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   Fragment,
+  cloneElement,
   createElement,
   isValidElement,
+  Suspense,
   type ComponentType,
   type ReactElement,
   type ReactNode,
@@ -19,6 +21,9 @@ import {
   APP_LAYOUT_IDS_KEY,
   APP_SKIPPED_LAYOUT_IDS_KEY,
   APP_PREFETCH_LOADING_SHELL_MARKER_KEY,
+  APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY,
+  APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY,
+  APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY,
   APP_ROOT_LAYOUT_KEY,
   APP_ROUTE_HEAD_ID_PREFIX,
   APP_SOURCE_PAGE_SEGMENTS_KEY,
@@ -35,6 +40,8 @@ import {
   type AppPageSlotOverride,
   buildAppPageElements,
   createAppPageLayoutEntries,
+  createInterceptLayoutSlotProps,
+  getAppPageSlotFallbackComponent,
   probeAppPageLayout,
   resolveAppPageChildSegments,
   resolveAppPageLoadingModuleAtOrAbove,
@@ -48,6 +55,7 @@ import {
   APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
 } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 import { makeThenableParams } from "../packages/vinext/src/shims/thenable-params.js";
+import { consumeUnreadSlotFallbackError } from "../packages/vinext/src/server/prerender-render-error.js";
 import {
   createMountedSlotToken,
   normalizeMountedSlotsHeader,
@@ -61,14 +69,19 @@ import {
   buildPageElements as buildResolvedPageElements,
 } from "../packages/vinext/src/server/app-page-element-builder.js";
 import { createNextBfcacheIdMap } from "../packages/vinext/src/server/app-bfcache-identity.js";
-import type { AppPageSemanticSegment } from "../packages/vinext/src/server/app-page-segment-state.js";
+import {
+  resolveAppPagePatternStateKey,
+  type AppPageSemanticSegment,
+} from "../packages/vinext/src/server/app-page-segment-state.js";
 import { createAppPageRenderDependency } from "../packages/vinext/src/server/app-render-dependency.js";
 import {
   canCommitOptimisticRouteTemplate,
+  createOptimisticRouteElements,
   createOptimisticRouteTemplate,
+  type OptimisticRouteTemplate,
 } from "../packages/vinext/src/server/app-optimistic-routing.js";
 import { createNestedBfcacheSlotSegmentId } from "../packages/vinext/src/server/bfcache-identity.js";
-import { hashMountedLayoutIdentity } from "../packages/vinext/src/server/app-mounted-layouts.js";
+import { resolveHeldLayoutIds } from "../packages/vinext/src/server/app-mounted-layouts.js";
 import type {
   GraphVersion,
   RouteManifest,
@@ -134,13 +147,14 @@ function containsElementType(node: unknown, type: unknown): boolean {
   if (Array.isArray(node)) {
     return node.some((child) => containsElementType(child, type));
   }
+  node = foldSegmentKeyBoundary(node);
 
   if (!isValidElement<{ children?: unknown; fallback?: unknown }>(node)) {
     return false;
   }
 
   return (
-    node.type === type ||
+    getAppPageSlotFallbackComponent(node.type) === type ||
     containsElementType(node.props.children, type) ||
     containsElementType(node.props.fallback, type)
   );
@@ -164,6 +178,32 @@ type InspectableElementProps = Record<string, unknown> & {
   id?: unknown;
 };
 
+// The server keys a segment's boundaries through SegmentKeyBoundary, a client
+// component that keys its children structurally while the server renders and
+// by its concrete `segmentKey` in the browser, so a fallback shell resumes
+// with the request's params (#3341, vercel/next.js#98944). These helpers read
+// the keys the browser renders: a boundary reads as the element it keys,
+// keyed by its segment key, the tree React reconciles there. Folds are cached
+// so a boundary folds to the same element every time it's read.
+const foldedSegmentKeyBoundaries = new WeakMap<object, unknown>();
+function foldSegmentKeyBoundary(node: unknown): unknown {
+  if (
+    !isValidElement<InspectableElementProps>(node) ||
+    getElementTypeName(node.type) !== "SegmentKeyBoundary"
+  ) {
+    return node;
+  }
+  if (foldedSegmentKeyBoundaries.has(node)) return foldedSegmentKeyBoundaries.get(node);
+  const key = String(node.props.segmentKey);
+  const children = node.props.children;
+  const folded =
+    isValidElement(children) && children.key === null
+      ? cloneElement(children, { key })
+      : createElement(Fragment, { key }, children as ReactNode);
+  foldedSegmentKeyBoundaries.set(node, folded);
+  return folded;
+}
+
 function findElement(
   node: unknown,
   predicate: (element: ReactElement<InspectableElementProps>) => boolean,
@@ -175,6 +215,7 @@ function findElement(
     }
     return null;
   }
+  node = foldSegmentKeyBoundary(node);
 
   if (!isValidElement<InspectableElementProps>(node)) {
     return null;
@@ -207,6 +248,45 @@ function findSlotById(node: unknown, id: string): ReactElement<Record<string, un
       element.props.id === id,
   );
   return match as ReactElement<Record<string, unknown>> | null;
+}
+
+// Element types and keys from the root down to the slot with this id. React
+// keeps a mounted subtree only while this chain is the same between renders.
+function findSlotPath(node: unknown, id: string): string[] | null {
+  if (Array.isArray(node)) {
+    for (const [index, child] of node.entries()) {
+      const path = findSlotPath(child, id);
+      if (path) return [`[${index}]`, ...path];
+    }
+    return null;
+  }
+  node = foldSegmentKeyBoundary(node);
+  if (!isValidElement<InspectableElementProps>(node)) return null;
+
+  const signature = `${getElementTypeName(node.type)}#${node.key ?? ""}`;
+  if (getElementTypeName(node.type) === "Slot" && node.props.id === id) return [signature];
+  for (const [prop, value] of Object.entries(node.props)) {
+    const path = findSlotPath(value, id);
+    if (path) return [signature, prop, ...path];
+  }
+  return null;
+}
+
+// Keyed elements in a tree, in order, as `type#key`.
+function collectElementKeys(node: unknown): string[] {
+  if (Array.isArray(node)) return node.flatMap((child) => collectElementKeys(child));
+  node = foldSegmentKeyBoundary(node);
+  if (!isValidElement<InspectableElementProps>(node)) return [];
+  const own = node.key === null ? [] : [`${getElementTypeName(node.type)}#${node.key}`];
+  return [...own, ...Object.values(node.props).flatMap((value) => collectElementKeys(value))];
+}
+
+function collectResetKeys(node: unknown): string[] {
+  if (Array.isArray(node)) return node.flatMap((child) => collectResetKeys(child));
+  if (!isValidElement<InspectableElementProps>(node)) return [];
+  const { resetKey } = node.props;
+  const own = typeof resetKey === "string" ? [`${getElementTypeName(node.type)}#${resetKey}`] : [];
+  return [...own, ...Object.values(node.props).flatMap((value) => collectResetKeys(value))];
 }
 
 function collectBfcacheSpine(node: unknown): string[] {
@@ -264,6 +344,7 @@ function countSuspenseWithFallback(node: unknown, fallbackTypeName: string): num
       0,
     );
   }
+  node = foldSegmentKeyBoundary(node);
 
   if (!isValidElement<InspectableElementProps>(node)) {
     return 0;
@@ -320,6 +401,59 @@ async function renderRouteEntry(elements: AppElements, routeId: string): Promise
       createElement(Slot, { id: routeId }),
     ),
   );
+}
+
+// A loading-shell template learned from these elements for the URL they were
+// rendered for, as the browser's prefetch learner builds it.
+function createShellTemplate(
+  elements: AppElements,
+  options: {
+    pageElementIds: string[];
+    params?: Record<string, string | string[]>;
+    routeId: string;
+  },
+): OptimisticRouteTemplate {
+  const routeStateKey = elements[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY];
+  const shellSlotIds = elements[APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY];
+  return {
+    elements,
+    loadingTreePosition: null,
+    mountedSlotsHeader: null,
+    omittedBfcacheSegmentIds: [],
+    omittedLayoutIds: [],
+    pageElementIds: options.pageElementIds,
+    params: options.params ?? {},
+    routeId: options.routeId,
+    routeStateKey: typeof routeStateKey === "string" ? routeStateKey : null,
+    shellSlotIds: Array.isArray(shellSlotIds) ? (shellSlotIds as string[]) : [],
+    urlRouteStateKey: typeof routeStateKey === "string" ? routeStateKey : "[]",
+  };
+}
+
+// Renders a loading shell the way the browser commits it optimistically: the
+// page entries stay suspended, so only the HTML up to their boundaries streams.
+async function renderOptimisticRouteEntry(
+  elements: AppElements,
+  routeId: string,
+  pageId: string,
+): Promise<string> {
+  const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+  const { renderToReadableStream } = await import("react-dom/server.edge");
+  const optimisticElements = createOptimisticRouteElements(
+    createShellTemplate(elements, { pageElementIds: [pageId], routeId }),
+  );
+  if (optimisticElements === null) throw new Error("Expected the shell to commit");
+  const controller = new AbortController();
+  const stream = await renderToReadableStream(
+    createElement(
+      ElementsContext.Provider,
+      { value: optimisticElements },
+      createElement(Slot, { id: routeId }),
+    ),
+    { onError() {}, signal: controller.signal },
+  );
+  controller.abort();
+  return readStream(stream);
 }
 
 /**
@@ -720,11 +854,15 @@ describe("app page route wiring helpers", () => {
 
     expect(head).not.toContain("<title>generated page</title>");
     expect(head).not.toContain('rel="canonical"');
-    expect(head).not.toContain('hreflang="en-US"');
+    // React renders the body's tags, as Next.js's metadata elements
+    // (metadata-elements.tsx:244-252): `rel`, `hrefLang`, then `href`.
+    expect(head).not.toMatch(/hreflang="en-US"/i);
     expect(head).not.toContain('name="robots"');
     expect(body).toContain("<title>generated page</title>");
     expect(body).toContain('rel="canonical" href="https://example.com/generated"');
-    expect(body).toContain('href="https://example.com/en/generated" hreflang="en-US"');
+    expect(body).toContain(
+      'rel="alternate" hrefLang="en-US" href="https://example.com/en/generated"',
+    );
     expect(body).toContain('name="robots" content="noindex, nofollow"');
   });
 
@@ -847,7 +985,7 @@ describe("app page route wiring helpers", () => {
       routeSegments: ["(marketing)", "blog", "[slug]"],
     });
 
-    expect(entries.map((entry) => entry.id)).toEqual(["layout:/", "layout:/(marketing)"]);
+    expect(entries.map((entry) => entry.id)).toEqual(["layout:/", "layout:/!KG1hcmtldGluZyk"]);
     expect(entries.map((entry) => entry.treePath)).toEqual(["/", "/(marketing)"]);
   });
 
@@ -890,29 +1028,36 @@ describe("app page route wiring helpers", () => {
   it("encodes the active app source page from route segments", () => {
     // Ported from Next.js: test/e2e/app-dir/app/index.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app/index.test.ts
+    // Each folder travels as its segment request key part, as Next.js encodes
+    // a segment (segment-value-encoding.ts:13-75): `$d$name` for a dynamic
+    // one, `!` + base64url for a name that isn't URL-safe.
     const cases: Array<{
       routePath: string;
       routeSegments: readonly string[];
       sourcePage: string;
+      wireSegments: readonly string[];
     }> = [
       {
         routePath: "/dashboard",
         routeSegments: ["dashboard"],
         sourcePage: "/dashboard/page",
+        wireSegments: ["dashboard", "page"],
       },
       {
         routePath: "/dynamic/category-1/id-2",
         routeSegments: ["dynamic", "[category]", "[id]"],
         sourcePage: "/dynamic/[category]/[id]/page",
+        wireSegments: ["dynamic", "$d$category", "$d$id", "page"],
       },
       {
         routePath: "/dashboard/another",
         routeSegments: ["(newroot)", "dashboard", "another"],
         sourcePage: "/(newroot)/dashboard/another/page",
+        wireSegments: ["!KG5ld3Jvb3Qp", "dashboard", "another", "page"],
       },
     ];
 
-    for (const { routePath, routeSegments, sourcePage } of cases) {
+    for (const { routePath, routeSegments, sourcePage, wireSegments } of cases) {
       const elements = buildAppPageElements({
         element: createElement(PageProbe),
         makeThenableParams(params) {
@@ -936,7 +1081,7 @@ describe("app page route wiring helpers", () => {
         rootNotFoundModule: null,
       });
 
-      expect(elements[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual(sourcePage.slice(1).split("/"));
+      expect(elements[APP_SOURCE_PAGE_SEGMENTS_KEY]).toEqual(wireSegments);
       expect(AppElementsWire.readMetadata(elements).sourcePage).toBe(sourcePage);
     }
   });
@@ -1011,9 +1156,9 @@ describe("app page route wiring helpers", () => {
         "layout:/",
         `list ${segmentKey(["(marketing)"])}`,
         `list ${segmentKey(["(marketing)", "chat"])}`,
-        "list layout:/(marketing)/chat/[id]",
-        "template:/(marketing)/chat",
-        "layout:/(marketing)/chat/[id]",
+        "list layout:/!KG1hcmtldGluZyk/chat/$d$id",
+        "template:/!KG1hcmtldGluZyk/chat",
+        "layout:/!KG1hcmtldGluZyk/chat/$d$id",
         "list page:/chat/a",
         "page:/chat/a",
       ]);
@@ -1199,13 +1344,13 @@ describe("app page route wiring helpers", () => {
       expect(collectBfcacheSpine(shell["route:/chat/a"])).toEqual([
         "layout:/",
         `list ${segmentKey(["chat"])}`,
-        "list layout:/chat/[id]",
+        "list layout:/chat/$d$id",
       ]);
       expect(collectBfcacheSpine(build()["route:/chat/a"])).toEqual([
         "layout:/",
         `list ${segmentKey(["chat"])}`,
-        "list layout:/chat/[id]",
-        "layout:/chat/[id]",
+        "list layout:/chat/$d$id",
+        "layout:/chat/$d$id",
         "list page:/chat/a",
         "page:/chat/a",
       ]);
@@ -1262,12 +1407,12 @@ describe("app page route wiring helpers", () => {
     });
 
     expect(elements.__route).toBe("route:/blog/post");
-    expect(elements.__srcPage).toEqual(["(marketing)", "blog", "[slug]", "page"]);
-    expect(elements.__layoutIds).toEqual(["layout:/", "layout:/(marketing)"]);
+    expect(elements.__srcPage).toEqual(["!KG1hcmtldGluZyk", "blog", "$d$slug", "page"]);
+    expect(elements.__layoutIds).toEqual(["layout:/", "layout:/!KG1hcmtldGluZyk"]);
     expect(elements.__rootLayout).toBe("/");
     expect(elements["layout:/"]).toBeDefined();
-    expect(elements["layout:/(marketing)"]).toBeDefined();
-    expect(elements["template:/(marketing)"]).toBeDefined();
+    expect(elements["layout:/!KG1hcmtldGluZyk"]).toBeDefined();
+    expect(elements["template:/!KG1hcmtldGluZyk"]).toBeDefined();
     expect(elements["page:/blog/post"]).toBeDefined();
     expect(elements["slot:sidebar:/"]).toBeDefined();
     expect(elements["route:/blog/post"]).toBeDefined();
@@ -1297,6 +1442,12 @@ describe("app page route wiring helpers", () => {
       matchedParams: {},
       route: {
         childrenRouteSegments: ["dashboard"],
+        childrenSlot: {
+          id: "slot:children:/dashboard",
+          ownerTreePath: "/dashboard",
+          state: "default",
+          synthetic: true,
+        },
         error: null,
         errors: [null],
         layoutTreePositions: [1],
@@ -1326,8 +1477,56 @@ describe("app page route wiring helpers", () => {
 
     const html = await renderRouteEntry(elements, "route:/dashboard/members");
 
-    expect(html).toContain('data-segments=""');
-    expect(html).toContain('data-sidebar-segments="members"');
+    // As in Next.js, the default in the page's place is a `__DEFAULT__` segment
+    // and the slot's segments start at its `(__SLOT__)` directory segment.
+    expect(html).toContain('data-segments="__DEFAULT__"');
+    expect(html).toContain('data-sidebar-segments="(__SLOT__)|members"');
+  });
+
+  // Probed against Next.js 16.4.6 with webpack and Turbopack: a slot's
+  // segments start at its `(__SLOT__)` directory segment, and a slot rendering
+  // its default.tsx is one `__DEFAULT__` segment.
+  it.each([
+    { name: "a slot's root page", rendersPage: true, expected: "(__SLOT__)" },
+    { name: "a slot's default", rendersPage: false, expected: "__DEFAULT__" },
+  ])("gives the slot segments of $name", async ({ rendersPage, expected }) => {
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          sidebar: {
+            default: rendersPage ? null : { default: SlotPage },
+            page: rendersPage ? { default: SlotPage } : null,
+            routeSegments: rendersPage ? [] : null,
+            error: null,
+            layout: null,
+            layoutIndex: 0,
+            loading: null,
+            name: "sidebar",
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/");
+
+    expect(html).toContain(`data-sidebar-segments="${expected}"`);
   });
 
   it("omits mounted default-only named-slot state from soft-navigation providers", () => {
@@ -1463,6 +1662,145 @@ describe("app page route wiring helpers", () => {
       html.indexOf('data-slot-layout="nested"'),
     );
     expect(html.indexOf('data-slot-layout="nested"')).toBeLessThan(html.indexOf("data-slot-page"));
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/parallel-routes-and-interception
+  // ("should match parallel routes"). A layout in a slot's sub-route takes its
+  // own slots beside the slot's page.
+  it("renders the slots of a layout in a slot's sub-route", async () => {
+    function NestedSlotsLayout(props: Record<string, unknown>) {
+      return createElement(
+        "div",
+        { "data-slot-layout": "nested" },
+        createElement("section", { "data-nested-slot": "a" }, readChildren(props.a)),
+        createElement("section", { "data-nested-slot": "b" }, readChildren(props.b)),
+        readChildren(props.children),
+      );
+    }
+    const NestedA = () => createElement("p", null, "nested @a page");
+    const NestedB = () => createElement("p", null, "nested @b default");
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["dashboard"],
+        slots: {
+          sidebar: {
+            configLayoutPageSlots: ["children"],
+            configLayoutSlotModules: [
+              null,
+              null,
+              null,
+              null,
+              null,
+              { default: NestedA },
+              null,
+              null,
+              null,
+              null,
+              null,
+              { default: NestedB },
+            ],
+            configLayoutSlots: [
+              { isDefault: false, layoutIndex: 0, name: "a", segmentCount: 1 },
+              { isDefault: true, layoutIndex: 0, name: "b", segmentCount: 1 },
+            ],
+            configLayoutTreePositions: [1],
+            configLayouts: [{ default: NestedSlotsLayout }],
+            default: null,
+            error: null,
+            layout: { default: SlotLayout },
+            layoutIndex: 0,
+            loading: null,
+            name: "sidebar",
+            page: { default: SlotPage },
+            routeSegments: ["members"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/dashboard");
+    expect(html).toContain('<section data-nested-slot="a"><p>nested @a page</p></section>');
+    expect(html).toContain('<section data-nested-slot="b"><p>nested @b default</p></section>');
+    expect(html.indexOf('data-slot-layout="nested"')).toBeLessThan(html.indexOf("data-slot-page"));
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/parallel-routes-pruned-matchers
+  // ("keeps a complete nested parallel route matcher"): @outer/layout gets
+  // @outer/@inner/specific beside @outer/specific at /nested-parallel/specific.
+  it("renders the slots of a parallel slot's own layout", async () => {
+    function OuterLayout(props: Record<string, unknown>) {
+      return createElement(
+        "div",
+        { "data-slot-layout": "outer" },
+        readChildren(props.children),
+        createElement("section", { "data-nested-slot": "inner" }, readChildren(props.inner)),
+      );
+    }
+    const InnerPage = () => createElement("p", null, "nested inner specific page");
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["specific"],
+        // RootLayout renders the `sidebar` slot, so @outer of Next.js's test
+        // sits there.
+        slots: {
+          sidebar: {
+            configLayoutPageSlots: [],
+            configLayoutSlotModules: [null, null, null, null, null, { default: InnerPage }],
+            configLayoutSlots: [
+              { isDefault: false, layoutIndex: -1, name: "inner", segmentCount: 1 },
+            ],
+            configLayoutTreePositions: [],
+            configLayouts: [],
+            default: null,
+            error: null,
+            layout: { default: OuterLayout },
+            layoutIndex: 0,
+            loading: null,
+            name: "sidebar",
+            page: { default: SlotPage },
+            routeSegments: ["specific"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/specific",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/specific");
+    expect(html).toContain(
+      '<section data-nested-slot="inner"><p>nested inner specific page</p></section>',
+    );
+    expect(html.indexOf('data-slot-layout="outer"')).toBeLessThan(html.indexOf("data-slot-page"));
   });
 
   // Issue #4810: the RSC payload carries the route's server-component font
@@ -1620,6 +1958,282 @@ describe("app page route wiring helpers", () => {
     ).toBe(true);
   });
 
+  it("wraps a named slot in its owning segment's error boundary", () => {
+    // Next.js passes a segment's error.tsx to the LayoutRouter of each of its
+    // parallel routes, not only `children` (create-component-tree.tsx).
+    function OwnerError() {
+      return createElement("p", null, "owner error");
+    }
+    function AboveOwnerError() {
+      return createElement("p", null, "above owner error");
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [{ default: AboveOwnerError }, { default: OwnerError }],
+        errorTreePositions: [0, 1],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["dashboard"],
+        slots: {
+          sidebar: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "sidebar",
+            ownerTreePosition: 1,
+            page: { default: SlotPage },
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    // Next.js's loader puts a virtual `(__SLOT__)` segment above the slot's
+    // own segments, and the owner's boundary sits in its entry, outside the
+    // slot's entry lists.
+    const spine: string[] = [];
+    findElement(elements[AppElementsWire.encodeSlotId("sidebar", "/")], (element) => {
+      const typeName = getElementTypeName(element.type);
+      if (typeName === "ErrorBoundary") {
+        spine.push(getElementTypeName(element.props.fallback));
+      } else if (typeName === "BfcacheSegmentBoundary") {
+        spine.push("entry");
+      }
+      return false;
+    });
+    expect(spine).toEqual(["OwnerError", "entry"]);
+  });
+
+  it("renders no access fallbacks under a layout without a children slot", () => {
+    // With experimental.explicitParallelRouteChildren, Next.js leaves
+    // `children` out of a named-only layout's loader tree, and a segment's
+    // not-found, forbidden and unauthorized files go to its `children` alone
+    // (create-component-tree.tsx), so none of them renders.
+    function RootNotFound() {
+      return createElement("p", null, "root not found");
+    }
+    function RootForbidden() {
+      return createElement("p", null, "root forbidden");
+    }
+    const buildFallbackIds = (omitted: boolean) =>
+      Object.keys(
+        buildAppPageElements({
+          element: null,
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: { case: "missing" },
+          route: {
+            childrenSlot: {
+              id: "graph-slot:children",
+              ownerTreePath: "/",
+              state: "unmatched",
+              synthetic: true,
+              ...(omitted ? { omitted: true } : {}),
+            },
+            error: null,
+            errors: [null],
+            layoutTreePositions: [0],
+            layouts: [{ default: RootLayout }],
+            loading: null,
+            notFound: null,
+            notFounds: [null],
+            routeSegments: ["[case]"],
+            slots: {
+              slot: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 0,
+                loading: null,
+                name: "slot",
+                ownerTreePosition: 0,
+                page: { default: SlotPage },
+                routeSegments: ["[case]"],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/[case]",
+          rootForbiddenModule: { default: RootForbidden },
+          rootNotFoundModule: { default: RootNotFound },
+        }),
+      ).filter((id) => id.startsWith("__vinext_route_fallback:"));
+
+    expect(buildFallbackIds(false)).not.toEqual([]);
+    expect(buildFallbackIds(true)).toEqual([]);
+  });
+
+  it("gives a layout without a children slot no children prop", async () => {
+    // Next.js builds a layout's props from the parallel route keys left in
+    // its loader tree, and explicitParallelRouteChildren leaves `children`
+    // out (create-component-tree.tsx).
+    function ChildrenProbeLayout(props: Record<string, unknown>) {
+      // getSelectedLayoutSegmentPath finds no `children` branch either.
+      const childrenSegments = useSelectedLayoutSegments();
+      return createElement(
+        "div",
+        {
+          "data-children-segments": childrenSegments.join("/"),
+          "data-has-children": String("children" in props),
+        },
+        readNode(props.slot),
+      );
+    }
+    const renderOwner = (omitted: boolean) =>
+      renderRouteDocument(
+        buildAppPageElements({
+          element: null,
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: {},
+          route: {
+            childrenSlot: {
+              id: "graph-slot:children",
+              ownerTreePath: "/",
+              state: "unmatched",
+              synthetic: true,
+              ...(omitted ? { omitted: true } : {}),
+            },
+            error: null,
+            errors: [null],
+            layoutTreePositions: [0],
+            layouts: [{ default: ChildrenProbeLayout }],
+            loading: null,
+            notFound: null,
+            notFounds: [null],
+            routeSegments: ["panel"],
+            slots: {
+              slot: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 0,
+                loading: null,
+                name: "slot",
+                ownerTreePosition: 0,
+                page: { default: SlotPage },
+                routeSegments: ["panel"],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/panel",
+        }),
+        "route:/panel",
+      );
+
+    const withChildren = await renderOwner(false);
+    expect(withChildren).toContain('data-has-children="true"');
+    expect(withChildren).toContain('data-children-segments="panel"');
+    const withoutChildren = await renderOwner(true);
+    expect(withoutChildren).toContain('data-has-children="false"');
+    expect(withoutChildren).toContain('data-children-segments=""');
+  });
+
+  it("gives the metadata outlet to a slot below a held layout without a children slot", () => {
+    // Next.js hands MetadataOutlet to `children` alone, but a navigation
+    // renders from below the layouts it shares, giving each changed slot the
+    // outlet (walk-tree-with-flight-router-state.tsx). So a layout without
+    // `children` loses metadata errors on a full render only.
+    const buildNamedOnly = (
+      omitted: boolean,
+      mountedLayouts: ReadonlySet<string> | null = null,
+      { isUncacheableRender = true, usesFullTreeForNavigation = false } = {},
+    ) =>
+      buildAppPageElements({
+        element: null,
+        isRscRequest: true,
+        isUncacheableRender,
+        usesFullTreeForNavigation,
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: { case: "metadata-error" },
+        mountedLayouts,
+        resolveHead: createResolvedHead,
+        route: {
+          childrenSlot: {
+            id: "graph-slot:children",
+            ownerTreePath: "/",
+            state: "unmatched",
+            synthetic: true,
+            ...(omitted ? { omitted: true } : {}),
+          },
+          error: null,
+          errors: [null],
+          layoutTreePositions: [0],
+          layouts: [{ default: RootLayout }],
+          loading: null,
+          notFound: null,
+          notFounds: [null],
+          routeSegments: ["[case]"],
+          slots: {
+            slot: {
+              default: null,
+              error: null,
+              layout: null,
+              layoutIndex: 0,
+              loading: null,
+              name: "slot",
+              ownerTreePosition: 0,
+              page: { default: SlotPage },
+              routeSegments: ["[case]"],
+            },
+          },
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/metadata-error",
+        rootNotFoundModule: null,
+      });
+    const outletId = "__vinext_streaming_metadata_outlet:route:/metadata-error";
+    const slotId = AppElementsWire.encodeSlotId("slot", "/");
+    const heldRoot = new Set(["layout:/"]);
+
+    expect(findSlotById(buildNamedOnly(true, heldRoot)[slotId], outletId)).not.toBeNull();
+    // A full render, or a layout with `children`, keeps the outlet off the slot.
+    expect(findSlotById(buildNamedOnly(true)[slotId], outletId)).toBeNull();
+    expect(findSlotById(buildNamedOnly(false, heldRoot)[slotId], outletId)).toBeNull();
+    // Cache Components dev renders a navigation's whole tree in Next.js
+    // (explicit-parallel-route-children-known-limitations' usesFullTreeForNavigation).
+    expect(
+      findSlotById(
+        buildNamedOnly(true, heldRoot, { usesFullTreeForNavigation: true })[slotId],
+        outletId,
+      ),
+    ).toBeNull();
+
+    // A render that may be stored renders from below the held layouts too, so
+    // the payload with the slot's outlet is partial: never stored, and never
+    // replayed to a client that doesn't hold them.
+    const storable = buildNamedOnly(true, heldRoot, { isUncacheableRender: false });
+    expect(findSlotById(storable[slotId], outletId)).not.toBeNull();
+    expect(AppElementsWire.readMetadata(storable).skippedLayoutIds).toEqual(["layout:/"]);
+    expect(storable["layout:/"]).toBeUndefined();
+    // A layout with `children` keeps a storable render whole.
+    const whole = buildNamedOnly(false, heldRoot, { isUncacheableRender: false });
+    expect(Object.hasOwn(whole, AppElementsWire.keys.skippedLayoutIds)).toBe(false);
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
@@ -1664,6 +2278,59 @@ describe("app page route wiring helpers", () => {
         RouteLoadingProbe,
       ),
     ).toBe(true);
+  });
+
+  // Next.js 16.4.6 (webpack and Turbopack): a layout inside a slot sees only
+  // the segments below it, so @sidebar/(a)/layout.tsx sees [] beside its page.
+  it("gives a layout inside a slot only the segments below it", async () => {
+    const segmentsLayout =
+      (name: string) =>
+      (props: Record<string, unknown>): ReactNode =>
+        createElement(
+          "div",
+          { [`data-${name}`]: useSelectedLayoutSegments().join("|") },
+          readChildren(props.children),
+        );
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          sidebar: {
+            configLayouts: [{ default: segmentsLayout("group-layout") }],
+            configLayoutTreePositions: [1],
+            default: null,
+            error: null,
+            layout: { default: segmentsLayout("slot-layout") },
+            layoutIndex: 0,
+            loading: null,
+            name: "sidebar",
+            page: { default: SlotPage },
+            routeSegments: ["(a)", "sub"],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/");
+    expect(html).toContain('data-sidebar-segments="(__SLOT__)|(a)|sub"');
+    expect(html).toContain('data-slot-layout="(a)|sub"');
+    expect(html).toContain('data-group-layout="sub"');
   });
 
   it("positions nested named-slot loading boundaries inside co-located layouts", () => {
@@ -1747,7 +2414,11 @@ describe("app page route wiring helpers", () => {
 
     expect(elements["page:/dashboard"]).toBeNull();
     expect(elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY]).toBe("LoadingBoundary");
-    const html = await renderRouteEntry(elements, "route:/dashboard");
+    // A leaf loading's position equals the route's segment count.
+    expect(elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]).toBe(1);
+    // The shell stops at the route's own loading.tsx, so it renders the route's
+    // boundaries and the commit suspends inside them.
+    const html = await renderOptimisticRouteEntry(elements, "route:/dashboard", "page:/dashboard");
 
     expect(html).toContain("Route loading");
     expect(html).not.toContain("Page");
@@ -1780,7 +2451,48 @@ describe("app page route wiring helpers", () => {
     });
 
     expect(elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY]).toBe("LoadingBoundary");
+    expect(elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]).toBe(0);
+    // It stops above the route's own boundaries, so carries no route state.
+    expect(elements[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY]).toBeUndefined();
     const html = await renderRouteEntry(elements, "route:/dashboard/slow");
+    expect(html).toContain("Route loading");
+    expect(html).not.toContain("Page");
+  });
+
+  // The client compares the boundary's key at this position to tell whether the
+  // shell's loading boundary is already mounted (app-optimistic-routing.ts).
+  it("marks a leaf loading-shell boundary at its loading entry's tree position", async () => {
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: { default: RouteLoadingProbe },
+        loadings: [{ default: RouteLoadingProbe }],
+        loadingTreePositions: [2],
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["dashboard", "slow"],
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard/slow",
+      rootNotFoundModule: null,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+    });
+
+    expect(elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]).toBe(2);
+    const html = await renderOptimisticRouteEntry(
+      elements,
+      "route:/dashboard/slow",
+      "page:/dashboard/slow",
+    );
     expect(html).toContain("Route loading");
     expect(html).not.toContain("Page");
   });
@@ -1823,6 +2535,7 @@ describe("app page route wiring helpers", () => {
     });
 
     expect(elements["layout:/parent/slow"]).toBeUndefined();
+    expect(elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]).toBe(1);
     const html = await renderRouteEntry(elements, "route:/parent/slow");
     expect(html).toContain("Parent loading");
     expect(html).not.toContain("Leaf loading");
@@ -1862,9 +2575,352 @@ describe("app page route wiring helpers", () => {
       renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
     });
 
-    const html = await renderRouteEntry(elements, "route:/prefetch-auto/slug");
+    const html = await renderOptimisticRouteEntry(
+      elements,
+      "route:/prefetch-auto/slug",
+      "page:/prefetch-auto/slug",
+    );
     expect(html).toContain("Nested loading");
     expect(html).not.toContain("Root loading");
+  });
+
+  // Ported from cloudflare/vinext#4138, #4204 and #4205 (@james-elicx). In
+  // Next.js 16.4.6 the shell's fallback and the page share one LoadingBoundary
+  // (packages/next/src/client/components/layout-router.tsx), so the full
+  // payload reconciles with the fallback the optimistic shell committed.
+  it("renders a route loading shell's boundaries where the full render renders them", () => {
+    // Regression test for cloudflare/vinext#4075: the full payload must
+    // reconcile with the boundaries the optimistic shell committed, or React
+    // replaces the shell's fallback with a newly mounted one.
+    function RootLoading(): ReactNode {
+      return createElement("p", null, "Root loading");
+    }
+    const build = (
+      renderMode: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL | undefined,
+      pageRenderDependency: ReturnType<typeof createAppPageRenderDependency> | null,
+    ) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: { slug: "hello" },
+        pageRenderDependency,
+        renderMode,
+        route: {
+          error: null,
+          errors: [null],
+          layoutTreePositions: [0],
+          layouts: [{ default: RootLayout }],
+          loading: { default: RouteLoadingProbe },
+          loadings: [{ default: RootLoading }, { default: RouteLoadingProbe }],
+          loadingTreePositions: [0, 2],
+          notFound: null,
+          notFounds: [null],
+          routeSegments: ["blog", "[slug]"],
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/blog/hello",
+        rootNotFoundModule: null,
+      });
+
+    const shell = build(
+      APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      createAppPageRenderDependency(),
+    );
+    const full = build(undefined, createAppPageRenderDependency());
+    // Without a page dependency the full route entry is not behind a barrier,
+    // so its element tree is inspectable. The dependency does not change it.
+    const fullRoute = build(undefined, null)["route:/blog/hello"];
+
+    const shellPath = findSlotPath(shell["route:/blog/hello"], "page:/blog/hello");
+    expect(shellPath).not.toBeNull();
+    expect(shellPath).toEqual(findSlotPath(fullRoute, "page:/blog/hello"));
+    expect(shellPath?.join(" ")).toContain("AppRouterScrollTarget");
+
+    const shellPage = foldSegmentKeyBoundary(shell["page:/blog/hello"]);
+    const fullPage = foldSegmentKeyBoundary(full["page:/blog/hello"]);
+    if (!isValidElement<InspectableElementProps>(shellPage)) {
+      throw new Error("Expected the shell to carry the page loading boundary");
+    }
+    if (!isValidElement<InspectableElementProps>(fullPage)) {
+      throw new Error("Expected the full render to wrap the page in its loading boundary");
+    }
+    expect(shellPage.type).toBe(fullPage.type);
+    expect(shellPage.key).toBe(fullPage.key);
+    expect(findSuspenseWithFallback(shellPage, "RouteLoadingProbe")).toBe(shellPage);
+    expect(shellPage.props.children).toBeNull();
+    expect(containsElementType(shellPage, PageProbe)).toBe(false);
+
+    // The browser computes a target's route state key from its URL, which
+    // matches the server's. A template committed for another route state is
+    // keyed for the target in the route's own boundaries and keeps the shared
+    // ancestor's.
+    const routeStateKey = resolveAppPagePatternStateKey(["blog", ":slug"], { slug: "hello" });
+    expect(shellPage.key).toBe(routeStateKey);
+    expect(shell[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY]).toBe(routeStateKey);
+    const template = createShellTemplate(shell, {
+      pageElementIds: ["page:/blog/hello"],
+      params: { slug: "hello" },
+      routeId: "route:/blog/:slug",
+    });
+    const kept = createOptimisticRouteElements(template)!;
+    expect(findSlotPath(kept["route:/blog/hello"], "page:/blog/hello")).toEqual(shellPath);
+    const otherRouteStateKey = resolveAppPagePatternStateKey(["blog", ":slug"], { slug: "other" });
+    const rekeyed = createOptimisticRouteElements(template, { slug: "other" }, otherRouteStateKey)!;
+    const routeBoundary = `Symbol(react.suspense)#${routeStateKey}`;
+    expect(shellPath).toContain(routeBoundary);
+    // The root loading.tsx's boundary is keyed by its child segment, as
+    // Next.js keys it inside the child's TemplateContext.Provider
+    // (layout-router.tsx, createRouterCacheKey), with vinext's template state
+    // key for that segment (resolveAppPageTemplateStateKey).
+    expect(shellPath).toContain('Symbol(react.suspense)#["blog"]');
+    expect(findSlotPath(rekeyed["route:/blog/hello"], "page:/blog/hello")).toEqual(
+      shellPath?.map((entry) =>
+        entry === routeBoundary ? `Symbol(react.suspense)#${otherRouteStateKey}` : entry,
+      ),
+    );
+    const rekeyedPage = foldSegmentKeyBoundary(rekeyed["page:/blog/hello"]);
+    expect(isValidElement(rekeyedPage) && rekeyedPage.key).toBe(otherRouteStateKey);
+
+    // Without a render dependency (client and class pages) neither render
+    // gives the page entry a boundary of its own, and the shell mirrors the
+    // route entry's.
+    const clientShell = build(APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL, null);
+    expect(clientShell["page:/blog/hello"]).toBeNull();
+    const clientShellPath = findSlotPath(clientShell["route:/blog/hello"], "page:/blog/hello");
+    expect(clientShellPath).toEqual(findSlotPath(fullRoute, "page:/blog/hello"));
+    expect(clientShell[APP_PREFETCH_LOADING_SHELL_ROUTE_STATE_KEY]).toBe(routeStateKey);
+    const clientRekeyed = createOptimisticRouteElements(
+      { ...template, elements: clientShell },
+      { slug: "other" },
+      otherRouteStateKey,
+    )!;
+    expect(findSlotPath(clientRekeyed["route:/blog/hello"], "page:/blog/hello")).toEqual(
+      clientShellPath?.map((entry) =>
+        entry === routeBoundary ? `Symbol(react.suspense)#${otherRouteStateKey}` : entry,
+      ),
+    );
+  });
+
+  it("renders the route's loading boundary around a slot where the full render does", async () => {
+    // app/blog/[slug]/{layout,loading,page}.tsx and @sidebar/page.tsx: the
+    // route's own loading.tsx wraps the slot of the layout at its segment too.
+    // Both renders wait for the layouts above, behind a barrier the browser
+    // receives resolved, so a separate wiring instance passes it through.
+    vi.doMock("../packages/vinext/src/server/app-render-dependency.js", async (importOriginal) => ({
+      ...(await importOriginal<Record<string, unknown>>()),
+      renderAfterAppDependencies: (children: ReactNode) => children,
+    }));
+    try {
+      const wiringSpecifier = "../packages/vinext/src/server/app-page-route-wiring.js?slot";
+      const {
+        buildAppPageElements: buildElements,
+      }: typeof import("../packages/vinext/src/server/app-page-route-wiring.js") = await import(
+        /* @vite-ignore */ wiringSpecifier
+      );
+      const build = (renderMode: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL | undefined) =>
+        buildElements({
+          element: createElement(PageProbe),
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: { slug: "hello" },
+          renderMode,
+          route: {
+            error: null,
+            errors: [null, null],
+            layoutTreePositions: [0, 2],
+            layouts: [{ default: RootLayout }, { default: RootLayout }],
+            loading: { default: RouteLoadingProbe },
+            loadings: [{ default: RouteLoadingProbe }],
+            loadingTreePositions: [2],
+            notFound: null,
+            notFounds: [null, null],
+            routeSegments: ["blog", "[slug]"],
+            slots: {
+              sidebar: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 1,
+                loading: null,
+                name: "sidebar",
+                ownerTreePosition: 2,
+                page: { default: SlotPage },
+                routeSegments: [],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/blog/hello",
+          rootNotFoundModule: null,
+        });
+
+      const shell = build(APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL);
+      const full = build(undefined);
+      const slotId = AppElementsWire.encodeSlotId("sidebar", "/blog/[slug]");
+      const shellSlot = foldSegmentKeyBoundary(shell[slotId]);
+      const fullSlot = foldSegmentKeyBoundary(full[slotId]);
+      if (!isValidElement<InspectableElementProps>(shellSlot)) {
+        throw new Error("Expected the shell to carry the slot's loading boundary");
+      }
+      if (!isValidElement<InspectableElementProps>(fullSlot)) {
+        throw new Error("Expected the full render to wrap the slot in its loading boundary");
+      }
+      expect(shellSlot.type).toBe(Suspense);
+      expect(shellSlot.type).toBe(fullSlot.type);
+      expect(shellSlot.key).toBe(fullSlot.key);
+      expect(findSuspenseWithFallback(shellSlot, "RouteLoadingProbe")).toBe(shellSlot);
+      expect(findSuspenseWithFallback(fullSlot, "RouteLoadingProbe")).toBe(fullSlot);
+      expect(shellSlot.props.children).toBeNull();
+      expect(containsElementType(fullSlot, SlotPage)).toBe(true);
+      // The shell names the slot entries it renders the boundary in.
+      expect(shell[APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY]).toEqual([slotId]);
+      expect(full[APP_PREFETCH_LOADING_SHELL_SLOT_IDS_KEY]).toBeUndefined();
+
+      // The optimistic commit suspends inside it, so the full render's slot
+      // reuses the fallback it mounted.
+      const shellSlotEntry = shell[slotId];
+      if (!isValidElement(shellSlotEntry)) {
+        throw new Error("Expected the shell's slot entry to be an element");
+      }
+      const committed = createOptimisticRouteElements(
+        createShellTemplate(
+          // As Flight decodes it: the barrier, a keyless server component, puts
+          // its keyed result in an array.
+          { ...shell, [slotId]: [shellSlotEntry] },
+          {
+            pageElementIds: ["page:/blog/hello"],
+            params: { slug: "hello" },
+            routeId: "route:/blog/:slug",
+          },
+        ),
+      )!;
+      const committedEntry = committed[slotId];
+      if (!Array.isArray(committedEntry) || committedEntry.length !== 1) {
+        throw new Error("Expected the committed slot entry in an array");
+      }
+      const committedSlot: unknown = foldSegmentKeyBoundary(committedEntry[0]);
+      if (!isValidElement<InspectableElementProps>(committedSlot)) {
+        throw new Error("Expected the committed slot boundary");
+      }
+      expect(committedSlot.key).toBe(fullSlot.key);
+      expect(findSuspenseWithFallback(committedSlot, "RouteLoadingProbe")).toBe(committedSlot);
+      const suspender = committedSlot.props.children;
+      expect(isValidElement(suspender) && getElementTypeName(suspender.type)).toBe(
+        "OptimisticRouteSegment",
+      );
+    } finally {
+      vi.doUnmock("../packages/vinext/src/server/app-render-dependency.js");
+    }
+  });
+
+  it("keys a shell committed for another URL as the target's full render", async () => {
+    // app/loading.tsx, app/error.tsx, app/not-found.tsx and
+    // app/[id]/loading.tsx: the root loading, error and not-found boundaries
+    // are keyed by the [id] segment alone, the route's by its state. The
+    // browser receives entries as Flight renders them, so a separate wiring
+    // instance passes the dependency barriers through.
+    vi.doMock("../packages/vinext/src/server/app-render-dependency.js", async (importOriginal) => ({
+      ...(await importOriginal<Record<string, unknown>>()),
+      renderAfterAppDependencies: (children: ReactNode) => children,
+      renderAppComponentWithDependencyBarrier: (
+        component: ComponentType<Record<string, unknown>>,
+        props: Record<string, unknown>,
+      ) => createElement(component, props),
+    }));
+    try {
+      const wiringSpecifier = "../packages/vinext/src/server/app-page-route-wiring.js?rebind";
+      const {
+        buildAppPageElements: buildElements,
+      }: typeof import("../packages/vinext/src/server/app-page-route-wiring.js") = await import(
+        /* @vite-ignore */ wiringSpecifier
+      );
+      const RootLoading = () => createElement("p", null, "Root loading");
+      const IdLayout = (props: Record<string, unknown>): ReactNode =>
+        createElement("section", null, readChildren(props.children));
+      const rootError = { default: () => createElement("p", null, "Error") };
+      const rootNotFound = { default: () => createElement("p", null, "Not found") };
+      const build = (
+        id: string,
+        options: {
+          idLayout?: boolean;
+          renderMode?: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL;
+        },
+      ) =>
+        buildElements({
+          element: createElement(PageProbe),
+          makeThenableParams(params) {
+            // As Flight decodes a fulfilled promise.
+            return Object.assign(Promise.resolve(params), { status: "fulfilled", value: params });
+          },
+          matchedParams: { id },
+          pageRenderDependency: createAppPageRenderDependency(),
+          route: {
+            error: rootError,
+            errors: options.idLayout ? [rootError, null] : [rootError],
+            layoutTreePositions: options.idLayout ? [0, 1] : [0],
+            layouts: options.idLayout
+              ? [{ default: RootLayout }, { default: IdLayout }]
+              : [{ default: RootLayout }],
+            loading: { default: RouteLoadingProbe },
+            loadings: [{ default: RootLoading }, { default: RouteLoadingProbe }],
+            loadingTreePositions: [0, 1],
+            notFound: rootNotFound,
+            notFounds: options.idLayout ? [rootNotFound, null] : [rootNotFound],
+            routeSegments: ["[id]"],
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: `/${id}`,
+          rootNotFoundModule: null,
+          ...(options.renderMode ? { renderMode: options.renderMode } : {}),
+        });
+
+      const routeStateKey = (id: string) => resolveAppPagePatternStateKey([":id"], { id });
+      const learn = (idLayout: boolean): OptimisticRouteTemplate =>
+        createShellTemplate(
+          build("2", { idLayout, renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL }),
+          { pageElementIds: ["page:/2"], params: { id: "2" }, routeId: "route:/:id" },
+        );
+      const optimistic = createOptimisticRouteElements(
+        learn(false),
+        { id: "3" },
+        routeStateKey("3"),
+      )!;
+      const full = build("3", {});
+
+      const routeKeys = collectElementKeys(full["route:/3"]);
+      // The root loading.tsx's boundary is keyed by its child segment (the
+      // template state key of `[id]`: resolveAppPageTemplateStateKey), as
+      // Next.js keys it inside that child's TemplateContext.Provider.
+      const idSegmentKey = JSON.stringify([JSON.parse(routeStateKey("3"))[0]]);
+      expect(routeKeys).toContain(`Symbol(react.suspense)#${idSegmentKey}`);
+      expect(collectElementKeys(optimistic["route:/2"])).toEqual(routeKeys);
+      expect(findSlotPath(optimistic["route:/2"], "page:/2")).toEqual(
+        findSlotPath(full["route:/3"], "page:/3"),
+      );
+      // A boundary showing /2's fallback must reset when the shell commits.
+      const resetKeys = collectResetKeys(full["route:/3"]);
+      expect(resetKeys).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/^ErrorBoundary#.*id\|3\|d/),
+          expect.stringMatching(/^NotFoundBoundary#.*id\|3\|d/),
+        ]),
+      );
+      expect(collectResetKeys(optimistic["route:/2"])).toEqual(resetKeys);
+
+      // app/[id]/layout.tsx is rendered with /2's params, so a shell learned
+      // from /2 is not committed for /3.
+      expect(
+        createOptimisticRouteElements(learn(true), { id: "3" }, routeStateKey("3")),
+      ).toBeNull();
+    } finally {
+      vi.doUnmock("../packages/vinext/src/server/app-render-dependency.js");
+    }
   });
 
   it("reaches every loading-shell component in the full render", async () => {
@@ -2125,6 +3181,7 @@ describe("app page route wiring helpers", () => {
               paramNames: [],
               pattern: "/dashboard",
               patternParts: ["dashboard"],
+              treeSegments: ["dashboard"],
               rootBoundaryId: null,
               rootParamNames: [],
               routeHandlerId: null,
@@ -2171,6 +3228,7 @@ describe("app page route wiring helpers", () => {
         currentLayoutIds: AppElementsWire.readMetadata(currentElements).layoutIds,
         currentParams: {},
         routeManifest,
+        segmentFallbackShown: false,
         targetRouteParams: {},
         targetUrlParts: ["dashboard"],
         template,
@@ -2222,6 +3280,7 @@ describe("app page route wiring helpers", () => {
     expect(html).not.toContain("Slot page");
   });
 
+  // An intercepting route's slot still renders beside the closest layout.
   it("uses the slot owner position when no layout exists at the loading cutoff", async () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
@@ -2259,11 +3318,126 @@ describe("app page route wiring helpers", () => {
       routePath: "/foo/photo",
       rootNotFoundModule: null,
       renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      slotOverrides: { sidebar: { pageModule: { default: SlotPage } } },
     });
 
     const html = await renderRouteEntry(elements, "route:/foo/photo");
     expect(html.match(/Route loading/g)).toHaveLength(2);
     expect(html).not.toContain("Slot page");
+  });
+
+  // As in Next.js (create-component-tree.tsx), a segment without a layout
+  // renders only its children: app/foo/@sidebar renders nowhere, and the root
+  // layout's own sidebar slot is left to its default.
+  it("drops the slots of a segment without a layout", async () => {
+    const sidebar = (ownerTreePosition: number, label: string) => ({
+      default: null,
+      error: null,
+      layout: null,
+      layoutIndex: 0,
+      loading: null,
+      name: "sidebar",
+      ownerTreePosition,
+      page: {
+        default: (_props: Record<string, unknown>): ReactNode => createElement("p", null, label),
+      },
+      routeSegments: ["photo"],
+    });
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo", "photo"],
+        slots: {
+          "sidebar@foo/@sidebar": sidebar(1, "foo sidebar"),
+          "sidebar@@sidebar": sidebar(0, "root sidebar"),
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo/photo",
+      rootNotFoundModule: null,
+    });
+
+    const html = await renderRouteEntry(elements, "route:/foo/photo");
+    expect(html).toContain("root sidebar");
+    expect(html).not.toContain("foo sidebar");
+
+    // An override that only gives the slot its own params doesn't fill it.
+    const withParamsOverride = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo", "photo"],
+        slots: {
+          "sidebar@foo/@sidebar": sidebar(1, "foo sidebar"),
+          "sidebar@@sidebar": sidebar(0, "root sidebar"),
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo/photo",
+      rootNotFoundModule: null,
+      slotOverrides: { "sidebar@foo/@sidebar": { params: { name: "photo" } } },
+    });
+    const paramsOverrideHtml = await renderRouteEntry(withParamsOverride, "route:/foo/photo");
+    expect(paramsOverrideHtml).toContain("root sidebar");
+    expect(paramsOverrideHtml).not.toContain("foo sidebar");
+
+    // A name-only override is ambiguous when both slots are named sidebar, so
+    // it fills neither and the segment's slot is still dropped.
+    const withNameOnlyOverride = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [0],
+        layouts: [{ default: RootLayout }],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["foo", "photo"],
+        slots: {
+          "sidebar@foo/@sidebar": sidebar(1, "foo sidebar"),
+          "sidebar@@sidebar": sidebar(0, "root sidebar"),
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/foo/photo",
+      rootNotFoundModule: null,
+      slotOverrides: {
+        sidebar: { pageModule: { default: SlotPage }, props: { label: "ambiguous-override" } },
+      },
+    });
+    const nameOnlyOverrideHtml = await renderRouteEntry(withNameOnlyOverride, "route:/foo/photo");
+    expect(nameOnlyOverrideHtml).toContain("root sidebar");
+    expect(nameOnlyOverrideHtml).not.toContain("foo sidebar");
+    expect(nameOnlyOverrideHtml).not.toContain("ambiguous-override");
   });
 
   // With PPR, Next.js renders layouts for every production prefetch
@@ -2423,8 +3597,7 @@ describe("app page route wiring helpers", () => {
       });
     const identities =
       AppElementsWire.readMetadata(buildDashboardSettings()).bfcacheSegmentIdentities;
-    const held = (...layoutIds: string[]) =>
-      new Set(layoutIds.map((layoutId) => hashMountedLayoutIdentity(identities[layoutId] ?? "")));
+    const held = (...layoutIds: string[]) => new Set(layoutIds);
 
     it("leaves out the outermost layouts it holds", async () => {
       const elements = buildDashboardSettings({
@@ -2476,18 +3649,115 @@ describe("app page route wiring helpers", () => {
           },
           routePath: `/${team}/settings`,
         });
-      const teamA = AppElementsWire.readMetadata(buildTeamSettings("a"));
-      const heldOnTeamA = new Set(
-        teamA.layoutIds.map((layoutId) =>
-          hashMountedLayoutIdentity(teamA.bfcacheSegmentIdentities[layoutId] ?? ""),
-        ),
+      // The client on team a sends its tree; the server's walk stops at the
+      // param that changed (walk-tree-with-flight-router-state.tsx:41-59).
+      const teamATree = encodeURIComponent(
+        JSON.stringify([
+          "",
+          {
+            children: [
+              ["team", "a", "d", null],
+              { children: ["settings", { children: ["__PAGE__", {}] }] },
+            ],
+          },
+        ]),
       );
+      const heldOnTeamA = resolveHeldLayoutIds(
+        teamATree,
+        { layoutTreePositions: [0, 1], layouts: [{}, {}], routeSegments: ["[team]", "settings"] },
+        { team: "b" },
+      );
+      expect(heldOnTeamA).toEqual(new Set(["layout:/"]));
 
-      const teamB = buildTeamSettings("b", heldOnTeamA);
+      const teamB = buildTeamSettings("b", heldOnTeamA ?? undefined);
 
       // The root layout sits above the param, so it's the one the client holds.
       expect(teamB[APP_SKIPPED_LAYOUT_IDS_KEY]).toEqual(["layout:/"]);
-      expect(teamB["layout:/[team]"]).toBeDefined();
+      expect(teamB["layout:/$d$team"]).toBeDefined();
+    });
+
+    // Next.js renders from the first node of the client's router state tree
+    // that changed or carries `refetch`
+    // (walk-tree-with-flight-router-state.tsx:116-157, v16.4.6).
+    describe("from the router state tree", () => {
+      const stateTree = (tree: unknown) => encodeURIComponent(JSON.stringify(tree));
+      const teamRoute = {
+        layoutTreePositions: [0, 1, 2],
+        layouts: [{}, {}, {}],
+        routeSegments: ["(site)", "[team]", "settings"],
+      };
+      const teamTree = (team: string, refetchAt?: "team" | "settings") => [
+        "",
+        {
+          children: [
+            "(site)",
+            {
+              children: [
+                ["team", team, "d", null],
+                {
+                  children: [
+                    "settings",
+                    { children: ["__PAGE__", {}] },
+                    null,
+                    refetchAt === "settings" ? "refetch" : null,
+                  ],
+                },
+                null,
+                refetchAt === "team" ? "refetch" : null,
+              ],
+            },
+          ],
+        },
+      ];
+
+      it("holds the layouts above where the tree diverges", () => {
+        expect(resolveHeldLayoutIds(stateTree(teamTree("a")), teamRoute, { team: "a" })).toEqual(
+          new Set(["layout:/", "layout:/!KHNpdGUp", "layout:/!KHNpdGUp/$d$team"]),
+        );
+        // Another param value: the root and the group above it are held.
+        expect(resolveHeldLayoutIds(stateTree(teamTree("b")), teamRoute, { team: "a" })).toEqual(
+          new Set(["layout:/", "layout:/!KHNpdGUp"]),
+        );
+      });
+
+      it("renders from the refetch marker down", () => {
+        expect(
+          resolveHeldLayoutIds(stateTree(teamTree("a", "team")), teamRoute, { team: "a" }),
+        ).toEqual(new Set(["layout:/", "layout:/!KHNpdGUp"]));
+        expect(
+          resolveHeldLayoutIds(stateTree(["", {}, null, "refetch"]), teamRoute, { team: "a" }),
+        ).toBeNull();
+      });
+
+      it("holds nothing for vinext's prefetch state or no tree", () => {
+        expect(
+          resolveHeldLayoutIds(
+            stateTree({ pathAndSearch: "/a/settings", routeId: "route:/a" }),
+            teamRoute,
+            { team: "a" },
+          ),
+        ).toBeNull();
+        expect(resolveHeldLayoutIds(null, teamRoute, { team: "a" })).toBeNull();
+      });
+
+      it("leaves out the layouts it names by id", () => {
+        const elements = buildDashboardSettings({
+          mountedLayouts: resolveHeldLayoutIds(
+            stateTree([
+              "",
+              { children: ["dashboard", { children: ["settings", {}, null, "refetch"] }] },
+            ]),
+            {
+              layoutTreePositions: [0, 1],
+              layouts: [{}, {}],
+              routeSegments: ["dashboard", "settings"],
+            },
+            {},
+          ),
+        });
+
+        expect(elements[APP_SKIPPED_LAYOUT_IDS_KEY]).toEqual(["layout:/", "layout:/dashboard"]);
+      });
     });
 
     it.each<{ name: string; overrides: Partial<Parameters<typeof buildAppPageElements>[0]> }>([
@@ -2557,6 +3827,7 @@ describe("app page route wiring helpers", () => {
     const buildElements = (
       renderMode: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL | undefined,
       hasLoadingBoundary: boolean,
+      pageRenderDependency: ReturnType<typeof createAppPageRenderDependency> | null = null,
     ) =>
       buildAppPageElements({
         element: createElement(PageProbe),
@@ -2565,6 +3836,7 @@ describe("app page route wiring helpers", () => {
         },
         matchedParams: {},
         metadataPlacement: "body",
+        pageRenderDependency,
         resolveHead: createResolvedHead,
         route: {
           error: null,
@@ -2600,6 +3872,20 @@ describe("app page route wiring helpers", () => {
     const full = buildElements(undefined, false);
     expect(Object.hasOwn(full, bodyId)).toBe(true);
     expect(findSlotById(full["route:/dashboard"], bodyId)).not.toBeNull();
+
+    // The metadata outlet belongs to the page segment, which a loading shell
+    // stops above, even one that mirrors the page entry's boundary.
+    const outletId = "__vinext_streaming_metadata_outlet:route:/dashboard";
+    const mirroringShell = buildElements(
+      APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+      true,
+      createAppPageRenderDependency(),
+    );
+    expect(
+      findSuspenseWithFallback(mirroringShell["page:/dashboard"], "RouteLoadingProbe"),
+    ).not.toBeNull();
+    expect(findSlotById(mirroringShell["route:/dashboard"], outletId)).toBeNull();
+    expect(findSlotById(full["route:/dashboard"], outletId)).not.toBeNull();
   });
 
   it("treats a nested slot loading boundary as the loading shell when the slot override only carries params", async () => {
@@ -2650,6 +3936,9 @@ describe("app page route wiring helpers", () => {
     const html = await renderRouteEntry(elements, "route:/dashboard");
     expect(html).toContain("Slot loading");
     expect(elements[APP_PREFETCH_LOADING_SHELL_MARKER_KEY]).toBe("LoadingBoundary");
+    // The shell stops only at a slot's loading, so no children boundary is
+    // compared.
+    expect(elements[APP_PREFETCH_LOADING_SHELL_TREE_POSITION_KEY]).toBeUndefined();
     expect(Object.hasOwn(elements, "__vinext_streaming_metadata_body:route:/dashboard")).toBe(true);
   });
 
@@ -2792,7 +4081,7 @@ describe("app page route wiring helpers", () => {
     const html = await renderRouteEntry(elements, "route:/dashboard");
 
     expect(html).toContain('data-slot-page="override"');
-    expect(html).toContain('data-sidebar-segments="members|42"');
+    expect(html).toContain('data-sidebar-segments="(__SLOT__)|members|42"');
   });
 
   it("uses override route segments for intercepted named slots", async () => {
@@ -2842,7 +4131,10 @@ describe("app page route wiring helpers", () => {
       "LayoutSegmentProvider",
     );
 
-    expect(provider?.props.segmentMap).toEqual({ children: [], modal: ["foo", "1"] });
+    expect(provider?.props.segmentMap).toEqual({
+      children: [],
+      modal: ["(__SLOT__)", "foo", "1"],
+    });
     expect(provider?.props.providerId).toBe("layout:/");
   });
 
@@ -2913,7 +4205,7 @@ describe("app page route wiring helpers", () => {
       });
     const fallbackType = (boundary: React.ReactElement<Record<string, unknown>> | null) => {
       const fallback = boundary?.props.fallback;
-      return isValidElement(fallback) ? fallback.type : null;
+      return isValidElement(fallback) ? getAppPageSlotFallbackComponent(fallback.type) : null;
     };
 
     // Each boundary sits inside its own segment's layout, so the slot root's
@@ -3049,6 +4341,140 @@ describe("app page route wiring helpers", () => {
     expect(
       findElementByTypeName(interceptErrorForbidden?.props.children, "MetadataOutletProbe"),
     ).not.toBeNull();
+  });
+
+  // The RSC render builds a slot's forbidden and unauthorized files as their
+  // boundaries' fallbacks before the slot calls the signal, which Next.js
+  // never does for a slot. A request API error such a file throws there, as
+  // headers() on a `dynamic = "error"` route does, is noted as unread, so the
+  // render counts it only if the document shows the fallback.
+  it.each(["forbidden", "unauthorized"] as const)(
+    "notes what a slot's %s file throws while the RSC render builds its fallback as unread",
+    async (kind) => {
+      const accessError = new Error('headers() on a `dynamic = "error"` route');
+      async function SlotAccessFile(): Promise<ReactNode> {
+        throw accessError;
+      }
+      const elements = buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(value) {
+          return Promise.resolve(value);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [null],
+          layoutTreePositions: [],
+          layouts: [],
+          loading: null,
+          notFound: null,
+          notFounds: [null],
+          routeSegments: [],
+          slots: {
+            modal: {
+              default: null,
+              error: null,
+              layout: null,
+              layoutIndex: -1,
+              loading: null,
+              name: "modal",
+              page: { default: SlotPage },
+              routeSegments: [],
+            },
+          },
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/",
+        rootNotFoundModule: null,
+        slotOverrides: {
+          modal: {
+            branchSegments: ["(.)photo", "[id]"],
+            layoutModules: [],
+            layoutSegments: [],
+            pageModule: { default: SlotPage },
+            params: { id: "1" },
+            ...(kind === "forbidden"
+              ? { forbiddenModules: [{ default: SlotAccessFile }], forbiddenTreePositions: [2] }
+              : {
+                  unauthorizedModules: [{ default: SlotAccessFile }],
+                  unauthorizedTreePositions: [2],
+                }),
+          },
+        },
+      });
+      const boundary = findElementByTypeName(
+        elements[AppElementsWire.encodeSlotId("modal", "/")],
+        kind === "forbidden" ? "ForbiddenBoundary" : "UnauthorizedBoundary",
+      );
+      const fallback = boundary?.props.fallback;
+      if (!isValidElement(fallback)) throw new Error(`Expected the slot's ${kind} fallback`);
+      expect(getAppPageSlotFallbackComponent(fallback.type)).toBe(SlotAccessFile);
+
+      // Nothing is noted until the RSC render builds the fallback.
+      expect(consumeUnreadSlotFallbackError(accessError)).toBe(false);
+      const rendered = (fallback.type as () => unknown)();
+      await expect(rendered).rejects.toBe(accessError);
+      // One note answers the RSC render's one report of the throw, so the
+      // same error reported again, as the page's own access, still counts.
+      expect(consumeUnreadSlotFallbackError(accessError)).toBe(true);
+      expect(consumeUnreadSlotFallbackError(accessError)).toBe(false);
+    },
+  );
+
+  it("renders a slot's metadata outlet beside its default.tsx when no slot page matches", () => {
+    // Next.js renders a MetadataOutlet in a `__DEFAULT__` segment as in a page
+    // segment, so the default branch's metadata errors reach the slot. That
+    // segment holds only default.tsx, so the slot's error.tsx doesn't wrap it
+    // (next-app-loader's setSyntheticDefault, Turbopack's default_route_tree).
+    function SlotError() {
+      return createElement("p", null, "slot error");
+    }
+    function SlotDefault() {
+      return createElement("p", null, "slot default");
+    }
+    function MetadataOutletProbe() {
+      return null;
+    }
+    const modalSlotId = AppElementsWire.encodeSlotId("modal", "/");
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(value) {
+        return Promise.resolve(value);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        notFound: null,
+        notFounds: [null],
+        routeSegments: [],
+        slots: {
+          modal: {
+            default: { default: SlotDefault },
+            error: { default: SlotError },
+            layout: null,
+            layoutIndex: -1,
+            loading: null,
+            name: "modal",
+            page: null,
+            routeSegments: null,
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/",
+      rootNotFoundModule: null,
+      slotOverrides: { modal: { metadataOutlet: createElement(MetadataOutletProbe) } },
+    });
+    const slot = elements[modalSlotId];
+    expect(findElementByTypeName(slot, "SlotDefault")).not.toBeNull();
+    expect(findElementByTypeName(slot, "MetadataOutletProbe")).not.toBeNull();
+    expect(findElementByTypeName(slot, "ErrorBoundary")).toBeNull();
   });
 
   it("tags a slot's notFound() with the id of its own not-found boundary that catches it", async () => {
@@ -3969,7 +5395,7 @@ describe("app page route wiring helpers", () => {
     const changedRootBoundary = AppElementsWire.readMetadata(
       buildElements({
         pageId: "page:/photos/[id]",
-        rootBoundaryId: "root-boundary:/(shell)",
+        rootBoundaryId: "root-boundary:/!KHNoZWxsKQ",
         routeId: "route:/photos/[id]",
       }),
     ).bfcacheSegmentIdentities;
@@ -4001,7 +5427,7 @@ describe("app page route wiring helpers", () => {
       }
 
       try {
-        const modalSlotId = AppElementsWire.encodeSlotId("modal", "/");
+        const modalSlotId = AppElementsWire.encodeSlotId("modal", "/[teamID]");
         const buildElements = (teamID: string, catchAll: string) =>
           buildAppPageElements({
             element: createElement(PageProbe),
@@ -4013,7 +5439,7 @@ describe("app page route wiring helpers", () => {
               error: null,
               errors: [null],
               ids: {
-                layouts: ["graph-layout:/"],
+                layouts: ["graph-layout:/", "graph-layout:/$d$teamID"],
                 page: "graph-page:/[teamID]/dashboard",
                 rootBoundary: "graph-root:/",
                 route: "graph-route:/[teamID]/dashboard",
@@ -4021,8 +5447,8 @@ describe("app page route wiring helpers", () => {
                 slots: { modal: "graph-slot:modal" },
                 templates: [],
               },
-              layoutTreePositions: [0],
-              layouts: [{ default: RootLayout }],
+              layoutTreePositions: [0, 1],
+              layouts: [{ default: RootLayout }, { default: RootLayout }],
               loading: null,
               notFound: null,
               notFounds: [null],
@@ -4033,7 +5459,7 @@ describe("app page route wiring helpers", () => {
                   error: null,
                   id: modalSlotId,
                   layout: null,
-                  layoutIndex: 0,
+                  layoutIndex: 1,
                   loading: null,
                   name: "modal",
                   ownerTreePosition: 1,
@@ -5031,7 +6457,7 @@ describe("app page route wiring helpers", () => {
         routePath: `/${id}`,
         rootNotFoundModule: null,
       });
-    const slotId = "slot:aside:/[id]";
+    const slotId = "slot:aside:/$d$id";
     const mounted = build("1", null);
     expect(mounted[slotId]).toBeDefined();
     const identities = mounted[APP_BFCACHE_SEGMENT_IDENTITIES_KEY] as Record<string, string>;
@@ -5886,7 +7312,7 @@ describe("app page route wiring helpers", () => {
 
     const routeEntry = build("gone", false);
     const rootLayoutSlot = findSlotById(routeEntry, "layout:/");
-    const shopLayoutSlot = findSlotById(routeEntry, "layout:/[lang]/shop");
+    const shopLayoutSlot = findSlotById(routeEntry, "layout:/$d$lang/shop");
     if (!rootLayoutSlot || !shopLayoutSlot) throw new Error("Expected both layout slots");
     const pageNotFound = findElementByTypeName(shopLayoutSlot.props.children, "NotFoundBoundary");
     if (!pageNotFound) throw new Error("Expected a page-level NotFoundBoundary");
@@ -5903,7 +7329,7 @@ describe("app page route wiring helpers", () => {
       if (!boundary) throw new Error(`Expected the [lang] ${boundaryName}`);
       // The boundary replaces the shop layout, which also covers that
       // layout's own notFound() below a loading.tsx (issue #4045).
-      expect(findSlotById(boundary.props.children, "layout:/[lang]/shop")).not.toBeNull();
+      expect(findSlotById(boundary.props.children, "layout:/$d$lang/shop")).not.toBeNull();
       // It clears when the shop segment below it changes, not on the route
       // reset key, so a rewrite to a sibling page keeps the fallback.
       expect(boundary.props.resetKey).toBe(JSON.stringify(["lang|en|d", "shop"]));
@@ -5919,7 +7345,7 @@ describe("app page route wiring helpers", () => {
     // layout, so moving between the two never remounts that layout's subtree.
     const siblingEntry = build("item", true);
     const siblingRootSlot = findSlotById(siblingEntry, "layout:/");
-    const siblingShopSlot = findSlotById(siblingEntry, "layout:/[lang]/shop");
+    const siblingShopSlot = findSlotById(siblingEntry, "layout:/$d$lang/shop");
     if (!siblingRootSlot || !siblingShopSlot) throw new Error("Expected both layout slots");
     const siblingLangBoundary = findBoundaryWithFallback(
       siblingRootSlot.props.children,
@@ -5927,7 +7353,7 @@ describe("app page route wiring helpers", () => {
       "LangNotFound",
     );
     if (!siblingLangBoundary) throw new Error("Expected the [lang] NotFoundBoundary");
-    expect(findSlotById(siblingLangBoundary.props.children, "layout:/[lang]/shop")).not.toBeNull();
+    expect(findSlotById(siblingLangBoundary.props.children, "layout:/$d$lang/shop")).not.toBeNull();
     // The segment below it is still shop, so its reset key is unchanged. Like
     // Next.js it still clears when the visible pathname changes, even if only
     // a deeper param does.
@@ -5972,7 +7398,7 @@ describe("app page route wiring helpers", () => {
       rootNotFoundModule: rootNotFound,
     })["route:/cart/items"];
 
-    const groupLayoutSlot = findSlotById(routeEntry, "layout:/(shop)");
+    const groupLayoutSlot = findSlotById(routeEntry, "layout:/!KHNob3Ap");
     if (!groupLayoutSlot) throw new Error("Expected the group layout slot");
     const groupBoundary = findBoundaryWithFallback(
       groupLayoutSlot.props.children,
@@ -5980,8 +7406,8 @@ describe("app page route wiring helpers", () => {
       "RootNotFound",
     );
     if (!groupBoundary) throw new Error("Expected the root not-found inside the group layout");
-    expect(findSlotById(groupBoundary.props.children, "layout:/(shop)/cart")).not.toBeNull();
-    const cartLayoutSlot = findSlotById(routeEntry, "layout:/(shop)/cart");
+    expect(findSlotById(groupBoundary.props.children, "layout:/!KHNob3Ap/cart")).not.toBeNull();
+    const cartLayoutSlot = findSlotById(routeEntry, "layout:/!KHNob3Ap/cart");
     if (!cartLayoutSlot) throw new Error("Expected the cart layout slot");
     const pageBoundary = findElementByTypeName(cartLayoutSlot.props.children, "NotFoundBoundary");
     if (!pageBoundary) throw new Error("Expected a page-level NotFoundBoundary");
@@ -6041,8 +7467,8 @@ describe("app page route wiring helpers", () => {
         builtInTypeName,
       );
       if (!rootBoundary) throw new Error("Expected the built-in page inside the root layout");
-      expect(findSlotById(rootBoundary.props.children, "layout:/(shop)")).not.toBeNull();
-      const groupLayoutSlot = findSlotById(routeEntry, "layout:/(shop)");
+      expect(findSlotById(rootBoundary.props.children, "layout:/!KHNob3Ap")).not.toBeNull();
+      const groupLayoutSlot = findSlotById(routeEntry, "layout:/!KHNob3Ap");
       if (!groupLayoutSlot) throw new Error("Expected the group layout slot");
       const groupBoundary = findBoundaryWithFallback(
         groupLayoutSlot.props.children,
@@ -6050,12 +7476,12 @@ describe("app page route wiring helpers", () => {
         builtInTypeName,
       );
       if (!groupBoundary) throw new Error("Expected the built-in page inside the group layout");
-      expect(findSlotById(groupBoundary.props.children, "layout:/(shop)/cart")).not.toBeNull();
+      expect(findSlotById(groupBoundary.props.children, "layout:/!KHNob3Ap/cart")).not.toBeNull();
       // Like every access boundary, a built-in page clears when the visible
       // pathname or the segment below it changes.
       expect(rootBoundary.props.resetKey).toBe(JSON.stringify(["(shop)"]));
       expect(groupBoundary.props.resetKey).toBe(JSON.stringify(["(shop)", "cart"]));
-      const cartLayoutSlot = findSlotById(routeEntry, "layout:/(shop)/cart");
+      const cartLayoutSlot = findSlotById(routeEntry, "layout:/!KHNob3Ap/cart");
       if (!cartLayoutSlot) throw new Error("Expected the cart layout slot");
       expect(findElementByTypeName(cartLayoutSlot.props.children, boundaryTypeName)).toBeNull();
     },
@@ -6095,7 +7521,7 @@ describe("app page route wiring helpers", () => {
       rootNotFoundModule: null,
     })["route:/(site)/[lang]/shop/[id]"];
 
-    const rootLayoutSlot = findSlotById(routeEntry, "layout:/(site)/[lang]");
+    const rootLayoutSlot = findSlotById(routeEntry, "layout:/!KHNpdGUp/$d$lang");
     if (!rootLayoutSlot) throw new Error("Expected the root layout slot");
     const siteBoundary = findBoundaryWithFallback(
       rootLayoutSlot.props.children,
@@ -6103,8 +7529,10 @@ describe("app page route wiring helpers", () => {
       "SiteNotFound",
     );
     if (!siteBoundary) throw new Error("Expected the site not-found inside the root layout");
-    expect(findSlotById(siteBoundary.props.children, "layout:/(site)/[lang]/shop")).not.toBeNull();
-    const shopLayoutSlot = findSlotById(routeEntry, "layout:/(site)/[lang]/shop");
+    expect(
+      findSlotById(siteBoundary.props.children, "layout:/!KHNpdGUp/$d$lang/shop"),
+    ).not.toBeNull();
+    const shopLayoutSlot = findSlotById(routeEntry, "layout:/!KHNpdGUp/$d$lang/shop");
     if (!shopLayoutSlot) throw new Error("Expected the shop layout slot");
     // The page's signal goes up to it, so the shop layout does not render.
     const pageBoundary = findElementByTypeName(shopLayoutSlot.props.children, "NotFoundBoundary");
@@ -6251,13 +7679,13 @@ describe("app page route wiring helpers", () => {
           error: null,
           errors: [null, null],
           ids: {
-            layouts: ["graph-layout:/", "graph-layout:/[tenant]"],
+            layouts: ["graph-layout:/", "graph-layout:/$d$tenant"],
             page: "graph-page:/[tenant]/settings",
             rootBoundary: "graph-root:/",
             route: "graph-route:/[tenant]/settings",
             routeHandler: null,
             slots: {},
-            templates: ["graph-template:/[tenant]"],
+            templates: ["graph-template:/$d$tenant"],
           },
           layoutTreePositions: [0, 1],
           layouts: [{ default: RootLayout }, { default: GroupLayout }],
@@ -6273,9 +7701,9 @@ describe("app page route wiring helpers", () => {
         rootNotFoundModule: null,
       });
     const tenantAIdentity = AppElementsWire.readMetadata(buildTenantElements("a"))
-      .bfcacheSegmentIdentities["template:/[tenant]"];
+      .bfcacheSegmentIdentities["template:/$d$tenant"];
     const tenantBIdentity = AppElementsWire.readMetadata(buildTenantElements("b"))
-      .bfcacheSegmentIdentities["template:/[tenant]"];
+      .bfcacheSegmentIdentities["template:/$d$tenant"];
     expect(tenantAIdentity).toBeTypeOf("string");
     expect(tenantBIdentity).not.toBe(tenantAIdentity);
 
@@ -6334,6 +7762,77 @@ describe("app page route wiring helpers", () => {
     }
   });
 
+  // #3341, ported from vercel/next.js#98944: a key a server component sets
+  // travels in Flight as it is, so a fallback shell prerendered with
+  // placeholder params would resume under keys the request doesn't render.
+  // The server hands the concrete key to SegmentKeyBoundary, which keys
+  // structurally while the server renders and concretely in the browser.
+  it("keys segment boundaries through SegmentKeyBoundary instead of server element keys", () => {
+    function LeafTemplate(props: { children?: ReactNode }) {
+      return createElement("section", null, readChildren(props.children));
+    }
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: { slug: "launch" },
+      route: {
+        error: null,
+        errors: [null, null],
+        ids: {
+          layouts: ["graph-layout:/", "graph-layout:/docs"],
+          page: "graph-page:/docs/[slug]",
+          rootBoundary: "graph-root:/",
+          route: "graph-route:/docs/[slug]",
+          routeHandler: null,
+          slots: {},
+          templates: ["graph-template:/docs"],
+        },
+        layoutTreePositions: [0, 1],
+        layouts: [{ default: RootLayout }, { default: GroupLayout }],
+        loading: { default: RouteLoadingProbe },
+        notFound: null,
+        notFounds: [null, null],
+        routeSegments: ["docs", "[slug]"],
+        slots: {},
+        templateTreePositions: [1],
+        templates: [{ default: LeafTemplate }],
+      },
+      routePath: "/docs/launch",
+      rootNotFoundModule: null,
+    });
+    const routeStateKey = resolveAppPagePatternStateKey(["docs", ":slug"], { slug: "launch" });
+    // The tree as the server builds it, without the helpers' fold.
+    const segmentKeys: string[] = [];
+    const elementKeys: string[] = [];
+    const keyedChildren: string[] = [];
+    const walk = (node: unknown): void => {
+      if (Array.isArray(node)) {
+        for (const child of node) walk(child);
+        return;
+      }
+      if (!isValidElement<InspectableElementProps>(node)) return;
+      if (node.key !== null) elementKeys.push(node.key);
+      if (getElementTypeName(node.type) === "SegmentKeyBoundary") {
+        segmentKeys.push(String(node.props.segmentKey));
+        const child = node.props.children;
+        if (isValidElement(child)) keyedChildren.push(getElementTypeName(child.type));
+      }
+      for (const value of Object.values(node.props)) walk(value);
+    };
+    walk(Object.values(elements));
+
+    // The page's loading boundary and the template slot are keyed by
+    // SegmentKeyBoundary, with the concrete keys the browser reconciles by.
+    expect(segmentKeys).toContain(routeStateKey);
+    expect(segmentKeys).toContain(JSON.stringify(["docs", "slug|launch|d"]));
+    expect(keyedChildren).toContain("Symbol(react.suspense)");
+    expect(keyedChildren).toContain("Slot");
+    // No server element carries the param's value in its own key.
+    expect(elementKeys.filter((key) => key.includes("slug|launch|"))).toEqual([]);
+  });
+
   it("nests per-segment loading boundaries around slow child layouts without duplicating the leaf", () => {
     function ParentLoading() {
       return createElement("p", null, "Loading layout");
@@ -6372,11 +7871,775 @@ describe("app page route wiring helpers", () => {
     const parentBoundary = findSuspenseWithFallback(routeEntry, "ParentLoading");
     const leafBoundary = findSuspenseWithFallback(routeEntry, "LeafLoading");
 
-    expect(parentBoundary?.key).toBe("slow");
+    expect(parentBoundary?.key).toBe(JSON.stringify(["parent", "slow"]));
     expect(leafBoundary?.key).toBe(JSON.stringify(["parent", "slow"]));
     expect(findSuspenseWithFallback(parentBoundary?.props.children, "LeafLoading")).not.toBeNull();
     expect(findSlotById(parentBoundary?.props.children, "layout:/parent/slow")).not.toBeNull();
     expect(countSuspenseWithFallback(routeEntry, "LeafLoading")).toBe(1);
+  });
+  // cloudflare/vinext#3725: app/dashboard/loading.tsx above
+  // app/dashboard/(protected)/layout.tsx must wrap that layout, like Next.js's
+  // LoadingBoundary around each child segment, and stay mounted while the
+  // pages inside the group change.
+  it("keeps an ancestor loading boundary around a shared group layout instead of the page", () => {
+    function DashboardLoading() {
+      return createElement("p", null, "Loading dashboard");
+    }
+
+    const buildElements = (
+      routeSegments: string[],
+      routePath: string,
+      withPageRenderDependency = true,
+    ) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        // The page render dependency is what lets the page entry carry a leaf
+        // loading boundary; without it, the route entry is not gated and stays
+        // inspectable.
+        pageRenderDependency: withPageRenderDependency ? createAppPageRenderDependency() : null,
+        route: {
+          error: null,
+          errors: [null, null],
+          layoutTreePositions: [0, 2],
+          layouts: [{ default: RootLayout }, { default: GroupLayout }],
+          loading: null,
+          loadings: [{ default: DashboardLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [null, null],
+          routeSegments,
+          slots: {},
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath,
+        rootNotFoundModule: null,
+      });
+
+    const overview = buildElements(["dashboard", "(protected)"], "/dashboard");
+    const settings = buildElements(["dashboard", "(protected)", "settings"], "/dashboard/settings");
+    expect(overview["page:/dashboard"]).toBeDefined();
+    expect(settings["page:/dashboard/settings"]).toBeDefined();
+    expect(countSuspenseWithFallback(overview["page:/dashboard"], "DashboardLoading")).toBe(0);
+    expect(
+      countSuspenseWithFallback(settings["page:/dashboard/settings"], "DashboardLoading"),
+    ).toBe(0);
+
+    const stableKey = JSON.stringify(["dashboard", "(protected)"]);
+    for (const routeEntry of [
+      buildElements(["dashboard", "(protected)"], "/dashboard", false)["route:/dashboard"],
+      buildElements(["dashboard", "(protected)", "settings"], "/dashboard/settings", false)[
+        "route:/dashboard/settings"
+      ],
+    ]) {
+      const boundary = findSuspenseWithFallback(routeEntry, "DashboardLoading");
+      expect(boundary?.key).toBe(stableKey);
+      expect(
+        findSlotById(boundary?.props.children, "layout:/dashboard/!KHByb3RlY3RlZCk"),
+      ).not.toBeNull();
+    }
+  });
+
+  it("keys slot-owner ancestor loading boundaries by the group and keeps them off templates", () => {
+    function DashboardLoading() {
+      return createElement("p", null, "Loading dashboard");
+    }
+
+    function GroupTemplate(props: Record<string, unknown>): ReactElement {
+      return createElement("div", null, props.children as ReactNode);
+    }
+
+    // No layouts, so the template and slot entries are not gated on layout
+    // render dependencies and stay inspectable. The slot then has no target
+    // layout and keeps its own boundary; Next.js would not render a named slot
+    // of a layout-less segment at all, so only its key is pinned here.
+    const buildElements = (
+      routeSegments: string[],
+      routePath: string,
+      templates: { default: typeof GroupTemplate }[],
+    ) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [],
+          layoutTreePositions: [],
+          layouts: [],
+          loading: null,
+          loadings: [{ default: DashboardLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [],
+          routeSegments,
+          slots: {
+            panel: {
+              default: null,
+              error: null,
+              layout: null,
+              layoutIndex: -1,
+              loading: null,
+              name: "panel",
+              ownerTreePosition: 2,
+              page: { default: SlotPage },
+              routeSegments: [],
+            },
+          },
+          templateTreePositions: templates.length > 0 ? [2] : [],
+          templates,
+        },
+        routePath,
+        rootNotFoundModule: null,
+      });
+
+    const stableKey = JSON.stringify(["dashboard", "(protected)"]);
+    const slotId = AppElementsWire.encodeSlotId("panel", "/");
+    const templateId = "template:/dashboard/!KHByb3RlY3RlZCk";
+    for (const [routeSegments, routePath] of [
+      [["dashboard", "(protected)"], "/dashboard"],
+      [["dashboard", "(protected)", "settings"], "/dashboard/settings"],
+    ] as const) {
+      const withoutTemplate = buildElements([...routeSegments], routePath, []);
+      expect(findSuspenseWithFallback(withoutTemplate[slotId], "DashboardLoading")?.key).toBe(
+        stableKey,
+      );
+
+      // The route entry renders the template in a Slot keyed by its child
+      // segment, so the template entry must not carry the boundary; the route
+      // entry's per-segment boundary outside that Slot does, with a stable key.
+      const withTemplate = buildElements([...routeSegments], routePath, [
+        { default: GroupTemplate },
+      ]);
+      expect(withTemplate[templateId]).toBeDefined();
+      expect(countSuspenseWithFallback(withTemplate[templateId], "DashboardLoading")).toBe(0);
+      expect(findSuspenseWithFallback(withTemplate[slotId], "DashboardLoading")?.key).toBe(
+        stableKey,
+      );
+      const routeBoundary = findSuspenseWithFallback(
+        withTemplate[`route:${routePath}`],
+        "DashboardLoading",
+      );
+      expect(routeBoundary?.key).toBe(stableKey);
+      expect(findSlotById(routeBoundary?.props.children, templateId)).not.toBeNull();
+    }
+  });
+
+  // A layout at the group segment (position 2) owns a slow @panel slot.
+  async function renderSlotOwnerDocument(
+    loadingTreePosition: number,
+  ): Promise<{ html: string; shell: string }> {
+    function DashboardLoading() {
+      return createElement("p", { "data-loading": "dashboard" }, "Loading dashboard");
+    }
+
+    function PanelLayout(props: Record<string, unknown>) {
+      return createElement(
+        "section",
+        { "data-layout": "panel-owner" },
+        createElement("aside", null, readChildren(props.panel)),
+        readChildren(props.children),
+      );
+    }
+
+    let releasePanel!: () => void;
+    const panelReady = new Promise<void>((resolve) => {
+      releasePanel = resolve;
+    });
+    async function SlowPanelPage() {
+      await panelReady;
+      return createElement("p", { "data-slot-page": "panel" }, "Panel");
+    }
+
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [null],
+        layoutTreePositions: [2],
+        layouts: [{ default: PanelLayout }],
+        loading: null,
+        loadings: [{ default: DashboardLoading }],
+        loadingTreePositions: [loadingTreePosition],
+        notFound: null,
+        notFounds: [null],
+        routeSegments: ["dashboard", "(protected)"],
+        slots: {
+          panel: {
+            default: null,
+            error: null,
+            layout: null,
+            layoutIndex: 0,
+            loading: null,
+            name: "panel",
+            ownerTreePosition: 2,
+            page: { default: SlowPanelPage },
+            routeSegments: [],
+          },
+        },
+        templateTreePositions: [],
+        templates: [],
+      },
+      routePath: "/dashboard",
+      rootNotFoundModule: null,
+    });
+
+    // The panel stays pending until the first chunk is read, so the nearest
+    // boundary around it emits its fallback.
+    const { renderToReadableStream } = await import("react-dom/server.edge");
+    const { ElementsContext, Slot } = await import("../packages/vinext/src/shims/slot.js");
+    const stream = await withTimeout(
+      renderToReadableStream(
+        createElement(
+          "html",
+          null,
+          createElement("head"),
+          createElement(
+            "body",
+            null,
+            createElement(
+              ElementsContext.Provider,
+              { value: elements },
+              createElement(Slot, { id: "route:/dashboard" }),
+            ),
+          ),
+        ),
+        { onError: throwRenderError },
+      ),
+      2_000,
+    );
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    const first = await withTimeout(reader.read(), 2_000);
+    const shell = first.value ? decoder.decode(first.value, { stream: true }) : "";
+    let html = shell;
+    releasePanel();
+    for (;;) {
+      const { done, value } = await withTimeout(reader.read(), 5_000);
+      if (done) break;
+      html += decoder.decode(value, { stream: true });
+    }
+    return { html: html + decoder.decode(), shell };
+  }
+
+  it("leaves an ancestor loading boundary off a slot owned by the loading's child layout", async () => {
+    // The layout entry's boundary sits outside the owner layout, so a
+    // suspending slot falls back above the layout instead of inside it.
+    const { html, shell } = await renderSlotOwnerDocument(1);
+    expect(shell).toContain('data-loading="dashboard"');
+    expect(shell).not.toContain('data-layout="panel-owner"');
+    const layoutStart = html.indexOf('<section data-layout="panel-owner"');
+    const layoutEnd = html.indexOf("</section>", layoutStart);
+    expect(layoutStart).toBeGreaterThan(-1);
+    expect(html.slice(layoutStart, layoutEnd)).not.toContain('data-loading="dashboard"');
+    expect(html.split('data-loading="dashboard"')).toHaveLength(2);
+    expect(html.indexOf('data-loading="dashboard"')).toBeLessThan(layoutStart);
+    expect(html).toContain('data-slot-page="panel"');
+  });
+
+  it("keeps the owner segment's loading boundary on its slot inside the owner layout", async () => {
+    // Within one segment the layout wraps the loading, so the owner's own
+    // loading falls back inside the layout, around the suspending slot.
+    const { html, shell } = await renderSlotOwnerDocument(2);
+    const shellPanelStart = shell.indexOf('<section data-layout="panel-owner"><aside>');
+    expect(shellPanelStart).toBeGreaterThan(-1);
+    expect(shell.slice(shellPanelStart, shell.indexOf("</aside>", shellPanelStart))).toContain(
+      'data-loading="dashboard"',
+    );
+    const layoutStart = html.indexOf('<section data-layout="panel-owner"');
+    const layoutEnd = html.indexOf("</section>", layoutStart);
+    expect(layoutStart).toBeGreaterThan(-1);
+    const panelStart = html.indexOf("<aside>", layoutStart);
+    const panelEnd = html.indexOf("</aside>", panelStart);
+    expect(panelStart).toBeGreaterThan(layoutStart);
+    expect(panelEnd).toBeLessThan(layoutEnd);
+    expect(html.slice(panelStart, panelEnd)).toContain('data-loading="dashboard"');
+    expect(html.split('data-loading="dashboard"')).toHaveLength(2);
+    expect(html).toContain('data-slot-page="panel"');
+  });
+
+  it("keys a shared group layout entry's ancestor loading boundary by the group", () => {
+    function DashboardLoading() {
+      return createElement("p", null, "Loading dashboard");
+    }
+
+    // The group layout is the only layout, so its entry is not gated on an
+    // earlier layout's render dependency and stays inspectable.
+    const buildElements = (routeSegments: string[], routePath: string) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [null],
+          layoutTreePositions: [2],
+          layouts: [{ default: GroupLayout }],
+          loading: null,
+          loadings: [{ default: DashboardLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [null],
+          routeSegments,
+          slots: {},
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath,
+        rootNotFoundModule: null,
+      });
+
+    const layoutId = "layout:/dashboard/!KHByb3RlY3RlZCk";
+    for (const [routeSegments, routePath] of [
+      [["dashboard", "(protected)"], "/dashboard"],
+      [["dashboard", "(protected)", "settings"], "/dashboard/settings"],
+    ] as const) {
+      const elements = buildElements([...routeSegments], routePath);
+      expect(findSuspenseWithFallback(elements[layoutId], "DashboardLoading")?.key).toBe(
+        JSON.stringify(["dashboard", "(protected)"]),
+      );
+    }
+  });
+
+  it("leaves an ancestor loading boundary off a layout below a layout-less segment", () => {
+    function SectionLoading() {
+      return createElement("p", null, "Loading section");
+    }
+
+    // The leaf layout is the only layout, so its entry is not gated on an
+    // earlier layout's render dependency and stays inspectable.
+    const buildElements = (routeSegments: string[], routePath: string) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [null],
+          layoutTreePositions: [3],
+          layouts: [{ default: GroupLayout }],
+          loading: null,
+          loadings: [{ default: SectionLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [null],
+          routeSegments,
+          slots: {},
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath,
+        rootNotFoundModule: null,
+      });
+
+    // The browser keys each layout entry's Slot by its layout, so a boundary on
+    // the entry would remount between /section/plain/three and .../four. The
+    // route entry's per-segment boundary, keyed by "plain", carries it.
+    for (const leaf of ["three", "four"]) {
+      const routePath = `/section/plain/${leaf}`;
+      const elements = buildElements(["section", "plain", leaf], routePath);
+      const layoutId = `layout:${routePath}`;
+      expect(elements[layoutId]).toBeDefined();
+      expect(countSuspenseWithFallback(elements[layoutId], "SectionLoading")).toBe(0);
+      const routeBoundary = findSuspenseWithFallback(
+        elements[`route:${routePath}`],
+        "SectionLoading",
+      );
+      expect(routeBoundary?.key).toBe(JSON.stringify(["section", "plain"]));
+      expect(findSlotById(routeBoundary?.props.children, layoutId)).not.toBeNull();
+    }
+  });
+
+  it("leaves an ancestor loading boundary above a template to the route entry", () => {
+    function DashboardLoading() {
+      return createElement("p", null, "Loading dashboard");
+    }
+
+    function GroupTemplate(props: Record<string, unknown>) {
+      return createElement("div", null, props.children as ReactNode);
+    }
+
+    const buildElements = (withPageRenderDependency: boolean) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        // With a page render dependency the page entry may carry its own
+        // boundary; without one the template and route entries are not gated.
+        pageRenderDependency: withPageRenderDependency ? createAppPageRenderDependency() : null,
+        route: {
+          error: null,
+          errors: [],
+          layoutTreePositions: [],
+          layouts: [],
+          loading: null,
+          loadings: [{ default: DashboardLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [],
+          routeSegments: ["dashboard", "(protected)", "settings"],
+          slots: {},
+          templateTreePositions: [2],
+          templates: [{ default: GroupTemplate }],
+        },
+        routePath: "/dashboard/settings",
+        rootNotFoundModule: null,
+      });
+
+    const withDependency = buildElements(true);
+    expect(withDependency["page:/dashboard/settings"]).toBeDefined();
+    expect(
+      countSuspenseWithFallback(withDependency["page:/dashboard/settings"], "DashboardLoading"),
+    ).toBe(0);
+    const withoutDependency = buildElements(false);
+    const templateId = "template:/dashboard/!KHByb3RlY3RlZCk";
+    expect(withoutDependency[templateId]).toBeDefined();
+    expect(countSuspenseWithFallback(withoutDependency[templateId], "DashboardLoading")).toBe(0);
+    const routeBoundary = findSuspenseWithFallback(
+      withoutDependency["route:/dashboard/settings"],
+      "DashboardLoading",
+    );
+    expect(routeBoundary?.key).toBe(JSON.stringify(["dashboard", "(protected)"]));
+    expect(findSlotById(routeBoundary?.props.children, templateId)).not.toBeNull();
+  });
+
+  it("keeps the route-derived key for a loading at the slot owner's own segment", () => {
+    function DashboardLoading() {
+      return createElement("p", null, "Loading dashboard");
+    }
+
+    const buildElements = (routeSegments: string[], routePath: string) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [],
+          layoutTreePositions: [],
+          layouts: [],
+          loading: null,
+          loadings: [{ default: DashboardLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [],
+          routeSegments,
+          slots: {
+            panel: {
+              default: null,
+              error: null,
+              layout: null,
+              layoutIndex: -1,
+              loading: null,
+              name: "panel",
+              ownerTreePosition: 1,
+              page: { default: SlotPage },
+              routeSegments: [],
+            },
+          },
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath,
+        rootNotFoundModule: null,
+      });
+
+    // The boundary wraps the slot's own child segment here, so the children
+    // route's group key must not pin it across slot navigations.
+    const slotId = AppElementsWire.encodeSlotId("panel", "/");
+    const overviewKey = findSuspenseWithFallback(
+      buildElements(["dashboard", "(overview)"], "/dashboard")[slotId],
+      "DashboardLoading",
+    )?.key;
+    const settingsKey = findSuspenseWithFallback(
+      buildElements(["dashboard", "(overview)", "settings"], "/dashboard/settings")[slotId],
+      "DashboardLoading",
+    )?.key;
+    // The pre-existing key: the first visible children segment, else the
+    // slot's own reset key (empty for a slot with no route segments). Next.js
+    // keys this boundary by the slot's own child segment, not modelled here.
+    expect(overviewKey).toBe("");
+    expect(settingsKey).toBe("settings");
+  });
+
+  it("leaves an ancestor loading boundary off the page entry even with nothing in between", () => {
+    function RootLoading() {
+      return createElement("p", null, "Loading root");
+    }
+
+    const buildElements = (
+      routeSegments: string[],
+      routePath: string,
+      withPageRenderDependency = true,
+    ) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        pageRenderDependency: withPageRenderDependency ? createAppPageRenderDependency() : null,
+        route: {
+          error: null,
+          errors: [],
+          layoutTreePositions: [],
+          layouts: [],
+          loading: null,
+          loadings: [{ default: RootLoading }],
+          loadingTreePositions: [0],
+          notFound: null,
+          notFounds: [],
+          routeSegments,
+          slots: {},
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath,
+        rootNotFoundModule: null,
+      });
+
+    // The browser keys the page's Slot by the page, so a boundary on the page
+    // entry would remount between sibling pages. The route entry's
+    // per-segment boundary, keyed by the loading segment's child, carries it.
+    for (const [routeSegments, routePath] of [
+      [["reports", "a"], "/reports/a"],
+      [["reports", "b"], "/reports/b"],
+    ] as const) {
+      const pageId = `page:${routePath}`;
+      const withDependency = buildElements([...routeSegments], routePath);
+      expect(withDependency[pageId]).toBeDefined();
+      expect(countSuspenseWithFallback(withDependency[pageId], "RootLoading")).toBe(0);
+      const routeBoundary = findSuspenseWithFallback(
+        buildElements([...routeSegments], routePath, false)[`route:${routePath}`],
+        "RootLoading",
+      );
+      expect(routeBoundary?.key).toBe(JSON.stringify(["reports"]));
+      expect(findSlotById(routeBoundary?.props.children, pageId)).not.toBeNull();
+    }
+  });
+
+  it("keeps only the leaf loading boundary on the page entry", () => {
+    function AncestorLoading() {
+      return createElement("p", null, "Loading dashboard");
+    }
+
+    function LeafLoading() {
+      return createElement("p", null, "Loading page");
+    }
+
+    const buildPageEntry = (
+      loading: { default: typeof LeafLoading } | null,
+      loadings: { default: typeof LeafLoading }[],
+      loadingTreePositions: number[],
+    ) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        pageRenderDependency: createAppPageRenderDependency(),
+        route: {
+          error: null,
+          errors: [],
+          layoutTreePositions: [],
+          layouts: [],
+          loading,
+          loadings,
+          loadingTreePositions,
+          notFound: null,
+          notFounds: [],
+          routeSegments: ["dashboard", "(protected)"],
+          slots: {},
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/dashboard",
+        rootNotFoundModule: null,
+      })["page:/dashboard"];
+
+    for (const pageEntry of [
+      buildPageEntry(null, [{ default: AncestorLoading }, { default: LeafLoading }], [1, 2]),
+      // The legacy route-level loading field is the leaf loading.
+      buildPageEntry({ default: LeafLoading }, [], []),
+    ]) {
+      expect(countSuspenseWithFallback(pageEntry, "LeafLoading")).toBe(1);
+      expect(countSuspenseWithFallback(pageEntry, "AncestorLoading")).toBe(0);
+    }
+  });
+
+  it("keeps the nearest ancestor loading on included layouts of a loading-shell prefetch", () => {
+    function RootLoading() {
+      return createElement("p", null, "Loading root");
+    }
+
+    function SettingsLoading() {
+      return createElement("p", null, "Loading settings");
+    }
+
+    // The only layout, so its entry is not gated on another layout's render
+    // dependency and stays inspectable.
+    const buildLayoutEntry = (renderMode?: typeof APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: {},
+        route: {
+          error: null,
+          errors: [null],
+          layoutTreePositions: [2],
+          layouts: [{ default: GroupLayout }],
+          loading: null,
+          loadings: [{ default: RootLoading }, { default: SettingsLoading }],
+          loadingTreePositions: [0, 3],
+          notFound: null,
+          notFounds: [null],
+          routeSegments: ["dashboard", "(protected)", "settings"],
+          slots: {},
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/dashboard/settings",
+        rootNotFoundModule: null,
+        renderMode,
+      })["layout:/dashboard/!KHByb3RlY3RlZCk"];
+
+    // A loading shell renders no per-segment boundaries in the route entry, so
+    // an included layout keeps its nearest ancestor loading even when the
+    // layout is deeper than that loading's child segment.
+    const shellBoundary = findSuspenseWithFallback(
+      buildLayoutEntry(APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL),
+      "RootLoading",
+    );
+    expect(shellBoundary?.key).toBe(JSON.stringify(["dashboard"]));
+
+    // A full render leaves that loading to the route entry's per-segment
+    // boundary: the entry is the bare layout element the shell wraps.
+    const layoutEntry = buildLayoutEntry();
+    const shellLayoutElement = shellBoundary?.props.children;
+    expect(isValidElement(shellLayoutElement)).toBe(true);
+    expect(isValidElement(layoutEntry) && getElementTypeName(layoutEntry.type)).toBe(
+      isValidElement(shellLayoutElement) && getElementTypeName(shellLayoutElement.type),
+    );
+    expect(countSuspenseWithFallback(layoutEntry, "RootLoading")).toBe(0);
+  });
+
+  it("keeps an ancestor loading boundary off template entries of a loading-shell prefetch", () => {
+    function RootLoading() {
+      return createElement("p", null, "Loading root");
+    }
+
+    function SettingsLoading() {
+      return createElement("p", null, "Loading settings");
+    }
+
+    function GroupTemplate(props: Record<string, unknown>): ReactElement {
+      return createElement("div", null, props.children as ReactNode);
+    }
+
+    // The shell cuts off at the settings loading, so it includes the template
+    // at position 2 below the root loading.
+    const elements = buildAppPageElements({
+      element: createElement(PageProbe),
+      makeThenableParams(params) {
+        return Promise.resolve(params);
+      },
+      matchedParams: {},
+      route: {
+        error: null,
+        errors: [],
+        layoutTreePositions: [],
+        layouts: [],
+        loading: null,
+        loadings: [{ default: RootLoading }, { default: SettingsLoading }],
+        loadingTreePositions: [0, 3],
+        notFound: null,
+        notFounds: [],
+        routeSegments: ["dashboard", "(protected)", "settings"],
+        slots: {},
+        templateTreePositions: [2],
+        templates: [{ default: GroupTemplate }],
+      },
+      routePath: "/dashboard/settings",
+      rootNotFoundModule: null,
+      renderMode: APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL,
+    });
+
+    const templateEntry = elements["template:/dashboard/!KHByb3RlY3RlZCk"];
+    expect(templateEntry).toBeDefined();
+    expect(countSuspenseWithFallback(templateEntry, "RootLoading")).toBe(0);
+  });
+
+  it("keys ancestor loading boundaries by the dynamic child segment's params", () => {
+    function ProductsLoading() {
+      return createElement("p", null, "Loading products");
+    }
+
+    // The [id] layout is the only layout, so its entry is not gated on another
+    // layout's render dependency and stays inspectable.
+    const buildElements = (id: string) =>
+      buildAppPageElements({
+        element: createElement(PageProbe),
+        makeThenableParams(params) {
+          return Promise.resolve(params);
+        },
+        matchedParams: { id },
+        route: {
+          error: null,
+          errors: [null],
+          layoutTreePositions: [2],
+          layouts: [{ default: GroupLayout }],
+          loading: null,
+          loadings: [{ default: ProductsLoading }],
+          loadingTreePositions: [1],
+          notFound: null,
+          notFounds: [null],
+          routeSegments: ["products", "[id]"],
+          slots: {},
+          templateTreePositions: [],
+          templates: [],
+        },
+        routePath: "/products/[id]",
+        rootNotFoundModule: null,
+      });
+
+    // Next.js keys the boundary by its child segment, so a param change there
+    // remounts it and shows the fallback.
+    const keys = ["1", "2"].map((id) => {
+      const elements = buildElements(id);
+      const layoutKey = findSuspenseWithFallback(
+        elements["layout:/products/$d$id"],
+        "ProductsLoading",
+      )?.key;
+      const routeKey = findSuspenseWithFallback(
+        elements["route:/products/[id]"],
+        "ProductsLoading",
+      )?.key;
+      expect(layoutKey).toBe(routeKey);
+      return layoutKey;
+    });
+    expect(keys[0]).toBe(JSON.stringify(["products", "id|1|d"]));
+    expect(keys[1]).toBe(JSON.stringify(["products", "id|2|d"]));
   });
 
   it("repeats an ancestor loading boundary only in the outermost entry below it", async () => {
@@ -6440,9 +8703,9 @@ describe("app page route wiring helpers", () => {
 
     const boundaries = await countEntrySuspenseBoundaries(elements, [
       "page:/en/testing",
-      "layout:/[lang]",
-      "template:/[lang]",
-      "layout:/[lang]/testing",
+      "layout:/$d$lang",
+      "template:/$d$lang",
+      "layout:/$d$lang/testing",
       AppElementsWire.encodeSlotId("sidebar", "/[lang]/testing"),
     ]);
 
@@ -6452,9 +8715,9 @@ describe("app page route wiring helpers", () => {
     // fallback a second time.
     expect(boundaries).toEqual({
       "page:/en/testing": 0,
-      "layout:/[lang]": 1,
-      "template:/[lang]": 0,
-      "layout:/[lang]/testing": 0,
+      "layout:/$d$lang": 1,
+      "template:/$d$lang": 0,
+      "layout:/$d$lang/testing": 0,
       [AppElementsWire.encodeSlotId("sidebar", "/[lang]/testing")]: 0,
     });
   });
@@ -6475,9 +8738,11 @@ describe("app page route wiring helpers", () => {
       return createElement("div", null, readChildren(props.children));
     }
 
-    // app/loading.tsx, app/foo/template.tsx and a layoutless foo/bar/@sidebar,
-    // which renders as a prop of the root layout: the template wraps only the
-    // children branch, so the slot entry carries the boundary itself.
+    // app/loading.tsx, app/foo/template.tsx and app/@sidebar/foo/bar/page.tsx,
+    // a prop of the root layout: the template wraps only the children branch,
+    // so the slot entry carries the boundary itself. The
+    // template entry doesn't (cloudflare/vinext#3788): the route entry's
+    // per-segment boundary around its Slot does, keyed by the child segment.
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
       makeThenableParams(params) {
@@ -6503,9 +8768,9 @@ describe("app page route wiring helpers", () => {
             layoutIndex: 0,
             loading: null,
             name: "sidebar",
-            ownerTreePosition: 2,
+            ownerTreePosition: 0,
             page: { default: SlotPage },
-            routeSegments: [],
+            routeSegments: ["foo", "bar"],
           },
         },
         templateTreePositions: [1],
@@ -6522,10 +8787,13 @@ describe("app page route wiring helpers", () => {
       slotId,
     ]);
 
-    expect(boundaries).toEqual({ "layout:/": 0, "template:/foo": 1, [slotId]: 1 });
+    expect(boundaries).toEqual({ "layout:/": 0, "template:/foo": 0, [slotId]: 1 });
+    const routeBoundary = findSuspenseWithFallback(elements["route:/foo/bar"], "RootLoading");
+    expect(routeBoundary?.key).toBe(JSON.stringify(["foo"]));
+    expect(findSlotById(routeBoundary?.props.children, "template:/foo")).not.toBeNull();
   });
 
-  it("keeps an ancestor loading boundary below a layout module without a default export", async () => {
+  it("leaves an ancestor loading below a layout module without a default export to the route entry", async () => {
     function RootLoading() {
       return createElement("p", null, "Loading");
     }
@@ -6534,7 +8802,10 @@ describe("app page route wiring helpers", () => {
     }
 
     // The foo layout module never renders, so the foo/bar layout is the
-    // outermost entry below app/loading.tsx.
+    // outermost entry below app/loading.tsx. It isn't the loading's child
+    // segment, so the browser swaps its Slot on a sibling navigation: the
+    // route entry's per-segment boundary, keyed by the child segment, carries
+    // the loading instead (cloudflare/vinext#3788).
     const elements = buildAppPageElements({
       element: createElement(PageProbe),
       makeThenableParams(params) {
@@ -6561,8 +8832,11 @@ describe("app page route wiring helpers", () => {
     });
 
     expect(await countEntrySuspenseBoundaries(elements, ["layout:/foo/bar"])).toEqual({
-      "layout:/foo/bar": 1,
+      "layout:/foo/bar": 0,
     });
+    const routeBoundary = findSuspenseWithFallback(elements["route:/foo/bar"], "RootLoading");
+    expect(routeBoundary?.key).toBe(JSON.stringify(["foo"]));
+    expect(findSlotById(routeBoundary?.props.children, "layout:/foo/bar")).not.toBeNull();
   });
 
   it("threads route state reset keys into loading, error, and not-found boundaries", () => {
@@ -6874,5 +9148,110 @@ describe("app page route wiring helpers", () => {
     expect(rootTemplatePos).toBeLessThan(groupLayoutPos);
     expect(groupLayoutPos).toBeLessThan(groupTemplatePos);
     expect(groupTemplatePos).toBeLessThan(pagePos);
+  });
+});
+
+// Next.js renders an intercepting route's layout with all of its slots. Ported
+// from test/e2e/app-dir/interception-dynamic-segment ("should omit undeclared
+// children and preserve parent state").
+describe("createInterceptLayoutSlotProps", () => {
+  it("renders each other slot's page or default, in its slot layouts, for its layout only", async () => {
+    const PanelDefault = () => createElement("p", null, "panel default");
+    const SidebarLayout = ({ children }: { children?: React.ReactNode }) =>
+      createElement("aside", null, children);
+    const SidebarPage = ({ searchParams }: { searchParams?: Record<string, string> }) =>
+      createElement("p", null, `sidebar ${searchParams?.q ?? ""}`);
+    const Outer = () => createElement("p", null, "outer");
+    const props = createInterceptLayoutSlotProps(
+      {
+        layoutSlotModules: [
+          // @panel: one segment with nothing, then its default.
+          null,
+          null,
+          null,
+          null,
+          null,
+          { default: PanelDefault },
+          // @sidebar: one segment with a layout, then its page.
+          { default: SidebarLayout },
+          null,
+          null,
+          null,
+          null,
+          { default: SidebarPage },
+          // Another layout's slot.
+          null,
+          null,
+          null,
+          null,
+          null,
+          { default: Outer },
+        ],
+        layoutSlots: [
+          { isDefault: true, layoutIndex: 1, name: "panel", segmentCount: 1 },
+          { isDefault: false, layoutIndex: 1, name: "sidebar", segmentCount: 1 },
+          { isDefault: true, layoutIndex: 0, name: "outer", segmentCount: 1 },
+        ],
+      },
+      1,
+      { params: makeThenableParams({}), searchParams: { q: "1" } },
+    );
+    expect(Object.keys(props)).toEqual(["panel", "sidebar"]);
+    // No `children`: the layout declares none, so the page's branch goes in
+    // its own slot instead.
+    const Layout = (layoutProps: Record<string, React.ReactNode>) =>
+      createElement(
+        "div",
+        null,
+        Object.keys(layoutProps).sort().join(","),
+        layoutProps.panel,
+        layoutProps.sidebar,
+      );
+    expect(await renderHtml(createElement(Layout, props))).toBe(
+      "<div>panel,sidebar<p>panel default</p><aside><p>sidebar 1</p></aside></div>",
+    );
+  });
+
+  // An intercepting route renders on soft navigations only, from the RSC
+  // payload, where a server component's notFound() reaches the client and the
+  // slot's own boundary catches it there.
+  it("wraps a slot in its segments' template and boundaries, innermost last", async () => {
+    const { ErrorBoundary, NotFoundBoundary } =
+      await import("../packages/vinext/src/shims/error-boundary.js");
+    const PanelDefault = () => createElement("p", null, "panel");
+    const PanelError = () => createElement("p", null, "panel error");
+    const PanelLoading = () => createElement("p", null, "panel loading");
+    const PanelNotFound = () => createElement("p", null, "panel not found");
+    const PanelTemplate = ({ children }: { children?: React.ReactNode }) =>
+      createElement("section", null, children);
+    const props = createInterceptLayoutSlotProps(
+      {
+        layoutSlotModules: [
+          null,
+          { default: PanelTemplate },
+          { default: PanelError },
+          { default: PanelLoading },
+          { default: PanelNotFound },
+          { default: PanelDefault },
+        ],
+        layoutSlots: [{ isDefault: true, layoutIndex: 0, name: "panel", segmentCount: 1 }],
+      },
+      0,
+      { params: makeThenableParams({}) },
+    );
+    type Wrapper = React.ReactElement<{
+      children: React.ReactNode;
+      fallback: React.ReactNode | React.ComponentType;
+    }>;
+    const template = props.panel as Wrapper;
+    expect(template.type).toBe(PanelTemplate);
+    const errorBoundary = template.props.children as Wrapper;
+    expect(errorBoundary.type).toBe(ErrorBoundary);
+    expect(errorBoundary.props.fallback).toBe(PanelError);
+    const suspense = errorBoundary.props.children as Wrapper;
+    expect((suspense.props.fallback as React.ReactElement).type).toBe(PanelLoading);
+    const notFoundBoundary = suspense.props.children as Wrapper;
+    expect(notFoundBoundary.type).toBe(NotFoundBoundary);
+    expect((notFoundBoundary.props.fallback as React.ReactElement).type).toBe(PanelNotFound);
   });
 });

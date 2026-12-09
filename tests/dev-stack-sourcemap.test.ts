@@ -76,6 +76,11 @@ function createServer(
     // and the top-level config can disagree.
     clientFileAccess?: FileAccessConfig;
     topLevelFileAccess?: FileAccessConfig;
+    ssr?: boolean;
+    // Files each environment has transformed, or only resolved (a module
+    // graph entry without a transform result).
+    loadedFiles?: Record<string, string[]>;
+    resolvedFiles?: Record<string, string[]>;
   } = {},
 ): {
   server: ViteDevServer;
@@ -84,6 +89,28 @@ function createServer(
 } {
   const transformRequests: string[] = [];
   const middlewareHandlers: DevStackMiddleware[] = [];
+  const createServerEnvironment = (name: string) => ({
+    pluginContainer: {
+      async resolveId(id: string) {
+        return { id: options.resolveId?.(id) ?? id };
+      },
+    },
+    moduleGraph: {
+      getModulesByFile(file: string) {
+        if (options.loadedFiles?.[name]?.includes(file)) {
+          return new Set([{ file, transformResult: { code: "", map: sourceMap } }]);
+        }
+        if (options.resolvedFiles?.[name]?.includes(file)) {
+          return new Set([{ file, transformResult: null }]);
+        }
+        return undefined;
+      },
+    },
+    async transformRequest(viteUrl: string) {
+      transformRequests.push(`${name}:${viteUrl}`);
+      return { map: sourceMap };
+    },
+  });
   const server = {
     environments: {
       client: {
@@ -93,17 +120,8 @@ function createServer(
           return { map: sourceMap };
         },
       },
-      rsc: {
-        pluginContainer: {
-          async resolveId(id: string) {
-            return { id: options.resolveId?.(id) ?? id };
-          },
-        },
-        async transformRequest(viteUrl: string) {
-          transformRequests.push(`rsc:${viteUrl}`);
-          return { map: sourceMap };
-        },
-      },
+      rsc: createServerEnvironment("rsc"),
+      ...(options.ssr ? { ssr: createServerEnvironment("ssr") } : {}),
     },
     config: {
       root: options.root ?? "/repo/app",
@@ -568,6 +586,70 @@ describe("mapStackLine", () => {
     expect(transformRequests).toEqual([
       `rsc:${canonical("/repo/app/app/_components/site-footer.tsx")}`,
     ]);
+  });
+
+  it("maps local filesystem frames through the environment that transformed the file", async () => {
+    // rsc/ssr pre-transform static imports in dev, so transforming an
+    // SSR-only module in the RSC environment would also transform its imports
+    // there and could log spurious pre-transform errors.
+    const footer = canonical("/repo/app/app/_components/site-footer.tsx");
+    const { server, transformRequests } = createServer(
+      { sources: ["site-footer.tsx"], mappings: ";;;;;;;;AAKQ" },
+      { ssr: true, loadedFiles: { ssr: [footer] } },
+    );
+    const line = "    at SiteFooter (/repo/app/app/_components/site-footer.tsx:9:8)";
+
+    const mappedFileUrl = pathToFileURL("/repo/app/app/_components/site-footer.tsx").href;
+    await expect(
+      mapStackLineForTest(
+        server,
+        line,
+        undefined,
+        new Map<string, Promise<SourceMapPayload | null>>(),
+      ),
+    ).resolves.toBe(`    at SiteFooter (${mappedFileUrl}:6:9)`);
+    expect(transformRequests).toEqual([`ssr:${footer}`]);
+  });
+
+  it("does not treat a resolved but untransformed module as transformed", async () => {
+    // Vite adds a module graph entry as soon as an import resolves, so the RSC
+    // graph can know an SSR-only file it never transformed.
+    const footer = canonical("/repo/app/app/_components/site-footer.tsx");
+    const { server, transformRequests } = createServer(
+      { sources: ["site-footer.tsx"], mappings: ";;;;;;;;AAKQ" },
+      { ssr: true, loadedFiles: { ssr: [footer] }, resolvedFiles: { rsc: [footer] } },
+    );
+    const line = "    at SiteFooter (/repo/app/app/_components/site-footer.tsx:9:8)";
+
+    const mappedFileUrl = pathToFileURL("/repo/app/app/_components/site-footer.tsx").href;
+    await expect(
+      mapStackLineForTest(
+        server,
+        line,
+        undefined,
+        new Map<string, Promise<SourceMapPayload | null>>(),
+      ),
+    ).resolves.toBe(`    at SiteFooter (${mappedFileUrl}:6:9)`);
+    expect(transformRequests).toEqual([`ssr:${footer}`]);
+  });
+
+  it("falls back to the other server environments when the transforming one has no source map", async () => {
+    const footer = canonical("/repo/app/app/_components/site-footer.tsx");
+    const { server, transformRequests } = createServer(null, {
+      ssr: true,
+      loadedFiles: { ssr: [footer] },
+    });
+    const line = "    at SiteFooter (/repo/app/app/_components/site-footer.tsx:9:8)";
+
+    await expect(
+      mapStackLineForTest(
+        server,
+        line,
+        undefined,
+        new Map<string, Promise<SourceMapPayload | null>>(),
+      ),
+    ).resolves.toBe(line);
+    expect(transformRequests).toEqual([`ssr:${footer}`, `rsc:${footer}`]);
   });
 
   // V8 frames carry backslash paths only on Windows, where `toSlash` is active.

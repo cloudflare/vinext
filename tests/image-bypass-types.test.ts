@@ -66,7 +66,15 @@ function riff(chunks: string): Uint8Array<ArrayBuffer> {
   ]);
 }
 const STATIC_WEBP = riff("VP8 \0\0\0\0");
-const ANIMATED_WEBP = riff("VP8X\0\0\0\0ANIM\0\0\0\0");
+// A VP8X chunk (10-byte payload) whose flags byte sets the animation bit.
+const ANIMATED_WEBP = riff("VP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0\0ANIM\0\0\0\0");
+
+/** `head` padded with zeros to `length` bytes. */
+function padded(head: Uint8Array | number[], length: number): Uint8Array {
+  const bytes = new Uint8Array(length);
+  bytes.set(head);
+  return bytes;
+}
 
 /** A stream of `bytes` in chunks of `chunkSize`, counting the chunks pulled. */
 function chunkedSource(bytes: Uint8Array, chunkSize: number) {
@@ -123,11 +131,15 @@ describe("isAnimatedImage", () => {
     expect(await isAnimated(new Uint8Array())).toBe(false);
   });
 
-  it("finds a WebP ANIM chunk split across reads", async () => {
-    const bytes = new Uint8Array(65_536 + 8);
-    bytes.set(STATIC_WEBP);
-    bytes.set([0x41, 0x4e, 0x49, 0x4d], 65_534);
-    expect(await isAnimated(bytes)).toBe(true);
+  // is-animated 3, vendored by https://github.com/vercel/next.js/pull/101173,
+  // reads the VP8X animation flag instead of searching a WebP for `ANIM`.
+  it("reads a WebP's VP8X animation flag, not ANIM bytes", async () => {
+    const stillWithAnimBytes = riff("VP8 \0\0\0\0ANIM\0\0\0\0\0\0\0\0\0\0");
+    expect(await isAnimated(stillWithAnimBytes)).toBe(false);
+    const stillVp8x = riff("VP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0ANIM\0\0\0\0");
+    expect(await isAnimated(stillVp8x)).toBe(false);
+    expect(await isAnimated(riff("VP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0\0"))).toBe(true);
+    expect(await isAnimated(riff("VP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0"))).toBe(false);
   });
 
   it("ends the scan at a truncated PNG chunk", async () => {
@@ -244,7 +256,7 @@ describe("handleImageOptimization formats Next.js does not optimize", () => {
     const response = await handleImageOptimization(imageRequest("/still.gif"), imageHandlers);
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("transformed");
-    expect(response.headers.get("Content-Type")).toBe("image/avif");
+    expect(response.headers.get("Content-Type")).toBe("image/webp");
     expect(transformed).toEqual([new TextDecoder().decode(STATIC_GIF)]);
   });
 
@@ -337,25 +349,38 @@ describe("handleImageOptimization source size limit", () => {
   const transformImage = async () => new Response("transformed");
   const imageRequest = new Request("http://localhost/_next/image?url=%2Fbig.png&w=640&q=75");
 
-  it("rejects a source that declares more than the limit without reading it", async () => {
+  it("answers 413 for a source that declares more than the limit once it reads past it", async () => {
     let pulled = 0;
     const body = new ReadableStream<Uint8Array>({
       pull(controller) {
         pulled += 1;
-        controller.enqueue(new Uint8Array(1));
+        controller.enqueue(STATIC_PNG);
       },
     });
-    const response = await handleImageOptimization(imageRequest, {
-      fetchAsset: async () =>
-        new Response(body, {
-          status: 200,
-          headers: { "Content-Type": "image/png", "Content-Length": "50000001" },
-        }),
-      transformImage,
-    });
+    const response = await handleImageOptimization(
+      imageRequest,
+      {
+        fetchAsset: async () =>
+          new Response(body, {
+            status: 200,
+            headers: { "Content-Type": "image/png", "Content-Length": "1001" },
+          }),
+        // Reads its whole input before it resolves, as Cloudflare Images does.
+        transformImage: async (input) => {
+          await new Response(input).arrayBuffer();
+          return new Response("transformed");
+        },
+      },
+      undefined,
+      { maximumResponseBody: 1_000 },
+    );
     expect(response.status).toBe(413);
     expect(await response.text()).toBe(TOO_LARGE);
-    expect(pulled).toBeLessThanOrEqual(1);
+    // Like Next.js, the bytes read count, not the length declared, and reading
+    // stops once they pass the limit.
+    const chunksPastLimit = Math.ceil(1_000 / STATIC_PNG.byteLength) + 1;
+    expect(pulled).toBeGreaterThanOrEqual(chunksPastLimit);
+    expect(pulled).toBeLessThanOrEqual(chunksPastLimit + 2);
   });
 
   it("passes the whole source to the optimizer whatever its chunking and Content-Length", async () => {
@@ -501,6 +526,165 @@ describe("handleImageOptimization source size limit", () => {
   });
 });
 
+describe("handleImageOptimization source size limit for every type", () => {
+  // Next.js reads a whole source, answering 413 past images.maximumResponseBody,
+  // before it types it, whatever the type turns out to be.
+  const TOO_LARGE = '"url" parameter is valid but internal response is invalid';
+  const LIMIT = 100;
+  const imageRequest = new Request("http://localhost/_next/image?url=%2Fsource&w=640&q=75", {
+    headers: { Accept: "image/webp" },
+  });
+  const text = (value: string) => new TextEncoder().encode(value);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">';
+  const avifBox = [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66];
+  const cases = [
+    { name: "SVG", head: text(svg), label: "image/svg+xml", allowSvg: true },
+    { name: "SVG without dangerouslyAllowSVG", head: text(svg), label: "image/svg+xml" },
+    { name: "SVG labelled PNG", head: text(svg), label: "image/png", allowSvg: true },
+    { name: "HTML labelled PNG", head: text("<!DOCTYPE html>"), label: "image/png" },
+    { name: "ICO", head: [0, 0, 1, 0], label: "image/x-icon" },
+    { name: "JPEG", head: [0xff, 0xd8, 0xff], label: "image/jpeg" },
+    { name: "AVIF", head: avifBox, label: "application/octet-stream" },
+    { name: "PNG without an optimizer", head: STATIC_PNG, label: "image/png", optimizer: false },
+    { name: "animated GIF", head: ANIMATED_GIF, label: "image/gif" },
+  ];
+
+  // A declared length comes in one chunk; an undeclared one in chunks. A source
+  // can also declare less than it is.
+  type Delivery = { chunkSize: number | null; declares?: number };
+  const deliveries: Record<string, Delivery> = {
+    declared: { chunkSize: null },
+    "in 10-byte chunks": { chunkSize: 10 },
+    [`in ${3 * LIMIT}-byte chunks`]: { chunkSize: 3 * LIMIT },
+    "declaring less than it is": { chunkSize: 10, declares: LIMIT / 5 },
+  };
+
+  function handlers(bytes: Uint8Array, label: string, delivery: Delivery, optimizer = true) {
+    const transformed: number[] = [];
+    const { chunkSize, declares = chunkSize === null ? bytes.byteLength : undefined } = delivery;
+    return {
+      transformed,
+      fetchAsset: async () => {
+        const headers = new Headers({ "Content-Type": label });
+        if (declares !== undefined) headers.set("Content-Length", String(declares));
+        return new Response(chunkedSource(bytes, chunkSize ?? bytes.byteLength).body, {
+          headers,
+        });
+      },
+      transformImage: optimizer
+        ? async (input: ReadableStream<Uint8Array>) => {
+            // Count the bytes as they are read, including before a read fails.
+            const reader = input.getReader();
+            let read = 0;
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                read += value.byteLength;
+              }
+            } finally {
+              transformed.push(read);
+            }
+            return new Response("transformed", { headers: { "Content-Type": "image/webp" } });
+          }
+        : undefined,
+    };
+  }
+
+  for (const { name, head, label, allowSvg = false, optimizer = true } of cases) {
+    for (const [delivery, options] of Object.entries(deliveries)) {
+      it(`answers 413 for a ${name} source past the limit, ${delivery}`, async () => {
+        const { transformed, ...sourceHandlers } = handlers(
+          padded(head, 3 * LIMIT),
+          label,
+          options,
+          optimizer,
+        );
+        const response = await handleImageOptimization(imageRequest, sourceHandlers, undefined, {
+          maximumResponseBody: LIMIT,
+          dangerouslyAllowSVG: allowSvg,
+        });
+        expect(response.status).toBe(413);
+        expect(await response.text()).toBe(TOO_LARGE);
+        // The optimizer never reads past the limit.
+        expect(transformed.every((length) => length <= LIMIT)).toBe(true);
+      });
+    }
+
+    if (name === "AVIF") {
+      it("reads an ftyp box that spans the limit only up to the limit", async () => {
+        // Detection reads enough to know the source holds the whole box, but
+        // never past `maximumResponseBody`: a box declaring 4096 bytes under a
+        // 100-byte limit stops the read at the limit, not at the box's end.
+        const box = [0, 0, 0x10, 0, ...avifBox.slice(4)];
+        const fetchFrom = (bytes: Uint8Array) => {
+          const source = chunkedSource(bytes, 10);
+          return {
+            source,
+            fetchAsset: async () =>
+              new Response(source.body, { headers: { "Content-Type": "image/png" } }),
+          };
+        };
+        const past = fetchFrom(padded(box, 4096));
+        const response = await handleImageOptimization(
+          imageRequest,
+          {
+            fetchAsset: past.fetchAsset,
+            // Reads its whole input before it resolves, as Cloudflare Images does.
+            transformImage: async (input) => {
+              await new Response(input).arrayBuffer();
+              return new Response("transformed");
+            },
+          },
+          undefined,
+          { maximumResponseBody: LIMIT },
+        );
+        expect(response.status).toBe(413);
+        // The chunks up to the limit, the one past it and one buffered ahead.
+        expect(past.source.pulled).toBeLessThanOrEqual(LIMIT / 10 + 3);
+
+        // A source within the limit holds less than its box declares, so it
+        // is no AVIF: it keeps its label and reaches the optimizer whole.
+        const within = fetchFrom(padded(box, LIMIT / 2));
+        let received = 0;
+        const served = await handleImageOptimization(
+          imageRequest,
+          {
+            fetchAsset: within.fetchAsset,
+            transformImage: async (input) => {
+              received = (await new Response(input).arrayBuffer()).byteLength;
+              return new Response("transformed", { headers: { "Content-Type": "image/webp" } });
+            },
+          },
+          undefined,
+          { maximumResponseBody: LIMIT },
+        );
+        expect(served.status).toBe(200);
+        expect(received).toBe(LIMIT / 2);
+      });
+    }
+
+    it(`does not answer 413 for a ${name} source at the limit`, async () => {
+      // Including one that declares more than it is, as only bytes read count.
+      const atLimit: Delivery[] = [
+        { chunkSize: null },
+        { chunkSize: 10 },
+        { chunkSize: 10, declares: LIMIT + 1 },
+      ];
+      for (const delivery of atLimit) {
+        const response = await handleImageOptimization(
+          imageRequest,
+          handlers(padded(head, LIMIT), label, delivery, optimizer),
+          undefined,
+          { maximumResponseBody: LIMIT, dangerouslyAllowSVG: allowSvg },
+        );
+        expect(response.status, JSON.stringify(delivery)).not.toBe(413);
+        await response.arrayBuffer();
+      }
+    });
+  }
+});
+
 describe("handleImageOptimization fallback after the optimizer rejects early", () => {
   const imageRequest = new Request("http://localhost/_next/image?url=%2Fbig.png&w=640&q=75");
   const bytes = new Uint8Array(158);
@@ -542,6 +726,182 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
     expect(fetched.cancelled).toEqual([true, false]);
   });
 
+  it("fetches a source again once the optimizer has read some of it", async () => {
+    const jpeg = padded([0xff, 0xd8, 0xff], 40);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(jpeg, 8).body, {
+          headers: { "Content-Type": "image/jpeg", "Content-Length": "40" },
+        });
+      },
+      // Like an optimizer that fails partway through, then lets the body go.
+      transformImage: async (input) => {
+        const reader = input.getReader();
+        await reader.read();
+        reader.releaseLock();
+        throw new Error("corrupt");
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(jpeg);
+    expect(fetches).toBe(2);
+  });
+
+  it("answers 413 for a source past the limit the optimizer rejects unread", async () => {
+    const jpeg = padded([0xff, 0xd8, 0xff], 300);
+    const response = await handleImageOptimization(
+      imageRequest,
+      {
+        fetchAsset: async () =>
+          new Response(chunkedSource(jpeg, 10).body, { headers: { "Content-Type": "image/jpeg" } }),
+        transformImage: rejectUnread,
+      },
+      undefined,
+      { maximumResponseBody: 100 },
+    );
+    expect(response.status).toBe(413);
+  });
+
+  it("fetches a source again once the optimizer has cancelled it", async () => {
+    const jpeg = padded([0xff, 0xd8, 0xff], 40);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(jpeg, 8).body, {
+          headers: { "Content-Type": "image/jpeg", "Content-Length": "40" },
+        });
+      },
+      transformImage: async (input) => {
+        await input.cancel();
+        throw new Error("unsupported");
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(jpeg);
+    expect(fetches).toBe(2);
+  });
+
+  it("cancels a source the optimizer let go of before fetching it again", async () => {
+    const jpeg = padded([0xff, 0xd8, 0xff], 40);
+    const cancelled: boolean[] = [];
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        const index = cancelled.push(false) - 1;
+        const source = chunkedSource(jpeg, 8).body;
+        const reader = source.getReader();
+        const body = new ReadableStream<Uint8Array>({
+          pull: async (controller) => {
+            const { done, value } = await reader.read();
+            if (done) controller.close();
+            else controller.enqueue(value);
+          },
+          cancel: (reason) => {
+            cancelled[index] = true;
+            return reader.cancel(reason);
+          },
+        });
+        return new Response(body, { headers: { "Content-Type": "image/jpeg" } });
+      },
+      transformImage: async (input) => {
+        const reader = input.getReader();
+        await reader.read();
+        reader.releaseLock();
+        throw new Error("unsupported");
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(jpeg);
+    expect(cancelled[0]).toBe(true);
+  });
+
+  it("labels a source fetched again by its own type", async () => {
+    // Bytes of no known type keep their ICO label. Past what is held to
+    // replay, the source is fetched again, as a JPEG by then.
+    const ico = new Uint8Array(1_200_000);
+    const jpeg = padded([0xff, 0xd8, 0xff], 1_200_000);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        const bytes = fetches === 1 ? ico : jpeg;
+        return new Response(chunkedSource(bytes, 64 * 1024).body, {
+          headers: { "Content-Type": "image/vnd.microsoft.icon" },
+        });
+      },
+    });
+    expect(fetches).toBe(2);
+    expect(response.headers.get("Content-Type")).toBe("image/jpeg");
+    await response.arrayBuffer();
+  });
+
+  it("reads a source fetched again once the optimizer cancelled a read still pending", async () => {
+    const LIMIT = 100;
+    // JPEG reaches the optimizer as it streams in; PNG through its animation check.
+    const sources: [string, Uint8Array | number[]][] = [
+      ["image/jpeg", [0xff, 0xd8, 0xff]],
+      ["image/png", STATIC_PNG],
+    ];
+    for (const [label, head] of sources) {
+      const bytes = padded(head, 3 * LIMIT);
+      let fetches = 0;
+      const response = await handleImageOptimization(
+        imageRequest,
+        {
+          fetchAsset: async () => {
+            fetches += 1;
+            // The first fetch stalls after its first chunk; the second runs past the limit.
+            const body =
+              fetches === 1
+                ? new ReadableStream<Uint8Array>({
+                    start: (controller) => controller.enqueue(bytes.slice(0, 60)),
+                  })
+                : chunkedSource(bytes, 10).body;
+            return new Response(body, { headers: { "Content-Type": label } });
+          },
+          transformImage: async (input) => {
+            const reader = input.getReader();
+            await reader.read();
+            // Cancel once the next read waits on the stalled source.
+            const pending = reader.read();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await reader.cancel();
+            await pending;
+            throw new Error("unsupported");
+          },
+        },
+        undefined,
+        { maximumResponseBody: LIMIT },
+      );
+      expect(response.status, label).toBe(413);
+      expect(fetches, label).toBe(2);
+    }
+  });
+
+  it("streams a source fetched again once the optimizer read it whole within the limit", async () => {
+    // Past what is held to replay, and declaring no length, as Workers assets do.
+    const jpeg = padded([0xff, 0xd8, 0xff], 1_200_000);
+    let fetches = 0;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(jpeg, 64 * 1024).body, {
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      },
+      transformImage: async (input) => {
+        await new Response(input).arrayBuffer();
+        throw new Error("corrupt");
+      },
+    });
+    expect(response.status).toBe(200);
+    // Compared whole, as a deep equality of each byte is slow at this size.
+    expect(Buffer.from(await response.arrayBuffer()).equals(jpeg)).toBe(true);
+    expect(fetches).toBe(2);
+  });
+
   it("keeps the source fetched again within images.maximumResponseBody", async () => {
     // The first fetch declares no length, so detection reads within the limit.
     let fetches = 0;
@@ -564,7 +924,7 @@ describe("handleImageOptimization fallback after the optimizer rejects early", (
       undefined,
       { maximumResponseBody: 80 },
     );
-    await expect(streamed.arrayBuffer()).rejects.toThrow();
+    expect(streamed.status).toBe(413);
   });
 });
 
@@ -599,37 +959,49 @@ describe("handleImageOptimization animation detection memory", () => {
   });
 
   it("fetches a source again once detection has read more than it holds", async () => {
+    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
+    let fetches = 0;
+    let received: Uint8Array | null = null;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(animatedGif, 65_536).body, {
+          status: 200,
+          headers: { "Content-Type": "image/gif" },
+        });
+      },
+      transformImage: async (input) => {
+        received = new Uint8Array(await new Response(input).arrayBuffer());
+        return new Response("transformed", { headers: { "Content-Type": "image/webp" } });
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(fetches).toBe(2);
+    expect(received).toBeNull();
+    expect(sameBytes(new Uint8Array(await response.arrayBuffer()), animatedGif)).toBe(true);
+  });
+
+  it("streams a large still WebP to the optimizer from one fetch", async () => {
     const stillWebp = new Uint8Array(3_000_000);
     stillWebp.set(STATIC_WEBP);
-    const animatedGif = new Uint8Array([...GIF_HEADER, ...LARGE_GIF_FRAME, ...GIF_FRAME, 0x3b]);
-    for (const [bytes, contentType, animated] of [
-      [stillWebp, "image/webp", false],
-      [animatedGif, "image/gif", true],
-    ] as const) {
-      let fetches = 0;
-      let received: Uint8Array | null = null;
-      const response = await handleImageOptimization(imageRequest, {
-        fetchAsset: async () => {
-          fetches += 1;
-          return new Response(chunkedSource(bytes, 65_536).body, {
-            status: 200,
-            headers: { "Content-Type": contentType },
-          });
-        },
-        transformImage: async (input) => {
-          received = new Uint8Array(await new Response(input).arrayBuffer());
-          return new Response("transformed", { headers: { "Content-Type": "image/webp" } });
-        },
-      });
-      expect(response.status, contentType).toBe(200);
-      expect(fetches, contentType).toBe(2);
-      if (animated) {
-        expect(received, contentType).toBeNull();
-        expect(sameBytes(new Uint8Array(await response.arrayBuffer()), bytes)).toBe(true);
-      } else {
-        expect(sameBytes(received, bytes), contentType).toBe(true);
-      }
-    }
+    let fetches = 0;
+    let received: Uint8Array | null = null;
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: async () => {
+        fetches += 1;
+        return new Response(chunkedSource(stillWebp, 65_536).body, {
+          status: 200,
+          headers: { "Content-Type": "image/webp" },
+        });
+      },
+      transformImage: async (input) => {
+        received = new Uint8Array(await new Response(input).arrayBuffer());
+        return new Response("transformed", { headers: { "Content-Type": "image/webp" } });
+      },
+    });
+    expect(response.status).toBe(200);
+    expect(fetches).toBe(1);
+    expect(sameBytes(received, stillWebp)).toBe(true);
   });
 });
 
@@ -653,9 +1025,10 @@ describe("handleImageOptimization source without an image Content-Type", () => {
     expect(sniffImageContentType(bytes(0, 0, 1, 0))).toBe("image/x-icon");
     expect(sniffImageContentType(bytes(0x42, 0x4d))).toBe("image/bmp");
     expect(sniffImageContentType(bytes(0xff, 0x0a))).toBe("image/jxl");
-    expect(
-      sniffImageContentType(bytes(0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63)),
-    ).toBe("image/heic");
+    // An ISOBMFF `ftyp` box is HEIC only when the bytes hold its whole size.
+    const heic = [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63];
+    expect(sniffImageContentType(bytes(...heic, ...Array(12).fill(0)))).toBe("image/heic");
+    expect(sniffImageContentType(bytes(...heic))).toBeNull();
     expect(sniffImageContentType(new TextEncoder().encode("<svg xmlns"))).toBe("image/svg+xml");
     expect(sniffImageContentType(new TextEncoder().encode("<!DOCTYPE html>"))).toBeNull();
     expect(sniffImageContentType(new Uint8Array())).toBeNull();
@@ -690,13 +1063,213 @@ describe("handleImageOptimization source without an image Content-Type", () => {
   });
 
   it("still rejects a source whose bytes are not an allowed image", async () => {
-    for (const body of ["<!DOCTYPE html><p>page</p>", "<svg onload=alert(1)></svg>"]) {
+    for (const [body, message] of [
+      ["<!DOCTYPE html><p>page</p>", "The requested resource isn't a valid image."],
+      ["<svg onload=alert(1)></svg>", '"url" parameter is valid but image type is not allowed'],
+    ]) {
       const response = await handleImageOptimization(imageRequest("/page"), {
         fetchAsset: async () =>
           new Response(body, { status: 200, headers: { "Content-Type": "text/html" } }),
       });
       expect(response.status, body).toBe(400);
-      expect(await response.text()).toBe('"url" parameter is valid but image type is not allowed');
+      expect(await response.text(), body).toBe(message);
     }
+  });
+});
+
+// Next.js types a source by its bytes, whatever its name or Content-Type
+// (detectContentType in
+// packages/next/src/server/image-optimizer/detect-content-type.ts), so an SVG
+// is an SVG under any label. Observed with `next start` on next@16.4.5.
+describe("handleImageOptimization source typed by its bytes", () => {
+  const SVG =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64"/></svg>';
+  const NOT_ALLOWED = '"url" parameter is valid but image type is not allowed';
+  const imageRequest = new Request("http://localhost/_next/image?url=%2Fimage&w=640&q=75", {
+    headers: { Accept: "image/webp" },
+  });
+
+  function source(body: BodyInit, contentType: string | null) {
+    const transformed: string[] = [];
+    return {
+      transformed,
+      fetchAsset: async () => {
+        const response = new Response(body, { status: 200 });
+        if (contentType === null) response.headers.delete("Content-Type");
+        else response.headers.set("Content-Type", contentType);
+        return response;
+      },
+      transformImage: async (input: ReadableStream, options: { format: string }) => {
+        transformed.push(new TextDecoder().decode(await new Response(input).arrayBuffer()));
+        return new Response("transformed", { headers: { "Content-Type": options.format } });
+      },
+    };
+  }
+
+  it("finds an SVG root element as Next.js' detector does", async () => {
+    const svgRoot = /<svg\s([^>"']|"[^"]*"|'[^']*')*>/;
+    for (const text of [
+      '<!-- c --><svg width="1">',
+      "<!-- c --><svg\n>",
+      "<!-- c --><svg a=\">\" b='>'>",
+      '<!-- c --><svg a=">"',
+      '<!-- c --><svg a="unclosed <svg b>',
+      "<!-- c --><svgx a>",
+      "<!-- c --><svg>",
+      "<!-- c --><svg ",
+    ]) {
+      const { fetchAsset } = source(text, "image/png");
+      const response = await handleImageOptimization(imageRequest, { fetchAsset }, undefined, {
+        dangerouslyAllowSVG: true,
+      });
+      expect(response.status === 200, text).toBe(svgRoot.test(text));
+    }
+  });
+
+  it("does not take text with `ftyp` at offset 4 for an ISOBMFF image", () => {
+    const encode = (text: string) => new TextEncoder().encode(text);
+    expect(sniffImageContentType(encode(`<!--ftypavif-->${SVG}`))).toBeNull();
+    expect(sniffImageContentType(encode(`<!--ftypheic-->${SVG}`))).toBeNull();
+    const avif = [0, 0, 0, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66];
+    expect(sniffImageContentType(new Uint8Array([...avif, ...Array(16).fill(0)]))).toBe(
+      "image/avif",
+    );
+  });
+
+  for (const [body, contentType] of [
+    [SVG, "image/png"],
+    [`<!--ftypavif-->${SVG}`, "image/avif"],
+    [`<!--ftypavif-->${SVG}`, "application/octet-stream"],
+    [`<!--ftypavif-->${SVG}`, null],
+    [`<!-- logo -->${SVG}`, "image/png"],
+    [`﻿\n  ${SVG}`, "image/webp"],
+  ] as const) {
+    for (const optimizer of [true, false]) {
+      it(`rejects ${JSON.stringify(body.slice(0, 16))} typed ${contentType} ${optimizer ? "before the optimizer" : "without an optimizer"}`, async () => {
+        const { transformed, fetchAsset, transformImage } = source(body, contentType);
+        const response = await handleImageOptimization(
+          imageRequest,
+          optimizer ? { fetchAsset, transformImage } : { fetchAsset },
+        );
+        expect(response.status).toBe(400);
+        expect(await response.text()).toBe(NOT_ALLOWED);
+        expect(transformed).toEqual([]);
+      });
+    }
+
+    it(`serves ${JSON.stringify(body.slice(0, 16))} typed ${contentType} as SVG with dangerouslyAllowSVG`, async () => {
+      const { transformed, fetchAsset, transformImage } = source(body, contentType);
+      const response = await handleImageOptimization(
+        imageRequest,
+        { fetchAsset, transformImage },
+        undefined,
+        { dangerouslyAllowSVG: true },
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/svg+xml");
+      // Compare bytes: text() would drop a byte order mark.
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(new TextEncoder().encode(body));
+      expect(transformed).toEqual([]);
+    });
+  }
+
+  it("rejects markup typed as an image even with dangerouslyAllowSVG", async () => {
+    const utf16Svg = new Uint8Array([
+      0xff,
+      0xfe,
+      ...Array.from(SVG, (char) => [char.charCodeAt(0), 0]).flat(),
+    ]);
+    for (const body of ["<!DOCTYPE html><p>page</p>", utf16Svg]) {
+      const { transformed, fetchAsset, transformImage } = source(body, "image/png");
+      const response = await handleImageOptimization(
+        imageRequest,
+        { fetchAsset, transformImage },
+        undefined,
+        { dangerouslyAllowSVG: true },
+      );
+      expect(response.status).toBe(400);
+      expect(await response.text()).toBe("The requested resource isn't a valid image.");
+      expect(transformed).toEqual([]);
+    }
+  });
+
+  it("reads a whole ftyp box past the first 1000 bytes to type the source", async () => {
+    const box = new Uint8Array(2_000);
+    box.set([0, 0, 0x07, 0xd0, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66]);
+    for (const [bytes, status] of [
+      [box, 200],
+      [box.subarray(0, 1_500), 400],
+    ] as const) {
+      const transformed: number[] = [];
+      const response = await handleImageOptimization(imageRequest, {
+        fetchAsset: async () =>
+          new Response(chunkedSource(bytes, 100).body, {
+            headers: { "Content-Type": "application/octet-stream" },
+          }),
+        transformImage: async (input, options) => {
+          transformed.push((await new Response(input).arrayBuffer()).byteLength);
+          return new Response("transformed", { headers: { "Content-Type": options.format } });
+        },
+      });
+      expect(response.status).toBe(status);
+      expect(transformed).toEqual(status === 200 ? [bytes.byteLength] : []);
+    }
+  });
+
+  it("types a source by its label rather than an ftyp box past what is held", async () => {
+    const box = new Uint8Array(1_048_577);
+    box.set([0, 0x10, 0, 0x01, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66]);
+    for (const [label, status, chunkSize] of [
+      ["application/octet-stream", 400, 64 * 1024],
+      ["application/octet-stream", 400, box.byteLength],
+      ["image/avif", 200, 64 * 1024],
+    ] as const) {
+      const source = chunkedSource(box, chunkSize);
+      const response = await handleImageOptimization(imageRequest, {
+        fetchAsset: async () => new Response(source.body, { headers: { "Content-Type": label } }),
+        transformImage: async (input, options) => {
+          await new Response(input).arrayBuffer();
+          return new Response("transformed", { headers: { "Content-Type": options.format } });
+        },
+      });
+      expect(response.status, `${label}, ${chunkSize}-byte chunks`).toBe(status);
+    }
+  });
+
+  it("cancels a source it rejects once it reads past the limit", async () => {
+    for (const body of [SVG, "<!DOCTYPE html><p>page</p>"]) {
+      let cancelled = false;
+      const response = await handleImageOptimization(
+        imageRequest,
+        {
+          fetchAsset: async () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                // More than detection reads, and never closed.
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode(body.padEnd(2_000)));
+                },
+                cancel() {
+                  cancelled = true;
+                },
+              }),
+              { headers: { "Content-Type": "image/png" } },
+            ),
+        },
+        undefined,
+        { maximumResponseBody: 1_500 },
+      );
+      expect(response.status).toBe(413);
+      expect(cancelled, body).toBe(true);
+    }
+  });
+
+  it("labels an image by its bytes rather than its Content-Type", async () => {
+    const response = await handleImageOptimization(imageRequest, {
+      fetchAsset: source(STATIC_GIF, "image/jpeg").fetchAsset,
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("image/gif");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(STATIC_GIF);
   });
 });

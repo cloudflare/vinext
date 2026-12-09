@@ -24,9 +24,12 @@ describe("JSX in plain .js files", () => {
     ({ server, baseUrl } = await startFixtureServer(APP_FIXTURE_DIR, {
       appRouter: true,
     }));
-    // Warm up
+    // Warm up. With optimizeDeps.holdUntilCrawlEnd, the first request waits
+    // for the dependency crawl of every app/ source (optimizeDeps.entries),
+    // which in app-basic outlasts 60 s under suite load. Other app-basic dev
+    // tests give this hook 120 s (app-cancelled-document-cookies.test.ts).
     await fetch(`${baseUrl}/`).catch(() => {});
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
     await server?.close();

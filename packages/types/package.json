@@ -21,6 +21,9 @@
     "./next/augmentations": {
       "types": "./next/augmentations.d.ts"
     },
+    "./next/vinext/client": {
+      "types": "./next/vinext/client.d.ts"
+    },
     "./next/vinext/error": {
       "types": "./next/vinext/error.d.ts"
     },

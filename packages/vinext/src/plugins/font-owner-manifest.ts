@@ -4,7 +4,8 @@ import path, { toSlash } from "pathslash";
 import type { DevEnvironment, Plugin, ResolvedConfig, ViteDevServer } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
-import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
+import type { OutputRootExternals } from "../build/output-root-externals.js";
+import { memoizeByKey } from "../utils/memoize-by-key.js";
 import {
   buildFontOwnerManifest,
   fontInterceptFiles,
@@ -89,7 +90,10 @@ export function createFontOwnerManifestPlugin(options: {
   getGlobalNotFoundFiles: () => readonly string[];
   /** Keys of the modules the `vinext:font-owner` transform marked. */
   ownerKeys: ReadonlySet<string>;
+  /** Where the build's import of the manifest is pointed at the emitted file. */
+  outputRootExternals: OutputRootExternals;
 }): Plugin {
+  options.outputRootExternals.add(FONT_OWNER_MANIFEST_EXTERNALS);
   let config: ResolvedConfig;
   let server: ViteDevServer | undefined;
   // "no-owners" when no module had loaded a font by the RSC build, scans
@@ -166,65 +170,74 @@ export function createFontOwnerManifestPlugin(options: {
       devServer.watcher.on("add", invalidate);
       devServer.watcher.on("unlink", invalidate);
     },
-    resolveId(source) {
-      if (source === FONT_OWNER_MANIFEST_ID) {
-        return this.environment.mode === "build"
-          ? { id: source, external: true }
-          : RESOLVED_FONT_OWNER_MANIFEST_ID;
-      }
-      if (source.startsWith(`${DEV_FONT_OWNERS_ID}?`)) return `\0${source}`;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^virtual:vinext-font-owner(?:-manifest$|s\?)/ },
+      handler(source) {
+        if (source === FONT_OWNER_MANIFEST_ID) {
+          return this.environment.mode === "build"
+            ? { id: source, external: true }
+            : RESOLVED_FONT_OWNER_MANIFEST_ID;
+        }
+        if (source.startsWith(`${DEV_FONT_OWNERS_ID}?`)) return `\0${source}`;
+      },
     },
-    async load(id) {
-      if (id === RESOLVED_FONT_OWNER_MANIFEST_ID) return "export default null";
-      if (!id.startsWith(RESOLVED_DEV_FONT_OWNERS_PREFIX) || !server) return;
-      const query = new URLSearchParams(id.slice(RESOLVED_DEV_FONT_OWNERS_PREFIX.length));
-      const pattern = query.has("routeless")
-        ? ROUTELESS
-        : query.has("global-not-found")
-          ? GLOBAL_NOT_FOUND
-          : query.get("route");
-      const files = pattern === null ? undefined : renderFiles().get(pattern);
-      const manager = await options.getManager(config);
-      const rsc = server.environments.rsc as DevEnvironment | undefined;
-      const ssr = server.environments.ssr as DevEnvironment | undefined;
-      // Unknown route or environments: every font, as before fonts were scoped.
-      if (!files || !manager || !rsc || !ssr) return "export default null";
+    load: {
+      // RESOLVED_FONT_OWNER_MANIFEST_ID or RESOLVED_DEV_FONT_OWNERS_PREFIX.
+      // Without a native filter every module load of the build calls into JS.
+      filter: { id: /^\0virtual:vinext-font-owner(?:-manifest$|s\?)/ },
+      async handler(id) {
+        if (id === RESOLVED_FONT_OWNER_MANIFEST_ID) return "export default null";
+        if (!id.startsWith(RESOLVED_DEV_FONT_OWNERS_PREFIX) || !server) return;
+        const query = new URLSearchParams(id.slice(RESOLVED_DEV_FONT_OWNERS_PREFIX.length));
+        const pattern = query.has("routeless")
+          ? ROUTELESS
+          : query.has("global-not-found")
+            ? GLOBAL_NOT_FOUND
+            : query.get("route");
+        const files = pattern === null ? undefined : renderFiles().get(pattern);
+        const manager = await options.getManager(config);
+        const rsc = server.environments.rsc as DevEnvironment | undefined;
+        const ssr = server.environments.ssr as DevEnvironment | undefined;
+        // Unknown route or environments: every font, as before fonts were scoped.
+        if (!files || !manager || !rsc || !ssr) return "export default null";
 
-      // Editing any module a walk read can change the render's fonts.
-      const watch = (file: string | null) => {
-        if (file) this.addWatchFile(file);
-      };
-      const ownersOf = async (roots: readonly string[]) => {
-        const serverOwners = new Set<string>();
-        const clientOwners = new Set<string>();
-        const clientReferences: string[] = [];
-        await walkDevModuleGraph(rsc, roots.map(canonicalizeModuleId), (id, file) => {
-          watch(file);
-          if (manager.clientReferenceMetaMap[id]) {
-            clientReferences.push(id);
-            return false;
-          }
-          if (isOwner(id)) serverOwners.add(fontOwnerKey(config.root, id));
-          return true;
-        });
-        await walkDevModuleGraph(ssr, clientReferences, (id, file) => {
-          watch(file);
-          if (isOwner(id)) clientOwners.add(fontOwnerKey(config.root, id));
-          return true;
-        });
-        return { server: [...serverOwners].sort(), client: [...clientOwners] };
-      };
-      const own = await ownersOf(files.files);
-      const intercepts: Record<string, string[]> = {};
-      for (const [interceptionId, interceptFiles] of files.interceptFiles) {
-        intercepts[interceptionId] = (await ownersOf(interceptFiles)).server;
-      }
-      const owners: DevFontOwners = {
-        document: [...new Set([...own.server, ...own.client])].sort(),
-        route: own.server,
-        intercepts,
-      };
-      return `export default ${JSON.stringify(owners)};`;
+        // Editing any module a walk read can change the render's fonts.
+        const watch = (file: string | null) => {
+          if (file) this.addWatchFile(file);
+        };
+        const ownersOf = async (roots: readonly string[]) => {
+          const serverOwners = new Set<string>();
+          const clientOwners = new Set<string>();
+          const clientReferences: string[] = [];
+          await walkDevModuleGraph(rsc, roots.map(canonicalizeModuleId), (id, file) => {
+            watch(file);
+            if (manager.clientReferenceMetaMap[id]) {
+              clientReferences.push(id);
+              return false;
+            }
+            if (isOwner(id)) serverOwners.add(fontOwnerKey(config.root, id));
+            return true;
+          });
+          await walkDevModuleGraph(ssr, clientReferences, (id, file) => {
+            watch(file);
+            if (isOwner(id)) clientOwners.add(fontOwnerKey(config.root, id));
+            return true;
+          });
+          return { server: [...serverOwners].sort(), client: [...clientOwners] };
+        };
+        const own = await ownersOf(files.files);
+        const intercepts: Record<string, string[]> = {};
+        for (const [interceptionId, interceptFiles] of files.interceptFiles) {
+          intercepts[interceptionId] = (await ownersOf(interceptFiles)).server;
+        }
+        const owners: DevFontOwners = {
+          document: [...new Set([...own.server, ...own.client])].sort(),
+          route: own.server,
+          intercepts,
+        };
+        return `export default ${JSON.stringify(owners)};`;
+      },
     },
     outputOptions(output) {
       if (this.environment.name === "rsc" && output.dir) {
@@ -249,15 +262,18 @@ export function createFontOwnerManifestPlugin(options: {
           const reference = manager.clientReferenceMetaMap[id];
           if (reference) clientReferenceImportIds.set(id, reference.importId);
         }
+        // Every route lists the shared layouts again; canonicalizing is a
+        // realpath call, so each file is asked once for this pass.
+        const canonicalFile = memoizeByKey(canonicalizeModuleId);
         const routes = new Map(
           [...renderFiles()].map(([render, { files, interceptFiles }]) => [
             render,
             {
-              files: files.map(canonicalizeModuleId),
+              files: files.map(canonicalFile),
               interceptFiles: new Map(
                 [...interceptFiles].map(([interceptionId, files]) => [
                   interceptionId,
-                  files.map(canonicalizeModuleId),
+                  files.map(canonicalFile),
                 ]),
               ),
             },
@@ -285,9 +301,6 @@ export function createFontOwnerManifestPlugin(options: {
           clientReferences,
         };
       }
-    },
-    renderChunk(code, chunk) {
-      return rewriteOutputRootExternals(code, chunk.fileName, FONT_OWNER_MANIFEST_EXTERNALS);
     },
     buildApp: {
       order: "post",
@@ -418,7 +431,10 @@ export function createPagesFontOwnerManifestPlugin(options: {
   getRoutes: () => Promise<PagesFontRoutes>;
   /** Keys of the modules the `vinext:font-owner` transform marked. */
   ownerKeys: ReadonlySet<string>;
+  /** Where the build's import of the manifest is pointed at the emitted file. */
+  outputRootExternals: OutputRootExternals;
 }): Plugin {
+  options.outputRootExternals.add(PAGES_FONT_OWNER_MANIFEST_EXTERNALS);
   let config: ResolvedConfig;
   const isOwner = (id: string) => options.ownerKeys.has(fontOwnerKey(config.root, id));
   const ownerKey = (id: string) => fontOwnerKey(config.root, id);
@@ -447,40 +463,45 @@ export function createPagesFontOwnerManifestPlugin(options: {
       devServer.watcher.on("add", invalidate);
       devServer.watcher.on("unlink", invalidate);
     },
-    resolveId(source) {
-      if (source === PAGES_FONT_OWNER_MANIFEST_ID) {
-        return this.environment.mode === "build"
-          ? { id: source, external: true }
-          : RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID;
-      }
-      if (source.startsWith(`${DEV_PAGES_FONT_OWNERS_ID}?`)) return `\0${source}`;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^virtual:vinext-pages-font-owner(?:-manifest$|s\?)/ },
+      handler(source) {
+        if (source === PAGES_FONT_OWNER_MANIFEST_ID) {
+          return this.environment.mode === "build"
+            ? { id: source, external: true }
+            : RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID;
+        }
+        if (source.startsWith(`${DEV_PAGES_FONT_OWNERS_ID}?`)) return `\0${source}`;
+      },
     },
-    async load(id) {
-      if (id === RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID) return "export default null";
-      if (!id.startsWith(RESOLVED_DEV_PAGES_FONT_OWNERS_PREFIX)) return;
-      const pattern = new URLSearchParams(
-        id.slice(RESOLVED_DEV_PAGES_FONT_OWNERS_PREFIX.length),
-      ).get("page");
-      const { appFile, pages } = await options.getRoutes();
-      const page = pages.find((candidate) => candidate.pattern === pattern);
-      const environment = this.environment as DevEnvironment;
-      // Unknown page: every font, as before fonts were scoped.
-      if (!page || typeof environment.transformRequest !== "function") {
-        return "export default null";
-      }
-      const owners = await collectDevPagesFontOwners(environment, [appFile, page.filePath], {
-        canonicalizeModuleId: options.canonicalizeModuleId,
-        isOwner,
-        ownerKey,
-        // Editing any module the walk read can change the page's fonts.
-        watch: (file) => this.addWatchFile(file),
-        // Computed once, maybe before the page's lazy components first load.
-        transformMissing: true,
-      });
-      return `export default ${JSON.stringify(owners)};`;
-    },
-    renderChunk(code, chunk) {
-      return rewriteOutputRootExternals(code, chunk.fileName, PAGES_FONT_OWNER_MANIFEST_EXTERNALS);
+    load: {
+      // RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID or RESOLVED_DEV_PAGES_FONT_OWNERS_PREFIX.
+      filter: { id: /^\0virtual:vinext-pages-font-owner(?:-manifest$|s\?)/ },
+      async handler(id) {
+        if (id === RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID) return "export default null";
+        if (!id.startsWith(RESOLVED_DEV_PAGES_FONT_OWNERS_PREFIX)) return;
+        const pattern = new URLSearchParams(
+          id.slice(RESOLVED_DEV_PAGES_FONT_OWNERS_PREFIX.length),
+        ).get("page");
+        const { appFile, pages } = await options.getRoutes();
+        const page = pages.find((candidate) => candidate.pattern === pattern);
+        const environment = this.environment as DevEnvironment;
+        // Unknown page: every font, as before fonts were scoped.
+        if (!page || typeof environment.transformRequest !== "function") {
+          return "export default null";
+        }
+        const owners = await collectDevPagesFontOwners(environment, [appFile, page.filePath], {
+          canonicalizeModuleId: options.canonicalizeModuleId,
+          isOwner,
+          ownerKey,
+          // Editing any module the walk read can change the page's fonts.
+          watch: (file) => this.addWatchFile(file),
+          // Computed once, maybe before the page's lazy components first load.
+          transformMissing: true,
+        });
+        return `export default ${JSON.stringify(owners)};`;
+      },
     },
     async generateBundle() {
       // Only the server build whose entry reads the manifest writes it.

@@ -1,6 +1,7 @@
 import { Fragment, createElement, type ReactNode } from "react";
 import { ElementsContext, Slot } from "vinext/shims/slot";
 import type { AppElements } from "./app-elements.js";
+import { RootLayoutBoundary } from "./app-root-layout-boundary.js";
 
 /**
  * Builds the App Router route tree after a sibling that the browser uses to
@@ -23,10 +24,17 @@ export function createAppRouteTree(options: {
     Fragment,
     null,
     options.historyCommit,
+    // Like Next.js's RootLayoutBoundary around the route tree
+    // (client/components/app-router.tsx:504-507): a prerender reads it in a
+    // hole's component stack to tell a Suspense above the body.
     createElement(
-      ElementsContext.Provider,
-      { value: options.elements },
-      createElement(Slot, { id: options.routeId }),
+      RootLayoutBoundary,
+      null,
+      createElement(
+        ElementsContext.Provider,
+        { value: options.elements },
+        createElement(Slot, { id: options.routeId }),
+      ),
     ),
     options.routeAnnouncer,
   );

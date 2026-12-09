@@ -10,6 +10,7 @@ import type {
   SerializableValue,
   StoredEntry,
 } from "./binding";
+import type { RetainedWindow } from "./cache-policy";
 import {
   MAX_R2_CAS_ATTEMPTS,
   isRetryableR2Error,
@@ -44,6 +45,12 @@ type WriteReservation = {
 type RegenerationReservation = {
   entry: StoredEntry;
   reservation?: WriteReservation;
+  /**
+   * The entry's R2 rewrite is still queued: R2 holds the revision this source revision's body
+   * was rewritten from, under older freshness. The entry is servable from that body with the
+   * metadata's freshness, so nothing is reserved.
+   */
+  pendingRewriteSource?: number;
 };
 
 export type PurgeReservation = {
@@ -105,6 +112,7 @@ export type CacheMetadataStub = DurableObjectStub & {
     createdAt: number,
     expectedActiveRevision?: number,
     expectedLatestRevision?: number,
+    observedRevision?: number,
   ): Promise<RegenerationReservation | null>;
   claimRevalidation(
     keyHash: string,
@@ -117,6 +125,14 @@ export type CacheMetadataStub = DurableObjectStub & {
   trackPendingObject(objectKey: string, createdAt: number): Promise<void>;
   trackPendingObjects(objectKeys: string[], createdAt: number): Promise<void>;
   releaseWrite(keyHash: string, objectKey: string, claimId?: string): Promise<void>;
+  retainFailedRegeneration(
+    keyHash: string,
+    sourceRevision: number,
+    revision: number,
+    reservationObjectKey: string,
+    window: RetainedWindow,
+    claimId?: string,
+  ): Promise<boolean>;
   finishPendingObjects(objectKeys: string[]): Promise<void>;
   listExpiredPendingObjects(cutoff: number, limit: number): Promise<string[]>;
   sweepExpiredPendingObjects(cutoff?: number): Promise<number>;
@@ -1118,6 +1134,7 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
     createdAt: number,
     expectedActiveRevision?: number,
     expectedLatestRevision?: number,
+    observedRevision?: number,
   ): Promise<RegenerationReservation | null> {
     const result = this.ctx.storage.transactionSync(() => {
       const current = this.ctx.storage.sql
@@ -1134,6 +1151,27 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
         (expectedLatestRevision !== undefined && entry.latestRevision !== expectedLatestRevision)
       ) {
         return null;
+      }
+      // The caller found `observedRevision` in R2 past its stale window, but the metadata moved
+      // the entry on to a rewrite of that same body, such as a failed regeneration's re-store,
+      // whose R2 write is still queued for the alarm's retry. The metadata's freshness is the
+      // entry's: while it is servable, nothing is regenerated.
+      if (
+        observedRevision !== undefined &&
+        entry.activeRevision > observedRevision &&
+        createdAt < entry.swrUntil
+      ) {
+        const rewrite = this.ctx.storage.sql
+          .exec<{ source_revision: number }>(
+            `SELECT source_revision FROM pending_r2_tombstones
+            WHERE key_hash = ? AND r2_complete = 0 AND revision = ?
+              AND source_revision IS NOT NULL AND source_revision <= ?`,
+            keyHash,
+            entry.activeRevision,
+            observedRevision,
+          )
+          .toArray()[0];
+        if (rewrite) return { entry, pendingRewriteSource: rewrite.source_revision };
       }
       if (!entry.revalidator) return { entry };
 
@@ -1153,6 +1191,146 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
     });
     if (result?.reservation) await this.ensureCleanupAlarm(createdAt);
     return result;
+  }
+
+  /**
+   * Re-store the entry a failed regeneration was replacing, as Next.js's
+   * `ResponseCache.retainPreviousCacheEntry` does (packages/next/src/server/response-cache/index.ts),
+   * and release the regeneration's reservation and claim. The entry's response stays active,
+   * fresh again for `window.freshSeconds` and servable for `window.expireSeconds` from now
+   * (capped, like a publication, by its tags' pending `expire` deadline). Reads then serve it,
+   * and the next regeneration waits for that retry window, instead of every stale read, or every
+   * read past its stale window, running one.
+   *
+   * It applies only while the failed regeneration is still the key's latest write: its
+   * reservation is the latest revision and still publishable, its claim (if any) still held, and
+   * the entry it regenerated still active. A write reserved since, a purge or an invalidation
+   * wins, and the reservation is only released. Like an invalidation's stale rewrite, the entry
+   * moves to a new revision, so no write reserved before the re-store publishes over it, and its
+   * R2 object is queued for the same rewrite of its freshness: drained here, and retried by the
+   * alarm if that fails. Its edge copy is already stale, so it needs no edge update: Workers
+   * Cache revalidates it with the binding and gets the re-store.
+   */
+  async retainFailedRegeneration(
+    keyHash: string,
+    sourceRevision: number,
+    revision: number,
+    reservationObjectKey: string,
+    window: RetainedWindow,
+    claimId?: string,
+  ): Promise<boolean> {
+    const retained = this.ctx.storage.transactionSync(() => {
+      const current = this.ctx.storage.sql
+        .exec<EntryRow>(
+          `SELECT entries.*,
+            revalidation_claims.claim_id AS claim_id,
+            revalidation_claims.revision AS claim_revision,
+            pending_objects.publishable AS pending_publishable
+          FROM entries
+          LEFT JOIN pending_objects ON pending_objects.object_key = ?
+          LEFT JOIN revalidation_claims ON revalidation_claims.key_hash = entries.key_hash
+          WHERE entries.key_hash = ?`,
+          reservationObjectKey,
+          keyHash,
+        )
+        .toArray()[0];
+      const retainable =
+        current !== undefined &&
+        !current.tombstoned &&
+        current.active_revision === sourceRevision &&
+        current.latest_revision === revision &&
+        current.object_key !== null &&
+        current.response_headers !== null &&
+        current.fresh_until !== null &&
+        current.swr_until !== null &&
+        current.pending_publishable === 1 &&
+        (claimId === undefined ||
+          (current.claim_id === claimId && current.claim_revision === revision));
+
+      this.ctx.storage.sql.exec(
+        "DELETE FROM pending_objects WHERE object_key = ?",
+        reservationObjectKey,
+      );
+      if (claimId) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM revalidation_claims WHERE key_hash = ? AND claim_id = ?",
+          keyHash,
+          claimId,
+        );
+      }
+      if (!retainable) return false;
+
+      const now = Date.now();
+      const deadline = this.getTagExpiryDeadline(
+        JSON.parse(current.cache_tags ?? "[]") as string[],
+        now,
+      );
+      const freshUntil = Math.min(now + window.freshSeconds * 1000, deadline);
+      const swrUntil = Math.min(now + window.expireSeconds * 1000, deadline);
+      const retainedRevision = revision + 1;
+      this.ctx.storage.sql.exec(
+        `UPDATE entries SET
+          latest_revision = ?, active_revision = ?, fresh_until = ?, swr_until = ?
+        WHERE key_hash = ? AND active_revision = ?`,
+        retainedRevision,
+        retainedRevision,
+        freshUntil,
+        swrUntil,
+        keyHash,
+        sourceRevision,
+      );
+      // An undrained earlier rewrite's revision never reached R2, so it keeps its source, as an
+      // invalidation does. Edge work already queued for the key keeps its kind and sequence; the
+      // re-store adds none.
+      this.ctx.storage.sql.exec(
+        `INSERT INTO pending_r2_tombstones
+          (key_hash, cache_key, object_key, revision, tombstone_sequence,
+            source_revision, fresh_until, swr_until, edge_invalidate, edge_purge_complete)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
+        ON CONFLICT(key_hash) DO UPDATE SET
+          cache_key = excluded.cache_key,
+          object_key = excluded.object_key,
+          revision = excluded.revision,
+          source_revision = CASE
+            WHEN pending_r2_tombstones.r2_complete = 0
+              AND pending_r2_tombstones.source_revision IS NOT NULL
+              AND pending_r2_tombstones.revision = excluded.source_revision
+            THEN pending_r2_tombstones.source_revision
+            ELSE excluded.source_revision
+          END,
+          fresh_until = excluded.fresh_until,
+          swr_until = excluded.swr_until,
+          r2_complete = 0`,
+        keyHash,
+        current.cache_key,
+        current.object_key,
+        retainedRevision,
+        this.tombstoneSequence(),
+        sourceRevision,
+        freshUntil,
+        swrUntil,
+      );
+      return true;
+    });
+    if (!retained) return false;
+
+    let drained: TombstoneDrainResult;
+    try {
+      drained = await this.drainPendingTombstones(1, keyHash);
+    } catch (error) {
+      await this.scheduleCleanupAlarm(Date.now() + ORPHAN_CLEANUP_RETRY_MS).catch((alarmError) =>
+        this.logCleanupFailure(alarmError),
+      );
+      throw error;
+    }
+    // A failed rewrite already scheduled its retry within the minute.
+    if (drained.failures.length) {
+      throw new AggregateError(
+        drained.failures.map((failure) => new Error(failure)),
+        "The re-stored entry's R2 rewrite failed",
+      );
+    }
+    return true;
   }
 
   async publish(

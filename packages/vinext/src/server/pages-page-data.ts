@@ -17,14 +17,13 @@ import { isrCacheControl, type ISRCacheEntry, type IsrWritePolicy } from "./isr-
 import type { PagesPreviewData } from "./pages-preview.js";
 import {
   applyPagesPrerenderRevalidateHeader,
-  generatePagesETag,
   isPagesStreamingBot,
   rendersPagesNotModified,
   type PagesGsspResponse,
   type PagesI18nRenderContext,
   type PagesNextDataExtras,
 } from "./pages-page-response.js";
-import { isPageNotModified } from "./http-conditional.js";
+import { generateETag, generatesETags, isPageNotModified } from "./http-conditional.js";
 import {
   createPagesGetInitialPropsRouter,
   hasPagesGetInitialProps,
@@ -99,6 +98,24 @@ export function assertPages404DoesNotReturnNotFound(
   if (routePattern === "/404" && result?.notFound) {
     throw new Error(
       'The /404 page can not return notFound in "getStaticProps", please remove it to continue!',
+    );
+  }
+}
+
+/**
+ * A page that exports getStaticPaths without getStaticProps fails its render,
+ * as in Next.js 16.4.6 packages/next/src/server/render.tsx:601-605. With no
+ * getStaticProps the page is automatically static, so `next build` renders it
+ * for each listed path and the error fails the build; in development the
+ * request answers with the error.
+ */
+export function assertPagesStaticPathsHaveStaticProps(
+  routePattern: string,
+  pageModule: Pick<PagesPageModule, "getStaticPaths" | "getStaticProps">,
+): void {
+  if (pageModule.getStaticPaths && !pageModule.getStaticProps) {
+    throw new Error(
+      `getStaticPaths was added without a getStaticProps in ${routePattern}. Without getStaticProps, getStaticPaths does nothing`,
     );
   }
 }
@@ -369,6 +386,12 @@ export type ResolvePagesPageDataOptions = {
     props: Record<string, unknown>;
     revalidateSeconds: number | false;
   }) => Promise<void>;
+  /**
+   * `flushPreloads` from `next/dynamic`, awaited before data fetching (and
+   * again by the render), but not for cache hits: Next.js preloads in
+   * `renderToHTMLImpl`, which a response-cache hit never reaches.
+   */
+  flushPreloads?: (() => Promise<void> | void) | undefined;
   nextData?: PagesNextDataExtras;
   /**
    * The request's User-Agent string. When this matches a known crawler/bot
@@ -717,13 +740,21 @@ async function loadPagesAppInitialRenderProps(
   let pageProps: Record<string, unknown> = {};
   let renderProps: PagesRenderProps = { pageProps };
 
+  // Next.js marks every getStaticProps render's props, the fallback shell's
+  // included, right after `_app.getInitialProps` (render.tsx
+  // `props[STATIC_PROPS_ID] = true`), so the stored and served envelopes
+  // carry it.
+  const isStaticPropsPage = typeof options.pageModule.getStaticProps === "function";
+
   if (!hasPagesGetInitialProps(options.AppComponent)) {
+    if (isStaticPropsPage) renderProps.__N_SSG = true;
     return { kind: "props", pageProps, renderProps };
   }
 
   const { req, res, responsePromise } = getSharedReqRes();
+  const AppTree = options.createAppTree ?? options.createPageElement;
   const initialProps = await loadPagesGetInitialProps(options.AppComponent, {
-    AppTree: options.createAppTree ?? options.createPageElement,
+    AppTree,
     Component: options.pageModule.default,
     router:
       options.router ??
@@ -739,6 +770,9 @@ async function loadPagesAppInitialRenderProps(
       pathname: options.routePattern,
       query: options.query,
       asPath: options.asPath ?? options.routeUrl,
+      // Next.js puts AppTree on the nested ctx as well (render.tsx), so an App
+      // that forwards ctx to the page's getInitialProps passes it along.
+      AppTree,
       locale: options.i18n.locale,
       locales: options.i18n.locales,
       defaultLocale: options.i18n.defaultLocale,
@@ -747,7 +781,7 @@ async function loadPagesAppInitialRenderProps(
 
   // Next.js keeps resolving a getStaticProps page whose `_app` sent the
   // response, so its entry is still stored.
-  if (isResponseSent(res) && typeof options.pageModule.getStaticProps !== "function") {
+  if (isResponseSent(res) && !isStaticPropsPage) {
     return { kind: "response", response: responsePromise };
   }
 
@@ -760,6 +794,7 @@ async function loadPagesAppInitialRenderProps(
     renderProps = initialProps;
     pageProps = isUnknownRecord(initialProps.pageProps) ? initialProps.pageProps : {};
   }
+  if (isStaticPropsPage) renderProps.__N_SSG = true;
 
   return { kind: "props", pageProps, renderProps };
 }
@@ -1134,8 +1169,14 @@ function finalizeCachedPagesResponse(
   // Cache hits bypass the request/response context that normally inherits these
   // headers. Merge once, before a generated validator can supersede a source ETag.
   response = mergePagesNotFoundSourceHeaders(response, options.notFoundSourceHeaders);
-  if (html !== undefined && options.userAgent && isPagesStreamingBot(options.userAgent)) {
-    const etag = generatePagesETag(html);
+  // With `generateEtags: false`, Next.js gives a cached page no ETag and no 304.
+  if (
+    html !== undefined &&
+    generatesETags() &&
+    options.userAgent &&
+    isPagesStreamingBot(options.userAgent)
+  ) {
+    const etag = generateETag(html);
     response.headers.set("ETag", etag);
     if (
       isPageNotModified(
@@ -1157,6 +1198,7 @@ function finalizeCachedPagesResponse(
 export async function resolvePagesPageData(
   options: ResolvePagesPageDataOptions,
 ): Promise<ResolvePagesPageDataResult> {
+  assertPagesStaticPathsHaveStaticProps(options.routePattern, options.pageModule);
   // Next.js passes `params: null` (effectively) to gSSP/gSP context for
   // non-dynamic routes — see render.tsx's `...(pageIsDynamic ? { params } : undefined)`.
   // Internal bookkeeping (route param hydration, ISR HTML, getStaticPaths
@@ -1364,6 +1406,11 @@ export async function resolvePagesPageData(
   }
 
   async function loadForegroundAppInitialRenderProps(): Promise<ResolvePagesPageDataResult | null> {
+    // The foreground _app.getInitialProps, gSSP and gSP paths start here
+    // (a page-only getInitialProps flushes below). Load every dynamic()
+    // first, like Next.js's render.tsx, so an AppTree render in
+    // getInitialProps sees them loaded.
+    await options.flushPreloads?.();
     const result = await loadPagesAppInitialRenderProps(options, getSharedReqRes);
     if (result.kind === "response") {
       return {
@@ -1507,6 +1554,7 @@ export async function resolvePagesPageData(
             // `_app.getInitialProps` and `_document` share one req/res, as in the
             // foreground render.
             const reqRes = (options.createRegenerationReqRes ?? options.createGsspReqRes)();
+            await options.flushPreloads?.();
             const freshAppResult = await loadPagesAppInitialRenderProps(options, () => reqRes);
             if (freshAppResult.kind === "response") return;
 
@@ -1897,6 +1945,7 @@ export async function resolvePagesPageData(
     !hasPagesGetInitialProps(options.AppComponent) &&
     hasPagesGetInitialProps(options.pageModule.default)
   ) {
+    await options.flushPreloads?.();
     const { req, res, responsePromise } = getSharedReqRes();
     const initialProps = await loadPagesGetInitialProps(options.pageModule.default, {
       req,
@@ -1905,6 +1954,8 @@ export async function resolvePagesPageData(
       pathname: options.routePattern,
       query: options.query,
       asPath: options.asPath ?? options.routeUrl,
+      // The page receives the same ctx as App.getInitialProps (render.tsx).
+      AppTree: options.createAppTree ?? options.createPageElement,
       locale: options.i18n.locale,
       locales: options.i18n.locales,
       defaultLocale: options.i18n.defaultLocale,

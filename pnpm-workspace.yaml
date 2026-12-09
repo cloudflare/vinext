@@ -11,7 +11,11 @@ packages:
   - packages/*
   - examples/*
   - tests/fixtures/*
+  # A workspace package with its own copy of an optimized barrel.
+  - tests/fixtures/app-basic/__test_packages__/fake-copy-consumer
   - "!tests/fixtures/global-not-found-not-present"
+  # Builds against the repo's node_modules (symlinked by its test); no deps.
+  - "!tests/fixtures/font-google-subsets"
   # Declares the React pins vinext init upgrades; never installed.
   - "!tests/fixtures/init-react-upgrade"
   - tests/fixtures/ecosystem/*
@@ -55,8 +59,8 @@ catalog:
   remark-codehike: 0.0.1
   remark-frontmatter: ^5.0.0
   remark-mdx-frontmatter: ^6.0.0
-  "@vitejs/plugin-rsc": ^0.5.38
-  "@vitest/coverage-istanbul": 5.1.0
+  "@vitejs/plugin-rsc": ^0.5.39
+  "@vitest/coverage-istanbul": 5.1.2
   better-auth: ^1.5.6
   class-variance-authority: ^0.7.1
   clsx: ^2.1.1
@@ -74,6 +78,7 @@ catalog:
   ipaddr.js: ^2.1.0
   lucide-react: ^0.577.0
   magic-string: ^0.30.21
+  mrmime: ^2.0.1
   "@mswjs/interceptors": ^0.41.3
   am-i-vibing: ^0.5.0
   msw: ^2.14.6
@@ -102,11 +107,11 @@ catalog:
   ua-parser-js: 1.0.35
   use-count-up: 3.0.1
   validator: ^13.15.26
-  vite: npm:@voidzero-dev/vite-plus-core@8.3.8000
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.0
   vite-plugin-commonjs: ^0.10.4
-  vite-plus: 1.7.0
-  vitest: 5.1.0
-  web-vitals: ^4.2.4
+  vite-plus: 1.9.0
+  vitest: 5.1.2
+  web-vitals: ^6.2.2
   wrangler: ^4.153.0
   zod: 3.24.3
   knip: ^6.16.0

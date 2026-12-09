@@ -106,6 +106,18 @@
       "types": "./dist/server/isr-cache.d.ts",
       "import": "./dist/server/isr-cache.js"
     },
+    "./internal/server/prerendered-pages-entries": {
+      "types": "./dist/server/prerendered-pages-entries.d.ts",
+      "import": "./dist/server/prerendered-pages-entries.js"
+    },
+    "./internal/server/skew-protection": {
+      "types": "./dist/server/skew-protection.d.ts",
+      "import": "./dist/server/skew-protection.js"
+    },
+    "./internal/server/seed-cache": {
+      "types": "./dist/server/seed-cache.d.ts",
+      "import": "./dist/server/seed-cache.js"
+    },
     "./internal/server/app-page-cache": {
       "types": "./dist/server/app-page-cache.d.ts",
       "import": "./dist/server/app-page-cache.js"
@@ -117,6 +129,10 @@
     "./internal/server/app-rsc-vary": {
       "types": "./dist/server/app-rsc-vary.d.ts",
       "import": "./dist/server/app-rsc-vary.js"
+    },
+    "./internal/server/app-segment-request-key": {
+      "types": "./dist/server/app-segment-request-key.d.ts",
+      "import": "./dist/server/app-segment-request-key.js"
     },
     "./internal/server/prerender-manifest": {
       "types": "./dist/server/prerender-manifest.d.ts",
@@ -218,6 +234,14 @@
       "types": "./dist/utils/project.d.ts",
       "import": "./dist/utils/project.js"
     },
+    "./internal/utils/vite-config-plugin-call": {
+      "types": "./dist/utils/vite-config-plugin-call.d.ts",
+      "import": "./dist/utils/vite-config-plugin-call.js"
+    },
+    "./internal/utils/project-wrangler": {
+      "types": "./dist/utils/project-wrangler.d.ts",
+      "import": "./dist/utils/project-wrangler.js"
+    },
     "./internal/utils/prerender-output-paths": {
       "types": "./dist/utils/prerender-output-paths.d.ts",
       "import": "./dist/utils/prerender-output-paths.js"
@@ -238,6 +262,7 @@
     "@vinext/types": "workspace:^",
     "ipaddr.js": "catalog:",
     "magic-string": "catalog:",
+    "mrmime": "catalog:",
     "vite-plugin-commonjs": "catalog:",
     "web-vitals": "catalog:"
   },
@@ -261,7 +286,7 @@
   "peerDependencies": {
     "@mdx-js/rollup": "^3.0.0",
     "@vitejs/plugin-react": "^5.1.4 || ^6.0.0",
-    "@vitejs/plugin-rsc": "^0.5.37",
+    "@vitejs/plugin-rsc": "^0.5.39",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-server-dom-webpack": "^19.3.1",

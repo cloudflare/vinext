@@ -12,7 +12,7 @@
 declare module "next/web-vitals" {
   export function useReportWebVitals(
     reportWebVitalsFn: (metric: {
-      name: "CLS" | "FCP" | "FID" | "INP" | "LCP" | "TTFB";
+      name: "CLS" | "FCP" | "INP" | "LCP" | "TTFB";
       value: number;
       rating: "good" | "needs-improvement" | "poor";
       delta: number;
@@ -24,7 +24,12 @@ declare module "next/web-vitals" {
         | "back-forward"
         | "back-forward-cache"
         | "prerender"
-        | "restore";
+        | "restore"
+        | "soft-navigation";
+      navigationId: number;
+      navigationInteractionId?: number;
+      navigationStartTime?: number;
+      navigationURL?: string;
     }) => void,
   ): void;
 }
@@ -33,4 +38,24 @@ declare module "next/navigation" {
   export function useRouter(): import("@vinext/types/next/upstream/dist/shared/lib/app-router-context.shared-runtime").AppRouterInstance & {
     bfcacheId: string;
   };
+}
+
+// Cache Components parameter matching, newer than the vendored Next.js
+// declarations: https://github.com/vercel/next.js/blob/canary/packages/next/src/types.ts
+declare module "next" {
+  /**
+   * Optional contextual typing for parameter matching exports. Use
+   * `satisfies ParamMatching` to check modes without widening the object's keys,
+   * or provide parameter names for an explicit type annotation.
+   */
+  export type ParamMatching<ParamName extends string = string> = Partial<
+    Record<ParamName, "not-found" | "blocking" | "fallback" | "dynamic">
+  >;
+}
+
+// Cache Components render stage boundaries, newer than the vendored Next.js
+// declarations: https://github.com/vercel/next.js/blob/canary/packages/next/cache.d.ts
+declare module "next/cache" {
+  export function prefetch(): Promise<void>;
+  export function navigation(): Promise<void>;
 }

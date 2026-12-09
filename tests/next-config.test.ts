@@ -15,6 +15,7 @@ import {
   type ResolvedNextConfig,
 } from "../packages/vinext/src/config/next-config.js";
 import { parseCacheLifeProfiles } from "../packages/vinext/src/utils/cache-life-profiles.js";
+import { renameCJSConfigs } from "../packages/vinext/src/utils/project.js";
 import {
   PHASE_PRODUCTION_BUILD,
   PHASE_DEVELOPMENT_SERVER,
@@ -54,6 +55,43 @@ describe("invalid config files", () => {
 
     await expect(loadNextConfig(tmpDir, PHASE_PRODUCTION_BUILD)).rejects.toThrow();
   });
+
+  // `next build` with no bundler flag sets TURBOPACK=auto before it loads the
+  // config (packages/next/src/lib/bundler.ts), and wrappers such as
+  // withSentryConfig choose Turbopack rules over a webpack() hook from it.
+  it.each([
+    [undefined, undefined, "auto"],
+    ["1", undefined, "1"],
+    [undefined, "1", undefined],
+  ])(
+    "selects the bundler a wrapper sees as next build does (TURBOPACK=%s, IS_WEBPACK_TEST=%s)",
+    async (turbopack, webpackTest, expected) => {
+      const previous = {
+        TURBOPACK: process.env.TURBOPACK,
+        IS_WEBPACK_TEST: process.env.IS_WEBPACK_TEST,
+      };
+      const restore = (name: keyof typeof previous) => {
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+      };
+      if (turbopack === undefined) delete process.env.TURBOPACK;
+      else process.env.TURBOPACK = turbopack;
+      if (webpackTest === undefined) delete process.env.IS_WEBPACK_TEST;
+      else process.env.IS_WEBPACK_TEST = webpackTest;
+      try {
+        fs.writeFileSync(path.join(tmpDir, "package.json"), `{ "type": "module" }`);
+        fs.writeFileSync(
+          path.join(tmpDir, "next.config.mjs"),
+          `export default { env: { SEEN_TURBOPACK: String(process.env.TURBOPACK) } };\n`,
+        );
+        const config = await loadNextConfig(tmpDir, PHASE_PRODUCTION_BUILD);
+        expect(config?.env?.SEEN_TURBOPACK).toBe(String(expected));
+      } finally {
+        restore("TURBOPACK");
+        restore("IS_WEBPACK_TEST");
+      }
+    },
+  );
 });
 
 describe("Next package identity for config wrappers", () => {
@@ -168,6 +206,36 @@ describe("deprecated config warnings", () => {
       "`skipMiddlewareUrlNormalize` is deprecated. Please use `skipProxyUrlNormalize` instead in next.config.js.",
       "`experimental.instrumentationHook` is no longer needed, because `instrumentation.js` is available by default. You can remove it from next.config.js.",
     ]);
+  });
+
+  // Ported from Next.js: test/e2e/config-schema-check/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/config-schema-check/index.test.ts
+  it("warns once about top-level keys outside Next.js's config schema", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const message =
+      "Invalid next.config.js options detected: \n" +
+      "    Unrecognized key(s) in object: 'badKey', 'otherBadKey'\n" +
+      "See more info here: https://nextjs.org/docs/messages/invalid-next-config";
+
+    await resolveNextConfig({ badKey: "badValue", otherBadKey: 1 } as never);
+    await resolveNextConfig({ badKey: "badValue", otherBadKey: 1 } as never);
+    await resolveNextConfig({ basePath: "/docs", compress: true, generateEtags: true });
+
+    expect(warn.mock.calls.map(([warning]) => warning)).toEqual([message]);
+  });
+
+  it("warns that images.domains is deprecated only when it lists a domain", async () => {
+    // test/e2e/next-image-new/image-from-node-modules: "should warn when
+    // using images.domains config".
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const message =
+      "`images.domains` is deprecated in favor of `images.remotePatterns`. Please update next.config.js to protect your application from malicious users.";
+
+    await resolveNextConfig({ images: { domains: [] } });
+    expect(warn.mock.calls.map(([warning]) => warning)).not.toContain(message);
+
+    await resolveNextConfig({ images: { domains: ["i.imgur.com"] } });
+    expect(warn.mock.calls.map(([warning]) => warning)).toContain(message);
   });
 
   it("warns once across repeated config resolution", async () => {
@@ -383,6 +451,30 @@ module.exports = { basePath: values.basePath };
     expect(config?.basePath).toBe("/nested");
   });
 
+  // Ported from Next.js: test/e2e/relay-graphql-swc-single-project, whose
+  // next.config.js reads `require('./relay.config')`. vinext init moves the
+  // config to next.config.cjs behind a generated next.config.mjs; Node then
+  // loads relay.config.js as an ES module and the build failed with "module
+  // is not defined in ES module scope".
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/relay-graphql-swc-single-project/next.config.js
+  it("loads a .js file the config vinext init moved to next.config.cjs requires", async () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "relay.config.js"),
+      `module.exports = {\n  src: './queries',\n  schema: './schema.graphql',\n  language: 'typescript',\n}\n`,
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.js"),
+      `const relay = require('./relay.config')\n\nmodule.exports = {\n  compiler: {\n    relay,\n  },\n}\n`,
+    );
+    expect(renameCJSConfigs(tmpDir)).toContainEqual(["next.config.js", "next.config.cjs"]);
+    expect(fs.existsSync(path.join(tmpDir, "next.config.mjs"))).toBe(true);
+
+    const config = await loadNextConfig(tmpDir);
+    expect(config?.compiler).toEqual({
+      relay: { src: "./queries", schema: "./schema.graphql", language: "typescript" },
+    });
+  });
+
   it("loads nested CommonJS .js dependencies from read-only symlink targets", async () => {
     const packageDir = path.join(tmpDir, "packages", "config-wrapper");
     const packageLink = path.join(tmpDir, "node_modules", "config-wrapper");
@@ -525,6 +617,20 @@ describe("loadNextConfig function-form defaultConfig argument", () => {
     const config = await loadNextConfig(tmpDir, PHASE_PRODUCTION_BUILD);
     expect(config?.compress).toBe(false);
     expect((await resolveNextConfig(config)).compress).toBe(false);
+  });
+
+  it("passes the real generateEtags default to a function-form config", async () => {
+    tmpDir = makeTempDir();
+    fs.writeFileSync(
+      path.join(tmpDir, "next.config.js"),
+      `module.exports = (phase, { defaultConfig }) => ({\n` +
+        `  generateEtags: defaultConfig.generateEtags && false,\n` +
+        `});\n`,
+    );
+
+    const config = await loadNextConfig(tmpDir, PHASE_PRODUCTION_BUILD);
+    expect(config?.generateEtags).toBe(false);
+    expect((await resolveNextConfig(config)).generateEtags).toBe(false);
   });
 });
 
@@ -1332,6 +1438,48 @@ describe("resolveNextConfig image patterns", () => {
   });
 });
 
+describe("resolveNextConfig workspace root", () => {
+  // Next.js: packages/next/src/server/config.ts (v16.4.6) makes a relative root
+  // absolute and prefers outputFileTracingRoot when both are set.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/config.ts
+  it("reads outputFileTracingRoot, else turbopack.root, as an absolute path", async () => {
+    const root = path.resolve("/workspace");
+    expect((await resolveNextConfig({})).outputFileTracingRoot).toBeUndefined();
+    expect((await resolveNextConfig({ turbopack: { root } })).outputFileTracingRoot).toBe(
+      toSlash(root),
+    );
+    expect(
+      (
+        await resolveNextConfig({
+          outputFileTracingRoot: root,
+          turbopack: { root: path.resolve("/other") },
+        })
+      ).outputFileTracingRoot,
+    ).toBe(toSlash(root));
+    expect(
+      (await resolveNextConfig({ turbopack: { root: "relative-root" } })).outputFileTracingRoot,
+    ).toBe(toSlash(path.resolve("relative-root")));
+  });
+
+  // Next.js copies a moved experimental option over the top-level one before
+  // reading it (warnOptionHasBeenMovedOutOfExperimental). It reads the
+  // Turbopack root only from `turbopack.root`, never `experimental.turbo`.
+  it("reads the moved experimental.outputFileTracingRoot over the top-level option", async () => {
+    const root = path.resolve("/workspace");
+    expect(
+      (
+        await resolveNextConfig({
+          outputFileTracingRoot: path.resolve("/other"),
+          experimental: { outputFileTracingRoot: root },
+        })
+      ).outputFileTracingRoot,
+    ).toBe(toSlash(root));
+    expect(
+      (await resolveNextConfig({ experimental: { turbo: { root } } })).outputFileTracingRoot,
+    ).toBeUndefined();
+  });
+});
+
 describe("resolveNextConfig alias extraction", () => {
   it("prefers turbopack resolveExtensions and falls back to webpack extensions", async () => {
     const fallback = await resolveNextConfig({
@@ -2098,6 +2246,9 @@ module.exports = function withManifest(config = {}) {
 });
 
 describe("parseBodySizeLimit", () => {
+  const configError =
+    "Server Actions Size Limit must be a valid number or filesize format larger than 1MB";
+
   it("parses megabyte strings", () => {
     expect(parseBodySizeLimit("10mb")).toBe(10 * 1024 * 1024);
     expect(parseBodySizeLimit("1mb")).toBe(1 * 1024 * 1024);
@@ -2128,30 +2279,38 @@ describe("parseBodySizeLimit", () => {
     expect(parseBodySizeLimit("1.5mb")).toBe(Math.floor(1.5 * 1024 * 1024));
   });
 
+  // Next.js delegates to bytes.parse(), whose filesize grammar accepts an
+  // explicit positive sign.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/compiled/bytes/index.js
+  it("accepts explicitly positive filesize strings", () => {
+    expect(parseBodySizeLimit("+2mb")).toBe(2 * 1024 * 1024);
+    expect(parseBodySizeLimit("+1048576")).toBe(1048576);
+  });
+
+  // Next.js delegates to bytes.parse(), which falls back to parseInt(value, 10)
+  // whenever the complete filesize grammar does not match. These surprising
+  // results are compatibility behavior, not additional validation rules.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/compiled/bytes/index.js
+  it("matches bytes.parse fallback semantics for non-filesize strings", () => {
+    expect(parseBodySizeLimit("1mb ")).toBe(1);
+    expect(parseBodySizeLimit(" 1mb")).toBe(1);
+    expect(parseBodySizeLimit("1\tmb")).toBe(1);
+    expect(parseBodySizeLimit("2wat")).toBe(2);
+    expect(parseBodySizeLimit("1e3")).toBe(1);
+    expect(parseBodySizeLimit("1.5")).toBe(1);
+  });
+
   it("returns default 1MB for undefined", () => {
     expect(parseBodySizeLimit(undefined)).toBe(1 * 1024 * 1024);
   });
 
-  it("returns default 1MB for null", () => {
-    expect(parseBodySizeLimit(null)).toBe(1 * 1024 * 1024);
-  });
-
-  it("returns default 1MB and warns for invalid strings", () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    // In Vitest 4, spyOn on an already-intercepted console returns the same mock,
-    // which may have accumulated calls from earlier tests. Clear before asserting.
-    warn.mockClear();
-    expect(parseBodySizeLimit("invalid")).toBe(1 * 1024 * 1024);
-    expect(parseBodySizeLimit("10mbb")).toBe(1 * 1024 * 1024);
-    expect(warn).toHaveBeenCalledTimes(2);
-    expect(warn.mock.calls[0][0]).toContain("Invalid bodySizeLimit");
-    warn.mockRestore();
-    // empty string also falls through to the regex (no match), so it warns too
-    const warn2 = vi.spyOn(console, "warn").mockImplementation(() => {});
-    warn2.mockClear();
-    expect(parseBodySizeLimit("")).toBe(1 * 1024 * 1024);
-    expect(warn2).toHaveBeenCalledTimes(1);
-    warn2.mockRestore();
+  // Ported from Next.js:
+  // test/e2e/app-dir/actions/app-action-size-limit-invalid.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action-size-limit-invalid.test.ts
+  it("rejects invalid and negative filesize strings", () => {
+    expect(() => parseBodySizeLimit("testmb")).toThrow(configError);
+    expect(() => parseBodySizeLimit("-3000mb")).toThrow(configError);
+    expect(() => parseBodySizeLimit("")).toThrow(configError);
   });
 
   it("parses terabyte strings", () => {
@@ -2167,9 +2326,64 @@ describe("parseBodySizeLimit", () => {
     expect(parseBodySizeLimit("2097152")).toBe(2097152);
   });
 
-  it("throws for zero or negative numeric values", () => {
-    expect(() => parseBodySizeLimit(0)).toThrow();
-    expect(() => parseBodySizeLimit(-1)).toThrow();
+  it("throws the canonical error for invalid numeric values", () => {
+    expect(() => parseBodySizeLimit(0)).toThrow(configError);
+    expect(() => parseBodySizeLimit(-1)).toThrow(configError);
+    expect(() => parseBodySizeLimit(Number.NaN)).toThrow(configError);
+  });
+
+  it("rejects configured values outside Next.js's string-or-number schema", () => {
+    expect(() => parseBodySizeLimit(null)).toThrow(configError);
+    expect(() => parseBodySizeLimit(true)).toThrow(configError);
+    expect(() => parseBodySizeLimit({ value: "2mb" })).toThrow(configError);
+  });
+});
+
+describe("resolveNextConfig outputFileTracingIncludes/Excludes", () => {
+  it("defaults to empty maps", async () => {
+    const resolved = await resolveNextConfig({ env: {} });
+    expect(resolved.outputFileTracingIncludes).toEqual({});
+    expect(resolved.outputFileTracingExcludes).toEqual({});
+  });
+
+  it("keeps the globs of each route key", async () => {
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: {
+        "/": ["./node_modules/typescript/lib/lib.*.d.ts", "./data/**"],
+        "/api/*": ["./data/**", "./node_modules/@types/node/**"],
+      },
+      outputFileTracingExcludes: { "/": ["./node_modules/@swc/core-*/**"] },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({
+      "/": ["./node_modules/typescript/lib/lib.*.d.ts", "./data/**"],
+      "/api/*": ["./data/**", "./node_modules/@types/node/**"],
+    });
+    expect(resolved.outputFileTracingExcludes).toEqual({ "/": ["./node_modules/@swc/core-*/**"] });
+  });
+
+  it("ignores values that are not a route-keyed map of string arrays", async () => {
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: ["./data/**"] as unknown as Record<string, string[]>,
+      outputFileTracingExcludes: { "/": [1, "./keep/**"], "/empty": "x" } as unknown as Record<
+        string,
+        string[]
+      >,
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({});
+    expect(resolved.outputFileTracingExcludes).toEqual({ "/": ["./keep/**"] });
+  });
+
+  it("reads the legacy experimental placement, which replaces the top-level value", async () => {
+    // Next.js: warnOptionHasBeenMovedOutOfExperimental
+    const resolved = await resolveNextConfig({
+      outputFileTracingIncludes: { "/": ["./top-level/**"] },
+      experimental: {
+        outputFileTracingIncludes: { "/": ["./legacy/**"] },
+        outputFileTracingExcludes: { "/api/*": ["./legacy-exclude/**"] },
+      },
+    });
+    expect(resolved.outputFileTracingIncludes).toEqual({ "/": ["./legacy/**"] });
+    expect(resolved.outputFileTracingExcludes).toEqual({ "/api/*": ["./legacy-exclude/**"] });
   });
 });
 
@@ -2263,6 +2477,15 @@ describe("resolveNextConfig transpilePackages", () => {
     expect(resolved.transpilePackages).toEqual(["custom-package"]);
     expect(resolved.turbopackTranspilePackages).toEqual(["custom-package", "geist"]);
   });
+
+  it("collects turbopack.rules and experimental.turbo.rules globs", async () => {
+    const resolved = await resolveNextConfig({
+      turbopack: { rules: { "*.svg": { loaders: ["@svgr/webpack"] } } },
+      experimental: { turbo: { rules: { "*.ts": { loaders: ["custom-loader"] } } } },
+    });
+
+    expect(resolved.turbopackRuleGlobs).toEqual(["*.svg", "*.ts"]);
+  });
 });
 
 describe("resolveNextConfig serverActionsBodySizeLimit", () => {
@@ -2298,6 +2521,21 @@ describe("resolveNextConfig serverActionsBodySizeLimit", () => {
     expect(resolved.serverActionsBodySizeLimit).toBe(5242880);
   });
 
+  it.each([-3000, "testmb", "-3000mb", null, true])(
+    "rejects invalid bodySizeLimit config %j",
+    async (bodySizeLimit) => {
+      await expect(
+        resolveNextConfig({
+          experimental: {
+            serverActions: { bodySizeLimit: bodySizeLimit as string | number },
+          },
+        }),
+      ).rejects.toThrow(
+        "Server Actions Size Limit must be a valid number or filesize format larger than 1MB",
+      );
+    },
+  );
+
   // The verbatim config string drives the "Body exceeded {limit} limit" error
   // message (matching Next.js), so it must be preserved alongside the parsed
   // byte count rather than reconstructed from it.
@@ -2328,6 +2566,15 @@ describe("resolveNextConfig compress", () => {
   });
 });
 
+describe("resolveNextConfig generateEtags", () => {
+  it("defaults to true and is disabled only by generateEtags: false", async () => {
+    expect((await resolveNextConfig(null)).generateEtags).toBe(true);
+    expect((await resolveNextConfig({})).generateEtags).toBe(true);
+    expect((await resolveNextConfig({ generateEtags: true })).generateEtags).toBe(true);
+    expect((await resolveNextConfig({ generateEtags: false })).generateEtags).toBe(false);
+  });
+});
+
 describe("resolveNextConfig disableOptimizedLoading", () => {
   // Regression for #1519: `experimental.disableOptimizedLoading` defaults to
   // `false` and is read into the resolved config. The default drives the
@@ -2355,17 +2602,50 @@ describe("resolveNextConfig crossOrigin", () => {
 
   it("warns about unsupported crossOrigin values", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const resolved = await resolveNextConfig({ crossOrigin: "invalid" as "anonymous" });
+    warn.mockClear();
+    try {
+      const resolved = await resolveNextConfig({ crossOrigin: "invalid" as "anonymous" });
 
-    expect(resolved.crossOrigin).toBeUndefined();
-    expect(warn).toHaveBeenCalledOnce();
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining("Invalid next.config options detected"),
-    );
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"crossOrigin"'));
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining("https://nextjs.org/docs/messages/invalid-next-config"),
-    );
+      expect(resolved.crossOrigin).toBeUndefined();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("Invalid next.config options detected"),
+      );
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('"crossOrigin"'));
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("https://nextjs.org/docs/messages/invalid-next-config"),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("resolveNextConfig experimental.sri", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("defaults sriAlgorithm to undefined, also for sri without an algorithm", async () => {
+    expect((await resolveNextConfig({})).sriAlgorithm).toBeUndefined();
+    expect((await resolveNextConfig({ experimental: { sri: {} } })).sriAlgorithm).toBeUndefined();
+  });
+
+  it("reads experimental.sri.algorithm from next.config", async () => {
+    for (const algorithm of ["sha256", "sha384", "sha512"] as const) {
+      const resolved = await resolveNextConfig({ experimental: { sri: { algorithm } } });
+      expect(resolved.sriAlgorithm).toBe(algorithm);
+    }
+  });
+
+  it("warns about unsupported experimental.sri.algorithm values", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = await resolveNextConfig({
+      experimental: { sri: { algorithm: "md5" as "sha256" } },
+    });
+
+    expect(resolved.sriAlgorithm).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"experimental.sri.algorithm"'));
   });
 });
 
@@ -2383,9 +2663,78 @@ describe("resolveNextConfig scrollRestoration", () => {
   });
 });
 
+describe("resolveNextConfig use cache timeouts (#1126)", () => {
+  it("defaults useCacheTimeout to 90% of staticPageGenerationTimeout", async () => {
+    const defaults = await resolveNextConfig({});
+    expect(defaults.staticPageGenerationTimeout).toBe(60);
+    expect(defaults.useCacheTimeout).toBe(54);
+
+    const derived = await resolveNextConfig({ staticPageGenerationTimeout: 120 });
+    expect(derived.staticPageGenerationTimeout).toBe(120);
+    expect(derived.useCacheTimeout).toBe(108);
+  });
+
+  it("reads an explicit experimental.useCacheTimeout", async () => {
+    const explicit = await resolveNextConfig({ experimental: { useCacheTimeout: 5 } });
+    expect(explicit.useCacheTimeout).toBe(5);
+    expect(explicit.staticPageGenerationTimeout).toBe(60);
+  });
+
+  it("ignores a useCacheTimeout that is not a positive number", async () => {
+    for (const useCacheTimeout of [0, -1, "5", Number.NaN] as unknown[]) {
+      const resolved = await resolveNextConfig({
+        experimental: { useCacheTimeout } as Record<string, unknown>,
+      });
+      expect(resolved.useCacheTimeout).toBe(54);
+    }
+  });
+});
+
+describe("resolveNextConfig clientRouterFilterRedirects", () => {
+  // Next.js adds the static sources of the original (unprocessed) redirects to
+  // the client router filter: packages/next/src/build/index.ts and
+  // packages/next/src/lib/create-client-router-filter.ts (v16.4.6).
+  const redirects = async () => [
+    { source: "/fr/legacy", destination: "/fr", permanent: false, locale: false as const },
+    { source: "/old/", destination: "/new", permanent: true },
+    { source: "/blog/:slug", destination: "/posts/:slug", permanent: true },
+    { source: "/docs/(.*)", destination: "/", permanent: true },
+  ];
+
+  it("is empty without experimental.clientRouterFilterRedirects", async () => {
+    const resolved = await resolveNextConfig({ redirects });
+    expect(resolved.clientRouterFilterRedirects).toEqual([]);
+  });
+
+  it("keeps the static sources of the original redirects", async () => {
+    const resolved = await resolveNextConfig({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+      experimental: { clientRouterFilterRedirects: true },
+      redirects,
+    });
+    expect(resolved.clientRouterFilterRedirects).toEqual(["/fr/legacy", "/old"]);
+  });
+
+  it("is empty when experimental.clientRouterFilter is disabled", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { clientRouterFilter: false, clientRouterFilterRedirects: true },
+      redirects,
+    });
+    expect(resolved.clientRouterFilterRedirects).toEqual([]);
+  });
+});
+
 describe("resolveNextConfig prefetchInlining", () => {
   it("reads experimental.prefetchInlining from next.config", async () => {
-    const disabled = await resolveNextConfig({});
+    // Next.js 16.4.6 enables it by default (config-shared.ts).
+    const byDefault = await resolveNextConfig({});
+    expect(byDefault.prefetchInlining).toEqual({ maxBundleSize: 10240, maxSize: 2048 });
+    expect((await resolveNextConfig(null)).prefetchInlining).toEqual({
+      maxBundleSize: 10240,
+      maxSize: 2048,
+    });
+
+    const disabled = await resolveNextConfig({ experimental: { prefetchInlining: false } });
     expect(disabled.prefetchInlining).toBe(false);
 
     const enabledByBoolean = await resolveNextConfig({
@@ -2436,6 +2785,60 @@ describe("resolveNextConfig gestureTransition", () => {
   });
 });
 
+describe("resolveNextConfig useOffline", () => {
+  it("defaults experimental.useOffline to false", async () => {
+    const resolved = await resolveNextConfig({});
+    expect(resolved.useOffline).toBe(false);
+  });
+
+  it("reads experimental.useOffline from next.config", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { useOffline: true },
+    });
+    expect(resolved.useOffline).toBe(true);
+  });
+});
+
+describe("resolveNextConfig instrumentationClientRouterTransitionEvents", () => {
+  it("defaults experimental.instrumentationClientRouterTransitionEvents to false", async () => {
+    const resolved = await resolveNextConfig({});
+    expect(resolved.instrumentationClientRouterTransitionEvents).toBe(false);
+  });
+
+  it("reads experimental.instrumentationClientRouterTransitionEvents from next.config", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { instrumentationClientRouterTransitionEvents: true },
+    });
+    expect(resolved.instrumentationClientRouterTransitionEvents).toBe(true);
+  });
+});
+
+describe("resolveNextConfig concurrentRouterQueue", () => {
+  it("defaults experimental.concurrentRouterQueue to false, as Next.js 16.4.6 does", async () => {
+    const resolved = await resolveNextConfig({});
+    expect(resolved.concurrentRouterQueue).toBe(false);
+  });
+
+  it("reads experimental.concurrentRouterQueue from next.config", async () => {
+    const resolved = await resolveNextConfig({ experimental: { concurrentRouterQueue: true } });
+    expect(resolved.concurrentRouterQueue).toBe(true);
+  });
+});
+
+describe("resolveNextConfig parallelRouteMetadata", () => {
+  it("defaults experimental.parallelRouteMetadata to false", async () => {
+    const resolved = await resolveNextConfig({});
+    expect(resolved.parallelRouteMetadata).toBe(false);
+  });
+
+  it("reads experimental.parallelRouteMetadata from next.config", async () => {
+    const resolved = await resolveNextConfig({
+      experimental: { parallelRouteMetadata: true },
+    });
+    expect(resolved.parallelRouteMetadata).toBe(true);
+  });
+});
+
 describe("resolveNextConfig cachedNavigations", () => {
   it("defaults experimental.cachedNavigations to false", async () => {
     const resolved = await resolveNextConfig({ cacheComponents: true });
@@ -2460,6 +2863,23 @@ describe("resolveNextConfig cachedNavigations", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("resolveNextConfig partialPrefetching", () => {
+  it("defaults partialPrefetching to false", async () => {
+    const resolved = await resolveNextConfig({ cacheComponents: true });
+    expect(resolved.partialPrefetching).toBe(false);
+  });
+
+  it("reads partialPrefetching alongside cacheComponents", async () => {
+    const resolved = await resolveNextConfig({ cacheComponents: true, partialPrefetching: true });
+    expect(resolved.partialPrefetching).toBe(true);
+  });
+
+  it("keeps partialPrefetching off without cacheComponents", async () => {
+    const resolved = await resolveNextConfig({ partialPrefetching: true });
+    expect(resolved.partialPrefetching).toBe(false);
   });
 });
 
@@ -2613,6 +3033,71 @@ describe("resolveNextConfig clientTraceMetadata", () => {
       experimental: { clientTraceMetadata: [] },
     });
     expect(resolved.clientTraceMetadata).toEqual([]);
+  });
+});
+
+describe("resolveNextConfig compiler.emotion", () => {
+  it("resolves a missing option to `false`", async () => {
+    expect((await resolveNextConfig({})).emotion).toBe(false);
+    expect((await resolveNextConfig({ compiler: { emotion: false } })).emotion).toBe(false);
+  });
+
+  it("resolves `true` to `true`", async () => {
+    expect((await resolveNextConfig({ compiler: { emotion: true } })).emotion).toBe(true);
+  });
+
+  it("copies a legacy experimental.emotion over compiler.emotion, as Next.js does", async () => {
+    // Next.js: warnOptionHasBeenMovedOutOfExperimental(result, "emotion", "compiler.emotion")
+    expect((await resolveNextConfig({ experimental: { emotion: true } })).emotion).toBe(true);
+    expect(
+      (
+        await resolveNextConfig({
+          experimental: { emotion: { autoLabel: "never" } },
+          compiler: { emotion: true },
+        })
+      ).emotion,
+    ).toEqual({ autoLabel: "never" });
+    // Next.js checks that the key is present (`in`), whatever its value.
+    expect(
+      (
+        await resolveNextConfig({
+          experimental: { emotion: undefined },
+          compiler: { emotion: true },
+        })
+      ).emotion,
+    ).toBe(false);
+  });
+
+  it("keeps the emotion options as Next.js passes them to SWC", async () => {
+    const resolved = await resolveNextConfig({
+      compiler: {
+        emotion: {
+          autoLabel: "always",
+          labelFormat: "[local]",
+          importMap: {
+            "import-map-test": { styledCss: { canonicalImport: ["@emotion/react", "css"] } },
+          },
+          sourceMap: false,
+          // @ts-expect-error invalid on purpose
+          extra: true,
+        },
+      },
+    });
+    expect(resolved.emotion).toEqual({
+      autoLabel: "always",
+      labelFormat: "[local]",
+      importMap: {
+        "import-map-test": { styledCss: { canonicalImport: ["@emotion/react", "css"] } },
+      },
+      sourceMap: false,
+    });
+    const invalid = await resolveNextConfig({
+      // @ts-expect-error invalid on purpose
+      compiler: { emotion: { autoLabel: "sometimes", labelFormat: 1 } },
+    });
+    // Next.js ignores an unknown autoLabel but passes labelFormat to SWC as
+    // written, where SWC rejects it.
+    expect(invalid.emotion).toEqual({ labelFormat: 1 });
   });
 });
 
@@ -2833,18 +3318,34 @@ describe("detectNextIntlConfig", () => {
       trailingSlash: false,
       skipTrailingSlashRedirect: false,
       compress: true,
+      generateEtags: true,
       skipProxyUrlNormalize: false,
       typescript: {},
       output: "",
+      distDir: ".next",
+      outputFileTracingRoot: undefined,
       pageExtensions: ["tsx", "ts", "jsx", "js"],
       resolveExtensions: null,
       serverResolveExtensions: null,
       cacheComponents: false,
+      useCache: false,
+      partialPrefetching: false,
       cachedNavigations: false,
       appNavFailHandling: false,
+      instrumentationClientRouterTransitionEvents: false,
+      concurrentRouterQueue: false,
       gestureTransition: false,
+      parallelRouteMetadata: false,
+      useOffline: false,
+      optimisticRouting: true,
+      turbopackImportTypeBytes: false,
+      swcPlugins: [],
       prefetchInlining: false,
+      staticPageGenerationTimeout: 60,
+      useCacheTimeout: 54,
       redirects: [],
+      clientRouterFilterRedirects: [],
+      clientRouterFilter: true,
       rewrites: { beforeFiles: [], afterFiles: [], fallback: [] },
       headers: [],
       images: undefined,
@@ -2852,12 +3353,20 @@ describe("detectNextIntlConfig", () => {
       mdx: null,
       nextIntlCatalogLoader: null,
       aliases: {},
+      emptyAliases: [],
+      turbopackLocalPostcssConfig: false,
       allowedDevOrigins: [],
       serverActionsAllowedOrigins: [],
       allowedRevalidateHeaderKeys: [],
       optimizePackageImports: [],
       transpilePackages: [],
+      externalDir: false,
+      forceSwcTransforms: false,
       turbopackTranspilePackages: ["geist"],
+      turbopackRuleGlobs: [],
+      turbopackRules: [],
+      webpackLoaderRules: { client: [], server: [] },
+      customWebpackConfig: false,
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
@@ -2865,10 +3374,20 @@ describe("detectNextIntlConfig", () => {
       serverActionsBodySizeLimitLabel: "1 MB",
       htmlLimitedBots: undefined,
       serverExternalPackages: [],
+      bundlePagesRouterDependencies: false,
+      outputFileTracingIncludes: {},
+      outputFileTracingExcludes: {},
       cacheHandler: undefined,
       cacheMaxMemorySize: undefined,
       hashSalt: "",
       enablePrerenderSourceMaps: true,
+      staticGeneration: {
+        cpus: undefined,
+        memoryBasedWorkersCount: false,
+        maxConcurrency: 8,
+        minPagesPerWorker: 25,
+        retryCount: 1,
+      },
       appShells: false,
       expireTime: 31_536_000,
       reactMaxHeadersLength: 6000,
@@ -2876,8 +3395,10 @@ describe("detectNextIntlConfig", () => {
       deploymentId: undefined,
       sassOptions: null,
       removeConsole: false,
+      emotion: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
+      sriAlgorithm: undefined,
       reactStrictMode: null,
       scrollRestoration: false,
       compilerDefine: {},
@@ -2885,6 +3406,11 @@ describe("detectNextIntlConfig", () => {
       instrumentationClientInject: [],
       instrumentationClientRouteManifest: undefined,
       instrumentationServerValueInjections: {},
+      instrumentationInject: [],
+      strictRouteMatching: true,
+      explicitParallelRouteChildren: true,
+      typedRoutes: false,
+      prepareNavigation: false,
       clientTraceMetadata: undefined,
       staleTimes: { dynamic: 0, static: 300 },
       cacheLife: parseCacheLifeProfiles(undefined),

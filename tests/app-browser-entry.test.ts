@@ -1,3 +1,4 @@
+import { decodeAppElementsWireTreePath } from "../packages/vinext/src/server/app-elements-wire-key.js";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
@@ -21,6 +22,7 @@ import {
   parseServerActionRevalidationHeader,
   readInvalidServerActionResponseError,
   resolveServerActionOperationLane,
+  resolveServerActionRedirectState,
   shouldClearClientNavigationCachesForServerActionResult,
   shouldSyncServerActionHttpFallbackHead,
   shouldScheduleRefreshForDiscardedServerAction,
@@ -124,6 +126,7 @@ import {
   isCompleteAppPayloadMetadata,
   isCacheRestorableAppPayloadMetadata,
   isHistoryStateBfcacheVersionCurrent,
+  hasRouterHistoryState,
   isExternalHistoryState,
   readHistoryStateActiveRoutePaths,
   readHistoryStateBfcacheIds,
@@ -325,6 +328,12 @@ function createTestRouteManifest(routes: readonly TestRouteManifestRoute[]): Rou
       routeHandlerId: null,
       slotIds,
       templateIds: [],
+      treeSegments: patternParts.map((part) => {
+        if (!part.startsWith(":")) return part;
+        if (part.endsWith("*")) return `[[...${part.slice(1, -1)}]]`;
+        if (part.endsWith("+")) return `[...${part.slice(1, -1)}]`;
+        return `[${part.slice(1)}]`;
+      }),
     });
 
     for (const binding of routeSlotBindings) {
@@ -371,7 +380,11 @@ function createTestRouteManifest(routes: readonly TestRouteManifestRoute[]): Rou
       rootBoundaries.set(rootBoundaryId, {
         id: rootBoundaryId,
         layoutId: rootLayoutId,
-        treePath: route.rootBoundaryId?.replace(/^root-boundary:/, "") ?? "/",
+        treePath:
+          route.rootBoundaryId === null
+            ? "/"
+            : (decodeAppElementsWireTreePath(route.rootBoundaryId.replace(/^root-boundary:/, "")) ??
+              "/"),
       });
     }
   }
@@ -498,13 +511,13 @@ function createRootChangeRouteManifest(
       id: options.currentRouteId ?? "route:/initial",
       layoutIds: [AppElementsWire.encodeLayoutId("/(marketing)")],
       pattern: options.currentPattern ?? "/initial",
-      rootBoundaryId: "root-boundary:/(marketing)",
+      rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
     },
     {
       id: options.targetRouteId ?? "route:/dashboard",
       layoutIds: [AppElementsWire.encodeLayoutId("/(dashboard)")],
       pattern: options.targetPattern ?? "/dashboard",
-      rootBoundaryId: "root-boundary:/(dashboard)",
+      rootBoundaryId: "root-boundary:/!KGRhc2hib2FyZCk",
     },
   ]);
 }
@@ -958,8 +971,13 @@ describe("app browser entry navigation scheduling", () => {
         targetPathAndSearch: "/target",
       }),
     ).toBe(snapshot);
+    // A navigation with a search string may reuse its pathname's settled
+    // prefetch, as Next.js's route lookup falls back to the search-less entry
+    // (segment-cache/scheduler.ts pingRoute; app-router-navigation.ts
+    // findPrefetchCacheEntryForNavigation).
     expect(peek).toHaveBeenCalledWith("/target", "/parent", "slot:children:/target", {
       additionalRscUrls: ["/source"],
+      allowEmptySearchFallback: true,
     });
   });
 
@@ -1539,6 +1557,41 @@ describe("app browser entry navigation scheduling", () => {
     expect(snapshot.navigationId).toBe(42);
     expect(snapshot.path).toBe("/a?tab=1");
     expect(snapshot.routerState).toBe(routerState);
+  });
+
+  it("renders an action redirect from a refresh that committed while the action ran", () => {
+    const started = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/items", {}),
+      routeId: "route:/items",
+    });
+    const action = createServerActionInitiationSnapshot({
+      href: "https://example.com/items",
+      navigationId: 3,
+      routerState: started,
+    });
+    // Another action's revalidation refreshed /items before this redirect arrived.
+    const refreshed = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/items", {}),
+      routeId: "route:/items",
+    });
+    const elsewhere = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot("https://example.com/other", {}),
+      routeId: "route:/other",
+    });
+    const otherSearch = createState({
+      navigationSnapshot: createClientNavigationRenderSnapshot(
+        "https://example.com/items?tab=2",
+        {},
+      ),
+      routeId: "route:/items",
+    });
+
+    expect(resolveServerActionRedirectState(action, refreshed, 3)).toBe(refreshed);
+    // A navigation that started after the action still wins.
+    expect(resolveServerActionRedirectState(action, refreshed, 4)).toBeNull();
+    // The page moved on to another pathname, or another search, since the action started.
+    expect(resolveServerActionRedirectState(action, elsewhere, 3)).toBeNull();
+    expect(resolveServerActionRedirectState(action, otherSearch, 3)).toBeNull();
   });
 
   it("keeps client navigation caches for no-root server action results", () => {
@@ -3566,13 +3619,13 @@ describe("app browser entry state helpers", () => {
               id: "route:/marketing",
               layoutIds: [AppElementsWire.encodeLayoutId("/(marketing)")],
               pattern: "/marketing",
-              rootBoundaryId: "root-boundary:/(marketing)",
+              rootBoundaryId: "root-boundary:/!KG1hcmtldGluZyk",
             },
             {
               id: "route:/marketing-hmr",
               layoutIds: [AppElementsWire.encodeLayoutId("/(shop)")],
               pattern: "/marketing",
-              rootBoundaryId: "root-boundary:/(shop)",
+              rootBoundaryId: "root-boundary:/!KHNob3Ap",
             },
           ]),
         performHardNavigation,
@@ -4166,6 +4219,108 @@ describe("app browser navigation controller", () => {
 
         controller.commitNavigationRender(renderId);
         expectCommitEffectRunOnce(commitEffect, { keepCurrentUrl: false, releaseSnapshot: true });
+      } finally {
+        detach();
+      }
+    });
+
+    // Regression: cloudflare/vinext#2897. Next.js runs a Server Action on
+    // actionQueue.state, which a navigation replaces when its reducer
+    // returns, before React commits it. An action queued behind the
+    // navigation starts from the destination, not from the page being left.
+    it("hands Server Actions the state a navigation dispatched before React commits it", async () => {
+      const { controller, detach } = await renderQueuedCommit();
+
+      try {
+        expect(controller.waitForUserNavigationDispatch()).toBeNull();
+        const base = controller.getServerActionBaseState();
+        expect(base.href).toBe("https://example.com/dashboard");
+        expect(base.state.routeId).toBe("route:/dashboard");
+      } finally {
+        detach();
+      }
+    });
+
+    it("holds Server Actions until a pending navigation dispatches its state", async () => {
+      const harness = createControllerHarness();
+      const navId = harness.controller.beginNavigation();
+      const dispatched = harness.controller.waitForUserNavigationDispatch();
+      expect(dispatched).not.toBeNull();
+      let released = false;
+      void dispatched!.then(() => {
+        released = true;
+      });
+
+      try {
+        await Promise.resolve();
+        expect(released).toBe(false);
+
+        const pendingRouterState = harness.controller.beginPendingBrowserRouterState();
+        void renderCurrentStateNavigationPayload(harness.controller, {
+          payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+          actionType: "navigate",
+          createNavigationCommitEffect: () => createCommitEffectMock(),
+          historyUpdateMode: "push",
+          navigationSnapshot: harness.stateRef.current.navigationSnapshot,
+          nextElements: Promise.resolve(
+            createResolvedElements("route:/dashboard", "/", null, {
+              "page:/dashboard": React.createElement("main", null, "dashboard"),
+            }),
+          ),
+          operationLane: "navigation",
+          params: {},
+          pendingRouterState,
+          previousNextUrl: null,
+          targetHref: "https://example.com/dashboard",
+          navId,
+        });
+        await pendingRouterState.promise;
+        await vi.waitFor(() => expect(released).toBe(true));
+      } finally {
+        harness.detach();
+      }
+    });
+
+    // Regression: cloudflare/vinext#4728. A same-URL action that settles
+    // while the navigation it started from is dispatched but not committed
+    // must not hand React its tree first: the navigation's commit would then
+    // land on a state the action already replaced. Its caller gets the result
+    // now (a pending action holds the navigation's transition, so waiting
+    // for the commit would never end), and its tree follows the commit.
+    it("applies a same-URL action tree only after the navigation it started from commits", async () => {
+      const { controller, detach, renderId, setBrowserRouterState, stateRef } =
+        await renderQueuedCommit();
+      stubWindow("https://example.com/dashboard");
+      const base = controller.getServerActionBaseState();
+      const callsBeforeAction = setBrowserRouterState.mock.calls.length;
+
+      try {
+        const result = await controller.commitSameUrlNavigatePayload(
+          Promise.resolve(
+            createResolvedElements("route:/dashboard", "/", null, {
+              "page:/dashboard": React.createElement("main", null, "revalidated"),
+            }),
+          ),
+          base.state.navigationSnapshot,
+          { data: "action-result", ok: true },
+          base.state,
+          {
+            startedNavigationId: controller.getActiveNavigationId(),
+            targetHref: base.href,
+          },
+        );
+        expect(result).toBe("action-result");
+        expect(setBrowserRouterState.mock.calls.length).toBe(callsBeforeAction);
+
+        // React commits the navigation; BrowserRoot publishes its state.
+        stateRef.current = base.state;
+        controller.beginNavigationRenderCommit(renderId);
+        controller.commitNavigationRender(renderId);
+
+        await vi.waitFor(() =>
+          expect(setBrowserRouterState.mock.calls.length).toBeGreaterThan(callsBeforeAction),
+        );
+        expect(stateRef.current.activeOperation).toMatchObject({ lane: "server-action" });
       } finally {
         detach();
       }
@@ -4939,6 +5094,7 @@ describe("app browser navigation controller", () => {
       expect(controller.discardPendingNavigation(visibleState)).toBe(true);
       await expect(renderPromise).resolves.toBe("no-commit");
       expect(controller.isCurrentNavigation(navId)).toBe(false);
+      expect(controller.isLatestNonRefreshNavigation(navId)).toBe(false);
       expect(setBrowserRouterState).toHaveBeenLastCalledWith(visibleState);
       // The discarded render's snapshot is released without running its URL
       // commit, and nothing is left to drain if a later render commits.
@@ -5145,6 +5301,58 @@ describe("app browser navigation controller", () => {
         detach();
       }
     });
+  });
+
+  // Ported from cloudflare/vinext#2085 (by @Xplod13). When a render error
+  // makes the dev recovery boundary replace the subtree, NavigationCommitSignal
+  // never mounts, so neither its layout effect nor that effect's cleanup
+  // settles the in-flight commit and the navigation promise hangs.
+  it("settles a pending commit whose NavigationCommitSignal never mounts", async () => {
+    const { controller, detach, stateRef } = createControllerHarness();
+    vi.stubGlobal("window", {
+      location: {
+        href: "https://example.com/initial",
+        origin: "https://example.com",
+      },
+      next: {},
+    });
+
+    try {
+      const navId = controller.beginNavigation();
+      let settled = false;
+      void renderCurrentStateNavigationPayload(controller, {
+        payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
+        actionType: "navigate",
+        createNavigationCommitEffect: noopCommitEffect,
+        historyUpdateMode: "push",
+        navigationSnapshot: stateRef.current.navigationSnapshot,
+        nextElements: Promise.resolve(
+          createResolvedElements("route:/dashboard", "/", null, {
+            "page:/dashboard": React.createElement("main", null, "dashboard"),
+          }),
+        ),
+        operationLane: "navigation",
+        params: {},
+        pendingRouterState: null,
+        previousNextUrl: null,
+        targetHref: "https://example.com/dashboard",
+        navId,
+      }).then(() => {
+        settled = true;
+      });
+      await vi.waitFor(() => expect(stateRef.current.routeId).toBe("route:/dashboard"));
+      await Promise.resolve();
+
+      // The commit was dispatched, but no signal mounted to settle it.
+      expect(settled).toBe(false);
+
+      // The dev recovery boundary settles it directly.
+      controller.settleUnmountedNavigationCommits(stateRef.current.renderId);
+      await vi.waitFor(() => expect(settled).toBe(true));
+    } finally {
+      detach();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("does not clear a newer navigation failure target when an older render commits", async () => {
@@ -6913,6 +7121,27 @@ describe("app browser root-layout hard navigation", () => {
     }
   });
 
+  it("keeps a navigation the latest non-refresh one while only refreshes start after it", () => {
+    const controller = createAppBrowserNavigationController();
+    const navId = controller.beginNavigation();
+    expect(controller.isLatestNonRefreshNavigation(navId)).toBe(true);
+
+    const refreshId = controller.beginNavigation({ refresh: true });
+    expect(controller.isCurrentNavigation(navId)).toBe(false);
+    expect(controller.isLatestNonRefreshNavigation(navId)).toBe(true);
+
+    // A refresh that follows a redirect leaves the page.
+    controller.markNonRefreshNavigation(refreshId);
+    expect(controller.isLatestNonRefreshNavigation(navId)).toBe(false);
+    expect(controller.isLatestNonRefreshNavigation(refreshId)).toBe(true);
+
+    const newerId = controller.beginNavigation();
+    expect(controller.isLatestNonRefreshNavigation(refreshId)).toBe(false);
+    // A stale mark never moves back past a newer navigation.
+    controller.markNonRefreshNavigation(refreshId);
+    expect(controller.isLatestNonRefreshNavigation(newerId)).toBe(true);
+  });
+
   it("blocks a repeated same-target hard-navigation fallback outside visible commits", () => {
     const controller = createAppBrowserNavigationController();
     const { assign } = stubWindow("https://example.com/dashboard");
@@ -7021,6 +7250,16 @@ describe("app browser entry previousNextUrl helpers", () => {
     expect(isExternalHistoryState(state)).toBe(true);
   });
 
+  it("recognizes router state on an entry without a traversal index", () => {
+    expect(hasRouterHistoryState(null)).toBe(false);
+    expect(hasRouterHistoryState({ caller: "state" })).toBe(false);
+    expect(hasRouterHistoryState({ __vinext_scrollX: 0, __vinext_scrollY: 240 })).toBe(false);
+    expect(hasRouterHistoryState({ __vinext_previousNextUrl: "/feed" })).toBe(true);
+    expect(hasRouterHistoryState({ __vinext_externalHistoryState: true, caller: "state" })).toBe(
+      true,
+    );
+  });
+
   it("removes the external marker when an app-owned history entry commits", () => {
     expect(
       createAppOwnedHistoryState({
@@ -7123,7 +7362,7 @@ describe("app browser entry previousNextUrl helpers", () => {
     for (const activeRoutePaths of [
       ["detail-page"],
       ["//other-origin.example/detail-page"],
-      ["/detail-page?stale=1"],
+      ["/detail-page?stale=1#top"],
       ["/detail-page#stale"],
       ["/detail-page\\stale"],
       ["/detail-page\0stale"],
@@ -7397,7 +7636,7 @@ describe("app browser entry previousNextUrl helpers", () => {
   });
 
   it("installs fresh server template output when its own dynamic param changes", async () => {
-    const templateId = "template:/template/[section]";
+    const templateId = "template:/template/$d$section";
     const previousTemplate = React.createElement("h1", null, "alpha template");
     const nextTemplate = React.createElement("h1", null, "beta template");
     const state = createState({
@@ -7508,7 +7747,7 @@ describe("app browser entry previousNextUrl helpers", () => {
     const state = createState({
       bfcacheIds: {
         "layout:/": "0",
-        "layout:/blog/[slug]": "_b_2_",
+        "layout:/blog/$d$slug": "_b_2_",
       },
       elements: createResolvedElements(
         "route:/blog/[slug]",
@@ -7516,15 +7755,15 @@ describe("app browser entry previousNextUrl helpers", () => {
         null,
         {
           "layout:/": React.createElement("div", null, "root layout"),
-          "layout:/blog/[slug]": previousLayout,
+          "layout:/blog/$d$slug": previousLayout,
           [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: {
             "layout:/": "/",
-            "layout:/blog/[slug]": "/blog/[slug]?slug=hello-world",
+            "layout:/blog/$d$slug": "/blog/[slug]?slug=hello-world",
           },
         },
-        ["layout:/", "layout:/blog/[slug]"],
+        ["layout:/", "layout:/blog/$d$slug"],
       ),
-      layoutIds: ["layout:/", "layout:/blog/[slug]"],
+      layoutIds: ["layout:/", "layout:/blog/$d$slug"],
       navigationSnapshot: createClientNavigationRenderSnapshot(
         "https://example.com/blog/hello-world",
         { slug: "hello-world" },
@@ -7534,15 +7773,15 @@ describe("app browser entry previousNextUrl helpers", () => {
 
     const nextState = await applyApprovedTestCommit(state, {
       extraEntries: {
-        "layout:/blog/[slug]": nextLayout,
+        "layout:/blog/$d$slug": nextLayout,
         "page:/blog/[slug]": React.createElement("main", null, "getting-started"),
         [APP_BFCACHE_SEGMENT_IDENTITIES_KEY]: {
           "layout:/": "/",
-          "layout:/blog/[slug]": "/blog/[slug]?slug=getting-started",
+          "layout:/blog/$d$slug": "/blog/[slug]?slug=getting-started",
           "page:/blog/[slug]": "/blog/[slug]?slug=getting-started",
         },
       },
-      layoutIds: ["layout:/", "layout:/blog/[slug]"],
+      layoutIds: ["layout:/", "layout:/blog/$d$slug"],
       navigationSnapshot: createClientNavigationRenderSnapshot(
         "https://example.com/blog/getting-started",
         { slug: "getting-started" },
@@ -7552,12 +7791,12 @@ describe("app browser entry previousNextUrl helpers", () => {
       targetHref: "https://example.com/blog/getting-started",
     });
 
-    expect(nextState.elements["layout:/blog/[slug]"]).toBe(nextLayout);
-    expect(nextState.bfcacheIds["layout:/blog/[slug]"]).not.toBe("_b_2_");
+    expect(nextState.elements["layout:/blog/$d$slug"]).toBe(nextLayout);
+    expect(nextState.bfcacheIds["layout:/blog/$d$slug"]).not.toBe("_b_2_");
   });
 
   it("does not preserve a previous default slot when its dynamic owner identity changes", async () => {
-    const layoutId = "layout:/blog/[slug]";
+    const layoutId = "layout:/blog/$d$slug";
     const slotId = AppElementsWire.encodeSlotId("sidebar", "/blog/[slug]");
     const previousSlot = React.createElement("aside", null, "hello-world sidebar");
     const nextSlot = React.createElement("aside", null, "getting-started sidebar");
@@ -9331,16 +9570,17 @@ describe("createPopstateRestoreHandler", () => {
     ).toBe(true);
   });
 
-  it("guards synchronous popstate scroll retry to the active navigation", () => {
+  it("guards synchronous popstate scroll retry to the snapshot navigation", () => {
     const scrollState = { __vinext_scrollY: 10 };
-    let activeNavigationId = 3;
+    // A layout effect in the restored tree already started a refresh (id 4),
+    // which doesn't end the snapshot navigation's scroll restore.
+    let latestNonRefreshNavigationId = 3;
     let consumedNavigationId: number | null = null;
     let shouldContinue: (() => boolean) | undefined;
 
     restoreSynchronousPopstateScrollPosition(
       {
-        getActiveNavigationId: () => activeNavigationId,
-        isCurrentNavigation: (navId) => navId === activeNavigationId,
+        isLatestNonRefreshNavigation: (navId) => navId === latestNonRefreshNavigationId,
         markScrollRestoreConsumed: (navId) => {
           consumedNavigationId = navId;
         },
@@ -9350,12 +9590,13 @@ describe("createPopstateRestoreHandler", () => {
         },
       },
       scrollState,
+      3,
     );
 
     expect(consumedNavigationId).toBe(3);
     expect(shouldContinue?.()).toBe(true);
 
-    activeNavigationId = 4;
+    latestNonRefreshNavigationId = 5;
     expect(shouldContinue?.()).toBe(false);
   });
 
@@ -9383,7 +9624,7 @@ describe("createPopstateRestoreHandler", () => {
         return () => popstate();
       },
       getPendingNavigation: () => window.__VINEXT_RSC_PENDING__,
-      isCurrentNavigation: (navId) => navId === activeNavigationId,
+      isLatestNonRefreshNavigation: (navId) => navId === activeNavigationId,
       notifyAppRouterTransitionStart: () => {},
       restorePopstateScrollPosition: (scrollState) => {
         restoreCalls.push(scrollState);
@@ -9414,6 +9655,92 @@ describe("createPopstateRestoreHandler", () => {
     expect(window.__VINEXT_RSC_PENDING__).toBeNull();
   });
 
+  it("keeps restoring scroll when only a refresh starts after the traversal", async () => {
+    const restoreCalls: unknown[] = [];
+    const navigation = createDeferred();
+    let activeNavigationId = 0;
+    let latestNonRefreshNavigationId = 0;
+    let shouldContinue: (() => boolean) | undefined;
+
+    stubWindow("https://example.com/feed");
+    window.__VINEXT_RSC_PENDING__ = null;
+
+    const handler = createPopstateRestoreHandler({
+      getActiveNavigationId: () => activeNavigationId,
+      getNavigate: () => {
+        activeNavigationId += 1;
+        latestNonRefreshNavigationId = activeNavigationId;
+        return () => navigation.promise;
+      },
+      getPendingNavigation: () => window.__VINEXT_RSC_PENDING__,
+      isLatestNonRefreshNavigation: (navId) => navId === latestNonRefreshNavigationId,
+      notifyAppRouterTransitionStart: () => {},
+      restorePopstateScrollPosition: (scrollState, options) => {
+        restoreCalls.push(scrollState);
+        shouldContinue = options?.shouldContinue;
+      },
+      setPendingNavigation: (pendingNavigation) => {
+        window.__VINEXT_RSC_PENDING__ = pendingNavigation;
+      },
+      shouldSkipScrollRestore: () => false,
+    });
+
+    handler({ state: { __vinext_scrollY: 10 } } as PopStateEvent);
+    // A refresh queued behind the traversal starts once it commits.
+    activeNavigationId += 1;
+    await Promise.resolve();
+
+    expect(restoreCalls).toEqual([{ __vinext_scrollY: 10 }]);
+    expect(shouldContinue?.()).toBe(true);
+
+    // A newer navigation ends the restore.
+    activeNavigationId += 1;
+    latestNonRefreshNavigationId = activeNavigationId;
+    expect(shouldContinue?.()).toBe(false);
+    navigation.resolve();
+  });
+
+  it("guards the deferred restore without a saved position by the traversal", async () => {
+    const navigation = createDeferred();
+    let activeNavigationId = 0;
+    let latestNonRefreshNavigationId = 0;
+    let shouldContinue: (() => boolean) | undefined;
+
+    stubWindow("https://example.com/feed#comments");
+    window.__VINEXT_RSC_PENDING__ = null;
+
+    const handler = createPopstateRestoreHandler({
+      getActiveNavigationId: () => activeNavigationId,
+      getNavigate: () => {
+        activeNavigationId += 1;
+        latestNonRefreshNavigationId = activeNavigationId;
+        return () => navigation.promise;
+      },
+      getPendingNavigation: () => window.__VINEXT_RSC_PENDING__,
+      isLatestNonRefreshNavigation: (navId) => navId === latestNonRefreshNavigationId,
+      notifyAppRouterTransitionStart: () => {},
+      restorePopstateScrollPosition: (_scrollState, options) => {
+        shouldContinue = options?.shouldContinue;
+      },
+      setPendingNavigation: (pendingNavigation) => {
+        window.__VINEXT_RSC_PENDING__ = pendingNavigation;
+      },
+      shouldSkipScrollRestore: () => false,
+    });
+
+    handler({ state: null } as PopStateEvent);
+    navigation.resolve();
+    // The refresh queued behind the traversal starts as it settles.
+    activeNavigationId += 1;
+    await navigation.promise;
+    await Promise.resolve();
+
+    expect(shouldContinue?.()).toBe(true);
+    // The refresh redirects: the hash scroll's frame must not run.
+    latestNonRefreshNavigationId = activeNavigationId;
+    expect(shouldContinue?.()).toBe(false);
+  });
+
   it("clears __VINEXT_RSC_PENDING__ when a stale popstate navigation settles", async () => {
     const restoreCalls: unknown[] = [];
     const navigation = createDeferred();
@@ -9429,7 +9756,7 @@ describe("createPopstateRestoreHandler", () => {
         return () => navigation.promise;
       },
       getPendingNavigation: () => window.__VINEXT_RSC_PENDING__,
-      isCurrentNavigation: (navId) => navId === activeNavigationId,
+      isLatestNonRefreshNavigation: (navId) => navId === activeNavigationId,
       notifyAppRouterTransitionStart: () => {},
       restorePopstateScrollPosition: (scrollState) => {
         restoreCalls.push(scrollState);
@@ -9468,7 +9795,7 @@ describe("createPopstateRestoreHandler", () => {
         return () => navigation.promise;
       },
       getPendingNavigation: () => window.__VINEXT_RSC_PENDING__,
-      isCurrentNavigation: (navId) => navId === activeNavigationId,
+      isLatestNonRefreshNavigation: (navId) => navId === activeNavigationId,
       notifyAppRouterTransitionStart: () => {},
       restorePopstateScrollPosition: (scrollState) => {
         restoreCalls.push(scrollState);
@@ -9950,8 +10277,19 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
     expect(onImplicitRootError).not.toHaveBeenCalled();
   });
 
-  it("ignores redirect sentinels handled by RedirectBoundary", () => {
+  // Like Next.js's originConsoleError (next-devtools/userspace/app/errors/
+  // intercept-console-error.ts), the handler logs through the console.error
+  // in place when the overlay module loaded, ahead of its own interception,
+  // so the spy has to be in place before a fresh copy of the module loads.
+  async function loadDevOnCaughtErrorWithConsoleSpy() {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.resetModules();
+    const overlay = await import("../packages/vinext/src/client/dev-error-overlay.js");
+    return { consoleSpy, devOnCaughtError: overlay.devOnCaughtError };
+  }
+
+  it("ignores redirect sentinels handled by RedirectBoundary", async () => {
+    const { consoleSpy, devOnCaughtError } = await loadDevOnCaughtErrorWithConsoleSpy();
     try {
       devOnCaughtError(
         Object.assign(new Error("NEXT_REDIRECT:/?auth=required"), {
@@ -9965,8 +10303,8 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
     }
   });
 
-  it("logs caught errors to console.error", () => {
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("logs caught errors to console.error", async () => {
+    const { consoleSpy, devOnCaughtError } = await loadDevOnCaughtErrorWithConsoleSpy();
     try {
       const err = new Error("Maximum update depth exceeded");
       devOnCaughtError(err, { componentStack: "\n    at List\n    at Apps" });
@@ -9978,8 +10316,8 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
     }
   });
 
-  it("includes the React component stack in the log when provided", () => {
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("includes the React component stack in the log when provided", async () => {
+    const { consoleSpy, devOnCaughtError } = await loadDevOnCaughtErrorWithConsoleSpy();
     try {
       devOnCaughtError(new Error("boom"), {
         componentStack: "\n    at List (apps/list.tsx:202)",
@@ -10016,11 +10354,11 @@ describe("devOnCaughtError (hydrateRoot dev handler)", () => {
     }
   });
 
-  it("is not a no-op (regression guard against `() => {}`)", () => {
+  it("is not a no-op (regression guard against `() => {}`)", async () => {
     // Explicit regression guard: the original implementation was `() => {}`,
     // which silently swallowed all caught errors. This test ensures the handler
     // always calls console.error at least once.
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { consoleSpy, devOnCaughtError } = await loadDevOnCaughtErrorWithConsoleSpy();
     try {
       devOnCaughtError(new Error("regression"), {});
       expect(consoleSpy.mock.calls.length).toBeGreaterThan(0);

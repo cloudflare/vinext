@@ -60,6 +60,7 @@ export const VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER = "X-Vinext-Cacheability-Pro
 export const VINEXT_CACHEABILITY_PROBE_QUERY_PARAM = "__vinext_cacheability_probe";
 
 export {
+  PRERENDER_REVALIDATE_ONLY_GENERATED_HEADER,
   VINEXT_MW_CTX_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
@@ -70,11 +71,49 @@ export {
 /** Internal endpoint used to evaluate App Router generateStaticParams exports. */
 export const VINEXT_PRERENDER_STATIC_PARAMS_PATH = "/__vinext/prerender/static-params";
 
+/** Internal endpoint used to resolve App Router parameter matching policies. */
+export const VINEXT_PRERENDER_PARAM_MATCHING_PATH = "/__vinext/prerender/param-matching";
+
 /** Internal endpoint used to evaluate Pages Router getStaticPaths exports. */
 export const VINEXT_PRERENDER_PAGES_STATIC_PATHS_PATH = "/__vinext/prerender/pages-static-paths";
 
+/**
+ * Internal endpoint that reports what Next.js's build reads off the loaded
+ * `_app` and `_error` modules (build/utils.ts `hasCustomGetInitialProps`):
+ * `{ customAppGetInitialProps, nonStaticErrorPage }`.
+ */
+export const VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH = "/__vinext/prerender/pages-build-info";
+
+/** Internal endpoint used to measure build-time segment-cache prefetch hints. */
+export const VINEXT_PRERENDER_PREFETCH_HINTS_PATH = "/__vinext/prerender/prefetch-hints";
+
+/**
+ * Internal endpoint the build asks for a page's segment prefetch responses
+ * (server/app-segment-data.ts): `POST ?pathname&pattern`, an empty body for a
+ * Cache Components page's static shell, the page's prerendered `.rsc` bytes
+ * otherwise.
+ */
+export const VINEXT_PRERENDER_SEGMENT_DATA_PATH = "/__vinext/prerender/segment-data";
+
+/**
+ * Request header the segment-data endpoint sets on its internal request for a
+ * Cache Components page, asking the page's dispatch for its static shell and
+ * segment responses as JSON. Honoured only while prerendering.
+ */
+export const VINEXT_PRERENDER_SEGMENT_DATA_HEADER = "x-vinext-prerender-segment-data";
+
 /** Internal endpoint used to enumerate cached dynamic metadata route paths. */
 export const VINEXT_PRERENDER_METADATA_ROUTES_PATH = "/__vinext/prerender/metadata-routes";
+
+/**
+ * Internal endpoint that renders the build's 404 page on its own, like
+ * `next build` prerendering `/_not-found` (App Router) or `/404` (Pages
+ * Router, from `pages/404` or `_error`), so no redirect, middleware, rewrite
+ * or route that would accept a nonexistent path takes part. Served only while
+ * prerendering; `?router=pages` selects the Pages Router's page in a hybrid
+ * build, and `?locale=` its locale.
+ */
+export const VINEXT_PRERENDER_NOT_FOUND_PATH = "/__vinext/prerender/not-found";
 
 /** Internal endpoint used to verify staged Worker version routing without rendering a route. */
 export const VINEXT_PRERENDER_READINESS_PATH = "/__vinext/prerender/readiness";
@@ -111,6 +150,15 @@ export const VINEXT_RSC_COMPLETION_METADATA_HEADER = "X-Vinext-Rsc-Completion-Me
 export const VINEXT_SPECIAL_ERROR_STATUS_HEADER = "x-vinext-special-error-status";
 
 /**
+ * Marks a hybrid Pages response that is the 404 for its route's `notFound`
+ * result (getStaticProps/getServerSideProps `notFound`, or a `fallback: false`
+ * miss), so the App Router renders its not-found in its place, as Next.js does
+ * when the app directory is enabled. Only set when the App bridge asks for it;
+ * middleware can't set it, and the App request stage strips it.
+ */
+export const VINEXT_PAGES_NOT_FOUND_HEADER = "x-vinext-pages-not-found";
+
+/**
  * Marks an App page response that rendered a routing-level not-found (a
  * `dynamicParams = false` miss). The request stage strips it and sends the
  * unmatched route's never-cache 404 policy.
@@ -123,6 +171,21 @@ export const VINEXT_RENDERED_PATH_AND_SEARCH_HEADER = "X-Vinext-Rendered-Path-An
 /** Prerender-only JSON side channel carrying request cacheLife metadata. */
 export const VINEXT_PRERENDER_CACHE_LIFE_HEADER = "x-vinext-prerender-cache-life";
 
+/**
+ * Prerender-only side channel carrying the `Link` value the App page renderer
+ * emitted. The public `Link` header also holds next.config.js and middleware
+ * values, which are applied again whenever the stored page is served, so the
+ * build stores only this one.
+ */
+export const VINEXT_PRERENDER_LINK_HEADER = "x-vinext-prerender-link";
+
+/**
+ * Prerender-only side channel carrying a Route Handler's own Cache-Control
+ * (empty when it set none). The response pipeline may set a framework policy
+ * on the public header, so the build stores this one with the body.
+ */
+export const VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER = "x-vinext-prerender-route-cache-control";
+
 /** Prerender-only Pages marker: "0" confirms the page render used the requested URL. */
 export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
 
@@ -133,15 +196,17 @@ export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
  */
 export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 
-/** Marks a local prerender-server 500 that originated from a thrown render error. */
+/**
+ * Marks a prerender response whose render reported an error that fails the
+ * build, as in `next build`: a thrown render, or an error a boundary caught.
+ */
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 
 /**
- * Set by the prerender step on its request for the 404 page, which is a route
- * miss even where a top-level dynamic route would match its path. Honored only
- * while prerendering.
+ * The render error marker's value for the not-found page's own render, which
+ * fails the build's 404, unlike a page route the 404's request reaches.
  */
-export const VINEXT_PRERENDER_NOT_FOUND_HEADER = "x-vinext-prerender-not-found";
+export const VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR = "not-found";
 
 /**
  * Prerender-only marker: the response's 401, 403, 404 or redirect is its page's
@@ -154,12 +219,6 @@ export const VINEXT_PRERENDER_SPECIAL_ERROR_HEADER = "x-vinext-prerender-special
 
 /** Internal marker persisted only inside metadata-route APP_ROUTE cache values. */
 export const VINEXT_METADATA_ROUTE_CACHE_HEADER = "x-vinext-metadata-route-cache";
-
-/**
- * Hashed identities of the layouts a client navigation already holds, so a
- * render that's never stored can leave them out. Not part of the RSC cache key.
- */
-export const VINEXT_MOUNTED_LAYOUTS_HEADER = "X-Vinext-Mounted-Layouts";
 
 /**
  * Side-channel signal that an RSC response (HTTP 200) encodes a `redirect()`
@@ -241,9 +300,11 @@ export const ACTION_REDIRECT_STATUS_HEADER = "x-action-redirect-status";
 // ---------------------------------------------------------------------------
 
 export {
+  isMiddlewareSetCookieHeader,
   MIDDLEWARE_HEADER_PREFIX,
   MIDDLEWARE_SET_COOKIE_HEADER,
   MIDDLEWARE_SKIP_HEADER,
+  responseWithoutMiddlewareSetCookie,
 } from "../utils/protocol-headers.js";
 
 /** Signal from `NextResponse.next()` — value "1" means "continue to next handler". */
@@ -285,7 +346,6 @@ export const FLIGHT_HEADERS: readonly string[] = [
   "next-hmr-refresh",
   "next-router-segment-prefetch",
   "x-vinext-rsc-state-fingerprint",
-  "x-vinext-mounted-layouts",
 ];
 
 // ---------------------------------------------------------------------------
@@ -331,7 +391,12 @@ export const VINEXT_INTERNAL_HEADERS = [
   VINEXT_MW_CTX_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
   VINEXT_PRERENDER_SPECULATIVE_HEADER,
+  // Asks a page for its static shell entry; only the prerender's own internal
+  // request carries it (app-rsc-handler.ts re-attaches it there).
+  VINEXT_PRERENDER_SEGMENT_DATA_HEADER,
   VINEXT_PRERENDER_CACHE_LIFE_HEADER,
+  VINEXT_PRERENDER_LINK_HEADER,
+  VINEXT_PRERENDER_ROUTE_CACHE_CONTROL_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,

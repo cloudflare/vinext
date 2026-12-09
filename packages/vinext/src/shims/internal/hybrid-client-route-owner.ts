@@ -19,6 +19,7 @@ import { matchClientRewrite } from "../../client/client-rewrite-matcher.js";
 import type { ClientRewrite } from "../../client/client-rewrites.js";
 import { mergeRewriteQuery } from "../../utils/query.js";
 import { canonicalizeHrefPathname } from "../url-utils.js";
+import { addClientConfigDefaultLocale } from "../client-locale.js";
 import {
   matchDirectHybridClientRoutes,
   resolveSameOriginAppPathname,
@@ -28,11 +29,23 @@ import {
 
 export type { HybridClientOwner } from "./hybrid-client-route-owner-direct.js";
 
+const TRAILING_SLASH = process.env.__VINEXT_TRAILING_SLASH === "true";
+const SKIP_PROXY_URL_NORMALIZE = process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE === "true";
+
+/**
+ * `isNavigationHref` marks the URL being navigated to, as opposed to a
+ * rewrite destination. Like the server, rules match the navigation URL's
+ * default-locale-prefixed pathname, and only it keeps the locale root's
+ * trailing slash (`shouldRestoreLocaleRootTrailingSlash`). A destination is
+ * matched as-is: Next.js's resolve-routes.ts matches later rules against
+ * `parsedDestination.pathname` without inserting the default locale again.
+ */
 function resolveClientRewrite(
   href: string,
   basePath: string,
   rewrites: readonly ClientRewrite[],
   continueAfterMatch = false,
+  isNavigationHref = false,
 ): { kind: "document" } | { href: string; kind: "rewrite" } | null {
   const initialUrl = new URL(href, window.location.href);
   const basePathState = {
@@ -45,9 +58,17 @@ function resolveClientRewrite(
   let matched = false;
 
   for (const rewrite of rewrites) {
-    const pathname = resolveSameOriginAppPathname(currentHref, basePath);
-    if (pathname === null) return null;
+    const appPathname = resolveSameOriginAppPathname(currentHref, basePath);
+    if (appPathname === null) return null;
     const url = new URL(currentHref, window.location.href);
+    const pathname =
+      isNavigationHref && !matched
+        ? addClientConfigDefaultLocale(
+            appPathname,
+            url.hostname,
+            TRAILING_SLASH && !SKIP_PROXY_URL_NORMALIZE && url.pathname.endsWith("/"),
+          )
+        : appPathname;
     const headers = new Headers({ "user-agent": globalThis.navigator?.userAgent ?? "" });
     const context: RequestContext = {
       cookies: parseCookies(globalThis.document?.cookie ?? ""),
@@ -67,6 +88,19 @@ function resolveClientRewrite(
 }
 
 export function resolveHybridClientRewriteHref(href: string, basePath: string): string | null {
+  return resolveHybridClientRewrite(href, basePath)?.href ?? null;
+}
+
+/**
+ * Apply the config rewrites to `href` as the client does. `kind: "document"`
+ * means a matched rewrite is left to the server: its destination is external,
+ * or it has conditions only the server can evaluate. `href` is then the URL
+ * the earlier rewrites produced, or `null` when none applied.
+ */
+export function resolveHybridClientRewrite(
+  href: string,
+  basePath: string,
+): { href: string | null; kind: "document" } | { href: string; kind: "rewrite" } | null {
   href = canonicalizeHrefPathname(href);
   if (typeof window === "undefined") return null;
 
@@ -81,8 +115,9 @@ export function resolveHybridClientRewriteHref(href: string, basePath: string): 
     basePath,
     rewrites.beforeFiles,
     true,
+    true,
   );
-  if (beforeFilesRewrite?.kind === "document") return null;
+  if (beforeFilesRewrite?.kind === "document") return { href: null, kind: "document" };
   if (beforeFilesRewrite?.kind === "rewrite") {
     currentHref = beforeFilesRewrite.href;
     didRewrite = true;
@@ -98,8 +133,16 @@ export function resolveHybridClientRewriteHref(href: string, basePath: string): 
     (matches.pagesMatch === null || matches.pagesMatch.isDynamic)
   ) {
     for (const rewrite of rewrites.afterFiles) {
-      const afterFilesRewrite = resolveClientRewrite(currentHref, basePath, [rewrite]);
-      if (afterFilesRewrite?.kind === "document") return didRewrite ? currentHref : null;
+      const afterFilesRewrite = resolveClientRewrite(
+        currentHref,
+        basePath,
+        [rewrite],
+        false,
+        !didRewrite,
+      );
+      if (afterFilesRewrite?.kind === "document") {
+        return { href: didRewrite ? currentHref : null, kind: "document" };
+      }
       if (afterFilesRewrite?.kind !== "rewrite") continue;
       currentHref = afterFilesRewrite.href;
       didRewrite = true;
@@ -110,8 +153,16 @@ export function resolveHybridClientRewriteHref(href: string, basePath: string): 
 
   if (!matches.pagesApiRequest && matches.appMatch === null && matches.pagesMatch === null) {
     for (const rewrite of rewrites.fallback) {
-      const fallbackRewrite = resolveClientRewrite(currentHref, basePath, [rewrite]);
-      if (fallbackRewrite?.kind === "document") return didRewrite ? currentHref : null;
+      const fallbackRewrite = resolveClientRewrite(
+        currentHref,
+        basePath,
+        [rewrite],
+        false,
+        !didRewrite,
+      );
+      if (fallbackRewrite?.kind === "document") {
+        return { href: didRewrite ? currentHref : null, kind: "document" };
+      }
       if (fallbackRewrite?.kind !== "rewrite") continue;
       currentHref = fallbackRewrite.href;
       didRewrite = true;
@@ -120,7 +171,7 @@ export function resolveHybridClientRewriteHref(href: string, basePath: string): 
     }
   }
 
-  return didRewrite ? currentHref : null;
+  return didRewrite ? { href: currentHref, kind: "rewrite" } : null;
 }
 
 /**
@@ -144,11 +195,21 @@ export function resolveHybridClientRouteOwner(
   href = canonicalizeHrefPathname(href);
 
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
+  let didRewrite = false;
 
   if (rewrites) {
-    const beforeFilesRewrite = resolveClientRewrite(href, basePath, rewrites.beforeFiles, true);
+    const beforeFilesRewrite = resolveClientRewrite(
+      href,
+      basePath,
+      rewrites.beforeFiles,
+      true,
+      true,
+    );
     if (beforeFilesRewrite?.kind === "document") return "document";
-    if (beforeFilesRewrite?.kind === "rewrite") href = beforeFilesRewrite.href;
+    if (beforeFilesRewrite?.kind === "rewrite") {
+      href = beforeFilesRewrite.href;
+      didRewrite = true;
+    }
   }
 
   let matches = matchDirectHybridClientRoutes(href, basePath);
@@ -160,10 +221,11 @@ export function resolveHybridClientRouteOwner(
     (matches.pagesMatch === null || matches.pagesMatch.isDynamic)
   ) {
     for (const rewrite of rewrites.afterFiles) {
-      const afterFilesRewrite = resolveClientRewrite(href, basePath, [rewrite]);
+      const afterFilesRewrite = resolveClientRewrite(href, basePath, [rewrite], false, !didRewrite);
       if (afterFilesRewrite?.kind === "document") return "document";
       if (afterFilesRewrite?.kind !== "rewrite") continue;
       href = afterFilesRewrite.href;
+      didRewrite = true;
       matches = matchDirectHybridClientRoutes(href, basePath);
       if (matches.pagesApiRequest || matches.appMatch || matches.pagesMatch) break;
     }
@@ -176,10 +238,11 @@ export function resolveHybridClientRouteOwner(
     matches.pagesMatch === null
   ) {
     for (const rewrite of rewrites.fallback) {
-      const fallbackRewrite = resolveClientRewrite(href, basePath, [rewrite]);
+      const fallbackRewrite = resolveClientRewrite(href, basePath, [rewrite], false, !didRewrite);
       if (fallbackRewrite?.kind === "document") return "document";
       if (fallbackRewrite?.kind !== "rewrite") continue;
       href = fallbackRewrite.href;
+      didRewrite = true;
       matches = matchDirectHybridClientRoutes(href, basePath);
       if (matches.pagesApiRequest || matches.appMatch || matches.pagesMatch) break;
     }

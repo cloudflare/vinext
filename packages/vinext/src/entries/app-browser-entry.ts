@@ -9,7 +9,7 @@ import type { AppRoute } from "../routing/app-router.js";
 import { patternsStructurallyEquivalent, type RouteManifest } from "../routing/app-route-graph.js";
 import { toBrowserRouteManifestWire } from "../routing/browser-route-manifest.js";
 import { hashRoutePatternParts } from "../routing/hashed-route-patterns.js";
-import type { NextRewrite } from "../config/next-config.js";
+import type { NextI18nConfig, NextRewrite } from "../config/next-config.js";
 
 /**
  * Generate the virtual browser entry module.
@@ -26,18 +26,39 @@ export function generateBrowserEntry(
     beforeFiles: [],
     fallback: [],
   },
-  locales: readonly string[] = [],
+  i18n: Pick<NextI18nConfig, "defaultLocale" | "domains" | "locales"> | null | undefined = null,
   classifier?: AppRouteDynamicRenderClassifier,
+  instantConfigReader?: AppRouteInstantConfigReader,
+  hasPartialPrefetching?: (route: AppRoute) => boolean,
+  prefetchHintsReader?: AppRoutePrefetchHintsReader,
 ): string {
   const entryPath = resolveRuntimeEntryModule("app-browser-entry");
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
   const canonicalLocationPath = resolveClientRuntimeModule("canonical-location");
-  const prefetchRoutes = toLinkPrefetchRoutes(routes, classifier);
+  const prefetchRoutes = toLinkPrefetchRoutes(
+    routes,
+    classifier,
+    instantConfigReader,
+    hasPartialPrefetching,
+    prefetchHintsReader,
+  );
   // Route handlers only feed hybrid App/Pages ownership. An App-only client
   // learns a handler URL from its non-Flight response (a prefetch miss, then a
   // document navigation), like Next.js, so it gets none (issue #3624).
   const routeHandlers = pagesPrefetchRoutes.length > 0 ? toHashedRouteHandlerRoutes(routes) : [];
   const clientRewrites = toClientRewrites(rewrites);
+  // Hybrid route ownership matches config rewrites against the
+  // default-locale-prefixed pathname, as the server does.
+  const configDefaultLocale = i18n
+    ? {
+        defaultLocale: i18n.defaultLocale,
+        domains: i18n.domains?.map(({ domain, defaultLocale, http }) => ({
+          domain,
+          defaultLocale,
+          ...(http ? { http } : {}),
+        })),
+      }
+    : undefined;
 
   return `import ${JSON.stringify(reactInstanceBootstrapPath)};
 import ${JSON.stringify(canonicalLocationPath)};
@@ -50,7 +71,8 @@ window.__VINEXT_APP_ROUTE_HANDLERS__ = ${JSON.stringify(routeHandlers)};
 // the same — whichever entry runs first emits both globals).
 window.__VINEXT_PAGES_LINK_PREFETCH_ROUTES__ = ${JSON.stringify(pagesPrefetchRoutes)};
 window.__VINEXT_CLIENT_REWRITES__ = ${JSON.stringify(clientRewrites)};
-window.__VINEXT_LOCALES__ = ${JSON.stringify(locales)};
+window.__VINEXT_LOCALES__ = ${JSON.stringify(i18n?.locales ?? [])};
+window.__VINEXT_CONFIG_DEFAULT_LOCALE__ = ${JSON.stringify(configDefaultLocale)};
 import ${JSON.stringify(entryPath)};`;
 }
 
@@ -95,6 +117,26 @@ function splitPatternParts(pattern: string): string[] {
 type AppRouteIntercept = AppRoute["siblingIntercepts"][number];
 
 /** Reads, at build time, which App pages Next.js renders on every request. */
+/** Reads `unstable_instant` configs, as `AppRouteDynamicRenderClassifier` reads segment configs. */
+export type AppRouteInstantConfigReader = {
+  route(route: AppRoute): "runtime" | "static" | null;
+  intercept(
+    intercept: AppRouteIntercept,
+    layoutPaths: readonly string[],
+  ): "runtime" | "static" | null;
+};
+
+/**
+ * Reads the prefetch hints segment configs give the client
+ * (`AppPagePrefetchHints`), for routes and intercepting pages alike.
+ */
+export type AppRoutePrefetchHintsReader = {
+  route(route: AppRoute): AppRoutePrefetchHints;
+  intercept(intercept: AppRouteIntercept, layoutPaths: readonly string[]): AppRoutePrefetchHints;
+};
+
+type AppRoutePrefetchHints = { prefetchDisabled?: true; instantFalse?: true };
+
 export type AppRouteDynamicRenderClassifier = {
   route(route: AppRoute): boolean;
   /**
@@ -139,6 +181,38 @@ function hasLoadingBoundary(route: AppRoute, hasSiblingInterceptLoading: boolean
   );
 }
 
+/**
+ * The client router filter's dynamic prefixes for interception routes, which
+ * vinext keeps as metadata rather than as App routes. Next.js converts a
+ * dynamic interception path (`/feed/(.)photo/[id]`) to the route it
+ * intercepts and stores that route's static prefix (`/feed/photo`). An
+ * interception path is dynamic when its intercepting route or its target is.
+ * A static one stays in Next's static filter with its `(.)` marker, which no
+ * URL matches, so it is left out.
+ *
+ * Ported from Next.js: `packages/next/src/lib/create-client-router-filter.ts`.
+ */
+export function toClientRouterFilterInterceptPrefixes(routes: readonly AppRoute[]): string[] {
+  const prefixes = new Set<string>();
+  const isDynamic = (parts: readonly string[]) => parts.some((part) => part.startsWith(":"));
+  for (const route of routes) {
+    const intercepts = [
+      ...route.siblingIntercepts,
+      ...route.parallelSlots.flatMap((slot) => slot.interceptingRoutes),
+    ];
+    for (const intercept of intercepts) {
+      const targetParts = splitPatternParts(intercept.targetPattern);
+      if (!isDynamic(targetParts) && !isDynamic(splitPatternParts(intercept.sourceMatchPattern))) {
+        continue;
+      }
+      const dynamicIndex = targetParts.findIndex((part) => part.startsWith(":"));
+      const prefix = targetParts.slice(0, dynamicIndex === -1 ? undefined : dynamicIndex);
+      if (prefix.length > 0) prefixes.add("/" + prefix.join("/"));
+    }
+  }
+  return [...prefixes];
+}
+
 /** Project an `AppRoute` down to the public `VinextLinkPrefetchRoute` shape. */
 export function toLinkPrefetchRoute(
   route: AppRoute,
@@ -162,11 +236,15 @@ export function toLinkPrefetchRoute(
 /**
  * Project App routes together so sibling-intercept loading is applied to its
  * target route. `classifier` reads each route's segment config, and each
- * intercepting page's, which applies to its target route.
+ * intercepting page's, which applies to its target route. `instantConfigReader`
+ * reads their `unstable_instant` configs the same way.
  */
 export function toLinkPrefetchRoutes(
   routes: readonly AppRoute[],
   classifier?: AppRouteDynamicRenderClassifier,
+  instantConfigReader?: AppRouteInstantConfigReader,
+  hasPartialPrefetching?: (route: AppRoute) => boolean,
+  prefetchHintsReader?: AppRoutePrefetchHintsReader,
 ): VinextLinkPrefetchRoute[] {
   const siblingInterceptLoadingTargets: string[][] = [];
   for (const route of routes) {
@@ -176,7 +254,10 @@ export function toLinkPrefetchRoutes(
       }
     }
   }
-  const intercepts = classifier ? collectClassifiedIntercepts(routes, classifier) : [];
+  const intercepts =
+    classifier || instantConfigReader || prefetchHintsReader
+      ? collectClassifiedIntercepts(routes, classifier, instantConfigReader, prefetchHintsReader)
+      : [];
 
   return routes.filter(isLinkPrefetchRoute).map((route) => {
     const prefetchRoute = toLinkPrefetchRoute(
@@ -186,14 +267,21 @@ export function toLinkPrefetchRoutes(
       ),
       classifier?.route(route) ?? false,
     );
+    const instant = instantConfigReader?.route(route) ?? null;
+    const instantRoute = instant !== null ? { ...prefetchRoute, instant } : prefetchRoute;
+    const partialRoute =
+      hasPartialPrefetching?.(route) === true
+        ? { ...instantRoute, partialPrefetching: true as const }
+        : instantRoute;
+    const classifiedRoute = { ...partialRoute, ...prefetchHintsReader?.route(route) };
     const routeIntercepts = intercepts
       .filter(({ targetPatternParts }) =>
         interceptTargetMayMatchRoute(targetPatternParts, route.patternParts),
       )
       .map(({ intercept }) => intercept);
     return routeIntercepts.length > 0
-      ? { ...prefetchRoute, intercepts: routeIntercepts }
-      : prefetchRoute;
+      ? { ...classifiedRoute, intercepts: routeIntercepts }
+      : classifiedRoute;
   });
 }
 
@@ -231,7 +319,9 @@ function interceptTargetMayMatchRoute(
  */
 function collectClassifiedIntercepts(
   routes: readonly AppRoute[],
-  classifier: AppRouteDynamicRenderClassifier,
+  classifier: AppRouteDynamicRenderClassifier | undefined,
+  instantConfigReader: AppRouteInstantConfigReader | undefined,
+  prefetchHintsReader: AppRoutePrefetchHintsReader | undefined,
 ): { intercept: VinextLinkPrefetchIntercept; targetPatternParts: string[] }[] {
   const sources = new Map<
     string,
@@ -278,18 +368,20 @@ function collectClassifiedIntercepts(
     for (const intercept of route.siblingIntercepts) add(intercept, route.layouts, route);
   }
   return [...sources.values()].map(({ intercept, layoutPaths, route, slotDefaultPaths }) => {
+    const allLayoutPaths = [...layoutPaths, ...intercept.layoutPaths];
     const rendersDynamically =
-      classifier.intercept(
-        intercept,
-        [...layoutPaths, ...intercept.layoutPaths],
-        slotDefaultPaths,
-      ) || classifier.route(route);
+      classifier !== undefined &&
+      (classifier.intercept(intercept, allLayoutPaths, slotDefaultPaths) ||
+        classifier.route(route));
+    const instant = instantConfigReader?.intercept(intercept, allLayoutPaths) ?? null;
     const targetPatternParts = splitPatternParts(intercept.targetPattern);
     return {
       intercept: {
         sourcePatternParts: splitPatternParts(intercept.sourceMatchPattern),
         targetPatternParts,
         ...(rendersDynamically ? { rendersDynamically: true } : {}),
+        ...(instant !== null ? { instant } : {}),
+        ...prefetchHintsReader?.intercept(intercept, allLayoutPaths),
       },
       targetPatternParts,
     };

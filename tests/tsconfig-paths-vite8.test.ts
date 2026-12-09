@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -333,9 +334,261 @@ describe("Vite tsconfig paths support", () => {
 
     expect(aliasEntriesToRecord(resolvedConfig?.resolve?.alias)["@"]).toBe("/custom");
     expect(resolvedConfig?.resolve?.tsconfigPaths).toBe(true);
-    expect(resolvedConfig?.tsconfig).toBe(
-      toSlash(path.join(fs.realpathSync(root), "tsconfig.app.json")),
+    // The config leaves useDefineForClassFields unset, so Vite gets the
+    // wrapper that extends it with Next.js's class-field default.
+    const wrapper = toSlash(path.join(fs.realpathSync(root), ".vinext", "tsconfig.json"));
+    expect(resolvedConfig?.tsconfig).toBe(wrapper);
+    expect(JSON.parse(fs.readFileSync(wrapper, "utf8"))).toEqual({
+      extends: "../tsconfig.app.json",
+      compilerOptions: { useDefineForClassFields: false },
+    });
+  });
+
+  // Next.js compiles every file with the project config (Turbopack's
+  // TsConfigHandling::Fixed), so even the default tsconfig.json is passed and
+  // Vite does not pick the nearest tsconfig per file.
+  it("passes the default tsconfig.json as Vite's tsconfig", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { useDefineForClassFields: true } }),
     );
+
+    const plugins = vinext({ appDir: root });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ tsconfig?: string }>;
+    };
+    const resolvedConfig = await configPlugin.config?.(
+      { root },
+      { command: "serve", mode: "development" },
+    );
+
+    // An explicit useDefineForClassFields needs no wrapper.
+    expect(resolvedConfig?.tsconfig).toBe(
+      toSlash(path.join(fs.realpathSync(root), "tsconfig.json")),
+    );
+    expect(fs.existsSync(path.join(root, ".vinext", "tsconfig.json"))).toBe(false);
+  });
+
+  it("sets the class-field default through a wrapper when the extends chain leaves it unset", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.writeFileSync(
+      path.join(root, "tsconfig.base.json"),
+      JSON.stringify({ compilerOptions: { target: "ES2022" } }),
+    );
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ extends: "./tsconfig.base.json", compilerOptions: {} }),
+    );
+
+    const configFor = async () => {
+      const configPlugin = (await findNamedPlugin(vinext({ appDir: root }), "vinext:config")) as {
+        config?: (
+          config: { root: string },
+          env: { command: "serve"; mode: string },
+        ) => Promise<{ tsconfig?: string }>;
+      };
+      return configPlugin.config?.({ root }, { command: "serve", mode: "development" });
+    };
+
+    const wrapper = toSlash(path.join(fs.realpathSync(root), ".vinext", "tsconfig.json"));
+    expect((await configFor())?.tsconfig).toBe(wrapper);
+    expect(JSON.parse(fs.readFileSync(wrapper, "utf8"))).toEqual({
+      extends: "../tsconfig.json",
+      compilerOptions: { useDefineForClassFields: false },
+    });
+
+    // A value set anywhere in the chain is honoured as is.
+    fs.writeFileSync(
+      path.join(root, "tsconfig.base.json"),
+      JSON.stringify({ compilerOptions: { target: "ES2022", useDefineForClassFields: true } }),
+    );
+    expect((await configFor())?.tsconfig).toBe(
+      toSlash(path.join(fs.realpathSync(root), "tsconfig.json")),
+    );
+  });
+
+  it("keeps ${configDir} fields at the project config through the class-field wrapper", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.mkdirSync(path.join(root, "config"));
+    // A shared base whose `${configDir}` means the project config's directory,
+    // which the wrapper in .vinext/ would otherwise become.
+    fs.writeFileSync(
+      path.join(root, "config", "tsconfig.base.json"),
+      JSON.stringify({
+        include: ["${configDir}/**/*.ts", "extra/**/*.ts"],
+        compilerOptions: {
+          target: "ES2022",
+          baseUrl: "${configDir}",
+          paths: { "@/*": ["${configDir}/src/*"], "~lib/*": ["lib/*"] },
+          rootDirs: ["${configDir}/src"],
+          outDir: "${configDir}/dist",
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ extends: "./config/tsconfig.base.json" }),
+    );
+
+    const configPlugin = (await findNamedPlugin(vinext({ appDir: root }), "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ tsconfig?: string; resolve?: Record<string, unknown> }>;
+    };
+    const resolvedConfig = await configPlugin.config?.(
+      { root },
+      { command: "serve", mode: "development" },
+    );
+
+    const realRoot = toSlash(fs.realpathSync(root));
+    const wrapper = `${realRoot}/.vinext/tsconfig.json`;
+    expect(resolvedConfig?.tsconfig).toBe(wrapper);
+    // Template entries expand to the project config's directory; the other
+    // entries of a rewritten field stay anchored where TypeScript anchors them
+    // (`include` at the declaring config, `paths` at the effective baseUrl).
+    expect(JSON.parse(fs.readFileSync(wrapper, "utf8"))).toEqual({
+      extends: "../tsconfig.json",
+      include: [`${realRoot}/**/*.ts`, `${realRoot}/config/extra/**/*.ts`],
+      compilerOptions: {
+        baseUrl: realRoot,
+        paths: { "@/*": [`${realRoot}/src/*`], "~lib/*": [`${realRoot}/lib/*`] },
+        rootDirs: [`${realRoot}/src`],
+        outDir: `${realRoot}/dist`,
+        useDefineForClassFields: false,
+      },
+    });
+
+    // The materialized alias expands the template too, rather than reading
+    // it as a directory name under baseUrl. Aliases into the project are
+    // root-relative (toViteAliasReplacement), so `<root>/src` is `/src`.
+    const alias = aliasEntriesToRecord(resolvedConfig?.resolve?.alias);
+    expect(alias["@"]).toBe("/src");
+  });
+
+  it("keeps the class-field wrapper in sync with every edit of the chain in dev", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.mkdirSync(path.join(root, "config"));
+    const basePath = path.join(root, "config", "tsconfig.base.json");
+    const writeBase = (compilerOptions: Record<string, unknown>, include = ["app"]) =>
+      fs.writeFileSync(
+        basePath,
+        JSON.stringify({
+          include: include.map((entry) => `\${configDir}/${entry}/**/*.ts`),
+          compilerOptions: {
+            target: "ES2022",
+            baseUrl: "${configDir}",
+            paths: { "@/*": ["${configDir}/src/*"] },
+            ...compilerOptions,
+          },
+        }),
+      );
+    writeBase({});
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ extends: "./config/tsconfig.base.json" }),
+    );
+
+    const plugins = vinext({ appDir: root });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ tsconfig?: string }>;
+    };
+    await configPlugin.config?.({ root }, { command: "serve", mode: "development" });
+    const watchPlugin = await findNamedPlugin(plugins, "vinext:next-tsconfig-watch");
+    const watcher = Object.assign(new EventEmitter(), { add: vi.fn() });
+    const restart = vi.fn(async () => {});
+    (watchPlugin?.configureServer as ((server: object) => void) | undefined)?.({
+      watcher,
+      restart,
+      config: { server: {}, logger: { info: vi.fn() } },
+    });
+
+    const realRoot = toSlash(fs.realpathSync(root));
+    const wrapper = () => JSON.parse(fs.readFileSync(`${realRoot}/.vinext/tsconfig.json`, "utf8"));
+    const edit = (compilerOptions: Record<string, unknown>, include?: string[]) => {
+      writeBase(compilerOptions, include);
+      watcher.emit("change", `${realRoot}/config/tsconfig.base.json`);
+    };
+
+    // `include` and `outDir` decide neither resolution nor class fields: the
+    // wrapper is rewritten in place, without a restart.
+    edit({}, ["lib"]);
+    expect(wrapper().include).toEqual([`${realRoot}/lib/**/*.ts`]);
+    edit({ outDir: "${configDir}/dist" }, ["lib"]);
+    expect(wrapper().compilerOptions.outDir).toBe(`${realRoot}/dist`);
+    expect(restart).not.toHaveBeenCalled();
+
+    // `rootDirs` is read by resolution: rewritten, and the server restarts.
+    edit({ outDir: "${configDir}/dist", rootDirs: ["${configDir}/src"] }, ["lib"]);
+    expect(wrapper().compilerOptions.rootDirs).toEqual([`${realRoot}/src`]);
+    expect(restart).toHaveBeenCalledTimes(1);
+
+    // An explicit class-field option drops the wrapper for the project file.
+    edit({ useDefineForClassFields: true }, ["lib"]);
+    expect(restart).toHaveBeenCalledTimes(2);
+  });
+
+  it("restarts dev for a transform compiler option edited in a parent not named tsconfig.json", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.mkdirSync(path.join(root, "config"));
+    const basePath = path.join(root, "config", "base.json");
+    const writeBase = (compilerOptions: Record<string, unknown>) =>
+      fs.writeFileSync(basePath, JSON.stringify({ compilerOptions }));
+    writeBase({ target: "ES2017" });
+    fs.writeFileSync(
+      path.join(root, "tsconfig.json"),
+      JSON.stringify({ extends: "./config/base.json", compilerOptions: {} }),
+    );
+
+    const plugins = vinext({ appDir: root });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<unknown>;
+    };
+    await configPlugin.config?.({ root }, { command: "serve", mode: "development" });
+    const watchPlugin = await findNamedPlugin(plugins, "vinext:next-tsconfig-watch");
+    const watcher = Object.assign(new EventEmitter(), { add: vi.fn() });
+    const restart = vi.fn(async () => {});
+    (watchPlugin?.configureServer as ((server: object) => void) | undefined)?.({
+      watcher,
+      restart,
+      config: { server: {}, logger: { info: vi.fn() } },
+    });
+    const baseFile = `${toSlash(fs.realpathSync(root))}/config/base.json`;
+    let options: Record<string, unknown> = { target: "ES2017" };
+    const edit = (change: Record<string, unknown>) => {
+      options = { ...options, ...change };
+      writeBase(options);
+      watcher.emit("change", baseFile);
+      return restart.mock.calls.length;
+    };
+
+    // An option the transform does not read changes nothing.
+    expect(edit({ noUnusedLocals: true })).toBe(0);
+    // Each option Rolldown's transform reads restarts once.
+    expect(edit({ target: "ES2022" })).toBe(1);
+    expect(edit({ jsx: "react-jsx" })).toBe(2);
+    expect(edit({ jsxImportSource: "preact" })).toBe(3);
+    expect(edit({ experimentalDecorators: true })).toBe(4);
+    expect(edit({ emitDecoratorMetadata: true })).toBe(5);
+    expect(edit({ verbatimModuleSyntax: true })).toBe(6);
+    expect(edit({ strict: true })).toBe(7);
+    // The same content again is not a change.
+    expect(edit({})).toBe(7);
   });
 
   it("leaves a user-set Vite tsconfig in place of a custom tsconfig path", async () => {

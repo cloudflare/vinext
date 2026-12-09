@@ -1,4 +1,5 @@
 import { resolveRuntimeEntryModule } from "./runtime-entry-module.js";
+import { SSR_REACT_DOM_SERVER_EXPORT } from "../plugins/rsc-react-dom-server.js";
 
 /**
  * Generate the virtual SSR entry module.
@@ -13,21 +14,45 @@ import { resolveRuntimeEntryModule } from "./runtime-entry-module.js";
  *
  * `nitroPublicFilesEntry` wraps the default export for Nitro, so a public file
  * the router resolves is served by Nitro's static handler.
+ *
+ * `nitroPrerenderSeedEntry` wraps it so the memory cache holds the build's
+ * prerendered routes before Nitro's first request, as `vinext start` seeds it
+ * at startup (server/nitro-prerender-seed.ts).
  */
 export function generateSsrEntry(
   hasPagesDir = false,
   nitroPublicFilesEntry: string | null = null,
+  nitroPrerenderSeedEntry: string | null = null,
 ): string {
   const entryPath = resolveRuntimeEntryModule("app-ssr-entry");
+  // The default export Nitro dispatches requests to, wrapped from the inside out.
+  let defaultExport = "ssrEntry";
+  if (nitroPublicFilesEntry) {
+    // The image endpoint reads the RSC entry's image and asset config.
+    defaultExport = `withNitroPublicFiles(${defaultExport}, () => import.meta.viteRsc.loadModule("rsc", "index"))`;
+  }
+  if (nitroPrerenderSeedEntry) {
+    // The RSC entry seeds with its own cache keys, as prod-server.ts calls it.
+    defaultExport = `withNitroPrerenderSeed(${defaultExport}, async (serverDir) => (await import.meta.viteRsc.loadModule("rsc", "index")).seedMemoryCacheFromPrerender(serverDir))`;
+  }
 
   return `
 export * from ${JSON.stringify(entryPath)};
+// The Fizz build route handlers and server components reach through
+// \`react-dom/server*\` (plugins/rsc-react-dom-server.ts): it renders here,
+// with the client React the SSR environment loads. The condition-resolved
+// entry is the server's own Fizz build, the one its HTML renders with: Node's
+// on Node, the edge build on workerd. Next.js's alias picks the same by
+// runtime (build/webpack/alias/react-dom-server.js). Imported on first use, so
+// an app that never renders with it doesn't load it.
+export const ${SSR_REACT_DOM_SERVER_EXPORT} = () => import("react-dom/server");
 ${
-  nitroPublicFilesEntry
+  defaultExport !== "ssrEntry"
     ? `
 import ssrEntry from ${JSON.stringify(entryPath)};
-import { withNitroPublicFiles } from ${JSON.stringify(nitroPublicFilesEntry)};
-export default withNitroPublicFiles(ssrEntry);
+${nitroPublicFilesEntry ? `import { withNitroPublicFiles } from ${JSON.stringify(nitroPublicFilesEntry)};` : ""}
+${nitroPrerenderSeedEntry ? `import { withNitroPrerenderSeed } from ${JSON.stringify(nitroPrerenderSeedEntry)};` : ""}
+export default ${defaultExport};
 `
     : `export { default } from ${JSON.stringify(entryPath)};`
 }
@@ -36,6 +61,7 @@ ${
     ? `
 export {
   __ensureInstrumentation,
+  __pagesBuildInfo,
   getRuntimePageDataKind,
   handleApiRoute,
   matchApiRoute,

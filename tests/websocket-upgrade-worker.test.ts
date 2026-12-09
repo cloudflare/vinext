@@ -168,6 +168,19 @@ describe.each(BUILDS)("WebSocket upgrades on the Workers runtime in $name", (bui
         throw new Error("The dev server did not bind to a TCP port");
       }
       baseUrl = `http://127.0.0.1:${address.port}`;
+      // The first dev request compiles the Worker's whole module graph inside
+      // workerd: 23 s for the hybrid app on an idle machine, with no optimizer
+      // re-run (vite:deps reports the discovered deps as "unchanged"). Under
+      // the parallel suite that alone outlasted the 30 s per-case bound, so
+      // compile here, in the hook, with a plain GET to the same handler (it
+      // answers 426 without an upgrade). The cases then time the upgrade.
+      const warmUp = await fetch(
+        new URL(
+          build.appRouter ? "/api/websocket-upgrade" : "/api/websocket-upgrade-pages",
+          baseUrl,
+        ),
+      );
+      expect(warmUp.status, await warmUp.text()).toBe(426);
       return;
     }
     const builder = await createBuilder({

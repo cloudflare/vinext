@@ -9,7 +9,7 @@
  * Ported from Next.js: test/e2e/app-dir/error-boundary/error-boundary.test.ts
  * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/error-boundary/error-boundary.test.ts
  */
-import { describe, it, expect, beforeAll, vi } from "vite-plus/test";
+import { afterEach, describe, it, expect, beforeAll, vi } from "vite-plus/test";
 
 // Mock next/navigation since it's a virtual module provided by the vinext plugin.
 // We only need usePathname for the NotFoundBoundary wrapper, not for the static
@@ -367,6 +367,7 @@ describe("RedirectBoundary digest classification", () => {
     getDerivedStateFromError(error: unknown): {
       redirect: string | null;
       redirectType: "push" | "replace" | null;
+      handledRedirect: boolean;
     };
   } | null = null;
 
@@ -384,6 +385,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/?auth=required",
       redirectType: "replace",
+      handledRedirect: false,
     });
   });
 
@@ -396,6 +398,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/login",
       redirectType: "push",
+      handledRedirect: false,
     });
   });
 
@@ -408,6 +411,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "javascript:window.location.assign('/boom');",
       redirectType: "replace",
+      handledRedirect: false,
     });
   });
 
@@ -420,6 +424,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/docs%2Fguide%3Bpart",
       redirectType: "replace",
+      handledRedirect: false,
     });
   });
 
@@ -432,6 +437,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "",
       redirectType: "replace",
+      handledRedirect: false,
     });
   });
 
@@ -460,7 +466,9 @@ describe("RedirectBoundary digest classification", () => {
     expect(() => RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toThrow(e);
   });
 
-  it("returns null state for handled redirect errors (Next.js parity placeholder)", () => {
+  // A Server Action's redirect, which the router already navigated to: the
+  // boundary only clears it, by remounting its segment once it is shown.
+  it("marks handled redirect errors without navigating again", () => {
     const e = Object.assign(new Error("NEXT_REDIRECT"), {
       digest: "NEXT_REDIRECT;;%2Flogin",
       handled: true,
@@ -470,6 +478,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: null,
       redirectType: null,
+      handledRedirect: true,
     });
   });
 });
@@ -514,10 +523,14 @@ describe("RedirectBoundary reset", () => {
   type RedirectState = {
     redirect: string | null;
     redirectType: "push" | "replace" | null;
+    handledRedirect: boolean;
     previousResetKey: string | null;
   };
   let getDerivedStateFromProps:
-    | ((props: { resetKey?: string | null }, state: RedirectState) => RedirectState | null)
+    | ((
+        props: { isActive?: boolean; resetKey?: string | null },
+        state: RedirectState,
+      ) => Partial<RedirectState> | null)
     | null = null;
 
   beforeAll(async () => {
@@ -532,6 +545,7 @@ describe("RedirectBoundary reset", () => {
     const state: RedirectState = {
       redirect: "javascript:alert(1)",
       redirectType: "replace",
+      handledRedirect: false,
       previousResetKey: "/redirecting",
     };
 
@@ -539,7 +553,30 @@ describe("RedirectBoundary reset", () => {
     expect(getDerivedStateFromProps?.({ resetKey: "/trigger" }, state)).toEqual({
       redirect: null,
       redirectType: null,
+      handledRedirect: false,
       previousResetKey: "/trigger",
+    });
+  });
+
+  // Regression: cloudflare/vinext#5044, ported from Next.js #100933
+  // (packages/next/src/client/components/redirect-boundary.tsx). A handled
+  // action redirect caught in a hidden segment waits for the segment to be
+  // shown before it remounts, so the remount renders current data.
+  it("keeps a handled redirect while its segment is hidden and clears it once shown", () => {
+    const state: RedirectState = {
+      redirect: null,
+      redirectType: null,
+      handledRedirect: true,
+      previousResetKey: "/edit",
+    };
+
+    expect(getDerivedStateFromProps?.({ isActive: false, resetKey: "/edit" }, state)).toBeNull();
+    expect(getDerivedStateFromProps?.({ isActive: true, resetKey: "/edit" }, state)).toEqual({
+      handledRedirect: false,
+    });
+    // Outside any retained entry the segment is shown.
+    expect(getDerivedStateFromProps?.({ resetKey: "/edit" }, state)).toEqual({
+      handledRedirect: false,
     });
   });
 });
@@ -984,5 +1021,131 @@ describe("the page entry the document renders", () => {
       ),
     );
     expect(pageEntry).toEqual({ id: "page", elements });
+  });
+});
+
+describe("shown segment fallback tracking", () => {
+  let isSegmentFallbackShown: () => boolean;
+
+  beforeAll(async () => {
+    ({ isSegmentFallbackShown } =
+      await import("../packages/vinext/src/shims/internal/shown-segment-fallbacks.js"));
+  });
+
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, Symbol.for("vinext.shownSegmentFallbacks"));
+  });
+
+  it("reports each segment boundary while it renders its fallback", async () => {
+    const {
+      ErrorBoundaryInner,
+      ForbiddenBoundaryInner,
+      NotFoundBoundaryInner,
+      UnauthorizedBoundaryInner,
+    } = await import("../packages/vinext/src/shims/error-boundary.js");
+    const props = { children: null, pathname: "/s/one" };
+    const boundaries = [
+      {
+        instance: new ErrorBoundaryInner({ ...props, fallback: () => null }),
+        shown: { error: { thrownValue: new Error("boom") } },
+        hidden: { error: null },
+      },
+      {
+        instance: new NotFoundBoundaryInner({ ...props, fallback: null }),
+        shown: { notFound: true },
+        hidden: { notFound: false },
+      },
+      {
+        instance: new ForbiddenBoundaryInner({ ...props, fallback: null }),
+        shown: { forbidden: true },
+        hidden: { forbidden: false },
+      },
+      {
+        instance: new UnauthorizedBoundaryInner({ ...props, fallback: null }),
+        shown: { unauthorized: true },
+        hidden: { unauthorized: false },
+      },
+    ];
+    for (const { instance, shown, hidden } of boundaries) {
+      const boundary = instance as unknown as {
+        state: object;
+        componentDidMount(): void;
+        componentDidUpdate(): void;
+        componentWillUnmount(): void;
+      };
+      boundary.componentDidMount();
+      expect(isSegmentFallbackShown()).toBe(false);
+      boundary.state = { ...boundary.state, ...shown };
+      boundary.componentDidUpdate();
+      expect(isSegmentFallbackShown()).toBe(true);
+      boundary.state = { ...boundary.state, ...hidden };
+      boundary.componentDidUpdate();
+      expect(isSegmentFallbackShown()).toBe(false);
+      boundary.state = { ...boundary.state, ...shown };
+      boundary.componentDidUpdate();
+      boundary.componentWillUnmount();
+      expect(isSegmentFallbackShown()).toBe(false);
+      // A boundary can also mount with its fallback already shown.
+      boundary.componentDidMount();
+      expect(isSegmentFallbackShown()).toBe(true);
+      boundary.componentWillUnmount();
+      expect(isSegmentFallbackShown()).toBe(false);
+    }
+
+    // Any one boundary still showing its fallback keeps the flag set.
+    const [first, second] = boundaries.map(
+      ({ instance }) => instance as unknown as { componentWillUnmount(): void },
+    );
+    for (const { instance, shown } of boundaries.slice(0, 2)) {
+      const boundary = instance as unknown as { state: object; componentDidMount(): void };
+      boundary.state = { ...boundary.state, ...shown };
+      boundary.componentDidMount();
+    }
+    first.componentWillUnmount();
+    expect(isSegmentFallbackShown()).toBe(true);
+    second.componentWillUnmount();
+    expect(isSegmentFallbackShown()).toBe(false);
+  });
+
+  it("reports a catchError boundary while it renders its fallback", async () => {
+    const React = (await import("react")).default;
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { catchError } = await import("../packages/vinext/src/shims/error.js");
+    const Boundary = catchError(() => null) as unknown as (props: object) => React.ReactElement;
+    // The class component is internal, so read it off the element the wrapper
+    // renders.
+    let CatchErrorClass: unknown = null;
+    function Capture(): null {
+      CatchErrorClass = Boundary({}).type;
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(Capture));
+    const boundary = new (CatchErrorClass as new (props: object) => {
+      state: { error: { thrownValue: unknown } | null; previousPathname: string | null };
+      componentDidMount(): void;
+      componentDidUpdate(): void;
+      componentWillUnmount(): void;
+    })({
+      children: null,
+      fallback: () => null,
+      isPagesRouter: false,
+      pathname: "/s/one",
+      props: {},
+    });
+    boundary.componentDidMount();
+    expect(isSegmentFallbackShown()).toBe(false);
+
+    boundary.state = { ...boundary.state, error: { thrownValue: new Error("boom") } };
+    boundary.componentDidUpdate();
+    expect(isSegmentFallbackShown()).toBe(true);
+    boundary.state = { ...boundary.state, error: null };
+    boundary.componentDidUpdate();
+    expect(isSegmentFallbackShown()).toBe(false);
+    // A child that throws on its first render mounts the fallback directly.
+    boundary.state = { ...boundary.state, error: { thrownValue: new Error("boom") } };
+    boundary.componentDidMount();
+    expect(isSegmentFallbackShown()).toBe(true);
+    boundary.componentWillUnmount();
+    expect(isSegmentFallbackShown()).toBe(false);
   });
 });

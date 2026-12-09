@@ -245,6 +245,30 @@ test.describe("Dev error overlay", () => {
     );
   });
 
+  // React 19 reports an attribute-only hydration mismatch to console.error
+  // alone; Next.js shows it as a collapsed "Console Error" (issue #2705).
+  // Ref: test/development/acceptance-app/hydration-error.test.ts
+  // ("should show correct hydration error when extra attributes set on server").
+  test("surfaces an attribute-only hydration mismatch as a collapsed console error", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/dev-overlay-attribute-mismatch`);
+    await waitForAppRouterHydration(page);
+    // React doesn't patch the attribute.
+    await expect(page.getByTestId("attribute-mismatch")).toHaveAttribute("aria-label", "auto");
+
+    const dialog = page.getByTestId("vinext-dev-error-overlay");
+    const indicator = page.getByTestId("vinext-dev-error-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(dialog).toBeHidden();
+    await indicator.click();
+    await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Console Error");
+    const message = page.getByTestId("vinext-dev-error-message");
+    await expect(message).toContainText("didn't match the client properties");
+    await expect(message).toContainText('aria-label="light"');
+    await expect(message).toContainText('aria-label="auto"');
+  });
+
   // Next.js only reports window "error" events that carry an `error` value:
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/next-devtools/userspace/app/errors/use-error-handler.ts
   test("ignores window error events without an error value (ResizeObserver loop)", async ({
@@ -534,6 +558,63 @@ test.describe("Dev error overlay", () => {
     test.beforeEach(restoreHmrToggleFiles);
     test.afterEach(restoreHmrToggleFiles);
 
+    test("applies the latest server-component HMR update received before bootstrap", async ({
+      page,
+    }) => {
+      // Adapted from Next.js's early HMR regression:
+      // https://github.com/vercel/next.js/blob/canary/test/development/app-dir/hmr-refresh-before-hydration/hmr-refresh-before-hydration.test.ts
+      const target = "/dev-overlay-hmr-toggle";
+      const overlayModule = /\/dev-error-overlay\.[jt]s(?:\?|$)/;
+      let releaseOverlay!: () => void;
+      const overlayReleased = new Promise<void>((resolve) => {
+        releaseOverlay = resolve;
+      });
+      let updates = 0;
+      let refreshRequests = 0;
+      let documentRequests = 0;
+
+      page.on("websocket", (socket) => {
+        socket.on("framereceived", ({ payload }) => {
+          if (payload.toString().includes('"event":"rsc:update"')) updates++;
+        });
+      });
+      page.on("request", (request) => {
+        if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+          documentRequests++;
+        }
+        if (isAppRouterRscRequestForPath(request, target)) refreshRequests++;
+      });
+      await page.route(overlayModule, async (route) => {
+        await overlayReleased;
+        await route.continue();
+      });
+
+      try {
+        const overlayRequested = page.waitForRequest(overlayModule);
+        await page.goto(`${BASE}${target}`, { waitUntil: "commit" });
+        await overlayRequested;
+        await expect(page.getByTestId("server-hmr-toggle")).toHaveText("server hmr clean");
+
+        for (const value of ["first early update", "latest early update"]) {
+          const previous = updates;
+          await writeFile(
+            SERVER_HMR_TOGGLE_FILE,
+            SERVER_HMR_TOGGLE_CLEAN.replace("server hmr clean", value),
+          );
+          await expect.poll(() => updates).toBeGreaterThan(previous);
+        }
+
+        expect(refreshRequests).toBe(0);
+        releaseOverlay();
+
+        await expect(page.getByTestId("server-hmr-toggle")).toHaveText("latest early update");
+        expect(refreshRequests).toBe(1);
+        expect(documentRequests).toBe(1);
+      } finally {
+        releaseOverlay();
+      }
+    });
+
     test("server component HMR updates the overlay when a throw is toggled", async ({ page }) => {
       // Mirrors Next.js redbox recovery coverage:
       // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/error-on-next-codemod-comment/error-on-next-codemod-comment.test.ts
@@ -565,6 +646,11 @@ test.describe("Dev error overlay", () => {
     // FIXME(#1811): flaky — after writing the clean file back, the build-error
     // overlay intermittently stays visible past the 10s timeout in CI.
     // https://github.com/cloudflare/vinext/issues/1811
+    // Locally it passed 34 of 35 runs; the misses were a route file another
+    // process added mid-run (full reload and route errors) and, under full CPU
+    // load, the clean RSC response itself taking over 10s because the RSC
+    // runner's full reload re-imports the whole app graph. The CI symptom was
+    // not reproduced, so the 150ms settle is not yet shown to be the cause.
     test.fixme("server component HMR surfaces Vite build errors after a clean load", async ({
       page,
     }) => {

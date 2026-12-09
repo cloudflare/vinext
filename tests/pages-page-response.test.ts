@@ -7,14 +7,18 @@ import {
 } from "../packages/vinext/src/shims/cdn-cache.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import React from "react";
+import { renderToReadableStream as reactRenderToReadableStream } from "react-dom/server.edge";
 import { describe, expect, it, vi } from "vite-plus/test";
+import dynamic, { flushPreloads } from "../packages/vinext/src/shims/dynamic.js";
 import {
   renderPagesPageResponse,
   isPagesStreamingBot,
-  generatePagesETag,
 } from "../packages/vinext/src/server/pages-page-response.js";
+import { generateETag } from "../packages/vinext/src/server/http-conditional.js";
 import { resolvePagesPageData } from "../packages/vinext/src/server/pages-page-data.js";
 import { renderTracedPagesPageResponse } from "../packages/vinext/src/server/pages-page-handler.js";
+import Script from "../packages/vinext/src/shims/script.js";
+import { Head, Html, Main, NextScript } from "../packages/vinext/src/shims/document.js";
 
 function getStartTags(html: string, tagName: string): string[] {
   const tags: string[] = [];
@@ -365,6 +369,93 @@ describe("pages page response", () => {
       { cacheControl: { revalidate: 60 } },
     );
     await response.body?.cancel();
+  });
+
+  // The dynamicIds placeholder sits in the document suffix, which must be
+  // filled only after the whole body (including late Suspense content) has
+  // rendered, in both the response and the cached HTML.
+  it("lists a dynamic() rendered after the shell in the response and the ISR cache", async () => {
+    const common = createCommonOptions();
+    const Widget = dynamic(
+      async () => ({ default: () => React.createElement("p", null, "widget") }),
+      {
+        loadableGenerated: {
+          modules: ["widget.tsx"],
+          loadableKeys: ["pages/post.tsx -> ./widget"],
+        },
+      } as never,
+    );
+    let releaseLate!: () => void;
+    const late = new Promise<void>((resolve) => {
+      releaseLate = resolve;
+    });
+    function Late() {
+      React.use(late);
+      return React.createElement(Widget);
+    }
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      createPageElement: () =>
+        React.createElement(React.Suspense, { fallback: null }, React.createElement(Late)),
+      DocumentComponent: null,
+      expireSeconds: 300,
+      flushPreloads,
+      getSSRHeadHTML: undefined,
+      isrRevalidateSeconds: 60,
+      renderToReadableStream: (element: React.ReactNode) => {
+        setTimeout(releaseLate, 10);
+        return reactRenderToReadableStream(element);
+      },
+    });
+
+    const html = await response.text();
+    expect(html).toContain("<p>widget</p>");
+    expect(html).toContain('"dynamicIds":["pages/post.tsx -> ./widget"]');
+    await settleMicrotasks();
+    expect(common.isrSet).toHaveBeenCalledWith(
+      "pages:/posts/post",
+      expect.objectContaining({
+        html: expect.stringContaining('"dynamicIds":["pages/post.tsx -> ./widget"]'),
+      }),
+      expect.anything(),
+    );
+  });
+
+  // Next.js reruns its next-dynamic suite with a _document whose
+  // getInitialProps calls ctx.defaultGetInitialProps (the CSS-in-JS setup),
+  // where renderPage renders the body instead of the streamed page element.
+  it("lists a dynamic() rendered through _document.getInitialProps renderPage", async () => {
+    const common = createCommonOptions();
+    const Widget = dynamic(
+      async () => ({ default: () => React.createElement("p", null, "widget") }),
+      {
+        loadableGenerated: {
+          modules: ["widget.tsx"],
+          loadableKeys: ["pages/post.tsx -> ./widget"],
+        },
+      } as never,
+    );
+    function MyDocument() {
+      return null;
+    }
+    (MyDocument as unknown as { getInitialProps: unknown }).getInitialProps = async (ctx: {
+      defaultGetInitialProps: (ctx: unknown) => Promise<{ html: string }>;
+    }) => ctx.defaultGetInitialProps(ctx);
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      createPageElement: () => React.createElement("p", null, "not-rendered"),
+      DocumentComponent: MyDocument as unknown as React.ComponentType,
+      enhancePageElement: () => React.createElement(Widget),
+      flushPreloads,
+      renderToReadableStream: (element: React.ReactNode) =>
+        reactRenderToReadableStream(element as React.ReactElement),
+    });
+
+    const html = await response.text();
+    expect(html).toContain("<p>widget</p>");
+    expect(html).toContain('"dynamicIds":["pages/post.tsx -> ./widget"]');
   });
 
   it("reports the resolved Pages tag after an on-demand regeneration", async () => {
@@ -1350,6 +1441,24 @@ describe("pages page response", () => {
     expect(notModifiedResponse.headers.get("etag")).toBe(etag);
   });
 
+  it("gives a crawler's page no ETag with generateEtags: false", async () => {
+    vi.stubEnv("__VINEXT_GENERATE_ETAGS", "false");
+    let response: Response;
+    try {
+      response = await renderPagesPageResponse({
+        ...createCommonOptions().options,
+        userAgent: "Googlebot",
+        ifNoneMatch: "*",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("etag")).toBeNull();
+    expect(await response.text()).toContain("<!DOCTYPE html>");
+  });
+
   it("returns the page for a matching If-None-Match when the CDN adapter sends the 304", async () => {
     const common = createCommonOptions();
     const etag = (
@@ -1375,7 +1484,7 @@ describe("pages page response", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("etag")).toBe(etag);
-    expect(generatePagesETag(await response.text())).toBe(etag);
+    expect(generateETag(await response.text())).toBe(etag);
   });
 
   it("keeps the 304 for a bodiless page status when the CDN adapter sends the 304", async () => {
@@ -1395,6 +1504,27 @@ describe("pages page response", () => {
 
     expect(response.status).toBe(304);
     expect(deferNotModifiedResponse).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["with ETags", "true", undefined],
+    ["with generateEtags: false", "false", "*"],
+  ])("sends a bodiless page status to a crawler %s", async (_name, generateEtags, ifNoneMatch) => {
+    vi.stubEnv("__VINEXT_GENERATE_ETAGS", generateEtags);
+    let response: Response;
+    try {
+      response = await renderPagesPageResponse({
+        ...createCommonOptions().options,
+        statusCode: 204,
+        userAgent: "Googlebot",
+        ifNoneMatch,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    expect(response.status).toBe(204);
+    expect(response.body).toBeNull();
   });
 
   it("returns 200 + ETag when If-None-Match does not match on bot response", async () => {
@@ -1458,7 +1588,7 @@ describe("pages page response", () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>cached</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const expectedEtag = generatePagesETag(cachedHtml);
+    const expectedEtag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: false,
@@ -1513,7 +1643,7 @@ describe("pages page response", () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>cached</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const expectedEtag = generatePagesETag(cachedHtml);
+    const expectedEtag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: false,
@@ -1566,11 +1696,69 @@ describe("pages page response", () => {
     }
   });
 
+  it("gives an ISR cache-HIT no ETag with generateEtags: false", async () => {
+    const cachedHtml =
+      '<!DOCTYPE html><html><head></head><body><div id="__next"><p>cached</p></div>' +
+      "<script>window.__NEXT_DATA__ = {}</script></body></html>";
+    vi.stubEnv("__VINEXT_GENERATE_ETAGS", "false");
+    let result: Awaited<ReturnType<typeof resolvePagesPageData>>;
+    try {
+      result = await resolvePagesPageData({
+        applyRequestContexts: vi.fn(),
+        isDataReq: false,
+        createGsspReqRes: vi.fn() as never,
+        createPageElement: vi.fn(),
+        fontLinkHeader: "",
+        i18n: { locale: "en", locales: ["en"], defaultLocale: "en" },
+        isrCacheKey: (_router: string, pathname: string) => `pages:${pathname}`,
+        isrGet: vi.fn(async () => ({
+          isStale: false,
+          value: {
+            value: {
+              kind: "PAGES" as const,
+              html: cachedHtml,
+              pageData: {},
+              headers: undefined,
+              status: 200,
+            },
+            cacheControl: { revalidate: 60, expire: undefined },
+          },
+        })) as never,
+        isrSet: vi.fn(async () => {}),
+        expireSeconds: undefined,
+        pageModule: {
+          getStaticProps: vi.fn(async () => ({ props: {}, revalidate: 60 })),
+        },
+        params: {},
+        query: {},
+        route: { isDynamic: false },
+        routePattern: "/posts",
+        routeUrl: "/posts",
+        runInFreshUnifiedContext: async (cb) => cb(),
+        safeJsonStringify: JSON.stringify,
+        sanitizeDestination: (d) => d,
+        triggerBackgroundRegeneration: vi.fn(),
+        renderIsrDocument: vi.fn(async () => {}),
+        userAgent: "Googlebot",
+        ifNoneMatch: generateETag(cachedHtml),
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    expect(result.kind).toBe("response");
+    if (result.kind === "response") {
+      expect(result.response.status).toBe(200);
+      expect(result.response.headers.get("etag")).toBeNull();
+      expect(await result.response.text()).toBe(cachedHtml);
+    }
+  });
+
   it("returns the cached page on ISR cache-HIT for If-None-Match sent with If-Modified-Since", async () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>cached</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const expectedEtag = generatePagesETag(cachedHtml);
+    const expectedEtag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: false,
@@ -1628,7 +1816,7 @@ describe("pages page response", () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>cached</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const expectedEtag = generatePagesETag(cachedHtml);
+    const expectedEtag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: false,
@@ -1690,7 +1878,7 @@ describe("pages page response", () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>stale</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const expectedEtag = generatePagesETag(cachedHtml);
+    const expectedEtag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: true,
@@ -1745,7 +1933,7 @@ describe("pages page response", () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>stale</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const expectedEtag = generatePagesETag(cachedHtml);
+    const expectedEtag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: true,
@@ -1802,7 +1990,7 @@ describe("pages page response", () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>stale</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const etag = generatePagesETag(cachedHtml);
+    const etag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: true,
@@ -1885,7 +2073,7 @@ describe("pages page response", () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>cached</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const expectedEtag = generatePagesETag(cachedHtml);
+    const expectedEtag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: false,
@@ -1942,7 +2130,7 @@ describe("pages page response", () => {
     const cachedHtml =
       '<!DOCTYPE html><html><head></head><body><div id="__next"><p>stale</p></div>' +
       "<script>window.__NEXT_DATA__ = {}</script></body></html>";
-    const expectedEtag = generatePagesETag(cachedHtml);
+    const expectedEtag = generateETag(cachedHtml);
 
     const isrGetMock = vi.fn(async () => ({
       isStale: true,
@@ -2097,5 +2285,242 @@ describe("pages page response", () => {
 
     expect(enhancePageElement).toHaveBeenCalledTimes(1);
     expect(renderToReadableStream).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Ported from Next.js test/e2e/script-loader (script-loader.test.ts and its
+// pages/_document.js) and the placement rules in pages/_document.tsx:
+// beforeInteractive scripts render in <head> ahead of the framework scripts
+// (inline ones after the font links, src ones as a preload link plus a
+// `defer` script), and the Document's other scripts become
+// `__NEXT_DATA__.scriptLoader`.
+describe("pages page response next/script placement", () => {
+  const renderWithReact = (element: React.ReactNode) =>
+    reactRenderToReadableStream(element as React.ReactElement);
+  const renderDocumentWithReact = async (element: React.ReactNode) =>
+    new Response(await reactRenderToReadableStream(element as React.ReactElement)).text();
+  const readNextData = (html: string): Record<string, unknown> =>
+    JSON.parse(
+      html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/)?.[1] ??
+        "null",
+    ) as Record<string, unknown>;
+
+  it("emits page beforeInteractive scripts in <head>, ahead of the framework scripts", async () => {
+    const common = createCommonOptions();
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      DocumentComponent: null,
+      createPageElement: () =>
+        React.createElement(
+          "main",
+          null,
+          React.createElement(
+            Script,
+            { id: "page-inline", strategy: "beforeInteractive" },
+            "window.inlineRan = '</script>'",
+          ),
+          React.createElement(Script, {
+            id: "page-src",
+            src: "/page-before.js",
+            strategy: "beforeInteractive",
+          }),
+          "page",
+        ),
+      renderToReadableStream: renderWithReact,
+    });
+    const html = await response.text();
+    const head = html.slice(0, html.indexOf("</head>"));
+
+    expect(head).toContain(
+      '<script id="page-inline" data-nscript="beforeInteractive">window.inlineRan = \'</\\u0073cript>\'</script>',
+    );
+    // Next.js's Head preloads it only with disableOptimizedLoading
+    // (pages/_document.tsx, `disableJsPreload`).
+    expect(head).not.toContain('<link rel="preload" href="/page-before.js"');
+    expect(head).toContain(
+      '<script id="page-src" src="/page-before.js" defer data-nscript="beforeInteractive"></script>',
+    );
+    expectFragmentsInOrder(html, [
+      'href="/font.css"',
+      'id="page-inline"',
+      'id="page-src"',
+      'src="/entry.js"',
+      '<div id="__next">',
+    ]);
+    // The page tree renders nothing in their place.
+    expect(html.slice(html.indexOf('<div id="__next">'))).not.toContain("page-src");
+    expect(html.slice(html.indexOf('<div id="__next">'))).not.toContain("page-inline");
+  });
+
+  it("moves src beforeInteractive scripts after __NEXT_DATA__ with disableOptimizedLoading", async () => {
+    const common = createCommonOptions();
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      DocumentComponent: null,
+      disableOptimizedLoading: true,
+      createPageElement: () =>
+        React.createElement(Script, {
+          id: "page-src",
+          src: "/page-before.js",
+          strategy: "beforeInteractive",
+        }),
+      renderToReadableStream: renderWithReact,
+    });
+    const html = await response.text();
+
+    expect(html.slice(0, html.indexOf("</head>"))).toContain(
+      '<link rel="preload" href="/page-before.js" as="script" />',
+    );
+    expect(html).toContain(
+      '<script id="page-src" src="/page-before.js" data-nscript="beforeInteractive"></script>',
+    );
+    expectFragmentsInOrder(html, ["</head>", 'id="__NEXT_DATA__"', 'id="page-src"']);
+  });
+
+  it("emits a beforeInteractive script that renders after the head was sent after the page root", async () => {
+    const common = createCommonOptions();
+    let releaseLate!: () => void;
+    const late = new Promise<void>((resolve) => {
+      releaseLate = resolve;
+    });
+    function Late() {
+      React.use(late);
+      return React.createElement(
+        Script,
+        { id: "late-before", strategy: "beforeInteractive" },
+        "window.lateBeforeInteractive = true",
+      );
+    }
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      DocumentComponent: null,
+      createPageElement: () =>
+        React.createElement(React.Suspense, { fallback: null }, React.createElement(Late)),
+      renderToReadableStream: (element: React.ReactNode) => {
+        setTimeout(releaseLate, 10);
+        return reactRenderToReadableStream(element as React.ReactElement);
+      },
+    });
+    const html = await response.text();
+
+    expect(html.slice(0, html.indexOf("</head>"))).not.toContain("late-before");
+    expect(html).toContain(
+      '<script id="late-before" data-nscript="beforeInteractive">window.lateBeforeInteractive = true</script>',
+    );
+    // Ahead of the hydration data and bootstrap, outside the page root.
+    expectFragmentsInOrder(html, [
+      '<div id="__next">',
+      "</div>",
+      'id="late-before"',
+      "__NEXT_DATA__",
+    ]);
+    expect(readNextData(html).scriptLoader).toBeUndefined();
+  });
+
+  it("collects _document scripts: beforeInteractive into <head>, the rest into __NEXT_DATA__.scriptLoader", async () => {
+    const common = createCommonOptions();
+    function ScriptDocument() {
+      return React.createElement(
+        Html,
+        null,
+        React.createElement(
+          Head,
+          null,
+          React.createElement(Script, {
+            id: "document-head-before",
+            src: "/document-head.js",
+            strategy: "beforeInteractive",
+          }),
+        ),
+        React.createElement(
+          "body",
+          null,
+          React.createElement(Main),
+          React.createElement(NextScript),
+          React.createElement(Script, {
+            id: "document-after",
+            src: "/document-after.js",
+            onLoad: () => {},
+          }),
+          React.createElement(Script, {
+            id: "document-lazy",
+            src: "/document-lazy.js",
+            strategy: "lazyOnload",
+            stylesheets: ["/document-lazy.css"],
+          }),
+          React.createElement(Script, {
+            id: "document-body-before",
+            src: "/document-body.js",
+            strategy: "beforeInteractive",
+          }),
+        ),
+      );
+    }
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      DocumentComponent: ScriptDocument,
+      createPageElement: () =>
+        React.createElement(Script, {
+          id: "page-before",
+          src: "/page-before.js",
+          strategy: "beforeInteractive",
+        }),
+      renderDocumentToString: renderDocumentWithReact,
+      renderToReadableStream: renderWithReact,
+    });
+    const html = await response.text();
+
+    expect(readNextData(html).scriptLoader).toEqual([
+      { id: "document-after", src: "/document-after.js", strategy: "afterInteractive" },
+      {
+        id: "document-lazy",
+        src: "/document-lazy.js",
+        strategy: "lazyOnload",
+        stylesheets: ["/document-lazy.css"],
+      },
+    ]);
+    // The page's script first, then the Document's, all ahead of the
+    // framework scripts in <head>.
+    expectFragmentsInOrder(html, [
+      'id="page-before"',
+      'id="document-head-before"',
+      'id="document-body-before"',
+      'src="/entry.js"',
+      "</head>",
+    ]);
+    const body = html.slice(html.indexOf("<body"));
+    expect(body).not.toContain("document-head-before");
+    expect(body).not.toContain("document-body-before");
+    expect(body).not.toContain('<script id="document-after"');
+  });
+
+  it("collects page beforeInteractive scripts rendered by _document.getInitialProps renderPage", async () => {
+    const common = createCommonOptions();
+    function MyDocument() {
+      return null;
+    }
+    (MyDocument as unknown as { getInitialProps: unknown }).getInitialProps = async (ctx: {
+      defaultGetInitialProps: (ctx: unknown) => Promise<{ html: string }>;
+    }) => ctx.defaultGetInitialProps(ctx);
+
+    const response = await renderPagesPageResponse({
+      ...common.options,
+      createPageElement: () => React.createElement("p", null, "not-rendered"),
+      DocumentComponent: MyDocument as unknown as React.ComponentType,
+      enhancePageElement: () =>
+        React.createElement(Script, {
+          id: "render-page-before",
+          src: "/render-page-before.js",
+          strategy: "beforeInteractive",
+        }),
+      renderToReadableStream: renderWithReact,
+    });
+    const html = await response.text();
+
+    expectFragmentsInOrder(html, ['id="render-page-before"', 'src="/entry.js"', "</head>"]);
   });
 });

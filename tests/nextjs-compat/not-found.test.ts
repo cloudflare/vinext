@@ -435,11 +435,19 @@ describe("Next.js compat: not-found", () => {
     while (!(await read()));
 
     // The title streams into the body once. The inline Flight payload names it
-    // too, but no rendered title comes before it.
-    const renderedTitle = '<div hidden=""><title>Slow metadata page</title>';
+    // too, but no rendered title comes before it. Like Next.js's
+    // MetadataWrapper (lib/metadata/metadata.tsx:123-138), the title is a
+    // React element in a Suspense inside the hidden div, and React's Fizz
+    // hoists a <title> outside SVG, <noscript> and itemProp
+    // (compiled/react-dom/cjs/react-dom-server.edge.development.js:2623-2636):
+    // a boundary that completes after the shell writes it bare into the body,
+    // ahead of its segment, not inside the hidden div. Next.js's own tests read
+    // it as `body title` (test/e2e/app-dir/metadata-streaming).
+    const renderedTitle = "<title>Slow metadata page</title>";
     expect(html.indexOf(renderedTitle)).toBeGreaterThan(html.indexOf("404 - Page Not Found"));
     expect(html.indexOf(renderedTitle)).toBe(html.lastIndexOf(renderedTitle));
-    expect(html.indexOf("<title>")).toBe(html.indexOf(renderedTitle) + '<div hidden="">'.length);
+    expect(html.indexOf("<title>")).toBe(html.indexOf(renderedTitle));
+    expect(html.indexOf(renderedTitle)).toBeGreaterThan(html.indexOf("<body"));
   });
 
   // Next.js 16.2.7 streams its error shell's convention metadata too: headers

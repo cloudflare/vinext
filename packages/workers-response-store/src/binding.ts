@@ -1,6 +1,11 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 
-import { deriveCachePolicy, edgeCacheControl, representationAge } from "./cache-policy";
+import {
+  deriveCachePolicy,
+  edgeCacheControl,
+  failedRegenerationWindow,
+  representationAge,
+} from "./cache-policy";
 import { IsolateNegativeCache } from "./isolate-negative-cache";
 import { MAX_R2_CAS_ATTEMPTS, isRetryableR2Error, waitBeforeR2Retry } from "./r2-concurrency";
 import type {
@@ -1390,6 +1395,84 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     };
   }
 
+  /**
+   * After a regeneration fails, keep serving the entry it was replacing and delay the next
+   * attempt, as Next.js's `ResponseCache.handleRevalidate` does with `retainPreviousCacheEntry`
+   * (packages/next/src/server/response-cache/index.ts): the metadata DO re-stores it fresh for
+   * its `revalidate` clamped to 3-30 s. The caller still throws the regeneration's error, so a
+   * read that waited for it fails, as in Next.js. A regeneration of an entry whose body R2 no
+   * longer holds (`missing`) has nothing to re-store, and neither has an entry whose policy
+   * forbids reuse; their reservation is only released, so the next read regenerates again.
+   */
+  private async retainFailedRegeneration(
+    metadata: CacheMetadataStub,
+    entry: StoredEntry,
+    reason: RevalidationReason,
+    write: WriteReservation,
+  ): Promise<void> {
+    const window =
+      reason === "missing" ? null : failedRegenerationWindow(new Headers(entry.responseHeaders));
+    if (!window) {
+      await this.releaseFailedWrite(metadata, write);
+      return;
+    }
+    try {
+      await metadata.retainFailedRegeneration(
+        write.keyHash,
+        entry.activeRevision,
+        write.revision,
+        write.objectKey,
+        window,
+        write.claimId,
+      );
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          message: "Workers Response Store could not re-store a failed regeneration's entry",
+          cacheKey: entry.cacheKey,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      // A re-store that committed before its R2 rewrite failed already released the write.
+      await this.releaseFailedWrite(metadata, write);
+    }
+  }
+
+  /**
+   * Serves an entry whose R2 rewrite is still queued, such as a failed regeneration's re-store
+   * whose R2 write failed and waits for the alarm's retry. R2 still holds the body under the
+   * revision the rewrite copies (`sourceRevision`, or a rewrite of it since), with older
+   * freshness; the metadata's freshness is the entry's, so the response carries it, and a read
+   * past the R2 copy's stale window doesn't regenerate during the re-store's retry window. Once
+   * that window ends, the read starts a background regeneration of the metadata's revision.
+   * Returns null when R2 holds a different response by now.
+   */
+  private async serveAheadOfR2Rewrite(
+    metadata: CacheMetadataStub,
+    entry: StoredEntry,
+    sourceRevision: number,
+    now: number,
+  ): Promise<Response | null> {
+    const readable = this.readableEntry(entry)!;
+    const object = await this.env.CACHE_BODIES.get(readable.objectKey);
+    const revision = metadataInteger(object?.customMetadata?.latestRevision);
+    if (
+      !object ||
+      object.customMetadata?.tombstoned === "1" ||
+      revision === undefined ||
+      revision < sourceRevision ||
+      revision > entry.activeRevision
+    ) {
+      await object?.body.cancel().catch(() => {});
+      return null;
+    }
+    const response = await this.readStoredResponse(readable, now, object);
+    if (response && now >= entry.freshUntil) {
+      this.ctx.waitUntil(this.revalidateEntryInBackground(metadata, readable, object.etag));
+    }
+    return response;
+  }
+
   private async regenerateEntry(
     metadata: CacheMetadataStub,
     entry: StoredEntry,
@@ -1420,14 +1503,23 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
       if (typeof origin?.regenerate !== "function") {
         throw new Error("The ResponseStoreRevalidator entrypoint is unavailable");
       }
-      response = await origin.regenerate({
+      const regenerated = await origin.regenerate({
         request: cacheRequest,
         id: entry.revalidator.id,
         args: entry.revalidator.args,
         reason,
       });
+      // A revalidator may stream its response, so a render can still fail partway through the
+      // body. Buffer it here, before anything is published, so that failure re-stores the entry
+      // too. storeResponse() buffers the body for R2 anyway.
+      const body = regenerated.body ? await regenerated.arrayBuffer() : null;
+      response = new Response(body, {
+        status: regenerated.status,
+        statusText: regenerated.statusText,
+        headers: regenerated.headers,
+      });
     } catch (error) {
-      await this.releaseFailedWrite(metadata, writeReservation);
+      await this.retainFailedRegeneration(metadata, entry, reason, writeReservation);
       throw error;
     }
 
@@ -1551,14 +1643,42 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         ? result
         : { edgePurgeRequired: false, published: false, entry };
     } else {
-      const regeneration = await metadata.reserveRegeneration(
+      const expired = now >= entry.swrUntil;
+      let regeneration = await metadata.reserveRegeneration(
         keyHash,
         cacheKey.cacheKey,
         this.objectKeyPrefix(keyHash),
         now,
+        undefined,
+        undefined,
+        // An expired R2 entry can be behind the metadata: a failed regeneration's re-store
+        // whose R2 rewrite waits for the alarm's retry.
+        expired ? entry.activeRevision : undefined,
       );
       if (!regeneration) {
         return missResponse();
+      }
+      if (regeneration.pendingRewriteSource !== undefined) {
+        const served = await this.serveAheadOfR2Rewrite(
+          metadata,
+          regeneration.entry,
+          regeneration.pendingRewriteSource,
+          now,
+        );
+        if (served) return served;
+        // R2 holds a newer write than the metadata did: regenerate only the entry the
+        // metadata holds now, if it is still that one.
+        regeneration = await metadata.reserveRegeneration(
+          keyHash,
+          cacheKey.cacheKey,
+          this.objectKeyPrefix(keyHash),
+          now,
+          regeneration.entry.activeRevision,
+          regeneration.entry.latestRevision,
+        );
+        if (!regeneration) {
+          return missResponse();
+        }
       }
       regenerated = await this.regenerateEntry(
         metadata,

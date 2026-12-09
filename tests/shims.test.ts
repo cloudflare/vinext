@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vite-plus/test";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +10,7 @@ import { isExternalUrl, isHashOnlyChange } from "../packages/vinext/src/shims/ro
 import { extractVinextNextDataJson } from "../packages/vinext/src/client/vinext-next-data.js";
 import { compileClientMiddlewareMatchers } from "../packages/vinext/src/entries/pages-client-entry.js";
 import { toClientRewrites } from "../packages/vinext/src/client/client-rewrites.js";
+import type { HasCondition, NextRewrite } from "../packages/vinext/src/config/next-config.js";
 import { isValidModulePath } from "../packages/vinext/src/client/validate-module-path.js";
 import vinext from "../packages/vinext/src/index.js";
 import { safeJsonStringify } from "../packages/vinext/src/server/html.js";
@@ -2209,6 +2210,8 @@ describe("next/navigation shim", () => {
     const { createPprFallbackShellState, runWithPprFallbackShellState } =
       await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
     const navigation = await import("../packages/vinext/src/shims/navigation.js");
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
 
     const readHooks: Array<() => unknown> = [
       () => navigation.usePathname(),
@@ -2224,7 +2227,16 @@ describe("next/navigation shim", () => {
         routePattern: "/blog/:slug",
       });
 
-      runWithPprFallbackShellState(state, readHook);
+      function Probe() {
+        readHook();
+        return null;
+      }
+      // useSearchParams() suspends: the shell leaves the query to a hole.
+      runWithPprFallbackShellState(state, () =>
+        renderToString(
+          React.createElement(React.Suspense, { fallback: null }, React.createElement(Probe)),
+        ),
+      );
 
       expect(state.hasDynamicBoundary).toBe(true);
     }
@@ -2859,6 +2871,39 @@ describe("next/navigation shim", () => {
   // -------------------------------------------------------------------------
   // react-server re-exports
   // -------------------------------------------------------------------------
+  // Ported from Next.js: test/e2e/app-dir/app-esm-js/index.test.ts
+  // ("should not expose client-only navigation hooks in the react-server layer")
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-esm-js/index.test.ts
+  // Next.js's navigation.react-server omits the client hooks entirely.
+  it("navigation.react-server omits the client-only hooks, like Next.js", async () => {
+    const rsc: Record<string, unknown> =
+      await import("../packages/vinext/src/shims/navigation.react-server.js");
+    for (const hook of [
+      "useRouter",
+      "usePathname",
+      "useSearchParams",
+      "useParams",
+      "useSelectedLayoutSegment",
+      "useSelectedLayoutSegments",
+      "useServerInsertedHTML",
+    ]) {
+      expect(hook in rsc, hook).toBe(false);
+    }
+    for (const api of [
+      "redirect",
+      "permanentRedirect",
+      "notFound",
+      "forbidden",
+      "unauthorized",
+      "unstable_rethrow",
+      "unstable_isUnrecognizedActionError",
+      "ReadonlyURLSearchParams",
+      "RedirectType",
+    ]) {
+      expect(api in rsc, api).toBe(true);
+    }
+  });
+
   it("navigation.react-server re-exports unstable_rethrow and stubs unstable_isUnrecognizedActionError", async () => {
     const rsc = await import("../packages/vinext/src/shims/navigation.react-server.js");
     expect(typeof rsc.unstable_rethrow).toBe("function");
@@ -4350,7 +4395,6 @@ describe("next/headers shim", () => {
     const reqHeaders = new Headers({
       rsc: "1",
       "Next-Router-State-Tree": "tree",
-      "X-Vinext-Mounted-Layouts": "0123456789abcdef",
       "x-nextjs-request-id": "dev-request",
       "x-nextjs-html-request-id": "dev-html-request",
       "x-custom": "test-value",
@@ -4364,12 +4408,145 @@ describe("next/headers shim", () => {
     expect(h.get("x-custom")).toBe("test-value");
     expect(h.get("rsc")).toBeNull();
     expect(h.get("Next-Router-State-Tree")).toBeNull();
-    expect(h.get("X-Vinext-Mounted-Layouts")).toBeNull();
     expect(h.get("x-nextjs-request-id")).toBeNull();
     expect(h.get("x-nextjs-html-request-id")).toBeNull();
     expect(reqHeaders.get("x-nextjs-request-id")).toBe("dev-request");
     expect(reqHeaders.get("x-nextjs-html-request-id")).toBe("dev-html-request");
     setHeadersContext(null);
+  });
+
+  it("headers() stays a live view while hiding internal headers from every read", async () => {
+    // Ported from Next.js:
+    // test/e2e/app-dir/proxy-headers-live-view/
+    // packages/next/src/server/web/spec-extension/adapters/headers.test.ts
+    // https://github.com/vercel/next.js/blob/3c97df56ead9d1df81b36f891ba5ac0724c4eec0/test/e2e/app-dir/proxy-headers-live-view/proxy.ts
+    // https://github.com/vercel/next.js/blob/3c97df56ead9d1df81b36f891ba5ac0724c4eec0/packages/next/src/server/web/spec-extension/adapters/headers.test.ts
+    const { setHeadersContext, headers } = await import("../packages/vinext/src/shims/headers.js");
+    const reqHeaders = new Headers({
+      "content-type": "application/json",
+      rsc: "before",
+      "x-custom": "original",
+      "x-nextjs-request-id": "before",
+    });
+    setHeadersContext({
+      headers: reqHeaders,
+      cookies: new Map(),
+    });
+
+    try {
+      const firstPromise = headers();
+      const firstView = await firstPromise;
+      expect(firstView.get("x-added-after-first-read")).toBeNull();
+
+      reqHeaders.set("x-added-after-first-read", "live");
+      reqHeaders.delete("x-custom");
+      reqHeaders.set("rsc", "after");
+      reqHeaders.set("x-nextjs-request-id", "after");
+      reqHeaders.set("x-nextjs-html-request-id", "after");
+
+      const secondPromise = headers();
+      const secondView = await secondPromise;
+
+      expect(secondPromise).toBe(firstPromise);
+      expect(secondView).toBe(firstView);
+      expect(firstView.get("x-added-after-first-read")).toBe("live");
+      expect(firstView.get("x-custom")).toBeNull();
+
+      expect(reqHeaders.get("rsc")).toBe("after");
+      expect(reqHeaders.get("x-nextjs-request-id")).toBe("after");
+      expect(reqHeaders.get("x-nextjs-html-request-id")).toBe("after");
+      expect(firstView.get("rsc")).toBeNull();
+      expect(firstView.get("RSC")).toBeNull();
+      expect(firstView.get("x-nextjs-request-id")).toBeNull();
+      expect(firstView.get("x-nextjs-html-request-id")).toBeNull();
+      expect(firstView.has("rsc")).toBe(false);
+      expect(firstView.has("x-nextjs-request-id")).toBe(false);
+      expect(firstView.has("x-nextjs-html-request-id")).toBe(false);
+
+      const visibleEntries = [
+        ["content-type", "application/json"],
+        ["x-added-after-first-read", "live"],
+      ];
+      expect([...firstView.entries()]).toEqual(visibleEntries);
+      expect([...firstView]).toEqual(visibleEntries);
+      expect([...firstView.keys()]).toEqual(visibleEntries.map(([name]) => name));
+      expect([...firstView.values()]).toEqual(visibleEntries.map(([, value]) => value));
+
+      const seen: string[] = [];
+      firstView.forEach((value, name) => {
+        seen.push(`${name}=${value}`);
+      });
+      expect(seen).toEqual(visibleEntries.map(([name, value]) => `${name}=${value}`));
+      expect(Object.fromEntries(firstView)).toEqual({
+        "content-type": "application/json",
+        "x-added-after-first-read": "live",
+      });
+      expect([...new Headers(firstView).keys()]).toEqual(visibleEntries.map(([name]) => name));
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
+  it("headers() exposes stable methods and passes the sealed view to forEach", async () => {
+    // Ported from Next.js:
+    // packages/next/src/server/web/spec-extension/adapters/headers.test.ts
+    // https://github.com/vercel/next.js/blob/3c97df56ead9d1df81b36f891ba5ac0724c4eec0/packages/next/src/server/web/spec-extension/adapters/headers.test.ts
+    const { setHeadersContext, headers } = await import("../packages/vinext/src/shims/headers.js");
+    const reqHeaders = new Headers({ "content-type": "application/json" });
+    setHeadersContext({
+      headers: reqHeaders,
+      cookies: new Map(),
+    });
+
+    try {
+      const sealed = await headers();
+      for (const method of [
+        "get",
+        "has",
+        "getSetCookie",
+        "keys",
+        "values",
+        "entries",
+        "forEach",
+        Symbol.iterator,
+      ]) {
+        expect(Reflect.get(sealed, method)).toBe(Reflect.get(sealed, method));
+      }
+
+      const parents: Headers[] = [];
+      sealed.forEach((_value, _name, parent) => {
+        parents.push(parent);
+      });
+
+      expect(parents).toHaveLength(1);
+      expect(parents[0]).toBe(sealed);
+      expect(() => parents[0].set("x-escaped", "yes")).toThrow(/Headers cannot be modified/);
+      expect(reqHeaders.get("x-escaped")).toBeNull();
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
+  it("headers() can be inspected through its promise", async () => {
+    // The sealed view carries a non-configurable inspect hook, and a proxy
+    // may not report one its own target lacks: printing the headers() promise
+    // (vitest does on a failed assertion) threw a TypeError.
+    const { inspect } = await import("node:util");
+    const { setHeadersContext, headers } = await import("../packages/vinext/src/shims/headers.js");
+    setHeadersContext({ headers: new Headers({ "x-visible": "1" }), cookies: new Map() });
+
+    try {
+      const promise = headers();
+      const descriptor = Object.getOwnPropertyDescriptor(
+        promise,
+        Symbol.for("nodejs.util.inspect.custom"),
+      );
+      expect(descriptor?.configurable).toBe(true);
+      expect(inspect(await promise)).toContain("x-visible");
+      expect(() => inspect(promise)).not.toThrow();
+    } finally {
+      setHeadersContext(null);
+    }
   });
 
   it("headers() supports the legacy sync access pattern", async () => {
@@ -6282,6 +6459,113 @@ describe("next/server shim", () => {
     await expect(result).resolves.toBeUndefined();
   });
 
+  it("request APIs resolve at the staged navigation render's stages, like Next.js", async () => {
+    // Next.js: createAsyncApiPromises (app-render.tsx:6493-6533) resolves
+    // cookies() and headers() at sessionData (ShellRuntime) and connection()
+    // at Dynamic, after the static stage the client caches.
+    const { cookies, headers, setHeadersContext } =
+      await import("../packages/vinext/src/shims/headers.js");
+    const { connection } = await import("../packages/vinext/src/shims/server.js");
+    const { RenderStage, StagedRenderingController, SyncIOMode } =
+      await import("../packages/vinext/src/shims/internal/staged-rendering.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInRuntimeOrDynamic,
+      finalStage: null,
+    });
+    setHeadersContext({ headers: new Headers({ "x-custom": "v" }), cookies: new Map() });
+    try {
+      const settled: string[] = [];
+      workUnitAsyncStorage.run({ type: "request", stagedRendering: controller }, () => {
+        const h = headers();
+        // Synchronous access isn't staged.
+        expect(h.get("x-custom")).toBe("v");
+        void h.then(() => settled.push("headers"));
+        void cookies().then(() => settled.push("cookies"));
+        void connection().then(() => settled.push("connection"));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).toEqual([]);
+
+      controller.advanceStage(RenderStage.Static);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).toEqual([]);
+
+      controller.advanceStage(RenderStage.ShellRuntime);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled.sort()).toEqual(["cookies", "headers"]);
+
+      controller.advanceStage(RenderStage.Dynamic);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).toContain("connection");
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
+  it("cookies(), headers() and draftMode() resolve at ShellRuntime in a runtime prerender, like Next.js", async () => {
+    // Next.js: the `prerender-runtime` case of cookies() and headers()
+    // delays them to `sessionData` (server/request/cookies.ts:91-102,
+    // headers.ts:116-127, v16.4.6), so a runtime prefetch's shell measures
+    // what they unblock (`w`).
+    const { cookies, draftMode, headers, setHeadersContext } =
+      await import("../packages/vinext/src/shims/headers.js");
+    const { RenderStage, StagedRenderingController, SyncIOMode } =
+      await import("../packages/vinext/src/shims/internal/staged-rendering.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const controller = new StagedRenderingController({
+      abortSignal: null,
+      abandonController: null,
+      syncIO: SyncIOMode.AllowedInDynamic,
+      finalStage: RenderStage.PrefetchRuntime,
+    });
+    setHeadersContext({
+      headers: new Headers({ "x-custom": "v" }),
+      cookies: new Map([["session", "s1"]]),
+    });
+    try {
+      const settled: string[] = [];
+      workUnitAsyncStorage.run(
+        {
+          type: "prerender-runtime",
+          renderSignal: new AbortController().signal,
+          stagedRendering: controller,
+        },
+        () => {
+          const h = headers();
+          // Next.js returns the bare delayed promise: a synchronous read
+          // suspends until the session stage instead of reading at once.
+          let thrown: unknown;
+          try {
+            h.get("x-custom");
+          } catch (error) {
+            thrown = error;
+          }
+          expect(typeof (thrown as Promise<unknown> | undefined)?.then).toBe("function");
+          void h.then(() => settled.push("headers"));
+          void cookies().then(() => settled.push("cookies"));
+          void draftMode().then(() => settled.push("draftMode"));
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).toEqual([]);
+
+      controller.advanceStage(RenderStage.Static);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled).toEqual([]);
+
+      controller.advanceStage(RenderStage.ShellRuntime);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(settled.sort()).toEqual(["cookies", "draftMode", "headers"]);
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
   it("connection() interrupts speculative probes before post-connection user code runs", async () => {
     const { runWithConnectionProbe } = await import("../packages/vinext/src/shims/headers.js");
     const { connection } = await import("../packages/vinext/src/shims/server.js");
@@ -6456,7 +6740,7 @@ describe("next/server shim", () => {
       releaseLateWork();
       await lateConnection;
       expect(consumeInvalidDynamicUsageError()).toMatchObject({
-        message: expect.stringContaining('cannot be called inside "use cache"'),
+        message: expect.stringContaining('inside `"use cache"`'),
       });
     });
   });
@@ -6692,7 +6976,7 @@ describe("next/cache shim", () => {
     try {
       await unstable_cache(async (value: string) => value, ["x".repeat(1000)])("y".repeat(1000));
       expect(keys).toHaveLength(1);
-      expect(keys[0]).toMatch(/^unstable_cache:v4:[0-9a-f]{64}$/);
+      expect(keys[0]).toMatch(/^unstable_cache:v5:[0-9a-f]{64}$/);
     } finally {
       setCacheHandler(new MemoryCacheHandler());
     }
@@ -7158,10 +7442,40 @@ describe("next/cache shim", () => {
     expect(r1).toBe(r2);
   });
 
+  // Ported from Next.js test/e2e/app-dir/use-cache-after-uncached-io:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache-after-uncached-io/use-cache-after-uncached-io.test.ts
+  // A cache read reached only after uncached IO outlived the prerender is not part of it:
+  // it must reject without running the function or filling the entry.
+  it("does not fill a use cache entry after the prerender has ended", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+    const handler = new MemoryCacheHandler();
+    const set = vi.spyOn(handler, "set");
+    setCacheHandler(handler);
+    let callCount = 0;
+    const cached = registerCachedFunction(async () => ++callCount, "test:after-prerender-abort");
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      workUnitAsyncStorage.run({ type: "prerender", renderSignal: controller.signal }, () =>
+        cached(),
+      ),
+    ).rejects.toThrow('"use cache" called after prerender ended');
+    expect(callCount).toBe(0);
+    expect(set).not.toHaveBeenCalled();
+  });
+
   // Ported from Next.js: packages/next/src/server/request/io.ts
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/io.ts
   it("io returns a hanging promise during prerender", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
 
@@ -7170,7 +7484,7 @@ describe("next/cache shim", () => {
     // run() returns whatever the callback returns — a hanging promise.
     const hanging = workUnitAsyncStorage.run(
       { type: "prerender", renderSignal: controller.signal },
-      io,
+      () => runInWorkStoreScope(io),
     );
 
     // The promise should not be resolved or rejected (it's "hanging")
@@ -7209,8 +7523,85 @@ describe("next/cache shim", () => {
     await expect(promise).resolves.toBeUndefined();
   });
 
+  // Adapted from cloudflare/vinext#3097 (@james-elicx). Ported from Next.js:
+  // test/e2e/app-dir/io/io.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/io/io.test.ts
+  it('io resolves inside actual "use cache" and unstable_cache scopes during prerender', async () => {
+    const { io, unstable_cache, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+
+    setCacheHandler(new MemoryCacheHandler());
+    const controller = new AbortController();
+    const signalPrerenderBailout = vi.fn();
+    const publicCached = registerCachedFunction(async () => {
+      await io();
+      return "public-cache";
+    }, "test:io-inside-public-cache");
+    const unstableCached = unstable_cache(async () => {
+      await io();
+      return "unstable-cache";
+    }, ["io-inside-unstable-cache"]);
+
+    try {
+      await expect(
+        workUnitAsyncStorage.run(
+          {
+            type: "prerender",
+            renderSignal: controller.signal,
+            signalPrerenderBailout,
+          },
+          () => Promise.all([publicCached(), unstableCached()]),
+        ),
+      ).resolves.toEqual(["public-cache", "unstable-cache"]);
+      expect(signalPrerenderBailout).not.toHaveBeenCalled();
+    } finally {
+      controller.abort();
+      setCacheHandler(new MemoryCacheHandler());
+    }
+  });
+
+  it("io tells a cacheability probe's owner before hanging, and not a build prerender", async () => {
+    const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+    const { CACHEABILITY_REQUEST_STATE } =
+      await import("../packages/vinext/src/shims/cacheability-classification.js");
+    const { runWithExecutionContext } =
+      await import("../packages/vinext/src/shims/request-context.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+
+    const callIo = (signalPrerenderBailout: (expression: string) => void) => {
+      const controller = new AbortController();
+      const promise = workUnitAsyncStorage.run(
+        { type: "prerender", renderSignal: controller.signal, signalPrerenderBailout },
+        () => runInWorkStoreScope(io),
+      );
+      controller.abort();
+      return promise.catch(() => {});
+    };
+
+    const buildBailout = vi.fn();
+    await callIo(buildBailout);
+    expect(buildBailout).not.toHaveBeenCalled();
+
+    const probeBailout = vi.fn();
+    const context = {
+      waitUntil() {},
+      [CACHEABILITY_REQUEST_STATE]: { captureDeadlineAt: Infinity, mode: "probe" },
+    };
+    await runWithExecutionContext(context, () => callIo(probeBailout));
+    expect(probeBailout).toHaveBeenCalledWith("`io()`");
+  });
+
   it("io rejects hanging promise on abort when prerendering", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
 
@@ -7218,7 +7609,7 @@ describe("next/cache shim", () => {
 
     const hanging = workUnitAsyncStorage.run(
       { type: "prerender", renderSignal: controller.signal },
-      io,
+      () => runInWorkStoreScope(io),
     );
 
     expect(hanging).toBeInstanceOf(Promise);
@@ -7230,6 +7621,8 @@ describe("next/cache shim", () => {
 
   it("io returns rejected promise when signal already aborted", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
 
@@ -7238,7 +7631,7 @@ describe("next/cache shim", () => {
 
     const promise = workUnitAsyncStorage.run(
       { type: "prerender", renderSignal: controller.signal },
-      io,
+      () => runInWorkStoreScope(io),
     );
 
     await expect(promise).rejects.toThrow(/prerendering/i);
@@ -7246,6 +7639,8 @@ describe("next/cache shim", () => {
 
   it("io does not emit unhandled rejection when signal already aborted", async () => {
     const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
     const { workUnitAsyncStorage } =
       await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
 
@@ -7261,7 +7656,7 @@ describe("next/cache shim", () => {
 
       const promise = workUnitAsyncStorage.run(
         { type: "prerender", renderSignal: controller.signal, route: "/test" },
-        io,
+        () => runInWorkStoreScope(io),
       );
 
       // Wait a tick for potential unhandled rejection to be detected
@@ -7277,6 +7672,29 @@ describe("next/cache shim", () => {
       expect(unhandledRejections.length).toBe(0);
     } finally {
       process.off("unhandledRejection", onUnhandledRejection);
+    }
+  });
+
+  // Ported from Next.js test/e2e/app-dir/io (pages-gsp, pages-use with Cache
+  // Components). A mixed app's Pages render runs outside the work store while
+  // the App Router's prerender work unit is still current; Next.js's io()
+  // needs both stores, so it resolves there instead of hanging the build.
+  it("io resolves for a Pages render under the App Router's prerender work unit", async () => {
+    const { io } = await import("../packages/vinext/src/shims/cache.js");
+    const { runInWorkStoreScope, runOutsideWorkStoreScope } =
+      await import("../packages/vinext/src/shims/internal/work-store-scope.js");
+    const { workUnitAsyncStorage } =
+      await import("../packages/vinext/src/shims/internal/work-unit-async-storage.js");
+
+    const controller = new AbortController();
+    try {
+      const promise = workUnitAsyncStorage.run(
+        { type: "prerender", renderSignal: controller.signal, route: "/pages-gsp" },
+        () => runInWorkStoreScope(() => runOutsideWorkStoreScope(io)),
+      );
+      await expect(promise).resolves.toBeUndefined();
+    } finally {
+      controller.abort();
     }
   });
 
@@ -8116,6 +8534,61 @@ describe('"use cache" runtime', () => {
     }
   });
 
+  // Ported from Next.js test/e2e/app-dir/use-cache-swr/use-cache-swr.test.ts:
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache-swr/use-cache-swr.test.ts
+  // Requests that read a stale entry while its background regeneration (and its write)
+  // is in flight get the stale value without starting another regeneration.
+  it("deduplicates background regenerations of a stale cached value", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { cacheLife, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    let releaseWrite: (() => void) | undefined;
+    class SlowWriteHandler extends MemoryCacheHandler {
+      override async set(...args: Parameters<InstanceType<typeof MemoryCacheHandler>["set"]>) {
+        if (callCount > 1) await new Promise<void>((resolve) => (releaseWrite = resolve));
+        return super.set(...args);
+      }
+    }
+    setCacheHandler(new SlowWriteHandler());
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let callCount = 0;
+    try {
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 60 });
+        return ++callCount;
+      }, "test:stale-background-dedupe");
+      const waitUntil: Promise<unknown>[] = [];
+      const request = () =>
+        runWithRequestContext(
+          createRequestContext({
+            unstableCacheRevalidation: "background",
+            executionContext: { waitUntil: (promise) => waitUntil.push(promise) },
+          }),
+          () => cached(),
+        );
+
+      await expect(request()).resolves.toBe(1);
+      await Promise.all(waitUntil);
+      waitUntil.length = 0;
+      vi.advanceTimersByTime(1_500);
+      await expect(request()).resolves.toBe(1);
+      // The regeneration ran, and its write is still pending.
+      await vi.waitFor(() => expect(releaseWrite).toBeDefined());
+      await expect(request()).resolves.toBe(1);
+      await expect(request()).resolves.toBe(1);
+      expect(callCount).toBe(2);
+      releaseWrite!();
+      await Promise.all(waitUntil);
+      await expect(request()).resolves.toBe(2);
+      expect(callCount).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     // ISR regeneration runs with the foreground mode.
     ["an ISR regeneration", "foreground", undefined],
@@ -8154,7 +8627,55 @@ describe('"use cache" runtime', () => {
     },
   );
 
-  it("serves stale nested values to a background regeneration", async () => {
+  // Ported from Next.js: test/e2e/app-dir/use-cache/use-cache.test.ts
+  // "should refresh a stale cache before storing it in an outer cache"
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache/use-cache.test.ts
+  it("refreshes a stale unstable_cache entry before an outer use cache stores it", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { revalidateTag, setCacheHandler, MemoryCacheHandler, unstable_cache } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    setCacheHandler(new MemoryCacheHandler());
+    let innerCount = 0;
+    const getInnerValue = unstable_cache(async () => ++innerCount, ["consumer-inner"], {
+      revalidate: false,
+      tags: ["cache-consumer-foreground-revalidate-inner"],
+    });
+    const getOuterValue = registerCachedFunction(
+      async (key: string) => ({ key, innerValue: await getInnerValue() }),
+      "test:cache-consumer-foreground-revalidate-outer",
+    );
+    const waitUntil: Promise<unknown>[] = [];
+    const request = (key: string) =>
+      runWithRequestContext(
+        createRequestContext({
+          unstableCacheRevalidation: "background",
+          executionContext: { waitUntil: (promise) => waitUntil.push(promise) },
+        }),
+        () => getOuterValue(key),
+      );
+
+    // A tag turns its entries stale only if they were written before it, so
+    // keep the write and the revalidation in different milliseconds.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const first = await request("first");
+      vi.setSystemTime(new Date("2026-01-01T00:00:01Z"));
+      revalidateTag("cache-consumer-foreground-revalidate-inner", "max");
+      // A different outer key misses, and that outer scope persists the inner
+      // value, so it must wait for the stale inner entry to revalidate.
+      const second = await request("second");
+      await Promise.all(waitUntil);
+      expect(second.innerValue).not.toBe(first.innerValue);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes stale nested values before a background regeneration stores them", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
     const { cacheLife, setCacheHandler, MemoryCacheHandler } =
@@ -8190,10 +8711,10 @@ describe('"use cache" runtime', () => {
       for (let settled = 0; settled < waitUntil.length; settled = waitUntil.length) {
         await Promise.all(waitUntil);
       }
-      // Like Next.js, the outer regeneration used the stale inner value while the inner
-      // value regenerated in its own background task.
+      // Like Next.js since vercel/next.js#96731, the outer regeneration persists what it
+      // reads, so it regenerated the stale inner value first instead of storing it again.
       expect(innerCount).toBe(2);
-      await expect(request()).resolves.toBe("outer-2:inner-1");
+      await expect(request()).resolves.toBe("outer-2:inner-2");
     } finally {
       vi.useRealTimers();
     }
@@ -8309,6 +8830,234 @@ describe('"use cache" runtime', () => {
     await expect(invoke("fr")).resolves.toBe("early:2");
     await expect(invoke("en")).resolves.toBe("early:1");
     await expect(invoke("fr")).resolves.toBe("early:2");
+  });
+
+  // Ported from Next.js: getRenderResumeDataCache() and getPrerenderResumeDataCache()
+  // return null inside a cache scope (server/app-render/work-unit-async-storage.external.ts).
+  it("keeps nested caches out of the resume data cache", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { getRootParam, runWithRootParamsScope } =
+      await import("../packages/vinext/src/shims/root-params.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { _setResumeDataCacheCollector, _setResumeDataCacheSeed } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    const { createResumeDataCache } =
+      await import("../packages/vinext/src/shims/resume-data-cache.js");
+    setCacheHandler(new MemoryCacheHandler());
+
+    let outerCalls = 0;
+    const inner = registerCachedFunction(
+      async () => ({ countryCode: await getRootParam("countryCode") }),
+      "test:rdc-nested-inner",
+    );
+    const outer = registerCachedFunction(async () => {
+      outerCalls++;
+      return { ...(await inner()), outerCalls };
+    }, "test:rdc-nested-outer");
+    const invoke = <T>(
+      fn: () => Promise<T>,
+      countryCode: string,
+      rdc: {
+        collector?: ReturnType<typeof createResumeDataCache>;
+        seed?: ReturnType<typeof createResumeDataCache>;
+      },
+    ) =>
+      runWithRequestContext(createRequestContext(), () =>
+        runWithRootParamsScope({ countryCode }, () => {
+          _setResumeDataCacheCollector(rdc.collector ?? null);
+          _setResumeDataCacheSeed(rdc.seed ?? null);
+          return fn();
+        }),
+      );
+
+    // Only the outermost cache is collected.
+    const collector = createResumeDataCache();
+    await expect(invoke(outer, "us", { collector })).resolves.toEqual({
+      countryCode: "us",
+      outerCalls: 1,
+    });
+    expect([...collector.cache.keys()]).toEqual([expect.stringContaining("test:rdc-nested-outer")]);
+
+    // A seeded entry for the inner cache is not replayed inside the outer one.
+    const innerSeed = createResumeDataCache();
+    await invoke(inner, "us", { collector: innerSeed });
+    expect(innerSeed.cache.size).toBe(1);
+    setCacheHandler(new MemoryCacheHandler());
+    await expect(invoke(outer, "gb", { seed: innerSeed })).resolves.toEqual({
+      countryCode: "gb",
+      outerCalls: 2,
+    });
+  });
+
+  // Ported from Next.js: packages/next/src/server/lib/incremental-cache/index.ts
+  // (IncrementalCache.get reads the resume data cache before an on-demand
+  // revalidation bypasses persisted entries; vercel/next.js#101077)
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/data-cache-revalidation/data-cache-revalidation.test.ts
+  it("reads and collects unstable_cache entries through the resume data cache", async () => {
+    const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { _markPendingRevalidatedTag, _setResumeDataCacheCollector, _setResumeDataCacheSeed } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    const { createResumeDataCache } =
+      await import("../packages/vinext/src/shims/resume-data-cache.js");
+    setCacheHandler(new MemoryCacheHandler());
+
+    let calls = 0;
+    const cached = unstable_cache(async () => ++calls, ["rdc-unstable-cache"], {
+      tags: ["rdc-unstable"],
+    });
+    const invoke = (
+      rdc: {
+        collector?: ReturnType<typeof createResumeDataCache>;
+        seed?: ReturnType<typeof createResumeDataCache>;
+      },
+      context: Parameters<typeof createRequestContext>[0] = {},
+      before?: () => void,
+    ) =>
+      runWithRequestContext(createRequestContext(context), () => {
+        _setResumeDataCacheCollector(rdc.collector ?? null);
+        _setResumeDataCacheSeed(rdc.seed ?? null);
+        before?.();
+        return cached();
+      });
+
+    // A miss is collected, like a write.
+    const warmup = createResumeDataCache();
+    await expect(invoke({ collector: warmup })).resolves.toBe(1);
+    expect(warmup.fetch.size).toBe(1);
+    // So is a hit.
+    const hit = createResumeDataCache();
+    await expect(invoke({ collector: hit })).resolves.toBe(1);
+    expect([...hit.fetch.keys()]).toEqual([...warmup.fetch.keys()]);
+
+    // An on-demand revalidation reuses the render's resume data cache before
+    // it bypasses the stored entry...
+    setCacheHandler(new MemoryCacheHandler());
+    await expect(invoke({ seed: warmup }, { isOnDemandRevalidate: true })).resolves.toBe(1);
+    expect(calls).toBe(1);
+    // ...and still recomputes without one.
+    await expect(invoke({}, { isOnDemandRevalidate: true })).resolves.toBe(2);
+    // A tag this request revalidated bypasses it.
+    await expect(
+      invoke({ seed: warmup }, {}, () => _markPendingRevalidatedTag("rdc-unstable")),
+    ).resolves.toBe(3);
+  });
+
+  // Ported from Next.js: packages/next/src/server/use-cache/use-cache-wrapper.ts
+  // (background revalidation writes only to the cache handler; vercel/next.js#100447)
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache-swr/use-cache-swr.test.ts
+  it.each(["use cache", "unstable_cache"] as const)(
+    "keeps the stale %s value a render served in its resume data cache",
+    async (kind) => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const { _setResumeDataCacheCollector } =
+        await import("../packages/vinext/src/shims/cache-request-state.js");
+      const { createResumeDataCache } =
+        await import("../packages/vinext/src/shims/resume-data-cache.js");
+      let stale = false;
+      // Serves every stored entry as stale once asked to.
+      class StaleHandler extends MemoryCacheHandler {
+        override async get(...args: Parameters<InstanceType<typeof MemoryCacheHandler>["get"]>) {
+          const entry = await super.get(...args);
+          return entry && stale ? { ...entry, cacheState: "stale" as const } : entry;
+        }
+      }
+      setCacheHandler(new StaleHandler());
+
+      let calls = 0;
+      let regenerated!: () => void;
+      const regeneration = new Promise<void>((resolve) => (regenerated = resolve));
+      const generate = async () => {
+        calls++;
+        if (calls > 1) setTimeout(regenerated, 0);
+        return `value ${calls}`;
+      };
+      const cached =
+        kind === "use cache"
+          ? registerCachedFunction(generate, "test:rdc-stale-served")
+          : unstable_cache(generate, ["rdc-stale-served"]);
+      const collect = async () => {
+        const collector = createResumeDataCache();
+        const result = await runWithRequestContext(
+          createRequestContext({ unstableCacheRevalidation: "background" }),
+          async () => {
+            _setResumeDataCacheCollector(collector);
+            const value = await cached();
+            await regeneration;
+            // The regeneration's write settles after it returns.
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            return value;
+          },
+        );
+        return { collector, result };
+      };
+
+      try {
+        await runWithRequestContext(createRequestContext(), () => cached());
+        stale = true;
+        const { collector, result } = await collect();
+        expect(result).toBe("value 1");
+        expect(calls).toBe(2);
+        // The render's entry is still the value it served, not the regenerated one.
+        const entries = [...collector.cache.values(), ...collector.fetch.values()];
+        expect(entries).toHaveLength(1);
+        const body = entries[0].body ?? "";
+        const decoded = kind === "use cache" ? Buffer.from(body, "base64").toString("utf8") : body;
+        expect(decoded).toContain("value 1");
+        expect(decoded).not.toContain("value 2");
+      } finally {
+        setCacheHandler(new MemoryCacheHandler());
+      }
+    },
+  );
+
+  it("leaves a cache hit without a lifetime out of the resume data cache", async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    const { _setResumeDataCacheCollector } =
+      await import("../packages/vinext/src/shims/cache-request-state.js");
+    const { createResumeDataCache } =
+      await import("../packages/vinext/src/shims/resume-data-cache.js");
+    // A custom handler that enforces its own lifetime and returns none.
+    class LifetimelessHandler extends MemoryCacheHandler {
+      override async get(...args: Parameters<InstanceType<typeof MemoryCacheHandler>["get"]>) {
+        const entry = await super.get(...args);
+        return entry ? { ...entry, cacheControl: undefined } : entry;
+      }
+    }
+    setCacheHandler(new LifetimelessHandler());
+
+    const cached = registerCachedFunction(async () => "value", "test:rdc-lifetimeless");
+    const collect = async () => {
+      const collector = createResumeDataCache();
+      await runWithRequestContext(createRequestContext(), async () => {
+        _setResumeDataCacheCollector(collector);
+        await cached();
+      });
+      return collector.cache.size;
+    };
+
+    try {
+      await expect(collect()).resolves.toBe(1);
+      await expect(collect()).resolves.toBe(0);
+    } finally {
+      setCacheHandler(new MemoryCacheHandler());
+    }
   });
 
   // Ported from Next.js: test/e2e/app-dir/use-cache/use-cache.test.ts
@@ -9084,7 +9833,7 @@ describe('"use cache" runtime', () => {
         const outer = registerCachedFunction(async () => inner(), "test:private-nested-outer", "");
 
         await expect(outer()).rejects.toThrow(
-          /"use cache: private" must not be used within "use cache"/,
+          /`"use cache: private"` can't be nested inside `"use cache"`/,
         );
       } finally {
         setHeadersContext(null);
@@ -9574,7 +10323,7 @@ describe('"use cache" runtime', () => {
     // with the `$$isPage` marker.
     await expect(
       cached(asPageInvocation({ params: makeThenableParams({ slug: "same" }) })),
-    ).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    ).rejects.toThrow(/`searchParams` can't be read inside `"use cache"`/);
   });
 
   // Next.js: `makeErroringSearchParamsForUseCache` throws when `then` is read,
@@ -9603,7 +10352,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeThenableParams({ q: "first" }),
         }),
       ),
-    ).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    ).rejects.toThrow(/`searchParams` can't be read inside `"use cache"`/);
   });
 
   // Next.js: `makeErroringSearchParamsForUseCache` throws on every access, not
@@ -9653,14 +10402,14 @@ describe('"use cache" runtime', () => {
     } catch (error) {
       caught = error;
     }
-    expect(String(caught)).toMatch(/`searchParams` cannot be called inside "use cache"/);
+    expect(String(caught)).toMatch(/`searchParams` can't be read inside `"use cache"`/);
     // The caught access is still recorded on the request the value was made
     // for, like Next.js's `workStore.invalidDynamicUsageError`.
     await runWithRequestContext(requestContext, async () => {
       expect(consumeInvalidDynamicUsageError()).toBe(caught);
     });
     expect(() => Reflect.get(escaped!, "q")).toThrow(
-      /`searchParams` cannot be called inside "use cache"/,
+      /`searchParams` can't be read inside `"use cache"`/,
     );
 
     // Another "use cache" that catches the read still fails, so it can't
@@ -9676,7 +10425,7 @@ describe('"use cache" runtime', () => {
       "/fixture/app/cached/escape-fallback.tsx:default",
       "",
     );
-    await expect(fallsBack()).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    await expect(fallsBack()).rejects.toThrow(/`searchParams` can't be read inside `"use cache"`/);
 
     // A read inside another cache scope fails with the same error.
     const { unstable_cache } = await import("../packages/vinext/src/shims/cache.js");
@@ -9685,7 +10434,7 @@ describe('"use cache" runtime', () => {
       ["escaped-search-params"],
     );
     await expect(readsEscaped()).rejects.toThrow(
-      /`searchParams` cannot be called inside "use cache"/,
+      /`searchParams` can't be read inside `"use cache"`/,
     );
   });
 
@@ -9819,7 +10568,7 @@ describe('"use cache" runtime', () => {
     );
     await expect(
       readsSearchParams({ params: makeThenableParams({ slug: "same" }), $$isPage: true }),
-    ).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    ).rejects.toThrow(/`searchParams` can't be read inside `"use cache"`/);
   });
 
   // Ported from Next.js: resolve-metadata.ts `createSegmentProps` marks a
@@ -10140,7 +10889,7 @@ describe('"use cache" runtime', () => {
         envelope,
         asPageInvocation({ params: makeThenableParams({ slug: "same" }) }),
       ),
-    ).rejects.toThrow(/`searchParams` cannot be called inside "use cache"/);
+    ).rejects.toThrow(/`searchParams` can't be read inside `"use cache"`/);
   });
 
   it('rejects app page searchParams access inside page default "use cache"', async () => {
@@ -10174,7 +10923,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeObservedAppPageSearchParamsThenable({ q: "first" }),
         }),
       ),
-    ).rejects.toThrow(/cannot be called inside "use cache"/);
+    ).rejects.toThrow(/can't be (read|called) inside `"use cache"`/);
     expect(callCount).toBe(1);
 
     await expect(
@@ -10184,7 +10933,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeObservedAppPageSearchParamsThenable({ q: "second" }),
         }),
       ),
-    ).rejects.toThrow(/cannot be called inside "use cache"/);
+    ).rejects.toThrow(/can't be (read|called) inside `"use cache"`/);
     expect(callCount).toBe(2);
   });
 
@@ -10223,7 +10972,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeObservedAppPageSearchParamsThenable({ q: "first" }),
         }),
       ),
-    ).rejects.toThrow(/cannot be called inside "use cache"/);
+    ).rejects.toThrow(/can't be (read|called) inside `"use cache"`/);
     expect(callCount).toBe(1);
 
     await expect(
@@ -10233,7 +10982,7 @@ describe('"use cache" runtime', () => {
           searchParams: makeObservedAppPageSearchParamsThenable({ q: "second" }),
         }),
       ),
-    ).rejects.toThrow(/cannot be called inside "use cache"/);
+    ).rejects.toThrow(/can't be (read|called) inside `"use cache"`/);
     expect(callCount).toBe(2);
   });
 
@@ -10362,9 +11111,9 @@ describe('"use cache" runtime', () => {
       }
 
       expect(thrown).toBeDefined();
-      expect(thrown!.message).toContain("revalidate");
-      expect(thrown!.message).toContain('"use cache"');
-      expect(thrown!.message).toContain("not allowed");
+      expect(thrown!.message).toBe(
+        'A nested `"use cache"` with `revalidate: 0` is inside an outer `"use cache"` that has no `cacheLife()`. Add `cacheLife()` to the outer one to choose whether to prerender it with a non-zero `revalidate` or keep it dynamic with `revalidate: 0`.\nLearn more: https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife',
+      );
       expect(thrown!.cause).toBeDefined();
       expect((thrown!.cause as Error).message).toContain("dynamic cache life");
       expect((thrown!.cause as Error).name).toContain("Nested dynamic");
@@ -10406,13 +11155,46 @@ describe('"use cache" runtime', () => {
         }
 
         expect(thrown).toBeDefined();
-        expect(thrown!.message).toContain("expire");
-        expect(thrown!.message).toContain('"use cache"');
-        expect(thrown!.message).toContain("not allowed");
+        expect(thrown!.message).toBe(
+          'A nested `"use cache"` with a short `expire` (under 5 minutes) is inside an outer `"use cache"` that has no `cacheLife()`. Add `cacheLife()` to the outer one to choose whether to prerender it with a longer `expire` or keep it dynamic with a short `expire`.\nLearn more: https://nextjs.org/docs/messages/nested-use-cache-no-explicit-cachelife',
+        );
         expect(thrown!.cause).toBeDefined();
         expect((thrown!.cause as Error).message).toContain("dynamic cache life");
       }
       expect(innerCalls).toBe(1);
+    });
+  });
+
+  it("does not throw the nested-dynamic error when the default cacheLife profile is itself dynamic (prerender)", async () => {
+    // Next.js test/e2e/app-dir/use-cache-default-profile-expire-zero: with
+    // `cacheLife: { default: { expire: 0 } }` every cache is left out of the
+    // prerender by default, so a short inner life under an outer without
+    // `cacheLife()` degrades nothing and stays a dynamic hole.
+    await withPrerenderFlag(async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler, cacheLife } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const { cacheLifeProfiles } =
+        await import("../packages/vinext/src/shims/cache-request-state.js");
+      setCacheHandler(new MemoryCacheHandler());
+
+      const previousDefault = cacheLifeProfiles.default;
+      cacheLifeProfiles.default = { ...previousDefault, expire: 0 };
+      try {
+        const innerCached = registerCachedFunction(async () => {
+          cacheLife({ expire: 60 });
+          return "inner";
+        }, "test:nested-default-dynamic-inner");
+        const outerCached = registerCachedFunction(
+          async () => `outer-${await innerCached()}`,
+          "test:nested-default-dynamic-outer",
+        );
+
+        await expect(outerCached()).resolves.toBe("outer-inner");
+      } finally {
+        cacheLifeProfiles.default = previousDefault;
+      }
     });
   });
 
@@ -10496,10 +11278,8 @@ describe('"use cache" runtime', () => {
       }
 
       expect(thrown).toBeDefined();
-      expect(thrown!.message).toContain("revalidate");
-      // In dev, the message should say "in development", not
-      // "during prerendering", since no prerendering is happening.
-      expect(thrown!.message).toContain("in development");
+      // Like Next.js, the message names neither prerendering nor development.
+      expect(thrown!.message).toContain("with `revalidate: 0`");
       expect(thrown!.message).not.toContain("during prerendering");
     } finally {
       if (previousPrerender === undefined) delete env.VINEXT_PRERENDER;
@@ -10591,7 +11371,7 @@ describe('"use cache" runtime', () => {
         return await innerCached();
       }, "test:per-field-explicit-outer");
 
-      await expect(outerCached()).rejects.toThrow(/zero `revalidate`/);
+      await expect(outerCached()).rejects.toThrow(/A nested `"use cache"` with `revalidate: 0`/);
     });
   });
 
@@ -10614,7 +11394,7 @@ describe('"use cache" runtime', () => {
         "test:caught-dynamic-outer",
       );
 
-      await expect(outerCached()).rejects.toThrow(/zero `revalidate`/);
+      await expect(outerCached()).rejects.toThrow(/A nested `"use cache"` with `revalidate: 0`/);
     });
   });
 
@@ -12085,14 +12865,16 @@ describe("double-encoded path handling in middleware", () => {
       },
     ]);
     expect(code).toContain("createAppRscRouteMatcher as __createAppRscRouteMatcher");
-    expect(code).toContain("return __routeMatcher.matchRoute(url);");
-    expect(code).toContain("return __routeMatcher.matchRequestRoute(url);");
+    // The entry forwards the routes a request excludes (e.g. an interception
+    // source already tried) to the shared matcher.
+    expect(code).toContain("return __routeMatcher.matchRoute(url, excludedRoutes);");
+    expect(code).toContain("return __routeMatcher.matchRequestRoute(url, excludedRoutes);");
 
     const routeMatchingSource = await readFile(
       new URL("../packages/vinext/src/server/app-rsc-route-matching.ts", import.meta.url),
       "utf8",
     );
-    expect(routeMatchingSource).toContain("trieMatchRaw(routeTrie");
+    expect(routeMatchingSource).toContain("trieMatchRaw(trieExcluding(excludedRoutes), rawParts)");
     expect(routeMatchingSource).toContain("canonicalizeAppPageParams(result.params)");
     const segmentStateSource = await readFile(
       new URL("../packages/vinext/src/server/app-page-segment-state.ts", import.meta.url),
@@ -12174,7 +12956,6 @@ describe("double-encoded path handling in middleware", () => {
           "next-router-segment-prefetch": "/dashboard",
           "next-hmr-refresh": "1",
           "x-vinext-rsc-state-fingerprint": "state-a",
-          "x-vinext-mounted-layouts": "0123456789abcdef",
           "x-user-visible": "keep",
         },
       }),
@@ -12186,9 +12967,46 @@ describe("double-encoded path handling in middleware", () => {
     expect(capturedHeaders?.get("next-router-prefetch")).toBeNull();
     expect(capturedHeaders?.get("next-router-segment-prefetch")).toBeNull();
     expect(capturedHeaders?.get("x-vinext-rsc-state-fingerprint")).toBeNull();
-    expect(capturedHeaders?.get("x-vinext-mounted-layouts")).toBeNull();
     expect(capturedHeaders?.get("next-hmr-refresh")).toBeNull();
     expect(capturedHeaders?.get("x-user-visible")).toBe("keep");
+  });
+
+  it("App Router middleware matcher conditions test the inbound Flight headers", async () => {
+    // Next.js matches middleware against the request as it arrived and only
+    // then strips FLIGHT_HEADERS for the middleware itself, so a matcher that
+    // excludes prefetches skips them. Ported from the Next.js fixture
+    // test/e2e/app-dir/concurrent-navigations/proxy.ts (mismatching-prefetch).
+    const { applyAppMiddleware } = await import("../packages/vinext/src/server/app-middleware.js");
+    const seen: Array<string | null> = [];
+    const module = {
+      default: (req: Request) => {
+        seen.push(req.headers.get("next-router-prefetch"));
+        return new Response(null, { headers: { "x-middleware-next": "1" } });
+      },
+      config: {
+        matcher: [
+          { source: "/:path*", missing: [{ type: "header", key: "Next-Router-Prefetch" }] },
+        ],
+      },
+    };
+    const run = (headers: Record<string, string>) =>
+      applyAppMiddleware({
+        cleanPathname: "/dynamic-page/a",
+        context: { headers: null, requestHeaders: null, status: null },
+        isProxy: true,
+        module,
+        request: new Request("http://localhost:3000/dynamic-page/a", { headers }),
+      });
+
+    const prefetch = await run({ rsc: "1", "next-router-prefetch": "1" });
+    expect(prefetch.kind).toBe("continue");
+    expect(prefetch.matched).toBe(false);
+    expect(seen).toEqual([]);
+
+    const navigation = await run({ rsc: "1" });
+    expect(navigation.matched).toBe(true);
+    // The middleware itself still never sees the Flight headers.
+    expect(seen).toEqual([null]);
   });
 
   it("App Router Flight header stripping does not lock the original request body", async () => {
@@ -15001,14 +15819,11 @@ describe("middleware request header overrides", () => {
     });
   });
 
-  it("next/headers applyMiddlewareRequestHeaders invalidates headers() snapshot taken before the override", async () => {
-    // Regression: a middleware that reads `headers()` (or `cookies()`) before
-    // applying a request-header override would prime a sealed read-only
-    // snapshot built from the *pre*-override request. Discovered with
-    // @clerk/nextjs whose `clerkClient()` reads `headers()` via
-    // `buildRequestLike()` during middleware execution; before the fix, the
-    // Server Component subsequently received the stale snapshot and saw the
-    // pre-override credentials and missing middleware-injected headers.
+  it("next/headers applyMiddlewareRequestHeaders updates the existing live headers() view", async () => {
+    // Next.js keeps headers() live across Proxy/middleware writes while
+    // cookies() remains a parsed snapshot.
+    // Ported from Next.js: test/e2e/app-dir/proxy-headers-live-view/
+    // https://github.com/vercel/next.js/blob/3c97df56ead9d1df81b36f891ba5ac0724c4eec0/test/e2e/app-dir/proxy-headers-live-view/proxy.ts
     const {
       applyMiddlewareRequestHeaders,
       cookies,
@@ -15026,8 +15841,7 @@ describe("middleware request header overrides", () => {
     });
 
     await runWithHeadersContext(headersContextFromRequest(request), async () => {
-      // 1. Prime the sealed snapshot — this is exactly what
-      //    `clerkMiddleware()` does internally via `buildRequestLike()`.
+      // 1. Obtain the request views before middleware applies its override.
       const preHeadersPromise = headers();
       const preCookiesPromise = cookies();
       const preHeaders = await preHeadersPromise;
@@ -15049,20 +15863,29 @@ describe("middleware request header overrides", () => {
         }),
       );
 
-      // 3. A subsequent `headers()` call — for example from the Server
-      //    Component's render — must observe the override, not the snapshot
-      //    captured in step 1.
+      // 3. Both the existing and subsequent headers() reads must observe the
+      //    override through the same live view. cookies() intentionally keeps
+      //    its snapshot behavior.
       const postHeadersPromise = headers();
       const postCookiesPromise = cookies();
       const postHeaders = await postHeadersPromise;
       const postCookies = await postCookiesPromise;
 
-      expect(postHeadersPromise).not.toBe(preHeadersPromise);
+      expect(postHeadersPromise).toBe(preHeadersPromise);
+      expect(postHeaders).toBe(preHeaders);
       expect(postCookiesPromise).not.toBe(preCookiesPromise);
+      expect(preHeaders.get("authorization")).toBeNull();
+      expect(preHeaders.get("cookie")).toBeNull();
+      expect(preHeaders.get("x-keep")).toBe("updated");
+      expect(preHeaders.get("x-added")).toBe("1");
       expect(postHeaders.get("authorization")).toBeNull();
       expect(postHeaders.get("cookie")).toBeNull();
       expect(postHeaders.get("x-keep")).toBe("updated");
       expect(postHeaders.get("x-added")).toBe("1");
+      expect(preCookies.getAll()).toEqual([
+        { name: "a", value: "1" },
+        { name: "b", value: "2" },
+      ]);
       expect(postCookies.getAll()).toEqual([]);
     });
   });
@@ -17549,6 +18372,357 @@ describe("matchRedirect destination param substitution", () => {
       });
     }
   });
+
+  it("percent-encodes has captures substituted into an external redirect host", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    const redirects = [
+      {
+        source: "/go",
+        has: [{ type: "query" as const, key: "tenant", value: "(?<tenant>.*)" }],
+        destination: "https://:tenant.example.com/:tenant?t=:tenant",
+        permanent: false,
+      },
+    ];
+    const match = (tenant: string) =>
+      matchRedirect("/go", redirects, { ...emptyCtx, query: new URLSearchParams({ tenant }) });
+
+    expect(match("acme")?.destination).toBe("https://acme.example.com/acme?t=acme");
+    // A decoded capture must not be able to end the authority and move the
+    // Location to another host. Path and query keep their verbatim rules.
+    for (const tenant of ["attacker.test#", "attacker.test/", "@attacker.test/", "a:1"]) {
+      const destination = match(tenant)!.destination;
+      expect(destination.startsWith("https://")).toBe(true);
+      expect(URL.canParse(destination)).toBe(false);
+    }
+    expect(match("attacker.test#")?.destination).toBe(
+      "https://attacker.test%23.example.com/attacker.test#?t=attacker.test#",
+    );
+  });
+
+  it("encodes a host capture after a scheme supplied by a param", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    const result = matchRedirect(
+      "/go",
+      [
+        {
+          source: "/go",
+          has: [
+            { type: "query" as const, key: "proto", value: "(?<proto>.*)" },
+            { type: "query" as const, key: "h", value: "(?<h>.*)" },
+          ],
+          destination: ":proto::h.example.com/",
+          permanent: false,
+        },
+      ],
+      { ...emptyCtx, query: new URLSearchParams({ proto: "http", h: "attacker.test#" }) },
+    );
+
+    expect(result?.destination).toBe("http:attacker.test%23.example.com/");
+    expect(URL.canParse(result!.destination)).toBe(false);
+  });
+
+  it("encodes a host capture behind whitespace the URL parser ignores", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    for (const destination of [" https://:h.example.com/", "ht\ttps://:h.example.com/\n"]) {
+      const result = matchRedirect(
+        "/go",
+        [
+          {
+            source: "/go",
+            has: [{ type: "query" as const, key: "h", value: "(?<h>.*)" }],
+            destination,
+            permanent: false,
+          },
+        ],
+        { ...emptyCtx, query: new URLSearchParams({ h: "attacker.test#" }) },
+      );
+      expect(result?.destination).toBe("https://attacker.test%23.example.com/");
+    }
+  });
+
+  it("substitutes params verbatim after a non-special scheme without an authority", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    const redirects = [
+      { source: "/mail/:email", destination: "mailto::email", permanent: false },
+      { source: "/call/:n", destination: "tel::n", permanent: false },
+    ];
+
+    expect(matchRedirect("/mail/team@example.com", redirects, emptyCtx)?.destination).toBe(
+      "mailto:team@example.com",
+    );
+    expect(matchRedirect("/call/+15550100", redirects, emptyCtx)?.destination).toBe(
+      "tel:+15550100",
+    );
+  });
+
+  it("follows each scheme's authority rules for non-http redirect destinations", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    const redirect = (destination: string, value: string) =>
+      matchRedirect(
+        "/go",
+        [
+          {
+            source: "/go",
+            has: [{ type: "query" as const, key: "v", value: "(?<v>.*)" }],
+            destination,
+            permanent: false,
+          },
+        ],
+        { ...emptyCtx, query: new URLSearchParams({ v: value }) },
+      )?.destination;
+
+    // `\` is authority data in a non-special URL, so the param is still in
+    // the authority and gets encoded.
+    const nonSpecial = redirect("foo://safe.example\\:v/landing", "@attacker.test")!;
+    expect(nonSpecial).toBe("foo://safe.example\\%40attacker.test/landing");
+    expect(URL.canParse(nonSpecial)).toBe(false);
+    // `file:///` has an empty authority; the param after it is path text.
+    expect(redirect("file:///:v", "tmp/report.pdf")).toBe("file:///tmp/report.pdf");
+    expect(redirect("foo:///:v", "a/b")).toBe("foo:///a/b");
+  });
+
+  it("keeps a host-type capture redirect working", async () => {
+    const { matchRedirect } = await import("../packages/vinext/src/config/config-matchers.js");
+    // Ported from Next.js test/integration/custom-routes (has-redirect-6).
+    const result = matchRedirect(
+      "/has-redirect-6",
+      [
+        {
+          source: "/has-redirect-6",
+          has: [{ type: "host" as const, key: "", value: "(?<subdomain>.*)-test.example.com" }],
+          destination: "https://:subdomain.example.com/some-path/end?a=b",
+          permanent: false,
+        },
+      ],
+      { ...emptyCtx, host: "hello-test.example.com" },
+    );
+
+    expect(result?.destination).toBe("https://hello.example.com/some-path/end?a=b");
+  });
+});
+
+// Ported from Next.js: test/e2e/custom-routes/custom-routes.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/custom-routes/custom-routes.test.ts
+// (has-redirect-2, has-rewrite-2, has-redirect-6) and the `matchHas` captures in
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/router/utils/prepare-destination.ts
+describe("matchRedirect/matchRewrite has captures parity with Next.js matchHas", () => {
+  type Rule = { has?: HasCondition[]; missing?: HasCondition[]; destination: string };
+  type Request = {
+    headers?: Record<string, string>;
+    cookies?: Record<string, string>;
+    search?: string;
+    host?: string;
+  };
+
+  async function resolve(
+    kind: "redirect" | "rewrite",
+    rule: Rule,
+    request: Request,
+    source = "/source",
+    pathname = "/source",
+  ): Promise<string | null> {
+    const { matchRedirect, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const ctx = {
+      headers: new Headers(request.headers),
+      cookies: request.cookies ?? {},
+      query: new URLSearchParams(request.search),
+      host: request.host ?? "localhost",
+    };
+    const config = { source, ...rule };
+    if (kind === "rewrite") return matchRewrite(pathname, [config], ctx);
+    return matchRedirect(pathname, [{ ...config, permanent: false }], ctx)?.destination ?? null;
+  }
+
+  describe.each(["redirect", "rewrite"] as const)("%s", (kind) => {
+    // A condition without a value exposes the matched value under its key,
+    // reduced to letters (header keys are lowercased first, cookie keys are not).
+    // Destinations use the param in the path, so a rewrite does not also append
+    // it to the query.
+    it.each<[string, Rule, Request, string]>([
+      [
+        "query key (has-redirect-2, has-rewrite-2)",
+        { has: [{ type: "query", key: "my-query" }], destination: "/dest/:myquery" },
+        { search: "?my-query=hellooo" },
+        "/dest/hellooo",
+      ],
+      [
+        "header key",
+        { has: [{ type: "header", key: "x-my-header" }], destination: "/dest/:xmyheader" },
+        { headers: { "x-my-header": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "header key lowercased before it is sanitized",
+        { has: [{ type: "header", key: "X-My-Header" }], destination: "/dest/:xmyheader" },
+        { headers: { "x-my-header": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "cookie key",
+        { has: [{ type: "cookie", key: "my-cookie" }], destination: "/dest/:mycookie" },
+        { cookies: { "my-cookie": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "cookie key keeps its case",
+        { has: [{ type: "cookie", key: "My-Cookie" }], destination: "/dest/:MyCookie" },
+        { cookies: { "My-Cookie": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "key characters other than letters are dropped",
+        { has: [{ type: "query", key: "a_b-c1" }], destination: "/dest/:abc" },
+        { search: "?a_b-c1=hello" },
+        "/dest/hello",
+      ],
+      [
+        "host regex without named groups",
+        {
+          has: [{ type: "host", key: "", value: ".*\\.example\\.com" }],
+          destination: "/dest/:host",
+        },
+        { host: "sub.example.com" },
+        "/dest/sub.example.com",
+      ],
+      [
+        "value-less key beside named groups on the first duplicate query value",
+        {
+          has: [
+            { type: "query", key: "my-query" },
+            { type: "query", key: "role", value: "(?<role>.+)" },
+          ],
+          destination: "/dest/:myquery/:role",
+        },
+        { search: "?my-query=hellooo&role=admin&role=guest" },
+        "/dest/hellooo/admin",
+      ],
+    ])("captures the %s", async (_name, rule, request, expected) => {
+      expect(await resolve(kind, rule, request)).toBe(expected);
+    });
+
+    // A value regex exposes only its named groups, except that a host regex
+    // without named groups exposes the matched host as `host`.
+    it.each<[string, Rule, Request, string]>([
+      [
+        "header",
+        {
+          has: [{ type: "header", key: "x-my-header", value: ".+" }],
+          destination: "/dest?value=:xmyheader",
+        },
+        { headers: { "x-my-header": "hello" } },
+        "/dest?value=:xmyheader",
+      ],
+      [
+        "cookie",
+        {
+          has: [{ type: "cookie", key: "my-cookie", value: ".+" }],
+          destination: "/dest?value=:mycookie",
+        },
+        { cookies: { "my-cookie": "hello" } },
+        "/dest?value=:mycookie",
+      ],
+      [
+        "query",
+        {
+          has: [{ type: "query", key: "my-query", value: ".+" }],
+          destination: "/dest?value=:myquery",
+        },
+        { search: "?my-query=hello" },
+        "/dest?value=:myquery",
+      ],
+    ])("does not add the key for a %s value regex", async (_name, rule, request, expected) => {
+      expect(await resolve(kind, rule, request)).toBe(expected);
+    });
+
+    // Ported from has-redirect-6: named groups win over the group-less `host`
+    // capture, so `:host` stays a literal in the destination.
+    it("does not add `host` for a host regex with named groups (has-redirect-6)", async () => {
+      const rule: Rule = {
+        has: [{ type: "host", key: "", value: "(?<subdomain>.*)-test\\.example\\.com" }],
+        destination: "/dest/:subdomain?host=:host",
+      };
+      expect(await resolve(kind, rule, { host: "hello-test.example.com" })).toBe(
+        "/dest/hello?host=:host",
+      );
+    });
+
+    // Ported from has-redirect-2 and has-rewrite-2. Next.js appends a rewrite's
+    // captures to the destination query when the path uses none of them.
+    it("substitutes a value-less query key in the destination query (has-redirect-2, has-rewrite-2)", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "my-query" }],
+        destination: "/another?value=:myquery",
+      };
+      const request = { search: "?my-query=hellooo" };
+      expect(await resolve(kind, rule, request)).toBe(
+        kind === "redirect" ? "/another?value=hellooo" : "/another?value=hellooo&myquery=hellooo",
+      );
+      expect(await resolve(kind, rule, {})).toBeNull();
+    });
+
+    it("does not capture from missing conditions", async () => {
+      const rule: Rule = {
+        missing: [{ type: "query", key: "my-query" }],
+        destination: "/dest?value=:myquery",
+      };
+      expect(await resolve(kind, rule, {})).toBe("/dest?value=:myquery");
+      expect(await resolve(kind, rule, { search: "?my-query=hello" })).toBeNull();
+    });
+
+    // Next.js matchHas requires a truthy value for `has`, and treats a falsy
+    // value as absent for `missing`.
+    it.each<[string, HasCondition, Request]>([
+      ["query", { type: "query", key: "my-query" }, { search: "?my-query=" }],
+      ["header", { type: "header", key: "x-my-header" }, { headers: { "x-my-header": "" } }],
+      ["cookie", { type: "cookie", key: "my-cookie" }, { cookies: { "my-cookie": "" } }],
+    ])("treats an empty %s value as absent", async (_name, condition, request) => {
+      const destination = "/dest?value=:key";
+      expect(await resolve(kind, { has: [condition], destination }, request)).toBeNull();
+      expect(await resolve(kind, { missing: [condition], destination }, request)).toBe(destination);
+    });
+
+    // Next.js builds an array for a duplicate query key, so compiling a
+    // destination that uses its key throws. vinext instead captures the first
+    // value, like the duplicate-key conditions (#5094) and
+    // `URLSearchParams.get()`, and an empty first value still satisfies the
+    // presence check without being captured.
+    it("captures the first value of a value-less query condition on a duplicate key", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "my-query" }],
+        destination: "/dest/:myquery",
+      };
+      expect(await resolve(kind, rule, { search: "?my-query=a&my-query=b" })).toBe("/dest/a");
+      expect(
+        await resolve(kind, { ...rule, destination: "/dest" }, { search: "?my-query=&my-query=b" }),
+      ).toBe("/dest");
+    });
+
+    // A key without letters has no param name, so nothing is captured and a
+    // `:` in the destination (here the scheme) is left alone.
+    it("captures nothing for a key without letters", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "123" }],
+        destination: "https://example.com/dest",
+      };
+      expect(await resolve(kind, rule, { search: "?123=hello" })).toBe("https://example.com/dest");
+    });
+  });
+
+  it("captures a value-less has key in locale-static redirect rules", async () => {
+    const rule: Rule = {
+      has: [{ type: "query", key: "my-query" }],
+      destination: "/new?locale=:locale&value=:myquery",
+    };
+    const request = { search: "?my-query=hello" };
+    const source = "/:locale(en|fr)?/docs";
+    expect(await resolve("redirect", rule, request, source, "/docs")).toBe(
+      "/new?locale=&value=hello",
+    );
+    expect(await resolve("redirect", rule, request, source, "/fr/docs")).toBe(
+      "/new?locale=fr&value=hello",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -17982,6 +19156,123 @@ describe("next/font/local shim", () => {
     expect(woff!.type).toBe("font/woff");
   });
 
+  // cloudflare/vinext#4743: Next.js's _document marks a local font preload
+  // size-adjusted when the font has a metric-adjusted fallback.
+  it("marks local font preloads that use an adjusted fallback", async () => {
+    const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
+    const localFont = fontLocal.default;
+
+    localFont({
+      src: "/assets/adjusted-local-abc.woff2",
+      _vinext: {
+        font: {
+          // vinext:local-fonts passes the font's binding name as the family
+          // (plugins/fonts.ts), an identifier like this one.
+          family: "AdjustedLocal",
+          adjustedFallbackCSS:
+            "@font-face { font-family: 'AdjustedLocal Fallback'; size-adjust: 95%; }",
+        },
+      },
+    } as any);
+    localFont({ src: "/assets/plain-local-abc.woff2" });
+
+    const preloads = fontLocal.getSSRFontPreloads();
+    expect(preloads.find((p) => p.href === "/assets/adjusted-local-abc.woff2")?.sizeAdjusted).toBe(
+      true,
+    );
+    expect(preloads.find((p) => p.href === "/assets/plain-local-abc.woff2")?.sizeAdjusted).toBe(
+      false,
+    );
+  });
+
+  // With an absolute assetPrefix, Vite names a font asset by its CDN URL, which
+  // Next.js preloads too. A CSS module call keeps the size-adjusted marker.
+  it("collects preload data for fonts on an absolute assetPrefix", async () => {
+    const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
+    const href = "https://cdn.example.com/_next/static/media/cdn-local.abc.woff2";
+    fontLocal.default({ src: href });
+    expect(fontLocal.getSSRFontPreloads()).toContainEqual({
+      href,
+      type: "font/woff2",
+      sizeAdjusted: false,
+    });
+
+    const { createFontLoader, getSSRFontPreloads } =
+      await import("../packages/vinext/src/shims/font-google.js");
+    const googleHref = "https://cdn.example.com/_next/static/media/cdn-google.abc.woff2";
+    createFontLoader("Cdn Font")({
+      subsets: ["latin"],
+      _vinext: {
+        font: {
+          selfHostedCSS: `@font-face{font-family:'Cdn Font';src:url(${googleHref})}`,
+          preloadUrls: [googleHref],
+          adjustedFallbackCSS: "@font-face { font-family: 'Cdn Font Fallback'; size-adjust: 95%; }",
+          cssModule: true,
+        },
+      },
+    });
+    expect(getSSRFontPreloads()).toContainEqual({
+      href: googleHref,
+      type: "font/woff2",
+      sizeAdjusted: true,
+    });
+  });
+
+  // cloudflare/vinext#4975: a CSS module call registers no text rules on the
+  // server, so none of its CSS rides in the document's inline style or the RSC
+  // payload, and it returns the class names its CSS module defines.
+  it("leaves the rules of CSS module calls to their CSS module", async () => {
+    const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
+    const options = {
+      src: "./css-module-local.woff2",
+      variable: "--font-css-module-local",
+      _vinext: { font: { family: "cssModuleLocal", id: "cssmodule1" } },
+    } as const;
+    const local = fontLocal.default({
+      ...options,
+      _vinext: { font: { ...options._vinext.font, cssModule: true } },
+    } as any);
+    expect(local.className).toBe("__font_local_cssmodule1");
+    expect(local.variable).toBe("__variable_local_cssmodule1");
+    const localCss = fontLocal.getLocalFontCss(options as any);
+    expect(localCss).toContain("@font-face");
+    expect(localCss).toContain(".__font_local_cssmodule1");
+    expect(localCss).toContain(".__variable_local_cssmodule1 { --font-css-module-local:");
+    expect(fontLocal.getSSRFontStyles().join("\n")).not.toContain("cssmodule1");
+
+    const google = await import("../packages/vinext/src/shims/font-google-base.js");
+    const internal = {
+      selfHostedCSSUrl: "/assets/_vinext_fonts/css-module/font.abc.css",
+      adjustedFallbackCSS: "@font-face { font-family: 'Css Module Font Fallback'; }",
+    };
+    const result = google.createFontLoader("Css Module Font")({
+      variable: "--font-css-module",
+      _vinext: { font: { ...internal, preloadUrls: [], cssModule: true } },
+    });
+    const googleCss = google.getGoogleFontCss(
+      "Css Module Font",
+      { variable: "--font-css-module", _vinext: { font: internal } },
+      "@font-face { font-family: 'Css Module Font'; }",
+    );
+    expect(googleCss).toContain(`.${result.className}`);
+    expect(googleCss).toContain(`.${result.variable} { --font-css-module:`);
+    expect(googleCss).toContain("'Css Module Font Fallback'");
+    const googleStyles = google.getSSRFontStyles().join("\n");
+    expect(googleStyles).not.toContain(result.className);
+    expect(googleStyles).not.toContain("Css Module Font Fallback");
+    expect(google.getSSRFontLinks()).not.toContain(internal.selfHostedCSSUrl);
+
+    // The browser's copy of the module gets the same payload without the CSS
+    // module flag and with plain preload URLs: the same call keeps the same
+    // classes, as Next.js names them after the call's CSS module.
+    const fromClient = google.createFontLoader("Css Module Font")({
+      variable: "--font-css-module",
+      _vinext: { font: { ...internal, preloadUrls: ["/assets/_vinext_fonts/css-module/a.woff2"] } },
+    });
+    expect(fromClient.className).toBe(result.className);
+    expect(fromClient.variable).toBe(result.variable);
+  });
+
   it("does not collect preload data for relative URLs", async () => {
     const fontLocal = await import("../packages/vinext/src/shims/font-local.js");
     const localFont = fontLocal.default;
@@ -18341,14 +19632,16 @@ describe("next/dynamic shim", () => {
   });
 
   it("returns a component for SSR-enabled dynamic imports", async () => {
-    const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
     const FakeComponent = () => React.createElement("div", null, "Hello from dynamic");
     const DynamicComponent = dynamic(() => Promise.resolve({ default: FakeComponent }));
 
-    // renderToReadableStream handles React.lazy + Suspense
+    // Outside an App Router tree, the Pages Router preloads before rendering.
+    await flushPreloads();
     const stream = await renderToReadableStream(React.createElement(DynamicComponent));
     await stream.allReady;
     const html = await new Response(stream).text();
@@ -18423,13 +19716,15 @@ describe("next/dynamic shim", () => {
   });
 
   it("accepts module without default export (bare component)", async () => {
-    const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
     const BareComponent = () => React.createElement("p", null, "Bare export");
     const DynamicComponent = dynamic(() => Promise.resolve(BareComponent));
 
+    await flushPreloads();
     const stream = await renderToReadableStream(React.createElement(DynamicComponent));
     await stream.allReady;
     const html = await new Response(stream).text();
@@ -18437,7 +19732,8 @@ describe("next/dynamic shim", () => {
   });
 
   it("forwards props to the underlying component", async () => {
-    const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -18445,6 +19741,7 @@ describe("next/dynamic shim", () => {
       React.createElement("span", null, `Hello ${name}`);
     const DynamicGreeter = dynamic(() => Promise.resolve({ default: Greeter }));
 
+    await flushPreloads();
     const stream = await renderToReadableStream(
       React.createElement(DynamicGreeter, { name: "World" }),
     );
@@ -18455,6 +19752,8 @@ describe("next/dynamic shim", () => {
 
   it("renders loading fallback when component not yet resolved (SSR)", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -18467,8 +19766,10 @@ describe("next/dynamic shim", () => {
 
     const DynamicSlow = dynamic(() => loaderPromise as any, { loading: Loading });
 
-    // Start streaming — the shell includes the Suspense fallback
-    const stream = await renderToReadableStream(React.createElement(DynamicSlow));
+    // Start streaming — in an App Router tree, the shell includes the Suspense fallback
+    const stream = await renderToReadableStream(
+      withAppRouterTree(React.createElement(DynamicSlow)),
+    );
     // Resolve the loader so the stream can complete
     resolveLoader({ default: SlowComponent });
     await stream.allReady;
@@ -18480,6 +19781,8 @@ describe("next/dynamic shim", () => {
 
   it("streaming renderer resolves multiple dynamic components", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -18493,12 +19796,12 @@ describe("next/dynamic shim", () => {
       () => new Promise<any>((r) => setTimeout(() => r({ default: CompB }), 10)),
     );
 
-    // renderToReadableStream handles React.lazy via Suspense
-    const streamA = await renderToReadableStream(React.createElement(DynA));
+    // In an App Router tree, renderToReadableStream waits for React.lazy
+    const streamA = await renderToReadableStream(withAppRouterTree(React.createElement(DynA)));
     await streamA.allReady;
     const htmlA = await new Response(streamA).text();
 
-    const streamB = await renderToReadableStream(React.createElement(DynB));
+    const streamB = await renderToReadableStream(withAppRouterTree(React.createElement(DynB)));
     await streamB.allReady;
     const htmlB = await new Response(streamB).text();
 
@@ -18506,16 +19809,24 @@ describe("next/dynamic shim", () => {
     expect(htmlB).toContain("Component B");
   });
 
-  it("flushPreloads remains an immediate no-op across repeated calls", async () => {
-    const { flushPreloads } = await import("../packages/vinext/src/shims/dynamic.js");
+  it("flushPreloads resolves once every dynamic() has loaded", async () => {
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
 
+    let loaded = false;
+    dynamic(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      loaded = true;
+      return { default: () => null };
+    });
     await flushPreloads();
-    const result = await flushPreloads();
-    expect(result).toEqual([]);
+    expect(loaded).toBe(true);
   });
 
   it("loading component receives App Router loading props (pastDelay:true)", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToStaticMarkup } = await import("react-dom/server");
 
@@ -18531,7 +19842,7 @@ describe("next/dynamic shim", () => {
       loading: Loading,
     });
 
-    renderToStaticMarkup(React.createElement(DynComp));
+    renderToStaticMarkup(withAppRouterTree(React.createElement(DynComp)));
     expect(receivedProps).not.toBeNull();
     expect(receivedProps.isLoading).toBe(true);
     // pastDelay is true on the server to match the client first render and the
@@ -18560,7 +19871,8 @@ describe("next/dynamic shim", () => {
   });
 
   it("handles module with both default and named exports", async () => {
-    const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { default: dynamic, flushPreloads } =
+      await import("../packages/vinext/src/shims/dynamic.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -18569,25 +19881,36 @@ describe("next/dynamic shim", () => {
 
     const DynComp = dynamic(() => Promise.resolve({ default: MainComponent, namedHelper }));
 
+    await flushPreloads();
     const stream = await renderToReadableStream(React.createElement(DynComp));
     await stream.allReady;
     const html = await new Response(stream).text();
     expect(html).toContain("Main");
   });
 
-  it("loader rejection does not crash flushPreloads", async () => {
+  it("loader rejection is logged, not thrown, by flushPreloads", async () => {
     const { default: dynamic, flushPreloads } =
       await import("../packages/vinext/src/shims/dynamic.js");
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    dynamic(() => Promise.reject(new Error("Module not found")));
+    try {
+      await flushPreloads();
+      dynamic(() => Promise.reject(new Error("Module not found")));
 
-    // flushPreloads should not throw (it's now a no-op for the server lazy path,
-    // but kept for backward compatibility with Pages Router)
-    await expect(flushPreloads()).resolves.not.toThrow();
+      await expect(flushPreloads()).resolves.toBeUndefined();
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining("next/dynamic failed to load"),
+        expect.objectContaining({ message: "Module not found" }),
+      );
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("loader rejection renders loading component with error", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -18603,7 +19926,7 @@ describe("next/dynamic shim", () => {
     });
 
     // The error boundary renders the loading component with the error
-    const stream = await renderToReadableStream(React.createElement(DynComp));
+    const stream = await renderToReadableStream(withAppRouterTree(React.createElement(DynComp)));
     await stream.allReady;
     const html = await new Response(stream).text();
     expect(html).toContain("Error: chunk load fail");
@@ -18611,25 +19934,31 @@ describe("next/dynamic shim", () => {
 
   it("loader rejection without loading component propagates via onError", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
     const DynComp = dynamic(() => Promise.reject(new Error("fail")));
 
-    // Without a loading component, the Suspense fallback is null.
-    // The rejected loader throws during rendering, caught by onError.
+    // Without a loading component there is no boundary, so the rejected
+    // loader errors the shell and reaches onError.
     const errors: Error[] = [];
-    const stream = await renderToReadableStream(React.createElement(DynComp), {
+    await renderToReadableStream(withAppRouterTree(React.createElement(DynComp)), {
       onError(err: unknown) {
         if (err instanceof Error) errors.push(err);
       },
-    });
-    await stream.allReady.catch(() => {});
+    }).then(
+      (stream) => stream.allReady,
+      () => {},
+    );
     expect(errors.some((e) => e.message === "fail")).toBe(true);
   });
 
   it("loader rejection with non-Error value is caught during SSR", async () => {
     const { default: dynamic } = await import("../packages/vinext/src/shims/dynamic.js");
+    const { withAppRouterTree } =
+      await import("../packages/vinext/src/shims/app-router-tree-context.js");
     const React = await import("react");
     const { renderToReadableStream } = await import("react-dom/server.edge");
 
@@ -18637,12 +19966,14 @@ describe("next/dynamic shim", () => {
 
     // Non-Error rejection values are caught by React's SSR error handling
     const errors: unknown[] = [];
-    const stream = await renderToReadableStream(React.createElement(DynComp), {
+    await renderToReadableStream(withAppRouterTree(React.createElement(DynComp)), {
       onError(err: unknown) {
         errors.push(err);
       },
-    });
-    await stream.allReady.catch(() => {});
+    }).then(
+      (stream) => stream.allReady,
+      () => {},
+    );
     expect(errors.length).toBeGreaterThan(0);
   });
 });
@@ -19132,35 +20463,6 @@ describe("next/amp shim", () => {
 });
 
 describe("app router scroll intent state", () => {
-  it("captures the head elements that existed before navigation", async () => {
-    const { beginAppRouterScrollIntent, clearAppRouterScrollIntent } =
-      await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-
-    const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document");
-    const existingStylesheet = {} as Element;
-    const existingMetadata = {} as Element;
-    Object.defineProperty(globalThis, "document", {
-      configurable: true,
-      value: { head: { children: [existingStylesheet, existingMetadata] } },
-    });
-
-    try {
-      clearAppRouterScrollIntent();
-      const intent = beginAppRouterScrollIntent(null);
-
-      expect(intent.headElements).not.toBeNull();
-      expect(intent.headElements?.has(existingStylesheet)).toBe(true);
-      expect(intent.headElements?.has(existingMetadata)).toBe(true);
-    } finally {
-      clearAppRouterScrollIntent();
-      if (originalDocumentDescriptor) {
-        Object.defineProperty(globalThis, "document", originalDocumentDescriptor);
-      } else {
-        Reflect.deleteProperty(globalThis, "document");
-      }
-    }
-  });
-
   it("clears a staged scroll intent when a same-document navigation supersedes it", async () => {
     const {
       beginAppRouterScrollIntent,
@@ -19176,58 +20478,45 @@ describe("app router scroll intent state", () => {
     expect(getPendingAppRouterScrollIntent()).toBeNull();
   });
 
-  it("marks only the claimed commit's intent as head-hoisted", async () => {
+  it("records parallel-slot ownership only on the claimed commit's intent", async () => {
     const {
       beginAppRouterScrollIntent,
       claimAppRouterScrollIntentForCommit,
       clearAppRouterScrollIntent,
-      consumeAppRouterScrollIntent,
       getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
     } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
 
     clearAppRouterScrollIntent();
 
     const intent = beginAppRouterScrollIntent(null);
-    expect(intent.targetHoistedInHead).toBe(false);
+    expect(intent.parallelSlotOwned).toBe(false);
 
-    // The committed scroll target only runs once a commit id is claimed, so a
-    // not-yet-claimed intent must never be marked.
-    markAppRouterScrollIntentHeadHoisted(intent, 7);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
+    // An ordinary navigation owns its own scroll.
+    claimAppRouterScrollIntentForCommit(intent, 1);
+    expect(getPendingAppRouterScrollIntent()?.parallelSlotOwned).toBe(false);
 
-    claimAppRouterScrollIntentForCommit(intent, 7);
-
-    // A scroll target from a different (e.g. stale) commit must not mark it.
-    markAppRouterScrollIntentHeadHoisted(intent, 6);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
-
-    markAppRouterScrollIntentHeadHoisted(intent, 7);
-    const consumed = consumeAppRouterScrollIntent(intent, 7);
-    expect(consumed?.targetHoistedInHead).toBe(true);
-    expect(getPendingAppRouterScrollIntent()).toBeNull();
+    // An intercepted navigation hands the scroll signal to the parallel slot.
+    claimAppRouterScrollIntentForCommit(intent, 2, { parallelSlotOwned: true });
+    expect(getPendingAppRouterScrollIntent()?.parallelSlotOwned).toBe(true);
+    expect(getPendingAppRouterScrollIntent()?.commitId).toBe(2);
   });
 
-  it("does not mark a stale intent reference as head-hoisted", async () => {
+  it("does not hand a superseded intent's scroll to a parallel slot", async () => {
     const {
       beginAppRouterScrollIntent,
       claimAppRouterScrollIntentForCommit,
       clearAppRouterScrollIntent,
       getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
     } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
 
     clearAppRouterScrollIntent();
 
     const staleIntent = beginAppRouterScrollIntent(null);
     const latestIntent = beginAppRouterScrollIntent(null);
-    claimAppRouterScrollIntentForCommit(latestIntent, 3);
 
-    // A scroll target committed for an earlier navigation must not poison the
-    // navigation that replaced it.
-    markAppRouterScrollIntentHeadHoisted(staleIntent, 3);
+    claimAppRouterScrollIntentForCommit(staleIntent, 3, { parallelSlotOwned: true });
     expect(getPendingAppRouterScrollIntent()?.id).toBe(latestIntent.id);
-    expect(getPendingAppRouterScrollIntent()?.targetHoistedInHead).toBe(false);
+    expect(getPendingAppRouterScrollIntent()?.parallelSlotOwned).toBe(false);
   });
 
   it("only lets the claimed render commit consume its own scroll intent", async () => {
@@ -19533,9 +20822,8 @@ describe("app router route-transition scroll honours data-scroll-behavior", () =
 
 describe("app router scroll document-top fallback", () => {
   // applyAppRouterScrollFallback runs in navigateClientSide after a committed
-  // navigation declined to consume its scroll intent. It must scroll the
-  // document to the top UNLESS this navigation's committed target was a
-  // React-hoisted node in <head> (marked per-intent by AppRouterScrollTarget).
+  // navigation declined to consume its scroll intent. It scrolls the document
+  // to the top, or to the hash target for a hash navigation.
   function withScrollFallbackEnv(
     head: { querySelectorAll: () => unknown[] },
     run: (documentElement: { scrollTop: number }) => void,
@@ -19571,18 +20859,6 @@ describe("app router scroll document-top fallback", () => {
       }
     }
   }
-
-  // A document head that already contains a React-hoisted precedence stylesheet
-  // — exactly the state in which the old global head scan wrongly suppressed the
-  // fallback for every navigation.
-  const headWithHoistedStylesheet = {
-    querySelectorAll: () => [
-      {
-        getAttribute: () => null,
-        localName: "link",
-      },
-    ],
-  };
 
   it("defers hash fallback scrolling and ignores a stale animation frame", async () => {
     const { beginAppRouterScrollIntent, clearAppRouterScrollIntent } =
@@ -19663,102 +20939,19 @@ describe("app router scroll document-top fallback", () => {
     }
   });
 
-  it("scrolls to the document top even when hoisted stylesheets exist in <head>", async () => {
+  it("scrolls to the document top for a navigation no segment consumed", async () => {
     const { beginAppRouterScrollIntent, clearAppRouterScrollIntent } =
       await import("../packages/vinext/src/shims/app-router-scroll-state.js");
     const { applyAppRouterScrollFallback } =
       await import("../packages/vinext/src/shims/app-router-navigation.js");
 
-    // Regression: an ordinary navigation whose intent was never marked as
-    // head-hoisted must still scroll to the document top. The presence of a
-    // hoisted stylesheet in <head> for some unrelated reason must not suppress
-    // it — the suppression decision is per-intent, not a global head scan.
     clearAppRouterScrollIntent();
     const intent = beginAppRouterScrollIntent(null);
-    expect(intent.targetHoistedInHead).toBe(false);
 
-    withScrollFallbackEnv(headWithHoistedStylesheet, (documentElement) => {
+    withScrollFallbackEnv({ querySelectorAll: () => [] }, (documentElement) => {
       applyAppRouterScrollFallback(intent);
       expect(documentElement.scrollTop).toBe(0);
     });
-  });
-
-  it("does not scroll to the document top when this navigation's target was hoisted into <head>", async () => {
-    const { applyAppRouterScrollFallback } =
-      await import("../packages/vinext/src/shims/app-router-navigation.js");
-
-    const intent = {
-      commitId: 1,
-      hash: null,
-      headElements: null,
-      id: 1,
-      targetHoistedInHead: true,
-    };
-
-    withScrollFallbackEnv({ querySelectorAll: () => [] }, (documentElement) => {
-      applyAppRouterScrollFallback(intent);
-      expect(documentElement.scrollTop).toBe(500);
-    });
-  });
-
-  it("full chain: marked head-hoisted intent survives claim→consume and suppresses the document-top fallback", async () => {
-    const {
-      beginAppRouterScrollIntent,
-      claimAppRouterScrollIntentForCommit,
-      clearAppRouterScrollIntent,
-      consumeAppRouterScrollIntent,
-      getPendingAppRouterScrollIntent,
-      markAppRouterScrollIntentHeadHoisted,
-    } = await import("../packages/vinext/src/shims/app-router-scroll-state.js");
-    const { applyAppRouterScrollFallback } =
-      await import("../packages/vinext/src/shims/app-router-navigation.js");
-
-    // Start with a clean slate — no leftover intent from a prior test.
-    clearAppRouterScrollIntent();
-
-    // ── begin ──────────────────────────────────────────────────────────
-    // navigateClientSide stages an intent before sending the RSC navigation.
-    const originalIntent = beginAppRouterScrollIntent(null);
-    expect(originalIntent.targetHoistedInHead).toBe(false);
-
-    // ── claim ──────────────────────────────────────────────────────────
-    // The render commit claims the intent, writing its commit id.
-    claimAppRouterScrollIntentForCommit(originalIntent, 9);
-
-    // ── mark (head-hoisted) ───────────────────────────────────────────
-    // AppRouterScrollTarget finds the committed node is a React-hoisted
-    // resource in <head> and marks this navigation's intent.
-    markAppRouterScrollIntentHeadHoisted(originalIntent, 9);
-
-    // ── consume ────────────────────────────────────────────────────────
-    // navigateClientSide reads the consumable result.
-    const consumed = consumeAppRouterScrollIntent(originalIntent, 9);
-    expect(consumed).not.toBeNull();
-    expect(consumed!.targetHoistedInHead).toBe(true);
-    expect(consumed!.id).toBe(originalIntent.id);
-    expect(getPendingAppRouterScrollIntent()).toBeNull();
-
-    // ── apply fallback ─────────────────────────────────────────────────
-    // navigateClientSide calls the fallback with the consumed intent.
-    withScrollFallbackEnv({ querySelectorAll: () => [] }, (documentElement) => {
-      applyAppRouterScrollFallback(consumed!);
-      // targetHoistedInHead is true → fallback declines document-top scroll.
-      expect(documentElement.scrollTop).toBe(500);
-    });
-
-    // ══════════════════════════════════════════════════════════════════
-    // Regression guard
-    // ══════════════════════════════════════════════════════════════════
-    // markAppRouterScrollIntentHeadHoisted replaces the store.pending
-    // object with a spread copy to keep the type Readonly. The reference
-    // handed back by beginAppRouterScrollIntent still points at the old
-    // object where targetHoistedInHead is false. If a future refactor
-    // accidentally passes the original (stale) intent to the fallback
-    // instead of the consumed one, the flag check silently passes and the
-    // document scrolls to top — incorrectly masking the old-handler
-    // behaviour whose observable contract the upstream deploy-suite
-    // depends on.
-    expect(originalIntent.targetHoistedInHead).toBe(false);
   });
 });
 
@@ -21245,6 +22438,42 @@ describe("Pages Router concurrent navigation", () => {
     }
   });
 
+  it("assigns next/client's router when the Pages client entry hydrates", async () => {
+    // Next.js's hydrate() assigns `export let router` with createRouter()
+    // before the first render (packages/next/src/client/index.tsx:953).
+    // vinext's client entries hydrate after
+    // _initializePagesRouterReadyFromNextData, which assigns it.
+    const previousWindow = (globalThis as any).window;
+    const { win } = createNavWindow();
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const client = await import("../packages/vinext/src/shims/next/client.js");
+      const nextRouter = await import("../packages/vinext/src/shims/next/router.js");
+      expect(client.router).toBeUndefined();
+      expect(client.default.router).toBeUndefined();
+
+      const hooks = (nextRouter.default as unknown as Record<symbol, any>)[
+        Symbol.for("vinext.pagesClientEntryHooks")
+      ];
+      hooks._initializePagesRouterReadyFromNextData(win.__NEXT_DATA__);
+
+      // A live binding, through the facade and its default object.
+      expect(client.router).toBeInstanceOf(nextRouter.Router);
+      expect(client.default.router).toBe(client.router);
+      expect(client.router.pathname).toBe("/");
+      expect(typeof client.router.push).toBe("function");
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = previousWindow;
+      }
+    }
+  });
+
   it("exposes locale-free asPath for a localized browser URL", async () => {
     // Ported from Next.js: test/e2e/i18n-support-catchall/i18n-support-catchall.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/i18n-support-catchall/i18n-support-catchall.test.ts
@@ -21619,6 +22848,265 @@ describe("Pages Router concurrent navigation", () => {
       );
       expect(win.history.pushState).not.toHaveBeenCalled();
     } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+    }
+  });
+
+  it("throws incompatible-href-as when an inherited dynamic route gets an empty leading param", async () => {
+    const previousWindow = (globalThis as any).window;
+    const { win } = createNavWindow();
+    Object.assign(win.location, {
+      pathname: "/ca/details",
+      href: "http://localhost/ca/details",
+    });
+    win.__NEXT_DATA__ = {
+      ...win.__NEXT_DATA__,
+      page: "/[zone]/details",
+      query: { zone: "ca" },
+    };
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+
+      // `zone: ""` interpolates to `//details`, a protocol-relative URL.
+      await expect(Router.push({ query: { zone: "" } })).rejects.toThrow(
+        "The provided `as` value (//details) is incompatible with the `href` value (/[zone]/details). Read more: https://nextjs.org/docs/messages/incompatible-href-as",
+      );
+      expect(win.location.href).toBe("http://localhost/ca/details");
+      expect(win.history.pushState).not.toHaveBeenCalled();
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+    }
+  });
+
+  it("rejects a root catch-all whose empty first segment interpolates to a // path", async () => {
+    // Next.js fetches same-origin data, then history.pushState throws a
+    // SecurityError for `//attacker.example/x`; the URL never leaves the app.
+    const previousWindow = (globalThis as any).window;
+    const { win } = createNavWindow();
+    Object.assign(win.location, {
+      pathname: "/docs/a",
+      href: "http://localhost/docs/a",
+    });
+    win.__NEXT_DATA__ = {
+      ...win.__NEXT_DATA__,
+      page: "/[...slug]",
+      query: { slug: ["docs", "a"] },
+    };
+    (globalThis as any).window = win;
+    const message =
+      'The interpolated route path (//attacker.example/x) for the `href` value (/[...slug]) starts with "//" and would leave the current origin.';
+
+    try {
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+
+      await expect(
+        Router.push({
+          pathname: "/[...slug]",
+          query: { slug: ["", "attacker.example", "x"] },
+        }),
+      ).rejects.toThrow(message);
+      await expect(Router.push("/[...slug]?slug=&slug=attacker.example&slug=x")).rejects.toThrow(
+        message,
+      );
+      // The current route's params are inherited for a query-only update.
+      await expect(Router.push({ query: { slug: ["", "attacker.example", "x"] } })).rejects.toThrow(
+        message,
+      );
+      expect(win.location.href).toBe("http://localhost/docs/a");
+      expect(win.history.pushState).not.toHaveBeenCalled();
+
+      // Non-empty segments still interpolate and navigate.
+      await Router.push({ query: { slug: ["docs", "b"] } }, undefined, { shallow: true });
+      expect(win.history.pushState).toHaveBeenCalledWith(
+        expect.objectContaining({ __N: true }),
+        "",
+        "/docs/b",
+      );
+
+      // The app's own host is a same-origin URL, which stays a local path.
+      await Router.push({ query: { slug: ["", "localhost", "x"] } }, undefined, { shallow: true });
+      expect(win.history.pushState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ __N: true }),
+        "",
+        "/x",
+      );
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+    }
+  });
+
+  it("keeps an empty root catch-all segment behind a non-default locale prefix", async () => {
+    // Next.js prefixes the interpolated `//attacker.example/x` with the locale
+    // as a plain string and navigates on the app origin to
+    // `/fr//attacker.example/x`. On the default locale nothing precedes it, so
+    // history.pushState rejects the protocol-relative URL.
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+    const originalCustomEvent = globalThis.CustomEvent;
+    const pageModuleUrl = fixtureModuleUrl("fixtures/client-navigation-page.tsx");
+    const i18n = { locale: "fr", locales: ["en", "fr"], defaultLocale: "en" };
+    const slug = ["", "attacker.example", "x"];
+    const guardError = (path: string) =>
+      `The interpolated route path (${path}) for the \`href\` value (/[...slug]) starts with "//" and would leave the current origin.`;
+
+    // Every case starts on `/fr/a/b`, rendered by the root catch-all.
+    async function openCatchAllPage() {
+      const listeners = new Map<string, (event: any) => void>();
+      const { win, pushState } = createNavWindow();
+      Object.assign(win.location, { pathname: "/fr/a/b", href: "http://localhost/fr/a/b" });
+      Object.assign(win, {
+        __VINEXT_LOCALE__: "fr",
+        __VINEXT_LOCALES__: i18n.locales,
+        __VINEXT_DEFAULT_LOCALE__: "en",
+        __VINEXT_PAGE_LOADERS__: { "/[...slug]": async () => import(pageModuleUrl) },
+        __VINEXT_PAGE_PATTERNS__: ["/[...slug]"],
+      });
+      win.addEventListener = vi.fn((type: string, handler: (event: any) => void) => {
+        listeners.set(type, handler);
+      });
+      win.__NEXT_DATA__ = { ...win.__NEXT_DATA__, page: "/[...slug]", query: { slug: ["a", "b"] } };
+      (globalThis as any).window = win;
+      const fetch = vi.fn(async (url: RequestInfo | URL) => {
+        const href = getFetchHref(url);
+        if (!href.startsWith("/fr/")) throw new Error(`Unexpected fetch: ${href}`);
+        return new Response(buildNavHtml("/[...slug]", pageModuleUrl, {}, i18n), { status: 200 });
+      });
+      globalThis.fetch = fetch;
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+      return { Router, win, pushState, fetch, listeners };
+    }
+
+    (globalThis as any).CustomEvent = class CustomEventMock {
+      constructor(public type: string) {}
+    } as any;
+    try {
+      for (const [url, shallow] of [
+        [{ pathname: "/[...slug]", query: { slug } }, false],
+        [{ query: { slug } }, true],
+      ] as const) {
+        const { Router, win, pushState, fetch, listeners } = await openCatchAllPage();
+        await expect(Router.push(url, undefined, { shallow })).resolves.toBe(true);
+        expect(pushState).toHaveBeenCalledTimes(1);
+        expect(pushState.mock.calls[0][2]).toBe("/fr//attacker.example/x");
+        expect(pushState.mock.calls[0][0]).toMatchObject({
+          url: "/[...slug]?slug=&slug=attacker.example&slug=x",
+          as: "/fr//attacker.example/x",
+        });
+        expect(Router.query).toEqual({ slug });
+        expect(Router.asPath).toBe("//attacker.example/x");
+        if (shallow) {
+          expect(fetch).not.toHaveBeenCalled();
+          continue;
+        }
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(getFetchHref(fetch.mock.calls[0][0])).toBe(
+          "/fr//attacker.example/x?slug=&slug=attacker.example&slug=x",
+        );
+
+        // Going back to the entry refetches it behind the same locale prefix.
+        const { installPagesRouterRuntime } =
+          await import("../packages/vinext/src/shims/pages-router-runtime.js");
+        installPagesRouterRuntime();
+        fetch.mockClear();
+        const completed = new Promise<void>((resolve) => {
+          Router.events.on("routeChangeComplete", () => resolve());
+        });
+        listeners.get("popstate")!({ state: win.history.state });
+        await completed;
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(getFetchHref(fetch.mock.calls[0][0])).toBe(
+          "/fr//attacker.example/x?slug=&slug=attacker.example&slug=x",
+        );
+      }
+
+      // The interpolated path has no locale of its own, even when its first
+      // segment looks like one.
+      {
+        const { Router, pushState } = await openCatchAllPage();
+        await Router.push({ query: { slug: ["", "fr", "x"] } }, undefined, { shallow: true });
+        expect(pushState.mock.calls[0][2]).toBe("/fr//fr/x");
+        expect(Router.query).toEqual({ slug: ["", "fr", "x"] });
+      }
+      for (const [url, path] of [
+        [{ pathname: "/[...slug]", query: { slug } }, "//attacker.example/x"],
+        [{ query: { slug: ["", "fr", "x"] } }, "//fr/x"],
+      ] as const) {
+        const { Router, pushState } = await openCatchAllPage();
+        await expect(Router.push(url, undefined, { locale: "en", shallow: true })).rejects.toThrow(
+          guardError(path),
+        );
+        expect(pushState).not.toHaveBeenCalled();
+      }
+
+      // An explicit `as` is the caller's display URL: it is not rewritten, and
+      // only the route fetch target takes the prefixed `//` path.
+      {
+        const { Router, pushState } = await openCatchAllPage();
+        await Router.push({ query: { slug } }, "/?q=/.//z", { shallow: true });
+        expect(pushState.mock.calls[0][2]).toBe("/fr?q=/.//z");
+        expect(Router.asPath).toBe("/?q=/.//z");
+      }
+      // A query-only `as` resolves to the route pattern, which Next.js
+      // interpolates again without the locale prefix: pushState rejects it.
+      {
+        const { Router, pushState } = await openCatchAllPage();
+        await expect(Router.push({ query: { slug } }, "?q=1", { shallow: true })).rejects.toThrow(
+          guardError("//attacker.example/x"),
+        );
+        expect(pushState).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      (globalThis as any).CustomEvent = originalCustomEvent;
+    }
+  });
+
+  it("matches an explicit as against the route before interpolating the href query", async () => {
+    // Next.js Router.change() collapses `//details` to `/details`, then rejects
+    // it because `/details` does not match `/[id]/details` and `id` is empty.
+    const previousWindow = (globalThis as any).window;
+    const { win, pushState } = createNavWindow();
+    Object.assign(win, {
+      __VINEXT_LOCALE__: "en",
+      __VINEXT_LOCALES__: ["en", "fr"],
+      __VINEXT_DEFAULT_LOCALE__: "en",
+    });
+    (globalThis as any).window = win;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      vi.resetModules();
+      const { default: Router } = await import("../packages/vinext/src/shims/router.js");
+
+      await expect(Router.push("/[id]/details?id=", "//details")).rejects.toThrow(
+        "The provided `as` value (/details) is incompatible with the `href` value (/[id]/details). Read more: https://nextjs.org/docs/messages/incompatible-href-as",
+      );
+      expect(pushState).not.toHaveBeenCalled();
+
+      // Matching masks, locale-prefixed masks and masks whose params come from
+      // the href query still navigate.
+      await Router.push("/[id]/details", "/abc/details", { shallow: true });
+      expect(win.location.pathname).toBe("/abc/details");
+      await Router.push("/[id]/details", "/abc/details", { locale: "fr", shallow: true });
+      expect(win.location.pathname).toBe("/fr/abc/details");
+      await Router.push("/[id]/details?id=abc", "/custom-mask", { locale: "en", shallow: true });
+      expect(win.location.pathname).toBe("/custom-mask");
+    } finally {
+      error.mockRestore();
       vi.resetModules();
       if (previousWindow === undefined) delete (globalThis as any).window;
       else (globalThis as any).window = previousWindow;
@@ -26473,6 +27961,107 @@ describe("Pages Router _next/data client navigation", () => {
     }
   });
 
+  // `locale: false` takes the locale from the `as` path, as Next.js's
+  // `prefetch()` does.
+  it.each([
+    ["/ssg", { locale: "fr" as const }],
+    ["/fr/ssg", { locale: false as const }],
+    // Next.js's `parseRelativeUrl` reads a same-origin absolute URL as relative
+    ["http://localhost/fr/ssg", { locale: false as const }],
+  ])(
+    "prefetches SSG data for the locale passed to Router.prefetch (as %s)",
+    async (as, options) => {
+      const previousWindow = (globalThis as any).window;
+      const originalDocument = (globalThis as any).document;
+      const originalFetch = globalThis.fetch;
+
+      const { win, buildId } = createDataNavWindow({
+        loaders: {
+          "/": vi.fn(async () => makePageModule("home")),
+          "/ssg": vi.fn(async () => makePageModule("ssg")),
+        },
+        locale: "en",
+        ssgPatterns: ["/ssg"],
+        sspPatterns: [],
+      });
+      (win as any).__VINEXT_LOCALE__ = "en";
+      (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+      (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+      (globalThis as any).window = win;
+      (globalThis as any).document = {
+        createElement: () => ({ rel: "", as: "", href: "" }),
+        head: { appendChild: vi.fn() },
+      };
+      vi.resetModules();
+
+      const fetchMock = vi.fn(
+        async (_url: any, _init: any) =>
+          new Response(JSON.stringify({ pageProps: {} }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      );
+      globalThis.fetch = fetchMock as any;
+
+      try {
+        const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+        await Router.prefetch("/ssg", as, options);
+        await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+        expect(String(fetchMock.mock.calls[0][0])).toBe(`/_next/data/${buildId}/fr/ssg.json`);
+      } finally {
+        if (previousWindow === undefined) delete (globalThis as any).window;
+        else (globalThis as any).window = previousWindow;
+        (globalThis as any).document = originalDocument;
+        globalThis.fetch = originalFetch;
+        vi.resetModules();
+      }
+    },
+  );
+
+  it("keeps an external URL external with locale: false", async () => {
+    const previousWindow = (globalThis as any).window;
+    const originalDocument = (globalThis as any).document;
+    const originalFetch = globalThis.fetch;
+
+    const { win } = createDataNavWindow({
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/ssg": vi.fn(async () => makePageModule("ssg")),
+      },
+      locale: "en",
+      ssgPatterns: ["/ssg"],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALE__ = "en";
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (globalThis as any).window = win;
+    (globalThis as any).document = {
+      createElement: () => ({ rel: "", as: "", href: "" }),
+      head: { appendChild: vi.fn() },
+    };
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+
+      // Stripping the locale must not turn it into the same-origin `/ssg`.
+      await Router.prefetch("https://other.example/fr/ssg", undefined, { locale: false });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      (globalThis as any).document = originalDocument;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
   it("uses an explicit default locale for middleware data after a locale switch", async () => {
     const previousWindow = (globalThis as any).window;
     const { win, buildId } = createDataNavWindow({
@@ -26822,6 +28411,436 @@ describe("Pages Router _next/data client navigation", () => {
         query: { tab: "plain" },
         props: { pageProps: {} },
       });
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it.each([
+    [false, true],
+    [true, false],
+  ])(
+    "matches i18n root config rules against the trailing-slash locale root (skipProxyUrlNormalize: %s)",
+    async (skipProxyUrlNormalize, redirected) => {
+      // With trailingSlash, a root rule is emitted as `/:nextInternalLocale(...)/`
+      // (plus the `/en/` redirect literal), so the default-locale root must be
+      // matched as `/en/` on the client, as on the server. Like the server's
+      // `shouldRestoreLocaleRootTrailingSlash`, the slash is kept only because the
+      // navigation URL ends with `/`, and never with skipProxyUrlNormalize.
+      const previousWindow = (globalThis as any).window;
+      const originalFetch = globalThis.fetch;
+      const previousTrailingSlash = process.env.__VINEXT_TRAILING_SLASH;
+      const previousSkipProxyUrlNormalize = process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE;
+      process.env.__VINEXT_TRAILING_SLASH = "true";
+      process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE = String(skipProxyUrlNormalize);
+
+      const homeLoader = vi.fn(async () => makePageModule("home"));
+      const destinationLoader = vi.fn(async () => makePageModule("destination"));
+      const { win, pushState } = createDataNavWindow({
+        locale: "en",
+        pathname: "/about/",
+        loaders: {
+          "/": homeLoader,
+          "/about": vi.fn(async () => makePageModule("about")),
+          "/somewhere/else": destinationLoader,
+        },
+        ssgPatterns: [],
+        sspPatterns: [],
+      });
+      (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+      (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+      const { applyLocaleToRoutes } =
+        await import("../packages/vinext/src/config/config-matchers.js");
+      const { toClientRedirects } =
+        await import("../packages/vinext/src/client/client-redirects.js");
+      (win as any).__VINEXT_CLIENT_REDIRECTS__ = toClientRedirects(
+        applyLocaleToRoutes(
+          [{ source: "/", destination: "/somewhere/else/", permanent: false }],
+          { locales: ["en", "fr"], defaultLocale: "en" },
+          "redirect",
+          { trailingSlash: true },
+        ),
+      );
+      (globalThis as any).window = win;
+      vi.resetModules();
+
+      const fetchMock = vi.fn(async () => new Response("{}"));
+      globalThis.fetch = fetchMock as any;
+
+      try {
+        const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+        expect(await Router.push("/")).toBe(true);
+
+        expect(homeLoader).toHaveBeenCalledTimes(redirected ? 0 : 1);
+        expect(destinationLoader).toHaveBeenCalledTimes(redirected ? 1 : 0);
+        expect(pushState).toHaveBeenLastCalledWith(
+          expect.anything(),
+          "",
+          redirected ? "/somewhere/else/" : "/",
+        );
+      } finally {
+        if (previousWindow === undefined) delete (globalThis as any).window;
+        else (globalThis as any).window = previousWindow;
+        if (previousTrailingSlash === undefined) delete process.env.__VINEXT_TRAILING_SLASH;
+        else process.env.__VINEXT_TRAILING_SLASH = previousTrailingSlash;
+        if (previousSkipProxyUrlNormalize === undefined) {
+          delete process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE;
+        } else {
+          process.env.__VINEXT_SKIP_PROXY_URL_NORMALIZE = previousSkipProxyUrlNormalize;
+        }
+        globalThis.fetch = originalFetch;
+        vi.resetModules();
+      }
+    },
+  );
+
+  it("matches later rewrites in a chain against the previous destination as-is", async () => {
+    // Next.js prefixes the default locale onto the navigation URL only; a
+    // later rule matches the previous rule's destination unchanged.
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const middleLoader = vi.fn(async () => makePageModule("middle"));
+    const finalLoader = vi.fn(async () => makePageModule("final"));
+    const { win, pushState } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/middle": middleLoader,
+        "/final": finalLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [
+        { source: "/:locale/start", destination: "/middle", locale: false },
+        { source: "/middle", destination: "/final", locale: false },
+      ],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/start")).toBe(true);
+
+      expect(middleLoader).not.toHaveBeenCalled();
+      expect(finalLoader).toHaveBeenCalledTimes(1);
+      expect(pushState).toHaveBeenLastCalledWith(expect.anything(), "", "/start");
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it("continues a chain of ordinary rules through the locale-prefixed destinations", async () => {
+    // Ordinary rules rewrite to `/:nextInternalLocale/...`, so the as-is
+    // destination still carries the locale the next rule matches.
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const middleLoader = vi.fn(async () => makePageModule("middle"));
+    const finalLoader = vi.fn(async () => makePageModule("final"));
+    const { win } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/middle": middleLoader,
+        "/final": finalLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    const { applyLocaleToRoutes } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: applyLocaleToRoutes<NextRewrite>(
+        [
+          { source: "/start", destination: "/middle" },
+          { source: "/middle", destination: "/final" },
+        ],
+        { locales: ["en", "fr"], defaultLocale: "en" },
+        "rewrite",
+      ),
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/start")).toBe(true);
+
+      expect(middleLoader).not.toHaveBeenCalled();
+      expect(finalLoader).toHaveBeenCalledTimes(1);
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it("does not re-prefix an unprefixed intermediate destination for later chain rules", async () => {
+    // Next.js emits only the locale-prefixed variant of an ordinary rule and
+    // matches a destination as-is (resolve-rewrites.ts), so an unprefixed
+    // intermediate destination ends the chain.
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const middleLoader = vi.fn(async () => makePageModule("middle"));
+    const finalLoader = vi.fn(async () => makePageModule("final"));
+    const { win } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/middle": middleLoader,
+        "/final": finalLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    const { applyLocaleToRoutes } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const ordinary = applyLocaleToRoutes<NextRewrite>(
+      [{ source: "/middle", destination: "/final" }],
+      { locales: ["en", "fr"], defaultLocale: "en" },
+      "rewrite",
+    );
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [
+        { source: "/:locale/start", destination: "/middle", locale: false },
+        ...ordinary,
+      ],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/start")).toBe(true);
+
+      expect(middleLoader).toHaveBeenCalledTimes(1);
+      expect(finalLoader).not.toHaveBeenCalled();
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it("leaves params with literal suffixes to the full config matcher", async () => {
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const slugLoader = vi.fn(async () => makePageModule("slug"));
+    const docsLoader = vi.fn(async () => makePageModule("docs"));
+    const { win } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/[slug]": slugLoader,
+        "/docs/[locale]": docsLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [{ source: "/:locale/:slug.md", destination: "/docs/:locale", locale: false }],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/foo.txt")).toBe(true);
+
+      expect(slugLoader).toHaveBeenCalledTimes(1);
+      expect(docsLoader).not.toHaveBeenCalled();
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it("adds unused source captures to the rewritten query, as matchRewrite does", async () => {
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const { win, buildId } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/promo": vi.fn(async () => makePageModule("promo")),
+        "/about": vi.fn(async () => makePageModule("about")),
+      },
+      ssgPatterns: [],
+      sspPatterns: ["/about"],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [{ source: "/:locale/promo", destination: "/about", locale: false }],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => new Response("{}"),
+    );
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/promo")).toBe(true);
+
+      expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+        `/_next/data/${buildId}/about.json?locale=en`,
+      ]);
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      globalThis.fetch = originalFetch;
+      vi.resetModules();
+    }
+  });
+
+  it.each([
+    ["a mixed-case literal", "/:locale/FILES", "/about", "/files", "/about"],
+    [
+      "a __proto__ capture",
+      "/:locale/:__proto__",
+      "/show/:locale/:__proto__",
+      "/value",
+      "/show/en/value",
+    ],
+  ])(
+    "matches i18n client rewrites like the server for %s",
+    async (_label, source, destination, target, expectedRoute) => {
+      // Locale prefixing reaches source shapes the simple matcher handles
+      // differently from matchConfigPattern, so i18n navigations use the full
+      // matcher.
+      const previousWindow = (globalThis as any).window;
+      const originalFetch = globalThis.fetch;
+
+      const loaders = {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/about": vi.fn(async () => makePageModule("about")),
+        "/show/[locale]/[value]": vi.fn(async () => makePageModule("show")),
+      };
+      const { win } = createDataNavWindow({
+        locale: "en",
+        loaders,
+        ssgPatterns: [],
+        sspPatterns: [],
+      });
+      (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+      (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+      (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+        beforeFiles: [{ source, destination, locale: false }],
+        afterFiles: [],
+        fallback: [],
+      });
+      (globalThis as any).window = win;
+      vi.resetModules();
+
+      const fetchMock = vi.fn(async () => new Response("{}"));
+      globalThis.fetch = fetchMock as any;
+
+      try {
+        const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+        expect(await Router.push(target)).toBe(true);
+
+        const expectedLoader =
+          expectedRoute === "/about" ? loaders["/about"] : loaders["/show/[locale]/[value]"];
+        expect(expectedLoader).toHaveBeenCalledTimes(1);
+        for (const loader of Object.values(loaders)) {
+          if (loader !== expectedLoader) expect(loader).not.toHaveBeenCalled();
+        }
+      } finally {
+        if (previousWindow === undefined) delete (globalThis as any).window;
+        else (globalThis as any).window = previousWindow;
+        globalThis.fetch = originalFetch;
+        vi.resetModules();
+      }
+    },
+  );
+
+  it("keeps a source trailing slash required when the pathname has none", async () => {
+    // matchConfigPattern only makes a source's trailing slash optional when the
+    // pathname has one; the sync client matcher must agree.
+    const previousWindow = (globalThis as any).window;
+    const originalFetch = globalThis.fetch;
+
+    const articleLoader = vi.fn(async () => makePageModule("article"));
+    const aboutLoader = vi.fn(async () => makePageModule("about"));
+    const { win } = createDataNavWindow({
+      locale: "en",
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/article": articleLoader,
+        "/about": aboutLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    (win as any).__VINEXT_LOCALES__ = ["en", "fr"];
+    (win as any).__VINEXT_DEFAULT_LOCALE__ = "en";
+    (win as any).__VINEXT_CLIENT_REWRITES__ = toClientRewrites({
+      beforeFiles: [{ source: "/:locale/article/", destination: "/about", locale: false }],
+      afterFiles: [],
+      fallback: [],
+    });
+    (globalThis as any).window = win;
+    vi.resetModules();
+
+    const fetchMock = vi.fn(async () => new Response("{}"));
+    globalThis.fetch = fetchMock as any;
+
+    try {
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      expect(await Router.push("/article")).toBe(true);
+
+      expect(articleLoader).toHaveBeenCalledTimes(1);
+      expect(aboutLoader).not.toHaveBeenCalled();
     } finally {
       if (previousWindow === undefined) delete (globalThis as any).window;
       else (globalThis as any).window = previousWindow;
@@ -29783,8 +31802,14 @@ describe("next/image enhancements", () => {
       height: 600,
       loader: ({ src, width, quality }) => `https://cdn.example.com${src}?w=${width}&q=${quality}`,
     });
-    // Custom loader bypasses the /_next/image endpoint
-    expect(result.props.src).toBe("https://cdn.example.com/photo.jpg?w=800&q=75");
+    // Custom loader bypasses the /_next/image endpoint and gets the same
+    // per-width srcSet treatment as the built-in loader: src is the 2x
+    // (larger) breakpoint, with quality passed through as given
+    // (undefined here, since no quality prop was set).
+    expect(result.props.src).toBe("https://cdn.example.com/photo.jpg?w=1920&q=undefined");
+    expect(result.props.srcSet).toBe(
+      "https://cdn.example.com/photo.jpg?w=828&q=undefined 1x, https://cdn.example.com/photo.jpg?w=1920&q=undefined 2x",
+    );
     expect(result.props.src).not.toContain("/_next/image");
   });
 
@@ -29857,6 +31882,30 @@ describe("next/image component rendering", () => {
     // fill images should not have width/height attributes
     expect(html).not.toContain("width=");
     expect(html).not.toContain("height=");
+  });
+
+  // Ported from Next.js: test/e2e/next-image-new/default/default.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/next-image-new/default/default.test.ts
+  it("fill images leave object-fit to the caller, matching Next.js", async () => {
+    const React = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const Image = (await import("../packages/vinext/src/shims/image.js")).default;
+
+    const html = renderToStaticMarkup(
+      React.createElement(Image, { src: "/logo.png", alt: "Logo", fill: true }),
+    );
+    expect(html).toContain("position:absolute");
+    expect(html).not.toContain("object-fit");
+
+    const contained = renderToStaticMarkup(
+      React.createElement(Image, {
+        src: "/logo.png",
+        alt: "Logo",
+        fill: true,
+        style: { objectFit: "contain" },
+      }),
+    );
+    expect(contained).toContain("object-fit:contain");
   });
 
   it("renders priority image with fetchpriority=high and loading=eager", async () => {
@@ -29939,7 +31988,13 @@ describe("next/image component rendering", () => {
           `https://cdn.example.com${src}?w=${width}&q=${quality}`,
       }),
     );
-    expect(html).toContain('src="https://cdn.example.com/photo.jpg?w=800&amp;q=75"');
+    // Per-width srcSet treatment: src is the 2x breakpoint, srcSet carries
+    // both the 1x and 2x breakpoints; quality passed through as given
+    // (undefined here, since no quality prop was set).
+    expect(html).toContain('src="https://cdn.example.com/photo.jpg?w=1920&amp;q=undefined"');
+    expect(html).toContain(
+      'srcSet="https://cdn.example.com/photo.jpg?w=828&amp;q=undefined 1x, https://cdn.example.com/photo.jpg?w=1920&amp;q=undefined 2x"',
+    );
   });
 
   it("renders with custom sizes attribute", async () => {
@@ -30672,22 +32727,41 @@ describe("image optimization request parsing", () => {
     expect(params!.width).toBe(16);
   });
 
-  it("negotiateImageFormat prefers AVIF over WebP", async () => {
+  // Ported from Next.js: getSupportedMimeType and the upstream-type fallback in
+  // packages/next/src/server/image-optimizer/transform.ts, as exercised by
+  // test/e2e/image-optimizer/util.ts ("should maintain png format for old
+  // Safari", "should downlevel webp format to jpeg for old Safari").
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  it("negotiateImageFormat serves WebP, not AVIF, under the default images.formats", async () => {
     const { negotiateImageFormat } =
       await import("../packages/vinext/src/server/image-optimization.js");
-    expect(negotiateImageFormat("image/avif,image/webp,image/jpeg")).toBe("image/avif");
+    expect(negotiateImageFormat("image/avif,image/webp,image/jpeg")).toBe("image/webp");
+    expect(negotiateImageFormat("image/avif,image/jpeg", undefined, "image/png")).toBe("image/png");
   });
 
-  it("negotiateImageFormat selects WebP when no AVIF", async () => {
+  it("negotiateImageFormat prefers AVIF when images.formats lists it first", async () => {
     const { negotiateImageFormat } =
       await import("../packages/vinext/src/server/image-optimization.js");
-    expect(negotiateImageFormat("image/webp,image/jpeg")).toBe("image/webp");
+    const formats = ["image/avif", "image/webp"];
+    expect(negotiateImageFormat("image/avif,image/webp,image/jpeg", formats)).toBe("image/avif");
+    expect(negotiateImageFormat("image/webp,image/jpeg", formats)).toBe("image/webp");
+    // The Accept header's q-values outrank the listed order.
+    expect(negotiateImageFormat("image/avif;q=0.5,image/webp", formats)).toBe("image/webp");
+    expect(negotiateImageFormat("image/avif;q=0,image/jpeg", formats, "image/png")).toBe(
+      "image/png",
+    );
   });
 
-  it("negotiateImageFormat falls back to JPEG", async () => {
+  it("negotiateImageFormat keeps the source type when no format is accepted", async () => {
     const { negotiateImageFormat } =
       await import("../packages/vinext/src/server/image-optimization.js");
-    expect(negotiateImageFormat("image/png,image/jpeg")).toBe("image/jpeg");
+    expect(negotiateImageFormat("image/png,image/jpeg", undefined, "image/png")).toBe("image/png");
+    expect(negotiateImageFormat("*/*", undefined, "image/jpeg")).toBe("image/jpeg");
+    // A WebP or AVIF source goes to a client that accepts neither as JPEG.
+    expect(negotiateImageFormat("image/png,image/jpeg", undefined, "image/webp")).toBe(
+      "image/jpeg",
+    );
+    expect(negotiateImageFormat(null, undefined, "image/avif")).toBe("image/jpeg");
     expect(negotiateImageFormat(null)).toBe("image/jpeg");
   });
 
@@ -30811,16 +32885,40 @@ describe("handleImageOptimization", () => {
     expect(response.status).toBe(400);
   });
 
-  it("returns 400 when fetchAsset fails", async () => {
+  // Ported from Next.js: test/unit/image-optimizer/fetch-internal-image.test.ts
+  // https://github.com/vercel/next.js/blob/canary/test/unit/image-optimizer/fetch-internal-image.test.ts
+  // fetchInternalImage keeps a failed source's status, and ImageError answers
+  // 500 for one below 400 (https://github.com/vercel/next.js/pull/97957).
+  it("keeps the status of a source fetch that fails", async () => {
     const { handleImageOptimization } =
       await import("../packages/vinext/src/server/image-optimization.js");
     const request = new Request("http://localhost/_next/image?url=%2Fimg.jpg&w=640&q=75");
-    const handlers = {
-      fetchAsset: async () => new Response("", { status: 404 }),
-    };
-    const response = await handleImageOptimization(request, handlers);
-    expect(response.status).toBe(400);
-    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    for (const [sourceStatus, status] of [
+      [404, 404],
+      [401, 401],
+      [307, 500],
+    ] as const) {
+      const response = await handleImageOptimization(request, {
+        fetchAsset: async () => new Response("<html>not found</html>", { status: sourceStatus }),
+      });
+      expect(response.status, String(sourceStatus)).toBe(status);
+      expect(await response.text()).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+    }
+  });
+
+  it("answers 400 for a source fetch without a body", async () => {
+    const { handleImageOptimization } =
+      await import("../packages/vinext/src/server/image-optimization.js");
+    const request = new Request("http://localhost/_next/image?url=%2Fimg.jpg&w=640&q=75");
+    for (const source of [new Response(null, { status: 204 }), new Response(null)]) {
+      const response = await handleImageOptimization(request, { fetchAsset: async () => source });
+      expect(response.status).toBe(400);
+      expect(await response.text()).toBe(
+        '"url" parameter is valid but internal response is invalid',
+      );
+    }
   });
 
   it("returns original image when no transformImage handler", async () => {
@@ -30840,6 +32938,74 @@ describe("handleImageOptimization", () => {
     // Next.js's image policy at the default `images.minimumCacheTTL`.
     expect(response.headers.get("Cache-Control")).toBe("public, max-age=14400, must-revalidate");
     expect(response.headers.get("Vary")).toBe("Accept");
+  });
+
+  // Ported from Next.js: test/e2e/image-optimizer/util.ts ("should maintain
+  // png format for old Safari", and avif with `formats: ['image/avif', ...]`).
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  it("asks transformImage for the format images.formats and Accept select", async () => {
+    const { handleImageOptimization } =
+      await import("../packages/vinext/src/server/image-optimization.js");
+    const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const formatFor = async (accept: string, formats?: string[]) => {
+      let format = "";
+      await handleImageOptimization(
+        new Request("http://localhost/_next/image?url=%2Fimg.png&w=640&q=75", {
+          headers: { Accept: accept },
+        }),
+        {
+          fetchAsset: async () => new Response(PNG, { headers: { "Content-Type": "image/png" } }),
+          transformImage: async (_body, options) => {
+            format = options.format;
+            return new Response("x", { headers: { "Content-Type": options.format } });
+          },
+        },
+        undefined,
+        { formats },
+      );
+      return format;
+    };
+    expect(await formatFor("image/avif,image/webp,*/*")).toBe("image/webp");
+    expect(await formatFor("image/avif,image/webp,*/*", ["image/avif", "image/webp"])).toBe(
+      "image/avif",
+    );
+    expect(await formatFor("image/png,*/*")).toBe("image/png");
+  });
+
+  // Ported from Next.js: test/e2e/image-optimizer/minimum-cache-ttl.test.ts and
+  // the optimized-response expectations in test/e2e/image-optimizer/util.ts
+  // (`public, max-age=${minimumCacheTTL}, must-revalidate`).
+  // https://github.com/vercel/next.js/blob/canary/test/e2e/image-optimizer/util.ts
+  it("revalidates an optimized public image after images.minimumCacheTTL", async () => {
+    const { handleImageOptimization, markImageBuildAsset } =
+      await import("../packages/vinext/src/server/image-optimization.js");
+    const optimize = (sourceCacheControl: string | null, isBuildAsset = false) =>
+      handleImageOptimization(
+        new Request("http://localhost/_next/image?url=%2Fimg.jpg&w=640&q=75", {
+          headers: { Accept: "image/webp" },
+        }),
+        {
+          fetchAsset: async () => {
+            const headers = new Headers({ "Content-Type": "image/jpeg" });
+            if (sourceCacheControl) headers.set("Cache-Control", sourceCacheControl);
+            const source = new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), { headers });
+            return isBuildAsset ? markImageBuildAsset(source) : source;
+          },
+          transformImage: async (_body, { format }) =>
+            new Response("x", { headers: { "Content-Type": format } }),
+        },
+        undefined,
+        { minimumCacheTTL: 5 },
+      );
+    expect((await optimize(null)).headers.get("Cache-Control")).toBe(
+      "public, max-age=5, must-revalidate",
+    );
+    expect((await optimize("public, max-age=600")).headers.get("Cache-Control")).toBe(
+      "public, max-age=600, must-revalidate",
+    );
+    expect((await optimize(null, true)).headers.get("Cache-Control")).toBe(
+      "public, max-age=31536000, immutable",
+    );
   });
 
   it("calls transformImage when provided", async () => {
@@ -30922,7 +33088,7 @@ describe("handleImageOptimization", () => {
         fetchAsset: source("image/svg+xml"),
       }),
     ];
-    expect(errors.map((response) => response.status)).toEqual([400, 400, 400]);
+    expect(errors.map((response) => response.status)).toEqual([400, 404, 400]);
     for (const response of errors) {
       expect(response.headers.get("x-nextjs-cache")).toBeNull();
       expect(response.headers.get("x-vinext-cache")).toBeNull();
@@ -31006,7 +33172,7 @@ describe("handleImageOptimization", () => {
     expect(response.headers.get("Vary")).toBe("Accept");
   });
 
-  it("returns 400 when refetch fallback cannot reload the source image", async () => {
+  it("keeps the status of a refetch that cannot reload the source image", async () => {
     const { handleImageOptimization } =
       await import("../packages/vinext/src/server/image-optimization.js");
     const request = new Request("http://localhost/_next/image?url=%2Fimg.jpg&w=640&q=75");
@@ -31029,8 +33195,8 @@ describe("handleImageOptimization", () => {
     };
     const response = await handleImageOptimization(request, handlers);
     expect(fetchCount).toBe(2);
-    expect(response.status).toBe(400);
-    expect(await response.text()).toBe("The requested resource isn't a valid image.");
+    expect(response.status).toBe(404);
+    expect(await response.text()).toBe('"url" parameter is valid but internal response is invalid');
   });
 
   it("returns 400 when refetch fallback reloads an unsafe content type", async () => {
@@ -31056,7 +33222,8 @@ describe("handleImageOptimization", () => {
     const response = await handleImageOptimization(request, handlers);
     expect(fetchCount).toBe(2);
     expect(response.status).toBe(400);
-    expect(await response.text()).toBe('"url" parameter is valid but image type is not allowed');
+    // Like Next.js, markup is no image at all.
+    expect(await response.text()).toBe("The requested resource isn't a valid image.");
   });
 
   it("returns 400 for backslash open redirect (/\\evil.com)", async () => {
@@ -31435,6 +33602,8 @@ describe("next/navigation enhancements", () => {
   });
 
   it("useSearchParams preserves fallback-shell tracking during static generation", async () => {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
     const { createPprFallbackShellState, runWithPprFallbackShellState } =
       await import("../packages/vinext/src/shims/ppr-fallback-shell.js");
     const { setNavigationContext, useSearchParams } =
@@ -31452,7 +33621,19 @@ describe("next/navigation enhancements", () => {
         isStaticGeneration: true,
       });
 
-      expect(() => runWithPprFallbackShellState(state, useSearchParams)).not.toThrow();
+      function Probe() {
+        useSearchParams();
+        return React.createElement("p", null, "rendered");
+      }
+      // A hole in the shell, not a client-rendering bailout.
+      const html = runWithPprFallbackShellState(state, () =>
+        renderToString(
+          React.createElement(React.Suspense, { fallback: "hole" }, React.createElement(Probe)),
+        ),
+      );
+
+      expect(html).toContain("hole");
+      expect(html).not.toContain("rendered");
       expect(state.hasDynamicBoundary).toBe(true);
     } finally {
       setNavigationContext(null);
@@ -31554,7 +33735,7 @@ describe("next/navigation enhancements", () => {
 });
 
 describe("next/legacy/image shim", () => {
-  it("renders LegacyImage with layout=fill as modern Image with fill prop", async () => {
+  it("renders LegacyImage with layout=fill absolutely positioned over its parent", async () => {
     const React = await import("react");
     const { renderToStaticMarkup } = await import("react-dom/server");
     const LegacyImage = (await import("../packages/vinext/src/shims/legacy-image.js")).default;
@@ -31574,7 +33755,7 @@ describe("next/legacy/image shim", () => {
     expect(html).toContain("position:absolute");
   });
 
-  it("renders LegacyImage with layout=intrinsic using width/height", async () => {
+  it("renders LegacyImage with layout=intrinsic sized by its width/height", async () => {
     const React = await import("react");
     const { renderToStaticMarkup } = await import("react-dom/server");
     const LegacyImage = (await import("../packages/vinext/src/shims/legacy-image.js")).default;
@@ -31588,8 +33769,8 @@ describe("next/legacy/image shim", () => {
         height: 480,
       }),
     );
-    expect(html).toContain('width="640"');
-    expect(html).toContain('height="480"');
+    // Next.js sizes an intrinsic image with an SVG of its dimensions.
+    expect(html).toContain("width=%27640%27%20height=%27480%27");
   });
 
   it("renders LegacyImage with string width/height (converts to number)", async () => {
@@ -31605,8 +33786,7 @@ describe("next/legacy/image shim", () => {
         height: "150",
       }),
     );
-    expect(html).toContain('width="200"');
-    expect(html).toContain('height="150"');
+    expect(html).toContain("width=%27200%27%20height=%27150%27");
   });
 });
 
@@ -31964,7 +34144,16 @@ describe("next/constants shim", () => {
             : CLIENT_STATIC_FILES_RUNTIME_POLYFILLS_SYMBOL,
       };
     };
-    expect(normalizeConstants(constants)).toEqual(normalizeConstants(constantsFromNext));
+    // The installed next predates 16.4.6, which adds these two
+    // (packages/next/src/shared/lib/constants.ts:98, :103).
+    const next1646Additions = {
+      PREVIEW_PROPS_MANIFEST: "preview-props.json",
+      REQUEST_INSIGHTS_DEV_ENDPOINT: "/_next/development/request-insights",
+    };
+    expect(normalizeConstants(constants)).toEqual({
+      ...next1646Additions,
+      ...normalizeConstants(constantsFromNext),
+    });
   });
 });
 
@@ -32547,6 +34736,26 @@ describe("vinext:react-canary transform logic", () => {
   const canaryImportRegex =
     /import\s*\{[^}]*(ViewTransition|addTransitionType)[^}]*\}\s*from\s*['"]react['"]/;
 
+  it("transforms runtime-qualified modules with loader queries", () => {
+    const plugin = (vinext() as Plugin[]).find(
+      (candidate) => candidate.name === "vinext:react-canary",
+    );
+    expect(plugin).toBeDefined();
+    const transform = plugin!.transform as {
+      filter: { id: { include: RegExp } };
+      handler: Function;
+    };
+    const id = "/app/page.tsx?loader=active&__vinext_app_runtime=edge";
+    expect(transform.filter.id.include.test(id)).toBe(true);
+    // The handler reads the environment's resolve conditions to pick the React
+    // entry whose exports it checks (#4962); without a project root it finds
+    // none, so the import is rewritten.
+    const context = { environment: { config: { resolve: { conditions: [] } } } };
+    expect(
+      transform.handler.call(context, `import { ViewTransition } from "react";`).code,
+    ).toContain('from "virtual:vinext-react-canary"');
+  });
+
   it("detects ViewTransition import from react", () => {
     const code = `import { ViewTransition } from "react";`;
     expect(canaryImportRegex.test(code)).toBe(true);
@@ -32998,7 +35207,7 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        await expect(headers()).rejects.toThrow(/cannot be called inside "use cache"/);
+        await expect(headers()).rejects.toThrow(/can't be (read|called) inside `"use cache"`/);
       },
     );
 
@@ -33025,7 +35234,9 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        expect(() => headers().get("x-test")).toThrow(/cannot be called inside "use cache"/);
+        expect(() => headers().get("x-test")).toThrow(
+          /can't be (read|called) inside `"use cache"`/,
+        );
       },
     );
 
@@ -33049,7 +35260,7 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        await expect(cookies()).rejects.toThrow(/cannot be called inside "use cache"/);
+        await expect(cookies()).rejects.toThrow(/can't be (read|called) inside `"use cache"`/);
       },
     );
 
@@ -33141,7 +35352,9 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        expect(() => cookies().get("session")).toThrow(/cannot be called inside "use cache"/);
+        expect(() => cookies().get("session")).toThrow(
+          /can't be (read|called) inside `"use cache"`/,
+        );
       },
     );
 
@@ -33163,7 +35376,7 @@ describe("cache scope guards for dynamic APIs", () => {
         dynamicNestedCacheError: undefined,
       },
       async () => {
-        await expect(connection()).rejects.toThrow(/cannot be called inside "use cache"/);
+        await expect(connection()).rejects.toThrow(/can't be (read|called) inside `"use cache"`/);
       },
     );
   });
@@ -33364,8 +35577,8 @@ describe("cache scope guards for dynamic APIs", () => {
       },
       async () => {
         const dm = await draftMode();
-        expect(() => dm.enable()).toThrow(/cannot be called inside "use cache"/);
-        expect(() => dm.disable()).toThrow(/cannot be called inside "use cache"/);
+        expect(() => dm.enable()).toThrow(/can't be (read|called) inside `"use cache"`/);
+        expect(() => dm.disable()).toThrow(/can't be (read|called) inside `"use cache"`/);
       },
     );
 
@@ -33420,7 +35633,7 @@ describe("cache scope guards for dynamic APIs", () => {
         }, ["test-nested-scopes"]);
 
         // Either scope's guard triggers (the "use cache" check runs first)
-        await expect(cached()).rejects.toThrow(/cannot be called inside/);
+        await expect(cached()).rejects.toThrow(/can't be read inside/);
       },
     );
 
@@ -33495,7 +35708,7 @@ describe("cache scope guards for dynamic APIs", () => {
     });
 
     expect(recordedError).toBeInstanceOf(Error);
-    expect((recordedError as Error).message).toContain('cannot be called inside "use cache"');
+    expect((recordedError as Error).message).toContain('inside `"use cache"`');
 
     // After consumption, the error is cleared
     expect(consumeInvalidDynamicUsageError()).toBeNull();
@@ -33527,10 +35740,152 @@ describe("cache scope guards for dynamic APIs", () => {
   });
 });
 
+// Ported from Next.js: packages/next/src/server/use-cache/use-cache-messages.ts
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/use-cache-messages.ts
+// The templates asserted by
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/cache-components-errors/use-cache.util.ts
+// and
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache-private/use-cache-private.util.ts
+// (vercel/next.js#94300). vinext doesn't track the route at these throw
+// sites, so the `Route "<route>": ` prefix is left out.
+describe("cache scope diagnostics match Next.js", () => {
+  const useCacheContext = {
+    tags: [],
+    lifeConfigs: [],
+    nestedLifeConfigs: [],
+    variant: "default",
+    hasExplicitRevalidate: false,
+    hasExplicitExpire: false,
+    dynamicNestedCacheError: undefined,
+  };
+
+  async function messageInUseCache(apiName: string, variant = "default"): Promise<string> {
+    const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { throwIfInsideCacheScope } =
+      await import("../packages/vinext/src/shims/internal/headers-state.js");
+    return cacheContextStorage.run({ ...useCacheContext, variant }, () => {
+      try {
+        throwIfInsideCacheScope(apiName);
+        return "no error";
+      } catch (error) {
+        return (error as Error).message;
+      }
+    });
+  }
+
+  async function messageInUnstableCache(apiName: string): Promise<string> {
+    const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { throwIfInsideCacheScope } =
+      await import("../packages/vinext/src/shims/internal/headers-state.js");
+    setCacheHandler(new MemoryCacheHandler());
+    const cached = unstable_cache(async () => {
+      throwIfInsideCacheScope(apiName);
+      return "no error";
+    }, [`diagnostics:${apiName}`]);
+    try {
+      return await cached();
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+
+  it("reports request data read inside a cache", async () => {
+    expect(await messageInUseCache("headers()")).toBe(
+      '`headers()` can\'t be read inside `"use cache"`. Read it outside the cached function and pass what you need as an argument.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
+    expect(await messageInUseCache("searchParams")).toBe(
+      '`searchParams` can\'t be read inside `"use cache"`. Await it outside the cached function and pass what you need as an argument.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
+    expect(await messageInUnstableCache("cookies()")).toBe(
+      "`cookies()` can't be read inside `unstable_cache()`. Read it outside the cached function and pass what you need as an argument.\nLearn more: https://nextjs.org/docs/app/api-reference/functions/unstable_cache",
+    );
+    expect(await messageInUnstableCache("request.url")).toBe(
+      "`request.url` can't be read inside `unstable_cache()`. Read it outside the cached function and pass what you need as an argument.\nLearn more: https://nextjs.org/docs/app/api-reference/functions/unstable_cache",
+    );
+  });
+
+  it("reports connection() inside a cache", async () => {
+    expect(await messageInUseCache("connection()")).toBe(
+      '`connection()` can\'t be called inside `"use cache"` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
+    expect(await messageInUnstableCache("connection()")).toBe(
+      "`connection()` can't be called inside `unstable_cache()` because cached functions may run during prerendering, without an incoming request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/app/api-reference/functions/unstable_cache",
+    );
+  });
+
+  // Ported from Next.js: packages/next/src/server/request/connection.ts and
+  // packages/next/src/server/request/draft-mode.ts, which reject these in a
+  // `private-cache` work unit while cookies() and headers() stay readable.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/request/connection.ts
+  it('rejects connection() and draft mode toggles inside "use cache: private"', async () => {
+    expect(await messageInUseCache("connection()", "private")).toBe(
+      '`connection()` can\'t be called inside `"use cache: private"` because private cached functions may run during prefetching, without a navigation request. Call it outside the cached function.\nLearn more: https://nextjs.org/docs/app/api-reference/directives/use-cache-private',
+    );
+    expect(await messageInUseCache("draftMode().enable()", "private")).toBe(
+      '`draftMode().enable()` can\'t be called inside `"use cache"`. Draft mode can be read inside a cached function, but enabling or disabling it must happen outside.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
+    expect(await messageInUseCache("cookies()", "private")).toBe("no error");
+    expect(await messageInUseCache("headers()", "private")).toBe("no error");
+  });
+
+  it("reports a draft mode toggle inside a cache", async () => {
+    expect(await messageInUseCache("draftMode().enable()")).toBe(
+      '`draftMode().enable()` can\'t be called inside `"use cache"`. Draft mode can be read inside a cached function, but enabling or disabling it must happen outside.\nLearn more: https://nextjs.org/docs/messages/next-request-in-use-cache',
+    );
+    expect(await messageInUnstableCache("draftMode().disable()")).toBe(
+      "`draftMode().disable()` can't be called inside `unstable_cache()`. Draft mode can be read inside a cached function, but enabling or disabling it must happen outside.\nLearn more: https://nextjs.org/docs/app/api-reference/functions/unstable_cache",
+    );
+  });
+
+  it('reports "use cache: private" composed inside a shared cache', async () => {
+    const { registerCachedFunction } =
+      await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { unstable_cache, setCacheHandler, MemoryCacheHandler } =
+      await import("../packages/vinext/src/shims/cache.js");
+    const { createRequestContext, runWithRequestContext } =
+      await import("../packages/vinext/src/shims/unified-request-context.js");
+    setCacheHandler(new MemoryCacheHandler());
+
+    await runWithRequestContext(createRequestContext(), async () => {
+      const inner = registerCachedFunction(
+        async () => "private",
+        "test:diagnostics-private-inner",
+        "private",
+      );
+      const publicOuter = registerCachedFunction(
+        async () => inner(),
+        "test:diagnostics-private-outer",
+        "",
+      );
+      await expect(publicOuter()).rejects.toThrow(
+        '`"use cache: private"` can\'t be nested inside `"use cache"` because a shared cached function can\'t depend on private request data. Nest it only inside another `"use cache: private"`.\nLearn more: https://nextjs.org/docs/messages/use-cache-private-composition',
+      );
+
+      const unstableOuter = unstable_cache(async () => inner(), ["diagnostics-private-unstable"]);
+      await expect(unstableOuter()).rejects.toThrow(
+        "`\"use cache: private\"` can't be used inside `unstable_cache()` because `unstable_cache()` uses a shared cache that can't contain private request data. Call the private cached function outside `unstable_cache()`.\nLearn more: https://nextjs.org/docs/messages/use-cache-private-composition",
+      );
+    });
+  });
+});
+
 // Stands in for Vite's resolver, which version-stamps node_modules files in dev.
 async function viteResolve(id: string) {
   return { id: `${id}?v=hash` };
 }
+
+// The react-server layer is the "react-server" resolve condition that
+// @vitejs/plugin-rsc sets on the App Router's RSC environment; a Pages-only
+// Workers build names its server environment "rsc" without it.
+const REACT_SERVER_ENVIRONMENT = {
+  name: "rsc",
+  config: { resolve: { conditions: ["react-server", "node"] } },
+};
+const PAGES_WORKER_ENVIRONMENT = {
+  name: "rsc",
+  config: { resolve: { conditions: ["workerd", "worker"] } },
+};
 
 describe("shim alias map .js variants", () => {
   it("every top-level next/* alias has a corresponding .js variant", async () => {
@@ -33568,7 +35923,7 @@ describe("shim alias map .js variants", () => {
     expect(missing, `Missing .js aliases for: ${missing.join(", ")}`).toEqual([]);
   });
 
-  it("resolves next/error to the react-server shim only in the RSC environment", async () => {
+  it("resolves next/error to the react-server facade only in the RSC environment", async () => {
     const plugins = vinext() as Plugin[];
     const configPlugin = plugins.find((plugin) => plugin.name === "vinext:config");
     if (!configPlugin?.resolveId || typeof configPlugin.resolveId === "function") {
@@ -33583,22 +35938,28 @@ describe("shim alias map .js variants", () => {
     };
     const resolve = viteResolve;
     // resolveId returns Vite-style ids: forward slashes on every platform.
+    // Each resolves to the public facade over the shim (shims/next/navigation.ts).
     const clientShim = toSlash(
-      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/error.tsx"),
+      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/next/error.ts"),
     );
     const reactServerShim = toSlash(
-      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/error.react-server.ts"),
+      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/next/error.react-server.ts"),
     );
 
     await expect(
-      hook.handler.call({ environment: { name: "rsc" }, resolve }, "next/error"),
+      hook.handler.call({ environment: REACT_SERVER_ENVIRONMENT, resolve }, "next/error"),
     ).resolves.toEqual({ id: `${reactServerShim}?v=hash` });
     await expect(
       hook.handler.call({ environment: { name: "ssr" }, resolve }, "next/error"),
     ).resolves.toEqual({ id: `${clientShim}?v=hash` });
     await expect(
-      hook.handler.call({ environment: { name: "rsc" }, resolve }, "next/error.js"),
+      hook.handler.call({ environment: REACT_SERVER_ENVIRONMENT, resolve }, "next/error.js"),
     ).resolves.toEqual({ id: `${reactServerShim}?v=hash` });
+    // A Pages-only Workers build names its server environment "rsc" without
+    // the react-server layer: Pages there get the normal next/error.
+    await expect(
+      hook.handler.call({ environment: PAGES_WORKER_ENVIRONMENT, resolve }, "next/error"),
+    ).resolves.toEqual({ id: `${clientShim}?v=hash` });
   });
 
   it("resolves the next/image alias target to the RSC entry only in the RSC environment", () => {
@@ -33612,16 +35973,19 @@ describe("shim alias map .js variants", () => {
       filter: { id: RegExp };
       handler: (this: { environment?: { name?: string } }, id: string) => string | undefined;
     };
-    // The extensionless resolve.alias target for next/image.
+    // The extensionless resolve.alias target for next/image, its public facade.
     const aliasTarget = toSlash(
-      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/image"),
+      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/next/image"),
     );
 
     expect(hook.filter.id.test(aliasTarget)).toBe(true);
     expect(hook.filter.id.test(aliasTarget.replaceAll("/", "\\"))).toBe(true);
-    expect(hook.handler.call({ environment: { name: "rsc" } }, aliasTarget)).toBe(
+    expect(hook.handler.call({ environment: REACT_SERVER_ENVIRONMENT }, aliasTarget)).toBe(
       "\0virtual:vinext-next-image-rsc",
     );
+    expect(
+      hook.handler.call({ environment: PAGES_WORKER_ENVIRONMENT }, aliasTarget),
+    ).toBeUndefined();
     expect(hook.handler.call({ environment: { name: "ssr" } }, aliasTarget)).toBeUndefined();
   });
 
@@ -33657,7 +36021,7 @@ describe("shim alias map .js variants", () => {
       path.resolve(import.meta.dirname, "../packages/vinext/src/shims/image.tsx"),
     );
     await hook.handler.call(
-      { environment: { name: "rsc" }, resolve },
+      { environment: REACT_SERVER_ENVIRONMENT, resolve },
       "vinext/shims/image",
       "/x.js",
     );
@@ -33778,7 +36142,10 @@ describe("vinext shim package-subpath resolution", () => {
       path.resolve(import.meta.dirname, "../packages/vinext/src/shims/navigation.ts"),
     );
     const expectedReactServerShim = toSlash(
-      path.resolve(import.meta.dirname, "../packages/vinext/src/shims/navigation.react-server.ts"),
+      path.resolve(
+        import.meta.dirname,
+        "../packages/vinext/src/shims/next/navigation.react-server.ts",
+      ),
     );
     const expectedOgShim = toSlash(
       path.resolve(import.meta.dirname, "../packages/vinext/src/shims/og.tsx"),
@@ -33799,11 +36166,47 @@ describe("vinext shim package-subpath resolution", () => {
       hook.handler.call({ resolve }, "\0vinext/shims/navigation.js?v=123"),
     ).resolves.toEqual({ id: `${expectedShim}?v=hash` });
     await expect(
-      hook.handler.call({ environment: { name: "rsc" }, resolve }, "\0next/navigation"),
+      hook.handler.call({ environment: REACT_SERVER_ENVIRONMENT, resolve }, "\0next/navigation"),
     ).resolves.toEqual({ id: `${expectedReactServerShim}?v=hash` });
     expect(
       hook.handler.call({}, "\0@vercel/og", path.join(FIXTURE_DIR, "app/opengraph-image.tsx")),
     ).toBe(expectedOgShim);
+  });
+
+  // Next.js warns once when a Server Component imports next/head, which
+  // renders nothing in the App Router.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/webpack/loaders/next-flight-loader/index.ts
+  it("warns once when a Server Component imports next/head", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "vinext-next-head-rsc-"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const plugins = vinext() as Plugin[];
+      const configPlugin = plugins.find((plugin) => plugin.name === "vinext:config");
+      const configHook = configPlugin?.config;
+      const configHandler = typeof configHook === "function" ? configHook : configHook?.handler;
+      await mkdir(path.join(root, "app"));
+      await configHandler?.call({} as never, { root }, { command: "serve", mode: "development" });
+      const headPlugin = plugins.find(
+        (plugin) => plugin.name === "vinext:next-head-in-server-component",
+      );
+      const transform = headPlugin?.transform as { handler: (code: string, id: string) => void };
+      const serverComponent = 'import Head from "next/head";\nexport default () => null;';
+      const clientComponent = `"use client";\n${serverComponent}`;
+
+      transform.handler.call({ environment: { name: "ssr" } }, serverComponent, "/app/a.tsx");
+      transform.handler.call({ environment: { name: "rsc" } }, clientComponent, "/app/b.tsx");
+      expect(warn).not.toHaveBeenCalled();
+
+      transform.handler.call({ environment: { name: "rsc" } }, serverComponent, "/app/c.tsx");
+      transform.handler.call({ environment: { name: "rsc" } }, serverComponent, "/app/d.tsx");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("You're using `next/head` inside the `app` directory"),
+      );
+    } finally {
+      warn.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -34032,9 +36435,16 @@ describe("next/offline shim", () => {
     expect(typeof offline.useOffline).toBe("function");
   });
 
-  it("useOffline returns false (no-op stub)", async () => {
+  // Without experimental.useOffline the App Router mounts no OfflineProvider,
+  // so the context default (online) is what every render reads, as in Next.js.
+  it("useOffline reports online without an OfflineProvider", async () => {
+    const React = await import("react");
+    const { renderToString } = await import("react-dom/server");
     const offline = await import("../packages/vinext/src/shims/offline.js");
-    expect(offline.useOffline()).toBe(false);
+    function Status() {
+      return React.createElement("span", null, offline.useOffline() ? "offline" : "online");
+    }
+    expect(renderToString(React.createElement(Status))).toBe("<span>online</span>");
   });
 });
 
@@ -34233,9 +36643,9 @@ describe("locale: false on rewrites/redirects (issue #1336)", () => {
 
   it("matchRewrite without locale:false matches all locale-prefixed forms", async () => {
     // When the user writes a plain source like `/old` and i18n is configured,
-    // vinext emits a `/:nextInternalLocale(en|sv|nl)` variant so the rule
-    // matches any locale-prefixed URL while retaining the original `/old`
-    // source for default-locale requests that arrive without a prefix.
+    // vinext emits only a `/:nextInternalLocale(en|sv|nl)` variant, like
+    // Next.js's processRoutes. Callers splice the default locale into
+    // unprefixed requests first, so `/old` is matched as `/en/old`.
     const { matchRewrite, applyLocaleToRoutes } =
       await import("../packages/vinext/src/config/config-matchers.js");
     const i18n = { locales: ["en", "sv", "nl"], defaultLocale: "en" };
@@ -34245,8 +36655,9 @@ describe("locale: false on rewrites/redirects (issue #1336)", () => {
     expect(matchRewrite("/en/old", rules, emptyCtx)).toBe("/en/new");
     expect(matchRewrite("/sv/old", rules, emptyCtx)).toBe("/sv/new");
     expect(matchRewrite("/nl/old", rules, emptyCtx)).toBe("/nl/new");
-    // Unprefixed default-locale paths still match the original source.
-    expect(matchRewrite("/old", rules, emptyCtx)).toBe("/new");
+    // No unprefixed copy is kept (`/old` arrives here as `/en/old`).
+    expect(rules.map((rule) => rule.source)).toEqual(["/:nextInternalLocale(en|sv|nl)/old"]);
+    expect(matchRewrite("/old", rules, emptyCtx)).toBeNull();
   });
 
   it("matchRedirect uses the locale-static fast path for nextInternalLocale variants", async () => {
@@ -34271,10 +36682,9 @@ describe("locale: false on rewrites/redirects (issue #1336)", () => {
     expect(matchRedirect("/sv/security", rules, emptyCtx)?.destination).toBe("/sv/security-dest");
     // Default-locale-literal variant strips the prefix.
     expect(matchRedirect("/en/security", rules, emptyCtx)?.destination).toBe("/security-dest");
-    // No-locale-prefix path must not be matched by the mandatory variant —
-    // the original (unprefixed) source matches and produces the unprefixed
-    // destination.
-    expect(matchRedirect("/security", rules, emptyCtx)?.destination).toBe("/security-dest");
+    // No-locale-prefix path must not be matched by the mandatory variant, and
+    // no unprefixed copy is kept (callers match `/security` as `/en/security`).
+    expect(matchRedirect("/security", rules, emptyCtx)).toBeNull();
   });
 
   it("applyLocaleToRoutes preserves trailing slash when trailingSlash is true", async () => {
@@ -34326,6 +36736,97 @@ describe("locale: false on rewrites/redirects (issue #1336)", () => {
     expect(matchRedirect("/sv/old", rules, emptyCtx)?.destination).toBe("/sv/new");
     expect(matchRedirect("/nl/old", rules, emptyCtx)?.destination).toBe("/nl/new");
   });
+
+  it("processRoutes: redirects each domain's default locale to that domain first", async () => {
+    // Observed on real Next.js 16.2.7: the per-domain variants come before the
+    // global default one and ignore the request host, and basePath goes inside
+    // the absolute destination unless the rule opts out of basePath.
+    const { matchRedirect, applyLocaleToRoutes } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const i18n = {
+      locales: ["en", "fr", "nl"],
+      defaultLocale: "en",
+      domains: [
+        { domain: "example.com", defaultLocale: "en" },
+        { domain: "example.fr", defaultLocale: "fr", http: true as const },
+      ],
+    };
+    const rules = applyLocaleToRoutes(
+      [
+        { source: "/old", destination: "/new", permanent: false as const },
+        { source: "/ext", destination: "https://ext.test/x", permanent: false as const },
+        {
+          source: "/nobp",
+          destination: "/new",
+          permanent: false as const,
+          basePath: false as const,
+        },
+      ],
+      i18n,
+      "redirect",
+      { basePath: "/app" },
+    );
+    const underBasePath = { basePath: "/app", hadBasePath: true };
+    expect(matchRedirect("/en/old", rules, emptyCtx, underBasePath)?.destination).toBe(
+      "https://example.com/app/new",
+    );
+    expect(matchRedirect("/fr/old", rules, emptyCtx, underBasePath)?.destination).toBe(
+      "http://example.fr/app/new",
+    );
+    // A locale without a domain default keeps the relative destination, which
+    // gets the basePath like any local one (processRoutes' `destBasePath` in
+    // Next.js 16.4.6 load-custom-routes.ts).
+    expect(matchRedirect("/nl/old", rules, emptyCtx, underBasePath)?.destination).toBe(
+      "/app/nl/new",
+    );
+    expect(matchRedirect("/fr/ext", rules, emptyCtx, underBasePath)?.destination).toBe(
+      "https://ext.test/x",
+    );
+    expect(
+      matchRedirect("/fr/nobp", rules, emptyCtx, { basePath: "/app", hadBasePath: false })
+        ?.destination,
+    ).toBe("http://example.fr/new");
+    // An external destination gets no default-locale variants and, like
+    // Next.js, no unprefixed copy: only the locale-prefixed rule
+    // (processRoutes, Next.js 16.4.6 lib/load-custom-routes.ts:538-580).
+    expect(rules.filter((rule) => rule.source.endsWith("/ext")).map((rule) => rule.source)).toEqual(
+      ["/:nextInternalLocale(en|fr|nl)/ext"],
+    );
+
+    // Without a domain whose default is the global default, the global
+    // default variant keeps its relative destination.
+    const frDomainOnly = applyLocaleToRoutes(
+      [{ source: "/old", destination: "/new", permanent: false as const }],
+      { ...i18n, domains: [i18n.domains[1]] },
+      "redirect",
+    );
+    expect(matchRedirect("/en/old", frDomainOnly, emptyCtx)?.destination).toBe("/new");
+    expect(matchRedirect("/fr/old", frDomainOnly, emptyCtx)?.destination).toBe(
+      "http://example.fr/new",
+    );
+
+    // With trailingSlash, the root variants keep the slash, as in Next.js.
+    const rootRules = applyLocaleToRoutes(
+      [{ source: "/", destination: "/new/", permanent: false as const }],
+      i18n,
+      "redirect",
+      { basePath: "/app", trailingSlash: true },
+    );
+    expect(rootRules.slice(0, 3).map((rule) => [rule.source, rule.destination])).toEqual([
+      ["/en/", "https://example.com/app/new/"],
+      ["/fr/", "http://example.fr/app/new/"],
+      ["/en/", "/new/"],
+    ]);
+
+    // Rewrites never get domain variants.
+    const rewrites = applyLocaleToRoutes(
+      [{ source: "/old", destination: "/new" }],
+      i18n,
+      "rewrite",
+      { basePath: "/app" },
+    );
+    expect(rewrites.every((rule) => rule.destination.startsWith("/"))).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -34361,6 +36862,36 @@ describe("default-locale path normalisation (issue #1336, item 4)", () => {
     expect(normalizeDefaultLocalePathname("/about", i18n)).toBe("/en/about");
     expect(normalizeDefaultLocalePathname("/", i18n)).toBe("/en");
     expect(normalizeDefaultLocalePathname("/api/health", i18n)).toBe("/en/api/health");
+  });
+
+  it("matches trailingSlash root redirects and rewrites against the restored locale root", async () => {
+    // resolve-routes.ts re-adds the slash (`maybeAddTrailingSlash`), so the
+    // `/:nextInternalLocale(...)/` root sources emitted for trailingSlash match.
+    const { normalizeDefaultLocalePathname } =
+      await import("../packages/vinext/src/server/pages-i18n.js");
+    const { applyLocaleToRoutes, matchRedirect, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const i18n = { locales: ["en", "sv", "nl"], defaultLocale: "en" };
+    const root = normalizeDefaultLocalePathname("/", i18n, { restoreRootTrailingSlash: true });
+    // A raw pathname without the slash (`/docs` under basePath `/docs`).
+    const bareRoot = normalizeDefaultLocalePathname("/", i18n);
+
+    const redirects = applyLocaleToRoutes(
+      [{ source: "/", destination: "/home/", permanent: false }],
+      i18n,
+      "redirect",
+      { trailingSlash: true },
+    );
+    expect(matchRedirect(root, redirects, emptyCtx)).toMatchObject({ destination: "/home/" });
+    expect(matchRedirect(bareRoot, redirects, emptyCtx)).toBeNull();
+    const rewrites = applyLocaleToRoutes(
+      [{ source: "/", destination: "/home/" }],
+      i18n,
+      "rewrite",
+      { trailingSlash: true },
+    );
+    expect(matchRewrite(root, rewrites, emptyCtx)).toBe("/en/home/");
+    expect(matchRewrite(bareRoot, rewrites, emptyCtx)).toBeNull();
   });
 
   it("normalizeDefaultLocalePathname leaves locale-prefixed paths untouched", async () => {

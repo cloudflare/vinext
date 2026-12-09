@@ -291,11 +291,73 @@ describe("images.localPatterns parity", () => {
 runLocalImageUrlParitySuite("app");
 runLocalImageUrlParitySuite("pages");
 
+// Next.js advertises a custom images.path as-is (no basePath) and keeps the
+// optimizer at /_next/image under basePath (packages/next/src/server/config.ts).
+// cloudflare/vinext#4769; based on cloudflare/vinext#4777 by @Duo-ee.
+it.each(["app", "pages"] as const)(
+  "%s router advertises images.path while serving the default optimizer under basePath",
+  async (router) => {
+    const basePath = "/docs";
+    const fixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), `vinext-${router}-image-path-`));
+    let server: ViteDevServer | undefined;
+    try {
+      await fs.symlink(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(fixtureDir, "node_modules"),
+        "junction",
+      );
+      await fs.mkdir(path.join(fixtureDir, "public"));
+      await fs.writeFile(path.join(fixtureDir, "public", "hello world.png"), PNG_1X1);
+      const pageFile = path.join(
+        fixtureDir,
+        router === "app" ? "app/image-path/page.jsx" : "pages/image-path.jsx",
+      );
+      await fs.mkdir(path.dirname(pageFile), { recursive: true });
+      if (router === "app") {
+        await fs.writeFile(
+          path.join(fixtureDir, "app/layout.jsx"),
+          "export default function Layout({ children }) { return <html><body>{children}</body></html>; }",
+        );
+      }
+      await fs.writeFile(
+        pageFile,
+        `import Image from "next/image";
+export default function Page() {
+  return <Image alt="space" src="${basePath}/hello world.png" width={64} height={64} />;
+}`,
+      );
+      await fs.writeFile(
+        path.join(fixtureDir, "next.config.mjs"),
+        `export default { basePath: ${JSON.stringify(basePath)}, images: { path: "/media/image" } };`,
+      );
+      const started = await startFixtureServer(fixtureDir, { appRouter: router === "app" });
+      server = started.server;
+      const html = await fetchHtmlWithRetry(started.baseUrl, `${basePath}/image-path`);
+      const advertised = new URL(getImageSrcFromHtml(html, "space"), started.baseUrl);
+
+      expect(advertised.pathname).toBe("/media/image");
+      expect(advertised.searchParams.get("url")).toBe(`${basePath}/hello world.png`);
+      expect(advertised.searchParams.get("w")).toBe("128");
+      expect(advertised.searchParams.get("q")).toBe("75");
+
+      const optimized = await fetch(
+        `${started.baseUrl}${basePath}/_next/image${advertised.search}`,
+      );
+      expect(optimized.status).toBe(200);
+      expect(optimized.headers.get("content-type")).toMatch(/^image\//);
+    } finally {
+      await server?.close();
+      await fs.rm(fixtureDir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
 // Ported from Next.js: test/integration/image-optimizer/test/util.ts
 // https://github.com/vercel/next.js/blob/v16.2.6/test/integration/image-optimizer/test/util.ts
-// The Pages Router production server answers `/_next/image` itself. vinext
-// keeps no image cache, so it matches Next.js with the image cache disabled
-// (`images.maximumDiskCacheSize: 0`): every 200 is a MISS.
+// The Pages Router production server answers `/_next/image` itself. With the
+// image cache disabled (`images.maximumDiskCacheSize: 0`, set in the fixture's
+// next.config), every 200 is a MISS, as in Next.js.
 describe("Pages Router production /_next/image cache-state headers", () => {
   let server: Server | undefined;
   let baseUrl: string;
@@ -318,6 +380,13 @@ describe("Pages Router production /_next/image cache-state headers", () => {
     await fs.mkdir(path.join(fixtureDir, "public"), { recursive: true });
     await fs.writeFile(path.join(fixtureDir, "public", "hello world.png"), PNG_1X1);
     await fs.writeFile(path.join(fixtureDir, "public", "icon.svg"), "<svg></svg>");
+    // The Node server keeps an image disk cache (server/node-image-optimization.ts),
+    // so a repeat is a HIT by default, as in Next.js. This suite ports Next's
+    // cache-disabled case, `images.maximumDiskCacheSize: 0`.
+    await fs.writeFile(
+      path.join(fixtureDir, "next.config.mjs"),
+      "export default { images: { maximumDiskCacheSize: 0 } };\n",
+    );
     const outDir = path.join(fixtureDir, "dist");
     await build({
       root: fixtureDir,
@@ -395,7 +464,7 @@ describe("Pages Router production /_next/image cache-state headers", () => {
     for (const [query, status] of [
       ["url=%2Fhello%20world.png&w=65&q=75", 400],
       ["url=%2Ficon.svg&w=64&q=75", 400],
-      ["url=%2Fmissing.png&w=64&q=75", 400],
+      ["url=%2Fmissing.png&w=64&q=75", 404],
     ] as const) {
       const res = await fetch(`${baseUrl}/_next/image?${query}`);
       expect(res.status, query).toBe(status);

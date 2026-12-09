@@ -11,7 +11,10 @@ import {
   updateViteConfigForCloudflare,
   updateWranglerConfigForCloudflare,
 } from "../packages/vinext/src/init-cloudflare.js";
-import { readPagesRouterEntrySource } from "./worker-entry-source.js";
+import {
+  readPagesRouterEntrySource,
+  readWorkerImageOptimizationSource,
+} from "./worker-entry-source.js";
 
 const DEFAULT_RUN_WORKER_FIRST = ["/*", "!/_next/static/*", "!/*/_next/static/*"];
 
@@ -1636,7 +1639,8 @@ export default defineConfig({
     const output = readPagesRouterEntrySource();
     expect(output).not.toContain("IMAGES");
     expect(output).not.toContain("handleImageOptimization");
-    expect(output).toContain("handleConfiguredImageOptimization");
+    expect(output).toContain("handleWorkerImageOptimization(");
+    expect(readWorkerImageOptimizationSource()).toContain("handleConfiguredImageOptimization(");
     expect(output).toContain("runPagesRequest(request, deps)");
   });
 });

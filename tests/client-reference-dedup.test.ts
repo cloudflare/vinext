@@ -147,6 +147,45 @@ describe("extractPackageImportSpecifier", () => {
     });
   });
 
+  it("keeps a private file's own path when the package exports no root (#581)", async () => {
+    // fumadocs-ui only exports subpaths; `import "fumadocs-ui"` fails with
+    // `"." is not exported`, so there is no root to dedupe through.
+    const readPackageJson = async () =>
+      JSON.stringify({
+        name: "fumadocs-ui",
+        exports: {
+          "./layouts/docs": "./dist/layouts/docs/index.js",
+          "./package.json": "./package.json",
+        },
+      });
+
+    await expect(
+      extractPackageImportSpecifier(
+        "/project/node_modules/fumadocs-ui/dist/layouts/docs/client.js",
+        readPackageJson,
+      ),
+    ).resolves.toBeNull();
+    await expect(
+      extractPackageImportSpecifier(
+        "/project/node_modules/fumadocs-ui/dist/layouts/docs/index.js",
+        readPackageJson,
+      ),
+    ).resolves.toEqual({ packageName: "fumadocs-ui", specifier: "fumadocs-ui/layouts/docs" });
+    await expect(
+      extractPackageImportSpecifier("/project/node_modules/root-null/dist/x.js", async () =>
+        JSON.stringify({ name: "root-null", exports: { ".": null, "./a": "./a.js" } }),
+      ),
+    ).resolves.toBeNull();
+    await expect(
+      extractPackageImportSpecifier("/project/node_modules/sugar/dist/x.js", async () =>
+        JSON.stringify({
+          name: "sugar",
+          exports: { import: "./index.mjs", require: "./index.cjs" },
+        }),
+      ),
+    ).resolves.toEqual({ packageName: "sugar", specifier: "sugar" });
+  });
+
   it("preserves legacy deep imports when package exports do not restrict subpaths", async () => {
     const result = await extractPackageImportSpecifier(
       "/project/node_modules/legacy-lib/client/button.js",

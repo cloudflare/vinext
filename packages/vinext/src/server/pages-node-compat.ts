@@ -11,6 +11,7 @@ import {
 } from "./pages-media-type.js";
 import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 import { performOnDemandRevalidate, type RevalidateOptions } from "./pages-revalidate.js";
+import { MIDDLEWARE_SET_COOKIE_HEADER } from "./headers.js";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
   clearPagesPreviewData,
@@ -118,6 +119,13 @@ type PagesRequestCookiesCarrier = {
 type CreatePagesReqResOptions = {
   body: unknown;
   initialResponseHeaders?: Headers;
+  /** Middleware response headers, installed on `res` before user code runs. */
+  middlewareResponseHeaders?: Headers | null;
+  /**
+   * Middleware's Set-Cookie values among `initialResponseHeaders`. A handler's
+   * `setHeader("Set-Cookie")` keeps them first, as in Next.js.
+   */
+  middlewareSetCookies?: readonly string[];
   query: PagesRequestQuery;
   request: Request;
   url: string;
@@ -161,6 +169,18 @@ async function readPagesRequestBodyWithLimit(
   return byteLength > 0 ? text : undefined;
 }
 
+async function drainRequestBody(request: Request): Promise<void> {
+  if (!request.body) return;
+  const reader = request.body.getReader();
+  try {
+    for (;;) {
+      if ((await reader.read()).done) return;
+    }
+  } catch {
+    // The client went away; there is nothing left to drain.
+  }
+}
+
 /**
  * Read and parse a Pages Router API request body for the Workers/prod path.
  *
@@ -175,11 +195,20 @@ export async function parsePagesApiBody(
   request: Request,
   maxBytes = MAX_PAGES_API_BODY_SIZE,
 ): Promise<unknown> {
-  // Like Next.js (raw-body), an undecodable charset is rejected before the size.
-  const { mediaType, decoder } = await createPagesBodyDecoder(request.headers.get("content-type"));
-  const contentLength = Number.parseInt(request.headers.get("content-length") || "0", 10);
-  if (contentLength > maxBytes) {
-    throw new PagesBodyParseError("Request body too large", 413);
+  let mediaType: string;
+  let decoder: PagesBodyDecoder;
+  try {
+    // Like Next.js (raw-body), an undecodable charset is rejected before the size.
+    ({ mediaType, decoder } = await createPagesBodyDecoder(request.headers.get("content-type")));
+    const contentLength = Number.parseInt(request.headers.get("content-length") || "0", 10);
+    if (contentLength > maxBytes) {
+      throw new PagesBodyParseError("Request body too large", 413);
+    }
+  } catch (err) {
+    // Drain the unread body before rejecting, as Node does: answering while
+    // the upload is still pending crashes `wrangler dev` under concurrent load.
+    await drainRequestBody(request);
+    throw err;
   }
 
   let rawBody: string | undefined;
@@ -325,6 +354,9 @@ class PagesResponseStream extends Writable {
   // Null-prototype like Node's header map, so names such as `constructor` or
   // `__proto__` are ordinary headers.
   private readonly resHeaders: PagesReqResHeaders = Object.create(null);
+  private middlewareSetCookieHeaders: readonly string[] = [];
+  private seeding = false;
+  private readonly userSetHeaderNames = new Set<string>();
   private resolved = false;
   // Node's ServerResponse commits its head on writeHead(), not only on the
   // first body write.
@@ -392,6 +424,68 @@ class PagesResponseStream extends Writable {
     return this as PagesReqResResponse;
   }
 
+  /**
+   * Install middleware response headers before the API handler runs, as
+   * Next.js's router server does, so the handler's own `setHeader()` replaces
+   * a middleware value. Middleware cookies stay first even when the handler
+   * replaces Set-Cookie (Next.js `patchSetHeaderWithCookieSupport`).
+   */
+  seedMiddlewareResponseHeaders(headers: Headers): void {
+    this.seedResponseHeaders(headers);
+    const cookies = headers.getSetCookie();
+    if (cookies.length === 0) return;
+    this.seeding = true;
+    try {
+      this.setHeaderValue("Set-Cookie", cookies, { append: true });
+    } finally {
+      this.seeding = false;
+    }
+    this.middlewareSetCookieHeaders = [...this.middlewareSetCookieHeaders, ...cookies];
+  }
+
+  /** Install framework-owned headers without recording them as user writes. */
+  seedResponseHeaders(headers: Headers, options: { cookies?: boolean } = {}): void {
+    this.seeding = true;
+    try {
+      for (const [name, value] of headers) {
+        const lowerName = name.toLowerCase();
+        // The staged internal cookie copy is for this render's cookie reads;
+        // the client only receives Set-Cookie.
+        if (lowerName !== "set-cookie" && lowerName !== MIDDLEWARE_SET_COOKIE_HEADER)
+          this.setHeaderValue(name, value, { append: false });
+      }
+      const cookies = options.cookies ? headers.getSetCookie() : [];
+      if (cookies.length > 0) this.setHeaderValue("Set-Cookie", cookies, { append: false });
+    } finally {
+      this.seeding = false;
+    }
+  }
+
+  /**
+   * Next.js sendError(): answer on the same `res`, so the response keeps the
+   * headers user code already set. As on a Node ServerResponse, a written head
+   * keeps its status, a started body gets the message appended, and an ended
+   * response is left alone.
+   */
+  sendError(statusCode: number, message: string): void {
+    if (this.writableEnded || this.destroyed) return;
+    if (!this.headWritten && !this.resolved) this.resStatusCode = statusCode;
+    this.end(message);
+  }
+
+  /** Whether user code set a matching header before the response committed. */
+  hasUserSetHeader(matches: (lowerName: string) => boolean): boolean {
+    for (const name of this.userSetHeaderNames) {
+      if (matches(name)) return true;
+    }
+    return false;
+  }
+
+  /** Record which installed Set-Cookie values came from middleware. */
+  markMiddlewareSetCookies(cookies: readonly string[]): void {
+    this.middlewareSetCookieHeaders = [...this.middlewareSetCookieHeaders, ...cookies];
+  }
+
   getHeader(name: string): PagesReqResHeaderValue | undefined {
     return this.resHeaders[name.toLowerCase()];
   }
@@ -402,8 +496,10 @@ class PagesResponseStream extends Writable {
   }
 
   json(data: unknown): void {
+    // Next.js's sendJson() goes through send(), so a null-body status ends
+    // without the body (api-utils/node/api-resolver.ts).
     this.resHeaders["content-type"] = "application/json; charset=utf-8";
-    this.end(JSON.stringify(data));
+    this.send(JSON.stringify(data));
   }
 
   send(data: unknown): void {
@@ -573,6 +669,23 @@ class PagesResponseStream extends Writable {
     options: { append: boolean },
   ): void {
     const key = name.toLowerCase();
+    if (!this.seeding && !this.resolved) this.userSetHeaderNames.add(key);
+    const middlewareCookies = this.middlewareSetCookieHeaders;
+    if (
+      key === "set-cookie" &&
+      !options.append &&
+      !this.seeding &&
+      (middlewareCookies.length === 0 ||
+        !Array.isArray(value) ||
+        !value.every((cookie, i) => cookie === middlewareCookies[i]))
+    ) {
+      // Next.js patchSetHeaderWithCookieSupport keeps middleware cookies ahead
+      // of a replacement unless the handler passes back (a prefix of) the
+      // middleware cookies themselves, and dedupes the result. Framework
+      // seeding installs headers as they are, like Next's own writes.
+      const values = Array.isArray(value) ? value.map(String) : [String(value)];
+      value = [...new Set([...middlewareCookies, ...values])];
+    }
     // Like Node, keep header arrays (and appended values) as a list of the
     // original values so getHeader() returns every value in its own type.
     const existing = this.resHeaders[key];
@@ -601,6 +714,7 @@ class PagesResponseStream extends Writable {
 
     const headers = new Headers();
     for (const [key, value] of Object.entries(this.resHeaders)) {
+      if (key.toLowerCase() === MIDDLEWARE_SET_COOKIE_HEADER) continue;
       if (Array.isArray(value)) {
         for (const item of value) headers.append(key, String(item));
       } else {
@@ -670,6 +784,23 @@ export function markVinextStreamedApiResponse(response: Response): void {
   (response as ResponseWithVinextStreamedApiBody).__vinextStreamedApiResponse = true;
 }
 
+/** Whether user code set a matching header on a Pages `res` before it committed. */
+export function hasUserSetPagesResponseHeader(
+  res: PagesReqResResponse,
+  matches: (lowerName: string) => boolean,
+): boolean {
+  return res instanceof PagesResponseStream && res.hasUserSetHeader(matches);
+}
+
+/** Answer a failed Pages API handler like Next.js sendError(), on its own `res`. */
+export function sendPagesApiError(
+  res: PagesReqResResponse,
+  statusCode: number,
+  message: string,
+): void {
+  if (res instanceof PagesResponseStream) res.sendError(statusCode, message);
+}
+
 export function isVinextStreamedApiResponse(response: Response): boolean {
   return (response as ResponseWithVinextStreamedApiBody).__vinextStreamedApiResponse === true;
 }
@@ -703,16 +834,16 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
     resolveResponse = resolve;
     rejectResponse = reject;
   });
-  const res: PagesReqResResponse = new PagesResponseStream(
-    resolveResponse,
-    rejectResponse,
-  ) as PagesReqResResponse;
-  for (const [name, value] of options.initialResponseHeaders ?? []) {
-    if (name.toLowerCase() === "set-cookie") continue;
-    res.setHeader(name, value);
+  const stream = new PagesResponseStream(resolveResponse, rejectResponse);
+  const res = stream as PagesReqResResponse;
+  if (options.initialResponseHeaders) {
+    stream.seedResponseHeaders(options.initialResponseHeaders, { cookies: true });
   }
-  const initialCookies = options.initialResponseHeaders?.getSetCookie() ?? [];
-  if (initialCookies.length > 0) res.setHeader("Set-Cookie", initialCookies);
+  if (options.middlewareSetCookies) stream.markMiddlewareSetCookies(options.middlewareSetCookies);
+  // Before the preview API: its expired preview cookies follow middleware's.
+  if (options.middlewareResponseHeaders) {
+    stream.seedMiddlewareResponseHeaders(options.middlewareResponseHeaders);
+  }
   attachPagesPreviewApi(req, res);
 
   return { req, res, responsePromise };
