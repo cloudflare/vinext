@@ -222,6 +222,25 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(adapter.calls).toEqual([]);
     });
 
+    it("generates once when two misses read the key at the same time", async () => {
+      const regeneration = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        const run = ++runs;
+        await regeneration.promise;
+        return `value-${run}`;
+      }, "test:default-kind-simultaneous-miss");
+
+      // Both read before either claims the generation.
+      const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      regeneration.resolve();
+      expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
+      expect(runs).toBe(1);
+    });
+
     it("lets a waiting miss generate the entry when the pending generation fails", async () => {
       const regeneration = deferred();
       const started = deferred();
@@ -269,6 +288,24 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     expect(await cached()).toBe("value-2");
     expect(await cached()).toBe("value-3");
     expect(adapter.calls).toEqual([]);
+
+    // Nothing is stored at size zero, so a concurrent call doesn't wait on another.
+    const release = deferred();
+    const started = deferred();
+    let blockingRuns = 0;
+    const blocking = registerCachedFunction(async () => {
+      blockingRuns++;
+      started.resolve();
+      await release.promise;
+      return blockingRuns;
+    }, "test:default-kind-sized-zero-concurrent");
+    const first = blocking();
+    await started.promise;
+    const second = blocking();
+    await settleMicrotasks();
+    expect(blockingRuns).toBe(2);
+    release.resolve();
+    await Promise.all([first, second]);
   });
 });
 

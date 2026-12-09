@@ -224,7 +224,7 @@ type TagManifestEntry = {
 };
 
 export class MemoryCacheHandler implements CacheHandler {
-  readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "memory";
+  readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage;
   private store = new Map<string, MemoryEntry>();
   private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
@@ -237,6 +237,9 @@ export class MemoryCacheHandler implements CacheHandler {
 
   constructor(options?: number | MemoryCacheHandlerOptions) {
     this.maxMemoryCacheSize = resolveMemoryCacheMaxSize(options);
+    // At size zero nothing is stored, so it is a no-op store, as Next.js's
+    // `createDefaultCacheHandler(0)` is.
+    this[ISOLATE_LOCAL_HANDLER] = this.maxMemoryCacheSize === 0 ? "none" : "memory";
   }
 
   private estimateEntrySize(entry: MemoryEntry): number {
@@ -551,18 +554,22 @@ export function getPendingUseCacheGeneration(
 }
 
 /**
- * Record a `"use cache"` generation for this key until `settled` settles, so
- * concurrent misses wait for its write. A no-op outside the default kind's
- * memory store.
+ * Claim the generation of a `"use cache"` entry for this key until `settled`
+ * settles, so concurrent misses wait for its write. Returns the pending write
+ * of the call that already holds the claim, for a losing miss to wait for and
+ * read again, or `undefined` when the caller may generate: it holds the claim,
+ * or this isn't the default kind in a memory store.
  */
-export function trackPendingUseCacheGeneration(
+export function claimPendingUseCacheGeneration(
   kind: string,
   handler: CacheHandler,
   key: string,
   settled: Promise<unknown>,
-): void {
+): Promise<void> | undefined {
   const pending = getPendingGenerations(kind, handler, true);
-  if (!pending || pending.has(key)) return;
+  if (!pending) return undefined;
+  const holder = pending.get(key);
+  if (holder) return holder;
   const done = settled.then(
     () => undefined,
     () => undefined,
@@ -571,6 +578,7 @@ export function trackPendingUseCacheGeneration(
   void done.then(() => {
     if (pending.get(key) === done) pending.delete(key);
   });
+  return undefined;
 }
 
 /**

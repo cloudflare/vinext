@@ -29,7 +29,7 @@ import { cache as reactCache } from "react";
 import {
   getPendingUseCacheGeneration,
   getUseCacheHandler,
-  trackPendingUseCacheGeneration,
+  claimPendingUseCacheGeneration,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
@@ -878,38 +878,70 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
-      // The key a concurrent miss reads first, and so waits on (see below).
+      // The key a concurrent miss reads first, and so claims and waits on.
       const lookupKey = cacheKey;
-      if (!_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate()) {
-        try {
-          // Like Next.js's default handler, wait for another call's pending write
-          // of this key instead of generating the same entry again.
-          await getPendingUseCacheGeneration(cacheVariant, handler, lookupKey);
-          existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
-        } catch (error) {
-          console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
-        }
-      }
-      const redirectValue = existing?.value;
+      const readsExisting = !_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate();
+      const isServableHit = (
+        entry: CacheHandlerValue | null,
+      ): entry is CacheHandlerValue & { value: CachedFetchValue } =>
+        entry?.value?.kind === "FETCH" &&
+        entry.value.data.headers[VINEXT_RSC_MARKER_HEADER] === "1" &&
+        isServableCacheState(entry.cacheState) &&
+        !_hasPendingRevalidatedTag([...(entry.value.tags ?? []), ...softTags]);
+      // Settles once this call's generation has written its entry, failed or
+      // stored nothing; concurrent misses on the key wait for it.
+      let resolveGeneration!: () => void;
+      const generation = new Promise<void>((resolve) => {
+        resolveGeneration = resolve;
+      });
       // A redirect read stale and followed, which the redirect's own write refreshes.
       let staleRedirect: CacheHandlerValue | undefined;
-      if (
-        isRootParamRedirect(existing) &&
-        isServableCacheState(existing?.cacheState) &&
-        rootParams &&
-        redirectValue?.kind === "FETCH" &&
-        !_hasPendingRevalidatedTag([...(redirectValue.tags ?? []), ...softTags])
-      ) {
-        const redirectNames = rootParamNamesFromTags(redirectValue.tags);
-        const combinedNames = addKnownRootParamNames(id, redirectNames);
-        cacheKey = coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, combinedNames);
-        if (existing?.cacheState) staleRedirect = existing;
-        try {
-          existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
-        } catch (error) {
-          console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
-          existing = null;
+      for (;;) {
+        cacheKey = lookupKey;
+        existing = null;
+        staleRedirect = undefined;
+        if (readsExisting) {
+          try {
+            // Like Next.js's default handler, wait for another call's pending
+            // write of this key instead of generating the same entry again.
+            await getPendingUseCacheGeneration(cacheVariant, handler, lookupKey);
+            existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
+          } catch (error) {
+            console.error(
+              "[vinext] use cache: handler.get failed; treating as a cache miss:",
+              error,
+            );
+          }
         }
+        const redirectValue = existing?.value;
+        if (
+          isRootParamRedirect(existing) &&
+          isServableCacheState(existing?.cacheState) &&
+          rootParams &&
+          redirectValue?.kind === "FETCH" &&
+          !_hasPendingRevalidatedTag([...(redirectValue.tags ?? []), ...softTags])
+        ) {
+          const redirectNames = rootParamNamesFromTags(redirectValue.tags);
+          const combinedNames = addKnownRootParamNames(id, redirectNames);
+          cacheKey = coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, combinedNames);
+          if (existing?.cacheState) staleRedirect = existing;
+          try {
+            existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
+          } catch (error) {
+            console.error(
+              "[vinext] use cache: handler.get failed; treating as a cache miss:",
+              error,
+            );
+            existing = null;
+          }
+        }
+        if (isServableHit(existing)) break;
+        // Claim the miss in the same turn as the read settles. Two misses can both
+        // read before either claims: the one that loses waits for the holder's
+        // write and reads again. A call that ignores the existing entry doesn't.
+        const holder = claimPendingUseCacheGeneration(cacheVariant, handler, lookupKey, generation);
+        if (!holder || !readsExisting) break;
+        await holder;
       }
       // Execute the function and store its result. A background regeneration doesn't
       // propagate: the request already used the stale value, which it passes as staleEntry.
@@ -1065,13 +1097,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         return collectedResult ? collectedResult.result : result;
       };
 
-      if (
-        existing?.value &&
-        existing.value.kind === "FETCH" &&
-        existing.value.data.headers[VINEXT_RSC_MARKER_HEADER] === "1" &&
-        isServableCacheState(existing.cacheState) &&
-        !_hasPendingRevalidatedTag([...(existing.value.tags ?? []), ...softTags])
-      ) {
+      if (isServableHit(existing)) {
         try {
           propagateRootParamNamesToParent(knownRootParamsByFunctionId.get(id));
           // Surface the cached entry's tags to the surrounding request so the
@@ -1095,13 +1121,6 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         }
       }
 
-      // Until this generation's write settles (or it fails, or stores nothing),
-      // a concurrent miss on the same key waits for it.
-      let resolveGeneration!: () => void;
-      const generation = new Promise<void>((resolve) => {
-        resolveGeneration = resolve;
-      });
-      trackPendingUseCacheGeneration(cacheVariant, handler, lookupKey, generation);
       let write: Promise<void> | undefined;
       try {
         return await generate(true, existing?.cacheState ? existing : undefined, (stored) => {
