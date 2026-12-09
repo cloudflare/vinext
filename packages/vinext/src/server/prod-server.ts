@@ -29,11 +29,7 @@ import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
-import {
-  enableRebuildImportScope,
-  evictRebuiltCommonJs,
-  REBUILD_IMPORT_PARAM,
-} from "./rebuild-import-scope.js";
+import { importRebuiltServerEntry, REBUILD_IMPORT_PARAM } from "./rebuild-import-scope.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -339,13 +335,16 @@ export async function importServerEntryModule(
   const entryRequire = createServerEntryRequire(entryPath);
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
+  const load = () => runWithServerEntryRequire(entryRequire, () => import(entryUrl));
   if (entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
-    for (const root of new Set([outputRoot, path.dirname(entryPath)])) {
-      enableRebuildImportScope(root);
-      evictRebuiltCommonJs(entryRequire.cache, root);
-    }
+    return importRebuiltServerEntry(
+      entryUrl,
+      [outputRoot, path.dirname(entryPath)],
+      entryRequire.cache,
+      load,
+    );
   }
-  return runWithServerEntryRequire(entryRequire, () => import(entryUrl));
+  return load();
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */

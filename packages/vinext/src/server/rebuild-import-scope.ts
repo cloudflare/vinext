@@ -60,7 +60,8 @@ function propagateRebuildQueryWithin(
   if (new URLSearchParams(child.query).has(param)) return url;
   for (const scope of scopes) {
     if (!child.path.startsWith(scope) || !parent.path.startsWith(scope)) continue;
-    if (`/${child.path.slice(scope.length)}`.includes("/node_modules/")) return url;
+    // A package of this scope can still be the output of a scope nested in it.
+    if (`/${child.path.slice(scope.length)}`.includes("/node_modules/")) continue;
     const rebuild = `${param}=${encodeURIComponent(token)}`;
     return `${child.path}?${child.query ? `${child.query}&` : ""}${rebuild}${child.hash}`;
   }
@@ -79,25 +80,23 @@ export function propagateRebuildQuery(url: string, parentURL: string | undefined
  * The resolve hook for Node releases without `module.registerHooks` (22.0 to
  * 22.14): an off-thread `module.register` hook, one per output root, which
  * `register` has initialized by the time it returns.
+ *
+ * The scope is part of the hook's source, so each root's hook has a URL of its
+ * own: the loader thread caches a hook module by URL, and hooks sharing one
+ * would share its scope.
  */
 function registerOffThreadRebuildScope(outputRoot: string): void {
   const source = `
     const propagate = ${propagateRebuildQueryWithin.toString()};
-    let scopes = [];
-    let param = "";
-    export function initialize(data) {
-      scopes = [data.scope];
-      param = data.param;
-    }
+    const scopes = [${JSON.stringify(scopeHref(outputRoot))}];
+    const param = ${JSON.stringify(REBUILD_IMPORT_PARAM)};
     export async function resolve(specifier, context, nextResolve) {
       const result = await nextResolve(specifier, context);
       const url = propagate(result.url, context.parentURL, scopes, param);
       return url === result.url ? result : { ...result, url };
     }
   `;
-  nodeModule.register(`data:text/javascript,${encodeURIComponent(source)}`, {
-    data: { scope: scopeHref(outputRoot), param: REBUILD_IMPORT_PARAM },
-  });
+  nodeModule.register(`data:text/javascript,${encodeURIComponent(source)}`);
 }
 
 /**
@@ -145,7 +144,7 @@ export function enableRebuildImportScope(outputRoot: string): void {
  * the previous build's exports. Packages in a node_modules directory below
  * the root stay cached, as dependencies the output does not bundle.
  */
-export function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], outputRoot: string): void {
+function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], outputRoot: string): void {
   const scope = scopeHref(outputRoot);
   for (const filename of Object.keys(cache)) {
     const href = pathToFileURL(filename).href;
@@ -153,4 +152,54 @@ export function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], outputRoot:
     if (`/${href.slice(scope.length)}`.includes("/node_modules/")) continue;
     delete cache[filename];
   }
+}
+
+/** The import of each rebuilt entry URL, so it is prepared and loaded once. */
+const rebuiltEntryImports = new Map<string, Promise<unknown>>();
+/** The latest rebuilt entry import of each output root. */
+const outputRootImports = new Map<string, Promise<unknown>>();
+
+/**
+ * Import an entry rebuilt to the same output path, under its cache-busted
+ * `entryUrl`: enable the rebuild import scope of its output roots, drop their
+ * CommonJS modules from `cache`, and `load` it.
+ *
+ * Done once per rebuilt entry URL: a later import of the same URL gets the
+ * module already loaded, and leaves the CommonJS modules its graph loaded in
+ * the cache, so the entry and a later `require()` share them. An import that
+ * shares an output root with another rebuilt entry's import waits for it to
+ * settle first, so an eviction never lands in the middle of a graph's
+ * evaluation.
+ */
+export function importRebuiltServerEntry<T>(
+  entryUrl: string,
+  outputRoots: readonly string[],
+  cache: NodeJS.Require["cache"],
+  load: () => Promise<T>,
+): Promise<T> {
+  const existing = rebuiltEntryImports.get(entryUrl);
+  if (existing) return existing as Promise<T>;
+  const roots = [...new Set(outputRoots.map(scopeHref))];
+  const previous = roots.flatMap((root) => {
+    const pending = outputRootImports.get(root);
+    return pending ? [pending] : [];
+  });
+  const imported = Promise.allSettled(previous).then(() => {
+    for (const root of outputRoots) {
+      enableRebuildImportScope(root);
+      evictRebuiltCommonJs(cache, root);
+    }
+    return load();
+  });
+  rebuiltEntryImports.set(entryUrl, imported);
+  // A failed import is prepared again when it is retried.
+  imported.catch(() => {
+    if (rebuiltEntryImports.get(entryUrl) === imported) rebuiltEntryImports.delete(entryUrl);
+  });
+  const settled = imported.then(
+    () => undefined,
+    () => undefined,
+  );
+  for (const root of roots) outputRootImports.set(root, settled);
+  return imported;
 }

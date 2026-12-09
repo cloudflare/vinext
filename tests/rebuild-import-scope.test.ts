@@ -15,6 +15,11 @@ const WITHOUT_REGISTER_HOOKS = pathToFileURL(
   path.resolve(import.meta.dirname, "./fixtures/without-register-hooks.mjs"),
 ).href;
 
+const scopeModule = path.resolve(
+  import.meta.dirname,
+  "../packages/vinext/src/server/rebuild-import-scope.ts",
+);
+
 describe("rebuild import scope", () => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-rebuild-")));
   const serverDir = path.join(root, "dist", "server");
@@ -72,6 +77,28 @@ describe("rebuild import scope", () => {
     expect(propagateRebuildQuery(nested, rebuilt)).toBe(nested);
   });
 
+  it("propagates within an output root nested in a package of another", () => {
+    const outerDir = path.join(root, "outer");
+    const nestedDir = path.join(outerDir, "node_modules", "app", "dist");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    enableRebuildImportScope(outerDir);
+    enableRebuildImportScope(nestedDir);
+    const outer = pathToFileURL(outerDir).href;
+    const nested = pathToFileURL(nestedDir).href;
+
+    expect(propagateRebuildQuery(`${nested}/chunk.js`, `${nested}/index.js?vinext-rebuild=4`)).toBe(
+      `${nested}/chunk.js?vinext-rebuild=4`,
+    );
+    // The outer output's other packages are still its dependencies.
+    const dependency = `${outer}/node_modules/pkg/index.js`;
+    expect(propagateRebuildQuery(dependency, `${outer}/index.js?vinext-rebuild=5`)).toBe(
+      dependency,
+    );
+    expect(propagateRebuildQuery(dependency, `${nested}/index.js?vinext-rebuild=4`)).toBe(
+      dependency,
+    );
+  });
+
   it("leaves other imports alone", () => {
     const chunk = `${server}/_next/static/chunk.js`;
 
@@ -120,10 +147,6 @@ describe("rebuild import scope", () => {
           "",
         ].join("\n"),
       );
-      const scopeModule = path.resolve(
-        import.meta.dirname,
-        "../packages/vinext/src/server/rebuild-import-scope.ts",
-      );
       const entryHref = pathToFileURL(path.join(dir, "index.mjs")).href;
       const script = `
         const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
@@ -155,6 +178,45 @@ describe("rebuild import scope", () => {
         chunkEntry: true,
         firstChunkEntry: true,
       });
+    },
+    30_000,
+  );
+
+  it.each([
+    ["in-thread", []],
+    ["off-thread", ["--import", WITHOUT_REGISTER_HOOKS]],
+  ])(
+    "keeps every enabled output root scoped in Node (%s hook)",
+    async (name, preload) => {
+      const roots = ["a", "b"].map((id) => path.join(root, `roots-${name}`, id));
+      for (const dir of roots) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "shared.mjs"), "export const instance = {};\n");
+        fs.writeFileSync(path.join(dir, "index.mjs"), 'export * from "./shared.mjs";\n');
+      }
+      const [a, b] = roots.map((dir) => pathToFileURL(path.join(dir, "index.mjs")).href);
+      const script = `
+        const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+        const firstA = await import(${JSON.stringify(a)});
+        const firstB = await import(${JSON.stringify(b)});
+        scope.enableRebuildImportScope(${JSON.stringify(roots[0])});
+        scope.enableRebuildImportScope(${JSON.stringify(roots[1])});
+        const secondA = await import(${JSON.stringify(`${a}?vinext-rebuild=2`)});
+        const secondB = await import(${JSON.stringify(`${b}?vinext-rebuild=2`)});
+        const thirdA = await import(${JSON.stringify(`${a}?vinext-rebuild=3`)});
+        console.log(JSON.stringify({
+          freshA: secondA.instance !== firstA.instance,
+          freshB: secondB.instance !== firstB.instance,
+          freshAgainA: thirdA.instance !== secondA.instance,
+        }));
+      `;
+      const { stdout } = await execFileAsync(process.execPath, [
+        ...preload,
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      expect(JSON.parse(stdout)).toEqual({ freshA: true, freshB: true, freshAgainA: true });
     },
     30_000,
   );

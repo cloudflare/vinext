@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -231,7 +232,8 @@ describe("server entry import URL resolution", () => {
       fs.writeFileSync(
         entryPath,
         [
-          'export const loaded = globalThis.require("./entry-relative.cjs").value;',
+          'export const local = globalThis.require("./entry-relative.cjs");',
+          "export const loaded = local.value;",
           'export const dependency = globalThis.require("./node_modules/dep/index.cjs").value;',
           "",
         ].join("\n"),
@@ -248,5 +250,11 @@ describe("server entry import URL resolution", () => {
     writeBuild("second", new Date("2026-01-02T00:00:00Z"));
     const second = await importServerEntryModule(entryPath);
     expect([second.loaded, second.dependency]).toEqual(["second", "first"]);
+
+    // Importing the rebuilt entry again keeps the instance its graph loaded:
+    // the entry and a later require() share it.
+    const again = await importServerEntryModule(entryPath);
+    expect(again).toBe(second);
+    expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(second.local);
   });
 });
