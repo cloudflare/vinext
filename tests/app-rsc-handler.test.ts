@@ -3169,52 +3169,78 @@ describe("createAppRscHandler", () => {
     },
   );
 
-  it("bypasses the shared response stage for a Route Handler whose last response no shared cache could keep", async () => {
-    const pattern = "/api/shared-uncacheable-route";
+  it("bypasses the shared response stage for a Route Handler request whose last response no shared cache could keep", async () => {
+    const pattern = "/api/shared-uncacheable/:mode";
     const route = createPageRoute({
+      isDynamic: true,
       page: null,
+      params: ["mode"],
       pattern,
       routeHandler: { GET: () => new Response("route") },
-      routeSegments: ["api", "shared-uncacheable-route"],
+      routeSegments: ["api", "shared-uncacheable", "[mode]"],
     });
-    const dispatch = async (configHeaders: HandlerOptions["configHeaders"] = []) => {
+    const dispatch = async (
+      pathname: string,
+      {
+        configHeaders = [],
+        method = "GET",
+      }: {
+        configHeaders?: HandlerOptions["configHeaders"];
+        method?: string;
+      } = {},
+    ) => {
       const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
         Promise.resolve(new Response("stage")),
       );
       const handler = createHandler({
         configHeaders,
-        matchRoute: (pathname) => (pathname === pattern ? { params: {}, route } : null),
+        matchRoute: (target) =>
+          target.startsWith("/api/shared-uncacheable/")
+            ? { params: { mode: target.split("/").at(-1)! }, route }
+            : null,
       });
       await handler(
-        new Request(`https://example.test/docs${pattern}`),
+        new Request(`https://example.test/docs${pathname}`, { method }),
         null,
         false,
         dispatchResponseStage,
       );
       expect(dispatchResponseStage).toHaveBeenCalledOnce();
       const [, props, init] = dispatchResponseStage.mock.calls[0]!;
-      expect(props).toMatchObject({ kind: "app-route-handler", routePattern: pattern });
+      expect(props).toMatchObject({
+        cleanPathname: pathname,
+        kind: "app-route-handler",
+        routePattern: pattern,
+      });
       return init?.cache;
     };
+    const privatePath = "/api/shared-uncacheable/private";
+    const publicPath = "/api/shared-uncacheable/public";
 
     try {
-      expect(await dispatch()).toBe("shared");
-      recordAppRouteSharedCacheability(pattern, false);
-      expect(await dispatch()).toBe("bypass");
+      expect(await dispatch(privatePath)).toBe("shared");
+      recordAppRouteSharedCacheability("GET", privatePath, false);
+      expect(await dispatch(privatePath)).toBe("bypass");
+      // The record is keyed like a shared entry, by method and pathname: a
+      // sibling of the same pattern, or a HEAD, still looks up its own entry.
+      expect(await dispatch(publicPath)).toBe("shared");
+      expect(await dispatch(privatePath, { method: "HEAD" })).toBe("shared");
       // An explicit next.config policy may still store it, as for force-dynamic.
       expect(
-        await dispatch([
-          {
-            source: "/api/:path*",
-            headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
-          },
-        ]),
+        await dispatch(privatePath, {
+          configHeaders: [
+            {
+              source: "/api/:path*",
+              headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+            },
+          ],
+        }),
       ).toBe("shared");
       // A later response a shared cache could keep sends it back.
-      recordAppRouteSharedCacheability(pattern, true);
-      expect(await dispatch()).toBe("shared");
+      recordAppRouteSharedCacheability("GET", privatePath, true);
+      expect(await dispatch(privatePath)).toBe("shared");
     } finally {
-      recordAppRouteSharedCacheability(pattern, true);
+      recordAppRouteSharedCacheability("GET", privatePath, true);
     }
   });
 

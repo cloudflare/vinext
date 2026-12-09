@@ -1625,11 +1625,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
                 // force-dynamic route, so only bypass when no such policy matched.
                 (responseStagePolicy === null &&
                   (props.forceDynamic === true ||
-                    // A Route Handler whose last response no shared cache could
-                    // keep (it read the request without a policy of its own, or
-                    // its policy opts out) would only miss in the shared stage.
+                    // A Route Handler request whose last response no shared
+                    // cache could keep (it read the request without a policy of
+                    // its own) would only miss in the shared stage.
                     (props.kind === "app-route-handler" &&
-                      isKnownSharedUncacheableAppRoute(props.routePattern)))))) ||
+                      isKnownSharedUncacheableAppRoute(
+                        stageRequest.method,
+                        props.cleanPathname,
+                      )))))) ||
             // An interception context never selects a metadata or not-found
             // render, but its raw value stays in the stage's request headers
             // and RSC URL hash, so it would only split their shared entries.

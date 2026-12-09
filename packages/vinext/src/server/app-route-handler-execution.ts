@@ -490,7 +490,8 @@ async function executeAppRouteHandlerImpl(
       // bypassed request records what a shared one would have, and a handler
       // goes back to the shared stage after a response that allows it.
       recordAppRouteSharedCacheability(
-        options.routePattern,
+        options.method,
+        options.cleanPathname,
         handlerSetCachePolicy ||
           !(dynamicUsedInHandler || options.handler.dynamic === "force-dynamic"),
       );
@@ -675,41 +676,65 @@ async function executeAppRouteHandlerImpl(
     });
     // A request read before redirect() or notFound() makes the response
     // depend on the request, so no provider policy may share it.
-    if (specialError && options.consumeDynamicUsage()) {
+    const dynamicUsedBeforeSpecialError = specialError ? options.consumeDynamicUsage() : false;
+    if (dynamicUsedBeforeSpecialError) {
       recordRouteCacheability({ cacheable: false, dynamicUsage: true });
     }
     options.clearRequestContext();
 
     if (specialError) {
-      if (specialError.kind === "redirect") {
-        return applyDraftModeCachePolicy(
-          applyRouteHandlerMiddlewareContext(
-            finalizeRouteHandlerResponse(
-              new Response(null, {
-                status: specialError.statusCode,
-                headers: { Location: specialError.location },
-              }),
-              {
-                pendingCookies,
-                draftCookie,
-                isHead: options.isAutoHead,
-              },
-            ),
-            options.middlewareContext,
-            middlewareMergeOptions,
-          ),
-          shouldApplyDraftPolicy,
+      const specialResponseMustStayPrivate =
+        dynamicUsedBeforeSpecialError || options.handler.dynamic === "force-dynamic";
+      if (options.method === "GET" || options.method === "HEAD") {
+        // A special response sets no policy of its own, so it is recorded as
+        // the normal path records a handler that set none.
+        recordAppRouteSharedCacheability(
+          options.method,
+          options.cleanPathname,
+          !specialResponseMustStayPrivate,
         );
       }
-
-      return applyDraftModeCachePolicy(
-        applyRouteHandlerMiddlewareContext(
-          new Response(null, { status: specialError.statusCode }),
-          options.middlewareContext,
-          middlewareMergeOptions,
-        ),
-        shouldApplyDraftPolicy,
-      );
+      let specialResponse =
+        specialError.kind === "redirect"
+          ? applyDraftModeCachePolicy(
+              applyRouteHandlerMiddlewareContext(
+                finalizeRouteHandlerResponse(
+                  new Response(null, {
+                    status: specialError.statusCode,
+                    headers: { Location: specialError.location },
+                  }),
+                  {
+                    pendingCookies,
+                    draftCookie,
+                    isHead: options.isAutoHead,
+                  },
+                ),
+                options.middlewareContext,
+                middlewareMergeOptions,
+              ),
+              shouldApplyDraftPolicy,
+            )
+          : applyDraftModeCachePolicy(
+              applyRouteHandlerMiddlewareContext(
+                new Response(null, { status: specialError.statusCode }),
+                options.middlewareContext,
+                middlewareMergeOptions,
+              ),
+              shouldApplyDraftPolicy,
+            );
+      // As on the normal path: a request-dependent or bypassed special
+      // response carries the never-cache policy itself, since a request the
+      // request stage sent around the shared stage gets no admission there.
+      if (options.bypassSharedCache === true || specialResponseMustStayPrivate) {
+        const headers = new Headers(specialResponse.headers);
+        applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+        specialResponse = new Response(specialResponse.body, {
+          headers,
+          status: specialResponse.status,
+          statusText: specialResponse.statusText,
+        });
+      }
+      return specialResponse;
     }
 
     logRequestError("[vinext] Route handler error:", error);

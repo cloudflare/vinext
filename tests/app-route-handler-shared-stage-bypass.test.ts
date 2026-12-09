@@ -12,7 +12,8 @@ import type {
   AppWorkerResponseStageProps,
   DispatchAppWorkerResponseStage,
 } from "../packages/vinext/src/server/app-worker-stages.js";
-import { cookies } from "../packages/vinext/src/shims/headers.js";
+import { cookies, headers } from "../packages/vinext/src/shims/headers.js";
+import { permanentRedirect } from "../packages/vinext/src/shims/navigation-errors.js";
 
 type TestRoute = {
   __loadRouteHandler?: unknown;
@@ -124,5 +125,42 @@ describe("shared response stage for request-reading Route Handlers", () => {
     // Later requests could only miss in the shared store, so they bypass it.
     expect(dispatchResponseStage.mock.calls[1]?.[2]).toEqual({ cache: "bypass" });
     expect(dispatchResponseStage.mock.calls[2]?.[2]).toEqual({ cache: "bypass" });
+  });
+  it("keeps a request-dependent redirect private after the request stage bypassed the shared stage", async () => {
+    let redirectNext = false;
+    const route: TestRoute = {
+      isDynamic: false,
+      page: null,
+      pattern: "/api/host-redirect",
+      routeHandler: {
+        async GET() {
+          const tenant = (await headers()).get("x-tenant") ?? "unknown";
+          if (redirectNext) permanentRedirect(`/${tenant}/moved`);
+          return Response.json({ tenant });
+        },
+      },
+      routeSegments: ["api", "host-redirect"],
+    };
+    const handler = createHandler(route);
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+      (stageRequest: Request, props: AppWorkerResponseStageProps) =>
+        handler.handleResponseStage(stageRequest, null, props),
+    );
+    const request = () =>
+      new Request("https://example.test/api/host-redirect", { headers: { "x-tenant": "acme" } });
+
+    const first = await handler(request(), null, false, dispatchResponseStage);
+    expect(first.status).toBe(200);
+
+    redirectNext = true;
+    const second = await handler(request(), null, false, dispatchResponseStage);
+    expect(dispatchResponseStage.mock.calls[1]?.[2]).toEqual({ cache: "bypass" });
+    expect(second.status).toBe(308);
+    expect(second.headers.get("location")).toBe("/acme/moved");
+    // No shared stage admission ran, so the request-derived redirect carries
+    // the never-cache policy itself.
+    expect(second.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
   });
 });
