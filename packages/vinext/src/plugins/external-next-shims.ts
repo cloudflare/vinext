@@ -3,6 +3,7 @@ import MagicString from "magic-string";
 import path from "pathslash";
 import { parseAst, type Plugin, type Rollup } from "vite";
 import { EXTERNAL_NEXT_SHIMS_MANIFEST } from "../server/external-next-shims.js";
+import { findPackageDir } from "../utils/installed-package.js";
 import { VIRTUAL_PREFIX } from "../utils/virtual-module.js";
 import { isServerEnvironment } from "./environment.js";
 
@@ -46,14 +47,6 @@ type ExternalNextShimsPluginOptions = {
   getEnvironmentExternalPackages?: (environmentName: string) => readonly string[];
 };
 
-function findPackageDir(name: string, fromDir: string): string | null {
-  for (let dir = fromDir; ; dir = path.dirname(dir)) {
-    const candidate = path.join(dir, "node_modules", name);
-    if (fs.existsSync(path.join(candidate, "package.json"))) return fs.realpathSync(candidate);
-    if (path.dirname(dir) === dir) return null;
-  }
-}
-
 function readDependencyNames(packageDir: string): string[] {
   const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8")) as {
     dependencies?: Record<string, string>;
@@ -92,8 +85,10 @@ export function findExternalNextSpecifiers(
     const { name, fromDir } = queue.shift()!;
     // `next` keeps its own `next/*` imports; react has none.
     if (name === "next" || name === "react" || name === "react-dom") continue;
-    const packageDir = findPackageDir(name, fromDir);
-    if (!packageDir || visited.has(packageDir)) continue;
+    const foundDir = findPackageDir(fromDir, name);
+    if (!foundDir) continue;
+    const packageDir = fs.realpathSync(foundDir);
+    if (visited.has(packageDir)) continue;
     visited.add(packageDir);
     scanFiles(packageDir, (file) => {
       if (fs.statSync(file).size > MAX_SCANNED_FILE_BYTES) return;

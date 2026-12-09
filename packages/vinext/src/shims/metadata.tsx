@@ -11,6 +11,10 @@ import type {
   Viewport as NextViewport,
 } from "@vinext/types/next/upstream/dist/lib/metadata/types/metadata-interface";
 import { makeThenableParams, type ThenableParamsObserver } from "./thenable-params.js";
+import {
+  withUseCachePageMarker,
+  withUseCacheLayoutMarker,
+} from "./internal/app-page-props-cache-key.js";
 
 /**
  * The element `generateMetadata` and `generateViewport` read params for: the
@@ -18,10 +22,6 @@ import { makeThenableParams, type ThenableParamsObserver } from "./thenable-para
  * `SEGMENT_HEAD_ROLE_KEY`).
  */
 const HEAD_VARY_PARAMS = { elementId: "__HEAD__" } as const;
-import {
-  withUseCachePageMarker,
-  withUseCacheLayoutMarker,
-} from "./internal/app-page-props-cache-key.js";
 
 const USE_CACHE_FUNCTION_SYMBOL = Symbol.for("vinext.useCacheFunction");
 const USE_CACHE_ACCEPTS_SECOND_ARGUMENT_SYMBOL = Symbol.for("vinext.useCacheAcceptsSecondArgument");
@@ -1261,6 +1261,7 @@ function openGraphTypeTags(og: OpenGraphMetadata): [property: string, content: s
       each("video:tag", og.tags);
       if (type === "video.episode" && og.series) tag("video:series", og.series);
       break;
+    case undefined:
     default:
       throw new Error(`Invalid OpenGraph type: ${String(type)}`);
   }

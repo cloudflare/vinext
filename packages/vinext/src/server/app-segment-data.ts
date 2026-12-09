@@ -762,9 +762,10 @@ export async function collectAppPageSegmentData(
       });
     });
   }
-  hintTree ??= await createRouteTreePrefetch(route, (options.prefetchInlining === undefined
-      ? {}
-      : { prefetchInlining: options.prefetchInlining }));
+  hintTree ??= await createRouteTreePrefetch(
+    route,
+    options.prefetchInlining === undefined ? {} : { prefetchInlining: options.prefetchInlining },
+  );
   const { bundleOf } = describeAppRouteSegmentBundles(hintTree, {
     prefetchInlining: options.prefetchInlining,
   });

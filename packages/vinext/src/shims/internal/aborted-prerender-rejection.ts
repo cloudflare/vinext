@@ -57,7 +57,11 @@ export function isRejectionFromAbortedPrerender(reason: unknown): boolean {
       case "request":
         if (workUnitStore.controller?.signal.aborted) return true;
         break;
-      default:
+      case "cache":
+      case "private-cache":
+      case "unstable-cache":
+      case "generate-static-params":
+      case "prerender-legacy":
         break;
     }
   }

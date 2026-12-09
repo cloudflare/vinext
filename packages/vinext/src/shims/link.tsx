@@ -628,7 +628,9 @@ function prefetchUrl(
           // Shell phase's App Shell, the one an automatic prefetch of the
           // route gets (with its own static attempt), then, once that
           // settled, the Speculative phase's prefetch of this link's stage.
-          const shellFetch = await new Promise<Promise<unknown> | null>((resolve) => {
+          // Waits for the shell's request to settle, failed or not. Resolving
+          // with the request itself would adopt its rejection.
+          await new Promise<void>((resolve) => {
             prefetchUrl(
               href,
               "auto",
@@ -638,10 +640,16 @@ function prefetchUrl(
               owner,
               shallowPages,
               pagesAsHref,
-              resolve,
+              (shellFetch) => {
+                resolve(
+                  shellFetch?.then(
+                    () => {},
+                    () => {},
+                  ),
+                );
+              },
             );
           });
-          await shellFetch?.catch(() => {});
           if (setup?.cancelled) return;
         }
         if (mode === "navigation") mode = "full";
@@ -889,7 +897,7 @@ function prefetchUrl(
         // with a learning-only result if that page renders dynamically.
         const onReuse = (entry: PrefetchCacheEntry, matchedCacheKey: string) => {
           joinOwnedLinkPrefetch(entry.fetchPromise, owner, priority);
-          dispatchedFetch = entry.fetchPromise;
+          dispatchedFetch = entry.fetchPromise ?? null;
           if (autoPrefetch.dynamicStaleTime === "full-prefetch") {
             promotePrefetchCacheEntryForNavigation(matchedCacheKey, entry);
           }

@@ -12,6 +12,7 @@ import {
   createElement,
   startTransition,
   useContext,
+  useLayoutEffect,
   useOptimistic,
   useState,
 } from "react";
@@ -35,13 +36,24 @@ let dispatchToProvider: ((isOffline: boolean) => void) | null = null;
 export function OfflineProvider({ children }: { children?: ReactNode }) {
   const [canonicalOffline, setCanonicalOffline] = useState(false);
   const [isOffline, setOptimisticOffline] = useOptimistic(canonicalOffline);
-  dispatchToProvider = (offline) => {
-    startTransition(() => {
-      setCanonicalOffline(offline);
-      setOptimisticOffline(offline);
-    });
-  };
-  setOfflineChangeListener(dispatchToProvider);
+  // Next.js assigns its module-level setters during render. vinext does it
+  // once the provider commits, so a server render never keeps a request's
+  // setters in module state, and an unmounted provider stops receiving.
+  useLayoutEffect(() => {
+    const dispatch = (offline: boolean) => {
+      startTransition(() => {
+        setCanonicalOffline(offline);
+        setOptimisticOffline(offline);
+      });
+    };
+    dispatchToProvider = dispatch;
+    setOfflineChangeListener(dispatch);
+    return () => {
+      if (dispatchToProvider !== dispatch) return;
+      dispatchToProvider = null;
+      setOfflineChangeListener(null);
+    };
+  }, [setCanonicalOffline, setOptimisticOffline]);
   return createElement(OfflineContext.Provider, { value: isOffline }, children);
 }
 

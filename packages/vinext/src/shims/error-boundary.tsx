@@ -69,8 +69,9 @@ type RedirectBoundaryProps = {
 };
 
 // Like Next.js's unresolvedThenable
-// (packages/next/src/client/components/unresolved-thenable.ts).
-const unresolvedThenable = { then: () => {} } as PromiseLike<void>;
+// (packages/next/src/client/components/unresolved-thenable.ts): a promise
+// that never settles, created once, so `use` suspends on it forever.
+const unresolvedThenable = new Promise<void>(() => {});
 
 function SuspendForever(): React.ReactNode {
   React.use(unresolvedThenable);

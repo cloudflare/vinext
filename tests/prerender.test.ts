@@ -4844,7 +4844,8 @@ describe("prerenderApp — a Cache Components page whose shell came out empty", 
       "blocking/page.tsx": page,
     });
     expect(route).toMatchObject({ status: "error", fatal: true });
-    expect(route?.error).toContain(
+    if (route?.status !== "error") throw new Error("Expected the route to fail");
+    expect(route.error).toContain(
       'Route "/blocking": Next.js encountered uncached or runtime data during prerendering.',
     );
   });
@@ -4872,7 +4873,8 @@ describe("prerenderApp — a Cache Components page whose shell came out empty", 
       { cacheControl: "private, no-cache, no-store, max-age=0, must-revalidate" },
     );
     expect(route).toMatchObject({ status: "error", fatal: true });
-    expect(route?.error).toContain('Route "/blocking": Next.js encountered');
+    if (route?.status !== "error") throw new Error("Expected the route to fail");
+    expect(route.error).toContain('Route "/blocking": Next.js encountered');
   });
 
   it("lets a Suspense above the body leave the shell empty", async () => {

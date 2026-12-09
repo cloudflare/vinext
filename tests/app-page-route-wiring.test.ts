@@ -2764,11 +2764,15 @@ describe("app page route wiring helpers", () => {
 
       // The optimistic commit suspends inside it, so the full render's slot
       // reuses the fallback it mounted.
+      const shellSlotEntry = shell[slotId];
+      if (!isValidElement(shellSlotEntry)) {
+        throw new Error("Expected the shell's slot entry to be an element");
+      }
       const committed = createOptimisticRouteElements(
         createShellTemplate(
           // As Flight decodes it: the barrier, a keyless server component, puts
           // its keyed result in an array.
-          { ...shell, [slotId]: [shell[slotId]] },
+          { ...shell, [slotId]: [shellSlotEntry] },
           {
             pageElementIds: ["page:/blog/hello"],
             params: { slug: "hello" },

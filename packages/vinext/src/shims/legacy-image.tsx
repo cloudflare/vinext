@@ -547,16 +547,15 @@ function useIntersection<T extends Element>({
   const isDisabled: boolean = disabled || !hasIntersectionObserver;
 
   const [visible, setVisible] = useState(false);
-  const elementRef = useRef<T | null>(null);
-  const setElement = useCallback((element: T | null) => {
-    elementRef.current = element;
-  }, []);
+  // Next.js keeps the element in a ref and lists `elementRef.current` as a
+  // dependency; state re-runs the effect when the observed element changes
+  // without reading a ref during render.
+  const [element, setElement] = useState<T | null>(null);
 
   useEffect(() => {
     if (hasIntersectionObserver) {
       if (isDisabled || visible) return;
 
-      const element = elementRef.current;
       if (element && element.tagName) {
         return observe(element, (isVisible) => isVisible && setVisible(isVisible), {
           root: rootRef?.current,
@@ -566,9 +565,7 @@ function useIntersection<T extends Element>({
     } else if (!visible) {
       return requestIdle(() => setVisible(true));
     }
-    // Like Next.js, re-run when the observed element changes.
-    // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDisabled, rootMargin, rootRef, visible, elementRef.current]);
+  }, [isDisabled, rootMargin, rootRef, visible, element]);
 
   const resetVisible = useCallback(() => {
     setVisible(false);

@@ -38,7 +38,7 @@ import {
   createPagesFontPreloadTag,
   safeJsonStringify,
 } from "./html.js";
-import type { FontPreload,FontOwners } from "vinext/shims/font-utils";
+import type { FontPreload, FontOwners } from "vinext/shims/font-utils";
 import {
   applyDocumentAssetProps,
   extractDocumentAssetProps,

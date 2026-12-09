@@ -4,6 +4,7 @@
  * CommonJS imports", Next.js 16.4.6), instead of vite-plugin-commonjs's
  * `ns.default || ns` of the ESM shim.
  */
+import vm from "node:vm";
 import { describe, expect, it } from "vite-plus/test";
 import type { Plugin } from "vite";
 import {
@@ -23,7 +24,10 @@ function requireView(
   const body = code
     .replace(/^import \* as ns from "[^"]+";\n/, "")
     .replace(/export default view;\n$/, "return view;");
-  return new Function("ns", body)(ns);
+  const run = vm.runInThisContext(`(function (ns) {\n${body}\n})`) as (
+    ns: object,
+  ) => Record<string, unknown>;
+  return run(ns);
 }
 
 /** The keys `describeEntry` compares: ESM named exports missing from the CommonJS view. */

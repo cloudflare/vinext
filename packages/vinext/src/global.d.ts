@@ -19,6 +19,7 @@
 import type { Root } from "react-dom/client";
 import type { OnRequestErrorHandler } from "./server/instrumentation";
 import type { InitialDevServerErrorPayload } from "./server/dev-initial-server-error";
+import type { ImageOptimizer } from "./server/image-optimization";
 import type { CachedRscResponse, PrefetchCacheEntry } from "vinext/shims/app-router-navigation";
 import type { ClientRedirect } from "./client/client-redirects";
 import type { ClientRewrites } from "./client/client-rewrites";
@@ -622,7 +623,6 @@ declare module "virtual:vinext-pages-client-assets" {
 // server to own. See `image/image-adapters-virtual.ts` for the generator.
 
 declare module "virtual:vinext-image-adapters" {
-  import type { ImageOptimizer } from "vinext/server/image-optimization";
   /** A new backend from the configured adapter, or null; Node servers own theirs. */
   export function createConfiguredImageOptimizer(
     env?: Record<string, unknown>,

@@ -141,7 +141,9 @@ function relativeWorkerUrlSpecifier(node: ESTree.Node | undefined): string | nul
   return specifier;
 }
 
-function propertyKeyName(property: ESTree.ObjectProperty): string | null {
+function propertyKeyName(
+  property: ESTree.ObjectProperty | ESTree.ObjectMethodProperty,
+): string | null {
   if (!property.computed && property.key.type === "Identifier") return property.key.name;
   return staticStringValue(property.key);
 }

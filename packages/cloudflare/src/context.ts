@@ -22,7 +22,7 @@ declare global {
    * `cloudflare.config.ts` (`.cloudflare/types`); this one only lets the
    * context name it.
    */
-  // oxlint-disable-next-line typescript/no-empty-object-type -- merged with the app's generated Env
+  // oxlint-disable-next-line typescript/no-empty-object-type, typescript/consistent-type-definitions -- merged with the app's generated Env
   interface Env {}
 }
 

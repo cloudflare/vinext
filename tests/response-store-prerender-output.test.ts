@@ -145,7 +145,7 @@ describe("Response Store prerender output", () => {
       requests.push({
         headers: new Headers(init?.headers),
         method: init?.method ?? "GET",
-        url: String(input),
+        url: input instanceof Request ? input.url : input.toString(),
       });
       // The previous version answers first.
       return requests.length === 1

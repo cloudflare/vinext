@@ -206,8 +206,10 @@ export function trackSyncIO(expression: string, type: SyncIOApiType): void {
           // Runtime stages only track sync IO with partialPrefetching.
           syncIOError = createSyncIORuntimeError(route, expression, type);
           break;
-        default:
-          // shouldTrackSyncInterrupt never allows Before, Dynamic or Abandoned.
+        case RenderStage.Before:
+        case RenderStage.Dynamic:
+        case RenderStage.Abandoned:
+          // shouldTrackSyncInterrupt never allows these.
           return;
       }
       stageController.syncInterruptCurrentStageWithReason(syncIOError);
@@ -217,7 +219,11 @@ export function trackSyncIO(expression: string, type: SyncIOApiType): void {
       if (controller && !controller.signal.aborted) controller.abort(syncIOError);
       return;
     }
-    default:
+    case "cache":
+    case "private-cache":
+    case "unstable-cache":
+    case "generate-static-params":
+    case "prerender-legacy":
       return;
   }
 }
@@ -302,7 +308,7 @@ function installWebCrypto(): void {
   if (!webCrypto) return;
   const getRandomValuesExpression = "`crypto.getRandomValues()`";
   try {
-    const original = webCrypto.getRandomValues;
+    const original = webCrypto.getRandomValues.bind(webCrypto);
     webCrypto.getRandomValues = function getRandomValues() {
       trackSyncIO(getRandomValuesExpression, "crypto");
       return original.apply(webCrypto, arguments as unknown as [never]);
@@ -314,7 +320,7 @@ function installWebCrypto(): void {
   }
   const randomUUIDExpression = "`crypto.randomUUID()`";
   try {
-    const original = webCrypto.randomUUID;
+    const original = webCrypto.randomUUID.bind(webCrypto);
     webCrypto.randomUUID = function randomUUID() {
       trackSyncIO(randomUUIDExpression, "crypto");
       return original.apply(webCrypto);

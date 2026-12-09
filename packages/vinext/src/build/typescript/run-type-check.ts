@@ -14,6 +14,7 @@ import { paint, type TypeCheckLog } from "./log.js";
 import { getRequiredConfiguration } from "./tsconfig-defaults.js";
 import type { TypeCheckResult } from "./typescript-cli.js";
 import type {
+  CompilerOptions,
   ParsedCommandLine,
   TypeScriptApi,
   TypeScriptDiagnostic,
@@ -28,10 +29,12 @@ export function getTypeScriptConfiguration(
   try {
     const formatDiagnosticsHost = {
       getCanonicalFileName: (fileName: string) => fileName,
-      getCurrentDirectory: typescript.sys.getCurrentDirectory,
+      getCurrentDirectory: () => typescript.sys.getCurrentDirectory(),
       getNewLine: () => os.EOL,
     };
-    const { config, error } = typescript.readConfigFile(tsConfigPath, typescript.sys.readFile);
+    const { config, error } = typescript.readConfigFile(tsConfigPath, (fileName) =>
+      typescript.sys.readFile(fileName),
+    );
     if (error) throw new Error(typescript.formatDiagnostic(error, formatDiagnosticsHost));
 
     const result = typescript.parseJsonConfigFileContent(
@@ -101,7 +104,7 @@ export async function runTypeCheck(options: {
   if (devTypesDir) fileNames = fileNames.filter((fileName) => !fileName.startsWith(devTypesDir));
   if (fileNames.length < 1) return { inputFilesCount: 0, totalFilesCount: 0, incremental: false };
 
-  const compilerOptions = {
+  const compilerOptions: CompilerOptions = {
     ...getRequiredConfiguration(typescript),
     ...effectiveConfiguration.options,
     declarationMap: false,

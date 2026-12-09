@@ -77,7 +77,8 @@ async function encryptCaptures(referenceId: string, captures: unknown[]): Promis
   // the encryption with Flight's message, so the render using the function
   // fails, and a prerender fails the build. The error is created before any
   // await to keep the caller's stack; Flight's own stack is useless here.
-  const error = new Error();
+  // Its message is replaced with Flight's when the encryption fails.
+  const error = new Error("Failed to serialize the cache function's captured values");
   let didCatchError = false;
   const stream = renderToReadableStream(captures, {
     temporaryReferences,

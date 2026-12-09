@@ -46,9 +46,9 @@ async function openPage(page: Page): Promise<void> {
 }
 
 test.describe("Next.js compat: prefetch scheduling", () => {
-  test.beforeEach(({}, testInfo) => {
+  test.beforeEach(() => {
     test.skip(
-      testInfo.project.name !== "app-router-bfcache-prod",
+      test.info().project.name !== "app-router-bfcache-prod",
       "prefetching is production-only",
     );
   });
@@ -61,7 +61,7 @@ test.describe("Next.js compat: prefetch scheduling", () => {
     await page.locator('input[type="checkbox"]').click();
     // Four requests fill the default bandwidth; the top links take them.
     await expect.poll(() => prefetches.sent.length).toBe(4);
-    expect([...prefetches.sent].sort()).toEqual([1, 2, 3, 4]);
+    expect([...prefetches.sent].sort((a, b) => a - b)).toEqual([1, 2, 3, 4]);
     await prefetches.release();
     // The rest follow, nearest the top first.
     await expect.poll(() => prefetches.sent.slice(4)).toEqual([5, 6, 7]);
@@ -113,7 +113,7 @@ test.describe("Next.js compat: prefetch scheduling", () => {
 
     // Shown again, the canceled prefetches are scheduled again.
     await checkbox.click();
-    await expect.poll(() => [...prefetches.sent].sort()).toContain(5);
+    await expect.poll(() => [...prefetches.sent].sort((a, b) => a - b)).toContain(5);
     await expect(async () => {
       expect(new Set(prefetches.sent)).toEqual(new Set([1, 2, 3, 4, 5, 6, 7]));
     }).toPass();

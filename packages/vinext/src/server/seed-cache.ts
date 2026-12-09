@@ -35,7 +35,8 @@ import type {
   CachedAppPageValue,
   CachedPagesValue,
   CachedRedirectValue,
-  CachedRouteValue,AppPageSegmentData
+  CachedRouteValue,
+  AppPageSegmentData,
 } from "vinext/shims/cache-handler";
 import {
   appIsrCacheKey,

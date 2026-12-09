@@ -583,7 +583,7 @@ describe("the dev shell validation channel", () => {
           listeners.set(event, listener);
         },
       },
-      replay(pathname: string) {
+      replay: (pathname: string) => {
         const replies: Array<[string, unknown]> = [];
         listeners.get(DEV_SHELL_VALIDATION_REPLAY_EVENT)?.(
           { pathname },

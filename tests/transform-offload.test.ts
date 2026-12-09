@@ -389,7 +389,7 @@ describe("pure transform offloading", () => {
     const inProcess = vi.fn(() => ({ code: "in-process", map: null as never }));
 
     const results = await Promise.all(
-      Array.from({ length: 5 }, () =>
+      Array.from({ length: 5 }, async () =>
         pool.run("typeof-window", inProcess, ["source"], { sourcemap: false }),
       ),
     );

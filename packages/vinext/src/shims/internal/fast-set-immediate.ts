@@ -63,7 +63,7 @@ const originals = (g[ORIGINALS_KEY] ??= isNodeRuntime()
   ? {
       setImmediate: globalThis.setImmediate,
       clearImmediate: globalThis.clearImmediate,
-      nextTick: process.nextTick,
+      nextTick: process.nextTick.bind(process),
     }
   : null) as FastSetImmediateOriginals | null;
 

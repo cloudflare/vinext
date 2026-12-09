@@ -22,9 +22,8 @@
  */
 
 import fs from "node:fs";
-import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { toSlash } from "pathslash";
+import path, { toSlash } from "pathslash";
 import { parseSync } from "vite";
 import type { ESTree } from "vite";
 import type { Route } from "../routing/pages-router.js";

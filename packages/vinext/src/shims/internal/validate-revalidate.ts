@@ -12,6 +12,23 @@ export function assertValidRevalidate(revalidate: unknown, route: string): void 
   if (revalidate === undefined || revalidate === false || revalidate === Infinity) return;
   if (typeof revalidate === "number" && !Number.isNaN(revalidate) && revalidate > -1) return;
   throw new Error(
-    `Invalid revalidate value "${String(revalidate)}" on "${route}", must be a non-negative number or false`,
+    `Invalid revalidate value "${describeValue(revalidate)}" on "${route}", must be a non-negative number or false`,
   );
+}
+
+/** The value as Next.js's template prints it, `[object Object]` for an object. */
+function describeValue(value: unknown): string {
+  switch (typeof value) {
+    case "string":
+      return value;
+    case "number":
+    case "boolean":
+    case "bigint":
+    case "symbol":
+    case "undefined":
+      return String(value);
+    case "object":
+    case "function":
+      return value === null ? "null" : Object.prototype.toString.call(value);
+  }
 }

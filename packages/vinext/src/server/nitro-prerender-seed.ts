@@ -106,7 +106,11 @@ export function withNitroPrerenderSeed<Args extends unknown[], Result>(
     fetch(request, ...args) {
       const pending = ensureSeeded(state, seed);
       if (!pending) return entry.fetch(request, ...args);
-      return pending.then(() => entry.fetch(request, ...args));
+      const fetchAfterSeeding = async (): Promise<Awaited<Result>> => {
+        await pending;
+        return await entry.fetch(request, ...args);
+      };
+      return fetchAfterSeeding();
     },
   };
 }

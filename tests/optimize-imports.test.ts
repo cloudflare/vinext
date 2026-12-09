@@ -113,10 +113,7 @@ describe("vinext:optimize-imports plugin", () => {
   });
 
   it("admits runtime-qualified server modules with loader queries", () => {
-    const plugin = createOptimizeImportsPlugin(
-      () => undefined,
-      () => "/fake/root",
-    ) as Plugin;
+    const plugin = createOptimizeImportsPlugin(() => undefined) as Plugin;
     const transform = plugin.transform as unknown as {
       filter: { id: { include: RegExp } };
     };

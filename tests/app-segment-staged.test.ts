@@ -76,9 +76,10 @@ describe("writeStaticStageIntoSegmentCache", () => {
 
   it("decodes the static stage's bytes and stores them as partial segments", async () => {
     const cache = createSegmentCache();
-    const options = base({ cache });
+    const decodeStage = vi.fn(async (_bytes: Uint8Array) => stagePayload());
+    const options = base({ cache, decodeStage });
     expect(await writeStaticStageIntoSegmentCache(options)).toBe(true);
-    const [bytes] = options.decodeStage.mock.calls[0] as unknown as [Uint8Array];
+    const [bytes] = decodeStage.mock.calls[0];
     expect(new TextDecoder().decode(bytes)).toBe("0:static");
     const entries = cache.segments.valuesByRecency();
     expect(entries.length).toBeGreaterThan(0);
@@ -199,9 +200,10 @@ describe("writeRuntimePrefetchStreamIntoSegmentCache", () => {
   it("strips the complete marker and stores the payload as fulfilled runtime segments", async () => {
     const cache = createSegmentCache();
     const now = Date.now();
-    const options = base(streamOf("#", "0:runtime"), { cache });
+    const decodeStage = vi.fn(async (_bytes: Uint8Array) => runtimePayload());
+    const options = base(streamOf("#", "0:runtime"), { cache, decodeStage });
     expect(await writeRuntimePrefetchStreamIntoSegmentCache(options)).toBe(true);
-    const [bytes] = options.decodeStage.mock.calls[0] as unknown as [Uint8Array];
+    const [bytes] = decodeStage.mock.calls[0];
     expect(new TextDecoder().decode(bytes)).toBe("0:runtime");
     const entries = cache.segments.valuesByRecency();
     expect(entries.length).toBeGreaterThan(0);

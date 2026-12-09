@@ -11,6 +11,7 @@
  * is loaded and compared with Next.js's names.
  */
 import fs from "node:fs";
+import vm from "node:vm";
 import { describe, expect, it } from "vite-plus/test";
 import type { Plugin } from "vite-plus";
 import vinext from "../packages/vinext/src/index.js";
@@ -198,7 +199,10 @@ function requireView(entry: string, ns: object, reactServer: boolean): Record<st
   const body = code
     .replace(/^import \* as ns from "[^"]+";\n/, "")
     .replace(/export default view;\n$/, "return view;");
-  return new Function("ns", body)(ns);
+  const run = vm.runInThisContext(`(function (ns) {\n${body}\n})`) as (
+    ns: object,
+  ) => Record<string, unknown>;
+  return run(ns);
 }
 
 function namedKeys(value: object): string[] {

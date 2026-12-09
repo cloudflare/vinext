@@ -62,11 +62,12 @@ type ExternalNextShimState = {
 };
 
 type ModuleWithLoad = typeof Module & {
-  _load(
+  // A function property, called with `Module` as `this` and restored as is.
+  _load: (
     request: string,
     parent: { filename?: string | null } | undefined,
     isMain: boolean,
-  ): unknown;
+  ) => unknown;
 };
 
 function getState(): ExternalNextShimState {

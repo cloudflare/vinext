@@ -40,6 +40,7 @@ export function readNextRouterPrefetchKind(headers: Headers): NextRouterPrefetch
       return "runtime";
     case "3":
       return "runtime-shell";
+    case null:
     default:
       return null;
   }

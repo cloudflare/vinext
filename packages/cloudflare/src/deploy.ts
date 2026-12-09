@@ -3207,7 +3207,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
       // serves the production URL. A version uploaded without traffic, or a
       // preview, has no URL that reaches it: seed it with --warm-cache, which
       // stages it.
-      const seedTargetUrl = warmCdnTarget ?? (url.startsWith('https://') ? url : undefined);
+      const seedTargetUrl = warmCdnTarget ?? (url.startsWith("https://") ? url : undefined);
       if (isPreview || options.warmCdnPromote === false || !seedTargetUrl) {
         console.log(
           "\n  Skipping the Response Store fallback shell seed: no production URL reaches the uploaded version. They render on their first request; deploy with --warm-cache to seed the staged version.",

@@ -119,10 +119,9 @@ describe("fetchWorkerRemoteImage", () => {
       options(follows),
     );
     expect(followed.status).toBe(200);
-    expect(follows.mock.calls.map(([url]) => String(url))).toEqual([
-      "https://cdn.example.com/a.png",
-      "https://cdn.example.com/final.png",
-    ]);
+    expect(
+      follows.mock.calls.map(([url]) => (url instanceof Request ? url.url : url.toString())),
+    ).toEqual(["https://cdn.example.com/a.png", "https://cdn.example.com/final.png"]);
 
     const loops = fetchMock(
       () => new Response(null, { status: 302, headers: { Location: "/again.png" } }),

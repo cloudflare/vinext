@@ -106,7 +106,7 @@ describe("resuming a fallback shell's segments", () => {
     return createElement("p", null, `post:${value}`);
   }
 
-  type KeyedSegment = (props: { children: ReactNode; stateKey: string }) => ReactNode;
+  type KeyedSegment = (props: { children?: ReactNode; stateKey: string }) => ReactNode;
 
   // vinext's fix: the key is set by a client component, structural on the server.
   const viaSegmentKeyBoundary: KeyedSegment = ({ children, stateKey }) =>

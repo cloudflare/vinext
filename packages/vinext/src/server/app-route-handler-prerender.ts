@@ -163,7 +163,9 @@ export async function prerenderCacheComponentsAppRouteHandler(
 
   // ── Prospective pass ─────────────────────────────────────────────────────
   const prospectiveController = new AbortController();
-  let bailoutExpression: string | null = null;
+  // Held in an object: the passes set it from callbacks, which TypeScript's
+  // narrowing of a `let` doesn't see.
+  const prospectiveBailout: { expression: string | null } = { expression: null };
   let timedOut = false;
   let settle!: () => void;
   const settled = new Promise<void>((resolve) => {
@@ -187,7 +189,7 @@ export async function prerenderCacheComponentsAppRouteHandler(
         route: options.route,
         // A private cache can't run at build time, so its pass ends here.
         signalPrerenderBailout(expression) {
-          bailoutExpression ??= expression;
+          prospectiveBailout.expression ??= expression;
           settle();
         },
       },
@@ -218,21 +220,22 @@ export async function prerenderCacheComponentsAppRouteHandler(
     prospectiveController.abort();
   }
   const prospectiveUsedRequestData = options.consumeDynamicUsage();
-  if (bailoutExpression !== null) {
-    return { kind: "dynamic", reason: `used ${bailoutExpression}` };
+  if (prospectiveBailout.expression !== null) {
+    return { kind: "dynamic", reason: `used ${prospectiveBailout.expression}` };
   }
   if (prospectiveUsedRequestData) return { kind: "dynamic", reason: "used request data" };
   if (timedOut) return { kind: "dynamic", reason: "did not finish" };
 
   // ── Final pass ───────────────────────────────────────────────────────────
   const finalController = new AbortController();
-  let finalBailout: string | null = null;
+  const finalBailout: { expression: string | null } = { expression: null };
   _setResumeDataCacheSeed(resumeDataCache);
   let response: unknown;
   try {
     response = await new Promise<unknown>((resolve, reject) => {
       let responseHandled = false;
-      scheduleImmediate(async () => {
+      // The pass catches its own errors, so its promise never rejects.
+      const runFinalPass = async (): Promise<void> => {
         try {
           const result = await workUnitAsyncStorage.run(
             {
@@ -240,7 +243,7 @@ export async function prerenderCacheComponentsAppRouteHandler(
               renderSignal: finalController.signal,
               route: options.route,
               signalPrerenderBailout(expression) {
-                finalBailout ??= expression;
+                finalBailout.expression ??= expression;
               },
             },
             options.run,
@@ -273,6 +276,9 @@ export async function prerenderCacheComponentsAppRouteHandler(
         } catch (error) {
           reject(error);
         }
+      };
+      scheduleImmediate(() => {
+        void runFinalPass();
       });
       scheduleImmediate(() => {
         if (responseHandled) return;
@@ -290,7 +296,9 @@ export async function prerenderCacheComponentsAppRouteHandler(
     _setResumeDataCacheSeed(null);
     finalController.abort();
   }
-  if (finalBailout !== null) return { kind: "dynamic", reason: `used ${finalBailout}` };
+  if (finalBailout.expression !== null) {
+    return { kind: "dynamic", reason: `used ${finalBailout.expression}` };
+  }
   // vinext's request APIs resolve instead of hanging, so the handler can
   // finish in time after reading request data. Next.js's would have missed
   // the window.

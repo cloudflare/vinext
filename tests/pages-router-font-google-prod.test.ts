@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import type http from "node:http";
 import { createBuilder } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { compareStrings } from "../packages/vinext/src/utils/compare.js";
 import vinext from "../packages/vinext/src/index.js";
 import { startProdServer } from "../packages/vinext/src/server/prod-server.js";
 import { createIsolatedFixture } from "./helpers.js";
@@ -182,7 +183,10 @@ describe("Pages Router Production server self-hosted next/font/google", () => {
       .filter((tag) => tag.includes("/_vinext_fonts/"));
     expect(googlePreloads).toHaveLength(2);
     const markers = googlePreloads.map((tag) => /data-next-font="([^"]*)"/.exec(tag)?.[1]);
-    expect([...markers].sort()).toEqual(["", "size-adjust"]);
+    expect([...markers].sort((a, b) => compareStrings(String(a), String(b)))).toEqual([
+      "",
+      "size-adjust",
+    ]);
   });
 
   it("keeps Google and local HTTP Link preload URLs query-free and byte-identical", async () => {

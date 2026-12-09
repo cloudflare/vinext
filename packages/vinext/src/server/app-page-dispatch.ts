@@ -1845,8 +1845,18 @@ function hasGeneratedStaticParamsForKnown(
       ? Array.isArray(value) &&
           value.length === requested.length &&
           value.every((item, index) => String(item) === requested[index])
-      : value !== undefined && String(value) === requested;
+      : isPrimitiveParamValue(value) && String(value) === requested;
   });
+}
+
+/** A generated param value a URL segment can equal once stringified. */
+function isPrimitiveParamValue(value: unknown): value is string | number | boolean | bigint {
+  return (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint"
+  );
 }
 
 /**

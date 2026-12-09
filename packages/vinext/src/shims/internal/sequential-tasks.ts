@@ -82,7 +82,7 @@ export type AtomicTimerGroupMode = "timers-phase" | "single-task";
 export const MICROTASK_DRAIN_HOPS = 1000;
 
 export async function drainMicrotasks(): Promise<void> {
-  for (let hop = 0; hop < MICROTASK_DRAIN_HOPS; hop++) await undefined;
+  for (let hop = 0; hop < MICROTASK_DRAIN_HOPS; hop++) await Promise.resolve();
 }
 
 /**

@@ -16,7 +16,7 @@ import {
   waitForStagedCacheReady,
   waitForStagedPrerenderCacheTasks,
 } from "vinext/shims/internal/staged-prerender-cache-tasks";
-import { installSyncIOTracking,isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
+import { installSyncIOTracking, isPrerenderInterruptedError } from "vinext/shims/internal/sync-io";
 import { markDynamicUsage } from "vinext/shims/internal/headers-state";
 import { runStagedPrerender, trackStreamCompletion } from "./app-page-staged-prerender.js";
 import { anyAbortSignal } from "../utils/any-abort-signal.js";
@@ -1098,8 +1098,12 @@ async function renderAppPageLifecycleImpl(
       : {}),
     ...(artifactCompatibility ? { artifactCompatibility } : {}),
   });
+  // The payload as a record of elements, which the staged renders extend.
+  const encodedOutgoingRecord = isAppElementsRecord(encodedOutgoingElement)
+    ? encodedOutgoingElement
+    : null;
   const stagedNavigation =
-    options.stagesNavigation === true && isAppElementsRecord(encodedOutgoingElement)
+    options.stagesNavigation === true && encodedOutgoingRecord
       ? createStagedNavigationRender(
           options.stagedFallbackParamNames ?? [],
           options.partialPrefetching === true,
@@ -1127,7 +1131,7 @@ async function renderAppPageLifecycleImpl(
       ? createRuntimePayloadMetadata(runtimeShellState, () => options.peekRequestCacheLife?.())
       : null;
   const runtimePrerender =
-    runtimeShellState?.isRuntimePrefetch === true && isAppElementsRecord(encodedOutgoingElement)
+    runtimeShellState?.isRuntimePrefetch === true && encodedOutgoingRecord
       ? createRuntimePrerenderStages(
           getRuntimePrerenderMode(runtimeShellState.prefetchStage),
           options.pprFallbackShellReactSignal ?? options.pprFallbackShellSignal ?? null,
@@ -1147,30 +1151,31 @@ async function renderAppPageLifecycleImpl(
   // Next.js's `l` and `a` (app-render.tsx:751-755), and a runtime prefetch's
   // `w` and `a` (app-render.tsx:1966-1987): Flight sends them once the render
   // has left the stages they measure.
-  const outgoingElement = stagedNavigation
-    ? ({
-        ...encodedOutgoingElement,
-        [APP_STATIC_STAGE_BYTE_LENGTH_KEY]: stagedNavigation.staticStageByteLength,
-        [APP_SHELL_BYTE_LENGTH_KEY]: stagedNavigation.shellByteLength,
-        ...(stagedNavigation.runtimePrefetchStream
-          ? { [APP_RUNTIME_PREFETCH_KEY]: stagedNavigation.runtimePrefetchStream }
-          : {}),
-      } as typeof encodedOutgoingElement)
-    : runtimePrerender
-      ? ({
-          ...encodedOutgoingElement,
-          [APP_SHELL_USED_SESSION_DATA_KEY]: runtimePrerender.shellUsedSessionData,
-          ...(runtimePrerender.shellByteLength
-            ? { [APP_SHELL_BYTE_LENGTH_KEY]: runtimePrerender.shellByteLength }
+  const outgoingElement: ReactNode | AppOutgoingElements =
+    stagedNavigation && encodedOutgoingRecord
+      ? {
+          ...encodedOutgoingRecord,
+          [APP_STATIC_STAGE_BYTE_LENGTH_KEY]: stagedNavigation.staticStageByteLength,
+          [APP_SHELL_BYTE_LENGTH_KEY]: stagedNavigation.shellByteLength,
+          ...(stagedNavigation.runtimePrefetchStream
+            ? { [APP_RUNTIME_PREFETCH_KEY]: stagedNavigation.runtimePrefetchStream }
             : {}),
-          ...(runtimePayloadMetadata
-            ? {
-                [APP_STALE_TIME_KEY]: runtimePayloadMetadata.staleTime,
-                [APP_VARY_PARAMS_KEY]: runtimePayloadMetadata.varyParams,
-              }
-            : {}),
-        } as typeof encodedOutgoingElement)
-      : encodedOutgoingElement;
+        }
+      : runtimePrerender && encodedOutgoingRecord
+        ? {
+            ...encodedOutgoingRecord,
+            [APP_SHELL_USED_SESSION_DATA_KEY]: runtimePrerender.shellUsedSessionData,
+            ...(runtimePrerender.shellByteLength
+              ? { [APP_SHELL_BYTE_LENGTH_KEY]: runtimePrerender.shellByteLength }
+              : {}),
+            ...(runtimePayloadMetadata
+              ? {
+                  [APP_STALE_TIME_KEY]: runtimePayloadMetadata.staleTime,
+                  [APP_VARY_PARAMS_KEY]: runtimePayloadMetadata.varyParams,
+                }
+              : {}),
+          }
+        : encodedOutgoingElement;
 
   const compileEnd = options.isProduction ? undefined : performance.now();
   const errorContextOverrides: AppRenderErrorContextOverrides = {

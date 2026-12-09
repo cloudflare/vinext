@@ -194,7 +194,9 @@ async function build(root: string): Promise<void> {
 function externalPackages(root: string): string[] {
   const manifest = path.join(root, "dist", "server", "vinext-externals.json");
   if (!fs.existsSync(manifest)) return [];
-  return (JSON.parse(fs.readFileSync(manifest, "utf8")) as string[]).map(packageNameFromSpecifier);
+  return (JSON.parse(fs.readFileSync(manifest, "utf8")) as string[])
+    .map(packageNameFromSpecifier)
+    .filter((name) => name !== null);
 }
 
 function serverCode(root: string): string {
@@ -543,11 +545,12 @@ describe("next/* imports of Pages Router externals", () => {
     const rsc = await load.call(context("rsc"), "\0virtual:vinext-external-next-shims");
     expect(rsc).not.toContain('"next/link"');
 
-    const shimLink = { default: function Link() {} };
+    const Link = function Link() {};
+    const shimLink = { default: Link };
     try {
       provideExternalNextShims("ssr", { "next/link": shimLink });
       const loaded = createRequire(library)(library) as { default: unknown };
-      expect(loaded.default).toBe(shimLink.default);
+      expect(loaded.default).toBe(Link);
     } finally {
       resetExternalNextShims();
     }

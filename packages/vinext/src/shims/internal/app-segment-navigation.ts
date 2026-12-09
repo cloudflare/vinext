@@ -216,7 +216,10 @@ export function predictRouteEntry(source: RouteEntry, target: RouteEntryKey): Ro
   // Both ids from the pathname the way the server builds them, so a
   // trailing slash or a percent-encoded part doesn't read as a rewrite.
   const fromRouteId = source.skeleton[APP_ROUTE_KEY];
-  if (fromRouteId !== AppElementsWire.encodeRouteId(toRouteIdPathname(source.key.pathname), null)) {
+  if (
+    typeof fromRouteId !== "string" ||
+    fromRouteId !== AppElementsWire.encodeRouteId(toRouteIdPathname(source.key.pathname), null)
+  ) {
     return null;
   }
   const from = resolveRouteTreeParams(source.tree, source.key.pathname);

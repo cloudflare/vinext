@@ -112,7 +112,7 @@ describe("makeThenableParams", () => {
     const rootOnly = makeThenableParams({ lang: "en" });
     const mixed = makeThenableParams({ lang: "en", slug: "post" });
     const settled: string[] = [];
-    runWithRootParamsScope({ lang: "en" }, () =>
+    void runWithRootParamsScope({ lang: "en" }, () =>
       workUnitAsyncStorage.run({ type: "request", stagedRendering: controller }, () => {
         void rootOnly.then(() => settled.push("rootOnly"));
         void mixed.then(() => settled.push("mixed"));
@@ -144,7 +144,7 @@ describe("makeThenableParams", () => {
     const searchParams = makeThenableParams({ q: "x" }, undefined, { isSearchParams: true });
     const noParams = makeThenableParams({});
     const settled: string[] = [];
-    runWithRootParamsScope({ lang: "en" }, () =>
+    void runWithRootParamsScope({ lang: "en" }, () =>
       workUnitAsyncStorage.run(
         {
           type: "prerender-runtime",
@@ -787,7 +787,7 @@ describe("vary params", () => {
       });
       expect(layoutParams.locale).toBe("en");
       // A layout that never reads its params still has a tracked element.
-      makeThenableParams({ locale: "en", slug: "post" }, undefined, {
+      void makeThenableParams({ locale: "en", slug: "post" }, undefined, {
         elementId: "layout:/[locale]/blog",
       });
       const pageParams = makeThenableParams({ locale: "en", slug: "post" }, undefined, {

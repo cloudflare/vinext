@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import vm from "node:vm";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
   FLIGHT_SERVER_BUILD_RE,
@@ -9,7 +10,8 @@ import {
 import {
   FLIGHT_SCHEDULER_PATCHED_BUILDS_KEY,
   FlightWorkQueue,
-  runWithFlightWorkQueue,isFlightSchedulerPatched
+  runWithFlightWorkQueue,
+  isFlightSchedulerPatched,
 } from "../packages/vinext/src/shims/internal/flight-scheduler.js";
 import { runStagesSettlingOutput } from "../packages/vinext/src/server/app-runtime-prerender-stages.js";
 import { createStagedNavigationRender } from "../packages/vinext/src/server/app-page-render.js";
@@ -54,7 +56,12 @@ function evaluateCommonJs(
     if (!(id in requireMap)) throw new Error(`Unexpected require("${id}")`);
     return requireMap[id];
   };
-  new Function("exports", "require", "module", code)(module.exports, require, module);
+  const run = vm.runInThisContext(`(function (exports, require, module) {\n${code}\n})`) as (
+    exports: Record<string, unknown>,
+    require: (id: string) => unknown,
+    module: { exports: Record<string, unknown> },
+  ) => void;
+  run(module.exports, require, module);
   return module.exports;
 }
 
@@ -86,7 +93,12 @@ function nextTask(): Promise<void> {
 
 function evaluate(code: string, log: string[]) {
   const module = { exports: {} as Record<string, (...args: unknown[]) => void> };
-  new Function("exports", "log", "scheduleMicrotask", code)(module.exports, log, queueMicrotask);
+  const run = vm.runInThisContext(`(function (exports, log, scheduleMicrotask) {\n${code}\n})`) as (
+    exports: Record<string, (...args: unknown[]) => void>,
+    log: string[],
+    scheduleMicrotask: typeof queueMicrotask,
+  ) => void;
+  run(module.exports, log, queueMicrotask);
   return module.exports;
 }
 
@@ -143,7 +155,9 @@ describe("rewriteFlightServerScheduling", () => {
           code.match(/__vinext_scheduleFlightWork\((?:setTimeout|setImmediate),/g),
         ).toHaveLength(2);
         // Still valid JavaScript.
-        expect(() => new Function("exports", "require", "module", code)).not.toThrow();
+        expect(
+          () => new vm.Script(`(function (exports, require, module) {\n${code}\n})`),
+        ).not.toThrow();
       }
     }
   });

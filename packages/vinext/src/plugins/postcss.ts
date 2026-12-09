@@ -2,6 +2,7 @@ import path from "pathslash";
 import fs from "node:fs";
 import vm from "node:vm";
 import { createRequire } from "node:module";
+import type { CSSOptions } from "vite";
 import { importExportWithCommonJsFallback } from "../utils/commonjs-loader.js";
 
 async function loadPluginExport(resolvedPath: string): Promise<unknown> {
@@ -345,7 +346,7 @@ async function readPostcssConfig(configPath: string): Promise<unknown> {
  * `[name, options]`, and object entries with truthy options are
  * `require(name)(options)`.
  */
-async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[]> {
+async function loadPostcssConfigPlugins(configPath: string): Promise<PostcssAcceptedPlugin[]> {
   let config = await readPostcssConfig(configPath);
   if (typeof config === "function") config = await config({ env: "development" });
   if (config === undefined) {
@@ -382,28 +383,16 @@ async function loadPostcssConfigPlugins(configPath: string): Promise<unknown[]> 
   );
 }
 
-type PostcssHelpers = {
-  result: {
-    opts: { from?: string };
-    messages: Array<Record<string, unknown>>;
-  };
-  postcss: (plugins: unknown[]) => {
-    process(
-      css: string,
-      options: Record<string, unknown>,
-    ): Promise<{
-      root: { nodes: unknown[] };
-      messages: Array<Record<string, unknown>>;
-    }>;
-  };
-};
-
-type PostcssRoot = {
-  source?: { input?: { file?: string; map?: { text?: string } } };
-  toString(): string;
-  removeAll(): void;
-  append(nodes: unknown[]): void;
-};
+// PostCSS's own types, as Vite's `css.postcss` option names them: vinext
+// doesn't depend on postcss itself.
+type InlinePostcssConfig = Exclude<NonNullable<CSSOptions["postcss"]>, string>;
+type PostcssAcceptedPlugin = NonNullable<InlinePostcssConfig["plugins"]>[number];
+// The object form (`Plugin`), not the callable legacy one.
+type PostcssPlugin = Exclude<
+  Extract<PostcssAcceptedPlugin, { postcssPlugin: string }>,
+  (...args: never[]) => unknown
+>;
+type PostcssOnce = NonNullable<PostcssPlugin["Once"]>;
 
 /**
  * `experimental.turbopackLocalPostcssConfig` (Next.js 16.4.6
@@ -416,44 +405,43 @@ type PostcssRoot = {
  * single plugin as `css.postcss`, which runs the file's own config. It
  * comes first in Vite's chain, where the config's plugins would be.
  */
-export function createLocalPostcssConfig(projectRoot: string): { plugins: unknown[] } {
-  const pluginsByConfig = new Map<string, Promise<unknown[]>>();
-  const plugin = {
-    postcssPlugin: "vinext:local-postcss-config",
-    async Once(root: PostcssRoot, helpers: PostcssHelpers) {
-      const file = root.source?.input?.file ?? helpers.result.opts.from;
-      if (!file) return;
-      // Foreign code: the project root's config only (`PostCssConfigLocation::ProjectPath`).
-      const configPath = NODE_MODULES_SEGMENT_RE.test(path.relative(projectRoot, file))
-        ? findPostcssConfig(projectRoot)
-        : findPostcssConfig(path.dirname(file));
-      if (!configPath) return;
-      let plugins = pluginsByConfig.get(configPath);
-      if (!plugins) {
-        plugins = loadPostcssConfigPlugins(configPath);
-        pluginsByConfig.set(configPath, plugins);
-      }
-      const configPlugins = await plugins;
-      helpers.result.messages.push({
-        type: "dependency",
-        plugin: "vinext:local-postcss-config",
-        file: configPath,
-        parent: file,
-      });
-      if (configPlugins.length === 0) return;
-      // A separate run on the same source: the config's plugins see the whole
-      // stylesheet, and its nodes replace the root's for the plugins after.
-      const prev = root.source?.input?.map?.text;
-      const processed = await helpers.postcss(configPlugins).process(root.toString(), {
-        from: file,
-        map: { prev, inline: false, annotation: false, sourcesContent: true },
-      });
-      root.removeAll();
-      root.append(processed.root.nodes);
-      helpers.result.messages.push(...processed.messages);
-    },
+export function createLocalPostcssConfig(projectRoot: string): {
+  plugins: PostcssAcceptedPlugin[];
+} {
+  const pluginsByConfig = new Map<string, Promise<PostcssAcceptedPlugin[]>>();
+  const Once: PostcssOnce = async (root, helpers) => {
+    const file = root.source?.input?.file ?? helpers.result.opts.from;
+    if (!file) return;
+    // Foreign code: the project root's config only (`PostCssConfigLocation::ProjectPath`).
+    const configPath = NODE_MODULES_SEGMENT_RE.test(path.relative(projectRoot, file))
+      ? findPostcssConfig(projectRoot)
+      : findPostcssConfig(path.dirname(file));
+    if (!configPath) return;
+    let plugins = pluginsByConfig.get(configPath);
+    if (!plugins) {
+      plugins = loadPostcssConfigPlugins(configPath);
+      pluginsByConfig.set(configPath, plugins);
+    }
+    const configPlugins = await plugins;
+    helpers.result.messages.push({
+      type: "dependency",
+      plugin: "vinext:local-postcss-config",
+      file: configPath,
+      parent: file,
+    });
+    if (configPlugins.length === 0) return;
+    // A separate run on the same source: the config's plugins see the whole
+    // stylesheet, and its nodes replace the root's for the plugins after.
+    const prev = root.source?.input?.map?.text;
+    const processed = await helpers.postcss(configPlugins).process(root.toString(), {
+      from: file,
+      map: { prev, inline: false, annotation: false, sourcesContent: true },
+    });
+    root.removeAll();
+    root.append(processed.root.nodes);
+    helpers.result.messages.push(...processed.messages);
   };
-  return { plugins: [plugin] };
+  return { plugins: [{ postcssPlugin: "vinext:local-postcss-config", Once }] };
 }
 
 const NODE_MODULES_SEGMENT_RE = /(?:^|[\\/])node_modules(?:[\\/]|$)/;

@@ -4,6 +4,7 @@ import {
   isPagesResponseStageProps,
   PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER,
   PAGES_RESPONSE_STAGE_PROTOCOL_VERSION,
+  type PagesPageResponseStageProps,
 } from "../packages/vinext/src/server/worker-stages.js";
 import {
   DefaultCdnCacheAdapter,
@@ -1027,7 +1028,7 @@ describe("Pages response stage props", () => {
 });
 
 describe("Pages response stage Cloudflare platform", () => {
-  function pageProps() {
+  function pageProps(): PagesPageResponseStageProps {
     return {
       buildId: "test-build",
       cacheability: { policyHeaders: null, probeMode: null, resolvedRoutePathname: "/geo" },

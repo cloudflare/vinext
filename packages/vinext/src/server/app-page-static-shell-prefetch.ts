@@ -1,4 +1,8 @@
-import type { CacheControlMetadata, CachedAppPageValue } from "vinext/shims/cache-handler";
+import type {
+  AppPageSegmentData,
+  CacheControlMetadata,
+  CachedAppPageValue,
+} from "vinext/shims/cache-handler";
 import type { PprFallbackShellPrefetchStage } from "vinext/shims/ppr-fallback-shell";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
@@ -180,7 +184,7 @@ async function collectStaticShellSegmentData<TRoute extends AppPageDispatchRoute
   rscData: ArrayBuffer,
   varyParams: AppPageElementVaryParams | null,
   includeFull = true,
-): Promise<CachedAppPageValue["segmentData"] | null> {
+): Promise<AppPageSegmentData | null> {
   if (!options.prerenderToReadableStream) return null;
   try {
     return await collectAppPageSegmentData(rscData, {
@@ -208,7 +212,7 @@ async function collectStaticShellSegmentData<TRoute extends AppPageDispatchRoute
 export function collectAppPageEntrySegmentData<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   rscData: ArrayBuffer,
-): Promise<CachedAppPageValue["segmentData"] | null> {
+): Promise<AppPageSegmentData | null> {
   return collectStaticShellSegmentData(options, rscData, null, false);
 }
 

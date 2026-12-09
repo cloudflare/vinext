@@ -116,9 +116,9 @@ describe("Cloudflare Response Store Worker", () => {
       );
       const entry = await createResponseStoreDataCacheAdapter().get(shellKey);
       expect(entry?.value).toMatchObject({ kind: "APP_PAGE", html: "<html>shell</html>" });
-      expect(new TextDecoder().decode((entry?.value as { rscData: ArrayBuffer }).rscData)).toBe(
-        "shell-rsc",
-      );
+      expect(
+        new TextDecoder().decode((entry?.value as { rscData: ArrayBuffer } | undefined)?.rscData),
+      ).toBe("shell-rsc");
     });
 
     it.each([

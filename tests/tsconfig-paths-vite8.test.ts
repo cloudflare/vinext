@@ -507,7 +507,7 @@ describe("Vite tsconfig paths support", () => {
     const watchPlugin = await findNamedPlugin(plugins, "vinext:next-tsconfig-watch");
     const watcher = Object.assign(new EventEmitter(), { add: vi.fn() });
     const restart = vi.fn(async () => {});
-    (watchPlugin?.configureServer as (server: object) => void)({
+    (watchPlugin?.configureServer as ((server: object) => void) | undefined)?.({
       watcher,
       restart,
       config: { server: {}, logger: { info: vi.fn() } },
@@ -562,7 +562,7 @@ describe("Vite tsconfig paths support", () => {
     const watchPlugin = await findNamedPlugin(plugins, "vinext:next-tsconfig-watch");
     const watcher = Object.assign(new EventEmitter(), { add: vi.fn() });
     const restart = vi.fn(async () => {});
-    (watchPlugin?.configureServer as (server: object) => void)({
+    (watchPlugin?.configureServer as ((server: object) => void) | undefined)?.({
       watcher,
       restart,
       config: { server: {}, logger: { info: vi.fn() } },

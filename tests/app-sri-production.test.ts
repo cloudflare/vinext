@@ -4,6 +4,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { readClientEntryManifest } from "../packages/vinext/src/utils/client-entry-manifest.js";
 import { createIsolatedFixture } from "./helpers.js";
 
 // Ported from Next.js test/production/app-dir/subresource-integrity
@@ -63,19 +64,8 @@ describe.each([
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 
-  function readClientEntryManifest(): {
-    appRouteManifest?: string;
-    appClientReferenceChunks?: {
-      modules: { file: string; imports: string[]; host?: { file: string } }[];
-    };
-  } {
-    return JSON.parse(
-      fs.readFileSync(
-        path.join(fixtureDir, "dist", "client", "vinext-client-entry-manifest.json"),
-        "utf8",
-      ),
-    );
-  }
+  const readBuiltClientEntryManifest = () =>
+    readClientEntryManifest(path.join(fixtureDir, "dist", "client"));
 
   /**
    * The chunks the Flight runtime loads for client references. As in Next.js,
@@ -83,7 +73,7 @@ describe.each([
    */
   function clientReferenceUrls(): Set<string> {
     const urls = new Set<string>();
-    for (const module of readClientEntryManifest().appClientReferenceChunks?.modules ?? []) {
+    for (const module of readBuiltClientEntryManifest()?.appClientReferenceChunks?.modules ?? []) {
       for (const file of [module.file, ...module.imports, module.host?.file]) {
         if (file) urls.add(`${basePath}/${file}`);
       }
@@ -136,7 +126,7 @@ describe.each([
       // The bootstrap module and the chunks it preloads, as in Next.js's
       // "A pretty arbitrary number".
       expect(hashed.size).toBeGreaterThanOrEqual(2);
-      const routeManifest = readClientEntryManifest().appRouteManifest;
+      const routeManifest = readBuiltClientEntryManifest()?.appRouteManifest;
       expect(routeManifest).toBeDefined();
       expect(hashed).toContain(`${basePath}/${routeManifest}`);
     });

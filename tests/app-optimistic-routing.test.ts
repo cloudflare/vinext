@@ -3502,7 +3502,9 @@ describe("predictSegmentCacheRouteEntry", () => {
       routeManifest: blogManifest(),
     });
     expect(predicted?.routeId).toBe("route:/blog/:slug");
-    expect((predicted?.entry.skeleton as Record<string, unknown>).__route).toBe("route:/blog/b");
+    expect((predicted?.entry.skeleton as Record<string, unknown> | undefined)?.__route).toBe(
+      "route:/blog/b",
+    );
   });
 
   it("skips a stale source, the URL's own entry, another route's and a retired route", () => {
@@ -3531,7 +3533,9 @@ describe("predictSegmentCacheRouteEntry", () => {
         pathname: "/docs/blog/b",
         search: "",
       });
-      expect((predicted?.skeleton as Record<string, unknown>).__route).toBe("route:/blog/b");
+      expect((predicted?.skeleton as Record<string, unknown> | undefined)?.__route).toBe(
+        "route:/blog/b",
+      );
       // A source whose id kept the basePath isn't its own URL's render.
       expect(
         predictRouteEntry(

@@ -122,7 +122,12 @@ export function dimmedConsoleArgs(...inputArgs: unknown[]): unknown[] {
       case "object":
         template += "%O";
         break;
-      default:
+      case "bigint":
+      case "boolean":
+      case "function":
+      case "string":
+      case "symbol":
+      case "undefined":
         template += "%s";
     }
   }
@@ -189,7 +194,13 @@ function isRenderAborted(): boolean {
     case "prerender-runtime":
     case "prerender-client":
       return workUnitStore.renderSignal.aborted;
-    default:
+    case "request":
+    case "cache":
+    case "private-cache":
+    case "unstable-cache":
+    case "generate-static-params":
+    case "prerender-legacy":
+    case undefined:
       return false;
   }
 }

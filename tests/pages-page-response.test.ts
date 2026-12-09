@@ -1705,7 +1705,6 @@ describe("pages page response", () => {
     try {
       result = await resolvePagesPageData({
         applyRequestContexts: vi.fn(),
-        buildId: "build-123",
         isDataReq: false,
         createGsspReqRes: vi.fn() as never,
         createPageElement: vi.fn(),
@@ -1739,7 +1738,7 @@ describe("pages page response", () => {
         safeJsonStringify: JSON.stringify,
         sanitizeDestination: (d) => d,
         triggerBackgroundRegeneration: vi.fn(),
-        renderIsrPassToStringAsync: vi.fn(async () => "<p>cached</p>"),
+        renderIsrDocument: vi.fn(async () => {}),
         userAgent: "Googlebot",
         ifNoneMatch: generateETag(cachedHtml),
       });

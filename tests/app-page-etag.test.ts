@@ -81,12 +81,13 @@ describe("App page ETags on a stored document", () => {
     expect(notModified.headers.get("Cache-Control")).toBe("s-maxage=60, stale-while-revalidate");
     expect(await notModified.text()).toBe("");
 
-    for (const headers of [
+    const requestHeaders: Record<string, string>[] = [
       { "If-None-Match": '"other"' },
       { "If-None-Match": etag, "Cache-Control": "no-cache" },
       // Next.js gives a page no Last-Modified, so If-Modified-Since gets the page.
       { "If-None-Match": etag, "If-Modified-Since": new Date().toUTCString() },
-    ]) {
+    ];
+    for (const headers of requestHeaders) {
       const full = cachedDocument(conditional(headers));
       expect(full.status, JSON.stringify(headers)).toBe(200);
       expect(await full.text()).toBe(HTML);

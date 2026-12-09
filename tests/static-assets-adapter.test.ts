@@ -29,6 +29,10 @@ import {
   runWithRequestContext,
 } from "../packages/vinext/src/shims/unified-request-context.js";
 
+function requestUrl(input: RequestInfo | URL): string {
+  return input instanceof Request ? input.url : input.toString();
+}
+
 describe("staticAssetsAdapter", () => {
   const roots: string[] = [];
 
@@ -652,7 +656,7 @@ describe("staticAssetsAdapter", () => {
     const urls: string[] = [];
     const adapter = new StaticAssetsCacheAdapter({
       async fetch(input: RequestInfo | URL) {
-        urls.push(String(input));
+        urls.push(requestUrl(input));
         return Response.json({});
       },
     });
@@ -669,7 +673,7 @@ describe("staticAssetsAdapter", () => {
     const urls: string[] = [];
     const adapter = new StaticAssetsCacheAdapter({
       async fetch(input: RequestInfo | URL) {
-        urls.push(String(input));
+        urls.push(requestUrl(input));
         return Response.json({});
       },
     });
@@ -683,7 +687,7 @@ describe("staticAssetsAdapter", () => {
     const urls: string[] = [];
     const assets = {
       async fetch(input: RequestInfo | URL) {
-        urls.push(String(input));
+        urls.push(requestUrl(input));
         return new Response(null, { status: 503 });
       },
     };
@@ -783,8 +787,8 @@ describe("staticAssetsAdapter", () => {
       return {
         urls,
         async fetch(input: RequestInfo | URL) {
-          urls.push(String(input));
-          const url = new URL(String(input));
+          urls.push(requestUrl(input));
+          const url = new URL(requestUrl(input));
           const file = path.join(clientOutDir, url.pathname.replace(/^\//, ""));
           return fs.existsSync(file)
             ? new Response(fs.readFileSync(file))
@@ -865,7 +869,7 @@ describe("staticAssetsAdapter", () => {
       const assets = assetsFrom(clientOutDir);
       const adapter = new StaticAssetsCacheAdapter({
         async fetch(input: RequestInfo | URL) {
-          return String(input).endsWith(".segment")
+          return requestUrl(input).endsWith(".segment")
             ? new Response("unavailable", { status: 503 })
             : assets.fetch(input);
         },
@@ -1234,7 +1238,7 @@ describe("staticAssetsAdapter", () => {
       let indexStatus = 503;
       const adapter = new StaticAssetsCacheAdapter({
         async fetch(input: RequestInfo | URL) {
-          return String(input).endsWith("/index.json") && indexStatus !== 200
+          return requestUrl(input).endsWith("/index.json") && indexStatus !== 200
             ? new Response("unavailable", { status: indexStatus })
             : assets.fetch(input);
         },

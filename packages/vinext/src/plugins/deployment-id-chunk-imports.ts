@@ -1,4 +1,4 @@
-import path from "node:path";
+import path from "pathslash";
 import MagicString from "magic-string";
 import type { Plugin } from "vite";
 import { appendDeploymentIdQuery } from "../utils/deployment-id.js";

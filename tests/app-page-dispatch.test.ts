@@ -11557,7 +11557,7 @@ describe("app page dispatch", () => {
   it("reads each shell once when it asks generateStaticParams, and produces the missing own shell from that read", async () => {
     const jobs: Array<{ key: string; job: () => Promise<void> }> = [];
     const buildPageElement = createParamTextPageElement();
-    const isrGet = vi.fn(async () => null);
+    const isrGet = vi.fn(async (_key: string) => null);
     const isrSetFallbackShell = vi.fn<NonNullable<DispatchOptions["isrSetFallbackShell"]>>(
       async () => {},
     );
@@ -11583,7 +11583,7 @@ describe("app page dispatch", () => {
       }),
     );
     await response.text();
-    const readsBeforeJobs = isrGet.mock.calls.map(([key]) => String(key));
+    const readsBeforeJobs = isrGet.mock.calls.map(([key]) => key);
     for (const { job } of jobs) await job().catch(() => {});
 
     // The page read is the read of the own shell, stored under the page's key.
@@ -13090,8 +13090,6 @@ describe("app page dispatch", () => {
   });
 
   describe("static eligibility (Next.js route classification)", () => {
-    const NEVER_CACHE_CONTROL = "private, no-cache, no-store, max-age=0, must-revalidate";
-
     function createDynamicSegmentRoute(): TestRoute {
       return createRoute({ isDynamic: true, params: ["slug"] });
     }

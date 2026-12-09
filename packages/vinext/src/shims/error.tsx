@@ -10,11 +10,7 @@
  * public surface.
  */
 import React from "react";
-import type {
-  catchError as NextCatchError,
-  unstable_catchError as LegacyCatchError,
-  ErrorInfo,
-} from "@vinext/types/next/vinext/error";
+import type { catchError as NextCatchError, ErrorInfo } from "@vinext/types/next/vinext/error";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import Head from "./head.js";
 import { isNextRouterError } from "./navigation.js";
@@ -342,6 +338,7 @@ function createCatchError<P extends _UserProps>(
 }
 
 // Next.js stabilized this API in 16.3. Keep the unstable name for existing
-// vinext applications while exposing the current public name.
+// vinext applications while exposing the current public name. Next.js 16.4.6
+// no longer declares the unstable name, so it takes the stable one's type.
 export const catchError: typeof NextCatchError = createCatchError;
-export const unstable_catchError: typeof LegacyCatchError = createCatchError;
+export const unstable_catchError: typeof NextCatchError = createCatchError;

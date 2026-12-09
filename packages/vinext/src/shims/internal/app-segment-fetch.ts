@@ -22,6 +22,7 @@
  * and `isOutputExportMode` checks in segment-cache/cache.ts).
  */
 
+import { isUnknownRecord } from "../../utils/record.js";
 import { AppElementsWire, type AppElements } from "../../server/app-elements.js";
 import {
   createRscRequestUrl,
@@ -235,10 +236,6 @@ export async function createSegmentRequestUrl(
   return createRscRequestUrl(href, headers);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function staleAtFor(staleTimeSeconds: unknown, fallbackTtlMs: number, now: number): number {
   return typeof staleTimeSeconds === "number" &&
     Number.isFinite(staleTimeSeconds) &&
@@ -257,7 +254,7 @@ export type DecodedSegmentBody = {
 
 /** `SegmentPrefetchBody` (server/app-segment-data.ts), or null when malformed. */
 export function parseSegmentPrefetchBody(value: unknown): DecodedSegmentBody | null {
-  if (!isRecord(value) || !isRecord(value.rsc)) return null;
+  if (!isUnknownRecord(value) || !isUnknownRecord(value.rsc)) return null;
   const varyParams = value.varyParams;
   if (
     varyParams !== null &&
@@ -295,7 +292,12 @@ export function parseRouteTreeRow(body: string): Omit<DecodedRouteTree, "skeleto
   } catch {
     return null;
   }
-  if (!isRecord(value) || !isRecord(value.tree) || typeof value.tree.name !== "string") return null;
+  if (
+    !isUnknownRecord(value) ||
+    !isUnknownRecord(value.tree) ||
+    typeof value.tree.name !== "string"
+  )
+    return null;
   return {
     buildId: typeof value.buildId === "string" ? value.buildId : null,
     staleTime: typeof value.staleTime === "number" ? value.staleTime : -1,

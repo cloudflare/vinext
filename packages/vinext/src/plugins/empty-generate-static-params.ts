@@ -28,11 +28,8 @@ export const GENERATE_STATIC_PARAMS_CANDIDATE_RE = /\bgenerateStaticParams\b/;
 
 const GENERATE_STATIC_PARAMS = "generateStaticParams";
 
-type FunctionNode =
-  | ESTree.Function
-  | ESTree.ArrowFunctionExpression
-  | ESTree.FunctionDeclaration
-  | ESTree.FunctionExpression;
+// `ESTree.Function` covers both declarations and expressions.
+type FunctionNode = ESTree.Function | ESTree.ArrowFunctionExpression;
 
 function isFunctionNode(node: ESTree.Node): node is FunctionNode {
   return (

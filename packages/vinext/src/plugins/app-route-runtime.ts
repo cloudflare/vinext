@@ -34,7 +34,7 @@ import type { ESTree, Plugin, ResolvedConfig } from "vite";
 import type { PluginApi } from "@vitejs/plugin-rsc";
 import type { AppRouteRuntime } from "../build/app-route-runtime.js";
 import { resolveVinextPackageRoot } from "../utils/vinext-root.js";
-import { parseProgram, scriptParserLanguage, walkAst } from "./ast-utils.js";
+import { isIdentifierNamed, parseProgram, scriptParserLanguage, walkAst } from "./ast-utils.js";
 
 const APP_ROUTE_RUNTIME_QUERY = "__vinext_app_runtime";
 
@@ -254,10 +254,6 @@ async function readModuleDirectives(id: string): Promise<ModuleDirectives> {
   } catch {
     return NO_MODULE_DIRECTIVES;
   }
-}
-
-function isIdentifierNamed(node: ESTree.Node, name: string): boolean {
-  return node.type === "Identifier" && node.name === name;
 }
 
 function replaceNextRuntime(code: string, id: string, runtime: AppRouteRuntime) {

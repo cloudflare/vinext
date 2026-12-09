@@ -229,7 +229,8 @@ export class CacheMap<V> {
 
   /** Drop every value `predicate` selects. */
   deleteWhere(predicate: (value: V) => boolean): void {
-    for (const node of [...this.lru]) {
+    // A snapshot: removing a node, or `onEvict`, changes the set.
+    for (const node of Array.from(this.lru)) {
       if (predicate(node.value)) this.removeNode(String(node.path[0]), node, false);
     }
   }
@@ -270,7 +271,8 @@ export class CacheMap<V> {
   /** Evict the least recently used values, never `keep`, until within budget. */
   private evict(keep: CacheMapNode<V>): void {
     if (this.bytes <= this.maxBytes) return;
-    for (const node of [...this.lru]) {
+    // A snapshot: `onEvict` may touch or add values, which reorders the set.
+    for (const node of Array.from(this.lru)) {
       if (this.bytes <= this.maxBytes) return;
       if (node === keep) continue;
       this.removeNode(String(node.path[0]), node, true);

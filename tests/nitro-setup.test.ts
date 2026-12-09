@@ -326,7 +326,7 @@ describe("vinext Nitro setup integration", () => {
     const nitro: NitroSetupTarget = { options: { dev: false, routeRules: {} } };
 
     await runNitroSetup(nitroPlugin, nitro, (later) => {
-      later.hooks!.hook("build:before", () => {
+      later.hooks?.hook?.("build:before", () => {
         (later.options.traceDeps ??= []).push("!mongodb");
       });
     });

@@ -852,6 +852,7 @@ describe("layout-owned global CSS", () => {
       createContext("rsc", dynamicClient) as never,
       "./dynamic-client",
       layout,
+      { attributes: {}, importerAttributes: {}, importerRawId: layout },
     );
     await resolveId!.call(
       createContext("rsc", stylesheet) as never,

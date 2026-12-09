@@ -228,7 +228,8 @@ describe("collectAppPageSegmentData prefetch inlining", () => {
     const segments = await collectAppPageSegmentData(new ArrayBuffer(0), {
       decode: async () => ({
         ...payloadFor("hello"),
-        [slugLayoutId]: { status: "pending", then() {} },
+        // A pending Flight chunk: a thenable that never settles.
+        [slugLayoutId]: Object.assign(new Promise<never>(() => {}), { status: "pending" }),
       }),
       measurePrefetchHints: true,
       params: { slug: "hello" },

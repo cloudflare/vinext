@@ -7210,7 +7210,10 @@ describe("createAppRscHandler", () => {
         pattern: "/overlap/:rest+",
         routeSegments: ["overlap", "[...rest]"],
       });
-      const matchOverlap = (pathname: string, excludedRoutes?: ReadonlySet<TestRoute>) => {
+      const matchOverlap = (
+        pathname: string,
+        excludedRoutes?: ReadonlySet<TestRoute>,
+      ): { params: Record<string, string | string[]>; route: TestRoute } | null => {
         const rest = /^\/overlap\/(.+)$/.exec(pathname)?.[1];
         if (!rest) return null;
         if (!rest.includes("/") && excludedRoutes?.has(specificRoute) !== true) {

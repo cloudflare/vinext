@@ -419,6 +419,11 @@ export type AppOutgoingElements = Readonly<
     | number
     | readonly string[]
     | readonly AppElementsSlotBinding[]
+    // A staged render's values Flight sends once its stages are done (byte
+    // lengths, session data use, stale time, vary params) and its embedded
+    // runtime prefetch stream.
+    | Promise<boolean | number | null | readonly string[]>
+    | ReadableStream<Uint8Array>
   >
 >;
 

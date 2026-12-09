@@ -21,6 +21,26 @@ import {
 } from "./isr-cache.js";
 import type { AppPageSegmentData, CacheControlMetadata } from "vinext/shims/cache-handler";
 
+import { hasQueryInvariantRenderProof, type RenderObservation } from "./cache-proof.js";
+import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
+import { readStreamAsText } from "../utils/text-stream.js";
+import { markFrameworkLinkHeaders } from "./app-response-header-provenance.js";
+import { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
+import {
+  captureRouteCacheabilityResponsePolicy,
+  deferRouteCacheability,
+  isRouteCacheabilityEvaluation,
+  isRouteCacheabilityProbe,
+  type RouteCacheabilityOutcome,
+} from "vinext/shims/cacheability-classification";
+import { getCdnCacheAdapter, type CdnAppPageDocument } from "vinext/shims/cdn-cache";
+import {
+  resolveAppPageRscResponseStatus,
+  type AppPageRscRenderStatus,
+} from "./app-page-rsc-render-status.js";
+import type { AppPageStaticGenerationStatus } from "./app-page-static-generation-status.js";
+import { appPageRenderTurnedDynamic } from "./app-page-static-to-dynamic.js";
+
 /**
  * Splits a page payload the cache stores into its segment responses
  * (server/app-segment-data.ts), which its RSC entry carries. Present for a
@@ -46,25 +66,6 @@ export async function withCollectedSegmentData<T extends { rscData?: ArrayBuffer
     return value;
   }
 }
-import { hasQueryInvariantRenderProof, type RenderObservation } from "./cache-proof.js";
-import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
-import { readStreamAsText } from "../utils/text-stream.js";
-import { markFrameworkLinkHeaders } from "./app-response-header-provenance.js";
-import { deferUntilStreamConsumed } from "./defer-until-stream-consumed.js";
-import {
-  captureRouteCacheabilityResponsePolicy,
-  deferRouteCacheability,
-  isRouteCacheabilityEvaluation,
-  isRouteCacheabilityProbe,
-  type RouteCacheabilityOutcome,
-} from "vinext/shims/cacheability-classification";
-import { getCdnCacheAdapter, type CdnAppPageDocument } from "vinext/shims/cdn-cache";
-import {
-  resolveAppPageRscResponseStatus,
-  type AppPageRscRenderStatus,
-} from "./app-page-rsc-render-status.js";
-import type { AppPageStaticGenerationStatus } from "./app-page-static-generation-status.js";
-import { appPageRenderTurnedDynamic } from "./app-page-static-to-dynamic.js";
 
 type AppPageDebugLogger = (event: string, detail: string) => void;
 type AppPageRscCacheKeyBuilder = (

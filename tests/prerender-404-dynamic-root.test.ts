@@ -160,7 +160,11 @@ describe("App Router prerender server's not-found endpoint", () => {
   // The secret gate marks its own refusal, so a build missing its secret
   // fails on /404 instead of leaving 404.html out.
   it("refuses a request without the build's secret with a marked 403", async () => {
-    for (const headers of [{}, { [VINEXT_PRERENDER_SECRET_HEADER]: "stale" }]) {
+    const requestHeaders: Record<string, string>[] = [
+      {},
+      { [VINEXT_PRERENDER_SECRET_HEADER]: "stale" },
+    ];
+    for (const headers of requestHeaders) {
       const res = await fetch(
         `http://127.0.0.1:${server!.port}${VINEXT_PRERENDER_NOT_FOUND_PATH}`,
         { headers },

@@ -3753,11 +3753,19 @@ const _appRouter: AppRouterInstance = {
         // the route) settles first, then the Speculative phase prefetches the
         // stage asked for (scheduler.ts:2672-2686).
         const shellOptions: PrefetchOptions = { kind: "auto" };
-        const shellFetch = await new Promise<Promise<unknown> | null>((resolve) => {
-          shellPhasePrefetchListeners.set(shellOptions, resolve);
+        // Waits for the shell's request to settle, failed or not. Resolving
+        // with the request itself would adopt its rejection.
+        await new Promise<void>((resolve) => {
+          shellPhasePrefetchListeners.set(shellOptions, (shellFetch) => {
+            resolve(
+              shellFetch?.then(
+                () => {},
+                () => {},
+              ),
+            );
+          });
           _appRouter.prefetch(href, shellOptions);
         });
-        await shellFetch?.catch(() => {});
         if (setup.cancelled) return;
       }
       const kind =

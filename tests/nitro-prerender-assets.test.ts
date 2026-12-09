@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   NITRO_PRERENDER_ASSETS_PLUGIN_ID,
@@ -43,7 +44,7 @@ function makeServerDir(files: Record<string, string | Uint8Array>): string {
 async function runPlugin(source: string): Promise<void> {
   expect(source).toContain("export default function ");
   const body = source.replace("export default function ", "return function ");
-  const plugin = new Function(body)() as () => void;
+  const plugin = vm.runInThisContext(`(function () {\n${body}\n})()`) as () => void;
   plugin();
 }
 

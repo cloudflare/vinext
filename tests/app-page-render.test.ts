@@ -1138,7 +1138,9 @@ describe("app page render lifecycle", () => {
 
   function lazyDynamicRender(
     revalidateSeconds: number | null,
-    overrides: Partial<Parameters<typeof renderAppPageLifecycle>[0]> = {},
+    overrides: Partial<
+      Omit<Parameters<typeof renderAppPageLifecycle>[0], "element" | "prepareElement">
+    > = {},
     turnsDynamic = true,
   ) {
     const common = createCommonOptions();
@@ -5859,7 +5861,9 @@ describe("buffered stored MISS", () => {
   });
 
   function render(
-    overrides: Partial<Parameters<typeof renderAppPageLifecycle>[0]> = {},
+    overrides: Partial<
+      Omit<Parameters<typeof renderAppPageLifecycle>[0], "element" | "prepareElement">
+    > = {},
     ssrHtml = "<html>page</html>",
   ) {
     const common = createCommonOptions();

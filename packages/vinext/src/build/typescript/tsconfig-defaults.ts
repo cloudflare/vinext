@@ -178,6 +178,13 @@ export function getTypeDefinitionGlobPatterns(distDir: string): string[] {
  * plugin for the App Router. A tsconfig that `extends` or has `references`
  * is left alone.
  */
+/** An option's value as the message prints it: an array joined, as Next.js's template does. */
+function formatOptionValue(value: JsoncValue): string {
+  if (Array.isArray(value)) return value.map(formatOptionValue).join(",");
+  if (value !== null && typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
 export function writeConfigurationDefaults(
   typescriptVersion: string,
   tsConfigPath: string,
@@ -223,7 +230,7 @@ export function writeConfigurationDefaults(
         suggestedActions.push(
           cyan(optionKey) +
             " was set to " +
-            bold(String(check.suggested)) +
+            bold(formatOptionValue(check.suggested)) +
             (check.reason ? ` (${check.reason})` : ""),
         );
       }
@@ -239,7 +246,10 @@ export function writeConfigurationDefaults(
     if (shouldWriteRequiredValue) {
       compilerOptions[optionKey] = check.value;
       requiredActions.push(
-        cyan(optionKey) + " was set to " + bold(String(check.value)) + ` (${check.reason})`,
+        cyan(optionKey) +
+          " was set to " +
+          bold(formatOptionValue(check.value)) +
+          ` (${check.reason})`,
       );
     }
   }

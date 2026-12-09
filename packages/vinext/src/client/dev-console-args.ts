@@ -46,7 +46,12 @@ function formatObject(arg: unknown, depth: number): string {
     }
     case "string":
       return JSON.stringify(arg);
-    default:
+    case "bigint":
+    case "boolean":
+    case "function":
+    case "number":
+    case "symbol":
+    case "undefined":
       return String(arg);
   }
 }

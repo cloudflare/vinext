@@ -34,10 +34,10 @@ async function takeBodies(recorded: Recorded): Promise<string[]> {
 }
 
 test.describe("Next.js compat: dynamic on hover", () => {
-  test.beforeEach(({}, testInfo) => {
+  test.beforeEach(() => {
     // Next.js skips it in dev too: prefetching is production-only.
     test.skip(
-      testInfo.project.name !== "app-router-bfcache-prod",
+      test.info().project.name !== "app-router-bfcache-prod",
       "prefetching is production-only",
     );
   });

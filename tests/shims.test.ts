@@ -22459,7 +22459,7 @@ describe("Pages Router concurrent navigation", () => {
       expect(client.router).toBeInstanceOf(nextRouter.Router);
       expect(client.default.router).toBe(client.router);
       expect(client.router.pathname).toBe("/");
-      expect(client.router.push).toBeTypeOf("function");
+      expect(typeof client.router.push).toBe("function");
     } finally {
       vi.resetModules();
       if (previousWindow === undefined) {

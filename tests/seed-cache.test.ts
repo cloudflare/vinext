@@ -19,6 +19,7 @@ import {
   type IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache.js";
 import type { CachedAppPageValue } from "../packages/vinext/src/shims/cache-handler.js";
+import { _drainPendingRevalidations } from "../packages/vinext/src/shims/cache-request-state.js";
 import {
   appIsrCacheKey,
   appIsrFallbackShellKey,
@@ -1330,7 +1331,8 @@ describe("seedMemoryCacheFromPrerender", () => {
         await getCacheHandler().get(appIsrCacheKey("/globex/portal", "rsc", buildId)),
       ).toBeNull();
       // Its tags reach it, so revalidateTag and revalidatePath drop it.
-      await revalidatePath("/globex/portal");
+      revalidatePath("/globex/portal");
+      await _drainPendingRevalidations();
       expect(
         await getCacheHandler().get(appIsrStaticShellRscKey("/globex/portal", buildId)),
       ).toBeNull();

@@ -82,7 +82,7 @@ function runInWorker(
     });
     worker.on("error", (error) => {
       if (settled) return;
-      log.error(error.stack ?? error.message);
+      log.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
       settle(() => reject(new TypeCheckFailedError()));
     });
     worker.on("exit", (code) => {

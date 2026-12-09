@@ -30,9 +30,9 @@ async function waitForRscQuiet(page: Page, quietMs = 500): Promise<void> {
 }
 
 test.describe("Next.js compat: optimistic routing redirect prefetch loop", () => {
-  test.beforeEach(({}, testInfo) => {
+  test.beforeEach(() => {
     test.skip(
-      testInfo.project.name !== "app-router-bfcache-prod",
+      test.info().project.name !== "app-router-bfcache-prod",
       "route prediction is production-only",
     );
   });

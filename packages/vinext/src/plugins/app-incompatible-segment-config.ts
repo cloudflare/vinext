@@ -1,6 +1,7 @@
 import path, { toSlash } from "pathslash";
 import type { ESTree, Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
+import { escapeRegExp } from "../utils/regex.js";
 import { SCRIPT_MODULE_ID_RE, parseProgram, scriptParserLanguage } from "./ast-utils.js";
 
 /**
@@ -115,10 +116,6 @@ export function findIncompatibleSegmentConfigExports(
     }
   }
   return [...errors.values()];
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**

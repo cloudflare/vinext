@@ -2206,7 +2206,13 @@ export async function prerenderApp({
         // Next.js collects an app route's segment config from the route
         // module alone (build/segment-config/app/app-segments.ts).
         try {
-          const paramSets = await staticParamsMap[route.pattern]({ params: {} });
+          // A Node build's map has no entry for a route without
+          // generateStaticParams; a Workers build's returns null for it.
+          const generateStaticParamsFn = staticParamsMap[route.pattern];
+          const paramSets =
+            typeof generateStaticParamsFn === "function"
+              ? await generateStaticParamsFn({ params: {} })
+              : null;
           if (paramSets === null || !Array.isArray(paramSets)) {
             results.push({ route: route.pattern, status: "skipped", reason: "no-static-params" });
             continue;
@@ -2956,8 +2962,7 @@ export async function prerenderApp({
             headersContextFromRequest(shellRequest),
             () => rscHandler(shellRequest),
           );
-          const isSpecialError =
-            mode !== "export" && readPrerenderSpecialErrorHeader(response.headers) !== null;
+          const isSpecialError = readPrerenderSpecialErrorHeader(response.headers) !== null;
           // A shell that failed isn't stored, as a request producing it
           // stores none: its requests render blocking.
           if (

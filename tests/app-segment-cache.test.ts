@@ -1,5 +1,6 @@
 import { createElement, isValidElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { compareStrings } from "../packages/vinext/src/utils/compare.js";
 import {
   CacheMap,
   FALLBACK,
@@ -775,7 +776,7 @@ describe("segment requests", () => {
     const sent = send.mock.calls.map((call) =>
       (call as unknown as [string, Headers])[1].get("Next-Router-Segment-Prefetch"),
     );
-    expect(sent.sort()).toEqual(
+    expect(sent.sort((a, b) => compareStrings(String(a), String(b)))).toEqual(
       [
         "/_index",
         "/$d$teamSlug",

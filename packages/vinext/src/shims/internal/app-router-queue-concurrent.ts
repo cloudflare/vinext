@@ -28,4 +28,3 @@ export async function callServerThroughRouterQueue<T>(_run: () => Promise<T>): P
 // Type-only conformance check: both sides expose the same surface.
 const _conformance: typeof import("./app-router-queue.js") =
   null as unknown as typeof import("./app-router-queue-concurrent.js");
- _conformance;
