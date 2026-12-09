@@ -109,6 +109,7 @@ function createTestNavigationRuntime(
       getPrefetchRouterState: () => ({
         pathAndSearch: "/current",
         routeId: "route:/current",
+        routeMiss: false,
       }),
       navigate,
     },
@@ -444,6 +445,15 @@ describe("Link prefetch pure decisions", () => {
         expected: "/path",
       },
       {
+        name: "same-origin URL with an escaped basePath",
+        input: {
+          href: "https://example.com/%64ocs/about?tab=1",
+          basePath: "/docs",
+          currentOrigin: "https://example.com",
+        },
+        expected: "/about?tab=1",
+      },
+      {
         name: "same-origin without required basePath",
         input: {
           href: "https://example.com/path",
@@ -686,7 +696,111 @@ describe("Link App Router navigation scheduling", () => {
       }),
       "transition",
       false,
+      undefined,
     );
+    expect(transitionStates).toEqual([true]);
+  });
+
+  it("passes a snapshot of Link transitionTypes taken at click time to the navigation", async () => {
+    vi.resetModules();
+
+    const transitionTypes = ["nav-forward"];
+
+    let capturedAnchorProps: CapturedAnchorProps | undefined;
+    let transitionActive = false;
+    const transitionStates: boolean[] = [];
+    const startTransition = vi.fn((callback: () => void) => {
+      transitionActive = true;
+      try {
+        callback();
+      } finally {
+        transitionActive = false;
+      }
+    });
+
+    const captureAnchor = (type: unknown, props: unknown) => {
+      if (type === "a" && props !== null && typeof props === "object") {
+        capturedAnchorProps = props;
+      }
+    };
+
+    mockReactAnchorCaptureForLinkOnly_DO_NOT_REUSE({ captureAnchor, startTransition });
+
+    const navigate = vi.fn(async () => {
+      transitionStates.push(transitionActive);
+    });
+    vi.stubGlobal("window", {
+      [Symbol.for("vinext.navigationRuntime")]: {
+        bootstrap: {
+          routeManifest: null,
+          rsc: undefined,
+        },
+        functions: {
+          navigate,
+        },
+      },
+      addEventListener: vi.fn(),
+      history: {
+        pushState: vi.fn(),
+        replaceState: vi.fn(),
+      },
+      location: {
+        href: "https://example.com/current",
+        origin: "https://example.com",
+      },
+      scrollTo: vi.fn(),
+    });
+
+    // Load link.js BEFORE importActual("react"). Earlier these two imports ran
+    // in parallel via Promise.all, but that race made the mock occasionally not
+    // intercept link.tsx's transitive `import React from "react"` — when
+    // importActual won the race, "react" landed in the module cache as the
+    // actual module first, and link.tsx's import then resolved to that cached
+    // entry instead of the doMock factory. That caused React.startTransition
+    // inside Link to be the real implementation rather than the spy, so the
+    // assertion on `toHaveBeenCalledTimes(1)` would flake to 0.
+    // Sequencing the imports guarantees the doMock factory runs first.
+    const { default: IsolatedLink } = await import("../packages/vinext/src/shims/link.js");
+    const React = await vi.importActual<typeof import("react")>("react");
+
+    ReactDOMServer.renderToString(
+      React.createElement(
+        IsolatedLink,
+        {
+          href: "/target",
+          prefetch: false,
+          transitionTypes,
+          // Like Next.js, the Link's onClick and onNavigate run before the
+          // types are read, so they can still add one.
+          onClick: () => transitionTypes.push("from-onclick"),
+          onNavigate: () => transitionTypes.push("from-onnavigate"),
+        },
+        "target",
+      ),
+    );
+
+    const clickEvent = {
+      button: 0,
+      currentTarget: { hasAttribute: () => false, target: "" },
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
+    const onClick = capturedAnchorProps?.onClick;
+    expect(onClick).toBeTypeOf("function");
+    if (onClick === undefined) {
+      throw new Error("Expected rendered Link anchor to expose an onClick handler");
+    }
+    // Mutate while the click handler may still be awaiting its module loads.
+    const clicked = onClick(clickEvent);
+    transitionTypes.push("mutated-after-click");
+    await clicked;
+
+    expect(navigate).toHaveBeenCalledTimes(1);
+    const navigatedTypes = (navigate.mock.calls[0] as unknown[]).at(-1);
+    expect(navigatedTypes).toEqual(["nav-forward", "from-onclick", "from-onnavigate"]);
+    expect(navigatedTypes).not.toBe(transitionTypes);
     expect(transitionStates).toEqual([true]);
   });
 

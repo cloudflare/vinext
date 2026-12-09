@@ -248,17 +248,30 @@ export function trackResponseStoreRegenerationWork(work: Promise<unknown>): void
   );
 }
 
-/** Re-render an invocation and return the exact rewritten data-cache entry. */
+/**
+ * Re-render an invocation and return the exact rewritten data-cache entry.
+ *
+ * A callback that returns `"incompatible"` says the response stage refused the
+ * stored invocation, as it refuses one from another build. Its entry can't be
+ * regenerated there, so it is replaced with an expired one: a data entry
+ * reads as a miss once expired, and the next read recomputes and stores it.
+ */
 export async function captureResponseStoreDataRegeneration(
   key: string,
-  callback: () => Promise<void>,
+  callback: () => Promise<"incompatible" | void>,
 ): Promise<Response> {
   const scope: RegenerationScope = { sideWrites: [], targetKey: key };
+  let result: "incompatible" | void;
   try {
-    await regenerationStorage.run(scope, callback);
+    result = await regenerationStorage.run(scope, callback);
   } finally {
     // Unawaited work can be cancelled once the Store's regeneration returns, even a failed one.
     while (scope.sideWrites.length) await Promise.allSettled(scope.sideWrites.splice(0));
+  }
+  if (!scope.captured && result === "incompatible") {
+    return new Response(serialize({ lastModified: Date.now(), value: null }), {
+      headers: { "Cache-Control": "no-store", "Content-Type": "application/json" },
+    });
   }
   if (!scope.captured) {
     throw new Error(`vinext response-store regeneration did not rewrite data key ${key}`);

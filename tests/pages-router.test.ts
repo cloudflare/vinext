@@ -29,8 +29,10 @@ import {
   expectRepeatedSlashRedirects,
   requestExternalRewriteHeaders,
   requestExternalRewriteWithConnectionTokens,
+  sourceVinextWorkerDeps,
   startFixtureServer,
 } from "./helpers.js";
+import { symlinkDir } from "./symlink-dir.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
 import type { ResolvedFrameworkSpanDescriptor } from "../packages/vinext/src/server/framework-tracer.js";
 import { SSR_MANIFEST_SHARED_CHUNKS_KEY } from "../packages/vinext/src/utils/manifest-paths.js";
@@ -821,8 +823,11 @@ describe("Pages Router integration", () => {
     expect(entries).toBeDefined();
     expect(Array.isArray(entries)).toBe(true);
 
+    // `ts` is a page extension here, so `.ts` leaves skip declaration files.
+    expect(entries).toEqual(
+      expect.arrayContaining(["pages/**/*.{tsx,jsx,js}", "pages/**/!(.*|*.d).ts"]),
+    );
     const glob = (entries as string[]).join(",");
-    expect(glob).toMatch(/pages\/\*\*\/\*\.\{tsx,ts,jsx,js\}/);
     expect(glob).toContain("instrumentation.ts");
     expect(glob).toContain("instrumentation-client.ts");
   });
@@ -1128,6 +1133,16 @@ describe("Pages Router integration", () => {
     expect(res.headers.get("content-length")).toBe("35");
     const body = await res.json();
     expect(body).toEqual({ ok: true, source: "gssp-res-end" });
+  });
+
+  // Ported from Next.js: test/e2e/404-page/404-page.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/404-page/404-page.test.ts
+  it("renders pages/404 for a TypeScript declaration file under pages/", async () => {
+    for (const pathname of ["/declaration-file", "/declaration-file.d"]) {
+      const res = await fetch(`${baseUrl}${pathname}`);
+      expect(res.status).toBe(404);
+      expect(await res.text()).toContain("Page Not Found");
+    }
   });
 
   it("getServerSideProps returning notFound renders custom 404 page", async () => {
@@ -2823,26 +2838,27 @@ export const config = { matcher: "${matcher}" };
     expect(html).toContain("About");
   });
 
-  // ── Config source literals retain raw request identity ──
-  // Next.js parity: resolve-routes.ts matches custom routes against curPathname.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  // ── Config sources see unreserved escapes canonicalized ──
+  // `%61`, `%62` and `%6F` are RFC 3986 unreserved characters, decoded at the
+  // request boundary so an encoded alias cannot skip a rule its decoded
+  // spelling takes. Reserved escapes keep their raw identity.
 
-  it("does not match a percent-encoded redirect source alias (dev)", async () => {
+  it("matches a percent-encoded unreserved redirect source alias (dev)", async () => {
     const res = await fetch(`${baseUrl}/%6Fld-%61bout`, { redirect: "manual" });
-    expect(res.status).toBe(404);
-    expect(res.headers.get("location")).toBeNull();
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toContain("/about");
   });
 
-  it("does not match a percent-encoded header source alias (dev)", async () => {
+  it("matches a percent-encoded unreserved header source alias (dev)", async () => {
     const res = await fetch(`${baseUrl}/%61pi/hello`);
-    expect(res.status).toBe(404);
-    expect(res.headers.get("x-custom-header")).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-custom-header")).toBe("vinext");
   });
 
-  it("does not match a percent-encoded rewrite source alias (dev)", async () => {
+  it("matches a percent-encoded unreserved rewrite source alias (dev)", async () => {
     const res = await fetch(`${baseUrl}/%62efore-rewrite`);
-    expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain("About");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("About");
   });
 
   // --- getStaticPaths ---
@@ -4672,10 +4688,9 @@ describe("Virtual server entry generation", () => {
     const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-")));
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     fs.unlinkSync(path.join(tmpDir, "node_modules"));
-    fs.symlinkSync(
+    symlinkDir(
       path.resolve(import.meta.dirname, "fixtures/cf-app-basic/node_modules"),
       path.join(tmpDir, "node_modules"),
-      "junction",
     );
     fs.writeFileSync(
       path.join(tmpDir, "wrangler.jsonc"),
@@ -4701,7 +4716,11 @@ describe("Virtual server entry generation", () => {
     const testServer = await createServer({
       root: tmpDir,
       configFile: false,
-      plugins: [vinext({ appDir: tmpDir }), cloudflareModule.cloudflare({ inspectorPort: false })],
+      plugins: [
+        vinext({ appDir: tmpDir }),
+        cloudflareModule.cloudflare({ inspectorPort: false }),
+        sourceVinextWorkerDeps(),
+      ],
       resolve: {
         alias: {
           "@theme/global": aliasedCssPath,
@@ -5159,7 +5178,7 @@ describe("Virtual server entry generation", () => {
       logLevel: "silent",
     });
     // vinext resolves the root through symlinks like Vite, so routes are keyed by real path.
-    const realAppPath = fs.realpathSync(fixture.appPath);
+    const realAppPath = toSlash(fs.realpathSync.native(fixture.appPath));
     const readAppManifest = async () => {
       const assetsModule = await testServer.ssrLoadModule("virtual:vinext-pages-client-assets");
       return (assetsModule.default as { ssrManifest?: Record<string, string[]> }).ssrManifest?.[
@@ -6241,6 +6260,8 @@ describe("Production build", () => {
     // Should contain route patterns from our fixture pages
     expect(entryContent).toContain("/about");
     expect(entryContent).toContain("/ssr");
+    // pages/declaration-file.d.ts is not a page (Next.js 404-page e2e test).
+    expect(entryContent).not.toContain("declaration-file");
   });
 
   // Ported from Next.js: test/e2e/handle-non-hoisted-swc-helpers/index.test.ts
@@ -6462,7 +6483,7 @@ export const config = { matcher: ["/protected"] };
           },
         }),
       ).rejects.toThrow(
-        'The file "./proxy.ts" must export a function, either as a default export or as a named "proxy" export.',
+        "./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
       );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -8823,6 +8844,12 @@ describe("Production server middleware (Pages Router)", () => {
     }
   });
 
+  it("keeps a getServerSideProps redirect's 307 over middleware's status in production", async () => {
+    const res = await fetch(`${prodUrl}/middleware-status-gssp-redirect`, { redirect: "manual" });
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toContain("/gssp-redirect-target");
+  });
+
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-rewrites/test/index.test.ts
   it("preserves upstream status for external middleware rewrites in production", async () => {
@@ -10467,26 +10494,27 @@ describe("Production server next.config.js features (Pages Router)", () => {
     expect(html).toContain("Hello, vinext!");
   });
 
-  // ── Config source literals retain raw request identity ──
-  // Next.js parity: resolve-routes.ts matches custom routes against curPathname.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/router-utils/resolve-routes.ts
+  // ── Config sources see unreserved escapes canonicalized ──
+  // `%61`, `%62` and `%6F` are RFC 3986 unreserved characters, decoded at the
+  // request boundary so an encoded alias cannot skip a rule its decoded
+  // spelling takes. Reserved escapes keep their raw identity.
 
-  it("does not match a percent-encoded redirect source alias (prod)", async () => {
+  it("matches a percent-encoded unreserved redirect source alias (prod)", async () => {
     const res = await fetch(`${prodUrl}/%6Fld-%61bout`, { redirect: "manual" });
-    expect(res.status).toBe(404);
-    expect(res.headers.get("location")).toBeNull();
+    expect(res.status).toBe(308);
+    expect(res.headers.get("location")).toContain("/about");
   });
 
-  it("does not match a percent-encoded header source alias (prod)", async () => {
+  it("matches a percent-encoded unreserved header source alias (prod)", async () => {
     const res = await fetch(`${prodUrl}/%61pi/hello`);
-    expect(res.status).toBe(404);
-    expect(res.headers.get("x-custom-header")).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-custom-header")).toBe("vinext");
   });
 
-  it("does not match a percent-encoded rewrite source alias (prod)", async () => {
+  it("matches a percent-encoded unreserved rewrite source alias (prod)", async () => {
     const res = await fetch(`${prodUrl}/%62efore-rewrite`);
-    expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain("About");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("About");
   });
 });
 
@@ -11701,4 +11729,41 @@ export default function Page() { return <p>manifest reuse</p>; }
     },
     120000,
   );
+});
+
+// Ported from Next.js: test/e2e/404-page/404-page.test.ts (declaration files
+// next to pages). Next.js createPagesMapping (build/route-discovery.ts) skips
+// `.d.ts` files when `ts` is a page extension, `_app` and `_document`
+// included, and Turbopack always skips them.
+describe("Pages Router declaration special files", () => {
+  const fixtureDir = path.resolve(import.meta.dirname, "fixtures/pages-declaration-special-files");
+
+  it("does not use _app.d.ts or _document.d.ts in dev", async () => {
+    const { server, baseUrl } = await startFixtureServer(fixtureDir);
+    try {
+      const res = await fetch(`${baseUrl}/`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Declaration special files home");
+      // Dev falls back to the default _app/_document for a missing default
+      // export, so check the declarations were never loaded.
+      for (const file of ["_app.d.ts", "_document.d.ts"]) {
+        const filePath = toSlash(path.join(fixtureDir, "pages", file));
+        expect(server.environments.ssr.moduleGraph.getModulesByFile(filePath)).toBeUndefined();
+      }
+    } finally {
+      await server.close();
+    }
+  }, 60_000);
+
+  it("does not use _app.d.ts or _document.d.ts in a production build", async () => {
+    const entryPath = await buildPagesFixture(fixtureDir);
+    try {
+      const entry = await import(pathToFileURL(entryPath).href);
+      const res = await entry.renderPage(new Request("http://localhost/"), "/", null);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Declaration special files home");
+    } finally {
+      fs.rmSync(path.dirname(path.dirname(entryPath)), { recursive: true, force: true });
+    }
+  }, 120_000);
 });

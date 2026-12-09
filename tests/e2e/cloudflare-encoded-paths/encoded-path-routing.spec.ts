@@ -65,6 +65,19 @@ test("does not serve a middleware-protected public file through a double-encoded
   expect(alias.body).not.toContain("members-only public file");
 });
 
+// Verified against Next.js 16.2.7 `next start` (webpack and Turbopack): the
+// pathname decoded once names the file, so the double-encoded spelling serves
+// public/members%20only/twin.txt, a file of its own that middleware doesn't
+// protect, and never public/members only/twin.txt.
+test("serves a public file whose name holds a literal percent escape", async () => {
+  const direct = await getRawPath("/members%20only/twin.txt");
+  expect(direct.status).toBe(403);
+
+  const literal = await getRawPath("/members%2520only/twin.txt");
+  expect(literal.status).toBe(200);
+  expect(literal.body).toBe("literal percent twin\n");
+});
+
 test("keeps direct and middleware-rewritten Worker App Page params canonical", async ({
   request,
 }) => {
@@ -83,10 +96,11 @@ test("routes hybrid Pages by the raw Worker pathname", async () => {
   expect(response.status).toBe(200);
   expect(response.body).toContain('data-slug="a%61"');
 
-  // Static Pages segments keep their encoded identity, as in Next.js.
+  // An unreserved escape in a static Pages segment is canonicalized at the
+  // Worker boundary, so it names the literal segment.
   const alias = await getRawPath("/%70ages-encoded-parity/a");
-  expect(alias.status).toBe(404);
-  expect(alias.body).not.toContain("Pages encoded parity");
+  expect(alias.status).toBe(200);
+  expect(alias.body).toContain('data-slug="a"');
 });
 
 // Middleware matches the raw path and one decode of it. Next.js decodes at most
@@ -115,27 +129,28 @@ test("enforces canonical dynamicParams=false values on Workers", async () => {
   expect(alias.status).toBe(404);
 });
 
-test("honors explicit normalized-equal Worker middleware rewrites", async () => {
-  const implicitAlias = await getRawPath("/%61bout");
-  expect(implicitAlias.status).toBe(404);
+test("routes Worker unreserved aliases as their decoded static pages", async () => {
+  const about = await getRawPath("/%61bout");
+  expect(about.status).toBe(200);
+  expect(about.body).toContain("About");
 
-  const rewritten = await getRawPath("/%61dmin");
-  expect(rewritten.status).toBe(200);
-  expect(rewritten.body).toContain("Worker admin content");
+  const admin = await getRawPath("/%61dmin");
+  expect(admin.status).toBe(200);
+  expect(admin.body).toContain("Worker admin content");
 });
 
-test("keeps Worker encoded aliases out of slash and config-header identity", async () => {
+test("canonicalizes Worker unreserved aliases for slash and config-header identity", async () => {
   const literal = await getRawPath("/about");
   expect(literal.status).toBe(200);
   expect(literal.headers["x-page-header"]).toBe("about-page");
 
   const alias = await getRawPath("/%61bout");
-  expect(alias.status).toBe(404);
-  expect(alias.headers["x-page-header"]).toBeUndefined();
+  expect(alias.status).toBe(200);
+  expect(alias.headers["x-page-header"]).toBe("about-page");
 
   const slash = await getRawPath("/%61bout/");
   expect(slash.status).toBe(308);
-  expect(slash.location).toBe("/%61bout");
+  expect(slash.location).toBe("/about");
 });
 
 test("canonicalizes WHATWG dot segments before App Worker routing and config", async () => {
@@ -157,22 +172,22 @@ test("canonicalizes WHATWG dot segments before App Worker routing and config", a
   }
 });
 
-test("keeps Worker config source literals distinct from percent-encoded aliases", async () => {
+test("matches Worker config sources through percent-encoded unreserved aliases", async () => {
   const literalRewrite = await getRawPath("/rewrite-about");
   expect(literalRewrite.status).toBe(200);
   expect(literalRewrite.body).toContain("About");
 
   const encodedRewrite = await getRawPath("/%72ewrite-about");
-  expect(encodedRewrite.status).toBe(404);
-  expect(encodedRewrite.body).not.toContain("About");
+  expect(encodedRewrite.status).toBe(200);
+  expect(encodedRewrite.body).toContain("About");
 
   const literalRedirect = await getRawPath("/old-about");
   expect(literalRedirect.status).toBe(308);
   expect(literalRedirect.location).toBe("/about");
 
   const encodedRedirect = await getRawPath("/%6Fld-about");
-  expect(encodedRedirect.status).toBe(404);
-  expect(encodedRedirect.location).toBeUndefined();
+  expect(encodedRedirect.status).toBe(308);
+  expect(encodedRedirect.location).toBe("/about");
 });
 
 test("preserves raw redirect captures on Workers", async () => {
@@ -206,22 +221,19 @@ test("redirects repeated slashes and backslashes like Next.js on Workers", async
   }
 });
 
-// Next.js 16.2.7 answers an encoded static page pathname beside a dynamic
-// sibling with the static page it prerendered, under the decoded pathname.
-// This build records no prerender, so another spelling of the page renders
-// `[slug]`.
-test("renders the dynamic sibling for an encoded static page without a prerender on Workers", async () => {
+// An unreserved escape is canonicalized at the Worker boundary, so an encoded
+// spelling of a static page beside a dynamic sibling is the static page.
+test("renders the static page for an unreserved alias beside a dynamic sibling on Workers", async () => {
   for (const [pathname, headers] of [
     ["/encoded-parity/sibling/%6Eew", undefined],
     ["/encoded-parity/sibling/%6Eew?_rsc", { RSC: "1" }],
   ] as const) {
     const encoded = await getRawPath(pathname, headers);
     expect(encoded.status).toBe(200);
-    expect(encoded.body).toContain("dynamic sibling new");
-    expect(encoded.body).not.toContain("static sibling");
+    expect(encoded.body).toContain("static sibling new");
+    expect(encoded.body).not.toContain("dynamic sibling");
   }
 
-  // The encoded request never replaces the static page's cache entry.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const literal = await getRawPath("/encoded-parity/sibling/new");
     expect(literal.status).toBe(200);
@@ -230,8 +242,7 @@ test("renders the dynamic sibling for an encoded static page without a prerender
   }
 });
 
-test("renders an encoded draft-mode request with its raw-matched page on Workers", async () => {
-  // Draft mode skips the cache Next.js answers from, so `[slug]` renders.
+test("renders an encoded draft-mode request with its canonical page on Workers", async () => {
   const enabled = await getRawPath("/api/draft-enable");
   expect(enabled.status).toBe(200);
   const setCookie = enabled.headers["set-cookie"] ?? [];
@@ -240,21 +251,25 @@ test("renders an encoded draft-mode request with its raw-matched page on Workers
 
   const encoded = await getRawPath("/encoded-parity/sibling/%6Eew", { cookie });
   expect(encoded.status).toBe(200);
-  expect(encoded.body).toContain("dynamic sibling new");
+  expect(encoded.body).toContain("static sibling new");
+  expect(encoded.body).not.toContain("dynamic sibling");
 });
 
 // The spelling a browser sends for `/café` is the page's own pathname, so it
-// needs no prerender. Other spellings of it do.
+// needs no prerender. `%63` is an unreserved `c`, so `%63af%C3%A9` is that
+// spelling too. Lowercase hex in a non-ASCII escape is not canonicalized.
 test("reaches a non-ASCII static page beside its dynamic sibling on Workers", async () => {
-  const response = await getRawPath("/encoded-parity/sibling/caf%C3%A9");
-  expect(response.status).toBe(200);
-  expect(response.body).toContain("static sibling café");
-  expect(response.body).not.toContain("dynamic sibling");
-
   for (const pathname of [
-    "/encoded-parity/sibling/caf%c3%a9",
+    "/encoded-parity/sibling/caf%C3%A9",
     "/encoded-parity/sibling/%63af%C3%A9",
   ]) {
+    const response = await getRawPath(pathname);
+    expect(response.status).toBe(200);
+    expect(response.body).toContain("static sibling café");
+    expect(response.body).not.toContain("dynamic sibling");
+  }
+
+  for (const pathname of ["/encoded-parity/sibling/caf%c3%a9"]) {
     const alias = await getRawPath(pathname);
     expect(alias.status).toBe(200);
     expect(alias.body).toContain("dynamic sibling");
@@ -262,10 +277,9 @@ test("reaches a non-ASCII static page beside its dynamic sibling on Workers", as
   }
 });
 
-// Next.js 16.2.7 has no prerender of a page that reads searchParams, so an
-// encoded spelling of it renders `[slug]`, and a middleware pathname check
-// for the page never has to see that spelling.
-test("renders the dynamic sibling for an encoded request-time page on Workers", async () => {
+// A middleware pathname check guards every unreserved-escaped spelling of
+// the page, which is canonicalized before middleware runs.
+test("runs the middleware pathname guard for encoded spellings of a request-time page on Workers", async () => {
   for (const [pathname, headers] of [
     ["/encoded-parity/sibling/guarded", undefined],
     ["/encoded-parity/sibling/guarded?_rsc", { RSC: "1" }],
@@ -280,26 +294,25 @@ test("renders the dynamic sibling for an encoded request-time page on Workers", 
     ["/encoded-parity/sibling/%67uarded?_rsc", { RSC: "1" }],
   ] as const) {
     const encoded = await getRawPath(pathname, headers);
-    expect({ pathname, status: encoded.status }).toEqual({ pathname, status: 200 });
-    expect(encoded.body).toContain("dynamic sibling guarded");
+    expect({ pathname, status: encoded.status }).toEqual({ pathname, status: 403 });
+    expect(encoded.body).not.toContain("dynamic sibling guarded");
     expect(encoded.body).not.toContain("guarded sibling page");
   }
 });
 
-test("keeps raw routing where Next.js has no prerendered page to answer on Workers", async () => {
-  // A force-dynamic page has no prerender, so its dynamic sibling renders.
+test("routes unreserved aliases to their static pages on Workers", async () => {
   const forceDynamic = await getRawPath("/encoded-parity/sibling/%6Cive");
   expect(forceDynamic.status).toBe(200);
-  expect(forceDynamic.body).toContain("dynamic sibling live");
-  expect(forceDynamic.body).not.toContain("forced dynamic page");
+  expect(forceDynamic.body).toContain("forced dynamic page live");
+  expect(forceDynamic.body).not.toContain("dynamic sibling live");
   const forceDynamicLiteral = await getRawPath("/encoded-parity/sibling/live");
   expect(forceDynamicLiteral.body).toContain("forced dynamic page live");
 
-  // Static segments below a dynamic parent compare against the raw path. The
-  // dynamic render must stay out of the static route's cache entry.
+  // Static segments below a dynamic parent match the canonical path.
   const encodedMember = await getRawPath("/encoded-parity/member/bob/%73ettings");
   expect(encodedMember.status).toBe(200);
-  expect(encodedMember.body).toContain("tab settings for bob");
+  expect(encodedMember.body).toContain("settings for bob");
+  expect(encodedMember.body).not.toContain("tab settings");
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const literal = await getRawPath("/encoded-parity/member/bob/settings");
     expect(literal.status).toBe(200);

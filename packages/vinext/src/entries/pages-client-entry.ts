@@ -23,7 +23,7 @@ import type {
 } from "../client/vinext-next-data.js";
 import { toClientRedirects } from "../client/client-redirects.js";
 import { toClientRewrites } from "../client/client-rewrites.js";
-import { findFileWithExts } from "./pages-entry-helpers.js";
+import { findRouteFileWithExts } from "./pages-entry-helpers.js";
 import { toSlash } from "pathslash";
 import { hasExportedName, type StaticMiddlewareMatcher } from "../build/report.js";
 import { resolveClientRuntimeModule } from "./runtime-entry-module.js";
@@ -85,8 +85,8 @@ export async function generateClientEntry(
 ): Promise<string> {
   const pageRoutes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
 
-  const appFilePath = findFileWithExts(pagesDir, "_app", fileMatcher);
-  const errorFilePath = findFileWithExts(pagesDir, "_error", fileMatcher);
+  const appFilePath = findRouteFileWithExts(pagesDir, "_app", fileMatcher);
+  const errorFilePath = findRouteFileWithExts(pagesDir, "_error", fileMatcher);
   const hasApp = appFilePath !== null;
   const appPrefetchRoutes = options.appPrefetchRoutes ?? [];
   const appRouteHandlers = options.appRouteHandlers ?? [];
@@ -115,6 +115,7 @@ export async function generateClientEntry(
   const clientRewrites = toClientRewrites(nextConfig.rewrites);
   const clientMiddlewareMatchers = compileClientMiddlewareMatchers(options.middlewareMatcher);
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
+  const canonicalLocationPath = resolveClientRuntimeModule("canonical-location");
 
   // Build a map of route pattern -> dynamic import.
   // Keys must use Next.js bracket format (e.g. "/user/[id]") to match
@@ -167,6 +168,7 @@ export async function generateClientEntry(
   const reactStrictModeEnabled = nextConfig.reactStrictMode === true;
 
   return `import ${JSON.stringify(reactInstanceBootstrapPath)};
+import ${JSON.stringify(canonicalLocationPath)};
 ${userInstrumentationImport}${reactPreambleImport}
 import "vinext/instrumentation-client";
 import React from "react";
@@ -174,7 +176,12 @@ import { hydrateRoot } from "react-dom/client";
 import Router, {
   wrapWithRouterContext,
   _initializePagesRouterReadyFromNextData,
+  _registerPagesRouteAnnouncer,
 } from "next/router";
+import { PagesRouteAnnouncer } from "vinext/route-announcer";
+
+// Mounted from the client entry only, as Next.js's client/index.tsx does.
+_registerPagesRouteAnnouncer(PagesRouteAnnouncer);
 
 const pageLoaders = {
 ${loaderEntries.join(",\n")}

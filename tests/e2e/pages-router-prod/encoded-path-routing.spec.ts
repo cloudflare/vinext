@@ -28,20 +28,22 @@ function getRawPath(
   });
 }
 
-test("keeps raw Pages route, middleware, slash, and header identity in production", async () => {
+// The unreserved `%61` is canonicalized at the request boundary, so the alias
+// is `/about` for routing, middleware, slash redirects, and config headers.
+test("canonicalizes unreserved escapes for Pages route, middleware, slash, and header identity in production", async () => {
   const literal = await getRawPath("/about");
   expect(literal.status).toBe(200);
   expect(literal.headers["x-page-header"]).toBe("about-page");
 
   const alias = await getRawPath("/%61bout");
-  expect(alias.status).toBe(404);
-  expect(alias.body).not.toContain("About");
-  expect(alias.headers["x-mw-pathname"]).toBe("/%61bout");
-  expect(alias.headers["x-page-header"]).toBeUndefined();
+  expect(alias.status).toBe(200);
+  expect(alias.body).toContain("About");
+  expect(alias.headers["x-mw-pathname"]).toBe("/about");
+  expect(alias.headers["x-page-header"]).toBe("about-page");
 
   const slash = await getRawPath("/%61bout/");
   expect(slash.status).toBe(308);
-  expect(slash.location).toBe("/%61bout");
+  expect(slash.location).toBe("/about");
 });
 
 test("canonicalizes WHATWG dot segments before Pages production routing and config", async () => {
@@ -74,8 +76,8 @@ test("decodes Pages dynamic params exactly once in production", async () => {
   expect(encodedSlash.body).toMatch(/Post: (?:<!-- -->)?b\/c/);
 });
 
-// Next.js 16.2.7 matches `/encoded-isr/%6Eew` to `[slug]`, which answers from
-// the prerendered `getStaticProps` page cached under the decoded pathname.
+// Unreserved escapes are canonicalized at the request boundary, so
+// `/encoded-isr/%6Eew` is the static `new` page in every case below.
 test("renders an encoded getStaticProps page beside its dynamic sibling in production", async () => {
   // The encoded request renders the page first, for its literal pathname.
   const encoded = await getRawPath("/encoded-isr/%6Eew");
@@ -89,21 +91,18 @@ test("renders an encoded getStaticProps page beside its dynamic sibling in produ
   }
 });
 
-test("renders an encoded request-time page instead of its static sibling in production", async () => {
-  // Without `getStaticProps`, Next.js has no cache entry to answer from, so
-  // the raw-matched `getServerSideProps` page renders.
+test("renders the static sibling for an encoded request-time page spelling in production", async () => {
   const encoded = await getRawPath("/encoded-ssr/%6Eew");
   expect(encoded.status).toBe(200);
-  expect(encoded.body).toContain("request-time encoded-ssr new");
+  expect(encoded.body).toContain("static encoded-ssr new");
+  expect(encoded.body).not.toContain("request-time encoded-ssr new");
 
   const literal = await getRawPath("/encoded-ssr/new");
   expect(literal.status).toBe(200);
   expect(literal.body).toContain("static encoded-ssr new");
 });
 
-test("renders an encoded preview request with its raw-matched page in production", async () => {
-  // Draft mode has no cache entry to answer from, so the raw-matched
-  // `getStaticProps` page renders, as in Next.js.
+test("renders an encoded preview request with the canonical page in production", async () => {
   const enabled = await getRawPath("/api/encoded-isr-preview");
   expect(enabled.status).toBe(200);
   const setCookie = enabled.headers["set-cookie"];
@@ -114,16 +113,16 @@ test("renders an encoded preview request with its raw-matched page in production
 
   const encoded = await getRawPath("/encoded-isr/%6Eew", { cookie });
   expect(encoded.status).toBe(200);
-  expect(encoded.body).toContain("dynamic encoded-isr new");
+  expect(encoded.body).toContain("static encoded-isr new");
+  expect(encoded.body).not.toContain("dynamic encoded-isr new");
 });
 
-test("keeps an encoded dynamic render out of its sibling's ISR entry in production", async () => {
-  // `[tab]` matches `/encoded-isr/bob/%73ettings` raw. Next.js 16.2.7 then
-  // stores that render under `/encoded-isr/bob/settings` and serves it to the
-  // literal `settings` page; vinext renders it without caching it.
+test("renders the static sibling for an encoded dynamic spelling in production", async () => {
+  // `/encoded-isr/bob/%73ettings` is `/encoded-isr/bob/settings`, never `[tab]`.
   const encoded = await getRawPath("/encoded-isr/bob/%73ettings");
   expect(encoded.status).toBe(200);
-  expect(encoded.body).toContain("tab settings for bob");
+  expect(encoded.body).toContain("settings for bob");
+  expect(encoded.body).not.toContain("tab settings");
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const literal = await getRawPath("/encoded-isr/bob/settings");
@@ -133,8 +132,8 @@ test("keeps an encoded dynamic render out of its sibling's ISR entry in producti
   }
 });
 
-// Next.js 16.2.7 answers `/encoded-isr/%74arget` from the `target` prerender,
-// so `[slug]`'s `notFound` for that slug never reaches the shared entry.
+// `/encoded-isr/%74arget` is the static `target` page, so `[slug]`'s
+// `notFound` for that slug never reaches the shared entry.
 test("keeps an encoded dynamic 404 out of its static sibling's ISR entry in production", async () => {
   const encoded = await getRawPath("/encoded-isr/%74arget");
   expect(encoded.status).toBe(200);
@@ -153,12 +152,12 @@ test("keeps an encoded dynamic 404 out of its static sibling's ISR entry in prod
   expect(cached.headers["x-vinext-cache"]).toBe("HIT");
 });
 
-test("keeps an encoded dynamic 404 out of a dynamic sibling's ISR entry in production", async () => {
-  // `[tab]` matches `/encoded-isr/bob/%61rchive` raw and returns `notFound`.
-  // Next.js 16.2.7 stores that 404 under `/encoded-isr/bob/archive` and serves
-  // it to the literal `archive` page; vinext renders it without caching it.
+test("answers an encoded spelling of a static page from that page in production", async () => {
+  // `/encoded-isr/bob/%61rchive` is the static `archive` page, never `[tab]`'s
+  // `notFound` for it.
   const encoded = await getRawPath("/encoded-isr/bob/%61rchive");
-  expect(encoded.status).toBe(404);
+  expect(encoded.status).toBe(200);
+  expect(encoded.body).toContain("archive for bob");
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const literal = await getRawPath("/encoded-isr/bob/archive");
@@ -167,10 +166,11 @@ test("keeps an encoded dynamic 404 out of a dynamic sibling's ISR entry in produ
     if (attempt === 1) expect(literal.headers["x-vinext-cache"]).toBe("HIT");
   }
 
-  // Nor does the encoded spelling read the literal page's entry.
+  // The encoded spelling shares the literal page's entry.
   const repeated = await getRawPath("/encoded-isr/bob/%61rchive");
-  expect(repeated.status).toBe(404);
-  expect(repeated.body).not.toContain("archive for bob");
+  expect(repeated.status).toBe(200);
+  expect(repeated.body).toContain("archive for bob");
+  expect(repeated.headers["x-vinext-cache"]).toBe("HIT");
 });
 
 test("shares a dynamic Pages ISR entry with its encoded spelling in production", async () => {

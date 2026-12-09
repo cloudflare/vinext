@@ -74,6 +74,113 @@ test.describe("window.next.router (Pages Router)", () => {
     expect(shape.eventsEmitType).toBe("function");
   });
 
+  // `%6E` is an unreserved `n`, so the push routes and commits the static
+  // `/encoded-ssr/new` page rather than its `[slug]` sibling.
+  test("window.next.router.push canonicalizes an unreserved escape", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { push: (url: string) => Promise<boolean> } };
+      };
+      return w.next.router.push("/encoded-ssr/%6Eew?q=soft");
+    });
+
+    await expect(page.locator("body")).toContainText("static encoded-ssr new");
+    await expect(page.locator("body")).not.toContainText("request-time encoded-ssr");
+    expect(new URL(page.url()).pathname).toBe("/encoded-ssr/new");
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { next: { router: { asPath: string } } }).next.router.asPath,
+      ),
+    ).toBe("/encoded-ssr/new?q=soft");
+  });
+
+  test("window.next.router.push canonicalizes a same-origin URL object", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { push: (url: object) => Promise<boolean> } };
+      };
+      return w.next.router.push({
+        host: location.host,
+        pathname: "/encoded-ssr/%6Eew",
+        protocol: location.protocol,
+      });
+    });
+
+    await expect(page.locator("body")).toContainText("static encoded-ssr new");
+    expect(new URL(page.url()).pathname).toBe("/encoded-ssr/new");
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { next: { router: { asPath: string } } }).next.router.asPath,
+      ),
+    ).toBe("/encoded-ssr/new");
+  });
+
+  test("window.next.router.push canonicalizes a same-origin WHATWG URL", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { push: (url: URL) => Promise<boolean> } };
+      };
+      return w.next.router.push(new URL("/encoded-ssr/%6Eew?q=url#top", location.origin));
+    });
+
+    await expect(page.locator("body")).toContainText("static encoded-ssr new");
+    const committed = new URL(page.url());
+    expect(committed.pathname).toBe("/encoded-ssr/new");
+    expect(committed.search).toBe("?q=url");
+    expect(committed.hash).toBe("#top");
+  });
+
+  test("window.next.router.push canonicalizes a WHATWG URL from another realm", async ({
+    page,
+  }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { push: (url: URL) => Promise<boolean> } };
+      };
+      const frame = document.createElement("iframe");
+      document.body.append(frame);
+      const FrameURL = (frame.contentWindow as unknown as { URL: typeof URL }).URL;
+      const url = new FrameURL("/encoded-ssr/%6Eew?q=frame#top", location.origin);
+      frame.remove();
+      return w.next.router.push(url);
+    });
+
+    await expect(page.locator("body")).toContainText("static encoded-ssr new");
+    const committed = new URL(page.url());
+    expect(committed.pathname).toBe("/encoded-ssr/new");
+    expect(committed.search).toBe("?q=frame");
+    expect(committed.hash).toBe("#top");
+  });
+
+  test("window.next.router.prefetch warms the canonical route", async ({ page }) => {
+    await page.goto(`${BASE}/`);
+    await waitForHydration(page);
+    const staticData = page.waitForRequest((request) =>
+      request.url().endsWith("/encoded-ssr/new.json"),
+    );
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        next: { router: { prefetch: (url: string) => Promise<void> } };
+      };
+      return w.next.router.prefetch("/encoded-ssr/%6Eew");
+    });
+    // A prefetch resolves one data target. The `[slug]` route would request
+    // `/encoded-ssr/%6Eew.json` instead, so this request settles the route.
+    await staticData;
+  });
+
   // Mirrors the access pattern used throughout the Next.js deploy suite,
   // e.g. test/e2e/middleware-general/test/index.test.ts which calls
   // `browser.eval('next.router.push(...)')` to drive client navigations.

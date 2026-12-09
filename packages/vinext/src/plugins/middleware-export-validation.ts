@@ -1,4 +1,7 @@
-import { createMiddlewareMissingExportError } from "../server/middleware-runtime.js";
+import {
+  createMiddlewareMissingExportBuildError,
+  createMiddlewareMissingExportError,
+} from "../server/middleware-runtime.js";
 import { getAstName, parseProgram, scriptParserLanguage } from "./ast-utils.js";
 
 export function hasValidMiddlewareModuleExport(
@@ -42,8 +45,11 @@ export function validateMiddlewareModuleExports(
   id: string,
   filePath: string,
   isProxy: boolean,
+  isBuild = false,
 ): void {
   if (!hasValidMiddlewareModuleExport(source, id, isProxy)) {
-    throw createMiddlewareMissingExportError(filePath, isProxy);
+    throw isBuild
+      ? createMiddlewareMissingExportBuildError(filePath, isProxy)
+      : createMiddlewareMissingExportError(filePath, isProxy);
   }
 }

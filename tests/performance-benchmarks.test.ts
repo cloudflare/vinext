@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -18,6 +19,10 @@ import {
   nextjsInputFingerprint,
 } from "../benchmarks/perf/nextjs-input-fingerprint.mts";
 import { DEFAULT_PAIRED_ROUNDS, pairedRevisionOrder } from "../benchmarks/perf/pairing.mts";
+
+// Windows can't spawn the mock `gh`, an extensionless Node script. The
+// validator only runs in perf-publish.yml, on ubuntu.
+const itWithMockGh = it.skipIf(process.platform === "win32");
 
 describe("paired performance benchmarks", () => {
   it("profiles the project Vite CLI through native Node on macOS", () => {
@@ -321,7 +326,7 @@ describe("paired performance benchmarks", () => {
     mkdirSync(linkedDirectory, { recursive: true });
     mkdirSync(outputDirectory, { recursive: true });
     writeFileSync(join(linkedDirectory, "entry.js"), "console.log('linked')");
-    execFileSync("ln", ["-s", linkedDirectory, join(outputDirectory, "client")]);
+    symlinkSync(linkedDirectory, join(outputDirectory, "client"), "dir");
 
     expect(() =>
       execFileSync(process.execPath, ["benchmarks/perf/bundle-size.mjs", "vinext"], {
@@ -338,7 +343,7 @@ describe("paired performance benchmarks", () => {
     mkdirSync(join(directory, "benchmarks"), { recursive: true });
     mkdirSync(join(linkedRoot, "dist/client"), { recursive: true });
     writeFileSync(join(linkedRoot, "dist/client/entry.js"), "console.log('linked')");
-    execFileSync("ln", ["-s", linkedRoot, join(directory, "benchmarks/vinext")]);
+    symlinkSync(linkedRoot, join(directory, "benchmarks/vinext"), "dir");
 
     expect(() =>
       execFileSync(process.execPath, ["benchmarks/perf/bundle-size.mjs", "vinext"], {
@@ -723,7 +728,7 @@ describe("paired performance benchmarks", () => {
     expect(comment).toContain("mixed paired/historical baselines");
   });
 
-  it("accepts legacy PR artifacts without skipped implementation metadata", () => {
+  itWithMockGh("accepts legacy PR artifacts without skipped implementation metadata", () => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const measuredAt = "2026-06-18T12:00:00.000Z";
@@ -747,7 +752,145 @@ describe("paired performance benchmarks", () => {
     });
   });
 
-  it("accepts dispatched PR artifacts that skip unchanged Next.js", () => {
+  itWithMockGh.each([
+    {
+      reason: "merged",
+      pullRequest: {
+        ...pullRequest("a".repeat(40), "b".repeat(40)),
+        state: "closed",
+      },
+    },
+    {
+      reason: "pushed again and then merged",
+      pullRequest: {
+        ...pullRequest("d".repeat(40), "b".repeat(40)),
+        state: "closed",
+      },
+    },
+    {
+      reason: "pushed again",
+      pullRequest: pullRequest("d".repeat(40), "b".repeat(40)),
+    },
+    {
+      reason: "pushed again, with the run still associated with it",
+      pullRequest: pullRequest("d".repeat(40), "b".repeat(40)),
+      associated: [42],
+    },
+    {
+      // GitHub recomputes a run's PRs from the branch's open PRs, so a closed
+      // PR's run can list only an open sibling on the same branch and commit.
+      reason: "merged, with the run now listing an open sibling",
+      pullRequest: { ...pullRequest("a".repeat(40), "b".repeat(40)), state: "closed" },
+      associated: [43],
+    },
+  ])(
+    "skips publishing PR results once the PR was $reason",
+    ({ pullRequest: sourcePr, associated = [] }) => {
+      const headSha = "a".repeat(40);
+      const payload = performancePayload({
+        headSha,
+        baseSha: "b".repeat(40),
+        measuredAt: "2026-06-18T12:00:00.000Z",
+        benchmarks: [performanceBenchmark("vinext", false)],
+      });
+      const outputPath = join(mkdtempSync(join(tmpdir(), "vinext-perf-output-")), "output");
+
+      const requests = validatePerformancePayload(
+        payload,
+        "pull_request",
+        {
+          "repos/cloudflare/vinext/actions/runs/123": {
+            ...sourceRun("pull_request", headSha),
+            pull_requests: associated.map((number) => ({ number })),
+          },
+          "repos/cloudflare/vinext/pulls/42": sourcePr,
+        },
+        { GITHUB_OUTPUT: outputPath },
+      );
+
+      expect(readFileSync(outputPath, "utf8")).toBe("skip=true\n");
+      // Nothing past the PR lookup runs: no scenario manifest, no commit, no trees.
+      expect(requests.map((request) => request[1])).toEqual([
+        "repos/cloudflare/vinext/actions/runs/123",
+        "repos/cloudflare/vinext/pulls/42",
+      ]);
+    },
+  );
+
+  const closed = { state: "closed" };
+  itWithMockGh.each<{
+    name: string;
+    pr: {
+      state?: string;
+      head?: { repo?: { full_name: string } | null; ref?: string; sha?: string };
+    };
+    associated?: number[];
+    payloadSha?: string;
+    error: string;
+  }>([
+    {
+      name: "an open PR from another head repository",
+      pr: { head: { repo: { full_name: "someone/vinext" } } },
+      error: "Source run repository does not match PR",
+    },
+    {
+      name: "a closed PR from another head repository",
+      pr: { ...closed, head: { repo: { full_name: "someone/vinext" } } },
+      error: "Source run repository does not match PR",
+    },
+    {
+      name: "a closed PR whose fork was deleted",
+      pr: { ...closed, head: { repo: null } },
+      error: "Source run repository does not match PR",
+    },
+    {
+      name: "a closed PR from another branch",
+      pr: { ...closed, head: { ref: "other-branch" } },
+      error: "Source run branch does not match PR",
+    },
+    {
+      name: "a closed PR with a commit the source run didn't build",
+      pr: closed,
+      payloadSha: "e".repeat(40),
+      error: "Performance commit SHA does not match workflow run",
+    },
+    {
+      name: "a sibling PR the source run isn't associated with",
+      pr: {},
+      associated: [43],
+      error: "Pull request number does not match workflow run",
+    },
+  ])("rejects results that name $name", ({ pr, associated = [], payloadSha, error }) => {
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    const payload = performancePayload({
+      headSha: payloadSha ?? headSha,
+      baseSha,
+      measuredAt: "2026-06-18T12:00:00.000Z",
+      benchmarks: [performanceBenchmark("vinext", false)],
+    });
+    const base = pullRequest(headSha, baseSha);
+    const sourcePr = { ...base, ...pr, head: { ...base.head, ...pr.head } };
+    const outputPath = join(mkdtempSync(join(tmpdir(), "vinext-perf-output-")), "output");
+
+    expect(() =>
+      validatePerformancePayload(
+        payload,
+        "pull_request",
+        {
+          "repos/cloudflare/vinext/actions/runs/123": {
+            ...sourceRun("pull_request", headSha),
+            pull_requests: associated.map((number) => ({ number })),
+          },
+          "repos/cloudflare/vinext/pulls/42": sourcePr,
+        },
+        { GITHUB_OUTPUT: outputPath },
+      ),
+    ).toThrow(error);
+    expect(existsSync(outputPath)).toBe(false);
+  });
+
+  itWithMockGh("accepts dispatched PR artifacts that skip unchanged Next.js", () => {
     const workflowSha = "c".repeat(40);
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -789,7 +932,7 @@ describe("paired performance benchmarks", () => {
     });
   });
 
-  it("accepts dispatched main artifacts after main advances", () => {
+  itWithMockGh("accepts dispatched main artifacts after main advances", () => {
     const workflowSha = "c".repeat(40);
     // The validator fetches main from a disposable repository's local origin,
     // so it reaches neither the network nor this checkout's history.
@@ -821,7 +964,7 @@ describe("paired performance benchmarks", () => {
     );
   });
 
-  it("rejects dispatched artifacts from workflow refs outside main", () => {
+  itWithMockGh("rejects dispatched artifacts from workflow refs outside main", () => {
     const workflowSha = "c".repeat(40);
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -841,7 +984,7 @@ describe("paired performance benchmarks", () => {
     ).toThrow("Dispatched workflow ref is not the default branch");
   });
 
-  it("validates skipped Next.js against the synthetic merge commit", () => {
+  itWithMockGh("validates skipped Next.js against the synthetic merge commit", () => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const mergeSha = "c".repeat(40);
@@ -883,7 +1026,7 @@ describe("paired performance benchmarks", () => {
     });
   });
 
-  it("filters remote tree responses before validating skipped Next.js inputs", () => {
+  itWithMockGh("filters remote tree responses before validating skipped Next.js inputs", () => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const mergeSha = "c".repeat(40);
@@ -944,7 +1087,7 @@ describe("paired performance benchmarks", () => {
     }
   });
 
-  it("rejects skipped Next.js when a benchmark runtime input changed", () => {
+  itWithMockGh("rejects skipped Next.js when a benchmark runtime input changed", () => {
     const workflowSha = "c".repeat(40);
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
@@ -986,7 +1129,7 @@ describe("paired performance benchmarks", () => {
     ).toThrow();
   });
 
-  it("requires paired profiles to declare their single profiling round", () => {
+  itWithMockGh("requires paired profiles to declare their single profiling round", () => {
     const headSha = "a".repeat(40);
     const baseSha = "b".repeat(40);
     const measuredAt = "2026-06-18T12:00:00.000Z";
@@ -1130,6 +1273,8 @@ process.stdout.write(JSON.stringify(response));
         MOCK_GH_RESPONSES: responsesPath,
         MOCK_GH_REQUESTS: requestsPath,
         MOCK_TREE_JQ: nextjsBenchmarkInputTreeJq,
+        // Keep the validator off the runner's real step output file.
+        GITHUB_OUTPUT: join(directory, "github-output"),
         ...env,
       },
       encoding: "utf8",
@@ -1282,6 +1427,7 @@ function sourceRun(event: string, headSha: string, headBranch = "benchmark-branc
     head_sha: headSha,
     head_repository: { full_name: "cloudflare/vinext" },
     head_branch: headBranch,
+    pull_requests: [] as Array<{ number: number }>,
   };
 }
 
@@ -1293,7 +1439,7 @@ function pullRequest(headSha: string, baseSha: string, mergeSha = "c".repeat(40)
     head: {
       sha: headSha,
       ref: "benchmark-branch",
-      repo: { full_name: "cloudflare/vinext" },
+      repo: { full_name: "cloudflare/vinext" } as { full_name: string } | null,
     },
     base: {
       sha: baseSha,

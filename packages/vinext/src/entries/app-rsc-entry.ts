@@ -30,6 +30,7 @@ import type { MetadataFileRoute } from "../server/metadata-routes.js";
 import { isProxyFile } from "../server/middleware.js";
 import { DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "../server/image-optimization.js";
 import { ACTION_OWNER_MANIFEST_ID } from "../plugins/action-owner-manifest.js";
+import { DEV_FONT_OWNERS_ID, FONT_OWNER_MANIFEST_ID } from "../plugins/font-owner-manifest.js";
 
 const DEFAULT_EXPIRE_TIME = 31_536_000;
 const DEFAULT_REACT_MAX_HEADERS_LENGTH = 6000;
@@ -162,6 +163,11 @@ type AppRouterConfig = {
   /** Register the application's direct OpenTelemetry ESM loader in Node builds. */
   nodeOpenTelemetryLoader?: boolean;
   actionOwners?: Record<string, string[]> | null;
+  /**
+   * Read each render's font owners from the dev module graph rather than the
+   * build's route font manifest.
+   */
+  devFontOwners?: boolean;
   redirects?: NextRedirect[];
   rewrites?: {
     beforeFiles: NextRewrite[];
@@ -343,6 +349,72 @@ function directRequestForcesDynamic(route: AppRoute, forcesDynamic: ForcesDynami
     : appPageSegmentConfigPaths(route).some(forcesDynamic);
 }
 
+type AppRouteSlot = AppRoute["parallelSlots"][number];
+type AppRouteIntercept = AppRoute["siblingIntercepts"][number];
+
+/**
+ * Whether the render of an intercept takes a `dynamic = "force-dynamic"` file.
+ * Next.js renders it as the intercepting route's own app path, so these are
+ * the files `resolveAppPageInterceptSegmentConfig` reads for it: the owner's
+ * layouts, the intercepted slot's layout, the intercept's layouts and page,
+ * and the other slots of the owner's layouts. The source route's page is not
+ * among them. The owner's `default` and the other slots' defaults only take
+ * part when the request renders the intercepting route whole; they are read
+ * either way.
+ */
+function interceptForcesDynamic(
+  route: AppRoute,
+  intercept: AppRouteIntercept,
+  slot: AppRouteSlot | null,
+  forcesDynamic: ForcesDynamic,
+): boolean {
+  const ownerPosition = slot
+    ? (slot.ownerTreePosition ??
+      route.layoutTreePositions[slot.layoutIndex] ??
+      route.routeSegments.length)
+    : intercept.sourcePageSegments
+      ? intercept.sourcePageSegments.length - (intercept.branchSegments ?? []).length
+      : route.routeSegments.length;
+  const ownerLayouts = route.layouts.filter(
+    (_, index) => (route.layoutTreePositions[index] ?? 0) <= ownerPosition,
+  );
+  const otherSlots = route.parallelSlots.filter(
+    (other) =>
+      other !== slot &&
+      (other.ownerTreePosition ?? route.layoutTreePositions[other.layoutIndex] ?? 0) <=
+        ownerPosition,
+  );
+  return [
+    ...ownerLayouts,
+    slot?.layoutPath,
+    ...intercept.layoutPaths,
+    intercept.pagePath,
+    ...(slot ? [intercept.ownerDefaultPath] : []),
+    ...otherSlots.flatMap((other) => [
+      ...(other.pagePath
+        ? [other.layoutPath, ...(other.configLayoutPaths ?? []), other.pagePath]
+        : []),
+      other.defaultPath,
+    ]),
+  ].some(forcesDynamic);
+}
+
+/**
+ * Whether the route's layouts, or its parallel slots, take a
+ * `dynamic = "force-dynamic"` file. A sibling intercept whose owner only
+ * stands in for its marker directory renders in this route's place, with all
+ * of them around it.
+ */
+function layoutTreeForcesDynamic(route: AppRoute, forcesDynamic: ForcesDynamic): boolean {
+  return [
+    ...route.layouts,
+    ...route.parallelSlots.flatMap((slot) => [
+      ...(slot.pagePath ? [slot.layoutPath, ...(slot.configLayoutPaths ?? []), slot.pagePath] : []),
+      slot.defaultPath,
+    ]),
+  ].some(forcesDynamic);
+}
+
 function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
   const readSource = createSegmentSourceReader();
   const forcesDynamic = createForcesDynamicReader(readSource);
@@ -357,20 +429,15 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
 
   return routes.map((route) => ({
     canUseCanonicalLoadingShell: appRouteHasMainTreeLoadingBoundary(route),
-    forceDynamic:
-      directRequestForcesDynamic(route, forcesDynamic) ||
-      [
-        ...route.parallelSlots.flatMap((slot) =>
-          slot.interceptingRoutes.flatMap((intercept) => [
-            ...intercept.layoutPaths,
-            intercept.pagePath,
-          ]),
-        ),
-        ...route.siblingIntercepts.flatMap((intercept) => [
-          ...intercept.layoutPaths,
-          intercept.pagePath,
-        ]),
-      ].some(forcesDynamic),
+    // Next.js rewrites an intercepted request to the intercepting route's own
+    // app path, which collects segment config from its own tree. So an
+    // interceptor's config applies only to the render it intercepts (its
+    // `forceDynamic` below), never to a direct request to this route.
+    forceDynamic: directRequestForcesDynamic(route, forcesDynamic),
+    // A sibling intercept whose owner only stands in for its marker directory
+    // renders from the concrete source route, under that route's layouts and
+    // slots.
+    layoutTreeForceDynamic: layoutTreeForcesDynamic(route, forcesDynamic),
     ids: route.ids ?? null,
     pattern: route.pattern,
     patternParts: route.patternParts,
@@ -396,6 +463,7 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
           slotPatternParts: slot.slotPatternParts ?? null,
           slotParamNames: slot.slotParamNames ?? null,
           intercepts: slot.interceptingRoutes.map((intercept) => ({
+            forceDynamic: interceptForcesDynamic(route, intercept, slot, forcesDynamic),
             id: intercept.id ?? null,
             targetPattern: intercept.targetPattern,
             sourceMatchPattern: intercept.sourceMatchPattern,
@@ -424,6 +492,8 @@ function buildAppRequestRouteMetadata(routes: AppRoute[]): unknown[] {
       ]),
     ),
     siblingIntercepts: route.siblingIntercepts.map((intercept) => ({
+      forceDynamic: interceptForcesDynamic(route, intercept, null, forcesDynamic),
+      branchForceDynamic: [...intercept.layoutPaths, intercept.pagePath].some(forcesDynamic),
       id: intercept.id ?? null,
       targetPattern: intercept.targetPattern,
       sourceMatchPattern: intercept.sourceMatchPattern,
@@ -545,7 +615,7 @@ ${
   hasPagesDir
     ? `import { getDraftModeCookieHeader } from "next/headers";
 import * as __pagesRequestEntry from "virtual:vinext-pages-request-entry";
-import { renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};
+import { matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};
 import { buildRequestHeadersFromMiddlewareResponse as __buildRequestHeadersFromMiddlewareResponse } from ${JSON.stringify(middlewareRequestHeadersPath)};
 import { applyRouteHandlerMiddlewareContext as __applyRouteHandlerMiddlewareContext } from ${JSON.stringify(appRouteHandlerMiddlewareContextPath)};`
     : ""
@@ -641,13 +711,14 @@ const __requestHandler = createAppRscRequestHandler({
   i18nConfig: ${JSON.stringify(config?.i18n ?? null)},
   imageConfig: ${JSON.stringify(config?.imageConfig)},
   isMetadataRoute: __isMetadataPath,
+  metadataRouteAnswersPath: __isMetadataPath,
   isDev: process.env.NODE_ENV !== "production",
   hasInterceptionId,
   matchRoute,
   matchRequestRoute,
   matchRawRequestRoute,
-  matchInterceptRoute(pathname, sourcePathname, interceptionId) {
-    const intercept = __routeMatcher.findIntercept(pathname, sourcePathname, interceptionId);
+  matchInterceptRoute(pathname, sourcePathname, interceptionId, acceptsSourceWithoutSlot) {
+    const intercept = __routeMatcher.findIntercept(pathname, sourcePathname, interceptionId, acceptsSourceWithoutSlot);
     if (!intercept) return null;
     const route = __routes[intercept.sourceRouteIndex];
     const authorizationRoute = __routes[intercept.authorizationSourceRouteIndex];
@@ -663,13 +734,19 @@ const __requestHandler = createAppRscRequestHandler({
       authorizationParams: pickParams(authorizationRoute, intercept.authorizationSourceParams),
       authorizationRoute,
       interceptionSourceIsConcrete: intercept.sourceRouteIsConcrete,
+      interceptionRendersRootOwnerFromRouteMiss: intercept.rendersRootOwnerFromRouteMiss,
+      interceptionSourceLacksSlot: intercept.sourceRouteLacksSlot,
+      interceptionRendersWholeInterceptingRoute: intercept.rendersWholeInterceptingRoute,
+      interceptionRendersTargetLayouts: intercept.rendersTargetLayouts,
+      interceptionRawRendersTargetLayouts: intercept.rawRendersTargetLayouts,
+      interceptionForceDynamic: intercept.forceDynamic === true,
       route,
       params: pickParams(route, intercept.sourceMatchedParams),
     };
   },
   ${
     middlewarePath
-      ? `runMiddleware({ cleanPathname, context, externalRewriteRequest, hadBasePath, isDataRequest, middlewareRequest, request, restoreLocaleRootTrailingSlash, validateExternalRewriteRequest }) {
+      ? `runMiddleware({ cleanPathname, context, externalRewriteRequest, hadBasePath, isDataRequest, middlewareRequest, proxyExternalRewrite, request, restoreLocaleRootTrailingSlash, validateExternalRewriteRequest }) {
     return __applyAppMiddleware({
       basePath: __basePath,
       cleanPathname,
@@ -682,6 +759,7 @@ const __requestHandler = createAppRscRequestHandler({
       isProxy: ${JSON.stringify(isProxyFile(middlewarePath))},
       middlewareRequest,
       module: middlewareModule,
+      proxyExternalRewrite,
       request,
       restoreLocaleRootTrailingSlash,
       skipTrailingSlashRedirect: ${JSON.stringify(config?.skipTrailingSlashRedirect ?? false)},
@@ -696,9 +774,12 @@ const __requestHandler = createAppRscRequestHandler({
   renderNotFound: async () => null,
   ${
     hasPagesDir
-      ? `async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url }) {
+      ? `matchPagesRoute(pathname, request) {
+    return __matchPagesFallbackRoute(__pagesRequestEntry, pathname, request);
+  },
+  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
-      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url },
+      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url },
       {
         async loadPagesEntry() {
           if (!dispatchPagesResponseStage) {
@@ -707,9 +788,10 @@ const __requestHandler = createAppRscRequestHandler({
           return {
             ...__pagesRequestEntry,
             handleApiRoute(stageRequest) { return dispatchPagesResponseStage(stageRequest, "api"); },
-            renderPage(stageRequest, pagesUrl) {
-              const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest)?.route;
-              return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true);
+            renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
+              const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
+              const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
+              return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined);
             },
           };
         },
@@ -790,6 +872,7 @@ export function generateRscEntry(
   const prefetchInlining = config?.prefetchInlining ?? false;
   const hasServerActions = config?.hasServerActions !== false;
   const actionOwners = config?.actionOwners;
+  const devFontOwners = config?.devFontOwners === true;
   const hasAppRouteHandlers = routes.some((route) => route.routePath !== null);
   const i18nConfig = config?.i18n ?? null;
   const hasPagesDir = config?.hasPagesDir ?? false;
@@ -1033,9 +1116,10 @@ import {
 } from ${JSON.stringify(appPageRequestPath)};
 import {
   collectAppPageStaticGenerationRuntimes as __collectAppPageStaticGenerationRuntimes,
-  hasAppPageGenerateStaticParamsAtLastDynamicSegment as __hasAppPageGenerateStaticParamsAtLastDynamicSegment,
+  collectAppPageStaticParamsWalkSegments as __collectAppPageStaticParamsWalkSegments,
   isAppPageStaticEligible as __isAppPageStaticEligible,
   isEdgeRuntime as __isEdgeRuntime,
+  lastDynamicSegmentHasGenerateStaticParams as __lastDynamicSegmentHasGenerateStaticParams,
   resolveAppPageFetchCacheMode as __resolveAppPageFetchCacheMode,
   resolveAppPageSegmentConfig as __resolveAppPageSegmentConfig,
   resolveAppPageStaticGenerationRuntime as __resolveAppPageStaticGenerationRuntime,
@@ -1062,12 +1146,55 @@ import "vinext/navigation-state";
 import { reportRequestError as _reportRequestError } from "vinext/instrumentation";
 import { getSSRFontLinks as _getSSRFontLinks, getSSRFontStyles as _getSSRFontStylesGoogle, getSSRFontPreloads as _getSSRFontPreloadsGoogle } from "next/font/google";
 import { getSSRFontStyles as _getSSRFontStylesLocal, getSSRFontPreloads as _getSSRFontPreloadsLocal } from "next/font/local";
-function _getSSRFontStyles() { return [..._getSSRFontStylesGoogle(), ..._getSSRFontStylesLocal()]; }
-function _getSSRFontPreloads() { return [..._getSSRFontPreloadsGoogle(), ..._getSSRFontPreloadsLocal()]; }
+${devFontOwners ? "" : `import __vinextFontOwners from ${JSON.stringify(FONT_OWNER_MANIFEST_ID)};`}
+function _getSSRFontStyles(owners) { return [..._getSSRFontStylesGoogle(owners), ..._getSSRFontStylesLocal(owners)]; }
+function _getSSRFontPreloads(owners) { return [..._getSSRFontPreloadsGoogle(owners), ..._getSSRFontPreloadsLocal(owners)]; }
+// The modules whose fonts the document of \`route\` (or of no matched route,
+// or the standalone global-not-found render) carries, and those whose rules
+// its RSC payload carries for a client navigation (with those of the
+// intercepting route it renders, by interception ID). null carries every font.
+${
+  devFontOwners
+    ? `function __loadDevFontOwners(route, render) {
+  const query = render === "global-not-found"
+    ? "global-not-found"
+    : route?.pattern != null ? "route=" + encodeURIComponent(route.pattern) : "routeless";
+  // The resolved virtual id's URL form: import analysis rewrites only literals.
+  return import(/* @vite-ignore */ ${JSON.stringify(`/@id/__x00__${DEV_FONT_OWNERS_ID}?`)} + query).then((m) => m.default);
+}
+function __getFontOwners(route, render) {
+  return __loadDevFontOwners(route, render).then((owners) => owners ? owners.document : null);
+}
+function __getNavigationFontOwners(route, interceptionId) {
+  return __loadDevFontOwners(route).then((owners) => {
+    if (!owners) return null;
+    const intercept = interceptionId != null ? owners.intercepts[interceptionId] : undefined;
+    return intercept ? [...owners.route, ...intercept] : owners.route;
+  });
+}`
+    : `function __getFontOwners(route, render) {
+  if (!__vinextFontOwners) return null;
+  if (render === "global-not-found") return __vinextFontOwners.globalNotFound;
+  return route?.pattern != null ? (__vinextFontOwners.routes[route.pattern] ?? []) : __vinextFontOwners.routeless;
+}
+function __getNavigationFontOwners(route, interceptionId) {
+  if (!__vinextFontOwners) return null;
+  const owners = __vinextFontOwners.navigation[route.pattern];
+  if (!owners) return [];
+  const intercept = interceptionId != null ? owners.intercepts?.[interceptionId] : undefined;
+  return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
+}`
+}
+function __getRouteFonts(owners) {
+  const styles = _getSSRFontStyles(owners);
+  const preloads = _getSSRFontPreloads(owners);
+  const links = _getSSRFontLinks(owners);
+  return styles.length > 0 || preloads.length > 0 || links.length > 0 ? { styles, preloads, links } : null;
+}
 ${
   hasPagesDir
     ? `// Pages Router routes are loaded lazily from the SSR environment for internal prerender requests.
-import { renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};`
+import { matchPagesFallbackRoute as __matchPagesFallbackRoute, renderPagesFallback as __renderPagesFallback } from ${JSON.stringify(appPagesBridgePath)};`
     : ""
 }
 
@@ -1201,15 +1328,16 @@ function __resolveRouteGenerateStaticParams(route) {
 // The parts of a route's static generation classification that come from its
 // module tree rather than its effective segment config.
 function __resolveRouteStaticGeneration(route, segmentConfigBranches) {
+  const walkSegments = __collectAppPageStaticParamsWalkSegments({
+    childrenSlot: route.childrenSlot,
+    layouts: route.layouts,
+    layoutTreePositions: route.layoutTreePositions,
+    page: route.page,
+    parallelBranches: segmentConfigBranches,
+    routeSegments: route.routeSegments,
+  });
   return {
-    hasGenerateStaticParams: __hasAppPageGenerateStaticParamsAtLastDynamicSegment({
-      childrenSlot: route.childrenSlot,
-      layouts: route.layouts,
-      layoutTreePositions: route.layoutTreePositions,
-      page: route.page,
-      parallelBranches: segmentConfigBranches,
-      routeSegments: route.routeSegments,
-    }),
+    hasGenerateStaticParams: __lastDynamicSegmentHasGenerateStaticParams(walkSegments),
     isStaticGenerationEdgeRuntime: __isEdgeRuntime(
       __resolveAppPageStaticGenerationRuntime(
         __collectAppPageStaticGenerationRuntimes({
@@ -1333,6 +1461,7 @@ function __createFallbackRenderer() {
   },
   fontProviders: {
     buildFontLinkHeader: __buildAppPageFontLinkHeader,
+    getFontOwners: __getFontOwners,
     getFontLinks: _getSSRFontLinks,
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
@@ -1375,8 +1504,8 @@ function matchRawRequestRoute(url) {
  * Check if a pathname matches any intercepting route.
  * Returns the match info or null.
  */
-function findIntercept(pathname, sourcePathname = null, interceptionId = null) {
-  return __routeMatcher.findIntercept(pathname, sourcePathname, interceptionId);
+function findIntercept(pathname, sourcePathname = null, interceptionId = null, acceptsSourceWithoutSlot = false) {
+  return __routeMatcher.findIntercept(pathname, sourcePathname, interceptionId, acceptsSourceWithoutSlot);
 }
 
 function hasInterceptionId(interceptionId) {
@@ -1385,7 +1514,13 @@ function hasInterceptionId(interceptionId) {
 
 async function buildPageElements(route, params, routePath, pageRequest, displayPathname = routePath, scriptNonce) {
   // Hydrate lazy page/route-handler modules before any synchronous read.
-  await __ensureRouteLoaded(route);
+  await __ensureRouteLoaded(route, pageRequest.opts);
+  const routeFonts = __getRouteFonts(
+    await __getNavigationFontOwners(
+      route,
+      pageRequest?.opts?.interceptPage != null ? (pageRequest.opts.interceptionId ?? null) : null,
+    ),
+  );
   return __buildPageElements({
     ${(metadataRoutes?.length ?? 0) > 0 ? "applyFileBasedMetadata: __applyFileBasedMetadata," : ""}
     route,
@@ -1401,6 +1536,7 @@ async function buildPageElements(route, params, routePath, pageRequest, displayP
     basePath: __basePath,
     trailingSlash: __trailingSlash,
     htmlLimitedBots: __htmlLimitedBots,
+    routeFonts,
     scriptNonce,
   });
 }
@@ -1491,19 +1627,24 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   ensureRouteLoaded: __ensureRouteLoaded,
   async isDynamicParamsMiss(route, params, pathname) {
     if (!route.isDynamic) return false;
-    const __segmentConfig = __resolveRouteSegmentConfig(route, __resolveRouteSegmentConfigBranches(route));
+    const __segmentConfigBranches = __resolveRouteSegmentConfigBranches(route);
+    const __segmentConfig = __resolveRouteSegmentConfig(route, __segmentConfigBranches);
     if (!__isAppPageStaticParamsOnly(__segmentConfig.dynamicParamsConfig, process.env.NODE_ENV === "production")) {
       return false;
     }
     return (await __validateAppPageRouteDynamicParams({
+      ...__resolveRouteStaticGeneration(route, __segmentConfigBranches),
       dynamicConfig: __segmentConfig.dynamicConfig,
       dynamicParamsConfig: __segmentConfig.dynamicParamsConfig,
       fetchCache: __segmentConfig.fetchCache ?? null,
       generateStaticParams: __resolveRouteGenerateStaticParams(route),
       isDynamicRoute: route.isDynamic,
       isProduction: process.env.NODE_ENV === "production",
+      isRoutePPREnabled: ${cacheComponents},
       params,
       pathname,
+      revalidateSeconds: __segmentConfig.revalidateSeconds,
+      rootParamNames: route.rootParamNames ?? [],
       routePattern: route.pattern,
       routeSegments: route.routeSegments,
     })) !== null;
@@ -1527,7 +1668,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   isDev: process.env.NODE_ENV !== "production",
   draftModeSecret: __draftModeSecret,
   devForwardedMiddlewareContextKey: ${JSON.stringify(config?.devForwardedMiddlewareContextKey ?? null)},
-  dispatchMatchedPage({
+  async dispatchMatchedPage({
     bypassInterceptionContextCache,
     cachePathname,
     cleanPathname,
@@ -1564,6 +1705,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     const __segmentConfig = __resolveRouteSegmentConfig(route, __segmentConfigBranches);
     const __staticGeneration = __resolveRouteStaticGeneration(route, __segmentConfigBranches);
     const __generateStaticParams = __resolveRouteGenerateStaticParams(route);
+    const __fontOwners = await __getFontOwners(route);
     return __dispatchAppPage({
       basePath: __basePath,
       bypassInterceptionContextCache,
@@ -1613,9 +1755,9 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
         );
       },
       generateStaticParams: __generateStaticParams,
-      getFontLinks: _getSSRFontLinks,
-      getFontPreloads: _getSSRFontPreloads,
-      getFontStyles: _getSSRFontStyles,
+      getFontLinks: () => _getSSRFontLinks(__fontOwners),
+      getFontPreloads: () => _getSSRFontPreloads(__fontOwners),
+      getFontStyles: () => _getSSRFontStyles(__fontOwners),
       getNavigationContext: _getNavigationContext,
       getSourceRoute(sourceRouteIndex) {
         return routes[sourceRouteIndex];
@@ -1672,14 +1814,16 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           route,
         });
       },
-      renderErrorBoundaryPage(renderErr, errorOrigin) {
+      renderErrorBoundaryPage(renderErr, errorOrigin, renderParams = params, renderRoute = route, renderIsEdgeRuntime) {
         const __activeIntercept = findIntercept(
           interceptionPathname,
           interceptionContext,
           interceptionId,
         );
-        return __fallbackRenderer.renderErrorBoundary(route, renderErr, isRscRequest, request, params, scriptNonce, middlewareContext, {
-          isEdgeRuntime: __isEdgeRuntime(__segmentConfig.runtime),
+        return __fallbackRenderer.renderErrorBoundary(renderRoute, renderErr, isRscRequest, request, renderParams, scriptNonce, middlewareContext, {
+          // The runtime dispatch resolved for the render: an interception's own.
+          isEdgeRuntime: renderIsEdgeRuntime ?? __isEdgeRuntime(__segmentConfig.runtime),
+          routePathname: cleanPathname,
           sourcePageSegments: __activeIntercept?.slotKey === __SIBLING_PAGE_INTERCEPT_SLOT_KEY
             ? __activeIntercept.sourcePageSegments
             : null,
@@ -1691,8 +1835,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           interceptionContext,
           interceptionId,
         );
-        return __fallbackRenderer.renderHttpAccessFallback(opts.routeMiss ? null : route, statusCode, isRscRequest, request, opts, scriptNonce, currentMiddlewareContext, {
-          isEdgeRuntime: !opts.routeMiss && __isEdgeRuntime(__segmentConfig.runtime),
+        return __fallbackRenderer.renderHttpAccessFallback(opts.routeMiss ? null : (opts.route ?? route), statusCode, isRscRequest, request, opts, scriptNonce, currentMiddlewareContext, {
+          isEdgeRuntime: !opts.routeMiss && (opts.isEdgeRuntime ?? __isEdgeRuntime(__segmentConfig.runtime)),
           routePathname: cleanPathname,
           sourcePageSegments: !opts.routeMiss && __activeIntercept?.slotKey === __SIBLING_PAGE_INTERCEPT_SLOT_KEY
             ? __activeIntercept.sourcePageSegments
@@ -2077,10 +2221,14 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   ${hasPagesDir ? `loadPrerenderPagesRoutes: __loadPrerenderPagesRoutes,` : ""}
   ${
     (metadataRoutes?.length ?? 0) > 0
-      ? `async getPrerenderMetadataRoutePaths() {
-    const { getPrerenderableMetadataRoutePaths: __getPrerenderableMetadataRoutePaths } =
-      await __loadMetadataRouteResponse();
-    return __getPrerenderableMetadataRoutePaths(metadataRoutes);
+      ? `async getPrerenderMetadataRoutePaths(request) {
+    const {
+      getPrerenderableMetadataRoutePaths: __getPrerenderableMetadataRoutePaths,
+      getWarmableMetadataRoutes: __getWarmableMetadataRoutes,
+    } = await __loadMetadataRouteResponse();
+    return request.warm
+      ? __getWarmableMetadataRoutes(metadataRoutes, request)
+      : __getPrerenderableMetadataRoutePaths(metadataRoutes);
   },`
       : ""
   }
@@ -2090,6 +2238,11 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
     const { isMetadataRouteRequestPath: __isMetadataRouteRequestPath } =
       await __loadMetadataRouteResponse();
     return __isMetadataRouteRequestPath(metadataRoutes, cleanPathname);
+  },
+  async metadataRouteAnswersPath(pathname) {
+    const { metadataRouteAnswersRewrittenPath: __metadataRouteAnswersRewrittenPath } =
+      await __loadMetadataRouteResponse();
+    return __metadataRouteAnswersRewrittenPath(metadataRoutes, pathname);
   },`
       : ""
   }
@@ -2115,8 +2268,8 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   matchRequestRoute,
   matchRawRequestRoute,
   hasInterceptionId,
-  matchInterceptRoute(pathname, sourcePathname, interceptionId) {
-    const intercept = findIntercept(pathname, sourcePathname, interceptionId);
+  matchInterceptRoute(pathname, sourcePathname, interceptionId, acceptsSourceWithoutSlot) {
+    const intercept = findIntercept(pathname, sourcePathname, interceptionId, acceptsSourceWithoutSlot);
     if (!intercept) return null;
     const route = routes[intercept.sourceRouteIndex];
     const authorizationRoute = routes[intercept.authorizationSourceRouteIndex];
@@ -2132,13 +2285,18 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       authorizationParams: pickParams(authorizationRoute, intercept.authorizationSourceParams),
       authorizationRoute,
       interceptionSourceIsConcrete: intercept.sourceRouteIsConcrete,
+      interceptionRendersRootOwnerFromRouteMiss: intercept.rendersRootOwnerFromRouteMiss,
+      interceptionSourceLacksSlot: intercept.sourceRouteLacksSlot,
+      interceptionRendersWholeInterceptingRoute: intercept.rendersWholeInterceptingRoute,
+      interceptionRendersTargetLayouts: intercept.rendersTargetLayouts,
+      interceptionRawRendersTargetLayouts: intercept.rawRendersTargetLayouts,
       route,
       params: pickParams(route, intercept.sourceMatchedParams),
     };
   },
   ${
     middlewarePath
-      ? `runMiddleware({ cleanPathname, context, externalRewriteRequest, hadBasePath, isDataRequest, middlewareRequest, request, restoreLocaleRootTrailingSlash, validateExternalRewriteRequest }) {
+      ? `runMiddleware({ cleanPathname, context, externalRewriteRequest, hadBasePath, isDataRequest, middlewareRequest, proxyExternalRewrite, request, restoreLocaleRootTrailingSlash, validateExternalRewriteRequest }) {
     return __applyAppMiddleware({
       basePath: __basePath,
       cleanPathname,
@@ -2151,6 +2309,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       isProxy: ${JSON.stringify(isProxyFile(middlewarePath))},
       middlewareRequest,
       module: middlewareModule,
+      proxyExternalRewrite,
       request,
       restoreLocaleRootTrailingSlash,
       skipTrailingSlashRedirect: ${JSON.stringify(config?.skipTrailingSlashRedirect ?? false)},
@@ -2167,9 +2326,12 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
   },
   ${
     hasPagesDir
-      ? `async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url }) {
+      ? `async matchPagesRoute(pathname, request) {
+    return __matchPagesFallbackRoute(await __ensureHybridPagesApplication(), pathname, request);
+  },
+  async renderPagesFallback({ allowRscDocumentFallback, appRouteMatch, dispatchPagesResponseStage, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url }) {
     return __renderPagesFallback(
-      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, pathname, pagesDataRequest, request, requestBasePath, sharedAcrossHosts, url },
+      { allowRscDocumentFallback, appRouteMatch, initialResponseHeaders, isDataRequest, isRscRequest, matchKind, middlewareContext, noFallbackRoutes, pathname, pagesDataRequest, request, requestBasePath, returnNoFallbackRejection, sharedAcrossHosts, url },
       {
         async loadPagesEntry() {
           const __pagesEntry = await __ensureHybridPagesApplication();
@@ -2187,9 +2349,10 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
               : {}),
             ...(typeof __pagesEntry.renderPage === "function"
               ? {
-                  renderPage(stageRequest, pagesUrl) {
-                    const route = __pagesEntry.matchPageRoute?.(pagesUrl, stageRequest)?.route;
-                    return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesEntry.hasRequestAwareDocument, route?.runsInitialProps === true);
+                  renderPage(stageRequest, pagesUrl, _query, _ctx, _middlewareHeaders, renderOptions) {
+                    const excluded = renderOptions?.noFallbackRoutes?.length ? new Set(renderOptions.noFallbackRoutes) : undefined;
+                    const route = __pagesEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;
+                    return dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined);
                   },
                 }
               : {}),

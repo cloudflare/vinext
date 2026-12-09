@@ -19,6 +19,7 @@ import {
 import { setCacheStateHeaders } from "./cache-headers.js";
 import {
   mergeMiddlewareResponseHeadersOntoResponse,
+  resolveMiddlewareResponseStatus,
   type MiddlewareResponseMergeOptions,
 } from "./middleware-response-headers.js";
 import { processMiddlewareHeaders } from "./request-pipeline.js";
@@ -119,7 +120,7 @@ export function applyRouteHandlerMiddlewareContext(
   }
 
   const result = new Response(response.body, {
-    status: middlewareContext.status ?? response.status,
+    status: resolveMiddlewareResponseStatus(response, middlewareContext.status),
     statusText: response.statusText,
     headers: responseHeaders,
   });
@@ -376,6 +377,15 @@ export function finalizeRouteHandlerResponse(
   applyMutableCookieFallbacks(headers, pendingCookies);
   if (draftCookie) {
     headers.append("Set-Cookie", draftCookie);
+  }
+
+  // An auto-implemented HEAD ran GET, whose body is never sent. Cancel it so
+  // the handler's stream producer stops instead of outliving the response
+  // (later layers only see the null body and have nothing to cancel).
+  if (isHead && response.body && !response.body.locked) {
+    void response.body.cancel().catch(() => {
+      /* ignore cancellation failures on discarded bodies */
+    });
   }
 
   return new Response(isHead ? null : response.body, {
