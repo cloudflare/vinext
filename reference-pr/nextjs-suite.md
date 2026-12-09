@@ -10,10 +10,12 @@ CI (`.github/workflows/nextjs-deploy-suite.yml`).
 | 46418558307 | up to 8a5657f1f                      | 3516   | 607    | 85.3%     | 3376 / 747, 81.9%            |
 | 46426772451 | 796ae683b (after the upstream merge) | 3565   | 558    | 86.5%     | 3376 / 747, 81.9%            |
 | 48135078493 | 822f88f6a                            | 3557   | 578    | 86.0%     | 3376 / 747, 81.9%            |
+| 48146116947 | ae3a00337                            | 3365   | 507    | 86.9%     | 3376 / 747, 81.9%            |
+| 48308659671 | 21c512e3a                            | 3666   | 457    | 88.9%     | 3376 / 747, 81.9%            |
 
 Run 48135078493: 41 tests fixed and 61 regressed against 46426772451; the regressions (middleware-trailing-slash,
 segment-cache prefetch shells, instrumentation-client-hook, legacy image unicode, loader-config, and five singles) are
-traced to their commits in the regression mission. The final run, with every test passing, will be added here.
+traced to their commits in the regression mission. Run 48308659671: 259 tests fixed and 192 regressed against 48146116947. Run 48303546386 (6f4fb01da, 47.9%) is left out: the build type check ran on the suite's own test files, fixed in 4685b56e1 as Next does under `NEXT_PRIVATE_LOCAL_DEV`. The final run, with every test passing, will be added here.
 
 ## Branch fixes by suite (30/11/2026)
 
