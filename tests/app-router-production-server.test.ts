@@ -1660,25 +1660,13 @@ describe("App Router Production server (startProdServer)", () => {
     async ({ configuredCrossOrigin, expectedCrossOrigin }, { signal, onTestFinished }) => {
       // Ported from Next.js: test/e2e/app-dir/app-config-crossorigin/index.test.ts
       // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-config-crossorigin/index.test.ts
-      // Only the routes this case renders, with the root files, middleware
-      // (the CSP nonce) and the shared directories they import, as the
-      // production build tests build them. Building the whole app-basic
-      // fixture took most of the case's time alone, and past its timeout in a
-      // loaded suite run.
-      const fixturePaths = [
-        "package.json",
-        "tsconfig.json",
-        "next.config.ts",
-        "next-env.d.ts",
-        "middleware.ts",
-        "instrumentation.ts",
-        "instrumentation-client.ts",
-        "instrumentation-state.ts",
-        "prod-singleton-state.ts",
-        "lib",
-        "components",
-        "assets",
-        "public",
+      // Everything outside app/ (the config injects root files such as the
+      // instrumentation-client hooks), and of app/ only the routes this case
+      // renders with the root files and shared directories they import.
+      // Building the whole app-basic fixture took most of the case's time
+      // alone, and past its timeout in a loaded suite run.
+      const fixtureAppDir = path.join(APP_FIXTURE_DIR, "app");
+      const fixtureAppPaths = [
         "app/layout.tsx",
         "app/template.tsx",
         "app/global-error.tsx",
@@ -1740,7 +1728,8 @@ describe("App Router Production server (startProdServer)", () => {
           APP_FIXTURE_DIR,
           "vinext-app-dynamic-absolute-asset-prefix-",
           (src) =>
-            fixturePaths.some(
+            !src.startsWith(fixtureAppDir + path.sep) ||
+            fixtureAppPaths.some(
               (entry) =>
                 src === entry ||
                 src.startsWith(entry + path.sep) ||

@@ -2724,14 +2724,16 @@ describe("app page cache helpers", () => {
         document: { html: "<h1>fresh</h1>", linkHeader: "</fresh.css>; rel=preload; as=style" },
       },
       htmlUnproven: false,
+      // The document first: Next.js writes both parts as one entry, so once
+      // the payload hits, its document must hit too.
       stored: [
-        { key: "rsc:/rsc-miss", html: "", link: undefined, status: 200 },
         {
           key: "html:/rsc-miss",
           html: "<h1>fresh</h1>",
           link: "</fresh.css>; rel=preload; as=style",
           status: 200,
         },
+        { key: "rsc:/rsc-miss", html: "", link: undefined, status: 200 },
       ],
     },
     {

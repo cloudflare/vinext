@@ -864,6 +864,40 @@ export function scheduleAppPageRscCacheWrite(
               renderStatus.headers,
             )
           : buildAppPageCacheValue("", rscData, 200, rscRenderObservation);
+
+      // Next.js keeps a page's document and RSC payload in one entry, so an
+      // RSC miss stores the document as well, and both parts become readable
+      // at once: incrementalCache.set writes the entry whole
+      // (server/response-cache/index.ts and build/templates/app-page.ts,
+      // v16.4.6). Two entries here, so the document is written first: once
+      // the payload hits, its document does too. Written after the payload's
+      // segment collection, an HTML request that followed the first payload
+      // HIT missed the document and rendered it again.
+      const document = renderStatus.kind === "page" ? renderStatus.document : undefined;
+      if (document && options.isrHtmlKey && options.createHtmlRenderObservation) {
+        const htmlKey = options.isrHtmlKey(options.cleanPathname);
+        const htmlRenderObservation = options.createHtmlRenderObservation({
+          cacheTags: pageTags,
+          state: observationState,
+        });
+        if (hasQueryInvariantRenderProof(htmlRenderObservation)) {
+          await options.isrSet(
+            htmlKey,
+            buildAppPageCacheValue(
+              document.html,
+              undefined,
+              200,
+              htmlRenderObservation,
+              document.linkHeader ? { link: document.linkHeader } : undefined,
+            ),
+            { cacheControl, tags: pageTags },
+          );
+          options.isrDebug?.("HTML cache written", htmlKey);
+        } else {
+          options.isrDebug?.("HTML cache write skipped (searchParams not proven unread)", htmlKey);
+        }
+      }
+
       await options.isrSet(rscKey, rscValue, { cacheControl, tags: pageTags });
       options.isrDebug?.("RSC cache written", rscKey);
       decideStore(storeDecision);
@@ -879,33 +913,6 @@ export function scheduleAppPageRscCacheWrite(
           await options.isrSet(rscKey, withSegments, { cacheControl, tags: pageTags });
         }
       }
-
-      // Next.js keeps a page's document and RSC payload in one entry, so an
-      // RSC miss stores the document as well.
-      // https://github.com/vercel/next.js/blob/v16.2.7/packages/next/src/build/templates/app-page.ts
-      const document = renderStatus.kind === "page" ? renderStatus.document : undefined;
-      if (!document || !options.isrHtmlKey || !options.createHtmlRenderObservation) return;
-      const htmlKey = options.isrHtmlKey(options.cleanPathname);
-      const htmlRenderObservation = options.createHtmlRenderObservation({
-        cacheTags: pageTags,
-        state: observationState,
-      });
-      if (!hasQueryInvariantRenderProof(htmlRenderObservation)) {
-        options.isrDebug?.("HTML cache write skipped (searchParams not proven unread)", htmlKey);
-        return;
-      }
-      await options.isrSet(
-        htmlKey,
-        buildAppPageCacheValue(
-          document.html,
-          undefined,
-          200,
-          htmlRenderObservation,
-          document.linkHeader ? { link: document.linkHeader } : undefined,
-        ),
-        { cacheControl, tags: pageTags },
-      );
-      options.isrDebug?.("HTML cache written", htmlKey);
     } catch (cacheError) {
       console.error("[vinext] ISR RSC cache write error:", cacheError);
     } finally {

@@ -305,6 +305,14 @@ const unscopedGlobals: ServerEntryGlobals = new Map();
 // One record per built entry file, shared by every resolver created for it.
 const serverEntryGlobalsByPath = new Map<string, ServerEntryGlobals>();
 const serverEntryGlobals = new WeakMap<ServerEntryRequire, ServerEntryGlobals>();
+// The value an entry set last, per global. Code outside every entry scope that
+// calls into a built entry (an embedding that imported it through
+// importServerEntryModule and calls its fetch handler itself) still needs the
+// loaders that entry installed as it evaluated in scope; before the globals
+// were scoped it read them straight off globalThis. With one entry loaded this
+// is that entry's own value; with several, an unscoped call sees the last one
+// installed, as every call did before.
+const latestServerEntryGlobals: ServerEntryGlobals = new Map();
 const scopedGlobalGetters = new Map<string, () => unknown>();
 
 function activeServerEntryGlobals(): ServerEntryGlobals {
@@ -321,7 +329,10 @@ function installServerEntryScopedGlobals(): void {
     if (!get) {
       get = () => {
         const scoped = activeServerEntryGlobals();
-        return scoped.has(key) ? scoped.get(key) : unscopedGlobals.get(key);
+        if (scoped !== unscopedGlobals) {
+          return scoped.has(key) ? scoped.get(key) : unscopedGlobals.get(key);
+        }
+        return unscopedGlobals.get(key) ?? latestServerEntryGlobals.get(key);
       };
       scopedGlobalGetters.set(key, get);
     }
@@ -340,7 +351,9 @@ function installServerEntryScopedGlobals(): void {
       enumerable: false,
       get,
       set(value: unknown) {
-        activeServerEntryGlobals().set(key, value);
+        const scoped = activeServerEntryGlobals();
+        scoped.set(key, value);
+        if (scoped !== unscopedGlobals) latestServerEntryGlobals.set(key, value);
       },
     });
   }
