@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import {
   enableRebuildImportScope,
+  importFirstServerEntry,
   importRebuiltServerEntry,
   propagateRebuildQuery,
   registerServerOutputRoots,
@@ -208,6 +209,39 @@ describe("rebuild import scope", () => {
 
     expect(await outer).toBe(true);
     expect(await inner).not.toBeUndefined();
+  });
+
+  it("does not evict CommonJS while the first import of the same root is evaluating", async () => {
+    const dir = path.join(root, "first-pending");
+    fs.mkdirSync(dir, { recursive: true });
+    const sharedPath = path.join(dir, "shared.cjs");
+    fs.writeFileSync(sharedPath, "module.exports = {};\n");
+    const req = createRequire(sharedPath);
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => (release = resolve));
+    let rebuiltStarted = false;
+
+    const first = importFirstServerEntry([dir], async () => {
+      const before = req(sharedPath);
+      await paused;
+      return before === req(sharedPath);
+    });
+    const rebuilt = importRebuiltServerEntry(
+      `${pathToFileURL(dir).href}/index.js?vinext-rebuild=1`,
+      [dir],
+      req.cache,
+      async () => {
+        rebuiltStarted = true;
+      },
+    );
+    // Let the rebuilt import run if it does not wait for the first one.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(rebuiltStarted).toBe(false);
+    release();
+
+    expect(await first).toBe(true);
+    await rebuilt;
+    expect(rebuiltStarted).toBe(true);
   });
 
   it.each([

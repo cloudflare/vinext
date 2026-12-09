@@ -149,10 +149,6 @@ export function propagateRebuildQuery(url: string, parentURL: string | undefined
  *
  * The groups also give each hook a URL of its own: the loader thread caches a
  * hook module by URL.
- *
- * An asynchronous hook only reaches `import`: an output-local ES module the
- * rebuilt entry loads through `require()` (Node 22.12+) stays the previous
- * build's on these releases.
  */
 function refreshOffThreadRebuildScope(): void {
   const groups = JSON.stringify([...outputRootGroups.values()]);
@@ -190,6 +186,13 @@ function refreshOffThreadRebuildScope(): void {
  * 22.15+), and off the main thread through `module.register` before that.
  * Under Node's permission model without worker access, which that needs,
  * there is no hook on those releases, and only the entry is imported again.
+ *
+ * The scope covers `import` only. An output-local ES module that is loaded
+ * through `require()` (Node 22.12+), by the entry-scoped `globalThis.require`
+ * or by CommonJS, stays the instance the first `require()` of it loaded, on
+ * every release: Node's CommonJS loader evaluates it under its bare file URL,
+ * whatever URL a hook resolves it to, and keeps it in the ESM module map,
+ * which evicting `require.cache` does not clear.
  */
 export function enableRebuildImportScope(...outputRoots: string[]): void {
   registerServerOutputRoots(...outputRoots);
@@ -235,8 +238,41 @@ function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], group: readonly st
 
 /** The import of each rebuilt entry URL, so it is prepared and loaded once. */
 const rebuiltEntryImports = new Map<string, Promise<unknown>>();
-/** The latest rebuilt entry import of each output root, by its scope href. */
-const outputRootImports = new Map<string, Promise<unknown>>();
+/**
+ * The pending entry imports of each output root, first or rebuilt, by its
+ * scope href: settled once each of them has.
+ */
+const outputRootImports = new Map<string, Promise<void>>();
+
+function trackOutputRootImport(roots: readonly string[], imported: Promise<unknown>): void {
+  const settled = imported.then(
+    () => undefined,
+    () => undefined,
+  );
+  for (const root of roots) {
+    const pending = outputRootImports.get(root);
+    outputRootImports.set(
+      root,
+      pending ? Promise.all([pending, settled]).then(() => undefined) : settled,
+    );
+  }
+}
+
+/**
+ * Import a server entry the first time, under its bare URL: record its output
+ * roots, so that the rebuild of another entry's roots leaves its modules
+ * alone, and keep a rebuild of overlapping roots from evicting CommonJS while
+ * this graph is still evaluating.
+ */
+export function importFirstServerEntry<T>(
+  outputRoots: readonly string[],
+  load: () => Promise<T>,
+): Promise<T> {
+  const roots = registerServerOutputRoots(...outputRoots);
+  const imported = load();
+  trackOutputRootImport(roots, imported);
+  return imported;
+}
 
 /**
  * Import an entry rebuilt to the same output path, under its cache-busted
@@ -246,9 +282,9 @@ const outputRootImports = new Map<string, Promise<unknown>>();
  * Done once per rebuilt entry URL: a later import of the same URL gets the
  * module already loaded, and leaves the CommonJS modules its graph loaded in
  * the cache, so the entry and a later `require()` share them. An import whose
- * output roots overlap another rebuilt entry's (the same root, or one nested
- * in the other) waits for it to settle first, so an eviction never lands in
- * the middle of a graph's evaluation.
+ * output roots overlap those of another pending entry import, first or
+ * rebuilt (the same root, or one nested in the other), waits for it to settle
+ * first, so an eviction never lands in the middle of a graph's evaluation.
  *
  * The token and the eviction belong to the entry: the production server
  * imports one entry per output root (the App Router RSC entry, which loads the
@@ -276,10 +312,6 @@ export function importRebuiltServerEntry<T>(
   imported.catch(() => {
     if (rebuiltEntryImports.get(entryUrl) === imported) rebuiltEntryImports.delete(entryUrl);
   });
-  const settled = imported.then(
-    () => undefined,
-    () => undefined,
-  );
-  for (const root of roots) outputRootImports.set(root, settled);
+  trackOutputRootImport(roots, imported);
   return imported;
 }

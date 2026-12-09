@@ -257,4 +257,38 @@ describe("server entry import URL resolution", () => {
     expect(again).toBe(second);
     expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(second.local);
   });
+
+  it("keeps a first import's CommonJS while a rebuild of it waits", async () => {
+    const dir = makeTmpDir();
+    const entryPath = path.join(dir, "entry.mjs");
+    fs.writeFileSync(path.join(dir, "shared.cjs"), "module.exports = {};\n");
+    const gate = globalThis as typeof globalThis & { __vinextFirstImportPause?: Promise<void> };
+    let release!: () => void;
+    gate.__vinextFirstImportPause = new Promise<void>((resolve) => (release = resolve));
+    fs.writeFileSync(
+      entryPath,
+      [
+        'const before = globalThis.require("./shared.cjs");',
+        "await globalThis.__vinextFirstImportPause;",
+        'export const consistent = before === globalThis.require("./shared.cjs");',
+        "",
+      ].join("\n"),
+    );
+    fs.utimesSync(entryPath, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
+
+    try {
+      const first = importServerEntryModule(entryPath);
+      // Let the first import reach its pause, then rebuild the entry.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      fs.utimesSync(entryPath, new Date("2026-01-02T00:00:00Z"), new Date("2026-01-02T00:00:00Z"));
+      const rebuilt = importServerEntryModule(entryPath);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      release();
+
+      expect((await first).consistent).toBe(true);
+      expect((await rebuilt).consistent).toBe(true);
+    } finally {
+      delete gate.__vinextFirstImportPause;
+    }
+  });
 });

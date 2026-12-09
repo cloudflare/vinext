@@ -30,9 +30,9 @@ import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
 import {
+  importFirstServerEntry,
   importRebuiltServerEntry,
   REBUILD_IMPORT_PARAM,
-  registerServerOutputRoots,
 } from "./rebuild-import-scope.js";
 import {
   StaticFileCache,
@@ -346,9 +346,7 @@ export async function importServerEntryModule(
   if (entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
     return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
   }
-  // Known, so a rebuild of a root this one is nested in leaves its modules alone.
-  registerServerOutputRoots(...outputRoots);
-  return load();
+  return importFirstServerEntry(outputRoots, load);
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
