@@ -38,13 +38,18 @@ function scopeHrefs(outputRoot: string): string[] {
   return canonical === lexical ? [lexical] : [lexical, canonical];
 }
 
+/** The scopes of an entry's output roots, as {@link outputRootGroups} keeps them. */
+function outputScopes(outputRoots: readonly string[]): string[] {
+  return [...new Set(outputRoots.flatMap(scopeHrefs))].sort();
+}
+
 /**
  * Record the output roots of a server entry the production server imports,
  * so that the rebuild of another entry's roots leaves the modules of these
  * alone. Returns the group's scopes.
  */
 export function registerServerOutputRoots(...outputRoots: string[]): readonly string[] {
-  const scopes = [...new Set(outputRoots.flatMap(scopeHrefs))].sort();
+  const scopes = outputScopes(outputRoots);
   const key = JSON.stringify(scopes);
   const existing = outputRootGroups.get(key);
   if (existing) return existing;
@@ -283,14 +288,23 @@ function trackImport(roots: readonly string[], evicts: boolean, imported: Promis
  * after it waits for it in turn: an eviction never lands in the middle of its
  * evaluation. With no such rebuild, as in any production server, it is
  * loaded at once.
+ *
+ * Its roots are recorded when it is loaded, not while it waits: a rebuild it
+ * waits for evicts and resolves against the owners modules had before this
+ * import, so a module of these roots that the rebuilt entry's previous build
+ * loaded is loaded again, for the rebuild and for this import alike.
  */
 export function importFirstServerEntry<T>(
   outputRoots: readonly string[],
   load: () => Promise<T>,
 ): Promise<T> {
-  const roots = registerServerOutputRoots(...outputRoots);
+  const roots = outputScopes(outputRoots);
+  const run = () => {
+    registerServerOutputRoots(...outputRoots);
+    return load();
+  };
   const rebuilds = overlappingImports(roots, true);
-  const imported = rebuilds.length === 0 ? load() : Promise.allSettled(rebuilds).then(load);
+  const imported = rebuilds.length === 0 ? run() : Promise.allSettled(rebuilds).then(run);
   trackImport(roots, false, imported);
   return imported;
 }
@@ -306,7 +320,8 @@ export function importFirstServerEntry<T>(
  * every pending entry import, first or rebuilt, whose output roots overlap
  * its own (the same root, or one nested in the other), and every import of
  * an overlapping root queued after it waits for it, so an eviction never
- * lands in the middle of a graph's evaluation.
+ * lands in the middle of a graph's evaluation. Its roots are recorded when
+ * it is loaded, not while it waits, for the same reason as a first import's.
  *
  * The token and the eviction belong to the entry: the production server
  * imports one entry per output root (the App Router RSC entry, which loads the
@@ -320,11 +335,11 @@ export function importRebuiltServerEntry<T>(
 ): Promise<T> {
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
-  const roots = registerServerOutputRoots(...outputRoots);
+  const roots = outputScopes(outputRoots);
   const previous = overlappingImports(roots, false);
   const imported = Promise.allSettled(previous).then(() => {
     enableRebuildImportScope(...outputRoots);
-    evictRebuiltCommonJs(cache, roots);
+    evictRebuiltCommonJs(cache, registerServerOutputRoots(...outputRoots));
     return load();
   });
   rebuiltEntryImports.set(entryUrl, imported);

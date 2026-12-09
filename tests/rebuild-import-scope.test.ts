@@ -285,6 +285,38 @@ describe("rebuild import scope", () => {
     expect(order).toEqual(["rebuilt", "inner"]);
   });
 
+  it("evicts a nested root's CommonJS the outer build loaded, under a first import queued after the rebuild", async () => {
+    const outerDir = path.join(root, "queued-ownership");
+    const innerDir = path.join(outerDir, "inner");
+    fs.mkdirSync(innerDir, { recursive: true });
+    const sharedPath = path.join(innerDir, "shared.cjs");
+    fs.writeFileSync(sharedPath, "module.exports = { build: 1 };\n");
+    const req = createRequire(sharedPath);
+    let releaseOuter!: () => void;
+    const outerPaused = new Promise<void>((resolve) => (releaseOuter = resolve));
+
+    // The outer first import loads build 1 of the nested root's module.
+    const outer = importFirstServerEntry([outerDir], async () => {
+      req(sharedPath);
+      await outerPaused;
+    });
+    fs.writeFileSync(sharedPath, "module.exports = { build: 2 };\n");
+    // Waits for the outer first import.
+    const rebuilt = importRebuiltServerEntry(
+      `${pathToFileURL(outerDir).href}/index.js?vinext-rebuild=1`,
+      [outerDir],
+      req.cache,
+      async () => req(sharedPath).build,
+    );
+    // Starts while the rebuild waits, and waits for it.
+    const inner = importFirstServerEntry([innerDir], async () => req(sharedPath).build);
+    releaseOuter();
+
+    await outer;
+    expect(await rebuilt).toBe(2);
+    expect(await inner).toBe(2);
+  });
+
   it.each([
     ["rebuilt", true],
     ["imported once", false],
