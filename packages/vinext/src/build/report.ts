@@ -20,13 +20,14 @@
  */
 
 import fs from "node:fs";
-import { toSlash } from "pathslash";
+import path, { toSlash } from "pathslash";
 import { parseSync } from "vite";
 import type { ESTree } from "vite";
 import type { Route } from "../routing/pages-router.js";
 import type { AppRoute } from "../routing/app-router.js";
 import { findDir } from "../utils/project.js";
 import type { PrerenderResult } from "./prerender.js";
+import { collectRouteSizes, formatBytes } from "./report-sizes.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -43,6 +44,9 @@ export type RouteRow = {
    * Used by `formatBuildReport` to add a note in the legend.
    */
   prerendered?: boolean;
+  /** Gzipped bytes, when client build metadata is available. */
+  size?: number;
+  firstLoad?: number;
 };
 
 type AppRouteRenderEntry = Pick<AppRoute, "pagePath" | "routePath" | "parallelSlots">;
@@ -126,7 +130,7 @@ function declarationHasBindingName(declaration: Statement | null, name: string):
 
   if (declaration.type !== "VariableDeclaration") return false;
 
-  return declaration.declarations.some((declaration) => bindingName(declaration.id) === name);
+  return declaration.declarations.some((declaration) => bindingName(declaration.id, name));
 }
 
 /**
@@ -382,7 +386,8 @@ function isStaticMatcherConditions(value: unknown): value is Array<Record<string
   if (!Array.isArray(value)) return false;
   return value.every((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-    return Object.values(item).every((entry) => typeof entry === "string");
+    const record = item as Record<string, unknown>;
+    return Object.values(record).every((entry) => typeof entry === "string");
   });
 }
 
@@ -427,13 +432,11 @@ function extractNumberFromConstInitializer(initializer: Expression | null): numb
 
 /**
  * Extracts the `revalidate` value from inside a `getStaticProps` return object.
- * Looks for:  revalidate: <number>  or  revalidate: false  or  revalidate: Infinity
- *
+ * Looks for: `return { revalidate: <number> }` or `return { revalidate: false }`.
+ * `false` means "never revalidate" (fully static).
  * Returns:
- *   number   — a positive revalidation interval (enables ISR)
- *   0        — treat as SSR (revalidate every request)
+ *   number   — the revalidation interval in seconds
  *   false    — fully static (no revalidation)
- *   Infinity — fully static (treated same as false by Next.js)
  *   null     — no `revalidate` key found (fully static)
  */
 export function extractGetStaticPropsRevalidate(code: string): number | false | null {
@@ -531,7 +534,6 @@ function findFunctionLikeVariable(
       return initializer;
     }
   }
-
   return null;
 }
 
@@ -546,7 +548,6 @@ function extractWrappedGetStaticPropsRevalidate(code: string): number | false | 
       return extractFunctionRevalidate(node);
     }
   }
-
   return null;
 }
 
@@ -555,7 +556,6 @@ function extractFunctionRevalidate(fn: FunctionLike): number | false | null {
     const expression = unwrapStaticExpression(fn.body);
     return expression.type === "ObjectExpression" ? extractObjectRevalidate(expression) : null;
   }
-
   if (!fn.body || fn.body.type !== "BlockStatement") return null;
   return extractBlockRevalidate(fn.body);
 }
@@ -685,7 +685,7 @@ export function classifyPagesRoute(filePath: string): {
       return { type: "ssr" };
     }
     // Positive number → ISR
-    return { hasStaticProps: true, type: "isr", revalidate };
+    return { hasStaticProps: true, type: "isr", revalidate: revalidate };
   }
 
   return { type: "static" };
@@ -883,24 +883,46 @@ const LABELS: Record<RouteType, string> = {
  *
  *   ○ Static  ◐ ISR  ƒ Dynamic  λ API
  */
-export function formatBuildReport(rows: RouteRow[], routerLabel = "app"): string {
+export function formatBuildReport(
+  rows: RouteRow[],
+  routerLabel = "app",
+  sharedSize?: number,
+): string {
   if (rows.length === 0) return "";
 
   const lines: string[] = [];
-  lines.push(`  Route (${routerLabel})`);
+  const tableRows = rows.map((row, i) => ({
+    ...row,
+    route: `${rows.length === 1 ? "─" : i === 0 ? "┌" : i === rows.length - 1 ? "└" : "├"} ${SYMBOLS[row.type]} ${row.pattern}${
+      row.type === "isr" && row.revalidate !== undefined ? `  (${row.revalidate}s)` : ""
+    }`,
+  }));
 
-  // Determine padding width from the longest pattern
-  const maxPatternLen = Math.max(...rows.map((r) => r.pattern.length));
-
-  rows.forEach((row, i) => {
-    const isLast = i === rows.length - 1;
-    const corner = rows.length === 1 ? "─" : i === 0 ? "┌" : isLast ? "└" : "├";
-    const sym = SYMBOLS[row.type];
-    const suffix =
-      row.type === "isr" && row.revalidate !== undefined ? `  (${row.revalidate}s)` : "";
-    const padding = " ".repeat(maxPatternLen - row.pattern.length);
-    lines.push(`  ${corner} ${sym} ${row.pattern}${padding}${suffix}`);
-  });
+  if (sharedSize === undefined) {
+    lines.push(`  Route (${routerLabel})`);
+    const maxPatternLen = Math.max(...rows.map((row) => row.pattern.length));
+    rows.forEach((row, i) => {
+      const isLast = i === rows.length - 1;
+      const corner = rows.length === 1 ? "─" : i === 0 ? "┌" : isLast ? "└" : "├";
+      const suffix =
+        row.type === "isr" && row.revalidate !== undefined ? `  (${row.revalidate}s)` : "";
+      const padding = " ".repeat(maxPatternLen - row.pattern.length);
+      lines.push(`  ${corner} ${SYMBOLS[row.type]} ${row.pattern}${padding}${suffix}`);
+    });
+  } else {
+    const routeWidth = Math.max(30, ...tableRows.map((row) => row.route.length + 2));
+    lines.push(
+      `  ${`Route (${routerLabel})`.padEnd(routeWidth)}${"Size".padStart(8)}${"First Load JS".padStart(15)}`,
+    );
+    for (const row of tableRows) {
+      lines.push(
+        `  ${row.route.padEnd(routeWidth)}${formatBytes(row.size ?? 0).padStart(8)}${formatBytes(row.firstLoad ?? 0).padStart(15)}`,
+      );
+    }
+    lines.push(
+      `  ${"+ First Load JS shared by all".padEnd(routeWidth)}${"".padStart(8)}${formatBytes(sharedSize).padStart(15)}`,
+    );
+  }
 
   lines.push("");
 
@@ -943,8 +965,31 @@ export async function printBuildReport(options: {
   root: string;
   pageExtensions: string[];
   prerenderResult?: PrerenderResult;
+  clientDir?: string;
 }): Promise<void> {
   const { root } = options;
+
+  const printRoutes = (
+    rows: RouteRow[],
+    router: "app" | "pages",
+    routes: readonly { pattern: string; filePath?: string }[],
+  ) => {
+    if (rows.length === 0) return;
+    let sharedSize: number | undefined;
+    if (process.env.VINEXT_BUILD_REPORT_SIZES !== "0") {
+      const report = collectRouteSizes({
+        root,
+        clientDir: options.clientDir ?? path.join(root, "dist/client"),
+        router,
+        routes,
+      });
+      if (report) {
+        sharedSize = report.shared;
+        for (const row of rows) Object.assign(row, report.byRoute.get(row.pattern));
+      }
+    }
+    console.log("\n" + formatBuildReport(rows, router, sharedSize));
+  };
 
   const appDir = findDir(root, "app", "src/app");
   const pagesDir = findDir(root, "pages", "src/pages");
@@ -956,9 +1001,7 @@ export async function printBuildReport(options: {
     const { appRouter } = await import("../routing/app-router.js");
     const routes = await appRouter(appDir, options.pageExtensions);
     const rows = buildReportRows({ appRoutes: routes, prerenderResult: options.prerenderResult });
-    if (rows.length > 0) {
-      console.log("\n" + formatBuildReport(rows, "app"));
-    }
+    printRoutes(rows, "app", routes);
   }
 
   if (pagesDir) {
@@ -972,8 +1015,6 @@ export async function printBuildReport(options: {
       apiRoutes,
       prerenderResult: options.prerenderResult,
     });
-    if (rows.length > 0) {
-      console.log("\n" + formatBuildReport(rows, "pages"));
-    }
+    printRoutes(rows, "pages", [...pageRoutes, ...apiRoutes]);
   }
 }
