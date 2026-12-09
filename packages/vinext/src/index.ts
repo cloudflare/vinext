@@ -591,6 +591,7 @@ import {
 import { createExtensionlessDynamicImportPlugin } from "./plugins/extensionless-dynamic-import.js";
 import { createWasmModuleImportPlugin } from "./plugins/wasm-module-import.js";
 import { createEmptyAliasPlugin } from "./plugins/empty-alias.js";
+import { createMdxImportSourcePlugin } from "./plugins/mdx-import-source.js";
 import { createConcurrentRouterQueuePlugin } from "./plugins/concurrent-router-queue.js";
 import { createServiceWorkerPlugin } from "./plugins/service-worker.js";
 import {
@@ -12571,6 +12572,8 @@ export const loadServerActionClient = ${
     createWasmModuleImportPlugin(),
     // `resolveAlias` keys mapped to `false` — see src/plugins/empty-alias.ts.
     createEmptyAliasPlugin(() => nextConfig?.emptyAliases ?? []),
+    // `@next/mdx`'s provider import source — see src/plugins/mdx-import-source.ts.
+    createMdxImportSourcePlugin(() => root),
     // `experimental.concurrentRouterQueue` — see src/plugins/concurrent-router-queue.ts.
     createConcurrentRouterQueuePlugin(() => nextConfig?.concurrentRouterQueue === true),
     // `navigator.serviceWorker.register(new URL(..., import.meta.url))` —

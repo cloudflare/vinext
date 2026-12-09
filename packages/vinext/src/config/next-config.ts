@@ -26,6 +26,10 @@ import { loadCommonJsModule, shouldRetryAsCommonJs } from "../utils/commonjs-loa
 import { isGeneratedNextConfigCjsLoader } from "../utils/project.js";
 import { resolveInstalledPackage } from "../utils/installed-package.js";
 import {
+  MDX_IMPORT_SOURCE_FILE,
+  TURBOPACK_MDX_IMPORT_SOURCE,
+} from "../plugins/mdx-import-source.js";
+import {
   DEFAULT_STATIC_GENERATION_CONFIG,
   readStaticGenerationConfig,
   type StaticGenerationConfig,
@@ -3449,10 +3453,20 @@ function extractTurboAliases(config: NextConfig, root: string): Record<string, s
   const experimentalTurbo = readOptionalRecord(experimental?.turbo);
   const topLevelTurbopack = readOptionalRecord(config.turbopack);
 
-  return {
+  const aliases = {
     ...normalizeAliasEntries(readOptionalRecord(experimentalTurbo?.resolveAlias), root),
     ...normalizeAliasEntries(readOptionalRecord(topLevelTurbopack?.resolveAlias), root),
   };
+  // `@next/mdx` points its provider import source at a package only
+  // Turbopack provides. vinext resolves the provider import source itself
+  // (plugins/mdx-import-source.ts), so an alias to that package becomes an
+  // alias to the import source, and @next/mdx's own alias is left out.
+  for (const [key, target] of Object.entries(aliases)) {
+    if (target !== TURBOPACK_MDX_IMPORT_SOURCE) continue;
+    if (key === MDX_IMPORT_SOURCE_FILE) delete aliases[key];
+    else aliases[key] = MDX_IMPORT_SOURCE_FILE;
+  }
+  return aliases;
 }
 
 /**
