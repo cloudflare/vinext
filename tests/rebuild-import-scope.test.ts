@@ -244,6 +244,47 @@ describe("rebuild import scope", () => {
     expect(rebuiltStarted).toBe(true);
   });
 
+  it("does not evict CommonJS under a first import that starts while a rebuild waits", async () => {
+    const outerDir = path.join(root, "queued-rebuild");
+    const innerDir = path.join(outerDir, "inner");
+    fs.mkdirSync(innerDir, { recursive: true });
+    const sharedPath = path.join(outerDir, "shared.cjs");
+    fs.writeFileSync(sharedPath, "module.exports = {};\n");
+    const req = createRequire(sharedPath);
+    let releaseOuter!: () => void;
+    const outerPaused = new Promise<void>((resolve) => (releaseOuter = resolve));
+    let releaseInner!: () => void;
+    const innerPaused = new Promise<void>((resolve) => (releaseInner = resolve));
+    const order: string[] = [];
+
+    const outer = importFirstServerEntry([outerDir], () => outerPaused);
+    // Waits for the outer first import.
+    const rebuilt = importRebuiltServerEntry(
+      `${pathToFileURL(outerDir).href}/index.js?vinext-rebuild=1`,
+      [outerDir],
+      req.cache,
+      async () => {
+        order.push("rebuilt");
+      },
+    );
+    // Starts while the rebuild waits, and requires a module of the outer root.
+    const inner = importFirstServerEntry([innerDir], async () => {
+      order.push("inner");
+      const before = req(sharedPath);
+      await innerPaused;
+      return before === req(sharedPath);
+    });
+    releaseOuter();
+    // Let the rebuild evict, and the inner import run, in whichever order.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseInner();
+
+    await outer;
+    await rebuilt;
+    expect(await inner).toBe(true);
+    expect(order).toEqual(["rebuilt", "inner"]);
+  });
+
   it.each([
     ["rebuilt", true],
     ["imported once", false],

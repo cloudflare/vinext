@@ -238,39 +238,60 @@ function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], group: readonly st
 
 /** The import of each rebuilt entry URL, so it is prepared and loaded once. */
 const rebuiltEntryImports = new Map<string, Promise<unknown>>();
-/**
- * The pending entry imports of each output root, first or rebuilt, by its
- * scope href: settled once each of them has.
- */
-const outputRootImports = new Map<string, Promise<void>>();
+/** An entry import, first or rebuilt, that has not settled yet. */
+type PendingImport = {
+  /** The scopes of its output roots. */
+  roots: readonly string[];
+  /** Whether it drops CommonJS modules from the cache: a rebuilt import. */
+  evicts: boolean;
+  /** Settled once the import has, and it has left {@link pendingImports}. */
+  settled: Promise<void>;
+};
 
-function trackOutputRootImport(roots: readonly string[], imported: Promise<unknown>): void {
-  const settled = imported.then(
-    () => undefined,
-    () => undefined,
-  );
-  for (const root of roots) {
-    const pending = outputRootImports.get(root);
-    outputRootImports.set(
-      root,
-      pending ? Promise.all([pending, settled]).then(() => undefined) : settled,
+const pendingImports = new Set<PendingImport>();
+
+/**
+ * The pending imports, of rebuilds only when `evictsOnly`, whose output roots
+ * overlap `roots`: the same root, or one nested in the other.
+ */
+function overlappingImports(roots: readonly string[], evictsOnly: boolean): Promise<void>[] {
+  const overlapping: Promise<void>[] = [];
+  for (const pending of pendingImports) {
+    if (evictsOnly && !pending.evicts) continue;
+    const overlaps = pending.roots.some((other) =>
+      roots.some((root) => root.startsWith(other) || other.startsWith(root)),
     );
+    if (overlaps) overlapping.push(pending.settled);
   }
+  return overlapping;
+}
+
+function trackImport(roots: readonly string[], evicts: boolean, imported: Promise<unknown>): void {
+  const pending: PendingImport = { roots, evicts, settled: Promise.resolve() };
+  const leave = () => {
+    pendingImports.delete(pending);
+  };
+  pending.settled = imported.then(leave, leave);
+  pendingImports.add(pending);
 }
 
 /**
  * Import a server entry the first time, under its bare URL: record its output
  * roots, so that the rebuild of another entry's roots leaves its modules
- * alone, and keep a rebuild of overlapping roots from evicting CommonJS while
- * this graph is still evaluating.
+ * alone. Only a rebuilt import evicts CommonJS modules, so a first import
+ * waits for the pending rebuilds of overlapping roots, and a rebuild queued
+ * after it waits for it in turn: an eviction never lands in the middle of its
+ * evaluation. With no such rebuild, as in any production server, it is
+ * loaded at once.
  */
 export function importFirstServerEntry<T>(
   outputRoots: readonly string[],
   load: () => Promise<T>,
 ): Promise<T> {
   const roots = registerServerOutputRoots(...outputRoots);
-  const imported = load();
-  trackOutputRootImport(roots, imported);
+  const rebuilds = overlappingImports(roots, true);
+  const imported = rebuilds.length === 0 ? load() : Promise.allSettled(rebuilds).then(load);
+  trackImport(roots, false, imported);
   return imported;
 }
 
@@ -281,10 +302,11 @@ export function importFirstServerEntry<T>(
  *
  * Done once per rebuilt entry URL: a later import of the same URL gets the
  * module already loaded, and leaves the CommonJS modules its graph loaded in
- * the cache, so the entry and a later `require()` share them. An import whose
- * output roots overlap those of another pending entry import, first or
- * rebuilt (the same root, or one nested in the other), waits for it to settle
- * first, so an eviction never lands in the middle of a graph's evaluation.
+ * the cache, so the entry and a later `require()` share them. It waits for
+ * every pending entry import, first or rebuilt, whose output roots overlap
+ * its own (the same root, or one nested in the other), and every import of
+ * an overlapping root queued after it waits for it, so an eviction never
+ * lands in the middle of a graph's evaluation.
  *
  * The token and the eviction belong to the entry: the production server
  * imports one entry per output root (the App Router RSC entry, which loads the
@@ -299,9 +321,7 @@ export function importRebuiltServerEntry<T>(
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
   const roots = registerServerOutputRoots(...outputRoots);
-  const previous = [...outputRootImports].flatMap(([other, pending]) =>
-    roots.some((root) => root.startsWith(other) || other.startsWith(root)) ? [pending] : [],
-  );
+  const previous = overlappingImports(roots, false);
   const imported = Promise.allSettled(previous).then(() => {
     enableRebuildImportScope(...outputRoots);
     evictRebuiltCommonJs(cache, roots);
@@ -312,6 +332,6 @@ export function importRebuiltServerEntry<T>(
   imported.catch(() => {
     if (rebuiltEntryImports.get(entryUrl) === imported) rebuiltEntryImports.delete(entryUrl);
   });
-  trackOutputRootImport(roots, imported);
+  trackImport(roots, true, imported);
   return imported;
 }
