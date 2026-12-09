@@ -5,7 +5,7 @@ import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { readClientEntryManifest } from "../packages/vinext/src/utils/client-entry-manifest.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { closeProdServer, createIsolatedFixture } from "./helpers.js";
 
 // Ported from Next.js test/production/app-dir/subresource-integrity
 // ("includes an integrity attribute on scripts"), with its fixture: an App
@@ -59,8 +59,8 @@ describe.each([
     baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
   }, 180_000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 

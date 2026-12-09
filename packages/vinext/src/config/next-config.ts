@@ -97,6 +97,27 @@ async function withConfigRoot<T>(root: string, callback: () => T | Promise<T>): 
  * evaluating next.config, where wrappers such as next-intl and Sentry call
  * `require.resolve("next/package.json")` synchronously.
  */
+/**
+ * `next dev` and `next build` choose their bundler before they load
+ * next.config, and with no bundler flag choose Turbopack and set
+ * `TURBOPACK=auto` (packages/next/src/lib/bundler.ts, `parseBundlerArgs`).
+ * Config wrappers read that variable to decide what to add:
+ * `withSentryConfig` adds Turbopack rules, or else a webpack() hook whose
+ * wrapping loader bundles every App Router module with Rollup (and fails on
+ * untranspiled TSX); next-intl adds a Turbopack rule or a webpack() hook.
+ * vinext runs `turbopack.rules` the way Turbopack does, so it makes the same
+ * choice. An explicit bundler variable is kept, as Next keeps it.
+ */
+function selectDefaultBundler(): void {
+  const env = process.env;
+  if (env.TURBOPACK || env.IS_TURBOPACK_TEST) {
+    env.TURBOPACK ??= "1";
+    return;
+  }
+  if (env.IS_WEBPACK_TEST || env.NEXT_RSPACK || env.NEXT_TEST_USE_RSPACK) return;
+  env.TURBOPACK = "auto";
+}
+
 async function withNextPackageIdentity<T>(callback: () => T | Promise<T>): Promise<T> {
   if (nextPackageIdentityUsers++ === 0) {
     originalResolveFilename = CommonJsModule._resolveFilename;
@@ -1631,6 +1652,7 @@ export async function loadNextConfig(
   root: string,
   phase: string = DEFAULT_PHASE,
 ): Promise<NextConfig | null> {
+  selectDefaultBundler();
   return withConfigRoot(root, () =>
     withNextPackageIdentity(() => loadNextConfigWithPackageIdentity(root, phase)),
   );

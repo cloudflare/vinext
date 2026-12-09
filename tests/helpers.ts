@@ -579,6 +579,17 @@ export async function buildPagesFixture(
 }
 
 /**
+ * Close a server `startProdServer` returned, before its build output is
+ * removed. Its close callback runs once the server stopped and the requests'
+ * background work (segment data collection, cache writes, after()) settled,
+ * so nothing still loads a module from the output a caller is about to delete.
+ */
+export async function closeProdServer(server: http.Server | null | undefined): Promise<void> {
+  if (!server) return;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+/**
  * Build an App Router fixture's RSC/SSR/client bundles into a fresh isolated
  * output directory. The fixture source stays in place — only the output lands
  * in a per-call tmpdir so sequential test suites never clobber each other.

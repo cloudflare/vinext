@@ -3,6 +3,7 @@ import path from "node:path";
 import { createBuilder, createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { closeProdServer } from "./helpers.js";
 
 // #882, #1237, #1246: a route handler renders with react-dom/server.edge (as
 // @react-email/render does) and calls a "use server" function. Next.js keeps
@@ -63,8 +64,8 @@ describe("react-dom/server in App Router route handlers (production)", () => {
     baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
   }, 120000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     fs.rmSync(outDir, { recursive: true, force: true });
     fs.rmSync(nodeModulesLink, { recursive: true, force: true });
   });

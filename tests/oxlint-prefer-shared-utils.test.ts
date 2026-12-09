@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -52,6 +52,30 @@ function runLint(files: readonly string[]): { status: number | null; output: str
     output: `${result.stdout}${result.stderr}`,
   };
 }
+
+const FIXTURE_LINK_PREFIX = "__lint_rule_fixtures__-";
+const FIXTURE_DIR_PREFIX = "vinext-lint-rule-fixtures-";
+
+// An interrupted run never reaches afterEach, so its links stay in src/ and
+// tests/ (and tests/ ones would read as test files). Only links are removed,
+// with the temporary fixture directory they point to.
+beforeAll(() => {
+  for (const root of [SRC_ROOT, TESTS_ROOT]) {
+    for (const entry of fs.readdirSync(root)) {
+      if (!entry.startsWith(FIXTURE_LINK_PREFIX)) continue;
+      const link = path.join(root, entry);
+      if (!fs.lstatSync(link).isSymbolicLink()) continue;
+      const target = path.resolve(root, fs.readlinkSync(link));
+      fs.rmSync(link, { recursive: true, force: true });
+      if (
+        path.dirname(target) === path.resolve(os.tmpdir()) &&
+        path.basename(target).startsWith(FIXTURE_DIR_PREFIX)
+      ) {
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+    }
+  }
+});
 
 afterEach(() => {
   // Windows treats a directory symlink as a directory, so rmSync needs

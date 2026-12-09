@@ -14,7 +14,12 @@ import path from "node:path";
 import { createBuilder, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+import {
+  closeProdServer,
+  createIsolatedFixture,
+  fetchHtml,
+  startFixtureServer,
+} from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/commonjs-prologue");
 
@@ -74,8 +79,8 @@ describe("CommonJS conversion keeps the module prologue first (production)", () 
     baseUrl = `http://127.0.0.1:${address.port}`;
   }, 120_000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 

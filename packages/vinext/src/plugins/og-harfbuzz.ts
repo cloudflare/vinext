@@ -256,11 +256,15 @@ function patchHarfbuzzBundle(
   code: string,
   id: string,
   isBuild: boolean,
+  workerTarget: boolean,
   callbackModuleDir: string,
   error: (message: string) => never,
 ): MagicStringTransformResult {
   const ogEntry = toSlash(id.split("?", 1)[0]);
-  const isWorkerd = ogEntry.endsWith("/index.edge.js");
+  // The edge bundle also runs on Node: an Edge-runtime route of a Node server
+  // resolves @vercel/og with the Edge conditions. Only a Worker loads `?module`
+  // imports, so everywhere else the bundle takes the Node loader.
+  const isWorkerd = workerTarget && ogEntry.endsWith("/index.edge.js");
   const fail = (reason: string): never =>
     error(
       `[vinext] Unsupported @vercel/og HarfBuzz bundle in ${ogEntry}: ${reason}. ` +
@@ -326,7 +330,15 @@ function patchHarfbuzzBundle(
   return magicStringTransformResult(output);
 }
 
-export function createOgHarfbuzzPlugin(): Plugin {
+export function createOgHarfbuzzPlugin(
+  options: {
+    /**
+     * Whether the server runs on workerd (the Cloudflare plugin builds it).
+     * Defaults to true: the edge bundle is then patched for workerd.
+     */
+    isWorkerTarget?: () => boolean;
+  } = {},
+): Plugin {
   let callbackModuleDir: string;
   let isBuild = false;
   const cached = createTransformCache<string, MagicStringTransformResult>();
@@ -344,8 +356,9 @@ export function createOgHarfbuzzPlugin(): Plugin {
         code: /["'`]hb\.wasm["'`]/,
       },
       handler(code, id) {
+        const workerTarget = options.isWorkerTarget?.() ?? true;
         const patch = () =>
-          patchHarfbuzzBundle(code, id, isBuild, callbackModuleDir, (message) =>
+          patchHarfbuzzBundle(code, id, isBuild, workerTarget, callbackModuleDir, (message) =>
             this.error(message),
           );
         // Every scan and build pass (and every server environment) feeds the
@@ -355,7 +368,7 @@ export function createOgHarfbuzzPlugin(): Plugin {
         // rewritten.
         return omitUnusedBuildSourcemap(
           this.environment,
-          isBuild ? cached(id, code, callbackModuleDir, patch) : patch(),
+          isBuild ? cached(id, code, `${workerTarget}:${callbackModuleDir}`, patch) : patch(),
         );
       },
     },

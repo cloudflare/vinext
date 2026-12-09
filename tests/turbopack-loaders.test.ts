@@ -23,6 +23,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import {
   buildAppFixture,
+  closeProdServer,
   fetchHtml,
   startFixtureServer,
   type TestServerResult,
@@ -99,8 +100,8 @@ describe("turbopack.rules loaders in production", () => {
     baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
   }, 120_000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
   });
 

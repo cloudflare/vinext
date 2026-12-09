@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { matchReadFileSyncAssetUrls } from "../packages/vinext/src/plugins/og-assets.js";
+import { OgAssetOwnership } from "../packages/vinext/src/plugins/og-asset-ownership.js";
 import { build, type Plugin } from "vite-plus";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -1107,6 +1108,41 @@ describe("vinext:og-inline-fetch-assets plugin", () => {
       (call) => typeof call[0] === "string" && toSlash(call[0]) === expectedRead,
     );
     expect(calls.length).toBe(1);
+  });
+
+  // ── Fast path and per-build result reuse ─────────────────
+
+  it("skips a module naming import.meta.url without a fetch or readFileSync call", async () => {
+    const boundarySpy = vi.spyOn(OgAssetOwnership.prototype, "resolveModuleBoundary");
+
+    const plugin = createOgInlinePlugin("build");
+    const transform = unwrapHook(plugin.transform);
+    const code = `export const here = new URL("./worker.js", import.meta.url).href;`;
+
+    expect(await transform.call(plugin, code, path.join(tmpDir, "og.tsx"))).toBeNull();
+    expect(boundarySpy).not.toHaveBeenCalled();
+  });
+
+  it("reuses one build result across environments while the inlined file is unchanged", async () => {
+    const fontPath = path.join(tmpDir, "reused-font.ttf");
+    await fsp.writeFile(fontPath, Buffer.from("reused-v1"));
+    const plugin = createOgInlinePlugin("build");
+    const transform = unwrapHook(plugin.transform);
+    const code = `const buf = fs.readFileSync(fileURLToPath(new URL("./reused-font.ttf", import.meta.url)));`;
+    const moduleId = path.join(tmpDir, "og-reused.tsx");
+
+    const first = await transform.call(plugin, code, moduleId);
+    // A later environment's build: buildStart runs again.
+    unwrapHook(plugin.buildStart).call(plugin);
+    const readFileSpy = vi.spyOn(fs.promises, "readFile");
+    const second = await transform.call(plugin, code, moduleId);
+    expect(second.code).toBe(first.code);
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    // A rebuild after the file changed inlines the new bytes.
+    await fsp.writeFile(fontPath, Buffer.from("reused-v2-longer"));
+    const third = await transform.call(plugin, code, moduleId);
+    expect(third.code).toContain(Buffer.from("reused-v2-longer").toString("base64"));
   });
 
   // ── Dev mode stays fresh ─────────────────────────────────

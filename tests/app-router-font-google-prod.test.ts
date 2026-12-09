@@ -3,6 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { beforeAll, afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { closeProdServer } from "./helpers.js";
 
 describe("App Router Production server self-hosted next/font/google headers", () => {
   // Regression for a bug where vinext's `next/font/google` self-hosting
@@ -171,8 +172,8 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     fontBaseUrl = `http://localhost:${port}`;
   }, 60000);
 
-  afterAll(() => {
-    fontServer?.close();
+  afterAll(async () => {
+    await closeProdServer(fontServer);
     fs.rmSync(fontOutDir, { recursive: true, force: true });
     fs.rmSync(fontCacheDir, { recursive: true, force: true });
     fs.rmSync(nodeModulesLink, { recursive: true, force: true });

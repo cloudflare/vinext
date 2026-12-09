@@ -5,15 +5,15 @@
  * matcher consumes it. Keep request matching and cache ownership in app-router.ts.
  */
 import path, { toSlash } from "pathslash";
-import fs from "node:fs";
+import type { Dirent } from "node:fs";
 import { createHash } from "node:crypto";
 import { decodeRouteSegment, isInvisibleSegment, sortRoutes } from "./utils.js";
 import {
-  findFileWithExts,
-  findRouteFileWithExts,
-  scanStemsWithExtensions,
+  listStemsWithExtensions,
+  skipsDeclarationFiles,
   type ValidFileMatcher,
 } from "./file-matcher.js";
+import { createScanFs, directScanFs, type ScanFs } from "./scan-fs.js";
 import { patternToNextFormat, validateRoutePatterns } from "./route-validation.js";
 import { findPrunedRoutePathnames } from "./strict-route-matching-check.js";
 import { compareFolderNames, compareStrings } from "../utils/compare.js";
@@ -1211,6 +1211,12 @@ export async function buildAppRouteGraph(
   // results are identical to using `matcher` directly.
   const scanMatcher: ValidFileMatcher = { ...matcher };
   findFileProbeCache.set(scanMatcher, new Map());
+  // Every folder of the scan is read once, into a listing that answers each
+  // later lookup (convention files, slots, intercepts, the strict route
+  // matching walk): the scan's filesystem calls are bounded by the number of
+  // folders, not by routes × conventions × extensions.
+  const scanFs = createScanFs(appDir);
+  scanFsByMatcher.set(scanMatcher, scanFs);
 
   const excludeDir = (name: string) =>
     (name.startsWith("@") && name !== "@children") ||
@@ -1218,14 +1224,14 @@ export async function buildAppRouteGraph(
     isInterceptionMarkerDir(name);
 
   // Page, route handler and layout files come from one walk of the app
-  // directory: the walk, not the matching, is what a scan spends its time on.
-  // Use function form of exclude for Node < 22.14 compatibility (string arrays require >= 22.14)
-  const conventionFiles = await scanStemsWithExtensions(
+  // directory, over the scan's own listings.
+  const conventionFiles = listStemsWithExtensions(
+    scanFs.readDir,
     ["page", "route", "layout"],
     appDir,
     scanMatcher.extensions,
     excludeDir,
-    // Layouts resolve through `findFileWithExts` everywhere else (see
+    // Layouts resolve through `findFile` everywhere else (see
     // `discoverLayouts`), so declaration files stay layout candidates here too.
     { keepDeclarationFiles: ["layout"] },
   );
@@ -1254,7 +1260,7 @@ export async function buildAppRouteGraph(
   for (const file of conventionFiles.get("layout")!) {
     const dir = path.dirname(file);
     const routeDir = dir === "." ? appDir : path.join(appDir, dir);
-    if (!hasParallelSlotDirectory(routeDir)) continue;
+    if (!hasParallelSlotDirectory(routeDir, scanMatcher)) continue;
     if (discoverParallelSlots(routeDir, appDir, scanMatcher, true).length === 0) continue;
 
     const route = directoryToAppRoute(dir, appDir, scanMatcher, null, null, true);
@@ -1295,7 +1301,7 @@ export async function buildAppRouteGraph(
   // other. Route handlers are not page matchers and are kept; a layout-only
   // URL with no page anywhere never appears among the pruned pathnames.
   if (strictRouteMatchingEnabled) {
-    const pruned = findPrunedRoutePathnames(appDir, scanMatcher);
+    const pruned = findPrunedRoutePathnames(appDir, scanMatcher, scanFs.readDir);
     if (pruned.size > 0) {
       for (let index = routes.length - 1; index >= 0; index--) {
         const route = routes[index]!;
@@ -1357,9 +1363,9 @@ function dropUnrenderedParallelSlots(
   }
 }
 
-function hasParallelSlotDirectory(dir: string): boolean {
+function hasParallelSlotDirectory(dir: string, matcher: ValidFileMatcher): boolean {
   try {
-    return fs.readdirSync(dir, { withFileTypes: true }).some(
+    return readDirEntries(dir, matcher).some(
       (entry) =>
         entry.isDirectory() &&
         entry.name.startsWith("@") &&
@@ -1512,6 +1518,15 @@ function discoverSlotSubRoutes(
   ghostParents: readonly AppRouteGraphRoute[] = [],
 ): AppRouteGraphRoute[] {
   const syntheticRoutes: AppRouteGraphRoute[] = [];
+  const pageDirs = new Map<string, string>();
+  const pageDirOf = (pagePath: string): string => {
+    let dir = pageDirs.get(pagePath);
+    if (dir === undefined) {
+      dir = path.dirname(pagePath);
+      pageDirs.set(pagePath, dir);
+    }
+    return dir;
+  };
 
   // O(1) lookup for existing routes by pattern — avoids O(n) routes.find() per sub-path per parent.
   // Updated as new synthetic routes are pushed so that later parents can see earlier synthetic entries.
@@ -1581,7 +1596,7 @@ function discoverSlotSubRoutes(
         continue;
       }
       const slotDir = slot.ownerDir;
-      if (!fs.existsSync(slotDir)) continue;
+      if (!scanFsFor(matcher).exists(slotDir)) continue;
 
       const subPages = findSlotSubPages(slotDir, matcher);
       for (const { relativePath, pagePath } of subPages) {
@@ -1663,16 +1678,21 @@ function discoverSlotSubRoutes(
         state: "active",
       };
     }
+    const parentPageDirPrefix = `${parentPageDir}/`;
     for (const route of routes) {
       if (!route.pagePath || route === parentRoute) continue;
-      const relativePageDir = path.relative(parentPageDir, path.dirname(route.pagePath));
+      // This runs for every route under every slot-owning parent, so it
+      // compares the folder strings instead of calling `path.relative` for
+      // each pair. Both folders are `path.dirname` of paths the scan joined
+      // onto the same appDir, so a prefix test is exact: the page's folder is
+      // the parent's own or lies below it.
+      const pageDir = pageDirOf(route.pagePath);
       // A layout-only parent (e.g. the ghost of a layout whose page is a
       // separate route) still owns the page in its own directory.
       if (
-        (relativePageDir === "" && parentRoute.pagePath) ||
-        relativePageDir === ".." ||
-        relativePageDir.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relativePageDir)
+        pageDir === parentPageDir
+          ? parentRoute.pagePath !== null
+          : !pageDir.startsWith(parentPageDirPrefix)
       ) {
         continue;
       }
@@ -1927,40 +1947,21 @@ type SlotSubPageEntry = { relativePath: string; pagePath: string };
 /** A slot's page at a synthetic sub-route, with its folders from the slot root. */
 type SlotSubPage = { pagePath: string; rawSegments: string[] };
 
-// Per-scan memo of raw directory reads (withFileTypes). Inherited parallel-slot
-// discovery walks every ancestor directory of a route and reads it with
-// `fs.readdirSync` to look for `@slot` directories; because routes share
-// ancestors, the same directory is otherwise read once per descendant route
-// (super-linear: a route dir with N siblings is read O(N) times across the
-// scan). Keyed by the per-scan matcher clone (like `findSlotSubPagesCache`
-// below) so it is scoped to a single scan and collected afterwards — no
-// cross-scan pollution in long-lived dev servers.
-const dirEntriesCache = new WeakMap<ValidFileMatcher, Map<string, fs.Dirent[]>>();
+// The scan's folder listings, keyed by the per-scan matcher clone that
+// `buildAppRouteGraph` registers (like `findSlotSubPagesCache` below), so they
+// live exactly as long as one scan: no cross-scan staleness in long-lived dev
+// servers. Routes share ancestors, so without them the same folder is read
+// once per descendant route and probed once per convention and extension.
+const scanFsByMatcher = new WeakMap<ValidFileMatcher, ScanFs>();
 
-function readDirEntriesCached(dir: string, matcher: ValidFileMatcher): fs.Dirent[] {
-  let perMatcher = dirEntriesCache.get(matcher);
-  if (!perMatcher) {
-    perMatcher = new Map();
-    dirEntriesCache.set(matcher, perMatcher);
-  }
-  let entries = perMatcher.get(dir);
-  if (entries === undefined) {
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch (error) {
-      // Only a *missing* directory is an expected empty result — this replaces
-      // the prior `fs.existsSync(dir)` guard, and caching [] keeps a known-absent
-      // dir from being re-probed for every descendant route. Any other fault
-      // (EACCES, EMFILE/ENFILE, …) is real: rethrow it like the original
-      // unguarded `readdirSync` did, rather than silently caching an empty
-      // listing that would drop routes/slots for the rest of the scan.
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
-      entries = [];
-    }
-    perMatcher.set(dir, entries);
-  }
-  return entries;
+/** The scan's listings, or direct filesystem reads for a lookup outside a scan. */
+function scanFsFor(matcher: ValidFileMatcher): ScanFs {
+  return scanFsByMatcher.get(matcher) ?? directScanFs;
+}
+
+/** A folder's entries; a missing folder lists nothing (see `ScanFs.readDir`). */
+function readDirEntries(dir: string, matcher: ValidFileMatcher): readonly Dirent[] {
+  return scanFsFor(matcher).readDir(dir);
 }
 
 // Per-scan memo: a slot directory's sub-pages depend only on the directory
@@ -1985,12 +1986,13 @@ function findSlotSubPages(slotDir: string, matcher: ValidFileMatcher): SlotSubPa
   const results: SlotSubPageEntry[] = [];
 
   function scan(dir: string): void {
-    if (!fs.existsSync(dir)) return;
+    const scanFs = scanFsFor(matcher);
+    if (!scanFs.exists(dir)) return;
     // Sorted in Turbopack's folder order so the first page found for a URL
     // doesn't depend on the filesystem's listing order. Turbopack also takes
     // the first route group by name: @team/(a)/members over @team/(b)/members.
-    const subDirs = fs
-      .readdirSync(dir, { withFileTypes: true })
+    const subDirs = scanFs
+      .readDir(dir)
       .filter(
         (entry) =>
           entry.isDirectory() &&
@@ -2145,9 +2147,22 @@ function findSlotLoadingEntries(
   slotDir: string,
   pagePath: string | null,
   matcher: ValidFileMatcher,
-): { path: string; treePosition: number }[] {
+): readonly SlotSegmentFileEntry[] {
   return findSlotSegmentFileEntries(slotDir, pagePath, "loading", matcher);
 }
+
+type SlotSegmentFileEntry = { readonly path: string; readonly treePosition: number };
+
+// Per-scan memo of a slot branch's convention files. Every route that renders
+// a slot (its own, an inherited one, each synthetic sub-route) asks for the
+// slot's loading, error and not-found files on the same branch again, and
+// each answer walks the folders from the slot root to the page. Keyed by the
+// per-scan matcher clone like `findSlotSubPagesCache`; callers only read the
+// entries.
+const slotSegmentFileEntriesCache = new WeakMap<
+  ValidFileMatcher,
+  Map<string, readonly SlotSegmentFileEntry[]>
+>();
 
 /** Find a convention file in each directory from the slot root to the page, outermost first. */
 function findSlotSegmentFileEntries(
@@ -2155,13 +2170,36 @@ function findSlotSegmentFileEntries(
   pagePath: string | null,
   fileName: string,
   matcher: ValidFileMatcher,
-): { path: string; treePosition: number }[] {
+): readonly SlotSegmentFileEntry[] {
+  if (!scanFsByMatcher.has(matcher)) {
+    return collectSlotSegmentFileEntries(slotDir, pagePath, fileName, matcher);
+  }
+  let perMatcher = slotSegmentFileEntriesCache.get(matcher);
+  if (!perMatcher) {
+    perMatcher = new Map();
+    slotSegmentFileEntriesCache.set(matcher, perMatcher);
+  }
+  const key = `${slotDir}\0${pagePath ?? ""}\0${fileName}`;
+  let entries = perMatcher.get(key);
+  if (!entries) {
+    entries = collectSlotSegmentFileEntries(slotDir, pagePath, fileName, matcher);
+    perMatcher.set(key, entries);
+  }
+  return entries;
+}
+
+function collectSlotSegmentFileEntries(
+  slotDir: string,
+  pagePath: string | null,
+  fileName: string,
+  matcher: ValidFileMatcher,
+): SlotSegmentFileEntry[] {
   const pageDir = pagePath ? path.dirname(pagePath) : slotDir;
   if (pageDir !== slotDir && !pageDir.startsWith(`${slotDir}${path.sep}`)) return [];
 
   const relativeDir = path.relative(slotDir, pageDir);
   const segments = relativeDir ? relativeDir.split(path.sep).filter(Boolean) : [];
-  const entries: { path: string; treePosition: number }[] = [];
+  const entries: SlotSegmentFileEntry[] = [];
   let currentDir = slotDir;
 
   const rootEntry = findFile(currentDir, fileName, matcher);
@@ -2241,9 +2279,9 @@ function findSlotNotFoundFields(
  * single extra segment.
  */
 function findCatchAllPage(dir: string, matcher: ValidFileMatcher): string | null {
-  let entries: fs.Dirent[];
+  let entries: readonly Dirent[];
   try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries = readDirEntries(dir, matcher);
   } catch {
     return null;
   }
@@ -2266,7 +2304,7 @@ function isPageOrDefaultFileName(name: string, matcher: ValidFileMatcher): boole
 
 /** Whether `dir` or any folder below it, named slots included, holds a page or default. */
 function containsPageOrDefault(dir: string, matcher: ValidFileMatcher): boolean {
-  for (const entry of readDirEntriesCached(dir, matcher)) {
+  for (const entry of readDirEntries(dir, matcher)) {
     if (entry.isFile() && isPageOrDefaultFileName(entry.name, matcher)) return true;
     if (
       entry.isDirectory() &&
@@ -2288,7 +2326,7 @@ function containsPageOrDefault(dir: string, matcher: ValidFileMatcher): boolean 
  * https://github.com/vercel/next.js/pull/97184
  */
 function hasDeclaredChildrenSlot(dir: string, matcher: ValidFileMatcher): boolean {
-  for (const entry of readDirEntriesCached(dir, matcher)) {
+  for (const entry of readDirEntries(dir, matcher)) {
     if (entry.isFile() && isPageOrDefaultFileName(entry.name, matcher)) return true;
     if (!entry.isDirectory() || entry.name.startsWith("_") || entry.name.startsWith("@")) continue;
     if (containsPageOrDefault(path.join(dir, entry.name), matcher)) return true;
@@ -3152,7 +3190,7 @@ function findSlotRootPage(slotDir: string, matcher: ValidFileMatcher): string | 
   // folder's own page as `children`, an `@children` subtree replaces it, and
   // route groups, transparent in the URL, never replace it and are read in
   // folder-name order (app_structure.rs).
-  const subDirs = readDirEntriesCached(slotDir, matcher)
+  const subDirs = readDirEntries(slotDir, matcher)
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name);
   if (subDirs.includes("@children")) {
@@ -3195,7 +3233,7 @@ function discoverParallelSlots(
   matcher: ValidFileMatcher,
   includeNestedOnlySlots = false,
 ): AppRouteGraphParallelSlot[] {
-  const entries = readDirEntriesCached(dir, matcher);
+  const entries = readDirEntries(dir, matcher);
   const slots: AppRouteGraphParallelSlot[] = [];
 
   for (const entry of entries) {
@@ -3301,7 +3339,7 @@ function discoverInterceptingRoutes(
   appDir: string,
   matcher: ValidFileMatcher,
 ): InterceptingRoute[] {
-  if (!fs.existsSync(slotDir)) return [];
+  if (!scanFsFor(matcher).exists(slotDir)) return [];
 
   const results: InterceptingRoute[] = [];
 
@@ -3340,9 +3378,9 @@ function discoverSiblingInterceptingRoutes(
   }
 
   function walk(dir: string): void {
-    let entries: fs.Dirent[];
+    let entries: readonly Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = readDirEntries(dir, matcher);
     } catch {
       return;
     }
@@ -3469,9 +3507,10 @@ function scanForInterceptingPages(
   parentLoadingEntries: readonly { path: string; treePosition: number }[] = [],
   parentLayoutPaths: readonly string[] = [],
 ): void {
-  if (!fs.existsSync(currentDir)) return;
+  const scanFs = scanFsFor(matcher);
+  if (!scanFs.exists(currentDir)) return;
 
-  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  const entries = scanFs.readDir(currentDir);
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
@@ -3579,7 +3618,7 @@ function resolveInterceptLayoutSlots(
     // The path below the slot the page renders in, which every other slot
     // renders its own page at.
     const remainder = ownSlot === "children" ? relative : relative.slice(1);
-    const slotDirs = readSubdirectories(layoutDir)
+    const slotDirs = readSubdirectories(layoutDir, matcher)
       .filter((name) => name.startsWith("@"))
       .map((name) => ({ dir: path.join(layoutDir, name), name: name.slice(1) }));
     if (ownSlot !== "children" && declaresChildren(layoutDir, matcher)) {
@@ -3629,7 +3668,7 @@ function resolveInterceptLayoutSlots(
  */
 function declaresChildren(dir: string, matcher: ValidFileMatcher): boolean {
   if (findFile(dir, "page", matcher) || findFile(dir, "default", matcher)) return true;
-  return readSubdirectories(dir).some(
+  return readSubdirectories(dir, matcher).some(
     (name) =>
       !name.startsWith("@") &&
       !name.startsWith("_") &&
@@ -3640,7 +3679,7 @@ function declaresChildren(dir: string, matcher: ValidFileMatcher): boolean {
 
 function reachesPageOrDefault(dir: string, matcher: ValidFileMatcher): boolean {
   if (findFile(dir, "page", matcher) || findFile(dir, "default", matcher)) return true;
-  return readSubdirectories(dir).some(
+  return readSubdirectories(dir, matcher).some(
     (name) =>
       !name.startsWith("_") &&
       !INTERCEPT_PATTERNS.some((pattern) => name.startsWith(pattern.prefix)) &&
@@ -3684,10 +3723,11 @@ function resolveInterceptBranchChildren(
   return branchChildren;
 }
 
-function readSubdirectories(dir: string): string[] {
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir, { withFileTypes: true })
+function readSubdirectories(dir: string, matcher: ValidFileMatcher): string[] {
+  const scanFs = scanFsFor(matcher);
+  if (!scanFs.exists(dir)) return [];
+  return scanFs
+    .readDir(dir)
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name);
 }
@@ -3823,8 +3863,9 @@ function collectInterceptingPages(
   }
 
   // Recurse into subdirectories for nested intercepting routes
-  if (!fs.existsSync(currentDir)) return;
-  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  const scanFs = scanFsFor(matcher);
+  if (!scanFs.exists(currentDir)) return;
+  const entries = scanFs.readDir(currentDir);
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     // Skip private folders (prefixed with _)
@@ -4011,12 +4052,21 @@ function markerForInterceptionConvention(convention: string): string {
  */
 const findFileProbeCache = new WeakMap<ValidFileMatcher, Map<string, string | null>>();
 
-// Page and route probes skip declaration files like the scanners do; layouts
-// and boundary files keep them (see `scanWithExtensions`).
+// The first `<name><extension>` in `dir`, in configured extension order, as
+// `findFileWithExts` probes it, but answered from the scan's listing of `dir`
+// (one read per folder) instead of one `existsSync` per extension. Page and
+// route probes skip declaration files like the scanners do
+// (`findRouteFileWithExts`); layouts and boundary files keep them (see
+// `scanWithExtensions`).
 function lookupFile(dir: string, name: string, matcher: ValidFileMatcher): string | null {
-  return name === "page" || name === "route"
-    ? findRouteFileWithExts(dir, name, matcher)
-    : findFileWithExts(dir, name, matcher);
+  const scanFs = scanFsFor(matcher);
+  const skipDeclarations =
+    (name === "page" || name === "route") && skipsDeclarationFiles(matcher.extensions);
+  for (const ext of matcher.dottedExtensions) {
+    if (skipDeclarations && ext.endsWith(".d.ts")) continue;
+    if (scanFs.has(dir, name + ext)) return path.join(dir, name + ext);
+  }
+  return null;
 }
 
 /**
@@ -4024,14 +4074,14 @@ function lookupFile(dir: string, name: string, matcher: ValidFileMatcher): strin
  * pageExtensions. Memoizes through `findFileProbeCache` when the matcher has a
  * registered per-scan cache; otherwise falls back to a direct probe (identical
  * result). The `null` "not found" outcome is cached too, so repeated misses on
- * shared ancestors cost a single set of `existsSync` calls per scan.
+ * shared ancestors cost a single set of listing lookups per scan.
  */
 function findFile(dir: string, name: string, matcher: ValidFileMatcher): string | null {
   const cache = findFileProbeCache.get(matcher);
   if (!cache) return lookupFile(dir, name, matcher);
 
   const key = `${dir}\0${name}`;
-  // `findFileWithExts` returns `string | null`, so a stored miss reads back as
+  // `lookupFile` returns `string | null`, so a stored miss reads back as
   // `null` (not `undefined`). Only a genuinely absent key yields `undefined`,
   // which is what distinguishes a cache miss from a cached not-found result.
   const cached = cache.get(key);

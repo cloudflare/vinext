@@ -285,6 +285,12 @@ type ParallelRouteLevel = {
 type ParallelRouteTopology = {
   allAppPaths: Set<string>;
   levelsByParent: Map<string, ParallelRouteLevel>;
+  /**
+   * An app path's segments, split once per path for the whole pass: the
+   * checks below test every app path against every layout level, and
+   * re-splitting the same path for each test dominated the pass.
+   */
+  segmentsOf: (appPath: string) => readonly string[];
 };
 
 const defaultNormalizer: AppPathNormalizer = {
@@ -399,7 +405,7 @@ export function findIncompatibleParallelRouteSlots(
 
 function findIncompatibleParallelRouteSlotsWithTopology(
   appPaths: Record<string, string[]>,
-  { allAppPaths, levelsByParent }: ParallelRouteTopology,
+  { allAppPaths, levelsByParent, segmentsOf }: ParallelRouteTopology,
 ): IncompatibleParallelRouteSlots[] {
   const incompatibleRoutes: IncompatibleParallelRouteSlots[] = [];
 
@@ -415,7 +421,7 @@ function findIncompatibleParallelRouteSlotsWithTopology(
 
     for (const { parentSegments, namedSlots, hasChildrenSlot } of levelsByParent.values()) {
       if (
-        !ordinaryAppPaths.some((appPath) => hasPathPrefix(splitAppPath(appPath), parentSegments))
+        !ordinaryAppPaths.some((appPath) => hasPathPrefix(segmentsOf(appPath), parentSegments))
       ) {
         continue;
       }
@@ -423,7 +429,7 @@ function findIncompatibleParallelRouteSlotsWithTopology(
       const siblingSlots = [...(hasChildrenSlot ? ["children"] : []), ...namedSlots];
       const missingSlots = siblingSlots.filter((slot) => {
         const hasMatchedPage = ordinaryAppPaths.some((appPath) =>
-          isPathInSlot(appPath, parentSegments, slot),
+          isPathInSlot(segmentsOf(appPath), parentSegments, slot),
         );
         const hasDefault = allAppPaths.has(getDefaultAppPath(parentSegments, slot));
         return !hasMatchedPage && !hasDefault;
@@ -465,7 +471,7 @@ function isBuiltin(appPath: string): boolean {
  */
 function pruneUnrenderableCatchAllRoutes(
   appPaths: Record<string, string[]>,
-  { allAppPaths, levelsByParent }: ParallelRouteTopology,
+  { allAppPaths, levelsByParent, segmentsOf }: ParallelRouteTopology,
 ) {
   for (const [route, matchedAppPaths] of Object.entries(appPaths)) {
     const catchAllAppPaths = matchedAppPaths.filter(
@@ -474,7 +480,7 @@ function pruneUnrenderableCatchAllRoutes(
 
     if (
       catchAllAppPaths.some((catchAllAppPath) => {
-        const catchAllSegments = splitAppPath(catchAllAppPath).slice(0, -1);
+        const catchAllSegments = segmentsOf(catchAllAppPath).slice(0, -1);
         const interceptionMarkerIndex = catchAllSegments.findIndex((segment) =>
           INTERCEPTION_ROUTE_MARKERS.some((marker) => segment.startsWith(marker)),
         );
@@ -495,7 +501,7 @@ function pruneUnrenderableCatchAllRoutes(
             if (siblingSlot === catchAllSlot) continue;
 
             const hasMatchedPage = matchedAppPaths.some((appPath) =>
-              isPathInSlot(appPath, parentSegments, siblingSlot),
+              isPathInSlot(segmentsOf(appPath), parentSegments, siblingSlot),
             );
             const hasDefault = allAppPaths.has(getDefaultAppPath(parentSegments, siblingSlot));
 
@@ -525,13 +531,20 @@ function pruneUnrenderableCatchAllRoutes(
  */
 function pruneUnrenderableRoutes(
   appPaths: Record<string, string[]>,
-  { allAppPaths, levelsByParent }: ParallelRouteTopology,
+  { allAppPaths, levelsByParent, segmentsOf }: ParallelRouteTopology,
 ) {
   for (const [route, matchedAppPaths] of Object.entries(appPaths)) {
     const matchedPageAppPaths = matchedAppPaths.filter(isUserAppPageRoute);
     if (matchedPageAppPaths.length === 0) continue;
 
-    if (hasIncompleteParallelRoute(matchedPageAppPaths, levelsByParent.values(), allAppPaths)) {
+    if (
+      hasIncompleteParallelRoute(
+        matchedPageAppPaths,
+        levelsByParent.values(),
+        allAppPaths,
+        segmentsOf,
+      )
+    ) {
       const nonPageAppPaths = matchedAppPaths.filter((appPath) => !isUserAppPageRoute(appPath));
       if (nonPageAppPaths.length === 0) {
         delete appPaths[route];
@@ -554,19 +567,31 @@ function createParallelRouteTopology(
     ...[...defaultAppPaths].filter((appPath) => !isBuiltinAppPageEntry(appPath)),
   ]);
 
+  const segmentsByAppPath = new Map<string, readonly string[]>();
+  const segmentsOf = (appPath: string): readonly string[] => {
+    let segments = segmentsByAppPath.get(appPath);
+    if (!segments) {
+      segments = splitAppPath(appPath);
+      segmentsByAppPath.set(appPath, segments);
+    }
+    return segments;
+  };
+
   return {
     allAppPaths,
-    levelsByParent: collectParallelRouteLevels(allAppPaths),
+    levelsByParent: collectParallelRouteLevels(allAppPaths, segmentsOf),
+    segmentsOf,
   };
 }
 
 function collectParallelRouteLevels(
   allAppPaths: Iterable<string>,
+  segmentsOf: (appPath: string) => readonly string[],
 ): Map<string, ParallelRouteLevel> {
   const levelsByParent = new Map<string, ParallelRouteLevel>();
 
   for (const appPath of allAppPaths) {
-    const segments = splitAppPath(appPath);
+    const segments = segmentsOf(appPath);
 
     for (let i = 0; i < segments.length - 1; i++) {
       const segment = segments[i];
@@ -589,7 +614,7 @@ function collectParallelRouteLevels(
 
   for (const appPath of allAppPaths) {
     for (const level of levelsByParent.values()) {
-      if (isPathInSlot(appPath, level.parentSegments, "children")) {
+      if (isPathInSlot(segmentsOf(appPath), level.parentSegments, "children")) {
         level.hasChildrenSlot = true;
       }
     }
@@ -612,8 +637,9 @@ function hasIncompleteParallelRoute(
   matchedAppPaths: string[],
   levels: Iterable<ParallelRouteLevel>,
   allAppPaths: Set<string>,
+  segmentsOf: (appPath: string) => readonly string[],
 ): boolean {
-  const matchedSegments = matchedAppPaths.map((appPath) => splitAppPath(appPath).slice(0, -1));
+  const matchedSegments = matchedAppPaths.map((appPath) => segmentsOf(appPath).slice(0, -1));
 
   for (const { parentSegments, namedSlots, hasChildrenSlot } of levels) {
     const pathsAtLevel = matchedSegments.filter((segments) =>
@@ -635,7 +661,7 @@ function hasIncompleteParallelRoute(
     const slots = [...(hasChildrenSlot ? ["children"] : []), ...namedSlots];
     for (const slot of slots) {
       const hasMatchedPage = matchedAppPaths.some((appPath) =>
-        isPathInSlot(appPath, parentSegments, slot),
+        isPathInSlot(segmentsOf(appPath), parentSegments, slot),
       );
       const hasDefault = allAppPaths.has(getDefaultAppPath(parentSegments, slot));
 
@@ -652,17 +678,21 @@ function splitAppPath(appPath: string): string[] {
   return appPath.split("/").filter(Boolean);
 }
 
-function hasPathPrefix(path: string[], prefix: string[]): boolean {
+function hasPathPrefix(path: readonly string[], prefix: readonly string[]): boolean {
   return prefix.every((segment, index) => path[index] === segment);
 }
 
-function getSlotAtParent(path: string[], parent: string[]): string {
+function getSlotAtParent(path: readonly string[], parent: readonly string[]): string {
   const segment = path[parent.length];
   return segment?.startsWith("@") && segment !== "@children" ? segment : "children";
 }
 
-function isPathInSlot(appPath: string, parent: string[], slot: string): boolean {
-  const segments = splitAppPath(appPath);
+/** Whether an app path, as its segments, renders in `slot` of the layout at `parent`. */
+function isPathInSlot(
+  segments: readonly string[],
+  parent: readonly string[],
+  slot: string,
+): boolean {
   return hasPathPrefix(segments, parent) && getSlotAtParent(segments, parent) === slot;
 }
 

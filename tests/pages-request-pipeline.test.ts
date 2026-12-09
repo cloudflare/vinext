@@ -1886,6 +1886,68 @@ describe("out-of-basePath rejection", () => {
     expect(renderPage).not.toHaveBeenCalled();
   });
 
+  // A basePath: false destination that spells the basePath is under it: like
+  // Next.js, its prefix decides, and it routes with the basePath removed
+  // (resolve-routes.ts:303-308, router-utils/filesystem.ts:705-716, v16.4.6).
+  it.each(["beforeFiles", "afterFiles"] as const)(
+    "serves a %s basePath: false destination that includes the basePath",
+    async (phase) => {
+      const renderPage = makeRenderPage(200);
+      const matchPageRoute = vi.fn((pathname: string) =>
+        pathname === "/inside" ? { route: { isDynamic: false, pattern: "/inside" } } : null,
+      );
+      const configRewrites: PagesPipelineDeps["configRewrites"] = {
+        beforeFiles: [],
+        afterFiles: [],
+        fallback: [],
+      };
+      configRewrites[phase].push({
+        source: "/outside",
+        destination: "/base/inside?x=1",
+        basePath: false,
+      });
+      const result = await runPagesRequest(
+        makeRequest("/outside"),
+        baseDeps({
+          basePath: "/base",
+          hadBasePath: false,
+          configRewrites,
+          matchPageRoute,
+          renderPage,
+        }),
+      );
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(result.response.status).toBe(200);
+      expect(renderPage).toHaveBeenCalledTimes(1);
+      expect(renderPage.mock.calls[0]?.[1]).toBe("/inside?x=1");
+    },
+  );
+
+  it("rejects requests a basePath: false afterFiles rewrite keeps outside basePath", async () => {
+    const renderPage = makeRenderPage(200);
+    const result = await runPagesRequest(
+      makeRequest("/outside"),
+      baseDeps({
+        basePath: "/base",
+        hadBasePath: false,
+        configRewrites: {
+          beforeFiles: [],
+          afterFiles: [{ source: "/outside", destination: "/inside", basePath: false }],
+          fallback: [],
+        },
+        matchPageRoute: vi.fn((pathname: string) =>
+          pathname === "/inside" ? { route: { isDynamic: false, pattern: "/inside" } } : null,
+        ),
+        renderPage,
+      }),
+    );
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response.status).toBe(404);
+    expect(renderPage).not.toHaveBeenCalled();
+  });
+
   // The middleware rewrite destination's basePath decides, not the request's.
   it.each([
     { hadBasePath: false, rewriteHadBasePath: true, expectedStatus: 200 },

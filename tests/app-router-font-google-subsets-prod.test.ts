@@ -3,6 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { beforeAll, afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { closeProdServer } from "./helpers.js";
 
 // Regression tests for issue #1897 — `next/font/google` Next.js parity:
 //
@@ -104,8 +105,8 @@ describe("App Router production server next/font/google subsets + external CSS",
     baseUrl = `http://localhost:${port}`;
   }, 60000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     fs.rmSync(outDir, { recursive: true, force: true });
     fs.rmSync(cacheDir, { recursive: true, force: true });
     fs.rmSync(nodeModulesLink, { recursive: true, force: true });

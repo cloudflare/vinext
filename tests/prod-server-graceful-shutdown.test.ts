@@ -221,6 +221,34 @@ describe("vinext start graceful shutdown (App Router)", () => {
   }, 30_000);
 
   // https://nextjs.org/docs/pages/guides/self-hosting#manual-graceful-shutdowns
+  // Next.js's `nextServer.close()` awaits its internal waitUntil, after()
+  // callbacks included (server/next-server.ts, v16.4.6), so a caller that
+  // closes the server, then removes its build output, races nothing.
+  it("settles a request's after() work before close() resolves", async () => {
+    const { startProdServer } = (await import(PROD_SERVER_MODULE_URL)) as {
+      startProdServer(options: Record<string, unknown>): Promise<{
+        port: number;
+        close(): Promise<void>;
+      }>;
+    };
+    const started = await startProdServer({
+      host: "127.0.0.1",
+      port: 0,
+      outDir: path.join(fixtureDir, "dist"),
+      noCompression: true,
+      silent: true,
+    });
+    const afterDone = Symbol.for("vinext.test.gracefulShutdown.afterDone");
+    expect(await request(started.port, "/api/after-response")).toEqual({
+      status: 200,
+      body: '{"hello":"world"}',
+    });
+    // The response is out; its after() work is still running.
+    expect(Reflect.get(globalThis, afterDone)).toBe(false);
+    await started.close();
+    expect(Reflect.get(globalThis, afterDone)).toBe(true);
+  }, 30_000);
+
   it("leaves the signals to the app when NEXT_MANUAL_SIG_HANDLE is set", async () => {
     const server = await startServer(fixtureDir, { NEXT_MANUAL_SIG_HANDLE: "true" });
     sendSignal(server.child, "SIGTERM");

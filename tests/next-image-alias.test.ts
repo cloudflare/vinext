@@ -13,7 +13,12 @@ import { toSlash } from "pathslash";
 import { createBuilder, type AliasOptions, type Plugin, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+import {
+  closeProdServer,
+  createIsolatedFixture,
+  fetchHtml,
+  startFixtureServer,
+} from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-next-image-alias");
 const WRAPPER_PATH = path.join(FIXTURE_DIR, "app/image-wrapper.tsx");
@@ -210,8 +215,8 @@ describe.each(PRODUCTION_ALIAS_FORMS)(
       baseUrl = `http://127.0.0.1:${address.port}`;
     }, 120_000);
 
-    afterAll(() => {
-      server?.close();
+    afterAll(async () => {
+      await closeProdServer(server);
       if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
     });
 

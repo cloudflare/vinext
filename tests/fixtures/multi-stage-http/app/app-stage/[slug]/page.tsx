@@ -12,6 +12,14 @@ async function getRenderToken(slug: string): Promise<string> {
   return crypto.randomUUID();
 }
 
+// Every slug the tests request is new. Under Cache Components such a slug
+// would otherwise resume the route's fallback shell (Next.js's PRERENDER
+// fallback mode, build/templates/app-page-runtime.ts:1229-1269, v16.4.6),
+// a dynamic response no shared cache stores. "blocking" renders the whole
+// page for the slug and stores it under its path, as ISR did with the
+// `revalidate` export (build/static-paths/param-matching.ts:206-207).
+export const unstable_paramMatching = { slug: "blocking" };
+
 export default async function AppStagePage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   const isDraftMode = (await draftMode()).isEnabled;

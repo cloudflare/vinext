@@ -12,6 +12,7 @@ import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { createRscRequestUrl } from "../packages/vinext/src/server/app-rsc-cache-busting.js";
+import { closeProdServer } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-search-params-gate");
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
@@ -105,12 +106,12 @@ describe("useSearchParams() in production cache-candidate renders", () => {
     Reflect.set(globalThis, DATA_URL_GLOBAL, `${baseUrl}/api/client-data`);
   }, 120_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     Reflect.deleteProperty(globalThis, DATA_URL_GLOBAL);
     Reflect.deleteProperty(globalThis, DATA_REQUESTS_GLOBAL);
     Reflect.deleteProperty(globalThis, EVENTS_GLOBAL);
     Reflect.deleteProperty(globalThis, TEAM_MISSING_GLOBAL);
-    server?.close();
+    await closeProdServer(server);
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 

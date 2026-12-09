@@ -71,7 +71,12 @@ import {
   type ImageOptimizer,
 } from "./image-optimization.js";
 import { normalizePath } from "./normalize-path.js";
-import { closeServerOnTerminationSignals, trackBackgroundWork } from "./prod-server-shutdown.js";
+import {
+  closeServerOnTerminationSignals,
+  createProdServerClose,
+  drainBackgroundWorkOnClose,
+  trackBackgroundWork,
+} from "./prod-server-shutdown.js";
 import { registerPrerenderCloudflareLoader } from "../build/prerender-cloudflare-loader.js";
 import {
   basePathRootRedirect,
@@ -2000,8 +2005,13 @@ export async function startProdServer(options: ProdServerOptions = {}) {
   // Register before announcing readiness, so a supervisor that signals as
   // soon as it sees the server up still gets a graceful shutdown.
   if (purpose !== "prerender") closeServerOnTerminationSignals(started.server);
+  // Stops the server, lets in-flight requests finish, then settles their
+  // waitUntil and after() work, as Next.js's `nextServer.close()` does. The
+  // server's own close(callback) waits the same way.
+  drainBackgroundWorkOnClose(started.server);
+  const close = createProdServerClose(started.server);
   if (!silent) logProdServerStarted(host, started.port, purpose);
-  return started;
+  return { ...started, close };
 }
 
 // ─── App Router Production Server ─────────────────────────────────────────────

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { fetchRsc } from "./helpers.js";
+import { closeProdServer, fetchRsc } from "./helpers.js";
 
 // Issue #4975: a route's next/font @font-face text must not travel in RSC
 // payloads. Next.js ships font CSS in the route's stylesheet files and links
@@ -45,8 +45,8 @@ describe("App Router next/font CSS stays out of RSC payloads (production)", () =
     baseUrl = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
   }, 120000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     fs.rmSync(outDir, { recursive: true, force: true });
     fs.rmSync(nodeModulesLink, { recursive: true, force: true });
   });

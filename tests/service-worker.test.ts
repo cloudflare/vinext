@@ -28,7 +28,7 @@ import {
   appendHeadersRule,
   serviceWorkerHeadersRule,
 } from "../packages/vinext/src/utils/service-worker.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { closeProdServer, createIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-service-worker");
 const PAGES_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/pages-service-worker");
@@ -233,8 +233,8 @@ describe("service worker production build", () => {
     baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
   }, 120_000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 
@@ -525,8 +525,8 @@ describe("service worker Pages Router production build", () => {
     baseUrl = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
   }, 120_000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 

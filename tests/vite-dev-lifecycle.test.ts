@@ -361,7 +361,12 @@ export default { plugins: [
         `import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
 import { createServer } from "vite";
 ${unusedReservation ? "const unused = vinext();" : ""}
-export default { plugins: [
+export default {
+  // node_modules links to the repository's, so Vite's default cache would be
+  // the dependency optimizer cache every other Vite process in the run
+  // writes at the same time; this project's servers keep their own.
+  cacheDir: ${JSON.stringify(path.join(root, ".vite"))},
+  plugins: [
   { name: "nested-before-vinext", enforce: "pre", config: { order: "pre", async handler(config) {
     if (process.env.VINEXT_NESTED_CONFIG_TEST === "1") return;
     if (config.__vinextDevCliLifecycle) throw new Error("Outer config claimed before the nested config hook");

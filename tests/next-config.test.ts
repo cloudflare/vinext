@@ -55,6 +55,43 @@ describe("invalid config files", () => {
 
     await expect(loadNextConfig(tmpDir, PHASE_PRODUCTION_BUILD)).rejects.toThrow();
   });
+
+  // `next build` with no bundler flag sets TURBOPACK=auto before it loads the
+  // config (packages/next/src/lib/bundler.ts), and wrappers such as
+  // withSentryConfig choose Turbopack rules over a webpack() hook from it.
+  it.each([
+    [undefined, undefined, "auto"],
+    ["1", undefined, "1"],
+    [undefined, "1", undefined],
+  ])(
+    "selects the bundler a wrapper sees as next build does (TURBOPACK=%s, IS_WEBPACK_TEST=%s)",
+    async (turbopack, webpackTest, expected) => {
+      const previous = {
+        TURBOPACK: process.env.TURBOPACK,
+        IS_WEBPACK_TEST: process.env.IS_WEBPACK_TEST,
+      };
+      const restore = (name: keyof typeof previous) => {
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+      };
+      if (turbopack === undefined) delete process.env.TURBOPACK;
+      else process.env.TURBOPACK = turbopack;
+      if (webpackTest === undefined) delete process.env.IS_WEBPACK_TEST;
+      else process.env.IS_WEBPACK_TEST = webpackTest;
+      try {
+        fs.writeFileSync(path.join(tmpDir, "package.json"), `{ "type": "module" }`);
+        fs.writeFileSync(
+          path.join(tmpDir, "next.config.mjs"),
+          `export default { env: { SEEN_TURBOPACK: String(process.env.TURBOPACK) } };\n`,
+        );
+        const config = await loadNextConfig(tmpDir, PHASE_PRODUCTION_BUILD);
+        expect(config?.env?.SEEN_TURBOPACK).toBe(String(expected));
+      } finally {
+        restore("TURBOPACK");
+        restore("IS_WEBPACK_TEST");
+      }
+    },
+  );
 });
 
 describe("Next package identity for config wrappers", () => {

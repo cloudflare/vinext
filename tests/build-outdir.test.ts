@@ -82,7 +82,11 @@ async function listen(server: ViteDevServer): Promise<string> {
  * Build the fixture, then start a dev server on it, as `vinext build` then
  * `vinext dev` in the same project would.
  */
-async function buildThenServe(fixtureDir: string, plugins: () => PluginOption[]) {
+async function buildThenServe(
+  fixtureDir: string,
+  plugins: () => PluginOption[],
+  fsAllow?: string[],
+) {
   const config = {
     root: fixtureDir,
     configFile: false as const,
@@ -94,7 +98,7 @@ async function buildThenServe(fixtureDir: string, plugins: () => PluginOption[])
   return createServer({
     ...config,
     plugins: plugins(),
-    server: { port: 0, host: "127.0.0.1" },
+    server: { port: 0, host: "127.0.0.1", ...(fsAllow ? { fs: { allow: fsAllow } } : {}) },
   });
 }
 
@@ -892,10 +896,25 @@ describe("build.outDir", () => {
     const nitroModule = (await import(
       pathToFileURL(path.join(fixtureDir, "node_modules/nitro/dist/vite.mjs")).href
     )) as { nitro(config?: Record<string, unknown>): Plugin[] };
-    const server = await buildThenServe(fixtureDir, () => [
-      vinext({ appDir: fixtureDir }),
-      nitroModule.nitro({ buildDir: path.join(fixtureDir, ".nitro") }),
-    ]);
+    // Nitro's dev worker loads its runtime (dist/runtime/internal/vite/
+    // dev-entry.mjs) through Vite by its real path, in the repo's pnpm store.
+    // In an installed project Vite allows that store itself: it reads
+    // virtualStoreDir from node_modules/.modules.yaml (resolveServerOptions
+    // in vite/src/node/server/index.ts). This fixture's node_modules is a
+    // hand-made symlink farm without that file, so allow the store the same
+    // way, or the runner fails with "Failed to load url ... dev-entry.mjs".
+    const pnpmStore = path.resolve(
+      fs.realpathSync(path.join(fixtureDir, "node_modules/nitro")),
+      "../../..",
+    );
+    const server = await buildThenServe(
+      fixtureDir,
+      () => [
+        vinext({ appDir: fixtureDir }),
+        nitroModule.nitro({ buildDir: path.join(fixtureDir, ".nitro") }),
+      ],
+      [fixtureDir, pnpmStore],
+    );
     try {
       const baseUrl = await listen(server);
       const files = listFiles(path.join(fixtureDir, ".output", "server"));

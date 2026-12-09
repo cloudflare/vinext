@@ -69,6 +69,14 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
   // build. Dev mode skips the cache so asset edits are picked up without
   // restarting the Vite server.
   const cache = new Map<string, string>(); // absPath -> base64
+  // Build-only results by module id. Every server and client environment of a
+  // build transforms the same @vercel/og bundle (megabytes, with a font inlined
+  // into it), and its high-resolution sourcemap is the bulk of the cost; one
+  // result serves them all, its lazy map generated once. A hit needs the same
+  // source, the same module boundary and unchanged inlined files (`vite build
+  // --watch` rebuilds), so the result is the one a fresh transform returns.
+  // Unlike `cache`, it survives buildStart, which runs once per environment.
+  const results = new Map<string, CachedInlineResult>();
   const ownership = new OgAssetOwnership();
   let isBuild = false;
 
@@ -105,19 +113,49 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
     transform: {
       filter: { code: "import.meta.url" },
       async handler(code, id) {
+        // Fast path: only the two call shapes below are rewritten, so a module
+        // that names import.meta.url without either needs no module boundary
+        // (a realpath and package.json walk) and no scan.
+        if (!mayInlineFetchedAsset(code)) return null;
         const useCache = isBuild;
         const boundary = await ownership.resolveModuleBoundary(id);
         if (boundary === null) return null;
         const { assetRoot, moduleDir } = boundary;
+
+        if (useCache) {
+          const hit = results.get(id);
+          if (
+            hit !== undefined &&
+            hit.code === code &&
+            hit.assetRoot === assetRoot &&
+            hit.moduleDir === moduleDir &&
+            (await assetsUnchanged(hit.assets))
+          ) {
+            return omitUnusedBuildSourcemap(this.environment, hit.result);
+          }
+        }
+
         const s = new MagicString(code);
         let didReplace = false;
+        // The files inlined, with their size and mtime, for the result cache;
+        // null once a read failed, which keeps that result out of it.
+        let assets: AssetStamp[] | null = [];
 
         // Read a file from disk and return its base64 encoding, using the build
         // cache when enabled. Returns null on any read error so callers can skip
         // the match (e.g. file not present on disk for the active environment).
         const readAsBase64 = async (absPath: string): Promise<string | null> => {
           const realPath = await ownership.resolveContainedAsset(assetRoot, absPath);
-          if (realPath === null) return null;
+          if (realPath === null) {
+            assets = null;
+            return null;
+          }
+          const stamp = useCache ? await statAsset(realPath) : null;
+          if (useCache && stamp === null) {
+            assets = null;
+            return null;
+          }
+          if (stamp !== null) assets?.push(stamp);
 
           const cached = useCache ? cache.get(realPath) : undefined;
           if (cached !== undefined) return cached;
@@ -127,6 +165,7 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
             if (useCache) cache.set(realPath, b64);
             return b64;
           } catch {
+            assets = null;
             return null;
           }
         };
@@ -195,11 +234,51 @@ export function createOgInlineFetchAssetsPlugin(): Plugin {
           }
         }
 
-        if (!didReplace) return null;
-        return omitUnusedBuildSourcemap(this.environment, magicStringTransformResult(s));
+        const result = didReplace ? magicStringTransformResult(s) : null;
+        if (useCache && assets !== null) {
+          results.set(id, { code, assetRoot, moduleDir, assets, result });
+        }
+        return omitUnusedBuildSourcemap(this.environment, result);
       },
     },
   } satisfies Plugin;
+}
+
+type AssetStamp = { path: string; size: number; mtimeMs: number };
+
+type CachedInlineResult = {
+  code: string;
+  assetRoot: string;
+  moduleDir: string;
+  assets: AssetStamp[];
+  result: ReturnType<typeof magicStringTransformResult> | null;
+};
+
+/**
+ * Whether `code` can hold one of the calls vinext:og-inline-fetch-assets
+ * rewrites: both name `new URL(` and either `fetch(` or `readFileSync(`.
+ */
+export function mayInlineFetchedAsset(code: string): boolean {
+  return code.includes("new URL(") && (code.includes("fetch(") || code.includes("readFileSync("));
+}
+
+async function statAsset(realPath: string): Promise<AssetStamp | null> {
+  try {
+    const stat = await fs.promises.stat(realPath);
+    return { path: realPath, size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+async function assetsUnchanged(assets: readonly AssetStamp[]): Promise<boolean> {
+  for (const asset of assets) {
+    const current = await statAsset(asset.path);
+    if (current === null || current.size !== asset.size || current.mtimeMs !== asset.mtimeMs) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Everything after the identifier in

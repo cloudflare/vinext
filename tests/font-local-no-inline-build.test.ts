@@ -68,11 +68,12 @@ describe("next/font/local files in a build", () => {
 
     const serverJs = readAllJs(outDir);
     expect(serverJs).not.toContain("data:font/woff2");
-    // The query only marks the import; the built URL leaves it out.
-    expect(serverJs).toMatch(/["'][^"'\s]*\/tiny-font[^"'\s/?]*\.woff2["']/);
+    // The query only marks the import; the built URL leaves it out. The
+    // minifier may print the URL as a template literal, so backticks count.
+    expect(serverJs).toMatch(/["'`][^"'`\s]*\/tiny-font[^"'`\s/?]*\.woff2["'`]/);
     // The stylesheet holding the call's `@font-face` rules, imported with
     // `?url`, is a file too, though it is far below the inline limit.
     expect(serverJs).not.toContain("data:text/css");
-    expect(serverJs).toMatch(/["'][^"'\s]*\/__vinext_local_font_[0-9a-z]+[^"'\s/?]*\.css["']/);
+    expect(serverJs).toMatch(/["'`][^"'`\s]*\/__vinext_local_font_[0-9a-z]+[^"'`\s/?]*\.css["'`]/);
   }, 120_000);
 });

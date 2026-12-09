@@ -975,6 +975,31 @@ describe("plugin-rsc inline use-cache references", () => {
     ]);
   });
 
+  it("leaves the empty generateStaticParams error factory alone in the ssr graph", async () => {
+    // The factory is injected for every server consumer, the SSR graph's
+    // included, whose proxy compile validates exports separately.
+    const injected = injectEmptyGenerateStaticParamsErrorFactory(
+      [
+        `"use cache";`,
+        `export async function generateStaticParams() { return [{ slug: "a" }]; }`,
+        `export default async function Page() { return null; }`,
+      ].join("\n"),
+      moduleId,
+    );
+    const plugins = await getPlugins();
+    await configurePluginRsc(plugins);
+    const plugin = plugins.find(
+      (candidate) => candidate.name === "vinext:server-function-directives",
+    )!;
+    // Before the fix this rejected with "unsupported non async function".
+    const result = await unwrapHook(plugin.transform)!.call(
+      { environment: { name: "ssr", mode: "build" } },
+      injected!.code,
+      moduleId,
+    );
+    expect(result?.code ?? "").not.toMatch(/registerServerReference[^;]*__next_create_empty_gsp_error/);
+  });
+
   it.each(["rsc", "ssr", "client"])(
     "allows scalar route segment config exports from file-level cache pages in the %s graph",
     async (environmentName) => {

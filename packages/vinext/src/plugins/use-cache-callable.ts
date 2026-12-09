@@ -367,6 +367,9 @@ function transformBrowserModule(
     code,
     directive: moduleDirective,
     filter: (name, meta) => {
+      // The SSR graph gets the empty generateStaticParams error factory too,
+      // which a "use cache" module never sees in Next.js (see the RSC filter).
+      if (name === EMPTY_GENERATE_STATIC_PARAMS_ERROR_EXPORT) return false;
       if (!shouldTransformModuleExport(name, id, meta)) return false;
       validateModuleExport(transforms, meta);
       return true;

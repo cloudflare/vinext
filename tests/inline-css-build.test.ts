@@ -4,6 +4,7 @@ import path from "node:path";
 import { createBuilder } from "vite";
 import { describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { closeProdServer } from "./helpers.js";
 
 const ROOT_NODE_MODULES = path.resolve(import.meta.dirname, "../node_modules");
 
@@ -171,7 +172,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         /<link rel="stylesheet"[^>]*__vinext_local_font|<link rel="stylesheet"[^>]*\.css/,
       );
     } finally {
-      server?.close();
+      await closeProdServer(server);
       await fsp.rm(fixtureRoot, { recursive: true, force: true }).catch(() => {});
     }
   }, 120_000);

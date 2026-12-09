@@ -24,6 +24,32 @@ export function stripBasePath(pathname: string, basePath: string): string {
 }
 
 /**
+ * Where a local config rewrite destination leaves routing, which works on
+ * basePath-stripped pathnames. A rule without `basePath: false` gets the
+ * basePath added to its destination, so it stays inside it. A
+ * `basePath: false` rule's destination is used as written, and Next.js decides
+ * by its prefix whether it reaches a filesystem route: resolve-routes.ts:303-308
+ * and router-utils/filesystem.ts:705-716 (v16.4.6) match only a pathname under
+ * the basePath, with the basePath removed. So `/docs/final` (basePath `/docs`)
+ * routes as `/final`, and `/final` reaches no route. Middleware rewrites decide
+ * the same way (middleware-runtime.ts).
+ *
+ * `destination` is a local path with an optional query or hash.
+ */
+export function resolveConfigRewriteBasePath(
+  destination: string,
+  rewrite: { basePath?: false },
+  basePath: string,
+): { destination: string; hasBasePath: boolean } {
+  if (!basePath || rewrite.basePath !== false) return { destination, hasBasePath: true };
+  const suffixStart = destination.search(/[?#]/);
+  const pathname = suffixStart === -1 ? destination : destination.slice(0, suffixStart);
+  if (!hasBasePath(pathname, basePath)) return { destination, hasBasePath: false };
+  const suffix = suffixStart === -1 ? "" : destination.slice(suffixStart);
+  return { destination: stripBasePath(pathname, basePath) + suffix, hasBasePath: true };
+}
+
+/**
  * Add the configured basePath to a pathname unless it is already inside that
  * basePath. Query strings and hashes must be handled by callers before calling
  * this pathname-only helper.

@@ -309,14 +309,16 @@ describe("generic HTTP multi-stage transport", () => {
     const first = await fetch(url, { headers: { "x-test-visitor": "visitor-a" } });
     const reader = first.body!.getReader();
     const firstChunk = await reader.read();
-    const firstChunkAt = performance.now();
+    // Date.now(): the response stage's process stamps the release on the
+    // same wall clock (`x-http-stage-stream-release-at`).
+    const firstChunkAt = Date.now();
     const chunks = firstChunk.done ? [] : [firstChunk.value];
     while (true) {
       const chunk = await reader.read();
       if (chunk.done) break;
       chunks.push(chunk.value);
     }
-    const completedAt = performance.now();
+    const completedAt = Date.now();
     const firstBody = new TextDecoder().decode(
       chunks.length === 1 ? chunks[0] : Uint8Array.from(chunks.flatMap((chunk) => [...chunk])),
     );
@@ -327,8 +329,14 @@ describe("generic HTTP multi-stage transport", () => {
     expect(first.headers.get("x-http-request-stage-pid")).not.toBe(
       first.headers.get("x-http-response-stage-pid"),
     );
-    expect(firstChunkAt).toBeLessThan(completedAt);
-    expect(completedAt - firstChunkAt).toBeGreaterThanOrEqual(180);
+    // The response stage holds every byte after the first ones until this
+    // instant. The first bytes arriving before it proves no stage buffered
+    // the body; the body ending at or after it proves the hold was real.
+    const releaseAt = Number(first.headers.get("x-http-stage-stream-release-at"));
+    expect(Number.isFinite(releaseAt) && releaseAt > 0).toBe(true);
+    expect(firstChunk.done).toBe(false);
+    expect(firstChunkAt).toBeLessThan(releaseAt);
+    expect(completedAt).toBeGreaterThanOrEqual(releaseAt);
 
     const second = await fetch(url, { headers: { "x-test-visitor": "visitor-b" } });
     const secondBody = await second.text();

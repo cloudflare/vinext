@@ -40,10 +40,14 @@ describe("Vite build lifecycle cleanup", () => {
   });
 
   it("does not patch the builder across failed build attempts", async () => {
+    // Vite creates the builder from the resolved config before any buildApp
+    // hook runs, so `config` is always there (ViteBuilder.config).
     const builder = {
       build: async () => {
         throw new Error("RSC build failed");
       },
+      config: { configFile: undefined },
+      environments: {},
     } as unknown as ViteBuilder;
     // oxlint-disable-next-line typescript/unbound-method
     const originalBuild = builder.build;

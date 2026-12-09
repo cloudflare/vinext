@@ -35,8 +35,16 @@ type AppStructure = {
  * `default` and `layout` file, by its app path (filesystem segments with
  * route groups and `@slots`, ending in the file name). Private folders
  * (`_name`) are not routable and are skipped.
+ *
+ * `readDir` lets a route scan answer the walk from the folder listings it
+ * already read (`buildAppRouteGraph`'s `ScanFs`) instead of reading every
+ * folder of the app a second time.
  */
-export function collectAppStructure(appDir: string, matcher: ValidFileMatcher): AppStructure {
+export function collectAppStructure(
+  appDir: string,
+  matcher: ValidFileMatcher,
+  readDir: (dir: string) => readonly fs.Dirent[] = readDirSync,
+): AppStructure {
   const structure: AppStructure = {
     appPagePaths: {},
     defaultAppPaths: [],
@@ -45,9 +53,9 @@ export function collectAppStructure(appDir: string, matcher: ValidFileMatcher): 
   };
 
   const walk = (dir: string, segments: string[]): void => {
-    let entries: fs.Dirent[];
+    let entries: readonly fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = readDir(dir);
     } catch {
       return;
     }
@@ -74,6 +82,10 @@ export function collectAppStructure(appDir: string, matcher: ValidFileMatcher): 
   };
   walk(appDir, []);
   return structure;
+}
+
+function readDirSync(dir: string): fs.Dirent[] {
+  return fs.readdirSync(dir, { withFileTypes: true });
 }
 
 /**
@@ -153,8 +165,12 @@ export function combineStrictRouteMatchingErrors(errors: readonly Error[]): Erro
  * them from its matcher set (normalize-catchall-routes.ts), so a request for
  * such a URL falls through to the next matcher or the not-found page.
  */
-export function findPrunedRoutePathnames(appDir: string, matcher: ValidFileMatcher): Set<string> {
-  const { appPagePaths, defaultAppPaths } = collectAppStructure(appDir, matcher);
+export function findPrunedRoutePathnames(
+  appDir: string,
+  matcher: ValidFileMatcher,
+  readDir?: (dir: string) => readonly fs.Dirent[],
+): Set<string> {
+  const { appPagePaths, defaultAppPaths } = collectAppStructure(appDir, matcher, readDir);
   const before = new Set(Object.keys(appPagePaths));
   normalizeCatchAllRoutes(appPagePaths, { strictRouteMatching: true, defaultAppPaths });
   const pruned = new Set<string>();

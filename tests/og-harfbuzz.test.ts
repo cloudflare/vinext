@@ -28,8 +28,12 @@ type TransformHandler = (
   environment?: BuildEnvironment,
 ) => { code: string; map?: unknown } | null;
 
-function createTransform(command: "build" | "serve", root: string): TransformHandler {
-  const plugin = createOgHarfbuzzPlugin();
+function createTransform(
+  command: "build" | "serve",
+  root: string,
+  options?: Parameters<typeof createOgHarfbuzzPlugin>[0],
+): TransformHandler {
+  const plugin = createOgHarfbuzzPlugin(options);
   (plugin.configResolved as (config: { root: string; command: string }) => void)({
     root,
     command,
@@ -195,6 +199,21 @@ describe("@vercel/og HarfBuzz compatibility", () => {
 
     const entryPath = writeOgCopy("index.node.js", result!.code, { "hb.wasm": harfbuzzWasmPath });
     expect(render(entryPath, RENDER).signature).toEqual(PNG_SIGNATURE);
+  });
+
+  it("gives the edge bundle the Node loader when the server is not a Worker", () => {
+    // An Edge-runtime route of a Node server resolves @vercel/og with the Edge
+    // conditions. Nothing loads a `?module` import there, so the build failed
+    // with UNLOADABLE_DEPENDENCY on hb.wasm and the callback modules.
+    const root = path.join(tmpRoot, "node-edge-project");
+    const result = createTransform("build", root, { isWorkerTarget: () => false })(
+      fs.readFileSync(edgeEntry, "utf8"),
+      edgeEntry,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.code).not.toMatch(/import __vi_hb_\w+ from "[^"]*\?module"/);
+    expect(result!.code).toContain('new URL("./hb.wasm", import.meta.url)');
+    expect(fs.existsSync(path.join(root, ".vinext", "og-assets"))).toBe(false);
   });
 
   it("leaves yoga's instantiateWasm hook alone", () => {

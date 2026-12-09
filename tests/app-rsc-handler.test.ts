@@ -407,9 +407,13 @@ describe("createAppRscHandler", () => {
     );
 
     it.each(["afterFiles", "fallback"] as const)(
-      "continues a %s locale:false chain for a server action outside basePath",
+      "routes a server action outside basePath through a %s locale:false chain like a page request",
       async (phase) => {
-        // Actions outside basePath resolve late rewrites before routing.
+        // Next.js routes an action POST as it routes the page: it has no
+        // action-only pass over the late rewrites. A `basePath: false`
+        // destination without the basePath reaches no filesystem route
+        // (resolve-routes.ts:303-308 and router-utils/filesystem.ts:705-716,
+        // v16.4.6), so the chain ends in a 404 rather than at `/final`.
         const configRewrites: HandlerOptions["configRewrites"] = {
           afterFiles: [],
           beforeFiles: [],
@@ -425,7 +429,62 @@ describe("createAppRscHandler", () => {
             { method: "POST", headers: { "next-action": "action-id" } },
             "https://example.test/start",
           ),
+        ).toBe(404);
+      },
+    );
+
+    // A `basePath: false` destination that spells the basePath is under it:
+    // Next.js decides by the destination's prefix, then routes it with the
+    // basePath removed (resolve-routes.ts:303-308, router-utils/filesystem.ts:
+    // 705-716, v16.4.6).
+    it.each([
+      ["beforeFiles", "GET"],
+      ["afterFiles", "GET"],
+      ["fallback", "GET"],
+      ["beforeFiles", "a server action"],
+      ["afterFiles", "a server action"],
+      ["fallback", "a server action"],
+    ] as const)(
+      "serves a %s basePath:false destination that includes the basePath for %s outside basePath",
+      async (phase, kind) => {
+        const configRewrites: HandlerOptions["configRewrites"] = {
+          afterFiles: [],
+          beforeFiles: [],
+          fallback: [],
+        };
+        configRewrites[phase].push(
+          { source: "/en/start", destination: "/missing", locale: false, basePath: false },
+          { source: "/missing", destination: "/docs/final", locale: false, basePath: false },
+        );
+        expect(
+          await renderedPatternFor(
+            configRewrites,
+            kind === "GET"
+              ? undefined
+              : { method: "POST", headers: { "next-action": "action-id" } },
+            "https://example.test/start",
+          ),
         ).toBe("/final");
+      },
+    );
+
+    it.each(["beforeFiles", "afterFiles", "fallback"] as const)(
+      "answers 404 for a %s basePath:false destination outside the basePath",
+      async (phase) => {
+        const configRewrites: HandlerOptions["configRewrites"] = {
+          afterFiles: [],
+          beforeFiles: [],
+          fallback: [],
+        };
+        configRewrites[phase].push({
+          source: "/en/start",
+          destination: "/final",
+          locale: false,
+          basePath: false,
+        });
+        expect(
+          await renderedPatternFor(configRewrites, undefined, "https://example.test/start"),
+        ).toBe(404);
       },
     );
 
@@ -446,13 +505,17 @@ describe("createAppRscHandler", () => {
   it.each([
     ["/docs/", false, "/docs/other/"],
     ["/docs/", true, null],
-    ["/docs", false, null],
+    ["/docs", false, "/docs/"],
   ])(
     "matches the i18n trailingSlash root redirect for raw %s (skipProxyUrlNormalize: %s)",
     async (rawPathname, skipProxyUrlNormalize, location) => {
       // resolve-routes.ts re-adds the root slash (`maybeAddTrailingSlash`)
       // only when the raw request pathname, basePath included, ends with `/`
-      // and proxy URL normalization is on.
+      // and proxy URL normalization is on. So the locale root rule never
+      // matches a raw `/docs`; Next.js's internal basePath root redirect
+      // (`/docs` → `/docs/`, load-custom-routes.ts:822-831, v16.4.6) does,
+      // because resolve-routes.ts:367-400 folds `/docs/en` back to `/docs`
+      // for internal routes.
       const i18nConfig = { locales: ["en", "fr"], defaultLocale: "en" };
       const handler = createHandler({
         configRedirects: applyLocaleToRoutes(
@@ -1418,20 +1481,25 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // A build without Server Actions answers an unrecognized action as
+  // action-handler.ts:694-702 (v16.4.6) does: 400 for an id that cannot be a
+  // server reference ("action-id" has no `#<export>`), 409 for no id at all.
   it.each([
     [
       "header-based",
       { "next-action": "action-id", "content-type": "text/plain" },
       { handleServerActionRequest: undefined },
+      400,
     ],
     [
       "progressive",
       { "content-type": "multipart/form-data; boundary=vinext" },
       { handleProgressiveActionRequest: undefined },
+      409,
     ],
   ])(
     "looks up and prepares the page of a %s Server Action in a build without Server Actions",
-    async (_kind, headers, noActions) => {
+    async (_kind, headers, noActions, status) => {
       const ensureRouteLoaded = vi.fn();
       const handler = createHandler({ ensureRouteLoaded, ...noActions });
       const spans = await captureRouteModuleSpans(async () => {
@@ -1440,7 +1508,7 @@ describe("createAppRscHandler", () => {
           null,
           false,
         );
-        expect(response.status).toBe(404);
+        expect(response.status).toBe(status);
         await response.text();
       });
 

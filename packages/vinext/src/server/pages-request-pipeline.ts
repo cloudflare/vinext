@@ -52,7 +52,7 @@ import {
   stripI18nLocaleForApiRoute,
 } from "./pages-i18n.js";
 import { mergeRewriteQuery } from "../utils/query.js";
-import { restoreBasePath } from "../utils/base-path.js";
+import { resolveConfigRewriteBasePath, restoreBasePath } from "../utils/base-path.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
 import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
 import { publicFileRouteKey } from "../utils/public-file-path.js";
@@ -958,10 +958,11 @@ export async function runPagesRequest(
     const rewritten = matchConfigRewrite(rewrite);
     if (rewritten) {
       if (isExternalUrl(rewritten)) return proxyConfigRewrite(rewritten);
-      resolvedUrl = mergeRewriteQuery(resolvedUrl, rewritten);
+      const destination = resolveConfigRewriteBasePath(rewritten, rewrite, basePath);
+      resolvedUrl = mergeRewriteQuery(resolvedUrl, destination.destination);
       resolvedPathname = pathnameForResolvedUrl(resolvedUrl);
       resolvedPathnameIsRequestPathname = false;
-      resolvedPathnameHasBasePath = !basePath || rewrite.basePath !== false;
+      resolvedPathnameHasBasePath = destination.hasBasePath;
       configRewriteFired = true;
     }
   }
@@ -1122,10 +1123,11 @@ export async function runPagesRequest(
       if (isExternalUrl(rewritten)) {
         return { result: await proxyConfigRewrite(rewritten) };
       }
-      resolvedUrl = mergeRewriteQuery(resolvedUrl, rewritten);
+      const destination = resolveConfigRewriteBasePath(rewritten, rewrite, basePath);
+      resolvedUrl = mergeRewriteQuery(resolvedUrl, destination.destination);
       resolvedPathname = pathnameForResolvedUrl(resolvedUrl);
       resolvedPathnameIsRequestPathname = false;
-      resolvedPathnameHasBasePath = !basePath || rewrite.basePath !== false;
+      resolvedPathnameHasBasePath = destination.hasBasePath;
       configRewriteFired = true;
       const filesystemResult = await serveFilesystemRoute(resolvedPathname, cursor.phase);
       if (filesystemResult) return { result: filesystemResult };
@@ -1256,10 +1258,11 @@ export async function runPagesRequest(
         const fallbackRewrite = matchConfigRewrite(rewrite);
         if (!fallbackRewrite) continue;
         if (isExternalUrl(fallbackRewrite)) return proxyConfigRewrite(fallbackRewrite);
-        resolvedUrl = mergeRewriteQuery(resolvedUrl, fallbackRewrite);
+        const destination = resolveConfigRewriteBasePath(fallbackRewrite, rewrite, basePath);
+        resolvedUrl = mergeRewriteQuery(resolvedUrl, destination.destination);
         resolvedPathname = pathnameForResolvedUrl(resolvedUrl);
         resolvedPathnameIsRequestPathname = false;
-        resolvedPathnameHasBasePath = !basePath || rewrite.basePath !== false;
+        resolvedPathnameHasBasePath = destination.hasBasePath;
         configRewriteFired = true;
         const fallbackFilesystemResult = await serveFilesystemRoute(resolvedPathname, "fallback");
         if (fallbackFilesystemResult) return fallbackFilesystemResult;

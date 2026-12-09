@@ -12511,7 +12511,7 @@ export const loadServerActionClient = ${
     createJsonImportAttributesPlugin({
       isBytesImportEnabled: () => nextConfig?.turbopackImportTypeBytes === true,
     }),
-    createOgHarfbuzzPlugin(),
+    createOgHarfbuzzPlugin({ isWorkerTarget: () => hasCloudflarePlugin }),
     {
       // @vercel/og WASM patch — universal (workerd + Node.js)
       //
@@ -12533,6 +12533,15 @@ export const loadServerActionClient = ${
         filter: { id: /@vercel\/og.*index\.edge\.js/ },
         handler(code: string, id: string) {
           let result = code;
+          // The compiled module a `?module` import yields, as a promise. Only
+          // workerd loads `?module` (the Cloudflare plugin resolves it); an
+          // Edge-runtime route of a Node server also gets this edge bundle,
+          // and there nothing could resolve the import at build time, so the
+          // loaders go straight to their disk-read fallback.
+          const moduleImport = (file: string) =>
+            hasCloudflarePlugin
+              ? `import("./${file}?module").then(function(m) { return m.default; })`
+              : `Promise.reject(new Error("No ?module import outside workerd"))`;
 
           // ── Yoga WASM: dynamic import + disk-read fallback ──────────────────────────
           // yoga-layout's emscripten bundle sets H to a data URL containing the yoga WASM,
@@ -12590,7 +12599,7 @@ export const loadServerActionClient = ${
             // Prepend dynamic import (no static import — Node.js safe). On Node.js the
             // ?module import fails and resolves to null, triggering the disk-read fallback.
             const yogaPreamble = [
-              `var __vi_yoga_mod = import("./yoga.wasm?module").then(function(m) { return m.default; }).catch(function() { return null; });`,
+              `var __vi_yoga_mod = ${moduleImport("yoga.wasm")}.catch(function() { return null; });`,
             ].join("\n");
             result = yogaPreamble + "\n" + result;
           }
@@ -12612,7 +12621,7 @@ export const loadServerActionClient = ${
             // base), so new URL(..., "worker") throws TypeError at module load time.
             // The catch block only runs on Node.js where import.meta.url is a file:// URL.
             const resvgLoader = [
-              `var resvg_wasm = import("./resvg.wasm?module").then(function(m) { return m.default; }).catch(function() {`,
+              `var resvg_wasm = ${moduleImport("resvg.wasm")}.catch(function() {`,
               `  return Promise.all([import("node:fs"), import("node:url")]).then(function(mods) {`,
               `    var p = mods[1].fileURLToPath(new URL("./resvg.wasm", import.meta.url));`,
               `    return mods[0].promises.readFile(p).then(function(buf) { return WebAssembly.compile(buf); });`,

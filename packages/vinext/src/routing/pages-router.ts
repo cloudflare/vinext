@@ -224,21 +224,29 @@ export async function hasPagesRouterFiles(
   return false;
 }
 
-async function getCachedRoutes(cacheKey: string, scan: () => Promise<Route[]>): Promise<Route[]> {
+async function getCachedRoutes(
+  cacheKey: string,
+  scan: () => Promise<Route[]>,
+  followsInvalidatedScan = false,
+): Promise<Route[]> {
   const cached = routeCache.get(cacheKey);
   if (cached) return cached;
 
-  const promise = (async () => {
-    while (true) {
-      const scanGeneration = routeCacheGeneration;
-      const routes = await scan();
-      // A watcher may invalidate while the async filesystem scan is still in
-      // flight. Every caller shares this guarded promise, so retry instead of
-      // returning or resurrecting an obsolete result for concurrent callers.
-      // Watcher invalidations arrive in finite bursts, so intentionally wait for
-      // a quiescent scan rather than bounding retries and publishing stale routes.
-      if (scanGeneration === routeCacheGeneration) return routes;
-    }
+  const promise: Promise<Route[]> = (async () => {
+    const scanGeneration = routeCacheGeneration;
+    const routes = await scan();
+    if (followsInvalidatedScan || scanGeneration === routeCacheGeneration) return routes;
+    // A watcher or a new config lifecycle invalidated while the scan was in
+    // flight, so every caller sharing this promise reads the generation that
+    // is now current, once. The invalidation already dropped this promise from
+    // the cache, so callers after it never receive the obsolete result. A
+    // caller never chases a moving target, which would rescan without end
+    // while invalidations keep arriving (each new Vite server or builder in
+    // the same process invalidates in its config hook).
+    // The generation is shared by every pages directory, so an invalidation of
+    // another one leaves this promise cached; drop it rather than await itself.
+    if (routeCache.get(cacheKey) === promise) routeCache.delete(cacheKey);
+    return getCachedRoutes(cacheKey, scan, true);
   })();
   routeCache.set(cacheKey, promise);
 

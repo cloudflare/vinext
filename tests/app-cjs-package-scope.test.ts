@@ -19,7 +19,12 @@ import { createBuilder, type Plugin, type UserConfig, type ViteDevServer } from 
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
 import vinext, { type VinextOptions } from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, fetchHtml, startFixtureServer } from "./helpers.js";
+import {
+  closeProdServer,
+  createIsolatedFixture,
+  fetchHtml,
+  startFixtureServer,
+} from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-cjs-package-scope");
 const PAGES_FIXTURE_SOURCE_DIR = path.resolve(
@@ -197,8 +202,8 @@ describe('A root package.json with "type": "commonjs"', () => {
       fixtureDir = await buildIsolatedFixture(FIXTURE_SOURCE_DIR, "vinext-cjs-scope-");
     }, 120_000);
 
-    afterAll(() => {
-      server?.close();
+    afterAll(async () => {
+      await closeProdServer(server);
       if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
     });
 
@@ -268,8 +273,8 @@ describe('A root package.json with "type": "commonjs"', () => {
         fixtureDir = await buildIsolatedFixture(sourceDir, "vinext-cjs-scope-variant-");
       }, 120_000);
 
-      afterAll(() => {
-        server?.close();
+      afterAll(async () => {
+        await closeProdServer(server);
         if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
       });
 
@@ -560,8 +565,8 @@ describe('A root package.json with "type": "commonjs"', () => {
       fixtureDir = await buildIsolatedFixture(PAGES_FIXTURE_SOURCE_DIR, "vinext-pages-cjs-scope-");
     }, 120_000);
 
-    afterAll(() => {
-      server?.close();
+    afterAll(async () => {
+      await closeProdServer(server);
       if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
     });
 

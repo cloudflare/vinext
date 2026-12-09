@@ -165,7 +165,9 @@ export default defineConfig({
     coverage: {
       provider: "istanbul",
       include: ["packages/vinext/src/**/*.{ts,tsx}"],
-      exclude: ["**/*.d.ts", "**/*.test.ts", "**/*.spec.ts"],
+      // `__lint_rule_fixtures__-*` are lint fixtures linked into src/ while
+      // oxlint-prefer-shared-utils.test.ts runs.
+      exclude: ["**/*.d.ts", "**/*.test.ts", "**/*.spec.ts", "**/__lint_rule_fixtures__*/**"],
       reporter: ["text", "html", "json-summary", "lcov"],
       reportsDirectory: "coverage",
       clean: true,
@@ -193,6 +195,10 @@ export default defineConfig({
           exclude: [
             "tests/**/node_modules/**",
             "tests/e2e/**",
+            // oxlint-prefer-shared-utils.test.ts links lint fixtures named
+            // `*.test.ts` into tests/ while it runs; they are lint input, not
+            // test files.
+            "tests/__lint_rule_fixtures__*/**",
             // Integration tests spin up Vite dev servers against shared fixture
             // dirs and use per-worker optimizer caches in their own project.
             // When adding a test that calls startFixtureServer() or createServer(),

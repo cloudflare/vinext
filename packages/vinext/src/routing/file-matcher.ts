@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, type Dirent } from "node:fs";
 import { glob } from "node:fs/promises";
 import path, { toSlash } from "pathslash";
 import { escapeRegExp } from "../utils/regex.js";
@@ -192,7 +192,7 @@ export function normalizeViteResolveExtensions(extensions: readonly string[]): s
  * (`pages_structure.rs` / `app_structure.rs`). vinext skips them where both
  * bundlers do, so an explicit `pageExtensions: ["d.ts"]` still routes them.
  */
-function skipsDeclarationFiles(extensions: readonly string[]): boolean {
+export function skipsDeclarationFiles(extensions: readonly string[]): boolean {
   return extensions.includes("ts");
 }
 
@@ -264,6 +264,85 @@ export async function scanStemsWithExtensions<Stem extends string>(
     stemFiles.push(slashed);
   }
   return files as Map<Stem, string[]>;
+}
+
+/**
+ * `scanStemsWithExtensions` answered from the scan's folder listings instead
+ * of a glob walk, so the walk that finds the files is the same one every
+ * other lookup of the scan reads: each folder once.
+ *
+ * Same files, in the same order, as node's glob yields for the pattern
+ * `scanStemsWithExtensions` builds (the stems and extensions under any
+ * folder, dot folders included through `includeDotDirectoryMatches`; node
+ * lib/internal/fs/glob.js `Glob#glob` and `#iterateSubpatterns`):
+ * - A folder's matches come in pattern order (each stem, then each extension
+ *   in configured order), whatever kind of entry holds the name; the first
+ *   spelling of a duplicated extension wins (glob's result set).
+ * - Folders are visited depth first from a stack: a folder's subfolders are
+ *   pushed in listing order and popped last first. Outside dot folders, dot
+ *   subfolders are pushed after the others, because only the `.*` branch of
+ *   the pattern reaches them; under a dot folder that branch reaches every
+ *   subfolder alike.
+ * - Symlinked folders are not entered (glob's `followSymlinks` is off), and
+ *   `exclude` drops any entry by name, files included.
+ * - A folder that can't be read lists nothing, as glob's readdir does.
+ */
+export function listStemsWithExtensions<Stem extends string>(
+  readDir: (dir: string) => readonly Dirent[],
+  stems: readonly Stem[],
+  cwd: string,
+  extensions: readonly string[],
+  exclude?: (name: string) => boolean,
+  options: { keepDeclarationFiles?: readonly Stem[] } = {},
+): Map<Stem, string[]> {
+  const files = new Map<Stem, string[]>(stems.map((stem) => [stem, []]));
+  const skipDeclarations = skipsDeclarationFiles(extensions);
+  const candidates = new Map<string, Stem>();
+  for (const stem of stems) {
+    const keepDeclarations =
+      !skipDeclarations || options.keepDeclarationFiles?.some((kept) => kept === stem);
+    for (const extension of extensions) {
+      const name = `${stem}.${extension}`;
+      if (!keepDeclarations && name.endsWith(".d.ts")) continue;
+      if (!candidates.has(name)) candidates.set(name, stem);
+    }
+  }
+
+  const readOrNothing = (dir: string): readonly Dirent[] => {
+    try {
+      return readDir(dir);
+    } catch {
+      return [];
+    }
+  };
+
+  const visit = (dir: string, relativeDir: string, insideDotFolder: boolean): void => {
+    const entries = readOrNothing(dir);
+    if (entries.length === 0) return;
+    const names = new Set(entries.map((entry) => entry.name));
+    for (const [name, stem] of candidates) {
+      if (!names.has(name) || exclude?.(name)) continue;
+      files.get(stem)!.push(relativeDir ? `${relativeDir}/${name}` : name);
+    }
+    const subfolders = entries.filter((entry) => entry.isDirectory() && !exclude?.(entry.name));
+    const pushed = insideDotFolder
+      ? subfolders
+      : [
+          ...subfolders.filter((entry) => !entry.name.startsWith(".")),
+          ...subfolders.filter((entry) => entry.name.startsWith(".")),
+        ];
+    for (let index = pushed.length - 1; index >= 0; index--) {
+      const name = pushed[index]!.name;
+      visit(
+        path.join(dir, name),
+        relativeDir ? `${relativeDir}/${name}` : name,
+        insideDotFolder || name.startsWith("."),
+      );
+    }
+  };
+
+  visit(cwd, "", false);
+  return files;
 }
 
 // optimizeDeps.entries globs for the route source files under `dir`.

@@ -20,7 +20,7 @@ import { createBuilder } from "vite";
 import type { ViteDevServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { closeProdServer, createIsolatedFixture, startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/image-src-query");
 
@@ -104,8 +104,8 @@ describe("next/image source with a query string, images.localPatterns unset (pro
     baseUrl = `http://127.0.0.1:${address.port}`;
   }, 120_000);
 
-  afterAll(() => {
-    server?.close();
+  afterAll(async () => {
+    await closeProdServer(server);
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
 

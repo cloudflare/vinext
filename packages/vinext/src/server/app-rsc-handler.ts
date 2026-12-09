@@ -84,6 +84,7 @@ import { isDomainLocaleUrl } from "../utils/domain-locale.js";
 import {
   hasBasePath,
   removeTrailingSlash,
+  resolveConfigRewriteBasePath,
   restoreBasePath,
   stripBasePath,
 } from "../utils/base-path.js";
@@ -1487,10 +1488,18 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
   const basePathState = { basePath: options.basePath, hadBasePath };
   let cleanPathnameIsRequestPathname = true;
-  const matchCleanPathname = (excludedRoutes?: ReadonlySet<TRoute>) =>
-    cleanPathnameIsRequestPathname && options.matchRequestRoute
-      ? options.matchRequestRoute(requestPathname, excludedRoutes)
-      : options.matchRoute(cleanPathname, excludedRoutes);
+  const matchCleanPathname = (excludedRoutes?: ReadonlySet<TRoute>) => {
+    const match =
+      cleanPathnameIsRequestPathname && options.matchRequestRoute
+        ? options.matchRequestRoute(requestPathname, excludedRoutes)
+        : options.matchRoute(cleanPathname, excludedRoutes);
+    // Routing that resumes after a miss ends only because each resume
+    // excludes one more route. A matcher that ignores the exclusion would
+    // hand the rejected route back and resume forever, so an excluded route
+    // is never a match, as Next.js never invokes an output twice
+    // (resolve-routes.ts `invokedOutputs`, v16.4.6).
+    return match && excludedRoutes?.has(match.route) ? null : match;
+  };
 
   if (
     interceptionIdHeader !== null &&
@@ -2291,14 +2300,21 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     );
     if (beforeFilesRewrite instanceof Response) return beforeFilesRewrite;
     if (beforeFilesRewrite) {
-      configRewriteDestinationPathname = pathnameForResolvedUrl(beforeFilesRewrite);
+      const beforeFilesDestination = resolveConfigRewriteBasePath(
+        beforeFilesRewrite,
+        rewrite,
+        options.basePath,
+      );
+      configRewriteDestinationPathname = pathnameForResolvedUrl(
+        beforeFilesDestination.destination,
+      );
       resolvedUrl = mergeRewriteQuery(
         resolvedUrl,
-        stripInferredLocale(cleanPathname, rewrite, beforeFilesRewrite),
+        stripInferredLocale(cleanPathname, rewrite, beforeFilesDestination.destination),
       );
       cleanPathname = pathnameForResolvedUrl(resolvedUrl);
       cleanPathnameIsRequestPathname = false;
-      resolvedPathnameHasBasePath = !options.basePath || rewrite.basePath !== false;
+      resolvedPathnameHasBasePath = beforeFilesDestination.hasBasePath;
       filesystemRouteEligible = resolvedPathnameHasBasePath;
     }
   }
@@ -3614,15 +3630,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         return afterFilesRewrite;
       }
       if (!afterFilesRewrite) continue;
-      configRewriteDestinationPathname = pathnameForResolvedUrl(afterFilesRewrite);
+      const afterFilesDestination = resolveConfigRewriteBasePath(
+        afterFilesRewrite,
+        rewrite,
+        options.basePath,
+      );
+      configRewriteDestinationPathname = pathnameForResolvedUrl(afterFilesDestination.destination);
       resolvedUrl = mergeRewriteQuery(
         resolvedUrl,
-        stripInferredLocale(cleanPathname, rewrite, afterFilesRewrite),
+        stripInferredLocale(cleanPathname, rewrite, afterFilesDestination.destination),
       );
       cleanPathname = pathnameForResolvedUrl(resolvedUrl);
       cleanPathnameIsRequestPathname = false;
       invalidateInterceptionCacheProof();
-      resolvedPathnameHasBasePath = !options.basePath || rewrite.basePath !== false;
+      resolvedPathnameHasBasePath = afterFilesDestination.hasBasePath;
       filesystemRouteEligible = resolvedPathnameHasBasePath;
       const claimedRscCacheBustingRedirect = await validateClaimedOutsideBasePathRsc();
       if (claimedRscCacheBustingRedirect) return claimedRscCacheBustingRedirect;
@@ -3757,15 +3778,20 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         }
         if (!fallbackRewrite) continue;
         nextFallbackRewriteIndex = rewriteIndex + 1;
-        configRewriteDestinationPathname = pathnameForResolvedUrl(fallbackRewrite);
+        const fallbackDestination = resolveConfigRewriteBasePath(
+          fallbackRewrite,
+          rewrite,
+          options.basePath,
+        );
+        configRewriteDestinationPathname = pathnameForResolvedUrl(fallbackDestination.destination);
         resolvedUrl = mergeRewriteQuery(
           resolvedUrl,
-          stripInferredLocale(cleanPathname, rewrite, fallbackRewrite),
+          stripInferredLocale(cleanPathname, rewrite, fallbackDestination.destination),
         );
         cleanPathname = pathnameForResolvedUrl(resolvedUrl);
         cleanPathnameIsRequestPathname = false;
         invalidateInterceptionCacheProof();
-        resolvedPathnameHasBasePath = !options.basePath || rewrite.basePath !== false;
+        resolvedPathnameHasBasePath = fallbackDestination.hasBasePath;
         filesystemRouteEligible = resolvedPathnameHasBasePath;
         const claimedRscCacheBustingRedirect = await validateClaimedOutsideBasePathRsc();
         if (claimedRscCacheBustingRedirect) return claimedRscCacheBustingRedirect;
