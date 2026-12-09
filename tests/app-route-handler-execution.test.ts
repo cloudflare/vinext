@@ -12,6 +12,7 @@ import {
   setHeadersContext,
 } from "../packages/vinext/src/shims/headers.js";
 import { CloudflareCdnCacheAdapter } from "../packages/cloudflare/src/cache/cdn-adapter.runtime.js";
+import { hasPostConfigLinkHeaders } from "../packages/vinext/src/server/app-response-header-provenance.js";
 import { isKnownDynamicAppRoute } from "../packages/vinext/src/server/app-route-handler-runtime.js";
 import {
   isKnownSharedUncacheableAppRoute,
@@ -1942,6 +1943,8 @@ describe("app route handler shared cacheability record", () => {
     status?: number;
     special?: "notFound" | "permanentRedirect" | "throws";
     middlewareContext?: { headers: Headers | null; status: number | null };
+    link?: string;
+    runtime?: "edge";
   }): Promise<Response> {
     const dynamicUsage = createDynamicUsageState();
     const pathname = options.pathname ?? options.routePattern;
@@ -1963,7 +1966,7 @@ describe("app route handler shared cacheability record", () => {
       getDraftModeCookieHeader() {
         return null;
       },
-      handler: { dynamic: options.dynamic ?? "auto" },
+      handler: { dynamic: options.dynamic ?? "auto", runtime: options.runtime },
       handlerFn() {
         // What `cookies()` or `headers()` report when a handler reads them.
         if (options.readsRequest) dynamicUsage.markDynamicUsage();
@@ -1972,8 +1975,11 @@ describe("app route handler shared cacheability record", () => {
         }
         if (options.special === "notFound") throw { digest: "NEXT_NOT_FOUND" };
         if (options.special === "throws") throw new Error("handler failed");
+        const headers = new Headers();
+        if (options.cacheControl) headers.set("Cache-Control", options.cacheControl);
+        if (options.link) headers.set("Link", options.link);
         return new Response("body", {
-          headers: options.cacheControl ? { "Cache-Control": options.cacheControl } : {},
+          headers,
           status: options.status ?? 200,
         });
       },
@@ -2203,6 +2209,30 @@ describe("app route handler shared cacheability record", () => {
     });
     expect(response.status).toBe(500);
     expect(response.headers.get("cache-control")).toBe("public, max-age=5");
+  });
+
+  it("keeps an Edge handler's Link provenance when the record bypassed the shared stage", async () => {
+    // Middleware's Link makes finalization rebuild the response, so only the
+    // rebuilt headers carry the mark that has outer config precede the
+    // handler's Link instead of replacing it.
+    const response = await execute({
+      link: "</handler.css>; rel=preload; as=style",
+      middlewareContext: {
+        headers: new Headers({ Link: "</middleware.css>; rel=preload; as=style" }),
+        status: null,
+      },
+      readsRequest: false,
+      routePattern: "/api/shared-record/bypassed-edge-link",
+      runtime: "edge",
+      sharedStageBypassedByRecord: true,
+    });
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(response.headers.get("link")).toBe(
+      "</middleware.css>; rel=preload; as=style, </handler.css>; rel=preload; as=style",
+    );
+    expect(hasPostConfigLinkHeaders(response.headers)).toBe(true);
   });
 
   it("keeps a handler's own policy when the record bypassed the shared stage", async () => {

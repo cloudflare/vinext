@@ -660,14 +660,17 @@ async function executeAppRouteHandlerImpl(
       (options.sharedCacheability?.bypassedByRecord === true &&
         !hasCdnResponsePolicy(finalized.headers))
     ) {
-      const headers = new Headers(finalized.headers);
+      // Middleware and draft-mode finalization may have rebuilt the response,
+      // and only the finalized headers carry an Edge handler's Link mark.
+      const finalizedHeaders = finalized.headers;
+      const headers = new Headers(finalizedHeaders);
       applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
       finalized = new Response(finalized.body, {
         headers,
         status: finalized.status,
         statusText: finalized.statusText,
       });
-      copyLinkHeaderProvenance(response.headers, finalized.headers);
+      copyLinkHeaderProvenance(finalizedHeaders, finalized.headers);
     }
 
     if (!cleanupDeferredToBody) {
