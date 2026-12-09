@@ -1826,10 +1826,29 @@ const PAGES_RESPONSE_STAGE_ENTRY = resolveRuntimeEntryModule("pages-response-sta
 const NITRO_PUBLIC_FILES_ENTRY = resolveRuntimeEntryModule("nitro-public-files");
 const NITRO_PUBLIC_FILES_PLUGIN = resolveRuntimeEntryModule("nitro-public-files-plugin");
 const SRVX_MIDDLEWARE_ORIGIN_ENTRY = resolveRuntimeEntryModule("srvx-middleware-origin");
+const PAGES_ROUTER_WORKER_ENTRY = resolveRuntimeEntryModule("pages-router-entry");
 const WORKER_ROUTER_ENTRIES = new Set([
   resolveRuntimeEntryModule("app-router-entry"),
-  resolveRuntimeEntryModule("pages-router-entry"),
+  PAGES_ROUTER_WORKER_ENTRY,
 ]);
+
+/**
+ * Whether a build output bundles vinext's Worker: the entry facade that
+ * `vinext/server/fetch-handler` re-exports, or the Pages Router entry a custom
+ * Worker imports itself. An auxiliary Worker's own entry bundles neither.
+ */
+function bundlesVinextPagesWorker(
+  bundle: Record<string, { type: string; moduleIds?: readonly string[] }>,
+): boolean {
+  return Object.values(bundle).some(
+    (output) =>
+      output.type === "chunk" &&
+      (output.moduleIds ?? []).some((id) => {
+        const cleanId = toSlash(stripViteModuleQuery(id));
+        return cleanId === RESOLVED_WORKER_ENTRY || cleanId === PAGES_ROUTER_WORKER_ENTRY;
+      }),
+  );
+}
 /** Virtual module that registers config-driven cache adapters (see VinextOptions.cache). */
 const RESOLVED_CACHE_ADAPTERS = VIRTUAL_PREFIX + VIRTUAL_CACHE_ADAPTERS;
 /** CDN-only registrar kept out of the data-cache response graph. */
@@ -6795,37 +6814,71 @@ export const loadServerActionClient = ${
         if (config.build?.manifest !== undefined) return null;
         return { build: { manifest: true } };
       },
-
-      // `--warm-cache` only reads this manifest after it has uploaded the probe
-      // version, so say at build time when it is missing. Only a warning: the
-      // build cannot tell whether the app will be deployed with `--warm-cache`.
-      writeBundle: {
-        sequential: true,
-        order: "post",
-        handler(outputOptions) {
-          if (!hasCloudflarePlugin || !this.environment) return;
-          if (!requiresRouteCacheabilityProbeManifest(options.cache)) return;
-          const isWorkerBuildEnvironment = hasAppDir
-            ? this.environment.name === "rsc"
-            : isServerEnvironment(this.environment);
-          if (!isWorkerBuildEnvironment || !outputOptions.dir) return;
-          const viteManifestPath = path.join(
-            path.resolve(root, outputOptions.dir),
-            ".vite",
-            "manifest.json",
-          );
-          if (fs.existsSync(viteManifestPath)) return;
-          const environmentName = this.environment.name;
-          console.warn(
-            `[vinext] The ${environmentName} Worker build did not emit its Vite manifest at ` +
-              `${path.relative(root, viteManifestPath)}. \`vinext-cloudflare deploy --warm-cache\` ` +
-              `needs it, and fails without it after uploading the probe version. It is emitted by ` +
-              `\`environments.${environmentName}.build.manifest\`: leave that setting on and make ` +
-              `sure no plugin removes the file.`,
-          );
-        },
-      },
     },
+    // `--warm-cache` only reads the Worker's Vite manifest after it has
+    // uploaded the probe version, so say at build time when it is missing.
+    // Only a warning: the build cannot tell whether the app will be deployed
+    // with `--warm-cache`. The check runs once every environment is built and
+    // written, as the last `buildApp` hook: Vite writes the manifest with the
+    // last of several outputs, and later plugins' write hooks may remove it.
+    (() => {
+      // The Worker environments `--warm-cache` deploys: `rsc` for the App
+      // Router; for the Pages Router, the server environment that bundles
+      // vinext's Worker. That leaves out auxiliary Workers, which are server
+      // environments too and get vinext's stage entries.
+      const deployedWorkerEnvironments = new Set<string>();
+      const plugin: Plugin = {
+        name: "vinext:cloudflare-worker-manifest-check",
+        apply: "build",
+        enforce: "post",
+        writeBundle(_outputOptions, bundle) {
+          const environment = this.environment;
+          if (!hasCloudflarePlugin || !environment) return;
+          const isDeployedWorker = hasAppDir
+            ? environment.name === "rsc"
+            : isServerEnvironment(environment) && bundlesVinextPagesWorker(bundle);
+          if (isDeployedWorker) deployedWorkerEnvironments.add(environment.name);
+        },
+        configResolved: {
+          order: "post",
+          handler(config) {
+            const plugins = config.plugins as Plugin[];
+            const index = plugins.indexOf(plugin);
+            if (index !== -1 && index !== plugins.length - 1) {
+              plugins.push(...plugins.splice(index, 1));
+            }
+          },
+        },
+        buildApp: {
+          order: "post",
+          async handler(builder) {
+            const environmentNames = [...deployedWorkerEnvironments];
+            deployedWorkerEnvironments.clear();
+            if (!hasCloudflarePlugin) return;
+            if (!requiresRouteCacheabilityProbeManifest(options.cache)) return;
+            const buildRoot = builder.config.root;
+            for (const environmentName of environmentNames) {
+              const environment = builder.environments[environmentName];
+              if (!environment?.isBuilt || environment.config.build.write === false) continue;
+              const viteManifestPath = path.join(
+                path.resolve(buildRoot, environment.config.build.outDir),
+                ".vite",
+                "manifest.json",
+              );
+              if (fs.existsSync(viteManifestPath)) continue;
+              console.warn(
+                `[vinext] The ${environmentName} Worker build did not emit its Vite manifest at ` +
+                  `${path.relative(buildRoot, viteManifestPath)}. \`vinext-cloudflare deploy --warm-cache\` ` +
+                  `needs it, and fails without it after uploading the probe version. Set ` +
+                  `\`environments.${environmentName}.build.manifest\` to \`true\` (a custom manifest ` +
+                  `path is not read) and make sure no plugin removes the file.`,
+              );
+            }
+          },
+        },
+      };
+      return plugin;
+    })(),
     {
       name: "vinext:server-conditions",
       enforce: "post",

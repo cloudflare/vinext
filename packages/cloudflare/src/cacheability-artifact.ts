@@ -225,7 +225,7 @@ function resolveBuildOutputArtifact(root: string): GeneratedWorkerArtifact {
  * it, so a missing file means it was turned off or removed.
  */
 const WORKER_VITE_MANIFEST_HINT =
-  "It is emitted by `build.manifest` on the Worker environment (`environments.rsc.build.manifest` for the App Router, `environments.<worker>.build.manifest` for the Worker environment the Cloudflare plugin names for the Pages Router). Leave that setting on, make sure no plugin removes the file, and rebuild the app before deploying.";
+  "It is emitted by `build.manifest` on the Worker environment (`environments.rsc.build.manifest` for the App Router, `environments.<worker>.build.manifest` for the Worker environment the Cloudflare plugin names for the Pages Router). Set that setting to `true`, since a custom manifest path is not read, make sure no plugin removes the file, and rebuild the app before deploying.";
 
 function assertModuleReachable(
   root: string,
