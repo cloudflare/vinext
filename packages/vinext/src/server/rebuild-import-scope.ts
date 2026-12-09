@@ -8,8 +8,11 @@ import fs from "node:fs";
  */
 export const REBUILD_IMPORT_PARAM = "vinext-rebuild";
 
-/** Canonical file:// URLs, with a trailing slash, of output roots served after a rebuild. */
-const rebuildScopes = new Set<string>();
+/**
+ * The output roots served after a rebuild, one group per entry: the canonical
+ * file:// URLs, with a trailing slash, of the roots its modules live in.
+ */
+const rebuildScopes = new Map<string, readonly string[]>();
 let inThreadHooksRegistered = false;
 
 function scopeHref(outputRoot: string): string {
@@ -25,9 +28,11 @@ function scopeHref(outputRoot: string): string {
 
 /**
  * The URL a module imported by `parentURL` should load under: a module of one
- * of `scopes` imported by a rebuilt parent of the same scope is given the
- * parent's rebuild token, so it gets an instance of its own instead of the
- * previous build's. A query or fragment the URL already has is kept.
+ * of a group's scopes imported by a rebuilt parent in a scope of the same
+ * group is given the parent's rebuild token, so it gets an instance of its own
+ * instead of the previous build's. A query or fragment the URL already has is
+ * kept. The token crosses between the roots of one entry, an entry outside its
+ * server directory and that directory, and never into another entry's roots.
  *
  * Packages in a node_modules directory below the scope are left alone: a
  * dependency the output does not bundle is shared by every build, as it is in
@@ -39,7 +44,7 @@ function scopeHref(outputRoot: string): string {
 function propagateRebuildQueryWithin(
   url: string,
   parentURL: string | undefined,
-  scopes: Iterable<string>,
+  groups: Iterable<readonly string[]>,
   param: string,
 ): string {
   const split = (href: string) => {
@@ -58,12 +63,15 @@ function propagateRebuildQueryWithin(
   if (token === null) return url;
   const child = split(url);
   if (new URLSearchParams(child.query).has(param)) return url;
-  for (const scope of scopes) {
-    if (!child.path.startsWith(scope) || !parent.path.startsWith(scope)) continue;
-    // A package of this scope can still be the output of a scope nested in it.
-    if (`/${child.path.slice(scope.length)}`.includes("/node_modules/")) continue;
-    const rebuild = `${param}=${encodeURIComponent(token)}`;
-    return `${child.path}?${child.query ? `${child.query}&` : ""}${rebuild}${child.hash}`;
+  for (const scopes of groups) {
+    if (!scopes.some((scope) => parent.path.startsWith(scope))) continue;
+    for (const scope of scopes) {
+      if (!child.path.startsWith(scope)) continue;
+      // A package of this scope can still be the output of a scope nested in it.
+      if (`/${child.path.slice(scope.length)}`.includes("/node_modules/")) continue;
+      const rebuild = `${param}=${encodeURIComponent(token)}`;
+      return `${child.path}?${child.query ? `${child.query}&` : ""}${rebuild}${child.hash}`;
+    }
   }
   return url;
 }
@@ -73,26 +81,30 @@ function propagateRebuildQueryWithin(
  * process. Exported for direct unit testing.
  */
 export function propagateRebuildQuery(url: string, parentURL: string | undefined): string {
-  return propagateRebuildQueryWithin(url, parentURL, rebuildScopes, REBUILD_IMPORT_PARAM);
+  return propagateRebuildQueryWithin(url, parentURL, rebuildScopes.values(), REBUILD_IMPORT_PARAM);
 }
 
 /**
  * The resolve hook for Node releases without `module.registerHooks` (22.0 to
- * 22.14): an off-thread `module.register` hook, one per output root, which
- * `register` has initialized by the time it returns.
+ * 22.14): an off-thread `module.register` hook, one per group of output roots,
+ * which `register` has initialized by the time it returns.
  *
- * The scope is part of the hook's source, so each root's hook has a URL of its
- * own: the loader thread caches a hook module by URL, and hooks sharing one
- * would share its scope.
+ * The group is part of the hook's source, so each group's hook has a URL of
+ * its own: the loader thread caches a hook module by URL, and hooks sharing
+ * one would share its scopes.
+ *
+ * An asynchronous hook only reaches `import`: an output-local ES module the
+ * rebuilt entry loads through `require()` (Node 22.12+) stays the previous
+ * build's on these releases.
  */
-function registerOffThreadRebuildScope(outputRoot: string): void {
+function registerOffThreadRebuildScope(scopes: readonly string[]): void {
   const source = `
     const propagate = ${propagateRebuildQueryWithin.toString()};
-    const scopes = [${JSON.stringify(scopeHref(outputRoot))}];
+    const groups = [${JSON.stringify(scopes)}];
     const param = ${JSON.stringify(REBUILD_IMPORT_PARAM)};
     export async function resolve(specifier, context, nextResolve) {
       const result = await nextResolve(specifier, context);
-      const url = propagate(result.url, context.parentURL, scopes, param);
+      const url = propagate(result.url, context.parentURL, groups, param);
       return url === result.url ? result : { ...result, url };
     }
   `;
@@ -111,18 +123,22 @@ function registerOffThreadRebuildScope(outputRoot: string): void {
  * refuses ("only supports one RSC renderer at a time").
  *
  * The resolve hook gives each module a rebuilt module imports from the same
- * output root the importer's rebuild token, so the token spreads through the
- * whole rebuilt graph. It is registered on the first rebuild only, so a
- * process that imports each entry once (any production server) never runs it.
- * It runs in-thread through `module.registerHooks` (Node 22.15+), and off the
- * main thread through `module.register` before that.
+ * entry's `outputRoots` the importer's rebuild token, so the token spreads
+ * through the whole rebuilt graph. It is registered on the first rebuild
+ * only, so a process that imports each entry once (any production server)
+ * never runs it. It runs in-thread through `module.registerHooks` (Node
+ * 22.15+), and off the main thread through `module.register` before that.
+ * Under Node's permission model without worker access, which that needs,
+ * there is no hook on those releases, and only the entry is imported again.
  */
-export function enableRebuildImportScope(outputRoot: string): void {
-  const scope = scopeHref(outputRoot);
-  if (rebuildScopes.has(scope)) return;
+export function enableRebuildImportScope(...outputRoots: string[]): void {
+  const scopes = [...new Set(outputRoots.map(scopeHref))].sort();
+  const key = JSON.stringify(scopes);
+  if (rebuildScopes.has(key)) return;
   const registerHooks = (nodeModule as Partial<typeof nodeModule>).registerHooks;
   if (typeof registerHooks !== "function") {
-    registerOffThreadRebuildScope(outputRoot);
+    if (process.permission && !process.permission.has("worker")) return;
+    registerOffThreadRebuildScope(scopes);
   } else if (!inThreadHooksRegistered) {
     registerHooks({
       resolve(specifier, context, nextResolve) {
@@ -133,7 +149,7 @@ export function enableRebuildImportScope(outputRoot: string): void {
     });
     inThreadHooksRegistered = true;
   }
-  rebuildScopes.add(scope);
+  rebuildScopes.set(key, scopes);
 }
 
 /**
@@ -188,10 +204,8 @@ export function importRebuiltServerEntry<T>(
     roots.some((root) => root.startsWith(other) || other.startsWith(root)) ? [pending] : [],
   );
   const imported = Promise.allSettled(previous).then(() => {
-    for (const root of outputRoots) {
-      enableRebuildImportScope(root);
-      evictRebuiltCommonJs(cache, root);
-    }
+    enableRebuildImportScope(...outputRoots);
+    for (const root of outputRoots) evictRebuiltCommonJs(cache, root);
     return load();
   });
   rebuiltEntryImports.set(entryUrl, imported);

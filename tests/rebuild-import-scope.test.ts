@@ -101,6 +101,24 @@ describe("rebuild import scope", () => {
     );
   });
 
+  it("passes the token between the roots of one entry, and only those", () => {
+    const [entryDir, generatedDir, otherDir] = ["entry", "generated", "other"].map((name) => {
+      const dir = path.join(root, "siblings", name);
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    });
+    enableRebuildImportScope(entryDir, generatedDir);
+    enableRebuildImportScope(otherDir);
+    const generated = pathToFileURL(path.join(generatedDir, "values.js")).href;
+
+    expect(
+      propagateRebuildQuery(generated, `${pathToFileURL(entryDir).href}/index.js?vinext-rebuild=6`),
+    ).toBe(`${generated}?vinext-rebuild=6`);
+    expect(
+      propagateRebuildQuery(generated, `${pathToFileURL(otherDir).href}/index.js?vinext-rebuild=7`),
+    ).toBe(generated);
+  });
+
   it("leaves other imports alone", () => {
     const chunk = `${server}/_next/static/chunk.js`;
 
@@ -217,6 +235,67 @@ describe("rebuild import scope", () => {
     },
     30_000,
   );
+
+  it.each([
+    ["in-thread", []],
+    ["off-thread", ["--import", WITHOUT_REGISTER_HOOKS]],
+  ])(
+    "gives an entry outside its server directory that directory's rebuilt modules (%s hook)",
+    async (name, preload) => {
+      const base = path.join(root, `outside-${name}`);
+      const entryDir = path.join(base, "entry");
+      const serverDir = path.join(base, "server");
+      fs.mkdirSync(entryDir, { recursive: true });
+      fs.mkdirSync(serverDir, { recursive: true });
+      fs.writeFileSync(path.join(serverDir, "values.mjs"), "export const instance = {};\n");
+      fs.writeFileSync(
+        path.join(entryDir, "index.mjs"),
+        'export { instance } from "../server/values.mjs";\n',
+      );
+      const entryHref = pathToFileURL(path.join(entryDir, "index.mjs")).href;
+      const script = `
+        const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+        const first = await import(${JSON.stringify(entryHref)});
+        scope.enableRebuildImportScope(${JSON.stringify(serverDir)}, ${JSON.stringify(entryDir)});
+        const rebuilt = await import(${JSON.stringify(`${entryHref}?vinext-rebuild=2`)});
+        console.log(JSON.stringify({ fresh: rebuilt.instance !== first.instance }));
+      `;
+      const { stdout } = await execFileAsync(process.execPath, [
+        ...preload,
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      expect(JSON.parse(stdout)).toEqual({ fresh: true });
+    },
+    30_000,
+  );
+
+  // module.register needs worker access under the permission model. Without
+  // it, the off-thread fallback is skipped instead of failing the import.
+  it("imports a rebuilt entry under the permission model without worker access", async () => {
+    const dir = path.join(root, "permission");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "index.mjs"), "export const marker = import.meta.url;\n");
+    const entryHref = pathToFileURL(path.join(dir, "index.mjs")).href;
+    const script = `
+      const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+      await import(${JSON.stringify(entryHref)});
+      scope.enableRebuildImportScope(${JSON.stringify(dir)});
+      const rebuilt = await import(${JSON.stringify(`${entryHref}?vinext-rebuild=2`)});
+      console.log(JSON.stringify({ marker: rebuilt.marker }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, [
+      "--permission",
+      "--allow-fs-read=*",
+      "--import",
+      WITHOUT_REGISTER_HOOKS,
+      "--input-type=module",
+      "-e",
+      script,
+    ]);
+    expect(JSON.parse(stdout)).toEqual({ marker: `${entryHref}?vinext-rebuild=2` });
+  }, 30_000);
 
   it.each([
     ["in-thread", []],
