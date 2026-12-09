@@ -79,6 +79,7 @@ import {
   runWithExecutionContext,
   type ExecutionContextLike,
 } from "../packages/vinext/src/shims/request-context.js";
+import { withResponseStageCacheability } from "../packages/vinext/src/server/response-stage-cacheability.js";
 import {
   beginRouteCacheability,
   CACHEABILITY_REQUEST_STATE,
@@ -5045,12 +5046,19 @@ describe("createAppRscHandler", () => {
     },
   );
 
-  // A next.config policy can store a response vinext never stores itself, so
-  // the not-found render it matches keeps its shared lookup.
-  it("keeps an unmatched route's 404 shared when next.config supplies a cache policy", async () => {
-    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
-      Promise.resolve(new Response("configured not found", { status: 404 })),
-    );
+  // A matching next.config policy does not give the 404 a route to admit, so
+  // admission still sends a shared render out with no-store.
+  it("renders an unmatched route's 404 without a shared lookup under a next.config cache policy", async () => {
+    setCdnCacheAdapter({
+      buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
+      ownsBackgroundRevalidation: false,
+      requiresCompletedResponseAdmission: true,
+      async get() {
+        return null;
+      },
+      async revalidateTag() {},
+      async set() {},
+    });
     const handler = createHandler({
       configHeaders: [
         {
@@ -5060,7 +5068,32 @@ describe("createAppRscHandler", () => {
       ],
       matchRequestRoute: () => null,
       matchRoute: () => null,
+      renderNotFound: async () => new Response("not found page", { status: 404 }),
     });
+    // Render the stage as a shared dispatch would, through final admission,
+    // to see what a shared lookup could ever have stored.
+    let sharedRender: Response | undefined;
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+      async (stageRequest, props) => {
+        sharedRender = await withResponseStageCacheability(
+          {
+            buildId: null,
+            cache: "shared",
+            context: { waitUntil() {} },
+            policyHeaders: props.cacheability.policyHeaders,
+            rawManifest: null,
+            registerCacheAdapters() {},
+            request: stageRequest,
+            resolvedRoutePathname: props.cacheability.resolvedRoutePathname,
+          },
+          (context) =>
+            runWithExecutionContext(context, () =>
+              handler.handleResponseStage(stageRequest, context, props, { cache: "shared" }),
+            ),
+        );
+        return sharedRender;
+      },
+    );
 
     const response = await handler(
       new Request("https://example.test/docs/missing"),
@@ -5073,7 +5106,9 @@ describe("createAppRscHandler", () => {
     const [, props, stageOptions] = dispatchResponseStage.mock.calls[0]!;
     expect(props).toMatchObject({ kind: "app-not-found" });
     expect(props.cacheability.policyHeaders).toEqual([["Cache-Control", "public, s-maxage=60"]]);
-    expect(stageOptions).toEqual({ cache: "shared" });
+    expect(sharedRender?.status).toBe(404);
+    expect(sharedRender?.headers.get("cache-control")).toBe("no-store, must-revalidate");
+    expect(stageOptions).toEqual({ cache: "bypass" });
   });
 
   it("renders staged App not-found responses without rerunning middleware", async () => {

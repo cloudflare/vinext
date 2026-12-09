@@ -1629,11 +1629,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             ((props.kind === "app-metadata" || props.kind === "app-not-found") &&
               hasRawInterceptionContext) ||
             // An unmatched route's 404 has no route to admit, so without a
-            // next.config policy or a Pages `fallback: false` owner it always
-            // leaves with no-store and a shared lookup could only miss.
-            (props.kind === "app-not-found" &&
-              responseStagePolicy === null &&
-              props.noFallbackOwner === undefined)
+            // Pages `fallback: false` owner admission always sends it out with
+            // no-store, even under a next.config policy, and a shared lookup
+            // could only miss.
+            (props.kind === "app-not-found" && props.noFallbackOwner === undefined)
               ? "bypass"
               : canUseSharedWorkerResponseStage
                 ? "shared"
