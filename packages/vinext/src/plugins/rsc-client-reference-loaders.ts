@@ -157,6 +157,7 @@ function generateClientReferenceLoaders(metas: RscClientReferenceMeta[]): string
       ].join("\n"),
     )
     .join("\n");
+
   return `export default {\n${entries}\n};\n`;
 }
 
@@ -498,7 +499,7 @@ export function createRscClientReferenceLoadersPlugin(
           const resolutions = new Map<string, Rollup.ResolvedId>();
           // Package metadata for the cost estimate: from resolutions, and for
           // relative imports matched without resolving, from their importer in
-          // the same package when its `sideEffects` field covers every file.
+          // the same package when its `sideEffects` flag covers every file.
           const packages = new Map<string, PackageMetadata>();
           const externalIds = new Set<string>();
           const uniformSideEffects = new Map<string, boolean>();
