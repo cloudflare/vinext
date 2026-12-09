@@ -16,6 +16,7 @@ import { hasPostConfigLinkHeaders } from "../packages/vinext/src/server/app-resp
 import { isKnownDynamicAppRoute } from "../packages/vinext/src/server/app-route-handler-runtime.js";
 import {
   isKnownSharedUncacheableAppRoute,
+  MAX_SHARED_UNCACHEABLE_KEY_LENGTH,
   recordAppRouteSharedCacheability,
   SHARED_UNCACHEABLE_TTL_MS,
 } from "../packages/vinext/src/server/app-route-handler-shared-cacheability.js";
@@ -2288,5 +2289,31 @@ describe("app route handler shared cacheability record", () => {
     for (let i = 0; i < 1000; i++) {
       recordAppRouteSharedCacheability(dispatchOf(`bulk/${i}`), true);
     }
+  });
+
+  it("never marks a key longer than the record keeps", async () => {
+    // A catch-all repeats a long path several times in its key, so the cap on
+    // marks alone wouldn't bound what the record retains.
+    const longest = "k".repeat(MAX_SHARED_UNCACHEABLE_KEY_LENGTH);
+    recordAppRouteSharedCacheability(dispatchOf(longest), false);
+    expect(isKnownSharedUncacheableAppRoute(longest)).toBe(true);
+    recordAppRouteSharedCacheability(dispatchOf(longest), true);
+
+    const oversized = `${longest}k`;
+    recordAppRouteSharedCacheability(dispatchOf(oversized), false);
+    expect(isKnownSharedUncacheableAppRoute(oversized)).toBe(false);
+
+    // A request-reading handler whose key is oversized still gets its
+    // never-cache answer, and is looked up again next time.
+    const routePattern = "/api/shared-record/oversized";
+    const response = await execute({
+      readsRequest: true,
+      routePattern,
+      sharedCacheabilityKey: oversized,
+    });
+    expect(response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(isKnownSharedUncacheableAppRoute(oversized)).toBe(false);
   });
 });

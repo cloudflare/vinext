@@ -31,6 +31,10 @@
  *
  * The record holds at most `MAX_SHARED_UNCACHEABLE_APP_ROUTES` marks and
  * forgets the oldest first. A forgotten mark only costs one shared lookup.
+ * A key repeats the request's path in its URL, props and params, so a
+ * catch-all can make one as long as the URL several times over. A key longer
+ * than `MAX_SHARED_UNCACHEABLE_KEY_LENGTH` is never marked, which bounds what
+ * the record retains, and costs that dispatch its lookup as without a record.
  *
  * This module has no imports so the request stage can read the record without
  * loading the Route Handler runtime. The map lives on `globalThis` under a
@@ -47,6 +51,7 @@ const sharedUncacheableAppRoutes = (_g[_SHARED_UNCACHEABLE_APP_ROUTES_KEY] ??= n
 >()) as Map<string, number>;
 
 const MAX_SHARED_UNCACHEABLE_APP_ROUTES = 1000;
+export const MAX_SHARED_UNCACHEABLE_KEY_LENGTH = 4096;
 export const SHARED_UNCACHEABLE_TTL_MS = 10_000;
 
 /** What the response stage knows of a Route Handler dispatch's shared cacheability. */
@@ -82,6 +87,7 @@ export function recordAppRouteSharedCacheability(
   }
   // Only a lookup that just missed shows the store holds no entry.
   if (!dispatch.lookedUp) return;
+  if (dispatch.key.length > MAX_SHARED_UNCACHEABLE_KEY_LENGTH) return;
   // Re-adding moves the key to the end, so the oldest mark is evicted first.
   sharedUncacheableAppRoutes.delete(dispatch.key);
   sharedUncacheableAppRoutes.set(dispatch.key, Date.now() + SHARED_UNCACHEABLE_TTL_MS);
