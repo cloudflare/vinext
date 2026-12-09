@@ -49,7 +49,10 @@ function outputScopes(outputRoots: readonly string[]): string[] {
  * alone. Returns the group's scopes.
  */
 export function registerServerOutputRoots(...outputRoots: string[]): readonly string[] {
-  const scopes = outputScopes(outputRoots);
+  return recordScopes(outputScopes(outputRoots));
+}
+
+function recordScopes(scopes: readonly string[]): readonly string[] {
   const key = JSON.stringify(scopes);
   const existing = outputRootGroups.get(key);
   if (existing) return existing;
@@ -201,6 +204,10 @@ function refreshOffThreadRebuildScope(): void {
  */
 export function enableRebuildImportScope(...outputRoots: string[]): void {
   registerServerOutputRoots(...outputRoots);
+  registerRebuildHook();
+}
+
+function registerRebuildHook(): void {
   const registerHooks = (nodeModule as Partial<typeof nodeModule>).registerHooks;
   if (typeof registerHooks !== "function") {
     if (process.permission && !process.permission.has("worker")) return;
@@ -245,39 +252,85 @@ function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], group: readonly st
 const rebuiltEntryImports = new Map<string, Promise<unknown>>();
 /** An entry import, first or rebuilt, that has not settled yet. */
 type PendingImport = {
-  /** The scopes of its output roots. */
+  /**
+   * The scopes of its output roots, as of the last time it was checked
+   * against the other pending imports: once it is loaded, those it is
+   * loaded under.
+   */
   roots: readonly string[];
   /** Whether it drops CommonJS modules from the cache: a rebuilt import. */
   evicts: boolean;
+  /** The pending imports it waits for before it is loaded. */
+  after: Set<PendingImport>;
   /** Settled once the import has, and it has left {@link pendingImports}. */
   settled: Promise<void>;
 };
 
 const pendingImports = new Set<PendingImport>();
 
-/**
- * The pending imports, of rebuilds only when `evictsOnly`, whose output roots
- * overlap `roots`: the same root, or one nested in the other.
- */
-function overlappingImports(roots: readonly string[], evictsOnly: boolean): Promise<void>[] {
-  const overlapping: Promise<void>[] = [];
-  for (const pending of pendingImports) {
-    if (evictsOnly && !pending.evicts) continue;
-    const overlaps = pending.roots.some((other) =>
-      roots.some((root) => root.startsWith(other) || other.startsWith(root)),
-    );
-    if (overlaps) overlapping.push(pending.settled);
-  }
-  return overlapping;
+function waitsFor(pending: PendingImport, other: PendingImport): boolean {
+  const seen = new Set<PendingImport>();
+  const visit = (current: PendingImport): boolean => {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    for (const before of current.after) {
+      if (before === other || visit(before)) return true;
+    }
+    return false;
+  };
+  return visit(pending);
 }
 
-function trackImport(roots: readonly string[], evicts: boolean, imported: Promise<unknown>): void {
-  const pending: PendingImport = { roots, evicts, settled: Promise.resolve() };
+/**
+ * Track an entry import of `outputRoots` and `run` it with their scopes once
+ * no other pending import overlaps them (the same root, or one nested in the
+ * other) that must go first: any import for a rebuild, which evicts, and only
+ * rebuilds for a first import. An import queued after this one, which waits
+ * for it, never holds it up.
+ *
+ * The scopes are worked out again each time it is about to be run, and the
+ * import is run in the same tick as the last check: an output symlink
+ * retargeted while it waits makes it wait for the imports of the new target
+ * too, and it is run, and its ownership recorded, under the scopes it was
+ * last checked against.
+ */
+function trackImport<T>(
+  outputRoots: readonly string[],
+  evicts: boolean,
+  run: (roots: readonly string[]) => Promise<T>,
+): Promise<T> {
+  const pending: PendingImport = {
+    roots: outputScopes(outputRoots),
+    evicts,
+    after: new Set(),
+    settled: Promise.resolve(),
+  };
+  const proceed = async (): Promise<T> => {
+    for (;;) {
+      const roots = outputScopes(outputRoots);
+      pending.roots = roots;
+      const ahead: Promise<void>[] = [];
+      for (const other of pendingImports) {
+        if (other === pending || (!evicts && !other.evicts)) continue;
+        const overlaps = other.roots.some((scope) =>
+          roots.some((root) => root.startsWith(scope) || scope.startsWith(root)),
+        );
+        if (!overlaps || waitsFor(other, pending)) continue;
+        pending.after.add(other);
+        ahead.push(other.settled);
+      }
+      if (ahead.length === 0) return run(roots);
+      await Promise.allSettled(ahead);
+    }
+  };
+  pendingImports.add(pending);
+  const imported = proceed();
   const leave = () => {
     pendingImports.delete(pending);
+    pending.after.clear();
   };
   pending.settled = imported.then(leave, leave);
-  pendingImports.add(pending);
+  return imported;
 }
 
 /**
@@ -298,15 +351,10 @@ export function importFirstServerEntry<T>(
   outputRoots: readonly string[],
   load: () => Promise<T>,
 ): Promise<T> {
-  const roots = outputScopes(outputRoots);
-  const run = () => {
-    registerServerOutputRoots(...outputRoots);
+  return trackImport(outputRoots, false, (roots) => {
+    recordScopes(roots);
     return load();
-  };
-  const rebuilds = overlappingImports(roots, true);
-  const imported = rebuilds.length === 0 ? run() : Promise.allSettled(rebuilds).then(run);
-  trackImport(roots, false, imported);
-  return imported;
+  });
 }
 
 /**
@@ -335,11 +383,10 @@ export function importRebuiltServerEntry<T>(
 ): Promise<T> {
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
-  const roots = outputScopes(outputRoots);
-  const previous = overlappingImports(roots, false);
-  const imported = Promise.allSettled(previous).then(() => {
-    enableRebuildImportScope(...outputRoots);
-    evictRebuiltCommonJs(cache, registerServerOutputRoots(...outputRoots));
+  const imported = trackImport(outputRoots, true, (roots) => {
+    const group = recordScopes(roots);
+    registerRebuildHook();
+    evictRebuiltCommonJs(cache, group);
     return load();
   });
   rebuiltEntryImports.set(entryUrl, imported);
@@ -347,6 +394,5 @@ export function importRebuiltServerEntry<T>(
   imported.catch(() => {
     if (rebuiltEntryImports.get(entryUrl) === imported) rebuiltEntryImports.delete(entryUrl);
   });
-  trackImport(roots, true, imported);
   return imported;
 }

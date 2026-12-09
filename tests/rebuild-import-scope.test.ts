@@ -317,6 +317,53 @@ describe("rebuild import scope", () => {
     expect(await inner).toBe(2);
   });
 
+  it("does not evict CommonJS under a queued import whose output symlink is retargeted", async () => {
+    const base = path.join(root, "retarget");
+    const [aDir, bDir] = ["a", "b"].map((dir) => path.join(base, dir));
+    const linkDir = path.join(base, "current");
+    fs.mkdirSync(aDir, { recursive: true });
+    fs.mkdirSync(bDir);
+    fs.symlinkSync(aDir, linkDir, "dir");
+    const sharedPath = path.join(linkDir, "shared.cjs");
+    fs.writeFileSync(path.join(aDir, "shared.cjs"), "module.exports = {};\n");
+    fs.writeFileSync(path.join(bDir, "shared.cjs"), "module.exports = {};\n");
+    const req = createRequire(path.join(base, "index.js"));
+    const rebuild = (dir: string, load: () => Promise<unknown>) =>
+      importRebuiltServerEntry(
+        `${pathToFileURL(dir).href}/index.js?vinext-rebuild=1`,
+        [dir],
+        req.cache,
+        load,
+      );
+    let releaseA!: () => void;
+    const aPaused = new Promise<void>((resolve) => (releaseA = resolve));
+    let releaseFirst!: () => void;
+    const firstPaused = new Promise<void>((resolve) => (releaseFirst = resolve));
+    let firstStarted!: () => void;
+    const started = new Promise<void>((resolve) => (firstStarted = resolve));
+
+    const rebuiltA = rebuild(aDir, () => aPaused);
+    // Waits for the rebuild of its target, A, and is loaded from B.
+    const first = importFirstServerEntry([linkDir], async () => {
+      firstStarted();
+      const before = req(sharedPath);
+      await firstPaused;
+      return before === req(sharedPath);
+    });
+    fs.unlinkSync(linkDir);
+    fs.symlinkSync(bDir, linkDir, "dir");
+    releaseA();
+    await started;
+    const rebuiltB = rebuild(bDir, async () => undefined);
+    // Let the rebuild of B evict if it does not wait for the first import.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseFirst();
+
+    await rebuiltA;
+    await rebuiltB;
+    expect(await first).toBe(true);
+  });
+
   it.each([
     ["rebuilt", true],
     ["imported once", false],
