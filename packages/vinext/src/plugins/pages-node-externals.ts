@@ -11,6 +11,7 @@ import {
 } from "./ast-utils.js";
 import { canonicalizeFilePath, isPathInsideOrEqual, stripViteModuleQuery } from "../utils/path.js";
 import { hasNextJsCondition } from "../utils/next-js-condition.js";
+import { installedPackageDir } from "../utils/installed-package.js";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
 import { isServerEnvironment } from "./environment.js";
 
@@ -181,10 +182,8 @@ function nodeModuleFormat(file: string): "module" | "commonjs" | null {
 function fullySpecifiedRequest(id: string, packageName: string, file: string): string | null {
   const subpath = id.slice(packageName.length);
   if (!subpath) return id;
-  const marker = `/node_modules/${packageName}/`;
-  const index = file.lastIndexOf(marker);
-  if (index === -1) return null;
-  const packageDir = file.slice(0, index + marker.length - 1);
+  const packageDir = installedPackageDir(file);
+  if (packageDir === null) return null;
   const manifest = readPackageJson(path.join(packageDir, "package.json"));
   // `exports` targets are exact files, and Node rejects unlisted subpaths.
   if (manifest?.exports != null) return id;
@@ -303,6 +302,19 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
     }
     return modules;
   };
+  // `canonicalFile` is a realpath call, and the resolve hook asks it for the
+  // importer and the pages directory on every resolution of a build: the same
+  // few thousand paths, over and over. Files don't move during a build, so
+  // each path is resolved once per build pass.
+  const canonicalFiles = new Map<string, string>();
+  const canonical = (id: string): string => {
+    let file = canonicalFiles.get(id);
+    if (file === undefined) {
+      file = canonicalFile(id);
+      canonicalFiles.set(id, file);
+    }
+    return file;
+  };
 
   return {
     name: "vinext:pages-node-externals",
@@ -314,6 +326,9 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
     configResolved(config) {
       resolveNodeImport = createIdResolver(config, { ...NODE_RESOLVE_OPTIONS, isRequire: false });
       resolveNodeRequire = createIdResolver(config, { ...NODE_RESOLVE_OPTIONS, isRequire: true });
+    },
+    buildStart() {
+      canonicalFiles.clear();
     },
     applyToEnvironment(environment) {
       return (
@@ -338,14 +353,14 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         const pagesDir = options.getPagesDir();
         if (!pagesDir) return null;
 
-        const cleanId = canonicalFile(id);
+        const cleanId = canonical(id);
         if (!path.isAbsolute(cleanId) || cleanId.includes("/node_modules/")) {
           return null;
         }
 
         const pagesOwnedModules = pagesOwnedModulesFor(environment.name);
         if (
-          !isPathInsideOrEqual(canonicalFile(pagesDir), cleanId) &&
+          !isPathInsideOrEqual(canonical(pagesDir), cleanId) &&
           !pagesOwnedModules.has(cleanId)
         ) {
           return null;
@@ -355,7 +370,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         for (const specifier of moduleDependencySpecifiers(code, cleanId)) {
           const resolved = await this.resolve(specifier, id, { skipSelf: true });
           if (!resolved || resolved.external) continue;
-          const resolvedFile = canonicalFile(resolved.id);
+          const resolvedFile = canonical(resolved.id);
           if (path.isAbsolute(resolvedFile) && !resolvedFile.includes("/node_modules/")) {
             pagesOwnedModules.add(resolvedFile);
           }
@@ -379,10 +394,10 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         if (!pagesDir) return null;
 
         const pagesOwnedModules = pagesOwnedModulesFor(environment.name);
-        const cleanImporter = canonicalFile(importer);
+        const cleanImporter = canonical(importer);
         const importerIsPagesOwned =
           path.isAbsolute(cleanImporter) &&
-          (isPathInsideOrEqual(canonicalFile(pagesDir), cleanImporter) ||
+          (isPathInsideOrEqual(canonical(pagesDir), cleanImporter) ||
             pagesOwnedModules.has(cleanImporter));
         if (!importerIsPagesOwned) {
           return null;
@@ -391,7 +406,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         if (id.startsWith(".")) {
           const resolved = await this.resolve(id, importer, { skipSelf: true });
           if (resolved && !resolved.external) {
-            const resolvedFile = canonicalFile(resolved.id);
+            const resolvedFile = canonical(resolved.id);
             if (path.isAbsolute(resolvedFile) && !resolvedFile.includes("/node_modules/")) {
               pagesOwnedModules.add(resolvedFile);
             }
@@ -411,7 +426,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         ) {
           const aliased = await this.resolve(id, importer, { skipSelf: true });
           if (aliased && !aliased.external) {
-            const aliasedFile = canonicalFile(aliased.id);
+            const aliasedFile = canonical(aliased.id);
             if (path.isAbsolute(aliasedFile) && !aliasedFile.includes("/node_modules/")) {
               pagesOwnedModules.add(aliasedFile);
             }
@@ -421,7 +436,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
 
         const resolved = await this.resolve(id, importer, { skipSelf: true });
         if (!resolved || resolved.external) return null;
-        const resolvedFile = canonicalFile(resolved.id);
+        const resolvedFile = canonical(resolved.id);
         if (!path.isAbsolute(resolvedFile)) return null;
         // Vite's native tsconfig/baseUrl resolver can resolve a bare-looking
         // request without materializing it in resolve.alias. Preserve Pages
@@ -449,7 +464,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
           const resolver = isRequire ? resolveNodeRequire : resolveNodeImport;
           const nodeResolved = resolver ? await resolver(environment, request, from) : undefined;
           if (!nodeResolved) return null;
-          const file = canonicalFile(nodeResolved);
+          const file = canonical(nodeResolved);
           return path.isAbsolute(file) ? file : null;
         };
 
@@ -485,7 +500,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
         if (
           !rootResolved ||
           rootResolved.external ||
-          canonicalFile(rootResolved.id) !== resolvedFile ||
+          canonical(rootResolved.id) !== resolvedFile ||
           (await nodeResolve(request, rootImporter, false)) !== nodeFile
         ) {
           return null;

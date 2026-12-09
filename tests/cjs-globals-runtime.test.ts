@@ -717,6 +717,12 @@ function expectDirectModuleIdentity(
     siblingReadable?: boolean;
     siblingResourceReadable?: boolean;
     splitFilenamesReadable?: boolean;
+    /**
+     * Whether the two dynamically imported modules land in different chunks.
+     * Under Nitro vinext builds each server service as one chunk (#3478), so
+     * both report the service's single file.
+     */
+    splitChunks?: boolean;
   } = {},
 ): Record<DirectIdentityName, string> {
   const filenames = {} as Record<DirectIdentityName, string>;
@@ -730,7 +736,11 @@ function expectDirectModuleIdentity(
   }
   expect(htmlValue(html, "split-a-consistent")).toBe("true");
   expect(htmlValue(html, "split-b-consistent")).toBe("true");
-  expect(filenames["split-a"]).not.toBe(filenames["split-b"]);
+  if (options.splitChunks === false) {
+    expect(filenames["split-a"]).toBe(filenames["split-b"]);
+  } else {
+    expect(filenames["split-a"]).not.toBe(filenames["split-b"]);
+  }
   if (options.splitFilenamesReadable !== undefined) {
     expect(htmlValue(html, "split-a-filename-readable")).toBe(
       String(options.splitFilenamesReadable),
@@ -1536,6 +1546,8 @@ describe("bundled module identity on the Nitro Node runtime", () => {
       siblingReadable: true,
       siblingResourceReadable: true,
       splitFilenamesReadable: true,
+      // Nitro's services are single chunks (#3478).
+      splitChunks: false,
     });
     expectEmittedModuleIdentity(
       filenames,
@@ -1573,6 +1585,8 @@ describe("bundled module identity on the Nitro Node runtime", () => {
       siblingReadable: true,
       siblingResourceReadable: true,
       splitFilenamesReadable: true,
+      // Nitro's services are single chunks (#3478).
+      splitChunks: false,
     });
     expectEmittedModuleIdentity(
       staticFilenames,
@@ -1598,6 +1612,8 @@ describe("bundled module identity on the Nitro Node runtime", () => {
       siblingReadable: true,
       siblingResourceReadable: true,
       splitFilenamesReadable: true,
+      // Nitro's services are single chunks (#3478).
+      splitChunks: false,
     });
     expectEmittedModuleIdentity(
       appFilenames,

@@ -207,6 +207,14 @@ class InvalidStaticParamsError extends Error {}
 // enablePrerenderSourceMaps.
 class PrerenderRenderError extends Error {}
 
+// A path's segment data collection failed: the server answered its endpoint
+// with something other than its JSON, or with segment keys that can't be
+// files. It isn't the page's render turning dynamic, so it fails the path even
+// when its render was speculative, as Next.js's prerender rethrows every error
+// but a dynamic usage one, segment collection included
+// (export/routes/app-page.ts:286-289, v16.4.6).
+class PrerenderSegmentDataError extends Error {}
+
 // Next.js's message for a page whose prerender reported an error.
 const PRERENDER_RENDER_ERROR_MESSAGE = "Error occurred prerendering page";
 
@@ -3347,7 +3355,7 @@ export async function prerenderApp({
         };
       } catch (e) {
         recordRenderError(e);
-        if (isSpeculative || isFallback) {
+        if ((isSpeculative || isFallback) && !(e instanceof PrerenderSegmentDataError)) {
           return { route: routePattern, status: "skipped", reason: "dynamic" };
         }
         const err = e as Error & { digest?: string };
@@ -3584,7 +3592,7 @@ async function writePrerenderSegmentData(options: {
   }
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(
+    throw new PrerenderSegmentDataError(
       `[vinext] prerenderApp: segment data collection returned ${response.status} for ${options.urlPath}: ${detail}`,
     );
   }
@@ -3592,7 +3600,7 @@ async function writePrerenderSegmentData(options: {
   try {
     data = parsePrerenderSegmentDataResponse(await response.json());
   } catch (error) {
-    throw new Error(
+    throw new PrerenderSegmentDataError(
       `[vinext] prerenderApp: segment data collection for ${options.urlPath} returned ${
         error instanceof Error ? error.message : String(error)
       }`,
@@ -3605,7 +3613,7 @@ async function writePrerenderSegmentData(options: {
     // A key is a header value the client sends; one that isn't could name a
     // file outside the route's directory.
     if (parseSegmentPrefetchHeader(key) === null) {
-      throw new Error(
+      throw new PrerenderSegmentDataError(
         `[vinext] prerenderApp: segment data for ${options.urlPath} has an invalid key ${JSON.stringify(key)}`,
       );
     }

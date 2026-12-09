@@ -155,8 +155,12 @@ export function createNextCjsViewsPlugin(
   return {
     name: "vinext:next-cjs-views",
     enforce: "pre",
-    resolveId(source) {
-      if (source.startsWith(VIEW_PREFIX)) return `\0${source}`;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^virtual:next-cjs-view:/ },
+      handler(source) {
+        if (source.startsWith(VIEW_PREFIX)) return `\0${source}`;
+      },
     },
     load(id) {
       if (!id.startsWith(RESOLVED_VIEW_PREFIX)) return;

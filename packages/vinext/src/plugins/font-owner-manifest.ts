@@ -5,6 +5,8 @@ import type { DevEnvironment, Plugin, ResolvedConfig, ViteDevServer } from "vite
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
 import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
+import { omitUnusedBuildSourcemap } from "./transform-result.js";
+import { memoizeByKey } from "../utils/memoize-by-key.js";
 import {
   buildFontOwnerManifest,
   fontInterceptFiles,
@@ -166,13 +168,17 @@ export function createFontOwnerManifestPlugin(options: {
       devServer.watcher.on("add", invalidate);
       devServer.watcher.on("unlink", invalidate);
     },
-    resolveId(source) {
-      if (source === FONT_OWNER_MANIFEST_ID) {
-        return this.environment.mode === "build"
-          ? { id: source, external: true }
-          : RESOLVED_FONT_OWNER_MANIFEST_ID;
-      }
-      if (source.startsWith(`${DEV_FONT_OWNERS_ID}?`)) return `\0${source}`;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^virtual:vinext-font-owner(?:-manifest$|s\?)/ },
+      handler(source) {
+        if (source === FONT_OWNER_MANIFEST_ID) {
+          return this.environment.mode === "build"
+            ? { id: source, external: true }
+            : RESOLVED_FONT_OWNER_MANIFEST_ID;
+        }
+        if (source.startsWith(`${DEV_FONT_OWNERS_ID}?`)) return `\0${source}`;
+      },
     },
     async load(id) {
       if (id === RESOLVED_FONT_OWNER_MANIFEST_ID) return "export default null";
@@ -249,15 +255,18 @@ export function createFontOwnerManifestPlugin(options: {
           const reference = manager.clientReferenceMetaMap[id];
           if (reference) clientReferenceImportIds.set(id, reference.importId);
         }
+        // Every route lists the shared layouts again; canonicalizing is a
+        // realpath call, so each file is asked once for this pass.
+        const canonicalFile = memoizeByKey(canonicalizeModuleId);
         const routes = new Map(
           [...renderFiles()].map(([render, { files, interceptFiles }]) => [
             render,
             {
-              files: files.map(canonicalizeModuleId),
+              files: files.map(canonicalFile),
               interceptFiles: new Map(
                 [...interceptFiles].map(([interceptionId, files]) => [
                   interceptionId,
-                  files.map(canonicalizeModuleId),
+                  files.map(canonicalFile),
                 ]),
               ),
             },
@@ -287,7 +296,10 @@ export function createFontOwnerManifestPlugin(options: {
       }
     },
     renderChunk(code, chunk) {
-      return rewriteOutputRootExternals(code, chunk.fileName, FONT_OWNER_MANIFEST_EXTERNALS);
+      return omitUnusedBuildSourcemap(
+        this.environment,
+        rewriteOutputRootExternals(code, chunk.fileName, FONT_OWNER_MANIFEST_EXTERNALS),
+      );
     },
     buildApp: {
       order: "post",
@@ -447,13 +459,17 @@ export function createPagesFontOwnerManifestPlugin(options: {
       devServer.watcher.on("add", invalidate);
       devServer.watcher.on("unlink", invalidate);
     },
-    resolveId(source) {
-      if (source === PAGES_FONT_OWNER_MANIFEST_ID) {
-        return this.environment.mode === "build"
-          ? { id: source, external: true }
-          : RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID;
-      }
-      if (source.startsWith(`${DEV_PAGES_FONT_OWNERS_ID}?`)) return `\0${source}`;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^virtual:vinext-pages-font-owner(?:-manifest$|s\?)/ },
+      handler(source) {
+        if (source === PAGES_FONT_OWNER_MANIFEST_ID) {
+          return this.environment.mode === "build"
+            ? { id: source, external: true }
+            : RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID;
+        }
+        if (source.startsWith(`${DEV_PAGES_FONT_OWNERS_ID}?`)) return `\0${source}`;
+      },
     },
     async load(id) {
       if (id === RESOLVED_PAGES_FONT_OWNER_MANIFEST_ID) return "export default null";
@@ -480,7 +496,10 @@ export function createPagesFontOwnerManifestPlugin(options: {
       return `export default ${JSON.stringify(owners)};`;
     },
     renderChunk(code, chunk) {
-      return rewriteOutputRootExternals(code, chunk.fileName, PAGES_FONT_OWNER_MANIFEST_EXTERNALS);
+      return omitUnusedBuildSourcemap(
+        this.environment,
+        rewriteOutputRootExternals(code, chunk.fileName, PAGES_FONT_OWNER_MANIFEST_EXTERNALS),
+      );
     },
     async generateBundle() {
       // Only the server build whose entry reads the manifest writes it.

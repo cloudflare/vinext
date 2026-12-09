@@ -3004,7 +3004,11 @@ describe("App Router entry templates", () => {
     const guardImport = guarded.indexOf("/node-build-workerd-guard.js");
     expect(guardImport).toBeGreaterThanOrEqual(0);
     expect(guardImport).toBeLessThan(guarded.indexOf("/server-globals.js"));
-    expect(guarded.slice(0, guardImport).match(/^import /gm)).toBeNull();
+    // Nothing is imported above the guard's own `import "…/node-build-workerd-guard.js"`
+    // line, which starts where the line holding its path does.
+    const guardLineStart = guarded.lastIndexOf("\n", guardImport) + 1;
+    expect(guarded.slice(guardLineStart, guardImport)).toMatch(/^import "/);
+    expect(guarded.slice(0, guardLineStart).match(/^import /gm)).toBeNull();
 
     for (const code of [
       generateRscEntry("/tmp/test/app", minimalAppRoutes, null, [], null, "", false),

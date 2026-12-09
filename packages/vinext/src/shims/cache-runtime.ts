@@ -631,10 +631,11 @@ function findCacheInvocation(
   state: CacheInvocationState,
   key: string,
   softTags: readonly string[],
+  reuseCompleted: boolean,
 ): Promise<SharedCacheInvocationEntry | null> | undefined {
   const pending = state.pending.get(key);
   if (pending) return pending;
-  if (_isOnDemandRevalidate()) return undefined;
+  if (!reuseCompleted || _isOnDemandRevalidate()) return undefined;
   const completed = state.completed.get(key);
   if (!completed) return undefined;
   if (_isRevalidatedAfter([...completed.tags, ...softTags], completed.timestamp)) {
@@ -1329,8 +1330,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       const invocations = _getCacheInvocations();
       // Found synchronously, so when there is nothing to join the leader below
       // registers in the same turn.
+      //
+      // A replay (`invokeCacheFunction`) regenerates the stored entry, so it
+      // never reuses a completed invocation, as Next.js skips completed ones
+      // when `shouldForceRevalidate` (use-cache-wrapper.ts:3036-3044 in
+      // 16.4.6). Otherwise a replay in the request that filled the entry is
+      // served that fill and never reaches the cache handler. A pending one is
+      // still joined: its fill is the regeneration.
       const joinable = invocations
-        ? findCacheInvocation(invocations, coarseCacheKey, softTags)
+        ? findCacheInvocation(invocations, coarseCacheKey, softTags, !replay)
         : undefined;
       const joined = joinable ? await joinable : undefined;
       if (joined) {

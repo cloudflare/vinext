@@ -282,6 +282,19 @@ describe("clientManualChunks", () => {
     expect(appClientManualChunks("/vinext/shims/web-vitals.ts")).toBeUndefined();
   });
 
+  // `next/link` and the other public entries resolve to `shims/next/<shim>`,
+  // the facade a Server Component's import names as its client reference.
+  it("chunks a public next/* facade as its shim", () => {
+    expect(appClientManualChunks("/vinext/shims/next/link.ts")).toBeUndefined();
+    expect(appClientManualChunks("/vinext/shims/next/form.ts")).toBeUndefined();
+    expect(appClientManualChunks("/vinext/shims/next/image.ts")).toBeUndefined();
+    expect(appClientManualChunks("/vinext/shims/next/script.ts")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/next/form.ts")).toBeUndefined();
+    expect(clientManualChunks("/vinext/shims/next/link.ts")).toBe("vinext");
+    expect(clientManualChunks("/vinext/shims/next/navigation.ts")).toBe("vinext-navigation");
+    expect(appClientManualChunks("/vinext/shims/next/headers.ts")).toBe("vinext");
+  });
+
   it("handles pnpm-style nested node_modules paths", () => {
     const pnpmPath = "/node_modules/.pnpm/react@19.0.0/node_modules/react/index.js";
     expect(clientManualChunks(pnpmPath)).toBe("framework");

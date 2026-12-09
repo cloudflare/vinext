@@ -5,6 +5,7 @@ import type { Plugin, ResolvedConfig, Rollup } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { safeJsonStringify } from "../server/html.js";
 import { rewriteOutputRootExternals } from "../build/output-root-externals.js";
+import { omitUnusedBuildSourcemap } from "./transform-result.js";
 import { withAppRouteRuntime } from "./app-route-runtime.js";
 import {
   addClientActionReachability,
@@ -48,11 +49,15 @@ export function createActionOwnerManifestPlugin(options: {
     configResolved(resolvedConfig) {
       config = resolvedConfig;
     },
-    resolveId(source) {
-      if (source !== ACTION_OWNER_MANIFEST_ID) return;
-      return this.environment.mode === "build"
-        ? { id: source, external: true }
-        : RESOLVED_ACTION_OWNER_MANIFEST_ID;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^virtual:vinext-action-owner-manifest$/ },
+      handler(source) {
+        if (source !== ACTION_OWNER_MANIFEST_ID) return;
+        return this.environment.mode === "build"
+          ? { id: source, external: true }
+          : RESOLVED_ACTION_OWNER_MANIFEST_ID;
+      },
     },
     load(id) {
       if (id === RESOLVED_ACTION_OWNER_MANIFEST_ID) return "export default null";
@@ -100,7 +105,10 @@ export function createActionOwnerManifestPlugin(options: {
       }
     },
     renderChunk(code, chunk) {
-      return rewriteOutputRootExternals(code, chunk.fileName, ACTION_OWNER_MANIFEST_EXTERNALS);
+      return omitUnusedBuildSourcemap(
+        this.environment,
+        rewriteOutputRootExternals(code, chunk.fileName, ACTION_OWNER_MANIFEST_EXTERNALS),
+      );
     },
     buildApp: {
       order: "post",

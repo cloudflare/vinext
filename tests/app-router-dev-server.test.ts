@@ -1,6 +1,6 @@
 import http from "node:http";
 import fsp from "node:fs/promises";
-import { createRequire } from "node:module";
+import Module, { createRequire } from "node:module";
 import path from "node:path";
 import { toSlash } from "pathslash";
 import { stripVTControlCharacters } from "node:util";
@@ -3254,7 +3254,21 @@ describe("optional external store dependency warnings", () => {
       logger.warnOnce = (message) => logger.warn(message);
       let server: ViteDevServer | undefined;
       try {
-        expect(() => requireFromProject.resolve("use-sync-external-store/shim")).toThrow();
+        // The project doesn't install it. pnpm's bin shims put the
+        // workspace's hoisted packages (node_modules/.pnpm/node_modules) on
+        // NODE_PATH, where it is, and Node's require reads NODE_PATH while
+        // Vite's resolver doesn't; so the check runs without it. Node reads
+        // NODE_PATH once at startup, hence `_initPaths` around the check.
+        const originalNodePath = process.env.NODE_PATH;
+        const initPaths = () => (Module as unknown as { _initPaths(): void })._initPaths();
+        delete process.env.NODE_PATH;
+        initPaths();
+        try {
+          expect(() => requireFromProject.resolve("use-sync-external-store/shim")).toThrow();
+        } finally {
+          if (originalNodePath !== undefined) process.env.NODE_PATH = originalNodePath;
+          initPaths();
+        }
         server = await createServer({
           root,
           configFile: false,

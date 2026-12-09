@@ -1,5 +1,9 @@
 import MagicString from "magic-string";
 import path from "pathslash";
+import {
+  magicStringTransformResult,
+  type MagicStringTransformResult,
+} from "../plugins/transform-result.js";
 import { escapeRegExp } from "../utils/regex.js";
 
 /**
@@ -15,12 +19,14 @@ import { escapeRegExp } from "../utils/regex.js";
  * against each chunk's own location keeps the import pointing at the file.
  *
  * `targets` maps each external id to its file path relative to the output root.
+ * The map is generated on first read: a build without sourcemaps drops it
+ * (see `omitUnusedBuildSourcemap`), and a server chunk's map is costly.
  */
 export function rewriteOutputRootExternals(
   code: string,
   chunkFileName: string,
   targets: ReadonlyMap<string, string>,
-): { code: string; map: ReturnType<MagicString["generateMap"]> } | null {
+): MagicStringTransformResult | null {
   let output: MagicString | null = null;
   const chunkDir = path.posix.dirname(chunkFileName);
   for (const [id, target] of targets) {
@@ -35,5 +41,5 @@ export function rewriteOutputRootExternals(
     }
   }
   if (output === null) return null;
-  return { code: output.toString(), map: output.generateMap({ hires: "boundary" }) };
+  return magicStringTransformResult(output);
 }

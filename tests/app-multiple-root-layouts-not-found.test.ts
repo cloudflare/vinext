@@ -175,7 +175,7 @@ describe("multiple root layouts: not-found boundaries stay in their root layout'
   );
 
   it.each([
-    ["a dynamicParams = false miss", "/docs/b", 200],
+    ["a dynamicParams = false miss", "/docs/b", 404],
     ["an unmatched URL", "/no/such/route", 404],
   ])("renders %s without any root layout", async (_, pathname, treeStatus) => {
     const treePrefetch = await fetchRsc(baseUrl, pathname, {
@@ -188,8 +188,10 @@ describe("multiple root layouts: not-found boundaries stay in their root layout'
       expect(body).not.toContain("docs-root-layout");
       expect(body).not.toContain("locale-root-layout");
     }
-    // Next.js 404s a dynamicParams = false miss's route tree too. vinext builds
-    // the tree from the route's segments alone, so nothing renders for it.
+    // Next.js 404s a dynamicParams = false miss's route tree too: the route
+    // throws NoFallbackError for any request to a path its build didn't
+    // generate, a segment prefetch included (build/templates/app-page-runtime.ts
+    // :1832-1842, v16.4.6). Either way, no root layout renders for it.
     expect(treePrefetch.status).toBe(treeStatus);
     const tree = await treePrefetch.text();
     expect(tree).not.toContain("docs-root-layout");

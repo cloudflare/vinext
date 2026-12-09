@@ -2,6 +2,7 @@ import type { RscPluginManager } from "@vitejs/plugin-rsc";
 import type { Rollup } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
 import { interceptLayoutSlotModulePaths } from "../routing/app-route-graph.js";
+import { memoizeByKey } from "../utils/memoize-by-key.js";
 
 type ActionOwnerRoute = Pick<
   AppRoute,
@@ -180,13 +181,17 @@ export function collectRscActionReachability(
   } & ActionOwnerReferenceMaps,
 ): ActionOwnerRouteReachability {
   const getModuleInfo = memoizeModuleInfo(options.getModuleInfo);
-  const canonicalizeModuleId = options.canonicalizeModuleId ?? ((id: string) => id);
+  // Canonicalizing is a realpath call, and every route lists the shared
+  // layouts and boundaries again: once per path for the whole pass.
+  const canonicalizeModuleId = options.canonicalizeModuleId
+    ? memoizeByKey(options.canonicalizeModuleId)
+    : (id: string) => id;
   const routeModuleIds = options.routeModuleIds ?? ((id: string) => [id]);
   const routeReachability: ActionOwnerRouteReachability = new Map(
     options.routes.map((route) => [
       route.pattern,
       collectReachableActionReferences({
-        canonicalizeModuleId: options.canonicalizeModuleId,
+        canonicalizeModuleId,
         clientReferenceMetaMap: options.clientReferenceMetaMap,
         getModuleInfo,
         roots: actionOwnerRouteEntryIds(route).flatMap((id) =>
@@ -200,7 +205,7 @@ export function collectRscActionReachability(
     routeReachability.set(
       "*",
       collectReachableActionReferences({
-        canonicalizeModuleId: options.canonicalizeModuleId,
+        canonicalizeModuleId,
         clientReferenceMetaMap: options.clientReferenceMetaMap,
         getModuleInfo,
         roots: options.sharedRoots,

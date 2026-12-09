@@ -2731,14 +2731,18 @@ export default {
 export default __appRscHandler;`
 }
 
+// A static import: a dynamic one fired while this module evaluates stays
+// pending on the module runner after the request that loaded it answers, and
+// rejects unhandled ("transport was disconnected") when the dev server closes
+// first. The channel module has no runtime imports, and the build already
+// emitted it as its own chunk.
+import { setDevShellValidationTransport as __setDevShellValidationTransport } from ${JSON.stringify(devShellValidationChannelPath)};
+
 if (import.meta.hot) {
   import.meta.hot.accept();
   // Where this environment runs apart from the dev server (workerd), dev's
   // shell validation sends its results over this module's HMR channel.
-  const __hot = import.meta.hot;
-  void import(${JSON.stringify(devShellValidationChannelPath)}).then((channel) =>
-    channel.setDevShellValidationTransport(__hot),
-  );
+  __setDevShellValidationTransport(import.meta.hot);
 }
 `;
 }

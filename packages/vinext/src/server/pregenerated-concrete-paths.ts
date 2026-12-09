@@ -20,8 +20,16 @@ export function normalizePregeneratedPathname(pathname: string): string {
  *
  * Populated by `seed-cache.ts` (Node) or from `globalThis.__VINEXT_PREGENERATED_CONCRETE_PATHS`
  * injected by `deploy.ts` after prerender (Workers).
+ *
+ * On a global symbol, like the prerendered App routes below: the production
+ * server seeds through one instance of this module and a Route Handler's
+ * dispatch can read through another, which then saw no paths and rendered
+ * a prerendered Cache Components handler again at runtime.
  */
-const concreteUrlPathsByRoute = new Map<string, Set<string>>();
+const PREGENERATED_CONCRETE_PATHS_KEY = Symbol.for("vinext.pregeneratedConcretePaths");
+const concreteUrlPathsByRoute: Map<string, Set<string>> = ((
+  globalThis as typeof globalThis & { [PREGENERATED_CONCRETE_PATHS_KEY]?: Map<string, Set<string>> }
+)[PREGENERATED_CONCRETE_PATHS_KEY] ??= new Map());
 
 export function clearPregeneratedConcretePaths(): void {
   concreteUrlPathsByRoute.clear();

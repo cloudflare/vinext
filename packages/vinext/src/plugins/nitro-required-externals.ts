@@ -4,6 +4,7 @@ import path from "pathslash";
 import type { ESTree, Plugin } from "vite";
 import { packageNameFromSpecifier } from "../utils/package-name.js";
 import type { NitroTracedExternals } from "../build/nitro-trace-deps.js";
+import { installedPackageDir } from "../utils/installed-package.js";
 import { canonicalizeFilePath, stripViteModuleQuery } from "../utils/path.js";
 import { escapeRegExp } from "../utils/regex.js";
 import {
@@ -316,8 +317,11 @@ export function createNitroRequiredExternalsPlugin(options: {
       }
       // Nitro only traces a package under `node_modules/<name>`, not a linked
       // workspace package, and would bundle a marked one into a branch that never
-      // runs. So would a `noExternals` entry.
-      if (!resolved.includes(`/node_modules/${packageName}/`)) return null;
+      // runs. So would a `noExternals` entry. The check reads the resolved path,
+      // not the requested name: an aliased dependency (`"a": "npm:b@1"`, or a
+      // `file:` package named otherwise) realpaths to a folder named for the
+      // real package, and Nitro traces it all the same.
+      if (installedPackageDir(resolved) === null) return null;
       const marker = markerSpecifier(file, specifier, packageName, resolved);
       if (traced.bundles(marker) || traced.bundles(resolved)) return null;
       return marker;

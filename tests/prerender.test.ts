@@ -36,6 +36,7 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_PATH,
   VINEXT_PRERENDER_NOT_FOUND_RENDER_ERROR,
   VINEXT_PRERENDER_PAGES_BUILD_INFO_PATH,
+  VINEXT_PRERENDER_PARAM_MATCHING_PATH,
   VINEXT_PRERENDER_PREFETCH_HINTS_PATH,
   VINEXT_PRERENDER_RENDER_ERROR_HEADER,
   VINEXT_PRERENDER_ROUTE_PARAMS_HEADER,
@@ -75,13 +76,16 @@ function findRoute(
  * Start a stand-in prerender server. Unless the test answers them itself, its
  * segment data and prefetch hint collection endpoints answer 404, as the real
  * server does for a path with none, so a test about something else never
- * sees them.
+ * sees them. Its parameter matching endpoint, which a Cache Components
+ * prerender asks before any route renders, answers 404 too, as the real
+ * server does for an app without policies to resolve (app-rsc-handler.ts
+ * falls through to the page tree when the endpoint has no resolver).
  */
 function listen(
   server: Server,
   options: { answersSegmentData?: boolean; answersPrefetchHints?: boolean } = {},
 ): Promise<number> {
-  const unanswered = new Set<string>();
+  const unanswered = new Set<string>([VINEXT_PRERENDER_PARAM_MATCHING_PATH]);
   if (!options.answersSegmentData) unanswered.add(VINEXT_PRERENDER_SEGMENT_DATA_PATH);
   if (!options.answersPrefetchHints) unanswered.add(VINEXT_PRERENDER_PREFETCH_HINTS_PATH);
   if (unanswered.size > 0) {
@@ -1282,6 +1286,11 @@ describe("prerender — the 404 page is rendered without routing", () => {
     60_000,
   );
 
+  // The only 404 that reads its request is an `_error` with getInitialProps
+  // and no `pages/404`, and `next build` doesn't export that one: it renders
+  // on demand, with the visitor's request (build/index.ts:3079-3082,
+  // `useStaticPages404`, v16.4.6). So the build's prerender secret never
+  // reaches it, and nothing is written for it.
   it("doesn't pass the build's prerender secret to the 404 page", async () => {
     const fixture = path.resolve(import.meta.dirname, "./fixtures/pages-404-request-headers");
     const pagesBundlePath = await buildPagesFixture(fixture);
@@ -1302,9 +1311,8 @@ describe("prerender — the 404 page is rendered without routing", () => {
         config: await resolveNextConfig({}),
       });
 
-      expect(findRoute(result.routes, "/404")).toMatchObject({ status: "rendered" });
-      const html = fs.readFileSync(path.join(outDir, "404.html"), "utf-8");
-      expect(html).toContain('<p id="secret">none</p>');
+      expect(findRoute(result.routes, "/404")).toBeUndefined();
+      expect(fs.existsSync(path.join(outDir, "404.html"))).toBe(false);
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true });
     }

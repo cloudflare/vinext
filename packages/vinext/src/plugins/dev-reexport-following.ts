@@ -20,7 +20,7 @@
  * Production builds already get this from Rolldown's tree-shaking.
  */
 
-import type { ESTree, Plugin } from "vite";
+import type { Alias, ESTree, Plugin } from "vite";
 import fs from "node:fs/promises";
 import path from "pathslash";
 import MagicString from "magic-string";
@@ -28,6 +28,7 @@ import { buildBarrelExportMap } from "./optimize-imports.js";
 import { hasImportAttributes, JAVASCRIPT_TRIVIA_PATTERN, parseModuleLazily } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { VIRTUAL_MODULE_ID_RE } from "../utils/virtual-module.js";
+import { packageNameFromSpecifier } from "../utils/package-name.js";
 
 /** Re-export hops followed per imported binding. */
 const MAX_HOPS = 10;
@@ -126,7 +127,10 @@ export function createDevReexportFollowingPlugin(): Plugin {
   const scopeCache = new Map<string, PackageScope | null>();
   const globCache = new Map<string, RegExp>();
   const exportMapCache: NonNullable<Parameters<typeof buildBarrelExportMap>[2]> = new Map();
+  // Whether each `node_modules/<package>` candidate directory exists.
+  const directoryCache = new Map<string, boolean>();
   let cacheDir = "";
+  let aliases: readonly Alias[] = [];
 
   async function findPackageScope(dir: string): Promise<PackageScope | null> {
     const visited: string[] = [];
@@ -204,17 +208,65 @@ export function createDevReexportFollowingPlugin(): Plugin {
     return scopeIsSideEffectFree(await findPackageScope(path.dirname(file)), file);
   }
 
+  async function isDirectory(dir: string): Promise<boolean> {
+    let exists = directoryCache.get(dir);
+    if (exists === undefined) {
+      exists = await fs.stat(dir).then(
+        (stat) => stat.isDirectory(),
+        () => false,
+      );
+      directoryCache.set(dir, exists);
+    }
+    return exists;
+  }
+
+  /**
+   * Whether a bare `source` names an installed package whose modules can't be
+   * followed: its root manifest, the scope `findPackageScope` gives the
+   * package's modules, declares no side-effect-free modules. Such an import
+   * needs no resolution here, and resolving it anyway made Vite's dev resolver
+   * resolve every dependency import of the RSC graph twice (once here, once
+   * in import analysis). An aliased specifier resolves elsewhere, so it is
+   * still resolved.
+   */
+  async function isUnfollowablePackage(source: string, importerDir: string): Promise<boolean> {
+    const packageName = packageNameFromSpecifier(source);
+    if (!packageName || !path.isAbsolute(importerDir)) return false;
+    const aliased = aliases.some(({ find }) =>
+      typeof find === "string"
+        ? source === find || source.startsWith(`${find}/`)
+        : new RegExp(find.source, find.flags.replace("g", "")).test(source),
+    );
+    if (aliased) return false;
+    for (let dir = importerDir; ; ) {
+      const packageDir = path.join(dir, "node_modules", packageName);
+      if (await isDirectory(packageDir)) {
+        const scope = await findPackageScope(packageDir);
+        return (
+          scope?.dir === packageDir &&
+          scope.sideEffects !== false &&
+          !Array.isArray(scope.sideEffects)
+        );
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return false;
+      dir = parent;
+    }
+  }
+
   return {
     name: "vinext:dev-reexport-following",
     apply: "serve",
 
     configResolved(config) {
       cacheDir = config.cacheDir;
+      aliases = config.resolve.alias;
     },
 
     buildStart() {
       scopeCache.clear();
       exportMapCache.clear();
+      directoryCache.clear();
     },
 
     transform: {
@@ -253,6 +305,8 @@ export function createDevReexportFollowingPlugin(): Plugin {
           if (source.startsWith(".") && path.isAbsolute(importerDir)) {
             const scope = await findPackageScope(path.join(importerDir, source));
             if (scope?.sideEffects !== false && !Array.isArray(scope?.sideEffects)) continue;
+          } else if (await isUnfollowablePackage(source, importerDir)) {
+            continue;
           }
 
           const resolved = await this.resolve(source, id);

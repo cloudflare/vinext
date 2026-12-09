@@ -188,8 +188,13 @@ export function createRequireConditionResolutionPlugin(
       resolveImport = createResolver(config, { isRequire: false });
       resolveRequire = createResolver(config, { isRequire: true });
     },
-    resolveId(source) {
-      if (virtualTargets.has(source)) return source;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build;
+      // the virtual ids all end `.vinext-require.<moduleType>`.
+      filter: { id: /\.vinext-require\.\w+$/ },
+      handler(source) {
+        if (virtualTargets.has(source)) return source;
+      },
     },
     async load(id) {
       const target = virtualTargets.get(id);

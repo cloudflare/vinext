@@ -203,8 +203,12 @@ export function createExternalNextShimsPlugin(options: ExternalNextShimsPluginOp
       specifiers = undefined;
       environmentSpecifiers.clear();
     },
-    resolveId(id) {
-      if (id === VIRTUAL_EXTERNAL_NEXT_SHIMS) return RESOLVED_EXTERNAL_NEXT_SHIMS;
+    resolveId: {
+      // A hook without a filter runs in JS for every resolution of the build.
+      filter: { id: /^virtual:vinext-external-next-shims$/ },
+      handler(id) {
+        if (id === VIRTUAL_EXTERNAL_NEXT_SHIMS) return RESOLVED_EXTERNAL_NEXT_SHIMS;
+      },
     },
     async load(id) {
       if (id !== RESOLVED_EXTERNAL_NEXT_SHIMS) return;

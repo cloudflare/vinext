@@ -147,6 +147,13 @@ function mockRes(): http.ServerResponse & {
     getHeader(name: string) {
       return headers[name.toLowerCase()];
     },
+    // http.ServerResponse API (OutgoingMessage.removeHeader): the edge path
+    // drops middleware's internal x-middleware-set-cookie copy from `res`
+    // (api-handler.ts), as Next.js's NodeNextResponse.removeHeader does
+    // (packages/next/src/server/base-http/node.ts:119).
+    removeHeader(name: string) {
+      delete headers[name.toLowerCase()];
+    },
     writeHead(status: number, hdrs?: Record<string, string>) {
       res.statusCode = status;
       res._statusCode = status;

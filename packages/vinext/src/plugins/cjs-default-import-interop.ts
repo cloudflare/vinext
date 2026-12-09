@@ -43,6 +43,7 @@ import {
   mayContainDynamicImport,
   parseModuleLazily,
   parseProgram,
+  quotedStringAt,
   stringLiteralValue,
   walkAst,
   type ModuleRecord,
@@ -72,6 +73,47 @@ export function mayImportCommonJsDefault(code: string): boolean {
     DEFAULT_REEXPORT_PRESCAN.test(code) ||
     mayContainDynamicImport(code)
   );
+}
+
+/**
+ * The sources of every import in the record {@link collectCandidates} could
+ * pick (a superset, as {@link moduleRecordHasCandidates}), or `null` when a
+ * dynamic import's source isn't a plain literal the record text spells out,
+ * so only the AST can tell.
+ */
+function moduleRecordCandidateSources(code: string, record: ModuleRecord): string[] | null {
+  const sources = new Set<string>();
+  for (const statement of record.staticImports) {
+    if (statement.entries.some((entry) => entry.importName.kind === "Default")) {
+      sources.add(statement.moduleRequest.value);
+    }
+  }
+  for (const statement of record.staticExports) {
+    for (const entry of statement.entries) {
+      if (entry.moduleRequest !== null && entry.importName.name === "default") {
+        sources.add(entry.moduleRequest.value);
+      }
+    }
+  }
+  for (const dynamicImport of record.dynamicImports) {
+    const source = quotedStringAt(code, dynamicImport.moduleRequest);
+    if (source !== null) {
+      sources.add(source);
+    } else if (!isNonLiteralSource(code, dynamicImport.moduleRequest)) {
+      return null;
+    }
+  }
+  return [...sources];
+}
+
+/**
+ * Whether the source expression plainly isn't a string literal (an
+ * identifier, call, template with expressions...), which `collectCandidates`
+ * skips too. Anything starting with a quote, or a parenthesis that might wrap
+ * one, is left to the AST.
+ */
+function isNonLiteralSource(code: string, span: { start: number; end: number }): boolean {
+  return !/^["'(]/.test(code.slice(span.start, span.end));
 }
 
 /**
@@ -403,14 +445,10 @@ export function createCjsDefaultImportInteropPlugin(): Plugin {
         // module record says so without deserializing the JS AST.
         const parsed = parseModuleLazily(code);
         if (!parsed || !moduleRecordHasCandidates(parsed.module)) return;
-        const program = parsed.program;
-        const candidates = collectCandidates(program);
-        if (candidates.length === 0) return;
 
         const depsOptimizer = (this.environment as { depsOptimizer?: DepsOptimizerLike })
           .depsOptimizer;
-        const rewrites: Rewrite[] = [];
-        for (const candidate of candidates) {
+        const resolvesToInteropModule = async (source: string): Promise<boolean> => {
           // This runs before define folding, so it also sees imports in
           // branches that `process.browser` or `typeof window` later prune,
           // such as a browser-only package in server code. Like Turbopack,
@@ -419,11 +457,11 @@ export function createCjsDefaultImportInteropPlugin(): Plugin {
           // reports it as usual.
           let resolved: Awaited<ReturnType<typeof this.resolve>>;
           try {
-            resolved = await this.resolve(candidate.source, id);
+            resolved = await this.resolve(source, id);
           } catch {
-            continue;
+            return false;
           }
-          if (!resolved || resolved.id.startsWith("\0")) continue;
+          if (!resolved || resolved.id.startsWith("\0")) return false;
           let file = resolved.id.split("?")[0]!;
           // A bare external (a Pages Router dependency loaded from
           // node_modules, or a server external package) is a CommonJS
@@ -434,15 +472,46 @@ export function createCjsDefaultImportInteropPlugin(): Plugin {
             try {
               file = createRequire(id.split("?")[0]!).resolve(file);
             } catch {
-              continue;
+              return false;
             }
           }
           // An optimized dependency is ESM now; what matters is its source.
           // Vite 8's own interop for it follows the same Node rule as
           // Rolldown, so it needs the rewrite too.
           if (depsOptimizer) file = optimizedDependencySource(depsOptimizer, file) ?? file;
-          if (!path.isAbsolute(file)) continue;
-          if (needsCommonJsDefaultInterop(file)) rewrites.push(candidate);
+          return path.isAbsolute(file) && needsCommonJsDefaultInterop(file);
+        };
+        // Whether an import of `source` here targets a CommonJS module that
+        // needs the helper, once per source.
+        const interopBySource = new Map<string, boolean>();
+        const sourceNeedsInterop = async (source: string): Promise<boolean> => {
+          let needsInterop = interopBySource.get(source);
+          if (needsInterop === undefined) {
+            needsInterop = await resolvesToInteropModule(source);
+            interopBySource.set(source, needsInterop);
+          }
+          return needsInterop;
+        };
+
+        // Nearly every default import targets an ESM module or a CommonJS one
+        // without `__esModule`. The record's sources settle that before the JS
+        // AST, which the rewrite needs, is deserialized.
+        const recordSources = moduleRecordCandidateSources(code, parsed.module);
+        if (recordSources !== null) {
+          let anyNeedsInterop = false;
+          for (const source of recordSources) {
+            if (await sourceNeedsInterop(source)) {
+              anyNeedsInterop = true;
+              break;
+            }
+          }
+          if (!anyNeedsInterop) return;
+        }
+
+        const program = parsed.program;
+        const rewrites: Rewrite[] = [];
+        for (const candidate of collectCandidates(program)) {
+          if (await sourceNeedsInterop(candidate.source)) rewrites.push(candidate);
         }
         const output = rewriteCommonJsDefaultImports(code, program, rewrites);
         if (!output) return;

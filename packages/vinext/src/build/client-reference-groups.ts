@@ -6,6 +6,7 @@ import type { AppRoute } from "../routing/app-route-graph.js";
 import { ROUTE_PAGE_ELEMENT_KEY } from "../server/app-client-reference-preloader.js";
 import { AppElementsWire } from "../server/app-elements-wire.js";
 import { actionOwnerRouteEntryIds } from "./action-owner-manifest.js";
+import { memoizeByKey } from "../utils/memoize-by-key.js";
 
 /**
  * Client references whose estimated group cost (see
@@ -161,7 +162,10 @@ export function collectClientReferenceRouteSignatures(options: {
   routes: readonly ClientReferenceGroupRoute[];
   sharedRoots?: readonly string[];
 }): Map<string, string> {
-  const canonicalize = options.canonicalizeModuleId ?? ((id: string) => id);
+  // A realpath call, repeated for the layouts and boundaries routes share.
+  const canonicalize = options.canonicalizeModuleId
+    ? memoizeByKey(options.canonicalizeModuleId)
+    : (id: string) => id;
   const moduleInfoCache = new Map<string, ModuleGraphInfo | null>();
   const getModuleInfo = (id: string) => {
     let info = moduleInfoCache.get(id);
@@ -318,7 +322,10 @@ export function collectClientReferencePreloadPlan(options: {
   routelessFiles?: readonly string[];
   routes: readonly ClientReferencePreloadRoute[];
 }): ClientReferencePreloadPlan {
-  const canonicalize = options.canonicalizeModuleId ?? ((id: string) => id);
+  // A realpath call, repeated for the layouts and boundaries routes share.
+  const canonicalize = options.canonicalizeModuleId
+    ? memoizeByKey(options.canonicalizeModuleId)
+    : (id: string) => id;
   const moduleInfoCache = new Map<string, ModuleGraphInfo | null>();
   const getModuleInfo = (id: string) => {
     let info = moduleInfoCache.get(id);

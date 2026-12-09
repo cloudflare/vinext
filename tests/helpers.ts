@@ -51,14 +51,26 @@ export const RSC_ENTRIES = {
   client: "virtual:vinext-app-browser-entry",
 } as const;
 
-const testCacheDirs = new Map<string, string>();
-let testCacheRoot: string | undefined;
+// The cache state lives on globalThis, not in module scope: a test that calls
+// vi.resetModules() and imports this file again gets a second module instance
+// in the same process. With module-scoped state that instance starts with no
+// root, creates `.vite-vitest-<pid>` and leaves the first instance to mkdir
+// the same path (EEXIST), and its afterAll, registered mid-test, may never
+// remove it. One shared state keeps one root per process and file.
+type TestCacheState = { root: string | undefined; dirs: Map<string, string> };
+const TEST_CACHE_STATE = Symbol.for("vinext.tests.testCacheState");
+const testCacheState: TestCacheState = ((globalThis as Record<symbol, unknown>)[
+  TEST_CACHE_STATE
+] as TestCacheState | undefined) ?? { root: undefined, dirs: new Map() };
+(globalThis as Record<symbol, unknown>)[TEST_CACHE_STATE] = testCacheState;
 
 if (process.env.VINEXT_PARALLEL_INTEGRATION === "true") {
   afterAll(() => {
-    if (testCacheRoot) fsSync.rmSync(testCacheRoot, { recursive: true, force: true });
-    testCacheDirs.clear();
-    testCacheRoot = undefined;
+    if (testCacheState.root) {
+      fsSync.rmSync(testCacheState.root, { recursive: true, force: true });
+    }
+    testCacheState.dirs.clear();
+    testCacheState.root = undefined;
   });
 }
 
@@ -66,17 +78,20 @@ export function testCacheDir(fixtureDir: string): string | undefined {
   if (process.env.VINEXT_PARALLEL_INTEGRATION !== "true") return undefined;
 
   const fixture = path.resolve(fixtureDir);
-  let cacheDir = testCacheDirs.get(fixture);
+  let cacheDir = testCacheState.dirs.get(fixture);
   if (!cacheDir) {
-    if (!testCacheRoot) {
-      testCacheRoot = path.resolve(
+    if (!testCacheState.root) {
+      testCacheState.root = path.resolve(
         import.meta.dirname,
         `../node_modules/.vite-vitest-${process.pid}`,
       );
-      fsSync.mkdirSync(testCacheRoot);
+      // A worker that died before its afterAll ran can leave this pid's root
+      // behind for a reused pid; start from an empty directory either way.
+      fsSync.rmSync(testCacheState.root, { recursive: true, force: true });
+      fsSync.mkdirSync(testCacheState.root, { recursive: true });
     }
-    cacheDir = path.join(testCacheRoot, String(testCacheDirs.size));
-    testCacheDirs.set(fixture, cacheDir);
+    cacheDir = path.join(testCacheState.root, String(testCacheState.dirs.size));
+    testCacheState.dirs.set(fixture, cacheDir);
   }
   return cacheDir;
 }

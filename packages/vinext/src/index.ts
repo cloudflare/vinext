@@ -379,7 +379,7 @@ import { createPagesGlobalCssImportsPlugin } from "./plugins/pages-global-css-im
 import { createNextTsconfigWatchPlugin } from "./plugins/next-tsconfig-watch.js";
 import { loadNextTsconfig, type NextTsconfig } from "./config/tsconfig-paths.js";
 import { syncViteTsconfig } from "./config/vite-tsconfig.js";
-import { resolveInstalledPackage } from "./utils/installed-package.js";
+import { isLinkedWorkspacePackage, resolveInstalledPackage } from "./utils/installed-package.js";
 import {
   generateInstrumentationClientInjectModule,
   INSTRUMENTATION_CLIENT_EMPTY_MODULE,
@@ -2590,13 +2590,16 @@ type NitroSetupContext = {
  * adds them as patterns, so only the ones the server loads are copied (#3950).
  *
  * React is named: the SSR environment leaves `react` and `react-dom`
- * external, and a CommonJS dependency vinext bundles into it (styled-jsx)
- * reaches them through `createRequire(import.meta.url)("react")`, which
- * Nitro cannot see. If Nitro bundled the ESM imports of React, that require
- * loaded a second copy from the nearest node_modules (Invalid hook call), or
- * none once `.output` moved (#3746). Kept external and traced, both resolve
- * to the copy in `.output/server/node_modules`, which Node loads once. The
- * server always loads React, so naming it copies nothing extra.
+ * external. styled-jsx, the CommonJS dependency vinext bundles into it,
+ * reaches React through an ES module in the bundle (plugins/styled-jsx.ts),
+ * so its `require("react")` is an `import` like the bundle's own. Another
+ * bundled CommonJS dependency's `require()` of React still becomes
+ * `createRequire(import.meta.url)("react")`, which Nitro cannot see. If Nitro
+ * bundled the ESM imports of React, such a require loaded a second copy from
+ * the nearest node_modules (Invalid hook call), or none once `.output` moved
+ * (#3746). Kept external and traced, every load resolves to the copy in
+ * `.output/server/node_modules`, which Node loads once. The server always
+ * loads React, so naming it copies nothing extra.
  * `transpilePackages` opts React back into the bundle, as for `vinext start`.
  */
 function nitroNamedTraceDeps(
@@ -6238,8 +6241,24 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
               // caller's `serverExternalPackages` included) external, as the
               // non-Nitro branch below does. Cloudflare's plugin already
               // bundles its worker environments.
+              //
+              // A linked workspace package stays bundled even when listed: Next
+              // only opts an App Router request out of bundling when its
+              // resolved file sits under `node_modules/<name>/`
+              // (build/handle-externals.ts:293-297, optOutBundlingPackageRegex
+              // is matched against the resolved path), and Nitro never traces
+              // a linked package into `.output/server/node_modules`, so an
+              // external one could not load at runtime. Before this branch
+              // existed, Vite's own default left linked packages bundled too.
               ...(hasNitroPlugin && !hasCloudflarePlugin && userSsrExternal !== true
-                ? { resolve: { noExternal: true as const, external: [...userSsrExternal] } }
+                ? {
+                    resolve: {
+                      noExternal: true as const,
+                      external: userSsrExternal.filter(
+                        (name) => !isLinkedWorkspacePackage(root, name),
+                      ),
+                    },
+                  }
                 : nitroDevEnvironmentResolve),
               ...(hasCloudflarePlugin || hasNitroPlugin
                 ? {}
@@ -7955,7 +7974,10 @@ export const loadServerActionClient = ${
       renderChunk(code, chunk) {
         const targets = pagesClientAssetsExternalTargets.get(this.environment.name);
         if (!targets) return null;
-        return rewriteOutputRootExternals(code, chunk.fileName, targets);
+        return omitUnusedBuildSourcemap(
+          this.environment,
+          rewriteOutputRootExternals(code, chunk.fileName, targets),
+        );
       },
 
       outputOptions(output) {
@@ -8443,7 +8465,10 @@ export const loadServerActionClient = ${
       apply: "build",
 
       renderChunk(code, chunk) {
-        return rewriteOutputRootExternals(code, chunk.fileName, OUTPUT_ROOT_SERVER_EXTERNALS);
+        return omitUnusedBuildSourcemap(
+          this.environment,
+          rewriteOutputRootExternals(code, chunk.fileName, OUTPUT_ROOT_SERVER_EXTERNALS),
+        );
       },
 
       generateBundle() {

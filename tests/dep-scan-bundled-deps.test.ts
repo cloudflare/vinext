@@ -303,8 +303,12 @@ try {
     "virtual:vinext-app-browser-entry",
     "/dist/server/app-browser-entry.js",
   );
+  // The app's next/navigation is the public facade (shims/next/navigation.ts),
+  // which re-exports the shim: the facade's import of it is the app's
+  // instance.
+  const facadeUrl = await importUrl("/app/client.tsx", "/dist/shims/next/navigation.js");
   const navigationUrls = {
-    app: await importUrl("/app/client.tsx", "/dist/shims/navigation.js"),
+    app: facadeUrl && (await importUrl(facadeUrl, "/dist/shims/navigation.js")),
     runtime: runtimeEntryUrl && (await importUrl(runtimeEntryUrl, "/dist/shims/navigation.js")),
   };
   console.log(

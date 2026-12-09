@@ -306,9 +306,14 @@ self.postMessage(typeof cookies);
       `depends on "next/headers" ${CLIENT_COMPONENT_MESSAGE}`,
     );
   }, 120_000);
-  it("reject a cache API in a cache module a Web Worker imports", async () => {
-    // Worker bundles do not replace "use cache" modules with server
-    // references, so the module's own imports would reach the browser.
+  it("build a cache API in a cache module a Web Worker imports", async () => {
+    // Next.js accepts this: a Web Worker is client-layer code, and Next.js
+    // asserts the client graph only for a module that is neither "use server"
+    // nor "use cache" (crates/next-custom-transforms/src/transforms/react_server_components.rs:1154-1163,
+    // v16.4.6), whose server actions transform replaces a cache module with
+    // server references in that layer. vinext:worker-use-cache does the same
+    // for worker bundles (plugins/worker-use-server.ts), so the module's own
+    // imports never reach the worker.
     const root = copyFixture(APP_FIXTURE_DIR);
     writeProbePage(
       root,
@@ -341,9 +346,7 @@ export async function getProbeValue() {
       },
     );
 
-    await expect(buildFixture(root)).rejects.toThrow(
-      `depends on "cacheLife" ${CLIENT_COMPONENT_MESSAGE}`,
-    );
+    await expect(buildFixture(root)).resolves.toBeUndefined();
   }, 120_000);
   const VIRTUAL_SESSION_MODULES: Array<[form: string, resolvedId: string, source: string]> = [
     [

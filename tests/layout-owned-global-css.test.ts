@@ -26,6 +26,38 @@ function createContext(
   };
 }
 
+/**
+ * Record one resolved RSC import the way a build does: Rolldown parses the
+ * importer (`moduleParsed`, with its imports resolved), then the imported
+ * module unless it is external. An external import is scanned at buildEnd.
+ */
+async function recordRscImport(
+  plugin: ReturnType<typeof createLayoutOwnedGlobalCssPlugin>,
+  resolvedIds: Parameters<typeof createContext>[1],
+  source: string,
+  importer: string,
+  kind: "static" | "dynamic" = "static",
+): Promise<void> {
+  const context = createContext("rsc", resolvedIds);
+  const resolved = await context.resolve(source, importer);
+  if (!resolved) return;
+  const moduleParsed =
+    typeof plugin.moduleParsed === "object" ? plugin.moduleParsed.handler : plugin.moduleParsed;
+  const parse = (id: string, importedIds: string[], dynamicallyImportedIds: string[]) =>
+    moduleParsed!.call(context as never, { id, importedIds, dynamicallyImportedIds } as never);
+  await parse(
+    importer,
+    kind === "static" ? [resolved.id] : [],
+    kind === "dynamic" ? [resolved.id] : [],
+  );
+  if (!resolved.external) {
+    await parse(resolved.id, [], []);
+    return;
+  }
+  const buildEnd = typeof plugin.buildEnd === "object" ? plugin.buildEnd.handler : plugin.buildEnd;
+  await buildEnd!.call(context as never, undefined);
+}
+
 async function runPagesServerDiscovery(
   plugin: ReturnType<typeof createLayoutOwnedGlobalCssPlugin>,
   resolvedIds: Parameters<typeof createContext>[1],
@@ -48,9 +80,7 @@ describe("layout-owned global CSS", () => {
     const layout = path.join(appDir, "dashboard", "layout.tsx");
     const descendant = path.join(appDir, "dashboard", "widget.tsx");
 
-    await resolveId!.call(createContext("rsc", stylesheet) as never, "./global.css", layout, {
-      isEntry: false,
-    });
+    await recordRscImport(plugin, stylesheet, "./global.css", layout);
     await buildStart?.call(createContext("client", stylesheet) as never, {} as never);
 
     const clientResolution = await resolveId!.call(
@@ -69,6 +99,65 @@ describe("layout-owned global CSS", () => {
     expect(load!.call({} as never, clientResolution)).toBe("");
   });
 
+  it("builds the RSC ownership graph without resolving any import again", async () => {
+    // Every RSC import used to be resolved a second time from resolveId,
+    // running the whole resolve chain twice; the graph now comes from the
+    // imports Rolldown already resolved for each parsed module.
+    const appDir = path.resolve("/app");
+    const plugin = createLayoutOwnedGlobalCssPlugin(() => appDir);
+    const resolveId =
+      typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
+    const moduleParsed =
+      typeof plugin.moduleParsed === "object" ? plugin.moduleParsed.handler : plugin.moduleParsed;
+    const layout = path.join(appDir, "dashboard", "layout.tsx");
+    const widget = path.join(appDir, "dashboard", "widget.tsx");
+    const stylesheet = path.join(appDir, "dashboard", "global.css");
+    const dependency = path.resolve("/node_modules/ui/index.js");
+
+    let resolveCalls = 0;
+    const countingContext = (environmentName: string) => ({
+      environment: { name: environmentName },
+      async resolve() {
+        resolveCalls++;
+        return { id: stylesheet };
+      },
+    });
+
+    for (const [id, importedIds] of [
+      [layout, [stylesheet, widget, dependency]],
+      [widget, []],
+      [stylesheet, []],
+      [dependency, []],
+    ] as const) {
+      await moduleParsed!.call(countingContext("rsc") as never, {
+        id,
+        importedIds,
+        dynamicallyImportedIds: [],
+      } as never);
+    }
+    // RSC resolveId no longer resolves anything.
+    await expect(
+      resolveId!.call(countingContext("rsc") as never, "./global.css", layout, { isEntry: false }),
+    ).resolves.toBeNull();
+    expect(resolveCalls).toBe(0);
+
+    // A dependency outside every owning layout can't own an import: no resolution.
+    await expect(
+      resolveId!.call(countingContext("client") as never, "./x", path.resolve("/node_modules/ui/x.js"), {
+        isEntry: false,
+      }),
+    ).resolves.toBeNull();
+    expect(resolveCalls).toBe(0);
+
+    // A descendant of the owning layout resolves once and is deduplicated.
+    await expect(
+      resolveId!.call(countingContext("client") as never, "./global.css", widget, {
+        isEntry: false,
+      }),
+    ).resolves.toSatisfy((id: unknown) => typeof id === "string" && id.charCodeAt(0) === 0);
+    expect(resolveCalls).toBe(1);
+  });
+
   it("deduplicates descendant client imports without affecting siblings or CSS Modules", async () => {
     const appDir = path.resolve("/app");
     const plugin = createLayoutOwnedGlobalCssPlugin(() => appDir);
@@ -81,11 +170,7 @@ describe("layout-owned global CSS", () => {
     const descendant = path.join(appDir, "dashboard", "widget.tsx");
     const sibling = path.join(appDir, "marketing", "widget.tsx");
 
-    await expect(
-      resolveId!.call(createContext("rsc", stylesheet) as never, "./global.css", layout, {
-        isEntry: false,
-      }),
-    ).resolves.toEqual({ id: stylesheet });
+    await recordRscImport(plugin, stylesheet, "./global.css", layout);
 
     const dedupedId = await resolveId!.call(
       createContext("client", stylesheet) as never,
@@ -131,32 +216,10 @@ describe("layout-owned global CSS", () => {
     const template = path.join(appDir, "account", "template.tsx");
     const templateStylesheet = path.join(appDir, "account", "template.css");
 
-    await resolveId!.call(
-      createContext("rsc", { "./global.css": stylesheet }) as never,
-      "./global.css",
-      helper,
-      { isEntry: false },
-    );
-    await resolveId!.call(
-      createContext("rsc", { "./shared": helper }) as never,
-      "./shared",
-      layout,
-      {
-        isEntry: false,
-      },
-    );
-    await resolveId!.call(
-      createContext("rsc", { "./template.css": templateStylesheet }) as never,
-      "./template.css",
-      template,
-      { isEntry: false },
-    );
-    await resolveId!.call(
-      createContext("rsc", { "./global.css?inline": `${stylesheet}?inline` }) as never,
-      "./global.css?inline",
-      layout,
-      { isEntry: false },
-    );
+    await recordRscImport(plugin, { "./global.css": stylesheet }, "./global.css", helper);
+    await recordRscImport(plugin, { "./shared": helper }, "./shared", layout);
+    await recordRscImport(plugin, { "./template.css": templateStylesheet }, "./template.css", template);
+    await recordRscImport(plugin, { "./global.css?inline": `${stylesheet}?inline` }, "./global.css?inline", layout);
 
     await expect(
       resolveId!.call(
@@ -211,24 +274,9 @@ describe("layout-owned global CSS", () => {
     const template = path.join(appDir, "account", "template.mdx");
     const templateStylesheet = path.join(appDir, "account", "template.css");
 
-    await resolveId!.call(
-      createContext("rsc", { "./global.css": layoutStylesheet }) as never,
-      "./global.css",
-      layoutHelper,
-      { isEntry: false },
-    );
-    await resolveId!.call(
-      createContext("rsc", { "./shared": layoutHelper }) as never,
-      "./shared",
-      layout,
-      { isEntry: false },
-    );
-    await resolveId!.call(
-      createContext("rsc", { "./template.css": templateStylesheet }) as never,
-      "./template.css",
-      template,
-      { isEntry: false },
-    );
+    await recordRscImport(plugin, { "./global.css": layoutStylesheet }, "./global.css", layoutHelper);
+    await recordRscImport(plugin, { "./shared": layoutHelper }, "./shared", layout);
+    await recordRscImport(plugin, { "./template.css": templateStylesheet }, "./template.css", template);
 
     await expect(
       resolveId!.call(
@@ -253,12 +301,7 @@ describe("layout-owned global CSS", () => {
 
     const unconfiguredLayout = path.join(appDir, "legacy", "layout.tsx");
     const unconfiguredStylesheet = path.join(appDir, "legacy", "global.css");
-    await resolveId!.call(
-      createContext("rsc", unconfiguredStylesheet) as never,
-      "./global.css",
-      unconfiguredLayout,
-      { isEntry: false },
-    );
+    await recordRscImport(plugin, unconfiguredStylesheet, "./global.css", unconfiguredLayout);
     await expect(
       resolveId!.call(
         createContext("client", unconfiguredStylesheet) as never,
@@ -281,18 +324,8 @@ describe("layout-owned global CSS", () => {
     const marketingClient = path.resolve("/project/src/components/marketing-client.tsx");
     const sharedStyles = path.resolve("/project/packages/design-system/global.css");
 
-    await resolveId!.call(
-      createContext("rsc", { "@shared/dashboard-client": dashboardClient }) as never,
-      "@shared/dashboard-client",
-      dashboardLayout,
-      { isEntry: false },
-    );
-    await resolveId!.call(
-      createContext("rsc", { "@design/global.css": sharedStyles }) as never,
-      "@design/global.css",
-      dashboardClient,
-      { isEntry: false },
-    );
+    await recordRscImport(plugin, { "@shared/dashboard-client": dashboardClient }, "@shared/dashboard-client", dashboardLayout);
+    await recordRscImport(plugin, { "@design/global.css": sharedStyles }, "@design/global.css", dashboardClient);
 
     await expect(
       resolveId!.call(
@@ -330,19 +363,9 @@ describe("layout-owned global CSS", () => {
     const sharedStyles = path.resolve("/project/src/components/shared.css");
 
     for (const importer of [dashboardLayout, marketingPage]) {
-      await resolveId!.call(
-        createContext("rsc", { "@shared/client": sharedClient }) as never,
-        "@shared/client",
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { "@shared/client": sharedClient }, "@shared/client", importer);
     }
-    await resolveId!.call(
-      createContext("rsc", { "./shared.css": sharedStyles }) as never,
-      "./shared.css",
-      sharedClient,
-      { isEntry: false },
-    );
+    await recordRscImport(plugin, { "./shared.css": sharedStyles }, "./shared.css", sharedClient);
 
     await expect(
       resolveId!.call(
@@ -374,12 +397,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", inner, sharedClient],
       ["./shared.css", sharedClient, sharedStyles],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await expect(
@@ -416,14 +434,9 @@ describe("layout-owned global CSS", () => {
         typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
       expect(resolveId).toBeTypeOf("function");
 
-      await resolveId!.call(
-        createContext("rsc", {
+      await recordRscImport(plugin, {
           "design-system": { id: packageEntry, external: true },
-        }) as never,
-        "design-system",
-        layout,
-        { isEntry: false },
-      );
+        }, "design-system", layout);
 
       await expect(
         resolveId!.call(
@@ -453,16 +466,9 @@ describe("layout-owned global CSS", () => {
       const resolveId =
         typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
 
-      await expect(
-        resolveId!.call(
-          createContext("rsc", {
+      await recordRscImport(plugin, {
             "design-system": { id: packageEntry, external: true },
-          }) as never,
-          "design-system",
-          layout,
-          { isEntry: false },
-        ),
-      ).resolves.toBeNull();
+          }, "design-system", layout);
 
       await expect(
         resolveId!.call(
@@ -499,12 +505,7 @@ describe("layout-owned global CSS", () => {
         typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
       expect(resolveId).toBeTypeOf("function");
 
-      await resolveId!.call(
-        createContext("rsc", { "design-system": { id: packageEntry, external: true } }) as never,
-        "design-system",
-        layout,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { "design-system": { id: packageEntry, external: true } }, "design-system", layout);
 
       await expect(
         resolveId!.call(
@@ -545,12 +546,7 @@ describe("layout-owned global CSS", () => {
       const resolveId =
         typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
 
-      await resolveId!.call(
-        createContext("rsc", (source) => resolutions.get(source) ?? null) as never,
-        "package-a",
-        layout,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, (source) => resolutions.get(source) ?? null, "package-a", layout);
 
       await expect(
         resolveId!.call(
@@ -583,13 +579,13 @@ describe("layout-owned global CSS", () => {
         const plugin = createLayoutOwnedGlobalCssPlugin(() => appDir);
         const resolveId =
           typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
-        const context = createContext("rsc", (source, importer) => {
+        const resolvedIds = (source: string, importer?: string) => {
           if (source === "design-system") return { id: packageEntry, external: true };
           if (source === "./theme-value" && importer === packageEntry) return resolvedStylesheet;
           return null;
-        });
+        };
 
-        await resolveId!.call(context as never, "design-system", layout, { isEntry: false });
+        await recordRscImport(plugin, resolvedIds, "design-system", layout);
         await expect(
           resolveId!.call(
             createContext("client", { "./theme-value": resolvedStylesheet }) as never,
@@ -628,15 +624,12 @@ describe("layout-owned global CSS", () => {
       const plugin = createLayoutOwnedGlobalCssPlugin(() => appDir);
       const resolveId =
         typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
-      const context = createContext(
-        "rsc",
-        (source, importer) =>
-          resolutions.get(importer ? `${importer}:${source}` : source) ??
-          resolutions.get(source) ??
-          null,
-      );
+      const resolvedIds = (source: string, importer?: string) =>
+        resolutions.get(importer ? `${importer}:${source}` : source) ??
+        resolutions.get(source) ??
+        null;
       for (const packageName of ["package-a", "package-b"]) {
-        await resolveId!.call(context as never, packageName, layout, { isEntry: false });
+        await recordRscImport(plugin, resolvedIds, packageName, layout);
       }
 
       for (const { entry, styles } of packageData) {
@@ -668,9 +661,7 @@ describe("layout-owned global CSS", () => {
     for (const query of ["?cache=1", "?theme=dark#fragment"]) {
       const source = `./global.css${query}`;
       const resolved = `${stylesheet}${query}`;
-      await resolveId!.call(createContext("rsc", { [source]: resolved }) as never, source, layout, {
-        isEntry: false,
-      });
+      await recordRscImport(plugin, { [source]: resolved }, source, layout);
       await expect(
         resolveId!.call(createContext("client", { [source]: resolved }) as never, source, client, {
           isEntry: false,
@@ -706,14 +697,7 @@ describe("layout-owned global CSS", () => {
       await fs.mkdir(path.dirname(stylesheet), { recursive: true });
       await fs.writeFile(stylesheet, ".alias { color: green; }\n");
 
-      await expect(
-        resolveId!.call(
-          createContext("rsc", { "@/styles/global": stylesheet }) as never,
-          "@/styles/global",
-          layout,
-          { isEntry: false },
-        ),
-      ).resolves.toEqual({ id: stylesheet });
+      await recordRscImport(plugin, { "@/styles/global": stylesheet }, "@/styles/global", layout);
       await expect(
         resolveId!.call(
           createContext("client", { "@/styles/global": stylesheet }) as never,
@@ -740,14 +724,7 @@ describe("layout-owned global CSS", () => {
           typeof queriedPlugin.resolveId === "object"
             ? queriedPlugin.resolveId.handler
             : queriedPlugin.resolveId;
-        await expect(
-          queriedResolveId!.call(
-            createContext("rsc", { "@/styles/value": resolved }) as never,
-            "@/styles/value",
-            layout,
-            { isEntry: false },
-          ),
-        ).resolves.toBeNull();
+        await recordRscImport(queriedPlugin, { "@/styles/value": resolved }, "@/styles/value", layout);
         await expect(
           queriedResolveId!.call(
             createContext("client", { "@/styles/value": resolved }) as never,
@@ -782,14 +759,7 @@ describe("layout-owned global CSS", () => {
       );
       await fs.writeFile(stylesheet, ".package-export { color: purple; }\n");
 
-      await expect(
-        resolveId!.call(
-          createContext("rsc", { "theme-package/styles": stylesheet }) as never,
-          "theme-package/styles",
-          layout,
-          { isEntry: false },
-        ),
-      ).resolves.toEqual({ id: stylesheet });
+      await recordRscImport(plugin, { "theme-package/styles": stylesheet }, "theme-package/styles", layout);
       await expect(
         resolveId!.call(
           createContext("client", { "theme-package/styles": stylesheet }) as never,
@@ -806,14 +776,7 @@ describe("layout-owned global CSS", () => {
           typeof queriedPlugin.resolveId === "object"
             ? queriedPlugin.resolveId.handler
             : queriedPlugin.resolveId;
-        await expect(
-          queriedResolveId!.call(
-            createContext("rsc", { "theme-package/value": resolved }) as never,
-            "theme-package/value",
-            layout,
-            { isEntry: false },
-          ),
-        ).resolves.toBeNull();
+        await recordRscImport(queriedPlugin, { "theme-package/value": resolved }, "theme-package/value", layout);
         await expect(
           queriedResolveId!.call(
             createContext("client", { "theme-package/value": resolved }) as never,
@@ -833,33 +796,16 @@ describe("layout-owned global CSS", () => {
     const plugin = createLayoutOwnedGlobalCssPlugin(() => appDir);
     const resolveId =
       typeof plugin.resolveId === "object" ? plugin.resolveId.handler : plugin.resolveId;
-    const resolveDynamicImport =
-      typeof plugin.resolveDynamicImport === "object"
-        ? plugin.resolveDynamicImport.handler
-        : plugin.resolveDynamicImport;
     expect(resolveId).toBeTypeOf("function");
-    expect(resolveDynamicImport).toBeTypeOf("function");
 
     const layout = path.join(appDir, "dashboard", "layout.tsx");
     const dynamicClient = path.join(appDir, "dashboard", "dynamic-client.tsx");
     const layoutStylesheet = path.join(appDir, "dashboard", "layout.css");
     const stylesheet = path.join(appDir, "dashboard", "dynamic.css");
 
-    await resolveId!.call(createContext("rsc", layoutStylesheet) as never, "./layout.css", layout, {
-      isEntry: false,
-    });
-    await resolveDynamicImport!.call(
-      createContext("rsc", dynamicClient) as never,
-      "./dynamic-client",
-      layout,
-      { attributes: {}, importerAttributes: {}, importerRawId: layout },
-    );
-    await resolveId!.call(
-      createContext("rsc", stylesheet) as never,
-      "./dynamic.css",
-      dynamicClient,
-      { isEntry: false },
-    );
+    await recordRscImport(plugin, layoutStylesheet, "./layout.css", layout);
+    await recordRscImport(plugin, dynamicClient, "./dynamic-client", layout, "dynamic");
+    await recordRscImport(plugin, stylesheet, "./dynamic.css", dynamicClient);
 
     await expect(
       resolveId!.call(
@@ -919,12 +865,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await appResolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(appBuildPlugin, { [source]: resolved }, source, importer);
     }
 
     await runPagesServerDiscovery(appBuildPlugin, resolvedIds);
@@ -1001,12 +942,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await expect(
@@ -1059,12 +995,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await expect(
@@ -1128,12 +1059,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await expect(
@@ -1190,12 +1116,7 @@ describe("layout-owned global CSS", () => {
       ["../../src/shared-client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await resolveId!.call(
@@ -1257,12 +1178,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     const clientResolution = await resolveId!.call(
@@ -1346,12 +1262,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await expect(
@@ -1475,12 +1386,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await expect(
@@ -1540,12 +1446,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await expect(
@@ -1600,12 +1501,7 @@ describe("layout-owned global CSS", () => {
       ["@shared/client", appHelper, sharedClient],
       ["./shared.css", sharedClient, stylesheet],
     ] as const) {
-      await resolveId!.call(
-        createContext("rsc", { [source]: resolved }) as never,
-        source,
-        importer,
-        { isEntry: false },
-      );
+      await recordRscImport(plugin, { [source]: resolved }, source, importer);
     }
 
     await expect(

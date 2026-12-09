@@ -355,9 +355,9 @@ export default function Page() {
 
 // Ported from Next.js: test/integration/image-optimizer/test/util.ts
 // https://github.com/vercel/next.js/blob/v16.2.6/test/integration/image-optimizer/test/util.ts
-// The Pages Router production server answers `/_next/image` itself. vinext
-// keeps no image cache, so it matches Next.js with the image cache disabled
-// (`images.maximumDiskCacheSize: 0`): every 200 is a MISS.
+// The Pages Router production server answers `/_next/image` itself. With the
+// image cache disabled (`images.maximumDiskCacheSize: 0`, set in the fixture's
+// next.config), every 200 is a MISS, as in Next.js.
 describe("Pages Router production /_next/image cache-state headers", () => {
   let server: Server | undefined;
   let baseUrl: string;
@@ -380,6 +380,13 @@ describe("Pages Router production /_next/image cache-state headers", () => {
     await fs.mkdir(path.join(fixtureDir, "public"), { recursive: true });
     await fs.writeFile(path.join(fixtureDir, "public", "hello world.png"), PNG_1X1);
     await fs.writeFile(path.join(fixtureDir, "public", "icon.svg"), "<svg></svg>");
+    // The Node server keeps an image disk cache (server/node-image-optimization.ts),
+    // so a repeat is a HIT by default, as in Next.js. This suite ports Next's
+    // cache-disabled case, `images.maximumDiskCacheSize: 0`.
+    await fs.writeFile(
+      path.join(fixtureDir, "next.config.mjs"),
+      "export default { images: { maximumDiskCacheSize: 0 } };\n",
+    );
     const outDir = path.join(fixtureDir, "dist");
     await build({
       root: fixtureDir,

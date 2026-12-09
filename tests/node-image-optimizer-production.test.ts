@@ -142,7 +142,16 @@ describe.each(["app", "pages"] as const)(
       await fs.writeFile(path.join(fixtureDir, "public/local.ico"), SOURCE_ICO);
       await fs.writeFile(
         path.join(fixtureDir, "next.config.mjs"),
+        // Next.js 16.4.6 lets a local image source carry a query string only
+        // when images.localPatterns allows it: without the option, its default
+        // [{ pathname: "**", search: "" }] answers `/api/image?kind=…` with 400
+        // '"url" parameter is not allowed' (server/config.ts:786-793,
+        // validateParams in server/image-optimizer.ts:234) before any source
+        // fetch. The API source's query cases need it allowed.
         `export default {
+        images: {
+          localPatterns: [{ pathname: "**", search: "" }, { pathname: "/api/image" }],
+        },
         headers: async () => [{
           source: "/_next/image",
           has: [{ type: "query", key: "dpl", value: "staged-config" }],

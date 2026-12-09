@@ -521,6 +521,68 @@ export function createLayoutOwnedGlobalCssPlugin(
     }
   }
 
+  // The RSC build's parsed modules, and the source files its modules import,
+  // until buildEnd tells the externals (imported, never parsed) apart.
+  const rscParsedIds = new Set<string>();
+  const rscImportedSourceIds = new Set<string>();
+
+  /**
+   * Record one parsed RSC module's resolved imports. A static import carries
+   * its importer's layout owners on; a dynamic one is only an edge, so a
+   * lazily loaded module's CSS stays its own.
+   */
+  function recordRscModule(
+    importer: string,
+    importedIds: readonly string[],
+    dynamicallyImportedIds: readonly string[],
+  ): void {
+    rscParsedIds.add(importer);
+    const importerPath = path.resolve(cleanModuleId(importer));
+    if (
+      importedIds.length > 0 &&
+      isDescendantPath(importerPath, path.resolve(getAppDir())) &&
+      isAppSharedOwner(importerPath)
+    ) {
+      addOwners(importer, [path.dirname(importerPath)]);
+    }
+
+    for (const importedId of importedIds) {
+      if (importedId.startsWith("\0")) continue;
+      const importedPath = cleanModuleId(importedId);
+      if (!path.isAbsolute(importedPath)) continue;
+      addImport(importer, importedId);
+      if (
+        STYLESHEET_RE.test(importedPath) &&
+        !CSS_MODULE_RE.test(importedPath) &&
+        !hasNonStylesheetQuery(importedId)
+      ) {
+        globalStylesheets.add(importedId);
+      }
+      addOwners(importedId, moduleOwners.get(graphModuleId(importer)) ?? []);
+      if (SOURCE_MODULE_RE.test(importedPath)) rscImportedSourceIds.add(importedId);
+    }
+    for (const importedId of dynamicallyImportedIds) {
+      if (!importedId.startsWith("\0")) addImport(importer, importedId, false);
+    }
+  }
+
+  /**
+   * Whether some layout owns any stylesheet the importer could see: it sits
+   * under that layout's folder or inherits the layout as an owner. Without
+   * one, no import of the importer is owned (see the client resolveId).
+   */
+  function mayOwnImport(importer: string, importerPath: string): boolean {
+    const importerOwners = moduleOwners.get(graphModuleId(importer));
+    for (const owners of ownerDirectories.values()) {
+      for (const owner of owners) {
+        if (importerOwners?.has(owner) === true || isDescendantPath(importerPath, owner)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   return {
     name: "vinext:layout-owned-global-css",
     enforce: "pre",
@@ -551,23 +613,45 @@ export function createLayoutOwnedGlobalCssPlugin(
 
     async resolveDynamicImport(source, importer) {
       if (typeof source !== "string" || !importer) return null;
+      // The RSC graph's dynamic edges come from `moduleParsed`, and the client
+      // build records none; only a Pages server build resolves here.
+      if (!isPagesServerEnvironment(this.environment)) return null;
       const resolved = await this.resolve(source, importer, { skipSelf: true });
       if (!resolved || resolved.id.startsWith("\0")) return null;
-      if (this.environment?.name === "rsc") {
-        addImport(importer, resolved.id, false);
-        return null;
-      } else if (isPagesServerEnvironment(this.environment)) {
-        const pagesDir = getPagesDir();
-        if (!pagesDir) return resolved;
-        const normalizedPagesDir = path.resolve(pagesDir);
-        const importerId = graphModuleId(importer);
-        if (isDescendantPath(path.resolve(cleanModuleId(importer)), normalizedPagesDir)) {
-          markPagesConsumer(importer);
-        }
-        if (pagesConsumers.has(importerId)) addPagesImport(importer, resolved.id);
-        return resolved;
+      const pagesDir = getPagesDir();
+      if (!pagesDir) return resolved;
+      const normalizedPagesDir = path.resolve(pagesDir);
+      const importerId = graphModuleId(importer);
+      if (isDescendantPath(path.resolve(cleanModuleId(importer)), normalizedPagesDir)) {
+        markPagesConsumer(importer);
       }
-      return null;
+      if (pagesConsumers.has(importerId)) addPagesImport(importer, resolved.id);
+      return resolved;
+    },
+
+    // The RSC build's import graph, read from each module as Rolldown parses
+    // it: its imports are resolved by then, so the ownership graph needs no
+    // resolution of its own. Resolving every import again from `resolveId`
+    // (as this plugin did) ran the whole resolve chain twice per RSC import.
+    moduleParsed(info) {
+      if (this.environment?.name !== "rsc") return;
+      recordRscModule(info.id, info.importedIds, info.dynamicallyImportedIds);
+    },
+
+    async buildEnd() {
+      if (this.environment?.name !== "rsc") return;
+      // An import Rolldown left external is never parsed, so its source
+      // package is scanned for the CSS it imports.
+      const externals = [...rscImportedSourceIds].filter((id) => !rscParsedIds.has(id));
+      rscImportedSourceIds.clear();
+      rscParsedIds.clear();
+      for (const id of externals) {
+        try {
+          await scanExternalModule(this, id);
+        } catch {
+          pagesScanIsConservative = true;
+        }
+      }
     },
 
     async resolveId(source, importer) {
@@ -589,39 +673,12 @@ export function createLayoutOwnedGlobalCssPlugin(
         return null;
       }
 
-      if (this.environment?.name === "rsc") {
-        if (isDescendantPath(importerPath, normalizedAppDir) && isAppSharedOwner(importerPath)) {
-          addOwners(importer, [path.dirname(importerPath)]);
-        }
-
-        const resolved = await this.resolve(source, importer, { skipSelf: true });
-        if (!resolved || resolved.id.startsWith("\0")) return null;
-
-        const resolvedPath = cleanModuleId(resolved.id);
-        if (!path.isAbsolute(resolvedPath)) return null;
-        const isGlobalStylesheet =
-          STYLESHEET_RE.test(resolvedPath) && !CSS_MODULE_RE.test(resolvedPath);
-        addImport(importer, resolved.id);
-
-        const isStylesheetImport =
-          isGlobalStylesheet && !isNonStylesheetImport(source, resolved.id);
-        if (isStylesheetImport) {
-          globalStylesheets.add(resolved.id);
-        }
-        addOwners(resolved.id, moduleOwners.get(graphModuleId(importer)) ?? []);
-        if (resolved.external) {
-          try {
-            await scanExternalModule(this, resolved.id);
-          } catch {
-            pagesScanIsConservative = true;
-          }
-        }
-
-        return isStylesheetImport ? resolved : null;
-      }
-
       if (this.environment?.name !== "client") return null;
       if (pagesConsumerScanState === "scanning") return null;
+      // An owned import needs an owner the importer sits under or inherits.
+      // Most client imports (every dependency's) have neither, and need no
+      // resolution to tell.
+      if (!mayOwnImport(importer, importerPath)) return null;
 
       const resolved = await this.resolve(source, importer, { skipSelf: true });
       if (!resolved || resolved.external || resolved.id.startsWith("\0")) return null;

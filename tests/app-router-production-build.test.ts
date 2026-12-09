@@ -1571,9 +1571,24 @@ export function GET(request) {
         plugins: [vinext({ appDir: tmpDir })],
         logLevel: "silent",
       });
-      // `next build` (Turbopack) reports the missing export as a build issue.
-      await expect(builder.buildApp()).rejects.toThrow(
-        "./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
+      // `next build` (Turbopack) reports the missing export as a build issue,
+      // printed to stderr unindented. vinext prints it the same way and fails
+      // the build with a one-line error pointing at it, because Vite's CLI
+      // indents every line of an error a plugin throws
+      // (build/build-error-report.ts).
+      const printed: string[] = [];
+      const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+        printed.push(args.map(String).join(" "));
+      });
+      try {
+        await expect(builder.buildApp()).rejects.toThrow(
+          "Build failed with Error, reported above.",
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+      expect(printed.join("\n")).toContain(
+        "> Build error occurred\nError: ./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
       );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -234,17 +234,19 @@ export function collectRuntimeRoots(project: EdgeRuntimeProject): {
       const code = readFile(file);
       declared.set(file, code === null ? null : readDeclaredRuntime(code, file, false));
     }
+    // The runtime each folder's layout declares (the first such layout, in
+    // listing order), so a page's lookup walks its ancestors instead of
+    // scanning every convention file at each level.
+    const layoutRuntimeByDir = new Map<string, Runtime>();
+    for (const [file, runtime] of declared) {
+      if (runtime === null || conventionName(file) !== "layout") continue;
+      const dir = path.dirname(file);
+      if (!layoutRuntimeByDir.has(dir)) layoutRuntimeByDir.set(dir, runtime);
+    }
     const layoutRuntime = (dir: string): Runtime | null => {
       for (let current = dir; ; current = path.dirname(current)) {
-        for (const [file, runtime] of declared) {
-          if (
-            runtime !== null &&
-            path.dirname(file) === current &&
-            conventionName(file) === "layout"
-          ) {
-            return runtime;
-          }
-        }
+        const runtime = layoutRuntimeByDir.get(current);
+        if (runtime !== undefined) return runtime;
         if (current === project.appDir || path.dirname(current) === current) return null;
       }
     };
@@ -472,6 +474,9 @@ export function createEdgeRuntimeConditionsPlugin(
     },
     resolveId: {
       order: "pre",
+      // Bare specifiers only (`isBareSpecifier` decides): without a filter the
+      // hook runs in JS for every resolution of the build.
+      filter: { id: /^(?![./\0#]|[a-z][a-z0-9+.-]*:)/i },
       async handler(id, importer, options) {
         if (!importer || !isBareSpecifier(id) || !appliesTo(this.environment)) return null;
         const importerFile = cleanId(importer);

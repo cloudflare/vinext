@@ -266,9 +266,14 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
     ".transitiveText { margin-top: 19px; }\n",
   );
   fs.writeFileSync(path.join(stylesDir, "page.module.css"), ".pageText { margin-left: 29px; }\n");
+  // A CSS Module: Next.js rejects a global stylesheet imported from anywhere
+  // but the custom App in a Pages-only build (regexCssGlobal in
+  // build/webpack/config/blocks/css/index.ts:23, messages.ts), which
+  // vinext:pages-global-css-imports enforces. The page still pulls it in
+  // only for its side effect, through lib/side-effect.ts.
   fs.writeFileSync(
-    path.join(stylesDir, "side-effect.css"),
-    ".side-effect-text { margin-bottom: 37px; }\n",
+    path.join(stylesDir, "side-effect.module.css"),
+    ".sideEffectText { margin-bottom: 37px; }\n",
   );
   fs.writeFileSync(
     path.join(stylesDir, "type-only.module.css"),
@@ -295,7 +300,10 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
     path.join(libDir, "reexport.ts"),
     'export { transitiveClassName } from "./transitive";\n',
   );
-  fs.writeFileSync(path.join(libDir, "side-effect.ts"), 'import "../styles/side-effect.css";\n');
+  fs.writeFileSync(
+    path.join(libDir, "side-effect.ts"),
+    'import "../styles/side-effect.module.css";\n',
+  );
   fs.writeFileSync(
     path.join(libDir, "type-only.ts"),
     'import "../styles/type-only.module.css";\n' +
@@ -356,7 +364,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "/styles/app.module.css",
       "/styles/transitive.module.css",
       "/styles/page.module.css",
-      "/styles/side-effect.css",
+      "/styles/side-effect.module.css",
     ],
     isrDevStylesheetHrefs: [
       "/styles/global%20style.css",
@@ -375,7 +383,7 @@ function writePagesAppGlobalCssFixture(rootDir: string): PagesAppGlobalCssFixtur
       "styles/app.module.css",
       "styles/transitive.module.css",
     ],
-    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.css"],
+    pageManifestAssets: ["styles/page.module.css", "styles/side-effect.module.css"],
     isrManifestAssets: ["styles/isr.module.css"],
     errorManifestAssets: ["styles/error.module.css"],
     cssMarkers: [
@@ -5197,14 +5205,27 @@ describe("Virtual server entry generation", () => {
       logLevel: "silent",
     });
 
+    // Load the virtual module through the SSR environment with vinext's dev
+    // runner. The entry reaches styled-jsx's CommonJS files inlined (Pages
+    // renders share the registry with the page's `styled-jsx/style` imports,
+    // plugins/styled-jsx.ts), which vinext's runner evaluates with
+    // `module`/`exports` (CommonJsCompatEvaluator in server/dev-module-runner.ts);
+    // `ssrLoadModule`'s plain ESM evaluator has no `module`.
+    const { createDirectRunner } = await import(
+      "../packages/vinext/src/server/dev-module-runner.js"
+    );
+    const runner = createDirectRunner(testServer.environments.ssr);
     try {
-      // Load the virtual module through Vite's SSR pipeline
-      const entry = await testServer.ssrLoadModule("virtual:vinext-server-entry");
+      const entry = (await runner.import("virtual:vinext-server-entry")) as Record<
+        string,
+        unknown
+      >;
 
       // Verify it exports the expected functions
       expect(typeof entry.renderPage).toBe("function");
       expect(typeof entry.handleApiRoute).toBe("function");
     } finally {
+      await runner.close();
       await testServer.close();
     }
   });
@@ -6027,8 +6048,12 @@ describe("Virtual server entry generation", () => {
       const code = typeof loaded === "string" ? loaded : ((loaded as any)?.code ?? "");
 
       // Static import — module-level side effect installs window.next.router.
+      // next/router exports only Next.js's public names (client/router.ts),
+      // so the entry reads wrapWithRouterContext from the hooks the default
+      // export carries (PAGES_CLIENT_ENTRY_HOOKS in shims/router.ts).
+      expect(code).toMatch(/^import\s+Router\s+from\s+["']next\/router["']/m);
       expect(code).toMatch(
-        /^import\s+Router,\s*\{[^}]*\bwrapWithRouterContext\b[^}]*\}\s+from\s+["']next\/router["']/m,
+        /\{[^}]*\bwrapWithRouterContext\b[^}]*\}\s*=\s*Router\[Symbol\.for\("vinext\.pagesClientEntryHooks"\)\]/,
       );
 
       // Defense-in-depth: the original lazy `await import("next/router")`
@@ -7048,22 +7073,35 @@ export const config = { matcher: ["/protected"] };
       );
       await fsp.writeFile(path.join(tmpRoot, "proxy.ts"), "export function middleware() {}\n");
 
-      await expect(
-        build({
-          root: tmpRoot,
-          configFile: false,
-          plugins: [vinext()],
-          logLevel: "silent",
-          build: {
-            outDir: path.join(fixtureOutDir, "server"),
-            ssr: "virtual:vinext-server-entry",
-            rolldownOptions: {
-              output: { entryFileNames: "entry.js" },
+      // `next build` prints the issue to stderr unindented; vinext prints it
+      // the same way and fails the build with a one-line error pointing at it,
+      // because Vite's CLI indents every line of an error a plugin throws
+      // (build/build-error-report.ts).
+      const printed: string[] = [];
+      const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+        printed.push(args.map(String).join(" "));
+      });
+      try {
+        await expect(
+          build({
+            root: tmpRoot,
+            configFile: false,
+            plugins: [vinext()],
+            logLevel: "silent",
+            build: {
+              outDir: path.join(fixtureOutDir, "server"),
+              ssr: "virtual:vinext-server-entry",
+              rolldownOptions: {
+                output: { entryFileNames: "entry.js" },
+              },
             },
-          },
-        }),
-      ).rejects.toThrow(
-        "./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
+          }),
+        ).rejects.toThrow("Build failed with Error, reported above.");
+      } finally {
+        errorSpy.mockRestore();
+      }
+      expect(printed.join("\n")).toContain(
+        "> Build error occurred\nError: ./proxy.ts\nError: Proxy is missing expected function export name\nThis function is what Next.js runs for every request handled by this proxy (previously called middleware).",
       );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -12532,15 +12570,18 @@ describe("Pages production asset manifest reuse", () => {
         await fsp.mkdir(path.join(root, "pages"));
         await fsp.writeFile(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
         await fsp.writeFile(path.join(root, "pages", "_app.tsx"), PAGES_APP_COMPONENT);
+        // A CSS Module: Next.js allows global stylesheets only in the custom
+        // App of a Pages-only build (build/webpack/config/blocks/css/index.ts:23),
+        // as vinext:pages-global-css-imports enforces.
         await fsp.writeFile(
           path.join(root, "pages", "index.tsx"),
           `
-import "./style.css";
+import "./style.module.css";
 export const getServerSideProps = () => ({ props: {} });
 export default function Page() { return <p>manifest reuse</p>; }
 `,
         );
-        await fsp.writeFile(path.join(root, "pages", "style.css"), "p { color: red }");
+        await fsp.writeFile(path.join(root, "pages", "style.module.css"), ".text { color: red }");
         await fsp.copyFile(
           path.join(root, "pages", "index.tsx"),
           path.join(root, "pages", "other.tsx"),
