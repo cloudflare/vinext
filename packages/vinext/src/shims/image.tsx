@@ -125,14 +125,65 @@ function warnFillImageSizes(img: HTMLImageElement, sizesInput: string | undefine
   }
 }
 
+function resolveAgainstDocumentBase(url: string): string | null {
+  const baseURI = typeof document !== "undefined" ? document.baseURI : undefined;
+  try {
+    return (baseURI ? new URL(url, baseURI) : new URL(url)).href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether `loadedSrc` (an absolute `img.currentSrc`) is one of the candidate
+ * URLs in `srcSet` (or matches `fallbackSrc` when no `srcSet` is present).
+ *
+ * In that case the img is already showing an image from this set and selects
+ * any further candidate itself, so no new preload is emitted: a preload for a
+ * smaller candidate can be fetched without ever being used, and a larger one
+ * is fetched by the img when the update commits.
+ *
+ * Ported from Next.js: https://github.com/vercel/next.js/pull/102874
+ */
+export function isLoadedCandidate(
+  loadedSrc: string | null,
+  srcSet: string | undefined,
+  fallbackSrc?: string,
+): boolean {
+  if (!loadedSrc) {
+    return false;
+  }
+  if (srcSet) {
+    // `generateImageAttributes` joins `<url> <descriptor>` candidates with ', '.
+    // If a custom loader's URL doesn't split cleanly, nothing matches and the
+    // preload is emitted as before.
+    return srcSet.split(", ").some((candidate) => {
+      const separatorIndex = candidate.lastIndexOf(" ");
+      if (separatorIndex === -1) {
+        return false;
+      }
+      const url = candidate.slice(0, separatorIndex);
+      return resolveAgainstDocumentBase(url) === loadedSrc;
+    });
+  }
+  if (fallbackSrc) {
+    return resolveAgainstDocumentBase(fallbackSrc) === loadedSrc;
+  }
+  return false;
+}
+
 function preloadImageResource(input: {
   shouldPreload: boolean;
+  loadedSrc: string | null;
   src: string;
   srcSet?: string;
   sizes?: string;
   fetchPriority?: ReactDOM.PreloadOptions["fetchPriority"];
 }): void {
   if (!input.shouldPreload) return;
+  if (isLoadedCandidate(input.loadedSrc, input.srcSet, input.sizes ? input.src : undefined)) {
+    return;
+  }
   if (typeof ReactDOM.preload !== "function") return;
   ReactDOM.preload(input.src, {
     as: "image",
@@ -248,6 +299,18 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   // (image-component.tsx: `showAltText`, set by the img's error handler).
   const [showAltText, setShowAltText] = useState(false);
 
+  // The candidate URL the img loaded. Only set on the client, after load.
+  // Used to skip redundant client-side preloads when `sizes` changes while
+  // the already-loaded candidate is still in the current `srcSet`.
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const recordLoadedSrc = shouldPreload
+    ? (img: HTMLImageElement) => {
+        if (img.naturalWidth > 0 && img.currentSrc && (img.srcset || img.sizes)) {
+          setLoadedSrc(img.currentSrc);
+        }
+      }
+    : undefined;
+
   const markBlurComplete = () => {
     if (placeholder !== "blur") return;
     setCompletedBlurSrc((current) => (current === src ? current : src));
@@ -271,6 +334,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
       // distinguish success from error — a failed image has naturalWidth === 0.
       // Ported from Next.js: https://github.com/vercel/next.js/pull/93209
       if (img.complete && img.naturalWidth > 0) {
+        recordLoadedSrc?.(img);
         markBlurComplete();
         const currentOnLoad = onLoadRef.current;
         const currentOnLoadingComplete = onLoadingCompleteRef.current;
@@ -315,12 +379,14 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
             markBlurComplete();
           }
         : undefined;
-  const handleLoad = checkFillSizes
-    ? (e: React.SyntheticEvent<HTMLImageElement>) => {
-        handleUserLoad?.(e);
-        checkFillSizes(e.currentTarget);
-      }
-    : handleUserLoad;
+  const handleLoad =
+    handleUserLoad || checkFillSizes || recordLoadedSrc
+      ? (e: React.SyntheticEvent<HTMLImageElement>) => {
+          recordLoadedSrc?.(e.currentTarget);
+          handleUserLoad?.(e);
+          checkFillSizes?.(e.currentTarget);
+        }
+      : undefined;
 
   const handleError = (e: React.SyntheticEvent<HTMLImageElement>) => {
     // If the real image fails to load, this will ensure "alt" is visible.
@@ -348,6 +414,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
         : undefined;
     preloadImageResource({
       shouldPreload,
+      loadedSrc,
       src: renderedSrc,
       fetchPriority: priorityFetchPriority,
     });
@@ -377,6 +444,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     const resolvedSrc = loader({ src, width: imgWidth ?? 0, quality: resolvedQuality });
     preloadImageResource({
       shouldPreload,
+      loadedSrc,
       src: resolvedSrc,
       sizes,
       fetchPriority: priorityFetchPriority,
@@ -433,6 +501,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
       const imageSizes = sizes ?? "100vw";
       preloadImageResource({
         shouldPreload,
+        loadedSrc,
         src,
         sizes: imageSizes,
         fetchPriority: priorityFetchPriority,
@@ -469,6 +538,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
       };
       preloadImageResource({
         shouldPreload,
+        loadedSrc,
         src,
         sizes,
         fetchPriority: priorityFetchPriority,
@@ -546,6 +616,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   const imageSizes = sizes ?? (fill ? "100vw" : undefined);
   preloadImageResource({
     shouldPreload,
+    loadedSrc,
     src: optimizedSrc,
     srcSet,
     sizes: imageSizes,
