@@ -10,6 +10,7 @@
  * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/error-boundary/error-boundary.test.ts
  */
 import { describe, it, expect, beforeAll, vi } from "vite-plus/test";
+import React from "react";
 
 // Mock next/navigation since it's a virtual module provided by the vinext plugin.
 // We only need usePathname for the NotFoundBoundary wrapper, not for the static
@@ -367,6 +368,7 @@ describe("RedirectBoundary digest classification", () => {
     getDerivedStateFromError(error: unknown): {
       redirect: string | null;
       redirectType: "push" | "replace" | null;
+      redirectError: unknown;
     };
   } | null = null;
 
@@ -384,6 +386,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/?auth=required",
       redirectType: "replace",
+      redirectError: e,
     });
   });
 
@@ -396,6 +399,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/login",
       redirectType: "push",
+      redirectError: e,
     });
   });
 
@@ -408,6 +412,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "javascript:window.location.assign('/boom');",
       redirectType: "replace",
+      redirectError: e,
     });
   });
 
@@ -420,6 +425,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "/docs%2Fguide%3Bpart",
       redirectType: "replace",
+      redirectError: e,
     });
   });
 
@@ -432,6 +438,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: "",
       redirectType: "replace",
+      redirectError: e,
     });
   });
 
@@ -470,6 +477,7 @@ describe("RedirectBoundary digest classification", () => {
     expect(RedirectErrorBoundaryClass?.getDerivedStateFromError(e)).toEqual({
       redirect: null,
       redirectType: null,
+      redirectError: null,
     });
   });
 });
@@ -511,36 +519,142 @@ describe("isRedirectToCurrentUrl", () => {
 });
 
 describe("RedirectBoundary reset", () => {
-  type RedirectState = {
-    redirect: string | null;
-    redirectType: "push" | "replace" | null;
-    previousResetKey: string | null;
-  };
-  let getDerivedStateFromProps:
-    | ((props: { resetKey?: string | null }, state: RedirectState) => RedirectState | null)
-    | null = null;
+  let mod: typeof import("../packages/vinext/src/shims/error-boundary.js");
 
   beforeAll(async () => {
-    const mod = await import("../packages/vinext/src/shims/error-boundary.js");
-    getDerivedStateFromProps = (props, state) =>
-      mod.RedirectErrorBoundary.getDerivedStateFromProps(props, state);
+    mod = await import("../packages/vinext/src/shims/error-boundary.js");
   });
 
   // A javascript: redirect is refused by the router, so HandleRedirect never
   // resets the boundary; navigating to another route must clear it.
   it("drops a pending redirect when the route reset key changes", () => {
-    const state: RedirectState = {
+    const children = "page";
+    const state = {
       redirect: "javascript:alert(1)",
-      redirectType: "replace",
+      redirectType: "replace" as const,
+      redirectError: new Error("NEXT_REDIRECT"),
       previousResetKey: "/redirecting",
+      previousChildren: children,
     };
+    const getDerivedStateFromProps = (resetKey: string) =>
+      mod.RedirectErrorBoundary.getDerivedStateFromProps({ children, resetKey }, state);
 
-    expect(getDerivedStateFromProps?.({ resetKey: "/redirecting" }, state)).toBeNull();
-    expect(getDerivedStateFromProps?.({ resetKey: "/trigger" }, state)).toEqual({
+    expect(getDerivedStateFromProps("/redirecting")).toBeNull();
+    expect(getDerivedStateFromProps("/trigger")).toEqual({
       redirect: null,
       redirectType: null,
+      redirectError: null,
       previousResetKey: "/trigger",
+      previousChildren: children,
     });
+  });
+});
+
+// Drives RedirectErrorBoundary's lifecycle methods by hand, as React would,
+// without a DOM renderer.
+describe("RedirectBoundary follows a redirect once", () => {
+  type BoundaryProps = { children?: React.ReactNode; resetKey?: string | null };
+  let mod: typeof import("../packages/vinext/src/shims/error-boundary.js");
+
+  beforeAll(async () => {
+    mod = await import("../packages/vinext/src/shims/error-boundary.js");
+  });
+
+  function createRedirectError(target: string) {
+    return createErrorWithDigest("NEXT_REDIRECT", `NEXT_REDIRECT;replace;${target};307;`);
+  }
+
+  function mountBoundary(props: BoundaryProps) {
+    const boundary = new mod.RedirectErrorBoundary(props);
+    // setState outside a renderer: apply the update straight away.
+    boundary.setState = (update) => {
+      boundary.state = { ...boundary.state, ...(update as object) };
+    };
+    return {
+      boundary,
+      catchError(error: unknown) {
+        boundary.state = {
+          ...boundary.state,
+          ...mod.RedirectErrorBoundary.getDerivedStateFromError(error),
+        };
+      },
+      receiveProps(nextProps: BoundaryProps) {
+        Reflect.set(boundary, "props", nextProps);
+        const derived = mod.RedirectErrorBoundary.getDerivedStateFromProps(
+          nextProps,
+          boundary.state,
+        );
+        if (derived) boundary.state = { ...boundary.state, ...derived };
+      },
+      /** The reset HandleRedirect calls once it follows the redirect, if rendered. */
+      renderedRedirect(): { redirect: string; reset: () => void } | null {
+        const element = boundary.render();
+        if (!React.isValidElement<{ redirect: string; reset: () => void }>(element)) return null;
+        return element.props;
+      },
+    };
+  }
+
+  // A newer navigation that supersedes the redirect navigation renders the
+  // boundary's reset while the redirecting tree is still mounted.
+  it("does not follow a redirect again when the same tree throws it after the reset", () => {
+    const tree = mountBoundary({ children: "redirecting page", resetKey: "/redir" });
+    const error = createRedirectError("/redir/index");
+
+    tree.catchError(error);
+    const handle = tree.renderedRedirect();
+    expect(handle?.redirect).toBe("/redir/index");
+    handle?.reset();
+    expect(tree.boundary.render()).toBe("redirecting page");
+
+    tree.catchError(error);
+    expect(tree.boundary.render()).toBeNull();
+    // A client component's redirect() throws a new error each render.
+    tree.catchError(createRedirectError("/redir/index"));
+    expect(tree.boundary.render()).toBeNull();
+  });
+
+  it("follows the redirect again once the children have committed", () => {
+    const tree = mountBoundary({ children: "redirecting page", resetKey: "/redir" });
+    const error = createRedirectError("/redir/index");
+
+    tree.catchError(error);
+    tree.renderedRedirect()?.reset();
+    tree.boundary.componentDidUpdate();
+
+    tree.catchError(error);
+    expect(tree.renderedRedirect()?.redirect).toBe("/redir/index");
+  });
+
+  // The root boundary has no reset key: a newly committed tree is what lets it
+  // render its children again.
+  it("renders new children again, and follows a redirect the new tree throws", () => {
+    const tree = mountBoundary({ children: "redirecting layout" });
+    const error = createRedirectError("/login");
+
+    tree.catchError(error);
+    tree.renderedRedirect()?.reset();
+    tree.catchError(error);
+    expect(tree.boundary.render()).toBeNull();
+
+    tree.receiveProps({ children: "next page" });
+    expect(tree.boundary.render()).toBe("next page");
+    // The old tree's redirect is still the one already followed...
+    tree.catchError(error);
+    expect(tree.boundary.render()).toBeNull();
+    // ...but the new tree throwing the same redirect is a new one.
+    tree.receiveProps({ children: "another page" });
+    tree.catchError(createRedirectError("/login"));
+    expect(tree.renderedRedirect()?.redirect).toBe("/login");
+  });
+
+  it("keeps the pending redirect when the children are unchanged", () => {
+    const children = "redirecting page";
+    const tree = mountBoundary({ children, resetKey: "/redir" });
+
+    tree.catchError(createRedirectError("/redir/index"));
+    tree.receiveProps({ children, resetKey: "/redir" });
+    expect(tree.renderedRedirect()?.redirect).toBe("/redir/index");
   });
 });
 
