@@ -1,0 +1,324 @@
+/**
+ * `outputFileTracingIncludes` / `outputFileTracingExcludes` for the server
+ * outputs that ship files from disk: Nitro's `.output/server` and
+ * `output: "standalone"`.
+ *
+ * Next.js adds each include glob (relative to the project root) to the trace
+ * of every route its key matches, and drops each exclude glob from it
+ * (packages/next/src/build/collect-build-traces.ts). vinext builds one server
+ * for every route, so the route keys can't narrow what that server ships:
+ * every key's includes go into the whole output. An exclude keyed to some
+ * routes would drop files the other routes still need, so only excludes every
+ * route gets apply.
+ */
+import fs from "node:fs";
+import path, { toSlash } from "pathslash";
+
+type OutputFileTracingConfig = {
+  outputFileTracingIncludes: Record<string, string[]>;
+  outputFileTracingExcludes: Record<string, string[]>;
+};
+
+export type OutputFileTracingFile = {
+  /** The file on disk. */
+  source: string;
+  /** Its path in the server output, relative to the output's root. */
+  target: string;
+};
+
+export type OutputFileTracing = {
+  /** Included files, minus the excluded ones. */
+  includes: OutputFileTracingFile[];
+  /** Whether the file at this output-relative path is excluded. */
+  isExcluded: (target: string) => boolean;
+};
+
+function globsOf(record: Record<string, string[]>): string[] {
+  return [...new Set(Object.values(record).flat())];
+}
+
+/**
+ * Keys that match every trace Next.js copies into its server output: each
+ * route (`picomatch(key, { dot: true, contains: true })`, checked against `/`,
+ * nested and dynamic routes) and the shared `next-server` and
+ * `instrumentation` traces. vinext's one server holds all of them. `/`, `/**`
+ * and `*` + `/**` match every route but not the shared traces, and `/*` misses
+ * the `/` route.
+ */
+const EVERY_ROUTE_KEYS: ReadonlySet<string> = new Set(["*", "**", "**/*"]);
+
+function keyAppliesToEveryRoute(key: string): boolean {
+  return EVERY_ROUTE_KEYS.has(key);
+}
+
+function sharedExcludeGlobs(excludes: Record<string, string[]>): string[] {
+  const routeKeys = Object.keys(excludes).filter((key) => !keyAppliesToEveryRoute(key));
+  if (routeKeys.length > 0) {
+    console.warn(
+      `[vinext] outputFileTracingExcludes for ${routeKeys.map((key) => JSON.stringify(key)).join(", ")} ` +
+        "are ignored: vinext builds one server for every route, so it can't leave files out for some routes only. " +
+        'Key the excludes with "*" to leave them out of the whole server.',
+    );
+  }
+  return globsOf(
+    Object.fromEntries(Object.entries(excludes).filter(([key]) => keyAppliesToEveryRoute(key))),
+  );
+}
+
+/**
+ * Where a file goes in a server output: a package file under
+ * `node_modules/<name>/` (the output's packages are flat, as Nitro's and the
+ * standalone copy lay them out), any other file at its path from the project
+ * root. Files outside the project root that aren't in a package have no place
+ * in the output.
+ */
+function outputFileTracingTarget(root: string, filePath: string): string | null {
+  const file = toSlash(filePath);
+  const relative = path.relative(root, file);
+  const inRoot = !(
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith("../") ||
+    path.isAbsolute(relative)
+  );
+  // Below the root, only its own path can place a package file: the root
+  // itself may sit under a node_modules directory.
+  const placed = inRoot ? `/${relative}` : file;
+  const index = placed.lastIndexOf("/node_modules/");
+  if (index !== -1) {
+    const subpath = placed.slice(index + "/node_modules/".length);
+    const segments = subpath.split("/");
+    const nameLength = segments[0]?.startsWith("@") ? 2 : 1;
+    if (segments.length > nameLength) return `node_modules/${subpath}`;
+  }
+  return inRoot ? relative : null;
+}
+
+type MatchedFile = { matched: string; source: string };
+
+/**
+ * Visits the files at an include match: the file itself, or every file below
+ * a matched directory, links included. Turbopack matches each include glob and
+ * `<glob>/**` (`include_glob_pattern` in crates/next-api/src/nft.rs).
+ */
+function visitFilesAt(
+  matched: string,
+  isInOutput: (file: string) => boolean,
+  /**
+   * Paths already visited, from any glob: a broad glob also matches every
+   * directory above a file, and each is walked only once.
+   */
+  visited: Set<string>,
+  visit: (file: MatchedFile) => void,
+  /** Real paths of the directories above, to stop at a link cycle. */
+  ancestors: ReadonlySet<string> = new Set(),
+): void {
+  if (visited.has(matched)) return;
+  let source: string;
+  let stats: fs.Stats;
+  try {
+    source = fs.realpathSync(matched);
+    stats = fs.statSync(source);
+  } catch {
+    return;
+  }
+  if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) return;
+  if (stats.isFile()) {
+    visited.add(matched);
+    visit({ matched, source });
+    return;
+  }
+  // A link this walk stops at as a cycle stays open to a glob matching it.
+  if (!stats.isDirectory() || ancestors.has(source)) return;
+  visited.add(matched);
+  // A directory reached through a link and at its own path ships at both.
+  const below = new Set(ancestors).add(source);
+  for (const name of fs.readdirSync(source).sort()) {
+    visitFilesAt(path.join(matched, name), isInOutput, visited, visit, below);
+  }
+}
+
+function createExcludeMatcher(root: string, globs: string[]): (target: string) => boolean {
+  if (globs.length === 0) return () => false;
+  // path.matchesGlob needs Node 22.5.
+  if (typeof path.matchesGlob !== "function") {
+    console.warn(
+      "[vinext] outputFileTracingExcludes needs Node.js 22.5 or later, and is ignored on this version.",
+    );
+    return () => false;
+  }
+  const patterns = globs.map((glob) => {
+    const slashed = toSlash(glob);
+    const relative = path.isAbsolute(slashed) ? path.relative(root, slashed) : slashed;
+    return relative.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+  });
+  // Next.js matches with picomatch's `contains`, so a directory glob also
+  // excludes the files below it.
+  return (target) =>
+    patterns.some(
+      (pattern) => path.matchesGlob(target, pattern) || path.matchesGlob(target, `${pattern}/**`),
+    );
+}
+
+export function resolveOutputFileTracing(
+  root: string,
+  config: OutputFileTracingConfig,
+  /**
+   * The directories of the output being assembled. Next.js resolves includes
+   * before it writes its output, so they never match it; skip matches inside
+   * them the same way.
+   */
+  outputDirs: readonly string[] = [],
+): OutputFileTracing {
+  const realRoot = fs.realpathSync(root);
+  const skippedDirs = outputDirs.flatMap((dir) => {
+    const resolved = path.resolve(dir);
+    return fs.existsSync(resolved) ? [resolved, toSlash(fs.realpathSync(resolved))] : [resolved];
+  });
+  const isInOutput = (file: string) =>
+    skippedDirs.some((dir) => file === dir || file.startsWith(`${dir}/`));
+  const isExcluded = createExcludeMatcher(
+    realRoot,
+    sharedExcludeGlobs(config.outputFileTracingExcludes),
+  );
+  const includes = new Map<string, OutputFileTracingFile>();
+  const include = ({ matched, source }: MatchedFile) => {
+    // The matched path places the file, as Next.js keeps it in the trace: a
+    // workspace package linked into node_modules resolves outside the root.
+    // The real path covers a match through a link to elsewhere in the root.
+    const target =
+      outputFileTracingTarget(path.resolve(root), matched) ??
+      outputFileTracingTarget(realRoot, source);
+    if (target === null || isExcluded(target) || includes.has(target)) return;
+    includes.set(target, { source, target });
+  };
+  const visited = new Set<string>();
+  for (const glob of globsOf(config.outputFileTracingIncludes)) {
+    for (const match of fs.globSync(toSlash(glob), { cwd: root })) {
+      visitFilesAt(path.resolve(root, match), isInOutput, visited, include);
+    }
+  }
+  return { includes: [...includes.values()], isExcluded };
+}
+
+function hasOutputFileTracingConfig(config: OutputFileTracingConfig): boolean {
+  return (
+    Object.keys(config.outputFileTracingIncludes).length > 0 ||
+    Object.keys(config.outputFileTracingExcludes).length > 0
+  );
+}
+
+type NitroTracedPackages = Record<string, { versions: Record<string, { files: string[] }> }>;
+
+export type NitroOutputFileTracingContext = {
+  options: {
+    dev?: boolean;
+    node?: boolean;
+    static?: boolean;
+    preset?: string;
+    output?: { dir?: string; serverDir?: string; publicDir?: string };
+    traceOpts?: {
+      hooks?: { tracedPackages?: (packages: NitroTracedPackages) => void | Promise<void> };
+    };
+  };
+};
+
+/**
+ * Applies the options to a Nitro production build of a Node server. Nitro
+ * bundles the app and copies only the files nf3 traces from its external
+ * packages into `<serverDir>/node_modules`, so files a package reads with `fs`
+ * are missing. Excluded files are dropped from nf3's packages before it copies
+ * them. The returned step copies the included files in, and must run once
+ * Nitro's server build has written its output, before Nitro's `compiled`
+ * hooks: presets such as Vercel's copy the server directory from there.
+ */
+export function registerNitroOutputFileTracing(
+  nitro: NitroOutputFileTracingContext,
+  root: string,
+  config: OutputFileTracingConfig,
+): (() => void) | undefined {
+  const { options } = nitro;
+  if (
+    !hasOutputFileTracingConfig(config) ||
+    options.dev ||
+    options.node === false ||
+    options.static ||
+    options.preset === "nitro-prerender"
+  ) {
+    return undefined;
+  }
+  let tracing: OutputFileTracing | undefined;
+  const resolveTracing = () =>
+    (tracing ??= resolveOutputFileTracing(
+      root,
+      config,
+      // Nitro resolves these separately: serverDir and publicDir needn't be
+      // inside dir, and the client assets are in publicDir by now.
+      [options.output?.dir, options.output?.serverDir, options.output?.publicDir].filter(
+        (dir): dir is string => dir !== undefined,
+      ),
+    ));
+
+  const tracedVersions = new Map<string, string[]>();
+  if (Object.keys(config.outputFileTracingExcludes).length > 0) {
+    const traceHooks = ((nitro.options.traceOpts ??= {}).hooks ??= {});
+    const appHook = traceHooks.tracedPackages;
+    traceHooks.tracedPackages = async (packages) => {
+      // Excludes run last, as in Next.js, so files an app hook adds still go.
+      await appHook?.(packages);
+      const { isExcluded } = resolveTracing();
+      const realRoot = fs.realpathSync(root);
+      for (const [name, pkg] of Object.entries(packages)) {
+        tracedVersions.set(name, Object.keys(pkg.versions));
+        for (const version of Object.values(pkg.versions)) {
+          version.files = version.files.filter((file) => {
+            const target = outputFileTracingTarget(realRoot, file);
+            return target === null || !isExcluded(target);
+          });
+        }
+      }
+    };
+  }
+
+  return () => {
+    const serverDir = options.output?.serverDir;
+    if (!serverDir) return;
+    const { includes, isExcluded } = resolveTracing();
+    // nf3 writes each package's package.json whatever its file list says: at
+    // node_modules/<name>, or for a package traced at several versions, at
+    // node_modules/.nf3/<name>@<version>, which node_modules/<name> links to.
+    for (const [name, versions] of tracedVersions) {
+      if (!isExcluded(`node_modules/${name}/package.json`)) continue;
+      if (versions.length > 1) {
+        for (const version of versions) {
+          fs.rmSync(
+            path.join(serverDir, "node_modules/.nf3", `${name}@${version}`, "package.json"),
+            {
+              force: true,
+            },
+          );
+        }
+        continue;
+      }
+      const packageDir = path.join(serverDir, "node_modules", name);
+      fs.rmSync(path.join(packageDir, "package.json"), { force: true });
+      if (fs.existsSync(packageDir) && fs.readdirSync(packageDir).length === 0) {
+        fs.rmSync(packageDir, { recursive: true, force: true });
+      }
+    }
+    copyOutputFileTracingIncludes(serverDir, includes);
+  };
+}
+
+/** Copies the included files into the output, leaving files already there alone. */
+export function copyOutputFileTracingIncludes(
+  outputDir: string,
+  includes: OutputFileTracingFile[],
+): void {
+  for (const { source, target } of includes) {
+    const destination = path.join(outputDir, target);
+    if (fs.existsSync(destination)) continue;
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.copyFileSync(source, destination);
+  }
+}
