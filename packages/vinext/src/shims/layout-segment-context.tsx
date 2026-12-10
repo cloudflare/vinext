@@ -16,14 +16,42 @@
  * The context is shared with navigation.ts via getLayoutSegmentContext()
  * to avoid creating separate contexts in different modules.
  */
-import { createElement, useEffect, useRef, type ReactNode } from "react";
+import { createElement, useContext, useEffect, useRef, type ReactNode } from "react";
 import { getLayoutSegmentContext, type SegmentMap } from "./navigation-server.js";
+import {
+  ElementsContext,
+  getElementsRecordToken,
+  getRetainedElementSource,
+  type AppElementsRecordToken,
+} from "./slot.js";
 
 const committedSegmentMapsByProviderId = new Map<string, SegmentMap>();
+// The segment map each provider committed with each elements record, so a
+// retained element keeps the segments it rendered with, even after a history
+// traversal back past later commits.
+const committedSegmentMapsByRecord = new WeakMap<AppElementsRecordToken, Map<string, SegmentMap>>();
 
 export function mergeLayoutSegmentMap(previous: SegmentMap | null, next: SegmentMap): SegmentMap {
   if (!previous) return next;
   return { ...previous, ...next };
+}
+
+/**
+ * Keeps the segments each retained key's slot element rendered with, since
+ * that element still renders what they describe. `retainedSegmentMaps` holds
+ * the segment map committed with the record that first rendered each element.
+ */
+export function keepRetainedSlotSegments(
+  segmentMap: SegmentMap,
+  retainedSegmentMaps: Readonly<Record<string, SegmentMap | null>>,
+): SegmentMap {
+  let kept = segmentMap;
+  for (const [key, retainedSegmentMap] of Object.entries(retainedSegmentMaps)) {
+    if (retainedSegmentMap && Object.hasOwn(retainedSegmentMap, key)) {
+      kept = { ...kept, [key]: retainedSegmentMap[key] };
+    }
+  }
+  return kept;
 }
 
 /**
@@ -40,26 +68,52 @@ export function mergeLayoutSegmentMap(previous: SegmentMap | null, next: Segment
 export function LayoutSegmentProvider({
   providerId,
   segmentMap,
+  slotIds,
   children,
 }: {
   providerId?: string;
   segmentMap: SegmentMap;
+  /**
+   * The slot element each key's segments describe. While the router keeps a
+   * slot's previous element, as it does for a default on a soft navigation,
+   * the key keeps the segments that element rendered with.
+   */
+  slotIds?: Readonly<Record<string, string>>;
   children: ReactNode;
 }) {
   const previousSegmentMap = useRef<SegmentMap | null>(null);
   const ctx = getLayoutSegmentContext();
+  const elements = useContext(ElementsContext);
   // oxlint-disable-next-line react/refs -- merge against the last committed segment map
   const committedSegmentMap = previousSegmentMap.current;
   const previousSegmentMapForProvider =
     committedSegmentMap ??
     (providerId ? (committedSegmentMapsByProviderId.get(providerId) ?? null) : null);
-  const mergedSegmentMap = mergeLayoutSegmentMap(previousSegmentMapForProvider, segmentMap);
+  const retainedSegmentMaps: Record<string, SegmentMap | null> = {};
+  for (const [key, slotId] of Object.entries(slotIds ?? {})) {
+    const source = getRetainedElementSource(elements, slotId);
+    if (!source) continue;
+    retainedSegmentMaps[key] =
+      (providerId ? committedSegmentMapsByRecord.get(source)?.get(providerId) : undefined) ??
+      previousSegmentMapForProvider;
+  }
+  const mergedSegmentMap = mergeLayoutSegmentMap(
+    previousSegmentMapForProvider,
+    keepRetainedSlotSegments(segmentMap, retainedSegmentMaps),
+  );
   useEffect(() => {
     previousSegmentMap.current = mergedSegmentMap;
     if (providerId) {
       committedSegmentMapsByProviderId.set(providerId, mergedSegmentMap);
+      const record = getElementsRecordToken(elements);
+      let committed = committedSegmentMapsByRecord.get(record);
+      if (!committed) {
+        committed = new Map();
+        committedSegmentMapsByRecord.set(record, committed);
+      }
+      committed.set(providerId, mergedSegmentMap);
     }
-  }, [mergedSegmentMap, providerId]);
+  }, [elements, mergedSegmentMap, providerId]);
   if (!ctx) {
     // No context available — expected only in RSC environment, not SSR/browser.
     return children;
