@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { decode as decodeQueryString } from "node:querystring";
 import { Readable, Writable, Stream } from "node:stream";
 import { parseCookieHeader } from "../utils/parse-cookie.js";
@@ -33,6 +34,10 @@ export { PagesBodyParseError as PagesApiBodyParseError };
 
 export type PagesRequestQuery = Record<string, string | string[]>;
 
+export type PagesReqResSocket = EventEmitter & {
+  destroyed: boolean;
+};
+
 export type PagesReqResRequest = Readable & {
   method: string;
   url: string;
@@ -40,6 +45,8 @@ export type PagesReqResRequest = Readable & {
   query: PagesRequestQuery;
   body: unknown;
   cookies: Record<string, string>;
+  aborted: boolean;
+  socket: PagesReqResSocket;
   preview?: true;
   draftMode?: true;
   previewData: PagesPreviewData | false;
@@ -87,6 +94,7 @@ function validateAppendedHeader(name: string, value: string | readonly string[])
 export type PagesReqResResponse = Writable & {
   statusCode: number;
   readonly headersSent: boolean;
+  readonly socket: PagesReqResSocket;
   writeHead: (code: number, headers?: PagesReqResHeaders) => PagesReqResResponse;
   setHeader: (name: string, value: PagesReqResHeaderValue) => PagesReqResResponse;
   appendHeader: (name: string, value: string | readonly string[]) => PagesReqResResponse;
@@ -326,6 +334,10 @@ class PagesResponseStream extends Writable {
   // `__proto__` are ordinary headers.
   private readonly resHeaders: PagesReqResHeaders = Object.create(null);
   private resolved = false;
+  // Track whether headers were actually committed by a write/end (as opposed
+  // to teardown from a premature client disconnect before any write).
+  private headersCommitted = false;
+  private clientAborted = false;
   // Node's ServerResponse commits its head on writeHead(), not only on the
   // first body write.
   private headWritten = false;
@@ -338,6 +350,7 @@ class PagesResponseStream extends Writable {
   constructor(
     private readonly resolveResponse: (value: Response) => void,
     private readonly rejectResponse: (error: Error) => void,
+    readonly socket: PagesReqResSocket,
   ) {
     super();
     this.once("error", (err) => {
@@ -357,7 +370,70 @@ class PagesResponseStream extends Writable {
   }
 
   get headersSent(): boolean {
-    return this.writableEnded || this.resolved;
+    return this.writableEnded || this.headersCommitted;
+  }
+
+  /**
+   * Tear down the response after a client disconnect (`request.signal` abort)
+   * without emitting an unhandled `error` event. Subsequent writes/ends from
+   * handlers that do not listen for disconnect become no-ops, matching Node's
+   * `http.ServerResponse` on a closed socket.
+   */
+  abortFromClient(): void {
+    if (this.writableFinished || this.clientAborted) return;
+    this.clientAborted = true;
+    if (!this.destroyed) {
+      this.destroy();
+    }
+  }
+
+  override write(
+    chunk: unknown,
+    encodingOrCallback?: BufferEncoding | ((error: Error | null | undefined) => void),
+    callback?: (error: Error | null | undefined) => void,
+  ): boolean {
+    if (this.clientAborted) {
+      const cb = typeof encodingOrCallback === "function" ? encodingOrCallback : callback;
+      cb?.(null);
+      return false;
+    }
+    if (typeof encodingOrCallback === "function") {
+      return super.write(chunk, encodingOrCallback);
+    }
+    if (encodingOrCallback !== undefined) {
+      return super.write(chunk, encodingOrCallback, callback);
+    }
+    return super.write(chunk, callback);
+  }
+
+  override end(
+    chunkOrCallback?: unknown,
+    encodingOrCallback?: BufferEncoding | (() => void),
+    callback?: () => void,
+  ): this {
+    if (this.clientAborted) {
+      const cb =
+        typeof chunkOrCallback === "function"
+          ? (chunkOrCallback as () => void)
+          : typeof encodingOrCallback === "function"
+            ? encodingOrCallback
+            : callback;
+      cb?.();
+      return this;
+    }
+    if (typeof chunkOrCallback === "function") {
+      return super.end(chunkOrCallback as () => void);
+    }
+    if (typeof encodingOrCallback === "function") {
+      return super.end(chunkOrCallback, encodingOrCallback);
+    }
+    if (encodingOrCallback !== undefined) {
+      return super.end(chunkOrCallback, encodingOrCallback, callback);
+    }
+    if (chunkOrCallback !== undefined) {
+      return super.end(chunkOrCallback, callback);
+    }
+    return super.end();
   }
 
   writeHead(code: number, headers?: PagesReqResHeaders): PagesReqResResponse {
@@ -550,7 +626,7 @@ class PagesResponseStream extends Writable {
         this.resolved = true;
         this.rejectResponse(error);
       } else {
-        this.resolveOnce();
+        this.resolveOnce(!this.clientAborted);
       }
     }
     if (this.controller) {
@@ -593,11 +669,14 @@ class PagesResponseStream extends Writable {
     callback?.(error);
   }
 
-  private resolveOnce(): void {
+  private resolveOnce(commitHeaders = true): void {
     if (this.resolved) {
       return;
     }
     this.resolved = true;
+    if (commitHeaders) {
+      this.headersCommitted = true;
+    }
 
     const headers = new Headers();
     for (const [key, value] of Object.entries(this.resHeaders)) {
@@ -684,6 +763,14 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
   const setCookies = options.request.headers.getSetCookie();
   if (setCookies.length > 1) headersObj["set-cookie"] = setCookies;
 
+  const signal = options.request.signal;
+  // Expose a minimal Node-compatible socket shim so handlers checking
+  // `req.socket.destroyed` or `req.socket.once("close", ...)` behave like
+  // Node's `IncomingMessage` / `ServerResponse` instead of throwing TypeError.
+  const socket: PagesReqResSocket = Object.assign(new EventEmitter(), {
+    destroyed: signal.aborted,
+  });
+
   // Next.js Pages API routes receive Node IncomingMessage/ServerResponse
   // objects. The Workers/prod adapter starts from a Fetch Request, so expose a
   // real Readable here instead of a plain object. That keeps both documented
@@ -694,6 +781,8 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
     headers: headersObj,
     query: options.query,
     body: options.body,
+    aborted: false,
+    socket,
   }) as PagesReqResRequest;
   attachPagesRequestCookies(req);
 
@@ -703,10 +792,8 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
     resolveResponse = resolve;
     rejectResponse = reject;
   });
-  const res: PagesReqResResponse = new PagesResponseStream(
-    resolveResponse,
-    rejectResponse,
-  ) as PagesReqResResponse;
+  const responseStream = new PagesResponseStream(resolveResponse, rejectResponse, socket);
+  const res: PagesReqResResponse = responseStream as PagesReqResResponse;
   for (const [name, value] of options.initialResponseHeaders ?? []) {
     if (name.toLowerCase() === "set-cookie") continue;
     res.setHeader(name, value);
@@ -714,6 +801,38 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
   const initialCookies = options.initialResponseHeaders?.getSetCookie() ?? [];
   if (initialCookies.length > 0) res.setHeader("Set-Cookie", initialCookies);
   attachPagesPreviewApi(req, res);
+
+  const onAbort = () => {
+    if (res.writableFinished) return;
+    const wasDestroyed = socket.destroyed;
+    socket.destroyed = true;
+    if (!req.readableEnded && !req.destroyed) {
+      req.aborted = true;
+      req.emit("aborted");
+      req.destroy();
+    }
+    responseStream.abortFromClient();
+    if (!wasDestroyed) {
+      socket.emit("close", true);
+    }
+  };
+
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    const detachSignal = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    res.once("finish", detachSignal);
+    res.once("close", () => {
+      detachSignal();
+      if (!res.writableFinished && !socket.destroyed) {
+        socket.destroyed = true;
+        socket.emit("close", Boolean(res.errored));
+      }
+    });
+  }
 
   return { req, res, responsePromise };
 }

@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { once } from "node:events";
+import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-route.js";
 import {
   createPagesApiReqRes,
   createPagesReqRes,
@@ -415,5 +416,250 @@ describe("Pages Node compat appendHeader", () => {
     res.end();
     const response = await responsePromise;
     expect(response.headers.get("x-count")).toBe("123, later");
+  });
+});
+
+describe("Pages Node compat socket and disconnect propagation", () => {
+  it("exposes a shared req.socket / res.socket with destroyed=false on connected requests", async () => {
+    const { req, res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/ping"),
+      url: "/api/ping",
+    });
+
+    expect(req.socket).toBeDefined();
+    expect(res.socket).toBe(req.socket);
+    expect(req.socket.destroyed).toBe(false);
+    expect(req.aborted).toBe(false);
+
+    res.status(200).json({ ok: true });
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect(req.socket.destroyed).toBe(false);
+    expect(req.aborted).toBe(false);
+  });
+
+  it("propagates request.signal abort to req, res, and socket before headers are sent", async () => {
+    const controller = new AbortController();
+    const { req, res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/slow", { signal: controller.signal }),
+      url: "/api/slow",
+    });
+
+    const events: string[] = [];
+    req.once("aborted", () => {
+      events.push(`req:aborted(aborted=${req.aborted},sock=${req.socket.destroyed})`);
+    });
+    req.once("close", () => {
+      events.push(`req:close(destroyed=${req.destroyed})`);
+    });
+    res.once("close", () => {
+      events.push(
+        `res:close(ended=${res.writableEnded},finished=${res.writableFinished},destroyed=${res.destroyed},headersSent=${res.headersSent},sock=${req.socket.destroyed})`,
+      );
+    });
+    req.socket.once("close", () => {
+      events.push(`socket:close(destroyed=${req.socket.destroyed})`);
+    });
+    const reqErrors: unknown[] = [];
+    const resErrors: unknown[] = [];
+    req.on("error", (err) => reqErrors.push(err));
+    res.on("error", (err) => resErrors.push(err));
+
+    const reqClosed = once(req, "close");
+    const resClosed = once(res, "close");
+    controller.abort();
+    await Promise.all([responsePromise, reqClosed, resClosed]);
+
+    expect(req.socket.destroyed).toBe(true);
+    expect(req.aborted).toBe(true);
+    expect(req.destroyed).toBe(true);
+    expect(res.destroyed).toBe(true);
+    expect(res.writableEnded).toBe(false);
+    expect(res.writableFinished).toBe(false);
+    expect(res.headersSent).toBe(false);
+    expect(events).toEqual([
+      "req:aborted(aborted=true,sock=true)",
+      "socket:close(destroyed=true)",
+      "req:close(destroyed=true)",
+      "res:close(ended=false,finished=false,destroyed=true,headersSent=false,sock=true)",
+    ]);
+
+    // Like Node's http.ServerResponse, late writes/ends from a handler that
+    // ignored disconnect must not throw or emit ERR_STREAM_DESTROYED.
+    expect(() => {
+      res.write("late-chunk");
+      res.status(200).json({ ok: true });
+    }).not.toThrow();
+    expect(reqErrors).toEqual([]);
+    expect(resErrors).toEqual([]);
+  });
+
+  it("does not emit req aborted when the request stream already ended before disconnect", async () => {
+    const controller = new AbortController();
+    const { req, res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/upload", {
+        method: "POST",
+        body: "payload",
+        signal: controller.signal,
+      }),
+      url: "/api/upload",
+    });
+
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    expect(Buffer.concat(chunks).toString("utf8")).toBe("payload");
+    expect(req.readableEnded).toBe(true);
+
+    let reqAbortedFired = false;
+    let resClosedPrematurely = false;
+    req.once("aborted", () => {
+      reqAbortedFired = true;
+    });
+    res.once("close", () => {
+      resClosedPrematurely = !res.writableFinished && req.socket.destroyed;
+    });
+
+    const resClosed = once(res, "close");
+    controller.abort();
+    await Promise.all([responsePromise, resClosed]);
+
+    expect(reqAbortedFired).toBe(false);
+    expect(req.aborted).toBe(false);
+    expect(resClosedPrematurely).toBe(true);
+    expect(req.socket.destroyed).toBe(true);
+  });
+
+  it("closes a streamed response cleanly when request.signal aborts after the first write", async () => {
+    const controller = new AbortController();
+    const { req, res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/stream", { signal: controller.signal }),
+      url: "/api/stream",
+    });
+
+    res.setHeader("Content-Type", "text/plain");
+    res.write("first");
+    const response = await responsePromise;
+    expect(res.headersSent).toBe(true);
+
+    const closed = once(res, "close");
+    controller.abort();
+    await closed;
+
+    expect(res.headersSent).toBe(true);
+    expect(res.writableFinished).toBe(false);
+    expect(res.destroyed).toBe(true);
+    expect(req.socket.destroyed).toBe(true);
+    await expect(response.text()).resolves.toBe("first");
+  });
+
+  it("initializes already-aborted requests as disconnected without throwing", async () => {
+    const { req, res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/aborted", {
+        signal: AbortSignal.abort(),
+      }),
+      url: "/api/aborted",
+    });
+
+    await responsePromise;
+    expect(req.socket.destroyed).toBe(true);
+    expect(req.aborted).toBe(true);
+    expect(req.destroyed).toBe(true);
+    expect(res.destroyed).toBe(true);
+    expect(res.headersSent).toBe(false);
+  });
+
+  it("detaches the signal listener once the response finishes normally", async () => {
+    const controller = new AbortController();
+    const { req, res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/done", { signal: controller.signal }),
+      url: "/api/done",
+    });
+
+    let abortedAfterFinish = false;
+    req.once("aborted", () => {
+      abortedAfterFinish = true;
+    });
+
+    const finished = once(res, "finish");
+    res.status(200).json({ done: true });
+    const response = await responsePromise;
+    await response.json();
+    await finished;
+
+    controller.abort();
+    expect(abortedAfterFinish).toBe(false);
+    expect(req.aborted).toBe(false);
+    expect(req.socket.destroyed).toBe(false);
+  });
+
+  it("lets a Pages API handler cancel upstream work on disconnect without reporting a server error", async () => {
+    const controller = new AbortController();
+    const reportRequestError = vi.fn();
+    let handlerStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      handlerStarted = resolve;
+    });
+    let upstreamAborted = false;
+    let sawDestroyedSocket = false;
+
+    const responsePromise = handlePagesApiRoute({
+      match: {
+        params: {},
+        route: {
+          pattern: "/api/discussions",
+          module: {
+            default: async (req, res) => {
+              const upstream = new AbortController();
+              const onDisconnect = () => {
+                if (!res.writableEnded) {
+                  sawDestroyedSocket = req.socket.destroyed;
+                  upstream.abort();
+                }
+              };
+              req.once("aborted", onDisconnect);
+              res.once("close", onDisconnect);
+              handlerStarted();
+              await new Promise<void>((resolve) => {
+                upstream.signal.addEventListener(
+                  "abort",
+                  () => {
+                    upstreamAborted = true;
+                    resolve();
+                  },
+                  { once: true },
+                );
+              });
+            },
+          },
+        },
+      },
+      reportRequestError,
+      request: new Request("https://example.test/api/discussions", {
+        signal: controller.signal,
+      }),
+      url: "/api/discussions",
+    });
+
+    await started;
+    controller.abort();
+    await responsePromise;
+
+    expect(upstreamAborted).toBe(true);
+    expect(sawDestroyedSocket).toBe(true);
+    expect(reportRequestError).not.toHaveBeenCalled();
   });
 });
