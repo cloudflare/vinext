@@ -74,6 +74,7 @@ const appActionForwardingPath = resolveEntryPath(
   import.meta.url,
 );
 const appMiddlewarePath = resolveEntryPath("../server/app-middleware.js", import.meta.url);
+const appFontCssPath = resolveEntryPath("../server/app-font-css.js", import.meta.url);
 const metadataRouteResponsePath = resolveEntryPath(
   "../server/metadata-route-response.js",
   import.meta.url,
@@ -1142,6 +1143,7 @@ import "vinext/navigation-state";
 import { reportRequestError as _reportRequestError } from "vinext/instrumentation";
 import { getSSRFontLinks as _getSSRFontLinks, getSSRFontStyles as _getSSRFontStylesGoogle, getSSRFontPreloads as _getSSRFontPreloadsGoogle } from "next/font/google";
 import { getSSRFontStyles as _getSSRFontStylesLocal, getSSRFontPreloads as _getSSRFontPreloadsLocal } from "next/font/local";
+import { getFontStylesheets as _getFontStylesheets } from ${JSON.stringify(appFontCssPath)};
 ${devFontOwners ? "" : `import __vinextFontOwners from ${JSON.stringify(FONT_OWNER_MANIFEST_ID)};`}
 function _getSSRFontStyles(owners) { return [..._getSSRFontStylesGoogle(owners), ..._getSSRFontStylesLocal(owners)]; }
 function _getSSRFontPreloads(owners) { return [..._getSSRFontPreloadsGoogle(owners), ..._getSSRFontPreloadsLocal(owners)]; }
@@ -1181,11 +1183,17 @@ function __getNavigationFontOwners(route, interceptionId) {
   return intercept ? [...(owners.route ?? []), ...intercept] : (owners.route ?? []);
 }`
 }
-function __getRouteFonts(owners) {
+// next.config's crossOrigin for the font stylesheets.
+const __fontCrossOrigin = ${JSON.stringify(crossOrigin ? { crossOrigin } : {})};
+async function __getRouteFonts(owners) {
   const styles = _getSSRFontStyles(owners);
   const preloads = _getSSRFontPreloads(owners);
   const links = _getSSRFontLinks(owners);
-  return styles.length > 0 || preloads.length > 0 || links.length > 0 ? { styles, preloads, links } : null;
+  // The stylesheets of the owners' font CSS modules (see plugins/font-css.ts).
+  const stylesheets = await _getFontStylesheets(owners);
+  return styles.length > 0 || preloads.length > 0 || links.length > 0 || stylesheets.length > 0
+    ? { styles, preloads, links, stylesheets, ...__fontCrossOrigin }
+    : null;
 }
 ${
   hasPagesDir
@@ -1461,6 +1469,8 @@ function __createFallbackRenderer() {
     getFontLinks: _getSSRFontLinks,
     getFontPreloads: _getSSRFontPreloads,
     getFontStyles: _getSSRFontStyles,
+    getFontStylesheets: _getFontStylesheets,
+    fontCrossOrigin: __fontCrossOrigin.crossOrigin,
   },
   makeThenableParams,
   sanitizer: __sanitizeErrorForClient,
@@ -1511,7 +1521,7 @@ function hasInterceptionId(interceptionId) {
 async function buildPageElements(route, params, routePath, pageRequest, displayPathname = routePath, scriptNonce) {
   // Hydrate lazy page/route-handler modules before any synchronous read.
   await __ensureRouteLoaded(route, pageRequest.opts);
-  const routeFonts = __getRouteFonts(
+  const routeFonts = await __getRouteFonts(
     await __getNavigationFontOwners(
       route,
       pageRequest?.opts?.interceptPage != null ? (pageRequest.opts.interceptionId ?? null) : null,
