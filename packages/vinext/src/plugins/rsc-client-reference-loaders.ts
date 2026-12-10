@@ -23,6 +23,10 @@ import {
 } from "../build/client-build-config.js";
 import { resolveShimRuntimeModule } from "../entries/runtime-entry-module.js";
 import type { AppRoute } from "../routing/app-route-graph.js";
+import {
+  VINEXT_CLIENT_REFERENCE_ROUTES,
+  type ClientReferenceRouteManifest,
+} from "../utils/client-entry-manifest.js";
 import { magicStringTransformResult, omitUnusedBuildSourcemap } from "./transform-result.js";
 
 const CLIENT_REFERENCES_ID = "\0virtual:vite-rsc/client-references";
@@ -236,8 +240,18 @@ function generateRouteClientReferencesExport(
   plan: { referenceIds: ReadonlySet<string>; preloads: ClientReferencePreloadPlan } | null,
   metaEntries: readonly (readonly [string, RscClientReferenceMeta])[],
   asyncPlaceholder: string,
-): { code: string; asyncCandidates: AsyncReferenceCandidate[] } {
-  if (!plan) return { code: NO_ROUTE_CLIENT_REFERENCES_EXPORT, asyncCandidates: [] };
+): {
+  code: string;
+  asyncCandidates: AsyncReferenceCandidate[];
+  routeManifest: ClientReferenceRouteManifest | null;
+} {
+  if (!plan) {
+    return {
+      code: NO_ROUTE_CLIENT_REFERENCES_EXPORT,
+      asyncCandidates: [],
+      routeManifest: null,
+    };
+  }
   const metaById = new Map(metaEntries);
   const references: string[] = [];
   const indices = new Map<string, number>();
@@ -265,7 +279,7 @@ function generateRouteClientReferencesExport(
     const meta = metaById.get(referenceId);
     return index === undefined || !meta ? [] : [{ index, importId: meta.importId }];
   });
-  const manifest = {
+  const routeManifest = {
     references,
     always,
     files,
@@ -273,11 +287,11 @@ function generateRouteClientReferencesExport(
     rendered: Object.fromEntries(plan.preloads.rendered),
     staticFiles: plan.preloads.staticFiles.map(toIndices),
     routeless: plan.preloads.routeless,
-    async: asyncPlaceholder,
   };
   return {
-    code: `export const routeClientReferences = ${JSON.stringify(manifest)};\n`,
+    code: `export const routeClientReferences = ${JSON.stringify({ ...routeManifest, async: asyncPlaceholder })};\n`,
     asyncCandidates,
+    routeManifest,
   };
 }
 
@@ -316,6 +330,7 @@ export function createRscClientReferenceLoadersPlugin(
     referenceIds: ReadonlySet<string>;
     preloads: ClientReferencePreloadPlan;
   } | null = null;
+  let routeManifest: ClientReferenceRouteManifest | null = null;
   // The client build's client reference modules and the module that makes
   // each a chunk, by resolved id.
   const referenceModules = new Map<string, string>();
@@ -354,6 +369,7 @@ export function createRscClientReferenceLoadersPlugin(
       if (this.environment.name === "rsc") {
         routeSignatures = new Map();
         preloadPlan = null;
+        routeManifest = null;
       }
       if (this.environment.name === "client") {
         referenceModules.clear();
@@ -389,6 +405,14 @@ export function createRscClientReferenceLoadersPlugin(
         root,
         routes,
         sharedRoots: routeOptions.getSharedRoots(),
+      });
+    },
+    generateBundle() {
+      if (this.environment.name !== "client" || !routeManifest) return;
+      this.emitFile({
+        type: "asset",
+        fileName: VINEXT_CLIENT_REFERENCE_ROUTES,
+        source: JSON.stringify(routeManifest),
       });
     },
     resolveId: {
@@ -433,6 +457,7 @@ export function createRscClientReferenceLoadersPlugin(
           );
           routeClientReferencesExport = generated.code;
           asyncCandidates = generated.asyncCandidates;
+          routeManifest = generated.routeManifest;
         }
         if (metas.length === 0) {
           return isServer ? { code: `${code}\n${routeClientReferencesExport}`, map: null } : null;

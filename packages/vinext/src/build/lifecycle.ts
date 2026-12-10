@@ -366,6 +366,7 @@ async function finalizeBuild(builder: ViteBuilder, context: BuildLifecycleContex
     root: context.root,
     pageExtensions: context.nextConfig.pageExtensions,
     prerenderResult: prerenderResult ?? undefined,
+    clientDir: buildOutput.clientOutDir,
   });
   console.log("\n  Build complete.\n");
 }
