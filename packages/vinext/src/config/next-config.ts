@@ -322,6 +322,12 @@ export type NextConfig = {
   skipProxyUrlNormalize?: boolean;
   /** @deprecated Use `skipProxyUrlNormalize` instead. */
   skipMiddlewareUrlNormalize?: boolean;
+  /** Deprecated Next.js behaviours an app can temporarily restore. */
+  deprecated?: {
+    /** Restore the legacy loose App Router route matching (Next.js 16.4). */
+    looseRouteMatching?: boolean;
+    [key: string]: unknown;
+  };
   /** TypeScript build settings. */
   typescript?: {
     /** Project-relative path to the TypeScript configuration file. */
@@ -569,6 +575,13 @@ export type ResolvedNextConfig = {
   /** Whether the Node production server compresses responses (`compress`, default true). */
   compress: boolean;
   skipProxyUrlNormalize: boolean;
+  /**
+   * Next.js 16.4's legacy loose route matching: `deprecated.looseRouteMatching`
+   * is `true`, or `experimental.explicitParallelRouteChildren` is `false`
+   * (`config.ts` turns strict matching off for either). A non-leaf parallel
+   * route slot without a `default` file is then a build error.
+   */
+  looseRouteMatching: boolean;
   typescript: { tsconfigPath?: string };
   output: "" | "export" | "standalone";
   pageExtensions: string[];
@@ -2019,6 +2032,7 @@ export async function resolveNextConfig(
       skipTrailingSlashRedirect: false,
       compress: true,
       skipProxyUrlNormalize: false,
+      looseRouteMatching: false,
       typescript: {},
       output: "",
       pageExtensions: normalizePageExtensions(),
@@ -2456,6 +2470,9 @@ export async function resolveNextConfig(
     compress: config.compress !== false,
     skipProxyUrlNormalize:
       config.skipProxyUrlNormalize ?? config.skipMiddlewareUrlNormalize ?? false,
+    looseRouteMatching:
+      Boolean(config.deprecated?.looseRouteMatching) ||
+      experimental?.explicitParallelRouteChildren === false,
     typescript:
       typeof config.typescript?.tsconfigPath === "string"
         ? { tsconfigPath: config.typescript.tsconfigPath }
