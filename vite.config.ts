@@ -199,6 +199,7 @@ export default defineConfig({
             // move it here.
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-package-scope.test.ts",
+            "tests/app-explicit-parallel-route-children.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
             "tests/app-route-client-preloads-production.test.ts",
@@ -318,6 +319,7 @@ export default defineConfig({
           include: [
             "tests/app-cancelled-document-cookies.test.ts",
             "tests/app-cjs-package-scope.test.ts",
+            "tests/app-explicit-parallel-route-children.test.ts",
             "tests/app-layout-not-found-route-group.test.ts",
             "tests/app-multiple-root-layouts-not-found.test.ts",
             "tests/app-route-client-preloads-production.test.ts",

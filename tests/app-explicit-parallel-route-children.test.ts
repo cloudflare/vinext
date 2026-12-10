@@ -1,0 +1,120 @@
+/**
+ * `experimental.explicitParallelRouteChildren` (on by default in Next.js
+ * 16.4) only gives a layout a `children` slot when ordinary route content
+ * declares it. When `children` exists but nothing matches it, it renders
+ * Next.js's built-in parallel route default, which calls notFound(). Setting
+ * the flag to `false` restores the implicit `children` slot on every layout.
+ *
+ * Ported from Next.js:
+ * test/e2e/app-dir/explicit-parallel-route-children-legacy/explicit-parallel-route-children-legacy.test.ts
+ * https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/explicit-parallel-route-children-legacy/explicit-parallel-route-children-legacy.test.ts
+ * and the `explicitParallelRouteChildren` semantics of
+ * https://github.com/vercel/next.js/pull/97184
+ */
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import type { ViteDevServer } from "vite-plus";
+import { startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-explicit-parallel-children");
+
+describe("explicitParallelRouteChildren (default)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appRouter: true }));
+  }, 30000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("renders a named-only layout's slots without a children fallback", async () => {
+    const res = await fetch(`${baseUrl}/named-only/anything`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="left"');
+    expect(html).toContain('id="right"');
+    expect(html).not.toContain('id="children-not-found"');
+  });
+
+  it("renders not-found for a declared children slot that nothing matches", async () => {
+    const res = await fetch(`${baseUrl}/declared/anything`);
+    const html = await res.text();
+
+    expect(res.status).toBe(404);
+    expect(html).toContain('id="children-not-found"');
+    expect(html).not.toContain('id="sidebar"');
+  });
+
+  // A layout whose slot page matches its own URL, with no page of its own.
+  it("renders an undeclared layout-only route's slot page without a children fallback", async () => {
+    const res = await fetch(`${baseUrl}/layout-only`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="layout-only-panel"');
+    expect(html).not.toContain('id="children-not-found"');
+  });
+
+  it("renders not-found for a layout-only route whose children slot is declared", async () => {
+    const res = await fetch(`${baseUrl}/layout-declared`);
+    const html = await res.text();
+
+    expect(res.status).toBe(404);
+    expect(html).toContain('id="children-not-found"');
+    expect(html).not.toContain('id="layout-declared-panel"');
+
+    const other = await fetch(`${baseUrl}/layout-declared/other`);
+    expect(other.status).toBe(200);
+    expect(await other.text()).toContain('id="layout-declared-other"');
+  });
+
+  it("still renders a declared children slot's own page", async () => {
+    const res = await fetch(`${baseUrl}/declared/other`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="other"');
+    expect(html).toContain('id="sidebar"');
+  });
+});
+
+describe("explicitParallelRouteChildren: false", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      appRouter: true,
+      nextConfig: { experimental: { explicitParallelRouteChildren: false } },
+    }));
+  }, 30000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("keeps the legacy missing-children fallback", async () => {
+    const res = await fetch(`${baseUrl}/named-only/anything`);
+    const html = await res.text();
+
+    expect(res.status).toBe(404);
+    expect(html).toContain('id="children-not-found"');
+    expect(html).not.toContain('id="left"');
+    expect(html).not.toContain('id="right"');
+  });
+
+  // Next.js 16.2 gives every layout `children`, so a layout-only route renders
+  // the built-in default too (resolveAdjacentParallelSegments).
+  it("keeps the legacy missing-children fallback for a layout-only route", async () => {
+    const res = await fetch(`${baseUrl}/layout-only`);
+    const html = await res.text();
+
+    expect(res.status).toBe(404);
+    expect(html).toContain('id="children-not-found"');
+    expect(html).not.toContain('id="layout-only-panel"');
+  });
+});

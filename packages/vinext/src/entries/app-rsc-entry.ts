@@ -218,6 +218,8 @@ type AppRouterConfig = {
   inlineCss?: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound?: boolean;
+  /** From experimental.explicitParallelRouteChildren; defaults to `true`, as in Next.js 16.4. */
+  explicitParallelRouteChildren?: boolean;
   /** Enables Next.js Cache Components semantics for App Router document HTML. */
   cacheComponents?: boolean;
   /** Reads an MDX source's ESM exports, as the prerender listing does. */
@@ -897,6 +899,7 @@ export function generateRscEntry(
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    explicitParallelRouteChildren: config?.explicitParallelRouteChildren !== false,
   });
   const {
     imports,
