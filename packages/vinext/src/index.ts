@@ -404,6 +404,13 @@ import {
 } from "./plugins/strip-server-exports.js";
 import { removeConsoleCalls } from "./plugins/remove-console.js";
 import {
+  SASS_MODULE_EXCLUDED_ID_RE,
+  SASS_MODULE_ID_RE,
+  createSassInstallGate,
+  isSassInstalled,
+  sassNotInstalledMessage,
+} from "./plugins/sass-install-check.js";
+import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
 } from "./plugins/import-meta-url.js";
@@ -9054,6 +9061,24 @@ export const loadServerActionClient = ${
         },
       },
     },
+    // Like next build and next dev (webpack and Turbopack), a Sass file
+    // compiled when no Sass implementation Vite can load (`sass-embedded` or
+    // `sass`) is installed fails with Next's install message rather than
+    // Vite's preprocessor error.
+    (() => {
+      const sassInstalled = createSassInstallGate(() => isSassInstalled(root));
+      return {
+        name: "vinext:sass-install-check",
+        enforce: "pre",
+        transform: {
+          filter: { id: { include: SASS_MODULE_ID_RE, exclude: SASS_MODULE_EXCLUDED_ID_RE } },
+          async handler(_code, id) {
+            if (await sassInstalled()) return null;
+            this.error(sassNotInstalledMessage(root, stripViteModuleQuery(id)));
+          },
+        },
+      } satisfies Plugin;
+    })(),
     // Strip console.* calls from the client bundle when compiler.removeConsole
     // is enabled in next.config. Inspired by Next.js's SWC remove_console transform.
     // NOTE: Next.js applies this to both client and server (set in
