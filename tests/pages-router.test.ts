@@ -2415,6 +2415,20 @@ export default class CustomDocument extends Document {
     });
   });
 
+  // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
+  // ("should preserve rewrite query and dynamic params in Pages API routes").
+  // Next.js hands a Pages API handler the incoming URL (next-server.ts restores
+  // `initURL`). Locally that is the URL as sent; the rewrite's query is only in
+  // req.query. Production adds it to the URL, as a deployment does.
+  it("keeps the request pathname in req.url for a rewritten Pages API route", async () => {
+    const res = await fetch(`${baseUrl}/node-api-rewrite/bar?key=value`);
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      url: "/node-api-rewrite/bar?key=value",
+      query: { key: "value", added: "1", extra: "2", slug: ["bar"] },
+    });
+  });
+
   // Ported from Next.js: test/e2e/edge-pages-support/index.test.ts and
   // packages/next/src/server/next-server.ts (`runEdgeFunction`).
   it("preserves the original pathname and adds route params for rewritten edge APIs", async () => {
@@ -8453,6 +8467,19 @@ describe("Production server middleware (Pages Router)", () => {
     await expect(res.json()).resolves.toEqual({
       a: "b",
       foo: "bar",
+    });
+  });
+
+  // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
+  // ("should preserve rewrite query and dynamic params in Pages API routes").
+  // Next.js hands a Pages API handler the incoming URL (next-server.ts restores
+  // `initURL`), and a deployment adds the rewrite's query to it.
+  it("keeps the request pathname in req.url for a rewritten Pages API route in production", async () => {
+    const res = await fetch(`${prodUrl}/node-api-rewrite/bar?key=value`);
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      url: "/node-api-rewrite/bar?key=value&added=1&extra=2",
+      query: { key: "value", added: "1", extra: "2", slug: ["bar"] },
     });
   });
 
