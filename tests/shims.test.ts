@@ -22,6 +22,7 @@ import { buildPagesNextDataScript } from "../packages/vinext/src/server/pages-pa
 import type { Plugin } from "vite-plus";
 import type { NextPageContext } from "next";
 import type { NextRouter } from "../packages/vinext/src/shims/router.js";
+import type { HasCondition } from "../packages/vinext/src/config/next-config.js";
 import type {
   CacheHandler,
   CacheHandlerValue,
@@ -17548,6 +17549,230 @@ describe("matchRedirect destination param substitution", () => {
         ],
       });
     }
+  });
+});
+
+// Ported from Next.js: test/e2e/custom-routes/custom-routes.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/custom-routes/custom-routes.test.ts
+// (has-redirect-2, has-rewrite-2, has-redirect-6) and the `matchHas` captures in
+// https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/router/utils/prepare-destination.ts
+describe("matchRedirect/matchRewrite has captures parity with Next.js matchHas", () => {
+  type Rule = { has?: HasCondition[]; missing?: HasCondition[]; destination: string };
+  type Request = {
+    headers?: Record<string, string>;
+    cookies?: Record<string, string>;
+    search?: string;
+    host?: string;
+  };
+
+  async function resolve(
+    kind: "redirect" | "rewrite",
+    rule: Rule,
+    request: Request,
+    source = "/source",
+    pathname = "/source",
+  ): Promise<string | null> {
+    const { matchRedirect, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const ctx = {
+      headers: new Headers(request.headers),
+      cookies: request.cookies ?? {},
+      query: new URLSearchParams(request.search),
+      host: request.host ?? "localhost",
+    };
+    const config = { source, ...rule };
+    if (kind === "rewrite") return matchRewrite(pathname, [config], ctx);
+    return matchRedirect(pathname, [{ ...config, permanent: false }], ctx)?.destination ?? null;
+  }
+
+  describe.each(["redirect", "rewrite"] as const)("%s", (kind) => {
+    // A condition without a value exposes the matched value under its key,
+    // reduced to letters (header keys are lowercased first, cookie keys are not).
+    // Destinations use the param in the path, so a rewrite does not also append
+    // it to the query.
+    it.each<[string, Rule, Request, string]>([
+      [
+        "query key (has-redirect-2, has-rewrite-2)",
+        { has: [{ type: "query", key: "my-query" }], destination: "/dest/:myquery" },
+        { search: "?my-query=hellooo" },
+        "/dest/hellooo",
+      ],
+      [
+        "header key",
+        { has: [{ type: "header", key: "x-my-header" }], destination: "/dest/:xmyheader" },
+        { headers: { "x-my-header": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "header key lowercased before it is sanitized",
+        { has: [{ type: "header", key: "X-My-Header" }], destination: "/dest/:xmyheader" },
+        { headers: { "x-my-header": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "cookie key",
+        { has: [{ type: "cookie", key: "my-cookie" }], destination: "/dest/:mycookie" },
+        { cookies: { "my-cookie": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "cookie key keeps its case",
+        { has: [{ type: "cookie", key: "My-Cookie" }], destination: "/dest/:MyCookie" },
+        { cookies: { "My-Cookie": "hello" } },
+        "/dest/hello",
+      ],
+      [
+        "key characters other than letters are dropped",
+        { has: [{ type: "query", key: "a_b-c1" }], destination: "/dest/:abc" },
+        { search: "?a_b-c1=hello" },
+        "/dest/hello",
+      ],
+      [
+        "host regex without named groups",
+        {
+          has: [{ type: "host", key: "", value: ".*\\.example\\.com" }],
+          destination: "/dest/:host",
+        },
+        { host: "sub.example.com" },
+        "/dest/sub.example.com",
+      ],
+      [
+        "value-less key beside named groups on the first duplicate query value",
+        {
+          has: [
+            { type: "query", key: "my-query" },
+            { type: "query", key: "role", value: "(?<role>.+)" },
+          ],
+          destination: "/dest/:myquery/:role",
+        },
+        { search: "?my-query=hellooo&role=admin&role=guest" },
+        "/dest/hellooo/admin",
+      ],
+    ])("captures the %s", async (_name, rule, request, expected) => {
+      expect(await resolve(kind, rule, request)).toBe(expected);
+    });
+
+    // A value regex exposes only its named groups, except that a host regex
+    // without named groups exposes the matched host as `host`.
+    it.each<[string, Rule, Request, string]>([
+      [
+        "header",
+        {
+          has: [{ type: "header", key: "x-my-header", value: ".+" }],
+          destination: "/dest?value=:xmyheader",
+        },
+        { headers: { "x-my-header": "hello" } },
+        "/dest?value=:xmyheader",
+      ],
+      [
+        "cookie",
+        {
+          has: [{ type: "cookie", key: "my-cookie", value: ".+" }],
+          destination: "/dest?value=:mycookie",
+        },
+        { cookies: { "my-cookie": "hello" } },
+        "/dest?value=:mycookie",
+      ],
+      [
+        "query",
+        {
+          has: [{ type: "query", key: "my-query", value: ".+" }],
+          destination: "/dest?value=:myquery",
+        },
+        { search: "?my-query=hello" },
+        "/dest?value=:myquery",
+      ],
+    ])("does not add the key for a %s value regex", async (_name, rule, request, expected) => {
+      expect(await resolve(kind, rule, request)).toBe(expected);
+    });
+
+    // Ported from has-redirect-6: named groups win over the group-less `host`
+    // capture, so `:host` stays a literal in the destination.
+    it("does not add `host` for a host regex with named groups (has-redirect-6)", async () => {
+      const rule: Rule = {
+        has: [{ type: "host", key: "", value: "(?<subdomain>.*)-test\\.example\\.com" }],
+        destination: "/dest/:subdomain?host=:host",
+      };
+      expect(await resolve(kind, rule, { host: "hello-test.example.com" })).toBe(
+        "/dest/hello?host=:host",
+      );
+    });
+
+    // Ported from has-redirect-2 and has-rewrite-2. Next.js appends a rewrite's
+    // captures to the destination query when the path uses none of them.
+    it("substitutes a value-less query key in the destination query (has-redirect-2, has-rewrite-2)", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "my-query" }],
+        destination: "/another?value=:myquery",
+      };
+      const request = { search: "?my-query=hellooo" };
+      expect(await resolve(kind, rule, request)).toBe(
+        kind === "redirect" ? "/another?value=hellooo" : "/another?value=hellooo&myquery=hellooo",
+      );
+      expect(await resolve(kind, rule, {})).toBeNull();
+    });
+
+    it("does not capture from missing conditions", async () => {
+      const rule: Rule = {
+        missing: [{ type: "query", key: "my-query" }],
+        destination: "/dest?value=:myquery",
+      };
+      expect(await resolve(kind, rule, {})).toBe("/dest?value=:myquery");
+      expect(await resolve(kind, rule, { search: "?my-query=hello" })).toBeNull();
+    });
+
+    // Next.js matchHas requires a truthy value for `has`, and treats a falsy
+    // value as absent for `missing`.
+    it.each<[string, HasCondition, Request]>([
+      ["query", { type: "query", key: "my-query" }, { search: "?my-query=" }],
+      ["header", { type: "header", key: "x-my-header" }, { headers: { "x-my-header": "" } }],
+      ["cookie", { type: "cookie", key: "my-cookie" }, { cookies: { "my-cookie": "" } }],
+    ])("treats an empty %s value as absent", async (_name, condition, request) => {
+      const destination = "/dest?value=:key";
+      expect(await resolve(kind, { has: [condition], destination }, request)).toBeNull();
+      expect(await resolve(kind, { missing: [condition], destination }, request)).toBe(destination);
+    });
+
+    // Next.js builds an array for a duplicate query key, so compiling a
+    // destination that uses its key throws. vinext instead captures the first
+    // value, like the duplicate-key conditions (#5094) and
+    // `URLSearchParams.get()`, and an empty first value still satisfies the
+    // presence check without being captured.
+    it("captures the first value of a value-less query condition on a duplicate key", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "my-query" }],
+        destination: "/dest/:myquery",
+      };
+      expect(await resolve(kind, rule, { search: "?my-query=a&my-query=b" })).toBe("/dest/a");
+      expect(
+        await resolve(kind, { ...rule, destination: "/dest" }, { search: "?my-query=&my-query=b" }),
+      ).toBe("/dest");
+    });
+
+    // A key without letters has no param name, so nothing is captured and a
+    // `:` in the destination (here the scheme) is left alone.
+    it("captures nothing for a key without letters", async () => {
+      const rule: Rule = {
+        has: [{ type: "query", key: "123" }],
+        destination: "https://example.com/dest",
+      };
+      expect(await resolve(kind, rule, { search: "?123=hello" })).toBe("https://example.com/dest");
+    });
+  });
+
+  it("captures a value-less has key in locale-static redirect rules", async () => {
+    const rule: Rule = {
+      has: [{ type: "query", key: "my-query" }],
+      destination: "/new?locale=:locale&value=:myquery",
+    };
+    const request = { search: "?my-query=hello" };
+    const source = "/:locale(en|fr)?/docs";
+    expect(await resolve("redirect", rule, request, source, "/docs")).toBe(
+      "/new?locale=&value=hello",
+    );
+    expect(await resolve("redirect", rule, request, source, "/fr/docs")).toBe(
+      "/new?locale=fr&value=hello",
+    );
   });
 });
 
