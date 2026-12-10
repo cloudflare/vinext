@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { once } from "node:events";
 import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-route.js";
+import { isResponseSent } from "../packages/vinext/src/server/pages-get-initial-props.js";
 import {
   createPagesApiReqRes,
   createPagesReqRes,
@@ -419,6 +420,60 @@ describe("Pages Node compat appendHeader", () => {
   });
 });
 
+describe("Pages Node compat write and end arguments", () => {
+  it("calls every write and end callback form on a connected response", async () => {
+    const { res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/callbacks"),
+      url: "/api/callbacks",
+    });
+
+    const calls: string[] = [];
+    const done = (label: string) => (error?: Error | null) => {
+      calls.push(error ? `${label}:${error.message}` : label);
+    };
+    res.write("a", done("write(chunk,cb)"));
+    res.write("b", "utf8", done("write(chunk,enc,cb)"));
+    // Node's typings reject an explicit undefined encoding; its runtime accepts it.
+    res.write("c", undefined as unknown as BufferEncoding, done("write(chunk,undefined,cb)"));
+    const finished = once(res, "finish");
+    res.end(undefined, undefined as unknown as BufferEncoding, done("end(undefined,undefined,cb)"));
+    const response = await responsePromise;
+    await expect(response.text()).resolves.toBe("abc");
+    await finished;
+
+    expect(calls).toEqual([
+      "write(chunk,cb)",
+      "write(chunk,enc,cb)",
+      "write(chunk,undefined,cb)",
+      "end(undefined,undefined,cb)",
+    ]);
+  });
+
+  it.each([
+    ["end(cb)", (res: NodeJS.WritableStream, cb: () => void) => res.end(cb), ""],
+    ["end(chunk,cb)", (res: NodeJS.WritableStream, cb: () => void) => res.end("x", cb), "x"],
+    [
+      "end(chunk,enc,cb)",
+      (res: NodeJS.WritableStream, cb: () => void) => res.end("x", "utf8", cb),
+      "x",
+    ],
+  ])("calls the %s callback once the response finishes", async (_label, end, body) => {
+    const { res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/end"),
+      url: "/api/end",
+    });
+
+    const ended = new Promise<void>((resolve) => end(res, resolve));
+    const response = await responsePromise;
+    await expect(response.text()).resolves.toBe(body);
+    await ended;
+  });
+});
+
 describe("Pages Node compat socket and disconnect propagation", () => {
   it("exposes a shared req.socket / res.socket with destroyed=false on connected requests", async () => {
     const { req, res, responsePromise } = createPagesReqRes({
@@ -471,8 +526,9 @@ describe("Pages Node compat socket and disconnect propagation", () => {
 
     const reqClosed = once(req, "close");
     const resClosed = once(res, "close");
+    res.setHeader("Cache-Control", "public, max-age=600");
     controller.abort();
-    await Promise.all([responsePromise, reqClosed, resClosed]);
+    const [response] = await Promise.all([responsePromise, reqClosed, resClosed]);
 
     expect(req.socket.destroyed).toBe(true);
     expect(req.aborted).toBe(true);
@@ -496,6 +552,90 @@ describe("Pages Node compat socket and disconnect propagation", () => {
     }).not.toThrow();
     expect(reqErrors).toEqual([]);
     expect(resErrors).toEqual([]);
+
+    // Nothing was written, so no layer may treat this as an empty response
+    // the handler chose to send, or keep the handler's cache policy.
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.text()).rejects.toBe(controller.signal.reason);
+  });
+
+  it("does not let a bodyless status survive a disconnect before the response is sent", async () => {
+    const controller = new AbortController();
+    const { res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/maybe", { signal: controller.signal }),
+      url: "/api/maybe",
+    });
+
+    // A handler can pick a provisional status and change it before it sends.
+    res.statusCode = 204;
+    res.setHeader("Cache-Control", "public, max-age=600");
+    controller.abort();
+    const response = await responsePromise;
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.text()).rejects.toBe(controller.signal.reason);
+  });
+
+  it("fails late write callbacks like a destroyed socket and still calls end callbacks", async () => {
+    const controller = new AbortController();
+    const { res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/api/late", { signal: controller.signal }),
+      url: "/api/late",
+    });
+    const resErrors: unknown[] = [];
+    res.on("error", (err) => resErrors.push(err));
+    controller.abort();
+    await responsePromise;
+
+    const calls: string[] = [];
+    const writeCallback = (label: string) => (error?: Error | null) => {
+      calls.push(`${label}:${(error as NodeJS.ErrnoException | null | undefined)?.code}`);
+    };
+    expect(res.write("a", writeCallback("write(chunk,cb)"))).toBe(false);
+    expect(res.write("b", "utf8", writeCallback("write(chunk,enc,cb)"))).toBe(false);
+    res.end(() => calls.push("end(cb)"));
+    res.end(undefined, undefined as unknown as BufferEncoding, () =>
+      calls.push("end(undefined,undefined,cb)"),
+    );
+    res.end("c", "utf8", () => calls.push("end(chunk,enc,cb)"));
+    // Node reports these on a later tick, never during the call.
+    expect(calls).toEqual([]);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(calls).toEqual([
+      "write(chunk,cb):ERR_STREAM_DESTROYED",
+      "write(chunk,enc,cb):ERR_STREAM_DESTROYED",
+      "end(cb)",
+      "end(undefined,undefined,cb)",
+      "end(chunk,enc,cb)",
+    ]);
+    expect(resErrors).toEqual([]);
+  });
+
+  it("counts a response the handler ended after a disconnect as sent", async () => {
+    const controller = new AbortController();
+    const { res, responsePromise } = createPagesReqRes({
+      body: undefined,
+      query: {},
+      request: new Request("https://example.test/sitemap.xml", { signal: controller.signal }),
+      url: "/sitemap.xml",
+    });
+    controller.abort();
+    await responsePromise;
+    expect(isResponseSent(res)).toBe(false);
+
+    // getServerSideProps that answers on `res` must not fall through to a
+    // page render just because the client left first.
+    res.setHeader("Content-Type", "text/xml");
+    res.write("<urlset/>");
+    res.end();
+    expect(isResponseSent(res)).toBe(true);
   });
 
   it("does not emit req aborted when the request stream already ended before disconnect", async () => {
@@ -537,7 +677,7 @@ describe("Pages Node compat socket and disconnect propagation", () => {
     expect(req.socket.destroyed).toBe(true);
   });
 
-  it("closes a streamed response cleanly when request.signal aborts after the first write", async () => {
+  it("errors the Fetch body when request.signal aborts after the first write", async () => {
     const controller = new AbortController();
     const { req, res, responsePromise } = createPagesReqRes({
       body: undefined,
@@ -546,10 +686,14 @@ describe("Pages Node compat socket and disconnect propagation", () => {
       url: "/api/stream",
     });
 
+    const resErrors: unknown[] = [];
+    res.on("error", (err) => resErrors.push(err));
     res.setHeader("Content-Type", "text/plain");
     res.write("first");
     const response = await responsePromise;
     expect(res.headersSent).toBe(true);
+    const reader = response.body!.getReader();
+    expect(Buffer.from((await reader.read()).value!).toString()).toBe("first");
 
     const closed = once(res, "close");
     controller.abort();
@@ -559,7 +703,9 @@ describe("Pages Node compat socket and disconnect propagation", () => {
     expect(res.writableFinished).toBe(false);
     expect(res.destroyed).toBe(true);
     expect(req.socket.destroyed).toBe(true);
-    await expect(response.text()).resolves.toBe("first");
+    // A clean EOF here would let a cache store the truncated body as complete.
+    await expect(reader.read()).rejects.toBe(controller.signal.reason);
+    expect(resErrors).toEqual([]);
   });
 
   it("initializes already-aborted requests as disconnected without throwing", async () => {
@@ -661,5 +807,41 @@ describe("Pages Node compat socket and disconnect propagation", () => {
     expect(upstreamAborted).toBe(true);
     expect(sawDestroyedSocket).toBe(true);
     expect(reportRequestError).not.toHaveBeenCalled();
+  });
+
+  it("reports a Pages API handler error thrown after a disconnect before the first write", async () => {
+    const controller = new AbortController();
+    const reportRequestError = vi.fn();
+    const failure = new Error("db failed");
+    let handlerSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      handlerSettled = resolve;
+    });
+
+    const responsePromise = handlePagesApiRoute({
+      match: {
+        params: {},
+        route: {
+          pattern: "/api/report",
+          module: {
+            default: async (_req, res) => {
+              await new Promise((resolve) => res.once("close", resolve));
+              queueMicrotask(handlerSettled);
+              throw failure;
+            },
+          },
+        },
+      },
+      reportRequestError,
+      request: new Request("https://example.test/api/report", { signal: controller.signal }),
+      url: "/api/report",
+    });
+
+    controller.abort();
+    await responsePromise;
+    await settled;
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(reportRequestError).toHaveBeenCalledWith(failure, "/api/report");
   });
 });
