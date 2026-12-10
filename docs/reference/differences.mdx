@@ -38,6 +38,8 @@ vinext warns about string patterns it can't serve correctly. Keep them:
 
 Function patterns are left to you to keep within these rules. Array-shaped client `output` isn't supported: Vite appends vinext's own client output to the array, which builds an extra bundle.
 
+A server environment's `chunkFileNames` names its chunks too. In a multi-stage server output (`cache.cdn.output.type: "multi-stage"`), the request- and response-stage chunks get the name from your pattern or function, but vinext drops any directory in it. They stay in the server output root, beside the server entry, because the files they import there are rewritten by deploy steps. Without a `chunkFileNames`, they're named `[name]-[hash].js`.
+
 ## React
 
 The Next.js App Router runs on a copy of React bundled inside the `next` package, so React updates reach your app when a new Next.js release ships. vinext uses the `react`, `react-dom`, and `react-server-dom-webpack` installed in your project instead. When React ships a fix, including a security fix, you can upgrade right away without waiting for a vinext release:

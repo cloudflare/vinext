@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createBuilder, type PluginOption } from "vite";
+import { createBuilder, type InlineConfig, type PluginOption } from "vite";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { parseModuleRecord } from "../packages/vinext/src/plugins/ast-utils.js";
 import { createIsolatedFixture } from "./helpers.js";
 
 const FIXTURE_SOURCE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-stable-server-chunks");
@@ -41,9 +42,14 @@ function vinextPlugins(root: string, multiStage: boolean): PluginOption[] {
   ];
 }
 
-async function buildOnce(root: string, multiStage: boolean): Promise<Map<string, string>> {
+async function buildOnce(
+  root: string,
+  multiStage: boolean,
+  config: InlineConfig = {},
+): Promise<Map<string, string>> {
   fs.rmSync(path.join(root, "dist"), { recursive: true, force: true });
   const builder = await createBuilder({
+    ...config,
     root,
     configFile: false,
     logLevel: "silent",
@@ -112,6 +118,66 @@ describe("server chunk names across identical builds", () => {
     },
     300_000,
   );
+
+  it("names stage chunks with the host's chunkFileNames, keeping them in the output root", async () => {
+    const root = await isolatedFixture();
+    const built = await buildOnce(root, true, {
+      environments: {
+        rsc: {
+          build: {
+            rolldownOptions: {
+              output: { chunkFileNames: (chunk) => `stable/${chunk.name}.js` },
+            },
+          },
+        },
+      },
+    });
+    const server = new Map(
+      [...built].map(([file, source]) => [file.split(path.sep).join("/"), source]),
+    );
+
+    // Stage chunks take the host's name, without the directory it adds.
+    const requestStage = "vinext-stage-runtime~virtual_vinext-request-stage.js";
+    const responseStage = "vinext-stage-runtime~virtual_vinext-response-stage.js";
+    expect(server.has(requestStage)).toBe(true);
+    expect(server.has(responseStage)).toBe(true);
+    const stageChunk = /app-router-entry|virtual_vinext-(?:rsc-entry|request-stage|response-stage)/;
+    const hostDirFiles = [...server.keys()].filter((file) => file.startsWith("stable/"));
+    expect(hostDirFiles.length).toBeGreaterThan(0);
+    expect(hostDirFiles.filter((file) => stageChunk.test(file))).toEqual([]);
+
+    // They still import the files deploy steps rewrite in the output root.
+    expect(server.get(requestStage)).toMatch(/["']\.\/vinext-client-assets\.js["']/);
+    expect(server.get(responseStage)).toMatch(/["']\.\/vinext-client-assets\.js["']/);
+    expect(server.get(responseStage)).toMatch(/["']\.\/__vinext_cacheability_manifest\.js["']/);
+
+    // Every relative import of every server chunk resolves to a built file.
+    const unresolved: string[] = [];
+    for (const [file, source] of server) {
+      const record = parseModuleRecord(source, "js");
+      expect(record, file).not.toBeNull();
+      const specifiers = [
+        ...record!.staticImports.map((statement) => statement.moduleRequest.value),
+        ...record!.staticExports.flatMap((statement) =>
+          statement.entries.flatMap((entry) =>
+            entry.moduleRequest ? [entry.moduleRequest.value] : [],
+          ),
+        ),
+        ...record!.dynamicImports.flatMap(({ moduleRequest }) => {
+          const literal = /^(["'`])([^"'`]*)\1$/.exec(
+            source.slice(moduleRequest.start, moduleRequest.end),
+          );
+          return literal ? [literal[2]!] : [];
+        }),
+      ];
+      for (const specifier of specifiers) {
+        if (!specifier.startsWith(".")) continue;
+        const target = path.posix.join(path.posix.dirname(file), specifier);
+        if (!server.has(target)) unresolved.push(`${file} -> ${specifier}`);
+      }
+    }
+    expect(unresolved).toEqual([]);
+  }, 300_000);
 
   it("serves both routers from a build that reads the leaf module", async () => {
     const root = await isolatedFixture();
