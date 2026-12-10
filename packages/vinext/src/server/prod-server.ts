@@ -35,7 +35,7 @@ import {
   etagFromFilenameHash,
   staticFileCacheControl,
 } from "./static-file-cache.js";
-import { signalFromNodeResponse } from "./node-response-signal.js";
+import { isResponseDestroyedError, signalFromNodeResponse } from "./node-response-signal.js";
 import { toFetchRequestMethod } from "./fetch-forbidden-method.js";
 import {
   isImageOptimizationPath,
@@ -3225,6 +3225,12 @@ async function createPagesRouterRequestHandler(
       res.writeHead(404);
       res.end("This page could not be found");
     } catch (e) {
+      if (purpose !== "prerender" && isResponseDestroyedError(e)) {
+        // The page destroyed its own response before ending it. Node drops the
+        // connection there, which is what the handler asked for, not an error.
+        res.destroy();
+        return;
+      }
       console.error("[vinext] Server error:", e);
       if (!res.headersSent) {
         if (purpose === "prerender") {
