@@ -1415,25 +1415,26 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   if (configMatchers && redirect) {
     // matchRedirect has already prefixed a local destination with basePath.
     const destination = redirect.destination;
-    // For RSC navigations `createRscRedirectLocation` recomputes the
-    // cache-busting `_rsc` param onto the Location. For plain (document)
-    // requests, carry the original request query onto the Location so it
-    // survives the redirect, mirroring Next.js resolve-routes.ts (issue #1529).
-    const location =
-      isRscRequest && request.headers.get(RSC_HEADER) === "1"
-        ? // Encoded first, so the URL parser cannot strip captured control
-          // characters and send an RSC navigation somewhere else.
-          await createRscRedirectLocation(
-            configMatchers.encodeRedirectLocation(destination),
-            request,
-          )
-        : configMatchers.encodeRedirectLocation(
-            configMatchers.preserveRedirectDestinationQuery(
-              destination,
-              url.search,
-              redirect.destinationQuery,
-            ),
-          );
+    const isRscNavigation = isRscRequest && request.headers.get(RSC_HEADER) === "1";
+    // Carry the original request query onto the Location so it survives the
+    // redirect, mirroring Next.js resolve-routes.ts, for document requests
+    // (issue #1529) and RSC navigations alike (issue #5186). The request's own
+    // `_rsc` cache key is left out: for RSC navigations
+    // `createRscRedirectLocation` recomputes it onto the Location.
+    const requestSearchUrl = new URL(url.href);
+    stripRscCacheBustingSearchParam(requestSearchUrl);
+    const locationWithQuery = configMatchers.encodeRedirectLocation(
+      configMatchers.preserveRedirectDestinationQuery(
+        destination,
+        isRscNavigation ? requestSearchUrl.search : url.search,
+        redirect.destinationQuery,
+      ),
+    );
+    const location = isRscNavigation
+      ? // Encoded first, so the URL parser cannot strip captured control
+        // characters and send an RSC navigation somewhere else.
+        await createRscRedirectLocation(locationWithQuery, request)
+      : locationWithQuery;
     const response = new Response(null, {
       status: redirect.statusCode,
       headers: { Location: location },
