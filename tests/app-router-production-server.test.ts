@@ -2723,6 +2723,21 @@ describe("App Router Production server (startProdServer)", () => {
     expect(location).toContain("_rsc");
   });
 
+  // Issue #5186: the RSC navigation keeps the original request query on the
+  // config-redirect Location, as a document request does, so `<Link>` and a
+  // full page load to the same URL land on the same destination.
+  it("preserves the original request query on config-redirect Location for RSC navigations (#5186)", async () => {
+    const res = await fetch(`${baseUrl}/old-about?x=1&_rsc=abc123`, {
+      redirect: "manual",
+      headers: { Accept: "text/x-component", RSC: "1" },
+    });
+    expect(res.status).toBe(308);
+    const location = new URL(res.headers.get("location") ?? "", baseUrl);
+    expect(location.pathname).toBe("/about");
+    expect(location.searchParams.get("x")).toBe("1");
+    expect(location.searchParams.has("_rsc")).toBe(true);
+  });
+
   it("serves static assets with cache headers", async () => {
     // Find an actual hashed JS asset from the build.
     const assetsDir = path.join(outDir, "client", "_next", "static", "chunks");
