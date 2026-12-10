@@ -1310,3 +1310,89 @@ describe("dangerouslyAllowLocalIP private-IP guard", () => {
     warnSpy.mockRestore();
   });
 });
+
+// ─── Loaded candidate preload suppression (Next.js #102874 / vinext #5160) ───
+
+describe("isLoadedCandidate", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns false when loadedSrc is null or no candidate matches", async () => {
+    const { isLoadedCandidate } = await import("../packages/vinext/src/shims/image.js");
+    expect(isLoadedCandidate(null, `${optUrl("/hero.png", 1200)} 1200w`)).toBe(false);
+    expect(isLoadedCandidate("http://localhost:3000/hero.png", undefined)).toBe(false);
+    expect(isLoadedCandidate("http://localhost:3000/hero.png", "")).toBe(false);
+  });
+
+  it("matches an already-loaded candidate when sizes shrinks from 100vw to 33vw", async () => {
+    vi.stubGlobal("document", { baseURI: "http://localhost:3000/gallery/item" });
+    const { isLoadedCandidate } = await import("../packages/vinext/src/shims/image.js");
+    const { generateImageAttributes } = await import("../packages/vinext/src/shims/image-props.js");
+
+    const initial = generateImageAttributes("/hero.png", 1000, 75, "100vw");
+    const shrunk = generateImageAttributes("/hero.png", 1000, 75, "33vw");
+    expect(shrunk.srcSet).not.toBe(initial.srcSet);
+
+    const loadedSrc = `http://localhost:3000${optUrl("/hero.png", 1920, 75)}`;
+    expect(isLoadedCandidate(loadedSrc, initial.srcSet)).toBe(true);
+    expect(isLoadedCandidate(loadedSrc, shrunk.srcSet)).toBe(true);
+  });
+
+  it("resolves document-relative custom-loader srcSet URLs against document.baseURI", async () => {
+    vi.stubGlobal("document", {
+      baseURI: "http://localhost:3000/app-resize-preload/relative-shrink",
+    });
+    const { isLoadedCandidate } = await import("../packages/vinext/src/shims/image.js");
+
+    const relativeSrcSet = "wide.png?w=640 640w, wide.png?w=1200 1200w, wide.png?w=2048 2048w";
+    const loadedSrc = "http://localhost:3000/app-resize-preload/wide.png?w=1200";
+    expect(isLoadedCandidate(loadedSrc, relativeSrcSet)).toBe(true);
+    expect(isLoadedCandidate("http://localhost:3000/other/wide.png?w=1200", relativeSrcSet)).toBe(
+      false,
+    );
+  });
+
+  it("returns false when src, quality, or loader changes away from the loaded candidate", async () => {
+    vi.stubGlobal("document", { baseURI: "http://localhost:3000/" });
+    const { isLoadedCandidate } = await import("../packages/vinext/src/shims/image.js");
+    const { generateImageAttributes } = await import("../packages/vinext/src/shims/image-props.js");
+
+    const loadedSrc = `http://localhost:3000${optUrl("/hero.png", 1920, 75)}`;
+    const newSrc = generateImageAttributes("/other.png", 1000, 75, "33vw");
+    const newQuality = generateImageAttributes("/hero.png", 1000, 50, "33vw");
+    const newLoaderSrcSet = "https://cdn.example.com/hero.png?w=1920 1920w";
+
+    expect(isLoadedCandidate(loadedSrc, newSrc.srcSet)).toBe(false);
+    expect(isLoadedCandidate(loadedSrc, newQuality.srcSet)).toBe(false);
+    expect(isLoadedCandidate(loadedSrc, newLoaderSrcSet)).toBe(false);
+  });
+
+  it("resolves fallbackSrc against document.baseURI when srcSet is absent", async () => {
+    vi.stubGlobal("document", { baseURI: "http://localhost:3000/nested/page" });
+    const { isLoadedCandidate } = await import("../packages/vinext/src/shims/image.js");
+
+    expect(
+      isLoadedCandidate(
+        "http://localhost:3000/nested/wide.png?w=400&q=75",
+        undefined,
+        "wide.png?w=400&q=75",
+      ),
+    ).toBe(true);
+    expect(
+      isLoadedCandidate(
+        "http://localhost:3000/nested/wide.png?w=400&q=75",
+        undefined,
+        "wide.png?w=400&q=50",
+      ),
+    ).toBe(false);
+  });
+
+  it("returns false without throwing on malformed srcSet candidates", async () => {
+    vi.stubGlobal("document", { baseURI: "http://localhost:3000/" });
+    const { isLoadedCandidate } = await import("../packages/vinext/src/shims/image.js");
+
+    expect(isLoadedCandidate("http://localhost:3000/a.png", "no-descriptor")).toBe(false);
+    expect(isLoadedCandidate("http://localhost:3000/a.png", "http://[invalid 640w")).toBe(false);
+  });
+});
