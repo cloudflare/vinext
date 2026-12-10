@@ -8,6 +8,7 @@ import type { ModuleImporter } from "./instrumentation.js";
 import { importModule, reportRequestError } from "./instrumentation.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { NEXTJS_CACHE_HEADER, NEXTJS_DEPLOYMENT_ID_HEADER } from "./headers.js";
+import { DEV_PAGE_CACHE_CONTROL } from "./cache-control.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
 import {
   PRERENDER_REVALIDATE_HEADER,
@@ -159,13 +160,12 @@ function applyDevPagesPreviewResponse(res: ServerResponse, preview: PagesPreview
   for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
 }
 
-const DEV_PAGES_CACHE_CONTROL = "no-cache, must-revalidate";
 const PAGES_CACHE_ONE_YEAR_SECONDS = 31_536_000;
 
 function applyDevPagesCacheHeaders(
   res: ServerResponse,
   state: "MISS" | "HIT" | "REVALIDATED",
-  cacheControl = DEV_PAGES_CACHE_CONTROL,
+  cacheControl = DEV_PAGE_CACHE_CONTROL,
 ): void {
   res.setHeader(NEXTJS_CACHE_HEADER, state);
   res.setHeader("Cache-Control", cacheControl);
@@ -1326,7 +1326,7 @@ export function createSSRHandler(
                 // production's finalizePagesPreviewResponse.
                 cacheControl:
                   requestPreview.data === false && !requestPreview.shouldClear
-                    ? DEV_PAGES_CACHE_CONTROL
+                    ? DEV_PAGE_CACHE_CONTROL
                     : PAGES_PREVIEW_CACHE_CONTROL,
               },
             );
@@ -1467,7 +1467,7 @@ export function createSSRHandler(
               isOnDemandRevalidate ? "REVALIDATED" : "HIT",
               isDataReq
                 ? buildDevPagesTerminalCacheControl(staticPropsRevalidateSeconds, expireTime)
-                : DEV_PAGES_CACHE_CONTROL,
+                : DEV_PAGE_CACHE_CONTROL,
             );
             applyDevPagesPreviewResponse(res, requestPreview);
             if (isDataReq) {
@@ -1556,7 +1556,7 @@ export function createSSRHandler(
             "Content-Type": "application/json",
           };
           if (typeof pageModule.getStaticProps === "function") {
-            dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
+            dataHeaders["Cache-Control"] = DEV_PAGE_CACHE_CONTROL;
             dataHeaders[NEXTJS_CACHE_HEADER] = isOnDemandRevalidate ? "REVALIDATED" : "HIT";
           }
           if ((statusCode ?? 200) === 200) {
@@ -1568,7 +1568,7 @@ export function createSSRHandler(
               dataHeaders[k] = v;
             }
           }
-          dataHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
+          dataHeaders["Cache-Control"] = DEV_PAGE_CACHE_CONTROL;
           applyDevPagesPreviewHeaders(dataHeaders, requestPreview);
           // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
           // every _next/data response so the client router can detect a new
@@ -1752,14 +1752,14 @@ export function createSSRHandler(
         // Pages development cache boundary and font preload headers.
         const extraHeaders: Record<string, string | string[]> = {
           ...gsspExtraHeaders,
-          "Cache-Control": DEV_PAGES_CACHE_CONTROL,
+          "Cache-Control": DEV_PAGE_CACHE_CONTROL,
         };
         if (typeof pageModule.getStaticProps === "function") {
           // Next's Pages handler never persists route responses in dev. It may
           // still expose the response-cache diagnostic header, but the HTTP
           // response itself must remain uncacheable and the next request must
           // execute getStaticProps again.
-          extraHeaders["Cache-Control"] = DEV_PAGES_CACHE_CONTROL;
+          extraHeaders["Cache-Control"] = DEV_PAGE_CACHE_CONTROL;
           extraHeaders[NEXTJS_CACHE_HEADER] = isFallbackRender
             ? "MISS"
             : isOnDemandRevalidate

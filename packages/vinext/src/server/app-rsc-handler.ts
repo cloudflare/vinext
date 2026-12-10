@@ -3625,7 +3625,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         ),
       );
     }
-    return markAppRscApplicationResponse(pageResponse);
+    return markAppRscApplicationResponse(pageResponse, {
+      developmentPage: options.isDev && process.env.VINEXT_PRERENDER !== "1",
+    });
   };
 
   let response = await finishRouting();
