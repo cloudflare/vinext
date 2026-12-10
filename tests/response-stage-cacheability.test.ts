@@ -700,6 +700,67 @@ describe("response-stage cacheability", () => {
     },
   );
 
+  it.each([
+    ["after the first write", true],
+    ["before the first write", false],
+  ])(
+    "never admits a cacheable Pages API response whose client disconnected %s",
+    async (_label, writesFirst) => {
+      const disconnect = new AbortController();
+      const request = new Request("https://example.com/api/feed", { signal: disconnect.signal });
+      let handlerReady!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        handlerReady = resolve;
+      });
+      const responsePromise = withResponseStageCacheability(
+        {
+          buildId: "build-a",
+          cache: "shared",
+          context: baseContext(),
+          rawManifest: null,
+          registerCacheAdapters: () => setCdnCacheAdapter(new CloudflareCdnCacheAdapter()),
+          request,
+          resolvedRoutePathname: "/api/feed",
+        },
+        async (context) => {
+          contextState(context)!.route = { kind: "pages-api", pattern: "/api/feed" };
+          return handlePagesApiRoute({
+            ctx: context,
+            request,
+            url: "/api/feed",
+            match: {
+              params: {},
+              route: {
+                pattern: "/api/feed",
+                module: {
+                  default: async (req, res) => {
+                    res.setHeader("Cache-Control", "public, max-age=600");
+                    res.setHeader("Cloudflare-CDN-Cache-Control", "max-age=600");
+                    if (writesFirst) res.write("partial");
+                    const closed = new Promise((resolve) => res.once("close", resolve));
+                    handlerReady();
+                    await closed;
+                    // A handler that ignores the disconnect finishes anyway.
+                    res.end("rest");
+                  },
+                },
+              },
+            },
+          });
+        },
+      );
+
+      await ready;
+      disconnect.abort();
+      const response = await responsePromise;
+
+      // Admission must not keep the handler's CDN policy for a truncated body.
+      expect(response.status).toBe(500);
+      expect(response.headers.get("Cloudflare-CDN-Cache-Control")).toBeNull();
+      expect(response.headers.get("Cache-Control")).toContain("no-store");
+    },
+  );
+
   it("keeps a Pages API private without an explicit public policy", async () => {
     const response = await withResponseStageCacheability(
       {
