@@ -1109,11 +1109,13 @@ describe("next/navigation shim", () => {
           [externalHistoryStateKey]: true,
           [historyTraversalIndexKey]: 7,
         }),
+        true,
       );
       expect(commitAppOwnedHistoryStateWrite).toHaveBeenNthCalledWith(
         2,
         "replace",
         capturedAppState,
+        true,
       );
     } finally {
       vi.resetModules();

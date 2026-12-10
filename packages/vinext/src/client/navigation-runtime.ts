@@ -83,6 +83,17 @@ export type NavigationRuntimeNavigate = (
 ) => Promise<void>;
 
 export type NavigationRuntimeFunctions = {
+  /**
+   * Called before a document load the router does not start itself (a
+   * `<Link>` to another origin, or to a Pages Router page), so a server
+   * action's refresh cannot reload the current URL over it.
+   */
+  beginDocumentNavigation?: () => void;
+  /**
+   * Holds server action refreshes until the returned release is called, while
+   * `<Link>` decides whether its click becomes a document load.
+   */
+  holdActionRefreshes?: () => () => void;
   clearNavigationCaches?: (options?: { pingVisibleLinks?: boolean }) => void;
   commitHashNavigation?: (
     href: string,
@@ -126,6 +137,8 @@ export type NavigationRuntimeFunctions = {
   commitAppOwnedHistoryStateWrite?: (
     historyUpdateMode: NavigationRuntimeHistoryUpdateMode,
     previousHistoryState: unknown,
+    /** Whether the write passed a URL, which makes it a navigation. */
+    hasUrl: boolean,
   ) => void;
   /**
    * Called after a raw (non-app-owned) history.pushState/replaceState with a
@@ -185,6 +198,8 @@ function readRuntimeWindow(): Window | null {
 export function isNavigationRuntimeFunctions(value: unknown): value is NavigationRuntimeFunctions {
   if (!isUnknownRecord(value)) return false;
   return (
+    isOptionalRuntimeFunction(Reflect.get(value, "beginDocumentNavigation")) &&
+    isOptionalRuntimeFunction(Reflect.get(value, "holdActionRefreshes")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "clearNavigationCaches")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "commitHashNavigation")) &&
     isOptionalRuntimeFunction(Reflect.get(value, "navigateExternal")) &&

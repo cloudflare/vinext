@@ -1005,6 +1005,7 @@ describe("Link onNavigate prop", () => {
       currentTarget: { hasAttribute(name: string): boolean; target: string };
     }>;
     locationOverrides?: Record<string, unknown>;
+    runtimeFunctions?: Record<string, unknown>;
   }) {
     vi.resetModules();
 
@@ -1030,7 +1031,7 @@ describe("Link onNavigate prop", () => {
     vi.stubGlobal("window", {
       [Symbol.for("vinext.navigationRuntime")]: {
         bootstrap: { routeManifest: null, rsc: undefined },
-        functions: { navigate },
+        functions: { navigate, ...args.runtimeFunctions },
       },
       addEventListener: vi.fn(),
       dispatchEvent: vi.fn(),
@@ -1083,6 +1084,74 @@ describe("Link onNavigate prop", () => {
       replaceState,
     };
   }
+
+  // A server action's refresh must not reload the current URL over a document
+  // load the browser starts for a <Link>, but nothing loads for a handler URL.
+  it.each([
+    { href: "https://other.example/landing", loadsDocument: true },
+    { href: "//other.example/landing", loadsDocument: true },
+    { href: "mailto:team@example.com", loadsDocument: false },
+    { href: "tel:+15550100", loadsDocument: false },
+  ])(
+    "holds action refreshes for an external link only when it loads a document ($href)",
+    async ({ href, loadsDocument }) => {
+      const beginDocumentNavigation = vi.fn();
+      const result = await renderLinkAndClick({
+        href,
+        clickEvent: {},
+        runtimeFunctions: { beginDocumentNavigation },
+      });
+
+      expect(result.clickEvent.defaultPrevented).toBe(false);
+      expect(result.navigate).not.toHaveBeenCalled();
+      expect(beginDocumentNavigation).toHaveBeenCalledTimes(loadsDocument ? 1 : 0);
+    },
+  );
+
+  it.each([
+    { owner: "pages" as const, loadsDocument: true },
+    { owner: "app" as const, loadsDocument: false },
+  ])(
+    "holds action refreshes while a hybrid link's owner module loads ($owner)",
+    async ({ owner, loadsDocument }) => {
+      const events: string[] = [];
+      vi.doMock("../packages/vinext/src/shims/internal/hybrid-client-route-owner.js", () => {
+        events.push("owner module loaded");
+        return { resolveHybridClientRouteOwner: () => owner };
+      });
+      try {
+        const result = await renderLinkAndClick({
+          href: "/hybrid-target",
+          clickEvent: {},
+          locationOverrides: {
+            assign: vi.fn(() => events.push("document load")),
+          },
+          runtimeFunctions: {
+            beginDocumentNavigation: vi.fn(() => events.push("document hold")),
+            holdActionRefreshes: vi.fn(() => {
+              events.push("provisional hold");
+              return () => events.push("provisional release");
+            }),
+          },
+        });
+
+        expect(events).toEqual(
+          loadsDocument
+            ? [
+                "provisional hold",
+                "owner module loaded",
+                "document hold",
+                "provisional release",
+                "document load",
+              ]
+            : ["provisional hold", "owner module loaded", "provisional release"],
+        );
+        expect(result.navigate).toHaveBeenCalledTimes(loadsDocument ? 0 : 1);
+      } finally {
+        vi.doUnmock("../packages/vinext/src/shims/internal/hybrid-client-route-owner.js");
+      }
+    },
+  );
 
   it("fires onClick and onNavigate for an internal click", async () => {
     const onClick = vi.fn();
