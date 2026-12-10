@@ -750,6 +750,26 @@ describe("Pages Router integration", () => {
     expect(res.headers.get("location")).toBe("/");
   });
 
+  // Ported from Next.js: test/e2e/prerender-preview/prerender-preview.test.ts
+  // ("should enable preview mode"). The preview data cookie is an HS256 JWT
+  // whose payload carries `iat` and, without a maxAge, no `exp`.
+  it("issues the preview data cookie as an HS256 JWT", async () => {
+    const res = await fetch(`${baseUrl}/api/encoded-isr-preview`);
+    expect(res.status).toBe(200);
+    const token = res.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith("__next_preview_data="))
+      ?.split(";", 1)[0]
+      .slice("__next_preview_data=".length);
+    const parts = decodeURIComponent(token ?? "").split(".");
+    expect(parts).toHaveLength(3);
+    const decode = (part: string) => JSON.parse(Buffer.from(part, "base64url").toString());
+    expect(decode(parts[0])).toEqual({ alg: "HS256", typ: "JWT" });
+    const payload = decode(parts[1]);
+    expect(payload).toHaveProperty("iat", expect.any(Number));
+    expect(payload).not.toHaveProperty("exp");
+  });
+
   // Next.js never caches fetches in Pages Router renders (they have no
   // workStore, see server/lib/patch-fetch.ts); vinext does, so a preview
   // render must at least skip the published entry and not replace it.

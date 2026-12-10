@@ -52,13 +52,78 @@ describe("Pages preview tokens", () => {
     expect(getPagesPreviewState(header)).toEqual({ data: false, shouldClear: true });
   });
 
-  it("rejects expired preview data", () => {
+  // Ported from Next.js: test/e2e/prerender-preview/prerender-preview.test.ts
+  // ("should expire cookies with a maxAge").
+  it("signs the preview data as an HS256 JWT that expires after maxAge", () => {
+    const response = createResponse();
+    setPagesPreviewData(response, { secret: "draft" }, { maxAge: 60 });
+    const token = /__next_preview_data=([^;]*)/.exec(cookieHeader(response))?.[1] ?? "";
+    const [header, payload, signature, ...extra] = decodeURIComponent(token).split(".");
+    expect(extra).toEqual([]);
+    expect(signature).toMatch(/^[\w-]{43}$/);
+    const decode = (part: string) => JSON.parse(Buffer.from(part, "base64url").toString());
+    expect(decode(header)).toEqual({ alg: "HS256", typ: "JWT" });
+    const claims = decode(payload);
+    expect(claims).toEqual({
+      data: expect.any(String),
+      iat: expect.any(Number),
+      exp: expect.any(Number),
+    });
+    expect(claims.exp - claims.iat).toBe(60);
+    expect(claims.data).not.toContain("draft");
+  });
+
+  // Ported from Next.js: test/e2e/prerender-preview/prerender-preview.test.ts
+  // ("should reject preview data with an invalid signature").
+  it("rejects preview data with an invalid signature", () => {
+    const response = createResponse();
+    setPagesPreviewData(response, { secret: "draft" });
+    const header = cookieHeader(response).replace(
+      /(__next_preview_data=)([^;]*)/,
+      (_match, prefix: string, value: string) => {
+        const token = decodeURIComponent(value).split(".");
+        token[2] = (token[2][0] === "a" ? "b" : "a") + token[2].slice(1);
+        return prefix + encodeURIComponent(token.join("."));
+      },
+    );
+    expect(getPagesPreviewState(header)).toEqual({ data: false, shouldClear: true });
+  });
+
+  it("rejects preview data with padding or stray characters in the signature", () => {
+    const response = createResponse();
+    setPagesPreviewData(response, { secret: "draft" });
+    for (const suffix of ["=", "!"]) {
+      const header = cookieHeader(response).replace(
+        /(__next_preview_data=)([^;]*)/,
+        (_match, prefix: string, value: string) =>
+          prefix + encodeURIComponent(decodeURIComponent(value) + suffix),
+      );
+      expect(getPagesPreviewState(header)).toEqual({ data: false, shouldClear: true });
+    }
+  });
+
+  it("rejects preview data that expired with a maxAge of 0", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00.500Z"));
+      const response = createResponse();
+      setPagesPreviewData(response, { secret: "draft" }, { maxAge: 0 });
+      expect(getPagesPreviewState(cookieHeader(response)).data).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Next.js's fast-jwt verifier accepts a token until now > exp * 1000.
+  it("accepts preview data until the millisecond after it expires", () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
       const response = createResponse();
       setPagesPreviewData(response, { secret: "draft" }, { maxAge: 1 });
       vi.advanceTimersByTime(1000);
+      expect(getPagesPreviewState(cookieHeader(response)).data).toEqual({ secret: "draft" });
+      vi.advanceTimersByTime(1);
       expect(getPagesPreviewState(cookieHeader(response))).toEqual({
         data: false,
         shouldClear: true,
