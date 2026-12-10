@@ -3514,7 +3514,8 @@ export const config = { matcher: "${matcher}" };
     const nextData = JSON.parse(match![1]);
     expect(nextData.isFallback).toBe(true);
     // Empty pageProps on the fallback shell — client fetches them later.
-    expect(nextData.props).toEqual({ pageProps: {} });
+    // Next.js still marks the shell as a getStaticProps render (render.tsx).
+    expect(nextData.props).toEqual({ pageProps: {}, __N_SSG: true });
   });
 
   it("resolves real props for the data URL of an unlisted fallback: true path", async () => {
@@ -3742,9 +3743,14 @@ export const config = { matcher: "${matcher}" };
       const res = await fetch(`${baseUrl}/_next/data/${BUILD_ID}/isr-test.json`);
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toContain("application/json");
-      const json = (await res.json()) as { pageProps: Record<string, unknown> };
-      expect(json).toHaveProperty("pageProps");
-      expect(typeof json.pageProps).toBe("object");
+      // Next.js render.tsx sets `props.__N_SSG = true` for every getStaticProps
+      // render, so the data envelope carries it next to pageProps.
+      // Ported from Next.js: test/e2e/incremental-cache-path-traversal/index.test.ts
+      // https://github.com/vercel/next.js/blob/canary/test/e2e/incremental-cache-path-traversal/index.test.ts
+      expect(await res.json()).toEqual({
+        pageProps: expect.objectContaining({ message: "Hello from ISR" }),
+        __N_SSG: true,
+      });
     });
 
     it("normalizes the URL to /<page> BEFORE middleware runs", async () => {
@@ -8745,7 +8751,7 @@ describe("Production server middleware (Pages Router)", () => {
     expect(match).toBeTruthy();
     const nextData = JSON.parse(match![1]);
     expect(nextData.isFallback).toBe(true);
-    expect(nextData.props).toEqual({ pageProps: {} });
+    expect(nextData.props).toEqual({ pageProps: {}, __N_SSG: true });
   });
 
   // Ported from Next.js: test/e2e/middleware-rewrites/test/index.test.ts
@@ -9313,12 +9319,27 @@ describe("Production server middleware (Pages Router)", () => {
       // must bypass the cached HTML body and surface pageProps as JSON —
       // mirrors Next.js' `isNextDataRequest` cache-bypass logic in
       // base-server.ts.
-      const res = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/isr-test.json`);
+      // Next.js render.tsx sets `props.__N_SSG = true` for every getStaticProps
+      // render, and the cache stores that envelope, so a cached read keeps it.
+      // Ported from Next.js: test/e2e/incremental-cache-path-traversal/index.test.ts
+      // https://github.com/vercel/next.js/blob/canary/test/e2e/incremental-cache-path-traversal/index.test.ts
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/isr-test.json`);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toContain("application/json");
+        expect(await res.json()).toEqual({
+          pageProps: expect.objectContaining({ message: "Hello from ISR" }),
+          __N_SSG: true,
+        });
+      }
+    });
+
+    it("leaves __N_SSG out of a getServerSideProps page's data envelope", async () => {
+      const res = await fetch(`${prodUrl}/_next/data/${BUILD_ID}/ssr.json`);
       expect(res.status).toBe(200);
-      expect(res.headers.get("content-type")).toContain("application/json");
-      const json = (await res.json()) as { pageProps: Record<string, unknown> };
-      expect(json).toHaveProperty("pageProps");
-      expect(typeof json.pageProps).toBe("object");
+      const json = (await res.json()) as Record<string, unknown>;
+      expect(json.__N_SSP).toBe(true);
+      expect(json).not.toHaveProperty("__N_SSG");
     });
 
     it("normalizes the URL to /<page> BEFORE middleware runs", async () => {
