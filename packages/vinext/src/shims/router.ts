@@ -677,6 +677,26 @@ function normalizeHydrationNavigationUrl(url: string): string {
   }
 }
 
+/**
+ * A fallback render's hydration update passes the render route without its
+ * locale prefix (`__vinext.routeUrl`), with the visible URL as `as`. Next.js
+ * fetches that route's data in the router's locale (`getDataHref` adds it), so
+ * carry the visible URL's locale prefix onto the route.
+ */
+function localizeHydrationRouteUrl(routeUrl: string, displayUrl: string): string {
+  if (!routeUrl.startsWith("/")) return routeUrl;
+  const locales = window.__VINEXT_LOCALES__;
+  const displayLocale = getLocalePathPrefix(
+    new URL(displayUrl, "http://vinext.local").pathname,
+    locales,
+  );
+  if (!displayLocale) return routeUrl;
+  const route = new URL(routeUrl, "http://vinext.local");
+  if (getLocalePathPrefix(route.pathname, locales)) return routeUrl;
+  const pathname = route.pathname === "/" ? "" : route.pathname;
+  return `/${displayLocale}${pathname}${route.search}${route.hash}`;
+}
+
 class HrefInterpolationError extends Error {}
 
 function getHrefInterpolationError(
@@ -3476,7 +3496,9 @@ async function performNavigation(
   // (`resolvedRoute` after interpolation), and bracket-pattern route/history
   // identity (`routeIdentityHref`) distinct, as Next.js Router.change() does.
   let resolvedRoute = isHydrationQueryUpdate
-    ? normalizeHydrationNavigationUrl(resolveUrl(url))
+    ? as === undefined
+      ? normalizeHydrationNavigationUrl(resolveUrl(url))
+      : localizeHydrationRouteUrl(normalizeHydrationNavigationUrl(resolveUrl(url)), resolved)
     : applyNavigationLocale(routeForNavigation, navigationLocale, replaceInheritedLocale);
   let routeIdentityHref = implicitDynamicRoute
     ? removeNavigationLocalePrefix(implicitDynamicRoute.href)
