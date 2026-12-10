@@ -6,6 +6,7 @@ import {
   startTransition,
   use,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -24,7 +25,13 @@ import { notifyAppRouterTransitionStart } from "../client/instrumentation-client
 import {
   __basePath,
   activateNavigationSnapshot,
+  abandonHistoryUrlRender,
+  beginHistoryUrlRender,
   commitClientNavigationState,
+  commitHistoryUrlRender,
+  hasPendingHistoryUrlRender,
+  isHistoryUrlRenderPending,
+  reuseCommittedSearchParams,
   createClientNavigationRenderSnapshot,
   getClientNavigationRenderContext,
   getBfcacheIdMapContext,
@@ -1539,6 +1546,31 @@ function BrowserRoot({
     throw unresolvedMpaNavigation;
   }
   const treeState = isRouterStatePromise(treeStateValue) ? use(treeStateValue) : treeStateValue;
+  // The URL of a raw history.pushState/replaceState over the tree it was
+  // written on, set in a Transition like Next.js' ACTION_RESTORE. It applies
+  // only until it commits or another tree renders: after that the committed
+  // URL state shows the URL, and a later render of the same tree (a traversal
+  // back to an entry that shares it) must not show this one again.
+  const [historyUrl, setHistoryUrl] = useState<{
+    bases: readonly ClientNavigationRenderSnapshot[];
+    snapshot: ClientNavigationRenderSnapshot;
+  } | null>(null);
+  const navigationSnapshot =
+    historyUrl !== null && historyUrl.bases.includes(treeState.navigationSnapshot)
+      ? historyUrl.snapshot
+      : treeState.navigationSnapshot;
+  useLayoutEffect(() => {
+    if (historyUrl === null) return;
+    if (navigationSnapshot === historyUrl.snapshot) {
+      commitHistoryUrlRender(historyUrl.snapshot);
+    } else {
+      abandonHistoryUrlRender(historyUrl.snapshot);
+    }
+    // A later write still rendering keeps this one's URL on screen until then.
+    if (isHistoryUrlRenderPending(historyUrl.snapshot)) return;
+    // oxlint-disable-next-line react/set-state-in-effect -- retires the overlay once the committed URL state shows its URL; this render changes no output
+    setHistoryUrl((current) => (current === historyUrl ? null : current));
+  }, [historyUrl, navigationSnapshot]);
   // Keep the latest router state in a ref so external callers (navigate(),
   // server actions, HMR) always read the current state. Safe: those readers
   // run from events/effects, never from React render itself.
@@ -1553,6 +1585,7 @@ function BrowserRoot({
   const committedStateRef = useRef(treeState);
   useLayoutEffect(() => {
     committedStateRef.current = treeState;
+    committingRouterState = null;
   }, [treeState]);
 
   // Publish the stable ref object and dispatch during layout commit. This keeps
@@ -1594,6 +1627,30 @@ function BrowserRoot({
         setMpaNavigationState(href, historyUpdateMode);
         return waitForMpaNavigationRestore();
       },
+      restoreHistoryUrl: () => {
+        // The tree stays; only its URL changes. Its params come from the tree,
+        // and a client page that mounts under it still reads the query the
+        // server rendered it with. The URL applies over the visible tree: the
+        // committed one, or the one React is committing when the write comes
+        // from that commit (a layout effect of the new route, or a cleanup of
+        // the one it replaces). Never a render that hasn't started committing,
+        // such as the navigation the write just discarded.
+        const base = (committingRouterState ?? committedStateRef.current).navigationSnapshot;
+        const snapshot = reuseCommittedSearchParams({
+          ...createClientNavigationRenderSnapshot(window.location.href, base.params),
+          renderedSearch: base.renderedSearch ?? base.search,
+        });
+        // A discarded navigation restores the history controller's copy of
+        // the visible tree.
+        const bases = [base];
+        const visibleSnapshot = historyController.readCurrentTreeSnapshot()?.navigationSnapshot;
+        if (visibleSnapshot && visibleSnapshot !== base) bases.push(visibleSnapshot);
+        beginHistoryUrlRender(snapshot);
+        startTransition(() => {
+          setHistoryUrl({ bases, snapshot });
+        });
+        return true;
+      },
     });
     browserRouterStateHasEverCommitted = true;
     hydrationCachePublication.commit();
@@ -1602,7 +1659,10 @@ function BrowserRoot({
       if (mpaNavigationTree === currentMpaNavigationTree) {
         mpaNavigationTree = null;
       }
-      registerNavigationRuntimeFunctions({ navigateExternal: undefined });
+      registerNavigationRuntimeFunctions({
+        navigateExternal: undefined,
+        restoreHistoryUrl: undefined,
+      });
       detach();
       setMountedSlotsHeader(null);
     };
@@ -1672,7 +1732,16 @@ function BrowserRoot({
       { renderId: treeState.renderId },
       createAppRouteTree({
         elements: treeState.elements,
-        historyCommit: createElement(NavigationHistoryCommit, { renderId: treeState.renderId }),
+        // The committing-tree marker comes first, so its insertion effect runs
+        // before the rest of the commit: the outgoing route's cleanups and the
+        // new route's effects. Both stay in this slot, where SSR renders null,
+        // so the hydrated useId values match.
+        historyCommit: createElement(
+          Fragment,
+          null,
+          createElement(CommittingTreeMarker, { state: treeState }),
+          createElement(NavigationHistoryCommit, { renderId: treeState.renderId }),
+        ),
         // Keyed on the committed route payload, like Next.js keys its
         // announcer on the committed router tree.
         routeAnnouncer: createElement(AppRouterAnnouncer, { tree: treeState.elements }),
@@ -1742,9 +1811,27 @@ function BrowserRoot({
 
   return createElement(
     ClientNavigationRenderContext.Provider,
-    { value: treeState.navigationSnapshot },
+    { value: navigationSnapshot },
     rootErrorTree,
   );
+}
+
+// The router state React is committing, from the first insertion effect of
+// that commit until BrowserRoot's layout effect publishes it as committed.
+let committingRouterState: AppRouterState | null = null;
+
+/**
+ * Records the router state of the commit in progress, for a raw history write
+ * from that commit, whatever started it (a navigation, a traversal, a Server
+ * Action, a refresh, HMR). React runs insertion effects in tree order with the
+ * commit's other mutation-phase work, so this one, the first in the route
+ * tree, runs before any layout effect cleanup or layout effect in the route.
+ */
+function CommittingTreeMarker({ state }: { state: AppRouterState }): null {
+  useInsertionEffect(() => {
+    committingRouterState = state;
+  }, [state]);
+  return null;
 }
 
 function restoreHydrationNavigationContext(
@@ -3475,7 +3562,18 @@ function bootstrapHydration(
     ) {
       notifyAppRouterTransitionStart(href, "traverse");
       historyController.commitTraversalIndexFromHistoryState(event.state);
-      commitClientNavigationState();
+      // While a raw history write's URL is rendering in a Transition, render
+      // this entry's URL the same way, as Next.js' traverse() restores it in
+      // a Transition: the traversal may land on that URL (only the hash
+      // differs) or on an earlier write's. React renders a Transition started
+      // during popstate synchronously, so a URL whose data isn't loaded still
+      // shows its fallback, as in Next.js.
+      if (
+        !hasPendingHistoryUrlRender() ||
+        getNavigationRuntime()?.functions.restoreHistoryUrl?.() !== true
+      ) {
+        commitClientNavigationState();
+      }
       restorePopstateScrollPosition(event.state);
       return;
     }
