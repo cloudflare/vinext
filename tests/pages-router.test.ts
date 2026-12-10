@@ -4686,7 +4686,9 @@ describe("Virtual server entry generation", () => {
     // Next.js includes /_app files in every Pages document before collecting
     // stylesheets:
     // .nextjs-ref/packages/next/src/pages/_document.tsx getDocumentFiles().
-    const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-")));
+    const tmpDir = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-")),
+    );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     fs.unlinkSync(path.join(tmpDir, "node_modules"));
     symlinkDir(
@@ -4992,7 +4994,7 @@ describe("Virtual server entry generation", () => {
   });
 
   it("dev Pages _app stylesheet metadata updates when _app imports change", async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-hmr-")),
     );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
@@ -5043,7 +5045,7 @@ describe("Virtual server entry generation", () => {
   });
 
   it("dev Pages _app stylesheet metadata updates when transitive imports change", async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-transitive-")),
     );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
@@ -5100,7 +5102,7 @@ describe("Virtual server entry generation", () => {
   });
 
   it("dev Pages client assets re-resolve only edited modules until tsconfig.json changes", async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-reuse-")),
     );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
@@ -5210,7 +5212,7 @@ describe("Virtual server entry generation", () => {
   });
 
   it("dev Pages client assets follow an imported stylesheet symlink being retargeted", async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-app-css-retarget-")),
     );
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
@@ -5539,7 +5541,7 @@ describe("Virtual server entry generation", () => {
     // Ported from Next.js:
     // test/development/pages-dir/custom-app-hmr/index.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/development/pages-dir/custom-app-hmr/index.test.ts
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), "vinext-pages-fast-refresh-")),
     );
     const sharedPath = path.join(tmpDir, "lib", "shared.ts");
