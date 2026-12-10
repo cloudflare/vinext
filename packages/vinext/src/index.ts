@@ -2851,6 +2851,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     getRoot: () => root,
     getRules: () => nextConfig.turbopackRules,
     getTranspiledPackages: () => nextConfig.turbopackTranspilePackages,
+    onAsset: (id, file) => staticImageImportsByModule.set(id, new Set([file])),
   });
 
   const mdxProxyPlugin: Plugin = {
@@ -9316,7 +9317,22 @@ export const loadServerActionClient = ${
           const imagePath = id.replace("\0vinext-image-url:", "");
           this.addWatchFile(imagePath);
           if (this.environment.config.command === "serve") {
-            return `import url from ${JSON.stringify(imagePath + "?url")}; export default url;`;
+            // Never a data URL: Next serves every static image import and
+            // `type: "asset"` module as a file, in dev as in the build. Vite
+            // adds no HMR timestamp to a `?no-inline` URL, so the content hash
+            // versions it, as Next's hashed media names do.
+            const version = createHash("sha256")
+              .update(fs.readFileSync(imagePath))
+              .digest("hex")
+              .slice(0, 8);
+            // The deployment suffix is Next's `NEXT_CLIENT_ASSET_SUFFIX`, as
+            // the build adds it.
+            const deploymentId = nextConfig.deploymentId;
+            const suffix = `v=${version}${deploymentId ? `&dpl=${deploymentId}` : ""}`;
+            return (
+              `import url from ${JSON.stringify(imagePath + "?url&no-inline")}; ` +
+              `export default url + (url.includes("?") ? "&" : "?") + ${JSON.stringify(suffix)};`
+            );
           }
 
           const asset = createStaticImageAsset(imagePath);

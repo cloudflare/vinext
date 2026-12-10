@@ -44,6 +44,21 @@ const BUILTIN_CONDITIONS = new Set([
   "edge-light",
 ]);
 
+// Turbopack's `ConfiguredModuleType::parse`.
+const MODULE_TYPES = [
+  "asset",
+  "ecmascript",
+  "typescript",
+  "css",
+  "css-module",
+  "json",
+  "wasm",
+  "raw",
+  "node",
+  "bytes",
+  "text",
+];
+
 // Vite's asset URL and worker wrappers, which vinext's own static image URLs
 // use too. `?raw` goes through the rules: Turbopack has no built-in `?raw`, so
 // rules match it like any other query.
@@ -76,6 +91,8 @@ export function createTurbopackLoadersPlugin(options: {
   getRoot: () => string;
   getRules: () => readonly TurbopackRule[];
   getTranspiledPackages: () => readonly string[];
+  /** Registers a `type: "asset"` module's file for the client build to emit. */
+  onAsset: (id: string, file: string) => void;
 }): Plugin & { api: TurbopackLoadersApi } {
   // Modules a rule turned into another module type, by environment and id.
   const retypedModules = new Set<string>();
@@ -94,6 +111,7 @@ export function createTurbopackLoadersPlugin(options: {
         rules,
         options.getTranspiledPackages(),
         retypedModules,
+        options.onAsset,
       );
     },
   };
@@ -112,7 +130,15 @@ function createLoadPlugin(
   rules: readonly TurbopackRule[],
   transpiledPackages: readonly string[],
   retypedModules: Set<string>,
+  onAsset: (id: string, file: string) => void,
 ): Plugin {
+  for (const rule of rules) {
+    if (rule.type !== null && !MODULE_TYPES.includes(rule.type)) {
+      throw new Error(
+        `Unknown module type: ${JSON.stringify(rule.type)}. Valid types are: ${MODULE_TYPES.join(", ")}`,
+      );
+    }
+  }
   const requireFromRoot = createRequire(path.join(root, "package.json"));
   const loaders = new Map<string, Promise<LoadedLoader>>();
 
@@ -144,6 +170,7 @@ function createLoadPlugin(
         let relativePath = toSlash(path.relative(root, file));
         let map: Rollup.SourceMapInput | undefined;
         let ran = false;
+        let moduleType: string | null = null;
         const processed = new Set<number>();
 
         // Turbopack's process_default: apply every matching rule in order. A
@@ -160,7 +187,13 @@ function createLoadPlugin(
           };
           for (const [index, rule] of rules.entries()) {
             if (processed.has(index) || !matchesRule(rule, input)) continue;
-            if (rule.loaders.length === 0) continue;
+            if (rule.loaders.length === 0 && !rule.type) continue;
+            if (rule.loaders.length === 0) {
+              // A module type ends the processing (Turbopack's ModuleType
+              // effect, or a transform to a virtual source no rule matches).
+              moduleType = rule.type;
+              break restart;
+            }
             const result = await runLoaders(this, {
               loaders: await Promise.all(
                 rule.loaders.map((item) =>
@@ -180,13 +213,43 @@ function createLoadPlugin(
             content = result.content;
             map = result.map ?? undefined;
             ran = true;
-            if (rule.as) {
-              relativePath = rule.as.replaceAll("*", relativePath);
+            // A rename restarts the matching first, so the rule's own `type`
+            // never applies: the new name picks the module type.
+            const renamed = rule.as?.replaceAll("*", relativePath);
+            if (renamed && renamed !== relativePath) {
+              relativePath = renamed;
               processed.add(index);
               continue restart;
             }
+            if (rule.type) {
+              moduleType = rule.type;
+              break restart;
+            }
           }
           break;
+        }
+        if (moduleType === "ecmascript" || moduleType === "typescript") {
+          const result = await transformWithOxc(decodeUtf8(content, file), file, {
+            lang: moduleType === "typescript" ? "ts" : "jsx",
+            jsx: { runtime: "automatic" },
+            sourcemap: true,
+          });
+          retypedModules.add(retypedKey);
+          return { code: result.code, map: result.map, moduleType: "js" };
+        }
+        const typed = moduleType && typedModule(moduleType, content, file);
+        if (typed) {
+          retypedModules.add(retypedKey);
+          if (moduleType === "asset") {
+            if (ran) {
+              this.warn(
+                `[vinext] ${path.relative(root, file)}: a \`type: "asset"\` rule emits the file ` +
+                  "on disk, not the output of the loaders before it.",
+              );
+            }
+            onAsset(id, file);
+          }
+          return typed;
         }
         if (!ran) return null;
 
@@ -251,7 +314,47 @@ export function turbopackRuleApplies(
     content: () => (text ??= fs.readFileSync(file, "utf8")),
     builtins: ruleBuiltins(environment, file, transpiledPackages),
   };
-  return rules.some((rule) => rule.loaders.length > 0 && matchesRule(rule, input));
+  return rules.some(
+    (rule) => (rule.loaders.length > 0 || rule.type !== null) && matchesRule(rule, input),
+  );
+}
+
+/**
+ * The module a rule's `type` makes of the (loader-processed) source, like
+ * Turbopack's `ConfiguredModuleType`. `null` for the types vinext leaves to
+ * Vite's handling of the file (`css`, `css-module`, `wasm`, `node`).
+ * `ecmascript` and `typescript` are compiled by the caller.
+ */
+function typedModule(
+  type: string,
+  content: Buffer,
+  file: string,
+): { code: string; moduleType: "js" } | null {
+  switch (type) {
+    case "raw":
+    case "text":
+      return {
+        code: `export default ${JSON.stringify(decodeUtf8(content, file))};`,
+        moduleType: "js",
+      };
+    case "bytes":
+      return {
+        code:
+          `export default Uint8Array.from(atob(${JSON.stringify(content.toString("base64"))}), ` +
+          `(char) => char.charCodeAt(0));`,
+        moduleType: "js",
+      };
+    case "json":
+      return jsonModule(decodeUtf8(content, file), file);
+    case "asset":
+      // A URL the client build emits the file under, like a static image.
+      return {
+        code: `export { default } from ${JSON.stringify(`${file}?vinext-image-url`)};`,
+        moduleType: "js",
+      };
+    default:
+      return null;
+  }
 }
 
 /** loader-runner's `request` for a loader given `{ loader, options }`. */
@@ -259,6 +362,20 @@ function loaderRequest(entry: LoaderEntry): string {
   const ident = entry.options.ident;
   const query = typeof ident === "string" ? `??${ident}` : `?${JSON.stringify(entry.options)}`;
   return `${entry.path}${query}`;
+}
+
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true });
+
+/**
+ * A module type's source as text. Like Turbopack's strict UTF-8 reads, invalid
+ * UTF-8 fails the module instead of decoding to U+FFFD.
+ */
+function decodeUtf8(content: Buffer, file: string): string {
+  try {
+    return UTF8_STRICT.decode(content);
+  } catch (error) {
+    throw new Error(`[vinext] ${file} is not valid UTF-8`, { cause: error });
+  }
 }
 
 const EXPORT_NAME_RE = /^[A-Za-z_$][\w$]*$/;

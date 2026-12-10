@@ -261,7 +261,7 @@ const CONFIG_SUPPORT: Record<string, { status: Status; detail?: string }> = {
   turbopack: {
     status: "partial",
     detail:
-      "resolveAlias, resolveExtensions and rules (webpack loaders) are honoured; rule module types and this.importModule are not supported",
+      "resolveAlias, resolveExtensions and rules (webpack loaders and module types) are honoured; the css, css-module, wasm and node rule types and this.importModule are not supported",
   },
   instrumentationClientInject: { status: "supported" },
   webpack: {
