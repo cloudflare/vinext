@@ -407,7 +407,10 @@ import {
   createImportMetaUrlPlugin,
   type EmittedModuleFileNameResolver,
 } from "./plugins/import-meta-url.js";
-import { createWorkerImageImportsPlugin } from "./plugins/worker-image-imports.js";
+import {
+  createDevWorkerImageImportsPlugin,
+  createWorkerImageImportsPlugin,
+} from "./plugins/worker-image-imports.js";
 import {
   createWorkerServerOnlyImportsPlugin,
   SERVER_ONLY_SPECIFIER_RE,
@@ -9257,6 +9260,7 @@ export const loadServerActionClient = ${
         };
       },
     },
+    createDevWorkerImageImportsPlugin(),
     // Local image import transform:
     // When a source file imports a local image (e.g., `import hero from './hero.jpg'`),
     // this plugin transforms the default import to a StaticImageData object with
