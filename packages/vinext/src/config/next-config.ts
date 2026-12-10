@@ -467,6 +467,12 @@ export type NextConfig = {
     /** Remove `console.*` calls from the client bundle. */
     removeConsole?: boolean | { exclude?: string[] };
     /**
+     * Emotion's SWC transform and `@emotion/react` JSX runtime.
+     * Mirrors Next.js `compiler.emotion`.
+     * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compiler#emotion
+     */
+    emotion?: EmotionConfig;
+    /**
      * Inline compile-time constants in both client and server bundles.
      * Mirrors Next.js `compiler.define`.
      * @see https://nextjs.org/docs/app/api-reference/config/next-config-js/compiler#define
@@ -696,6 +702,8 @@ export type ResolvedNextConfig = {
    * except the specified method names (case-insensitive).
    */
   removeConsole: boolean | { exclude: string[] };
+  /** Mirrors Next.js `compiler.emotion`; `false` when unset. */
+  emotion: EmotionConfig;
   /**
    * Mirrors Next.js `experimental.disableOptimizedLoading`. When `false`
    * (the default), Pages Router page scripts are emitted with `defer` in
@@ -1566,6 +1574,34 @@ function resolveHtmlLimitedBots(value: NextConfig["htmlLimitedBots"]): string | 
   return source;
 }
 
+/** Next.js `compiler.emotion`: `true` or an options object. */
+export type EmotionConfig =
+  | boolean
+  | {
+      autoLabel?: "never" | "dev-only" | "always";
+      labelFormat?: unknown;
+      importMap?: unknown;
+      sourceMap?: unknown;
+    };
+
+const EMOTION_AUTO_LABELS = new Set(["never", "dev-only", "always"]);
+
+function readEmotionConfig(value: unknown): EmotionConfig {
+  if (value === true) return true;
+  if (!isUnknownRecord(value)) return false;
+  return {
+    ...(typeof value.autoLabel === "string" && EMOTION_AUTO_LABELS.has(value.autoLabel)
+      ? { autoLabel: value.autoLabel as "never" | "dev-only" | "always" }
+      : {}),
+    // Next.js's config schema only warns about invalid values, and
+    // `getEmotionOptions` passes these to SWC as written, so SWC rejects
+    // invalid ones under vinext as it does under Next.js.
+    ...(value.labelFormat !== undefined ? { labelFormat: value.labelFormat } : {}),
+    ...(value.importMap !== undefined ? { importMap: value.importMap } : {}),
+    ...(value.sourceMap !== undefined ? { sourceMap: value.sourceMap } : {}),
+  };
+}
+
 function readOptionalRecord(value: unknown): Record<string, unknown> | undefined {
   return isUnknownRecord(value) ? value : undefined;
 }
@@ -2061,6 +2097,7 @@ export async function resolveNextConfig(
       deploymentId,
       sassOptions: null,
       removeConsole: false,
+      emotion: false,
       disableOptimizedLoading: false,
       crossOrigin: undefined,
       reactStrictMode: null,
@@ -2521,6 +2558,11 @@ export async function resolveNextConfig(
         : isUnknownRecord(config.compiler?.removeConsole)
           ? { exclude: readStringArray(config.compiler!.removeConsole.exclude) }
           : false,
+    // Next.js copies a legacy `experimental.emotion` key, whatever its value,
+    // over `compiler.emotion` (warnOptionHasBeenMovedOutOfExperimental).
+    emotion: readEmotionConfig(
+      experimental && "emotion" in experimental ? experimental.emotion : config.compiler?.emotion,
+    ),
     // Next.js stores this under `experimental.disableOptimizedLoading`.
     // Default `false` matches Next.js: page scripts get `defer` in <head>.
     disableOptimizedLoading: experimental?.disableOptimizedLoading === true,
