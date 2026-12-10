@@ -1778,6 +1778,20 @@ function resolveAppRouterHandler(
   process.exit(1);
 }
 
+/**
+ * Serve prerendered Pages Router routes from `prerendered-routes` on a memory
+ * cache miss, as `next start` reads `.next/server/pages`. Skipped for the
+ * prerender's own server, which must render the pages it writes.
+ */
+async function installPrerenderedPagesReader(
+  serverDir: string,
+  purpose: ProdServerOptions["purpose"],
+): Promise<void> {
+  // Loaded on demand for the same reason as seed-cache below.
+  const { installPrerenderedPagesReader: install } = await import("./prerendered-pages.js");
+  install(purpose === "prerender" ? null : serverDir);
+}
+
 type AppRouterPrerenderSeeder = (serverDir: string) => Promise<number>;
 
 // Loaded on demand: seed-cache imports React, which picks its development or
@@ -2058,6 +2072,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
   // Seed the memory cache with pre-rendered routes so the first request to
   // any pre-rendered page is a cache HIT instead of a full re-render.
+  if (appRouterHasPagesDir) await installPrerenderedPagesReader(serverDir, purpose);
   const seedPrerenderedRoutes = resolveAppRouterPrerenderSeeder(rscModule);
   const seededRoutes = await runWithServerEntryRequire(rscEntryRequire, () =>
     seedPrerenderedRoutes(serverDir),
@@ -2427,6 +2442,11 @@ type PagesRouterServerOptions = {
   clientDir: string;
   serverDir: string;
   serverEntryPath: string;
+  /**
+   * Where the prerender wrote `vinext-prerender.json` and `prerendered-routes`
+   * (`<build.outDir>/server`). Defaults to `serverDir`.
+   */
+  prerenderServerDir?: string;
   compress: boolean;
   purpose?: ProdServerOptions["purpose"];
 };
@@ -2484,6 +2504,8 @@ async function startPagesRouterServer(options: PagesRouterServerOptions) {
 export async function createPagesPreviewHandler(options: {
   clientDir: string;
   serverDir: string;
+  /** Where the prerender wrote its manifest and pages, when not `serverDir`. */
+  prerenderServerDir?: string;
   host: string;
   port: number;
 }): Promise<((req: IncomingMessage, res: ServerResponse) => void) | null> {
@@ -2497,6 +2519,7 @@ export async function createPagesPreviewHandler(options: {
     clientDir,
     serverDir,
     serverEntryPath,
+    prerenderServerDir: options.prerenderServerDir && path.resolve(options.prerenderServerDir),
     compress: false,
   });
 }
@@ -2603,6 +2626,8 @@ async function createPagesRouterRequestHandler(
     clientEntryLookup: "any-client-entry",
     crossOrigin: vinextConfig?.crossOrigin ?? "",
   });
+
+  await installPrerenderedPagesReader(options.prerenderServerDir ?? serverDir, purpose);
 
   // Build the static file metadata cache at startup (same as App Router).
   const staticCache = await StaticFileCache.create(clientDir);
