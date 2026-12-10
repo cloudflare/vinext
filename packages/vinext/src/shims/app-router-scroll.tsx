@@ -214,6 +214,14 @@ export function AppRouterScrollCommitProvider({
   );
 }
 
+/**
+ * The id of the committed route tree (the browser entry's renderId): it
+ * changes each time a navigation commits. Null outside the App Router's tree.
+ */
+export function useAppRouterCommitId(): number | null {
+  return React.useContext(AppRouterScrollCommitContext);
+}
+
 export function AppRouterScrollTarget({ children }: { children: React.ReactNode }) {
   const commitId = React.useContext(AppRouterScrollCommitContext);
   return <AppRouterScrollTargetInner commitId={commitId}>{children}</AppRouterScrollTargetInner>;
