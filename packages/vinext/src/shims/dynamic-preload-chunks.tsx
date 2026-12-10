@@ -25,6 +25,7 @@
  * is safe. This is an intentional, documented difference, not a parity bug.
  */
 import React from "react";
+import { preload } from "react-dom";
 import { getPagesClientAssets } from "vinext/server/pages-client-assets";
 import { useInitialStylesheetHrefs, useScriptNonce } from "./script-nonce-context.js";
 import { appendAssetDeploymentIdQuery } from "../utils/deployment-id.js";
@@ -105,21 +106,11 @@ export function DynamicPreloadChunks(props: {
 
     if (assetHref.endsWith(".js")) {
       if (props.assets !== "scripts") continue;
-      // Unlike Next.js's webpack chunks, Vite's client chunks are ES modules and
-      // are already hinted with modulepreload. Render the resource directly so
-      // React hoists it into <head> while preserving the CSP nonce and low
-      // fetch priority; matching the eager hint mode lets browsers reuse it.
-      preloadLinks.push(
-        React.createElement("link", {
-          key: assetHref,
-          rel: "modulepreload",
-          href: assetHref,
-          as: "script",
-          crossOrigin,
-          fetchPriority: "low",
-          nonce,
-        }),
-      );
+      // As Next.js's <PreloadChunks> does, hint scripts with ReactDOM.preload(),
+      // which renders nothing. Vite's chunks are ES modules, which browsers
+      // fetch in CORS mode, so the hint carries crossOrigin: without it the
+      // browser can't reuse the preloaded response and fetches the chunk again.
+      preload(assetHref, { as: "script", crossOrigin, fetchPriority: "low", nonce });
     }
   }
 
