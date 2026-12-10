@@ -6820,6 +6820,53 @@ export default function CounterPage() {
     }
   });
 
+  it("drops the connection without a server error when getServerSideProps destroys the response", async () => {
+    const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-pages-gssp-destroy-"));
+    const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");
+    const fixtureOutDir = path.join(tmpRoot, "dist");
+
+    try {
+      await fsp.symlink(rootNodeModules, path.join(tmpRoot, "node_modules"), "junction");
+      await fsp.mkdir(path.join(tmpRoot, "pages"), { recursive: true });
+      await fsp.writeFile(path.join(tmpRoot, "package.json"), JSON.stringify({ type: "module" }));
+      await fsp.writeFile(path.join(tmpRoot, "pages", "_app.tsx"), PAGES_APP_COMPONENT);
+      await fsp.writeFile(
+        path.join(tmpRoot, "pages", "destroyed.tsx"),
+        `import type { GetServerSideProps } from "next";
+export const getServerSideProps: GetServerSideProps = async ({ res }) => {
+  res.setHeader("Cache-Control", "public, s-maxage=600");
+  res.destroy();
+  return { props: {} };
+};
+export default function Destroyed() {
+  return <main>rendered after destroy</main>;
+}
+`,
+      );
+
+      await buildPagesFixtureToOutDir(tmpRoot, fixtureOutDir);
+
+      const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+      const prodServer = unwrapStartedProdServer(
+        await startProdServer({ port: 0, host: "127.0.0.1", outDir: fixtureOutDir }),
+      );
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      try {
+        const addr = prodServer.address() as { port: number };
+        // Node's own res.destroy() drops the socket: no status, no page.
+        await expect(fetch(`http://127.0.0.1:${addr.port}/destroyed`)).rejects.toThrow();
+        expect(consoleError).not.toHaveBeenCalled();
+      } finally {
+        consoleError.mockRestore();
+        prodServer.closeAllConnections();
+        await new Promise<void>((resolve) => prodServer.close(() => resolve()));
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it("renders pages/404 for basePath route misses after stripping one basePath segment", async () => {
     const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "vinext-pages-basepath-404-"));
     const rootNodeModules = path.resolve(import.meta.dirname, "../node_modules");

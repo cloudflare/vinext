@@ -13,7 +13,7 @@ import {
 import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 import { performOnDemandRevalidate, type RevalidateOptions } from "./pages-revalidate.js";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
-import { ResponseAborted } from "./node-response-signal.js";
+import { ResponseAborted, responseDestroyedError } from "./node-response-signal.js";
 import {
   clearPagesPreviewData,
   getPagesPreviewState,
@@ -333,14 +333,14 @@ type WriteCallback = (error: Error | null | undefined) => void;
 type EndCallback = () => void;
 
 /**
- * The response for a client that disconnected before the handler wrote
- * anything. Nobody reads it, but every layer above must still handle it
- * safely: its status and `no-store` keep caches from admitting it, and its
- * body errors so no consumer treats it as a complete, empty response. The
- * handler's own status cannot be kept, because a 204 or 304 has no body to
- * error.
+ * The response for one torn down before the handler wrote anything: the
+ * client disconnected, or the handler called `res.destroy()`. Nobody reads
+ * it, but every layer above must still handle it safely: its status and
+ * `no-store` keep caches from admitting it, and its body errors so no
+ * consumer treats it as a complete, empty response. The handler's own status
+ * cannot be kept, because a 204 or 304 has no body to error.
  */
-function clientAbortedResponse(reason: Error): Response {
+function abortedResponse(reason: Error): Response {
   const body = new ReadableStream({
     start(controller) {
       controller.error(reason);
@@ -405,7 +405,8 @@ class PagesResponseStream extends Writable {
    * Like Node's `http.ServerResponse` on a closed socket, `res` emits `close`
    * but no `error`, and later writes and ends from a handler that ignores the
    * disconnect do nothing. The Fetch body errors with `reason` instead of
-   * ending cleanly.
+   * ending cleanly, unless the handler already ended it: like Node's socket,
+   * the body then holds everything the handler sent.
    */
   abortFromClient(reason: Error): void {
     if (this.writableFinished || this.clientAbortReason) return;
@@ -652,26 +653,48 @@ class PagesResponseStream extends Writable {
     callback();
   }
 
+  override destroy(error?: Error): this {
+    // A handler that ended the response has handed Node's socket the whole
+    // body, so destroy() after end() still delivers it. Here a write parked
+    // for backpressure holds the rest in Writable's buffer, which destroy()
+    // would discard: release it so the buffered writes reach the body first.
+    // Once ended, _write parks nothing, so they flush synchronously.
+    if (!error && this.writableEnded && !this.destroyed) {
+      this.releasePendingWrite();
+    }
+    return super.destroy(error);
+  }
+
   override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    // Every byte the handler ended with has reached _write, so the body is
+    // complete even when _final has not run yet.
+    const finished = this.streamEnded || (this.writableEnded && this.writableLength === 0);
     this.streamEnded = true;
     // A write parked for backpressure would otherwise never complete; release
     // it so piped sources unwind instead of waiting on a dead stream.
     this.releasePendingWrite(error);
-    const clientAbortReason = this.clientAbortReason;
+    // On Node, destroy() before the body finished drops the connection, so
+    // the client never gets a complete response, whoever destroyed it.
+    const destroyedBeforeEnd = () => this.clientAbortReason ?? responseDestroyedError();
     if (!this.resolved) {
       if (error) {
         this.resolved = true;
         this.rejectResponse(error);
-      } else if (clientAbortReason) {
-        this.resolved = true;
-        this.resolveResponse(clientAbortedResponse(clientAbortReason));
-      } else {
+      } else if (finished) {
+        // An empty end(): resolve the response it sent, already closed.
         this.resolveOnce();
+      } else {
+        this.resolved = true;
+        // The handler took the response over by destroying it, so a
+        // getServerSideProps caller must use this Response, not render the
+        // page. A client disconnect leaves that to whether the handler ends.
+        if (!this.clientAbortReason) this.headersCommitted = true;
+        this.resolveResponse(abortedResponse(destroyedBeforeEnd()));
       }
     }
     if (this.controller) {
       try {
-        const bodyError = error ?? clientAbortReason;
+        const bodyError = error ?? (finished ? null : destroyedBeforeEnd());
         if (bodyError) {
           this.controller.error(bodyError);
         } else {

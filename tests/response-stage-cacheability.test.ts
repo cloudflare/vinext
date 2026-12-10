@@ -761,6 +761,47 @@ describe("response-stage cacheability", () => {
     },
   );
 
+  it("never admits a cacheable Pages API response its handler destroyed mid-stream", async () => {
+    const request = new Request("https://example.com/api/feed");
+    const response = await withResponseStageCacheability(
+      {
+        buildId: "build-a",
+        cache: "shared",
+        context: baseContext(),
+        rawManifest: null,
+        registerCacheAdapters: () => setCdnCacheAdapter(new CloudflareCdnCacheAdapter()),
+        request,
+        resolvedRoutePathname: "/api/feed",
+      },
+      async (context) => {
+        contextState(context)!.route = { kind: "pages-api", pattern: "/api/feed" };
+        return handlePagesApiRoute({
+          ctx: context,
+          request,
+          url: "/api/feed",
+          match: {
+            params: {},
+            route: {
+              pattern: "/api/feed",
+              module: {
+                default: (_req, res) => {
+                  res.setHeader("Cache-Control", "public, max-age=600");
+                  res.setHeader("Cloudflare-CDN-Cache-Control", "max-age=600");
+                  res.write("partial");
+                  setTimeout(() => res.destroy(), 0);
+                },
+              },
+            },
+          },
+        });
+      },
+    );
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("Cloudflare-CDN-Cache-Control")).toBeNull();
+    expect(response.headers.get("Cache-Control")).toContain("no-store");
+  });
+
   it("keeps a Pages API private without an explicit public policy", async () => {
     const response = await withResponseStageCacheability(
       {
