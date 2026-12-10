@@ -377,7 +377,8 @@ function getLinkPrefetchRouterMode(): LinkPrefetchRouterMode {
  * fallback) to avoid blocking the main thread during initial page load.
  *
  * `owner` is the visible Link behind a viewport prefetch; see
- * `OwnedLinkPrefetch`.
+ * `OwnedLinkPrefetch`. `shallowPages` limits a shallow Pages Link's prefetch
+ * to the App Router marker: it fetches nothing.
  */
 function prefetchUrl(
   href: string,
@@ -386,6 +387,7 @@ function prefetchUrl(
   pagesRouteHref?: string,
   locale?: string | false,
   owner?: LinkPrefetchInstance,
+  shallowPages = false,
 ): void {
   if (typeof window === "undefined") return;
   const navigationEpoch = linkPrefetchNavigationEpoch;
@@ -817,7 +819,9 @@ function prefetchUrl(
         // The decision helper + prefetch action live in shims/internal/ so
         // this file does not pull in the router shim at module init time,
         // which would create a circular import and grow the SSR module graph.
-        const dataTarget = resolvePagesDataNavigationTarget(fullRouteHref, __basePath, { locale });
+        const dataTarget = shallowPages
+          ? null
+          : resolvePagesDataNavigationTarget(fullRouteHref, __basePath, { locale });
         if (dataTarget) {
           const middlewareDataHref =
             fullRouteHref === fullHref
@@ -825,15 +829,14 @@ function prefetchUrl(
               : (getPagesMiddlewareDataHref(fullHref, __basePath, { locale }, fullRouteHref) ??
                 undefined);
           prefetchPagesData({ ...dataTarget, middlewareDataHref });
-        } else {
-          // The target is not a Pages Router route — mark it on the Pages
-          // Router `components` map if it matches an App Router route in the
-          // shared prefetch manifest. Mirrors Next.js's `_bfl` marker write at
-          // `packages/next/src/shared/lib/router/router.ts:2525`; the Next.js
-          // deploy test reads `window.next.router.components[<path>]` to
-          // assert prefetch detection. See issue #1526.
-          await markAppRouteDetectedOnPrefetch(fullHref, __basePath);
-
+        }
+        // Mark the `as` URL on the Pages Router `components` map when it
+        // matches an App Router route, even when `href` is a Pages route
+        // ("route as modal"). Mirrors Next.js's `_bfl` marker write in
+        // `prefetch()`; the Next.js deploy tests read
+        // `window.next.router.components[<as path>]`. See issue #1526.
+        await markAppRouteDetectedOnPrefetch(fullHref, __basePath, locale);
+        if (!dataTarget && !shallowPages) {
           // Legacy fallback: hint the browser to preload the HTML document.
           // Used in dev (no loader map populated) and for routes not in the
           // client loader map.
@@ -930,6 +933,8 @@ type LinkPrefetchInstance = {
   pagesRouteHref?: string;
   queuedViewportPrefetch: boolean;
   routerMode: LinkPrefetchRouterMode;
+  /** A shallow Pages Link: its prefetch only evaluates the App Router marker. */
+  shallowPages: boolean;
   viewportPrefetched: boolean;
 };
 
@@ -1102,7 +1107,15 @@ function setVisibleLinkPrefetch(instance: LinkPrefetchInstance, isVisible: boole
     if (instance.routerMode === "app") {
       scheduleVisibleAppPrefetch(instance);
     } else {
-      prefetchUrl(instance.href, instance.mode, "low", instance.pagesRouteHref, instance.locale);
+      prefetchUrl(
+        instance.href,
+        instance.mode,
+        "low",
+        instance.pagesRouteHref,
+        instance.locale,
+        undefined,
+        instance.shallowPages,
+      );
     }
     instance.viewportPrefetched = true;
   } else {
@@ -1426,14 +1439,14 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   // A shallow Pages navigation only mutates the current route's visible URL;
   // it must not issue a data prefetch for that URL. Besides wasting a request,
   // such a prefetch would run middleware/getServerSideProps even though the
-  // shallow transition itself deliberately skips them.
+  // shallow transition itself deliberately skips them. Its prefetch still
+  // evaluates the App Router marker for its `as` URL, as Next.js's does.
   const prefetchRouterMode = getLinkPrefetchRouterMode();
   const isShallowPagesLink = prefetchRouterMode === "pages" && shallow;
-  const effectivePrefetchProp = isShallowPagesLink ? false : prefetchProp;
-  const prefetchMode = resolveLinkPrefetchMode(effectivePrefetchProp, isPrefetchDangerous);
+  const prefetchMode = resolveLinkPrefetchMode(prefetchProp, isPrefetchDangerous);
   const shouldViewportPrefetch = canLinkPrefetch({
     nodeEnv: process.env.NODE_ENV,
-    prefetch: effectivePrefetchProp,
+    prefetch: prefetchProp,
     isDangerous: isPrefetchDangerous,
   });
 
@@ -1482,6 +1495,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
             }) ?? undefined),
       queuedViewportPrefetch: false,
       routerMode: prefetchRouterMode,
+      shallowPages: isShallowPagesLink,
       viewportPrefetched: false,
     };
     observedLinkPrefetches.set(node, instance);
@@ -1498,6 +1512,7 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
     shouldViewportPrefetch,
     prefetchMode,
     prefetchRouterMode,
+    isShallowPagesLink,
     normalizedHref,
     normalizedRouteHref,
     locale,
@@ -1505,10 +1520,9 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
 
   const prefetchOnIntent = useCallback(() => {
     if (
-      isShallowPagesLink ||
       !canLinkIntentPrefetch({
         nodeEnv: process.env.NODE_ENV,
-        prefetch: effectivePrefetchProp,
+        prefetch: prefetchProp,
         isDangerous: isPrefetchDangerous,
         routerMode: prefetchRouterMode,
       })
@@ -1529,9 +1543,11 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
       "high",
       normalizedRouteHref === normalizedHref ? undefined : normalizedRouteHref,
       locale,
+      undefined,
+      isShallowPagesLink,
     );
   }, [
-    effectivePrefetchProp,
+    prefetchProp,
     isPrefetchDangerous,
     isShallowPagesLink,
     prefetchMode,
