@@ -349,6 +349,8 @@ Avoid `runWorkerFirst: true`; it also routes the build output through the Worker
 
 Existing typed configs require manual Static Assets setup; init stops before modifying the project so it cannot overwrite a custom binding or leave private files exposed.
 
+The adapter's own reads from `ASSETS` count as asset requests in the Workers dashboard, where they appear under the hostname `static-cache.vinext.invalid`. Each isolate reads the cache index once, then makes one read for each prerendered response the Worker serves. These reads never leave the Worker; the reserved `.invalid` host only labels them so they can be told apart from your site's own asset traffic.
+
 ## Cache warming
 
 Cache warming is optional during Cloudflare deploys and supports both App Router and Pages Router. With a configured cache adapter, run:
