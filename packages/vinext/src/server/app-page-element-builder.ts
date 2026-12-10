@@ -299,6 +299,8 @@ export type AppPagePageRequest<TModule extends AppPageModule = AppPageModule> = 
   routeTreeOnlyPrefetchShell?: boolean;
   /** Layouts the navigating client holds (see buildAppPageElements). */
   mountedLayouts?: ReadonlySet<string> | null;
+  /** Next.js renders the navigation's whole tree (see buildAppPageElements). */
+  usesFullTreeForNavigation?: boolean;
   /** Observe page metadata `searchParams` access for cache-safety classification. */
   observeMetadataSearchParamsAccess?: boolean;
   /** Whether generated metadata may stream into the response body. */
@@ -414,6 +416,7 @@ export async function buildPageElements<
     isUncacheableRender = false,
     routeTreeOnlyPrefetchShell = false,
     mountedLayouts = null,
+    usesFullTreeForNavigation = false,
     serveStreamingMetadata,
     placeStreamedMetadataInHead = false,
     isProduction = process.env.NODE_ENV === "production",
@@ -1183,6 +1186,7 @@ export async function buildPageElements<
           }
         : null,
       mountedLayouts,
+      usesFullTreeForNavigation,
       mountedSlots,
       makeThenableParams,
       matchedParams: params,
