@@ -528,16 +528,15 @@ describe("RedirectBoundary reset", () => {
   // A javascript: redirect is refused by the router, so HandleRedirect never
   // resets the boundary; navigating to another route must clear it.
   it("drops a pending redirect when the route reset key changes", () => {
-    const children = "page";
     const state = {
       redirect: "javascript:alert(1)",
       redirectType: "replace" as const,
       redirectError: new Error("NEXT_REDIRECT"),
       previousResetKey: "/redirecting",
-      previousChildren: children,
+      previousCommitId: 1,
     };
     const getDerivedStateFromProps = (resetKey: string) =>
-      mod.RedirectErrorBoundary.getDerivedStateFromProps({ children, resetKey }, state);
+      mod.RedirectErrorBoundary.getDerivedStateFromProps({ commitId: 1, resetKey }, state);
 
     expect(getDerivedStateFromProps("/redirecting")).toBeNull();
     expect(getDerivedStateFromProps("/trigger")).toEqual({
@@ -545,15 +544,15 @@ describe("RedirectBoundary reset", () => {
       redirectType: null,
       redirectError: null,
       previousResetKey: "/trigger",
-      previousChildren: children,
+      previousCommitId: 1,
     });
   });
 });
 
 // Drives RedirectErrorBoundary's lifecycle methods by hand, as React would,
 // without a DOM renderer.
-describe("RedirectBoundary follows a redirect once", () => {
-  type BoundaryProps = { children?: React.ReactNode; resetKey?: string | null };
+describe("RedirectBoundary follows a redirect once per committed tree", () => {
+  type BoundaryProps = { children?: React.ReactNode; commitId?: number; resetKey?: string };
   let mod: typeof import("../packages/vinext/src/shims/error-boundary.js");
 
   beforeAll(async () => {
@@ -598,7 +597,7 @@ describe("RedirectBoundary follows a redirect once", () => {
   // A newer navigation that supersedes the redirect navigation renders the
   // boundary's reset while the redirecting tree is still mounted.
   it("does not follow a redirect again when the same tree throws it after the reset", () => {
-    const tree = mountBoundary({ children: "redirecting page", resetKey: "/redir" });
+    const tree = mountBoundary({ children: "redirecting page", commitId: 1, resetKey: "/redir" });
     const error = createRedirectError("/redir/index");
 
     tree.catchError(error);
@@ -612,24 +611,16 @@ describe("RedirectBoundary follows a redirect once", () => {
     // A client component's redirect() throws a new error each render.
     tree.catchError(createRedirectError("/redir/index"));
     expect(tree.boundary.render()).toBeNull();
+    // Re-rendering the same committed tree keeps it that way.
+    tree.receiveProps({ children: "redirecting page", commitId: 1, resetKey: "/redir" });
+    expect(tree.boundary.render()).toBeNull();
   });
 
-  it("follows the redirect again once the children have committed", () => {
-    const tree = mountBoundary({ children: "redirecting page", resetKey: "/redir" });
-    const error = createRedirectError("/redir/index");
-
-    tree.catchError(error);
-    tree.renderedRedirect()?.reset();
-    tree.boundary.componentDidUpdate();
-
-    tree.catchError(error);
-    expect(tree.renderedRedirect()?.redirect).toBe("/redir/index");
-  });
-
-  // The root boundary has no reset key: a newly committed tree is what lets it
-  // render its children again.
-  it("renders new children again, and follows a redirect the new tree throws", () => {
-    const tree = mountBoundary({ children: "redirecting layout" });
+  // A layout the client keeps across a navigation keeps its reset key and
+  // children; the newly committed tree is what renders it again.
+  it("renders the same children again once another tree commits, and follows the redirect", () => {
+    const children = "kept layout";
+    const tree = mountBoundary({ children, commitId: 1, resetKey: "/dash" });
     const error = createRedirectError("/login");
 
     tree.catchError(error);
@@ -637,23 +628,32 @@ describe("RedirectBoundary follows a redirect once", () => {
     tree.catchError(error);
     expect(tree.boundary.render()).toBeNull();
 
-    tree.receiveProps({ children: "next page" });
-    expect(tree.boundary.render()).toBe("next page");
-    // The old tree's redirect is still the one already followed...
+    tree.receiveProps({ children, commitId: 2, resetKey: "/dash" });
+    expect(tree.boundary.render()).toBe(children);
     tree.catchError(error);
+    expect(tree.renderedRedirect()?.redirect).toBe("/login");
+  });
+
+  // The root boundary has no reset key.
+  it("follows a redirect again from a later committed tree without a reset key", () => {
+    const tree = mountBoundary({ children: "redirecting layout", commitId: 1 });
+
+    tree.catchError(createRedirectError("/login"));
+    tree.renderedRedirect()?.reset();
+    tree.catchError(createRedirectError("/login"));
     expect(tree.boundary.render()).toBeNull();
-    // ...but the new tree throwing the same redirect is a new one.
-    tree.receiveProps({ children: "another page" });
+
+    tree.receiveProps({ children: "next page", commitId: 2 });
+    expect(tree.boundary.render()).toBe("next page");
     tree.catchError(createRedirectError("/login"));
     expect(tree.renderedRedirect()?.redirect).toBe("/login");
   });
 
-  it("keeps the pending redirect when the children are unchanged", () => {
-    const children = "redirecting page";
-    const tree = mountBoundary({ children, resetKey: "/redir" });
+  it("keeps a pending redirect while the committed tree is the same", () => {
+    const tree = mountBoundary({ children: "redirecting page", commitId: 1, resetKey: "/redir" });
 
     tree.catchError(createRedirectError("/redir/index"));
-    tree.receiveProps({ children, resetKey: "/redir" });
+    tree.receiveProps({ children: "re-rendered page", commitId: 1, resetKey: "/redir" });
     expect(tree.renderedRedirect()?.redirect).toBe("/redir/index");
   });
 });

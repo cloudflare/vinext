@@ -61,3 +61,40 @@ test("a page redirect() is followed again after navigating away", async ({ page 
     expect(new URL(page.url()).pathname).toBe("/redirect-superseded/home");
   }
 });
+
+// A layout is kept when the client moves between its pages, so its redirect
+// boundary keeps the same reset key and children. A navigation that commits
+// under it must render again, and follow the layout's redirect, rather than
+// stay blank.
+test("a layout redirect() superseded by a sibling page navigation is followed after it commits", async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname === "/redirect-superseded/redir/index" && url.searchParams.has("_rsc"),
+    async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await route.continue().catch(() => undefined);
+    },
+  );
+
+  await page.goto("/redirect-superseded");
+  await expect(page.locator("#start-page")).toBeVisible();
+  await page.waitForFunction(() => Boolean((window as any).next?.router));
+
+  const targetRequested = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname === "/redirect-superseded/redir/index" && url.searchParams.has("_rsc");
+  });
+  await page.evaluate(() =>
+    (window as any).next.router.push("/redirect-superseded/layout-redir/a"),
+  );
+  await targetRequested; // the layout's redirect target is loading
+
+  await page.click("#to-layout-redir-b");
+
+  // The layout redirects every page under it, so /b ends on its target too.
+  await expect(page.locator("#redir-target")).toHaveText("Redirect target index", {
+    timeout: 10_000,
+  });
+  expect(new URL(page.url()).pathname).toBe("/redirect-superseded/redir/index");
+});

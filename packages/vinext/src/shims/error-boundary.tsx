@@ -8,6 +8,7 @@ import {
   useErrorBoundaryRouter,
 } from "./error-boundary-navigation.js";
 import DefaultGlobalError from "./default-global-error.js";
+import { useAppRouterCommitId } from "./app-router-scroll.js";
 import { handleAppNavigationFailure } from "../client/app-nav-failure-handler.js";
 import { VINEXT_DEV_ERROR_RECOVERY_EVENT } from "../utils/dev-error-recovery-event.js";
 import { isNavigationSignalError } from "../utils/navigation-signal.js";
@@ -57,11 +58,11 @@ type RedirectBoundaryState = {
   /** The thrown redirect error, so a re-throw of one already followed is recognised. */
   redirectError: unknown;
   previousResetKey: string | null;
-  previousChildren: React.ReactNode;
+  previousCommitId: number | null;
 };
 
 type FollowedRedirect = {
-  children: React.ReactNode;
+  commitId: number | null;
   error: unknown;
   redirect: string;
   redirectType: "push" | "replace";
@@ -69,6 +70,8 @@ type FollowedRedirect = {
 
 type RedirectBoundaryProps = {
   children?: React.ReactNode;
+  /** The committed route tree's id, which changes each time a navigation commits. */
+  commitId?: number | null;
   resetKey?: string | null;
 };
 
@@ -171,13 +174,15 @@ export class RedirectErrorBoundary extends React.Component<
   RedirectBoundaryState
 > {
   /**
-   * The redirect this boundary last followed, until its children commit.
+   * The redirect this boundary last followed, and the committed tree it was
+   * followed from.
    *
    * HandleRedirect resets the boundary in the same transition as the redirect
    * navigation. When a newer navigation supersedes that one, the transition
    * still renders: the boundary resets while the redirecting tree is mounted,
    * and that tree throws the same redirect again. Following it a second time
    * would start the redirect navigation after the newer one, and cancel it.
+   * So a redirect is followed at most once per committed tree.
    */
   private followedRedirect: FollowedRedirect | null = null;
 
@@ -188,36 +193,33 @@ export class RedirectErrorBoundary extends React.Component<
       redirectType: null,
       redirectError: null,
       previousResetKey: normalizeBoundaryResetKey(props.resetKey),
-      previousChildren: props.children,
+      previousCommitId: props.commitId ?? null,
     };
   }
 
   // A redirect the router refuses (a javascript: URL) is never reset by
   // HandleRedirect. Next.js mounts a boundary per segment, so navigating to
   // another segment starts clean; the reset key gives this shared boundary the
-  // same behavior. New children (a newly committed tree) are rendered again,
-  // so a boundary showing a redirect it already followed recovers.
+  // same behavior. A newly committed tree renders the children again too: a
+  // layout the client keeps across a navigation keeps its reset key and
+  // children, and a boundary showing a redirect it already followed must not
+  // stay empty under the new page.
   static getDerivedStateFromProps(
     props: RedirectBoundaryProps,
     state: RedirectBoundaryState,
   ): Partial<RedirectBoundaryState> | null {
     const resetKey = normalizeBoundaryResetKey(props.resetKey);
-    if (resetKey !== state.previousResetKey) {
-      return {
-        redirect: null,
-        redirectType: null,
-        redirectError: null,
-        previousResetKey: resetKey,
-        previousChildren: props.children,
-      };
+    const commitId = props.commitId ?? null;
+    if (resetKey === state.previousResetKey && commitId === state.previousCommitId) return null;
+    if (resetKey === state.previousResetKey && state.redirect === null) {
+      return { previousCommitId: commitId };
     }
-    if (props.children === state.previousChildren) return null;
-    if (state.redirect === null) return { previousChildren: props.children };
     return {
       redirect: null,
       redirectType: null,
       redirectError: null,
-      previousChildren: props.children,
+      previousResetKey: resetKey,
+      previousCommitId: commitId,
     };
   }
 
@@ -257,18 +259,12 @@ export class RedirectErrorBoundary extends React.Component<
     throw error;
   }
 
-  componentDidUpdate(): void {
-    // The children rendered without a redirect, so whatever was followed has
-    // been left behind; the same redirect thrown later is a new one.
-    if (this.state.redirect === null) this.followedRedirect = null;
-  }
-
   /** Called by HandleRedirect once it has dispatched the redirect navigation. */
   private readonly resetAfterFollowing = (): void => {
     const { redirect, redirectType, redirectError } = this.state;
     if (redirect !== null && redirectType !== null) {
       this.followedRedirect = {
-        children: this.props.children,
+        commitId: this.props.commitId ?? null,
         error: redirectError,
         redirect,
         redirectType,
@@ -279,19 +275,15 @@ export class RedirectErrorBoundary extends React.Component<
 
   /**
    * Whether the caught redirect is one this boundary already followed, thrown
-   * again by the same tree. A server redirect is the same error object each
-   * time its RSC payload renders; a redirect() from a client component is a
-   * new one, so it is matched by its target while the children are the same.
+   * again before another tree has committed. A server redirect is the same
+   * error object each time its RSC payload renders; a redirect() from a client
+   * component is a new one each render, so it is matched by its target.
    */
   private isAlreadyFollowed(redirect: string, redirectType: "push" | "replace"): boolean {
     const followed = this.followedRedirect;
-    if (followed === null) return false;
+    if (followed === null || followed.commitId !== (this.props.commitId ?? null)) return false;
     if (followed.error !== null && followed.error === this.state.redirectError) return true;
-    return (
-      followed.children === this.props.children &&
-      followed.redirect === redirect &&
-      followed.redirectType === redirectType
-    );
+    return followed.redirect === redirect && followed.redirectType === redirectType;
   }
 
   render() {
@@ -317,7 +309,12 @@ export class RedirectErrorBoundary extends React.Component<
 }
 
 export function RedirectBoundary({ children, resetKey }: RedirectBoundaryProps) {
-  return <RedirectErrorBoundary resetKey={resetKey}>{children}</RedirectErrorBoundary>;
+  const commitId = useAppRouterCommitId();
+  return (
+    <RedirectErrorBoundary commitId={commitId} resetKey={resetKey}>
+      {children}
+    </RedirectErrorBoundary>
+  );
 }
 
 /**

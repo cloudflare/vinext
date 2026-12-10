@@ -11,6 +11,9 @@ export default function RedirectSupersededLayout({ children }: { children: React
         </Link>{" "}
         <Link href="/redirect-superseded/home" id="to-home" prefetch={false}>
           Home
+        </Link>{" "}
+        <Link href="/redirect-superseded/layout-redir/b" id="to-layout-redir-b" prefetch={false}>
+          Layout redirect B
         </Link>
       </nav>
       {children}
