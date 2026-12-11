@@ -33,8 +33,9 @@ and decide what it is:
 - **Spam:** nothing to do with the project: advertising, a scam, or words
   that mean nothing.
 - **A duplicate:** an earlier issue reports the same thing, or has the same
-  root cause. Look for one, in the project and upstream
-  (`gh search issues --repo <owner>/<name> "<words>"`), and name it.
+  root cause. Another step of the workflow searches for one before you
+  run: name one that the issue, what it links or what you were given
+  shows, and keep `gh` reads to those (the rules' "Automated Runs").
 - **A question:** it asks how to do something, or how something works, and
   reports no problem.
 - **A docs change:** the docs are wrong, out of date or missing something,

@@ -121,7 +121,7 @@ These rules apply to every reviewer: sub-agents, Big Bonk, clanky and maintainer
 
 When the run is part of an automated fix workflow with no chat (an Alcora step, with the `implement-change` skill beside these rules):
 
-- **The run owns the branch and the PR base.** Use the branch name and base the run gives you. Don't create a `fix/<slug>` branch or rebase onto another base. A stack's PRs each go into the branch of the one below it, and the bottom into the base the run gives you.
+- **The run owns the branch and the PR base.** Use the branch prefix and base the run gives you. Don't create a `fix/<slug>` branch or rebase onto another base. A stack's PRs each go into the branch of the one below it, and the bottom into the base the run gives you.
 - "The project's tests" means the targeted files from section 5, plus `vp check`. Never the full suite.
 - **Never post on GitHub yourself:** no PR or issue comments, no review-thread replies, no labels, no review-bot triggers, and never mark the PR ready. The workflow does all of that. Answers to reviewers go in the report's `reply` and `threads` (see "Review Rounds").
 - If a step had to be skipped because a tool or network access was missing, name it in `explanation`.
@@ -136,7 +136,7 @@ Some decisions belong to the maintainers: a new dependency, a public API change,
 - Re-check the triage verdict against sections 1 and 2 before fixing. If the bug turns out to be parity, documented, upstream or already fixed, push nothing and report `not_done`, naming the reason in `explanation`.
 - If details needed to reproduce it are missing, push nothing and report `needs_info`.
 - If a maintainer decision is needed and you can't ask, push nothing and report `not_done` with the decision a maintainer must make.
-- Report `done` only when a draft PR is open with a regression test that failed before the fix and passes with it. `explanation` gives the root cause and the change. `tests` lists each command run and its result, including the pre-fix failure.
+- Report `done` only when a draft PR is open. For a fix, it holds a regression test that failed before the fix and passes with it. For a feature, it holds tests of the new behavior that pass; for a docs change, the docs checks pass. `explanation` gives the root cause and the change. `tests` lists each command run and its result, including the pre-fix failure.
 
 ### Review Rounds
 

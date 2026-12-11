@@ -96,18 +96,22 @@ tests (the rules' section 2), never from memory.
 
 ## Check it
 
-Validate as the rules' section 5 says: see the regression test pass, prove
-it fails without the fix (with `git restore`, never `git stash`), and run
-one to three targeted test files plus `vp check`. Never the full Vitest or
-Playwright suite. Never claim a run that didn't happen.
+Validate as the rules' section 5 says. For a fix: see the regression test
+pass, and prove it fails without the fix (with `git restore`, never
+`git stash`). For a feature: its new tests pass. For docs: the checks under
+"Docs" above. For every kind, run one to three targeted test files plus
+`vp check`. Never the full Vitest or Playwright suite. Never claim a run
+that didn't happen.
 
 ## Commit and push
 
-Commit the change on the branch your run gives you and push it. Stage the
-files you changed, by name, so nothing else you made (a reproduction, a
-build, a rewritten lockfile) goes in.
+Commit the change on a branch of its own, under the prefix your run gives
+you, and push it. Name the branch for the kind of change: `fix`, `feat`,
+`docs` or `perf`. Stage the files you changed, by name, so nothing else you
+made (a reproduction, a build, a rewritten lockfile) goes in.
 
 ```sh
+git checkout -b "${ALCORA_BRANCH_PREFIX}fix"
 git add <the files you changed>
 git commit -m "fix(<area>): <behaviour>"
 git push origin HEAD

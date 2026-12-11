@@ -202,8 +202,8 @@ the pull request, and every step of it is in the graph:
 
 Each inline comment gets its answer in its own thread: the agent says what it
 did about it, and whether to resolve the thread. It resolves the ones it
-fixed, and leaves open the ones it declined or put off, for the reviewer to
-weigh. The replies go before the next request for a review, since a later
+answered (fixed, declined or put off, each with its reason), and leaves open
+only the ones that wait on a person. The replies go before the next request for a review, since a later
 comment would replace a BigBonk request that is still waiting. Findings in a
 review's own text are answered in a comment to the reviewer, before BigBonk
 is asked.
