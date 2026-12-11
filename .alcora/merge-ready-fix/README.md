@@ -124,7 +124,7 @@ It needs:
 In every case but a merge, the issue stays in Change ready, where the Inbox
 lists it for the maintainers.
 
-## Knobs
+## Variables
 
 - **Guidance:** the project's rules the judge reads, `AGENTS.md` by default.
 
