@@ -64,7 +64,8 @@ going beyond Next.js is the exception, so say so under its fit. A mistake in
 the docs is a docs change.
 
 Say also what kind of issue it is, whatever you decide: a bug, docs,
-security, performance, a feature or a question. Rate a security
+security, performance, a feature or a question (none for spam, or when you
+can't tell). Rate a security
 vulnerability you reproduced or could not rule out: critical when anyone can
 take over the service or its data with no help, high for a serious breach
 that needs a condition (an account, say), medium for a limited one, low for
@@ -108,8 +109,8 @@ Pick the rules' verdict (their section 5), backed by evidence, then report it
 as the rules' "Automated Runs" maps it:
 
 - **Reproduced:** your reproduction fails because of the bug: Vinext
-  diverges from real Next.js with both bundlers, or a feature of Vinext's own
-  is broken. Size the fix as the rules' scope notes say.
+  diverges from real Next.js (check both bundlers; Turbopack decides when
+  they disagree), or a feature of Vinext's own is broken. Size the fix as the rules' scope notes say.
 - **Not reproduced:** you ran a reproduction and the behaviour is correct,
   or you could not make it fail; or it is already fixed on the default
   branch.
