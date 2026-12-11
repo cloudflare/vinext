@@ -125,7 +125,7 @@ When the run is part of an automated fix workflow with no chat (an Alcora step, 
 - "The project's tests" means the targeted files from section 5, plus `vp check`. Never the full suite.
 - **Never post on GitHub yourself:** no PR or issue comments, no review-thread replies, no labels, no review-bot triggers, and never mark the PR ready. The workflow does all of that. Answers to reviewers go in the report's `reply` and `threads` (see "Review Rounds").
 - If a step had to be skipped because a tool or network access was missing, name it in `explanation`.
-- **A docs change or a feature** follows these rules too, less what only a fix has. Sections 1 and 3, and section 5's regression test with its pre-fix failure, are for a fix. A feature's new tests pass, on checked-in fixtures, within one to three targeted test files; a docs change runs the docs checks instead of test files. Both run `vp check`. In section 6, the body gives the root cause, the fix and the regression test for a fix only.
+- **A docs change or a feature** follows these rules too, less what only a fix has. Section 1, section 3's failing-first reproduction (its steps 1 and 4), and section 5's regression test with its pre-fix failure, are for a fix. Section 3's fixture rules and its fixture and test gotchas hold for a feature's tests too. A feature's new tests pass, on checked-in fixtures, within one to three targeted test files; a docs change runs the docs checks instead of test files. Both run `vp check`. In section 6, the body gives the root cause, the fix, the regression test and "Known limitations" for a fix only; a docs change or a feature follows its own shape, and names the Next.js evidence only where Next.js defines the behavior it changes.
 
 ### Asking the Maintainers
 
@@ -137,7 +137,7 @@ Some decisions belong to the maintainers: a new dependency, a public API change,
 - Re-check the triage verdict against sections 1 and 2 before fixing. If the bug turns out to be parity, documented, upstream or already fixed, push nothing and report `not_done`, naming the reason in `explanation`.
 - If details needed to reproduce it are missing, push nothing and report `needs_info`.
 - If a maintainer decision is needed and you can't ask, push nothing and report `not_done` with the decision a maintainer must make.
-- Report `done` only when a draft PR is open. For a fix, it holds a regression test that failed before the fix and passes with it. For a feature, it holds tests of the new behavior that pass; for a docs change, the docs checks pass. `explanation` gives the root cause and the change. `tests` lists each command run and its result, including the pre-fix failure.
+- Report `done` only when a draft PR is open. For a fix, it holds a regression test that failed before the fix and passes with it. For a feature, it holds tests of the new behavior that pass; for a docs change, the docs checks pass. `explanation` gives the root cause and the change for a fix, and what changed and why for a docs change or a feature. `tests` lists each command run and its result, including the pre-fix failure for a fix.
 
 ### Review Rounds
 
@@ -151,7 +151,7 @@ A later round resumes the same session with a review (Big Bonk, clanky or a main
   - `changed`: you pushed commits;
   - `no_change`: everything was declined or already handled, and nothing was pushed;
   - `flaky`: nothing was pushed, and every failure was a flake or the infrastructure's, so re-running the checks should pass (only when the task says flaky checks can be re-run; otherwise `no_change`);
-  - `superseded`: nothing was pushed, because the branch the PR goes into already has the fix by another change, and the regression test passes there without yours (only when the task says the workflow closes pull requests);
+  - `superseded`: nothing was pushed, because the branch the PR goes into already has the fix by another change, and the regression test passes there without yours; for a docs change or a feature, that branch already has what the issue asked for (only when the task says the workflow closes pull requests);
   - `close`: nothing was pushed, because the maintainers decided the PR should close without merging (same condition);
   - `needs_human`: a maintainer decision is needed and you can't ask, or you are blocked.
 - `explanation` says what changed and why. `tests` lists each command run and its result.

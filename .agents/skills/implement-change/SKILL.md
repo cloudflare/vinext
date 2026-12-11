@@ -130,9 +130,9 @@ reviews it, in the shape
 [references/pull-request-description.md](references/pull-request-description.md)
 gives for its kind. For a fix, it has what the rules' section 6 requires:
 the root cause, the fix, the Next.js evidence, the regression test and
-exactly what was run. For every kind, where Next.js is the reference, the
-Behaviour table names Next.js at its version, with both bundlers where they
-differ, and residual gaps go under "Known limitations".
+exactly what was run, with residual gaps under "Known limitations". Where
+a Behaviour table has a reference, it is Next.js at its version, with both
+bundlers where they differ.
 
 When full parity needs more than one change, you may stack pull requests:
 push another branch, made from the branch before it, and open its pull
