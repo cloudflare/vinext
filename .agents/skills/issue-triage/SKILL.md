@@ -93,9 +93,11 @@ yours to add or change. Make it run again from clean: a command that serves
 a page starts the server itself, and stops it.
 
 A bug in a web page, and a performance problem, each have a way of their own:
-[references/reproducing.md](references/reproducing.md). In Vinext, serve the
-page from a checked-in fixture, with the repository's Playwright set-up. A
-performance report is only worth a fix when there is a measurable end-to-end
+[references/reproducing.md](references/reproducing.md). Its example command is generic. In Vinext, serve the page from a
+checked-in fixture and run the spec with the repository's Playwright
+set-up, which starts and stops the fixture's server on its own port:
+`PLAYWRIGHT_PROJECT=<name> vp exec playwright test --project=<name> <spec>`.
+A performance report is only worth a fix when there is a measurable end-to-end
 gain.
 
 ## 3. Run it, and decide
