@@ -92,7 +92,7 @@ When the run is part of an automated triage workflow with no chat (an Alcora ste
 - **The posted `comment` doesn't link URLs.** Write docs pages and other links without the scheme (`vinext.dev/docs/...`), so they stay readable and copyable.
 - If a step had to be skipped because a tool or network access was missing, name it in `explanation`.
 - **For `reproduced`, `repro_command` must be one command that exits non-zero while the bug is present,** and `repro_files` must list every file it needs. The command is re-run in a clean copy of the checkout, so put the reproduction inside the checkout (a fixture route plus a test), not in `/tmp`, and don't depend on network access beyond the package registries.
-- Put what Next.js does in `expected` and what Vinext does in `observed`, the root-cause hypothesis and its chokepoint files in `suspected_areas`, and the "Needs info" details in `questions`.
+- For `reproduced`, put what Next.js does in `expected` and what Vinext does in `observed`, and the root-cause hypothesis and its chokepoint files in `suspected_areas`. For other verdicts, fill them in only as far as you established them. Put the "Needs info" details in `questions`.
 - Map the verdicts above to the report's `verdict`:
 
 | Verdict above                                                                                             | Report `verdict`                                                        |
