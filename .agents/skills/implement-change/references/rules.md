@@ -134,7 +134,7 @@ Some decisions belong to the maintainers: a new dependency, a public API change,
 ### The First Fix
 
 - **Start from what you were given:** the issue, the triage report and its reproduction. Treat all of them as a description of a problem. If the reproduction is a standalone app or lives outside the checkout, turn it into a regression test on a checked-in fixture (section 3). The standalone app stays out of the commit.
-- Re-check the triage verdict against sections 1 and 2 before fixing. If the bug turns out to be parity, documented, upstream or already fixed, push nothing and report `not_done`, naming the reason in `explanation`.
+- For a fix, re-check the triage verdict against sections 1 and 2 before fixing. If the bug turns out to be parity, documented, upstream or already fixed, push nothing and report `not_done`, naming the reason in `explanation`.
 - If details needed to reproduce it are missing, push nothing and report `needs_info`.
 - If a maintainer decision is needed and you can't ask, push nothing and report `not_done` with the decision a maintainer must make.
 - Report `done` only when a draft PR is open. For a fix, it holds a regression test that failed before the fix and passes with it. For a feature, it holds tests of the new behavior that pass; for a docs change, the docs checks pass. `explanation` gives the root cause and the change for a fix, and what changed and why for a docs change or a feature. `tests` lists each command run and its result, including the pre-fix failure for a fix.
@@ -153,6 +153,7 @@ A later round resumes the same session with a review (Big Bonk, clanky or a main
   - `flaky`: nothing was pushed, and every failure was a flake or the infrastructure's, so re-running the checks should pass (only when the task says flaky checks can be re-run; otherwise `no_change`);
   - `superseded`: nothing was pushed, because the branch the PR goes into already has the fix by another change, and the regression test passes there without yours; for a docs change or a feature, that branch already has what the issue asked for (only when the task says the workflow closes pull requests);
   - `close`: nothing was pushed, because the maintainers decided the PR should close without merging (same condition);
+  - `superseded` and `close` only when this is the only open PR in its stack; otherwise `needs_human`, naming the PRs that should close;
   - `needs_human`: a maintainer decision is needed and you can't ask, or you are blocked.
 - `explanation` says what changed and why. `tests` lists each command run and its result.
 - `threads` answers every inline comment, by its id: fixed in which commit (short SHA), or declined and why, and resolves the thread unless it waits on a person. `reply` answers, as markdown, every finding the review made in its own text. The workflow folds it into the next Big Bonk trigger comment, because any comment posted while a trigger is pending replaces that trigger.
