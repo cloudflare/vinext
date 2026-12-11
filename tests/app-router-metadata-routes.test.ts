@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { type ViteDevServer } from "vite";
 import { beforeAll, afterAll, describe, expect, it } from "vite-plus/test";
@@ -35,6 +36,60 @@ describe("metadata routes integration (App Router)", () => {
 
   afterAll(async () => {
     await server.close();
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/metadata-opengraph-video/metadata-opengraph-video.test.ts
+  // https://github.com/vercel/next.js/blob/d13f6870055df4f43317b7574fcce47196c3cbe9/test/e2e/app-dir/metadata-opengraph-video/metadata-opengraph-video.test.ts
+  it.each([
+    ["", "/metadata-video/opengraph-video\\.mp4", "mp4", "opengraph-video.mp4"],
+    [
+      "/webm",
+      "/metadata-video/webm/opengraph-video-\\w{6}\\.webm",
+      "webm",
+      "(group)/webm/opengraph-video.webm",
+    ],
+  ])(
+    "renders and serves Open Graph video metadata at /metadata-video%s",
+    async (segment, pathname, ext, filename) => {
+      const page = await fetch(`${baseUrl}/metadata-video${segment}`);
+      expect(page.status).toBe(200);
+      const html = await page.text();
+      const matches = [...html.matchAll(/property="og:video" content="([^"]+)"/g)];
+      expect(matches).toHaveLength(1);
+      const videoUrl = new URL(matches[0][1]);
+      // Like Next.js, dev file metadata uses the local origin, not metadataBase.
+      expect(videoUrl.protocol).toMatch(/^https?:$/);
+      expect(videoUrl.pathname).toMatch(new RegExp(`^${pathname}$`));
+      expect(videoUrl.search).toMatch(/^\?\w+$/);
+      expect(html).toContain(`property="og:video:type" content="video/${ext}"`);
+      expect(html).toMatch(
+        /property="og:image" content="[^"]*\/metadata-video\/opengraph-image\.png/,
+      );
+
+      const video = await fetch(`${baseUrl}${videoUrl.pathname}${videoUrl.search}`);
+      expect(video.status).toBe(200);
+      expect(video.headers.get("content-type")).toBe(`video/${ext}`);
+      const expected = await readFile(path.join(APP_FIXTURE_DIR, "app/metadata-video", filename));
+      expect(Buffer.from(await video.arrayBuffer())).toEqual(expected);
+    },
+  );
+
+  it("keeps an explicit Open Graph videos export in the same segment", async () => {
+    const page = await fetch(`${baseUrl}/metadata-video/override`);
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(
+      [...html.matchAll(/property="og:video" content="([^"]+)"/g)].map((match) => match[1]),
+    ).toEqual(["https://example.test/explicit.mp4"]);
+  });
+
+  it("makes file-based Open Graph video metadata visible to the parent promise", async () => {
+    const page = await fetch(`${baseUrl}/metadata-video/inherited`);
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(html).toMatch(
+      /name="description" content="https?:\/\/[^/]+\/metadata-video\/opengraph-video\.mp4\?\w+"/,
+    );
   });
 
   it("serves /sitemap.xml from dynamic sitemap.ts", async () => {

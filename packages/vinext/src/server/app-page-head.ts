@@ -1018,7 +1018,7 @@ function createRouteHeadBranch<TModule extends AppPageHeadModule>(
 }
 
 /**
- * Place a route branch's opengraph-image and twitter-image files where
+ * Place a route branch's Open Graph image/video and Twitter image files where
  * Next.js's accumulateMetadata merges them: every directory is a loader-tree
  * segment, whose files merge after its layout, or right away when it has
  * none, and the page's directory's again after the page
@@ -1492,7 +1492,10 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       route,
       layoutInputs,
       options.metadataRoutes.filter(
-        (file) => file.type === "opengraph-image" || file.type === "twitter-image",
+        (file) =>
+          file.type === "opengraph-image" ||
+          file.type === "opengraph-video" ||
+          file.type === "twitter-image",
       ),
     );
   }
