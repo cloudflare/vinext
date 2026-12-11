@@ -8,7 +8,8 @@
  * package.json files add, or take from a new source (deps.json), which the workflow checks itself;
  * and which Next.js canary commit the judge reads (next-ref.json); and, for
  * the workflow (pulls.json), the first pull request's number, where the
- * concerns go, and how many times the change was sent back already: the
+ * concerns go, the heads it read, so the workflow can tell they haven't
+ * moved, and how many times the change was sent back already: the
  * comments on its pull requests that the App's bot posted with the send-back
  * heading, from what Alcora copied of their conversations to
  * `{{inputs}}/pulls`. It runs no code from the repository: git with no
@@ -252,7 +253,15 @@ for (const name of said) {
 }
 fs.writeFileSync(
   path.join(opts.out, "pulls.json"),
-  `${JSON.stringify({ first: pulls[0].number, ...(omitted > 0 && sentBack < 2 ? {} : { sent_back: sentBack }) }, null, 2)}\n`,
+  `${JSON.stringify(
+    {
+      first: pulls[0].number,
+      heads: pulls.map((pull) => pull.head).join(", "),
+      ...(omitted > 0 && sentBack < 2 ? {} : { sent_back: sentBack }),
+    },
+    null,
+    2,
+  )}\n`,
 );
 console.log(
   `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies, sent back ${sentBack} time(s)${omitted ? ` (${omitted} older entries left out)` : ""}, Next.js canary ${nextRef.sha.slice(0, 10)}`,

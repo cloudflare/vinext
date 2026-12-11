@@ -1399,6 +1399,7 @@
           "start": "continue",
           "pull": "{{trigger.state.pulls}}",
           "github": {
+            "read": true,
             "push": true
           },
           "questionExpiry": "3d",
@@ -1427,10 +1428,60 @@
         }
       },
       {
+        "id": "judge_again",
+        "kind": "pulls.mergeable",
+        "name": "Check merge state again",
+        "at": [6, 19.2],
+        "config": {
+          "issue": "{{trigger.issue.id}}"
+        },
+        "condition": {
+          "path": "steps.judge_address.outputs.branch",
+          "op": "==",
+          "value": "no_change"
+        }
+      },
+      {
+        "id": "judge_still",
+        "kind": "logic.if",
+        "name": "Still nobody assigned, in Change in review, not confidential?",
+        "at": [7, 19.2],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge_again.outputs.issue",
+              "op": "empty",
+              "value": "",
+              "field": "assignees"
+            },
+            {
+              "path": "steps.judge_again.outputs.issue",
+              "op": "==",
+              "value": "ist_change_review",
+              "field": "state"
+            },
+            {
+              "path": "steps.judge_again.outputs.issue",
+              "op": "is_false",
+              "value": "",
+              "field": "confidential"
+            },
+            {
+              "path": "steps.judge_again.outputs.pulls",
+              "op": "empty",
+              "value": "",
+              "each": "all",
+              "field": "assignees"
+            }
+          ]
+        }
+      },
+      {
         "id": "judge_ready",
         "kind": "issues.state",
         "name": "Answered without a change: Change ready, once the answer is posted",
-        "at": [5, 20.0],
+        "at": [8, 19.2],
         "config": {
           "target": "issue",
           "state": "ist_change_ready",
@@ -1578,7 +1629,9 @@
       ["judge_free", "judge_address", "yes"],
       ["judge_address", "judge_reply", "changed"],
       ["judge_address", "judge_reply", "no_change"],
-      ["judge_reply", "judge_ready"],
+      ["judge_reply", "judge_again"],
+      ["judge_again", "judge_still", "yes"],
+      ["judge_still", "judge_ready", "yes"],
       ["judge_address", "judge_silent", "no_change"],
       ["judge_silent", "judge_stall", "yes"],
       ["judge_address", "judge_stall", "needs_human"],

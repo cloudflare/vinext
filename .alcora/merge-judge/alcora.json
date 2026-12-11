@@ -269,6 +269,16 @@
         }
       },
       {
+        "name": "heads",
+        "label": "The heads of the step's pull requests it judged, comma-separated, from the refs Alcora fetched",
+        "type": "text",
+        "default": "",
+        "from": {
+          "artifact": "pulls.json",
+          "path": "heads"
+        }
+      },
+      {
         "name": "sent_back",
         "label": "How many times the change was sent back already, found without the model",
         "type": "number",

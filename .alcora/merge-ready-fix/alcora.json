@@ -244,6 +244,37 @@
         }
       },
       {
+        "id": "same_basis",
+        "kind": "logic.if",
+        "name": "Both judges read the same heads and Next.js canary?",
+        "at": [4, 2.4000000000000004],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge_scope.outputs.heads",
+              "op": "==",
+              "value": "{{steps.judge_parity.outputs.heads}}"
+            },
+            {
+              "path": "steps.judge_parity.outputs.heads",
+              "op": "not_empty",
+              "value": ""
+            },
+            {
+              "path": "steps.judge_scope.outputs.next_ref",
+              "op": "==",
+              "value": "{{steps.judge_parity.outputs.next_ref}}"
+            },
+            {
+              "path": "steps.judge_parity.outputs.next_ref",
+              "op": "not_empty",
+              "value": ""
+            }
+          ]
+        }
+      },
+      {
         "id": "has_fixable",
         "kind": "logic.if",
         "name": "Concerns the change's author could fix?",
@@ -292,7 +323,7 @@
       {
         "id": "free_to_send",
         "kind": "logic.if",
-        "name": "Still nobody assigned, in Change ready, not confidential?",
+        "name": "Still nobody assigned, in Change ready, not confidential, at the heads judged?",
         "at": [7.5, 2.4000000000000004],
         "config": {
           "mode": "all",
@@ -321,6 +352,13 @@
               "value": "",
               "each": "all",
               "field": "assignees"
+            },
+            {
+              "path": "steps.recheck.outputs.pulls",
+              "op": "one_of",
+              "value": "{{ steps.judge_parity.outputs.heads }}",
+              "each": "all",
+              "field": "head_sha"
             }
           ]
         }
@@ -620,7 +658,8 @@
       ["is_big", "judge_scope", "no"],
       ["judge_parity", "adds_dep"],
       ["judge_scope", "adds_dep"],
-      ["adds_dep", "has_fixable", "no"],
+      ["adds_dep", "same_basis", "no"],
+      ["same_basis", "has_fixable", "yes"],
       ["has_fixable", "can_send", "yes"],
       ["can_send", "recheck", "yes"],
       ["can_send", "has_concerns", "no"],

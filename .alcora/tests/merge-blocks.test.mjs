@@ -368,8 +368,10 @@ void describe("The judge's answer", () => {
         13: [{ author: "alcora-dev[bot]", body: `\n${SENT_BACK_HEADING}\n` }],
       });
       execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
+      const heads = [12, 13].map((n) => git("rev-parse", `refs/alcora/pulls/${n}/head`)).join(", ");
       assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
         first: 12,
+        heads,
         sent_back: 2,
       });
       // With older entries left out, a count under the cap isn't known: it reads the default.
@@ -382,6 +384,7 @@ void describe("The judge's answer", () => {
       execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
       assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
         first: 12,
+        heads,
       });
       // Two found already close the cap, whatever was left out.
       writeFileSync(said12, JSON.stringify({ ...doc12, omitted: 3 }));
@@ -632,6 +635,7 @@ void describe("The workflow's questions", () => {
     }
     assert.deepEqual(line, [
       "adds_dep",
+      "same_basis",
       "has_fixable",
       "has_concerns",
       "is_kind",
@@ -641,6 +645,21 @@ void describe("The workflow's questions", () => {
       "shows_next",
       "shows_next_scope",
       "is_sure",
+    ]);
+    // The two answers count together only when both judges read the same heads and canary.
+    assert.deepEqual(node("same_basis").config.conditions, [
+      {
+        path: "steps.judge_scope.outputs.heads",
+        op: "==",
+        value: "{{steps.judge_parity.outputs.heads}}",
+      },
+      { path: "steps.judge_parity.outputs.heads", op: "not_empty", value: "" },
+      {
+        path: "steps.judge_scope.outputs.next_ref",
+        op: "==",
+        value: "{{steps.judge_parity.outputs.next_ref}}",
+      },
+      { path: "steps.judge_parity.outputs.next_ref", op: "not_empty", value: "" },
     ]);
     assert.deepEqual(node("adds_dep").config.conditions, [
       { path: "steps.judge_parity.outputs.dependencies_added", op: "not_empty", value: "" },
@@ -712,12 +731,25 @@ void describe("The workflow's questions", () => {
     assert.equal(next("can_send", "yes"), "recheck");
     assert.equal(node("recheck").kind, "pulls.mergeable");
     assert.equal(next("recheck", "yes"), "free_to_send");
-    assert.deepEqual(
-      node("free_to_send").config,
-      JSON.parse(
-        JSON.stringify(node("still_free").config).replaceAll("steps.again.", "steps.recheck."),
-      ),
-    );
+    // And the change is still at the heads the judges read: a push meanwhile isn't sent back.
+    assert.deepEqual(node("free_to_send").config, {
+      mode: "all",
+      conditions: [
+        ...JSON.parse(
+          JSON.stringify(node("still_free").config.conditions).replaceAll(
+            "steps.again.",
+            "steps.recheck.",
+          ),
+        ),
+        {
+          path: "steps.recheck.outputs.pulls",
+          op: "one_of",
+          value: "{{ steps.judge_parity.outputs.heads }}",
+          each: "all",
+          field: "head_sha",
+        },
+      ],
+    });
     assert.equal(next("free_to_send", "yes"), "say_concerns");
     assert.equal(next("say_concerns", undefined), "send_back");
     const say = node("say_concerns").config;
@@ -811,7 +843,8 @@ void describe("Address PR review takes back what the merge judge sent", () => {
     assert.equal(step.skill, "alcora/implement-change");
     assert.equal(step.start, "continue");
     assert.equal(step.pull, "{{trigger.state.pulls}}");
-    assert.deepEqual(step.github, { push: true });
+    // It reads the comment the note names through the GitHub API.
+    assert.deepEqual(step.github, { read: true, push: true });
     assert.match(
       step.prompt,
       /<untrusted-note>\n\{\{ trigger\.state\.note \}\}\n<\/untrusted-note>/,
@@ -844,10 +877,23 @@ void describe("Address PR review takes back what the merge judge sent", () => {
     assert.equal(reply.config.pull, "{{ steps.judge_address.outputs.pull_request | number }}");
     assert.equal(reply.condition.path, "steps.judge_address.outputs.reply");
     // Ready again only once the answer is posted, so the judges never read the change without it.
-    assert.deepEqual(edgesFrom("judge_reply"), [["judge_reply", "judge_ready"]]);
+    assert.deepEqual(edgesFrom("judge_reply"), [["judge_reply", "judge_again"]]);
+    // Who has the change is read again first: the sandbox may have waited days for an answer.
+    assert.equal(addressNode("judge_again").kind, "pulls.mergeable");
+    assert.deepEqual(addressNode("judge_again").condition, addressNode("judge_ready").condition);
+    assert.deepEqual(edgesFrom("judge_again"), [["judge_again", "judge_still", "yes"]]);
+    assert.deepEqual(
+      addressNode("judge_still").config.conditions,
+      JSON.parse(
+        JSON.stringify(addressNode("judge_free").config.conditions).replaceAll(
+          "steps.judge_state.",
+          "steps.judge_again.",
+        ),
+      ).filter((c) => c.op !== "not_empty"),
+    );
     assert.deepEqual(
       address.edges.filter((e) => e[1] === "judge_ready"),
-      [["judge_reply", "judge_ready"]],
+      [["judge_still", "judge_ready", "yes"]],
     );
     // Changing nothing and answering nothing needs a person.
     assert.deepEqual(addressNode("judge_silent").config.conditions, [

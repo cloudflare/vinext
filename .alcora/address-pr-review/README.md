@@ -321,7 +321,8 @@ change over, moved its issue on, or made it confidential.
 
 **Address the merge judge's concerns** continues the change's sandbox, on the
 first of the issue's pull requests. Its prompt names the comment by the
-note's link, and tells the agent to read only that comment, and only if
+note's link, and tells the agent to read only that comment (the step can
+read the repository's pull requests for it), and only if
 `alcora-dev[bot]` wrote it: no one else's comment becomes its task. It
 checks each concern against the code and Next.js canary (`.nextjs-ref`),
 then fixes it or declines it with canary evidence or an accepted deviation
@@ -331,9 +332,11 @@ continued, where the judges read it next time.
 - **It pushed:** the checks run on the new head, BigBonk is asked about it
   (above), and once its reviews approve it, the change is ready again and
   Merge ready fix judges it again.
-- **It changed nothing:** **Answered without a change: Change ready** moves
-  the issue back to Change ready once **Post the answer** has posted its
-  reply, so the judges never read the change without it (an empty reply goes
+- **It changed nothing:** once **Post the answer** has posted its reply,
+  **Check merge state again** and **Still nobody assigned, in Change in
+  review, not confidential?** read who has the change again (the sandbox may
+  have waited days on a question), and **Answered without a change: Change
+  ready** moves the issue back to Change ready, so the judges never read the change without it (an empty reply goes
   to **Changed nothing and answered nothing?** and stalls for a person),
   since its reviews still approve the head, and Merge ready fix judges it
   again with the reply in front of it. A concern sent back once and answered

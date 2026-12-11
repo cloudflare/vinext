@@ -54,7 +54,9 @@ only on a change none of its earlier questions sent to a person.
   lockfile. When the check didn't run, it isn't empty. `next_ref` is the
   canary commit it read. `first_pull` is the first pull request's number,
   from the refs Alcora fetched, where Merge ready fix posts the concerns it
-  sends back. `sent_back` is how many times the change was sent back
+  sends back. `heads` is the heads it judged, so the workflow can tell the
+  two judges read the same thing and nobody pushed meanwhile. `sent_back`
+  is how many times the change was sent back
   already: the comments on its pull requests by `alcora-dev[bot]` that start
   with `### Merge judge: concerns to address`, from their conversations in
   `{{inputs}}/pulls`. Without those conversations the step fails. When the
