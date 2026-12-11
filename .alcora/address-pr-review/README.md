@@ -320,7 +320,8 @@ still in Change in review, not confidential?** stop it when a person took the
 change over, moved its issue on, or made it confidential.
 
 **Address the merge judge's concerns** continues the change's sandbox, on the
-first of the change's pull requests as Read who has the change found them. Its prompt names the comment by the
+change's current pull requests: those **Read who has the change** just read,
+not the ones the move named, starting with the first. Its prompt names the comment by the
 note's link, and tells the agent to read only that comment (the step can
 read the repository's pull requests for it), and only if
 `alcora-dev[bot]` wrote it: no one else's comment becomes its task. It
