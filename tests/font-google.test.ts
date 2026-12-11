@@ -788,6 +788,31 @@ describe("vinext:google-fonts plugin", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }, 15000); // Network timeout
 
+  // Adapted from Next.js: test/e2e/next-font/index.test.ts
+  // https://github.com/vercel/next.js/blob/c9d0a003f035b84a5f486bca127160a2abc89fa3/test/e2e/next-font/index.test.ts
+  it("emits a size-adjusted fallback for Google Sans by default", async () => {
+    const plugin = getGoogleFontsPlugin();
+    const root = path.join(import.meta.dirname, ".test-font-root-google-sans");
+    initPlugin(plugin, { command: "build", root });
+
+    mockGoogleFontsCSS("@font-face { font-family: 'Google Sans'; }");
+
+    try {
+      const transform = unwrapHook(plugin.transform);
+      const code = [
+        `import { Google_Sans } from 'next/font/google';`,
+        `const googleSans = Google_Sans({ weight: 'variable', subsets: ['latin'] });`,
+      ].join("\n");
+
+      const result = await transform.call(plugin, code, "/app/layout.tsx");
+      expect(result?.code).toContain("adjustedFallbackCSS");
+      expect(result?.code).toContain("Google Sans Fallback");
+      expect(result?.code).toContain("size-adjust: 100.94%");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("injects validated single-face metadata for italic-only Google fonts", async () => {
     const plugin = getGoogleFontsPlugin();
     const root = path.join(import.meta.dirname, ".test-font-root-italic-only");

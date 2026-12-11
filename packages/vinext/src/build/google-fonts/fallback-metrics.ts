@@ -1,5 +1,5 @@
-// Compact fallback metrics derived from Next.js
-// `next/dist/server/capsize-font-metrics.json`.
+// Compact fallback metrics derived from @capsizecss/metrics 4.5.0, the source
+// used by Next.js. Older entries absent upstream are retained for compatibility.
 //
 // The tuple shape is:
 // [serifFlag, ascent, descent, lineGap, unitsPerEm, xWidthAvg]
