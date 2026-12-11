@@ -1683,7 +1683,10 @@
         "key": "approvers",
         "label": "Who has to approve it",
         "help": "The reviewers who each have to approve the head before the change is ready, by GitHub login, such as ask-bonk[bot] or clanky-the-clanker[bot]. Empty: one approval from any reviewer is enough.",
-        "targets": [["approvals", "approvedBy"]]
+        "targets": [
+          ["approvals", "approvedBy"],
+          ["judge_approvals", "approvedBy"]
+        ]
       },
       {
         "key": "window",

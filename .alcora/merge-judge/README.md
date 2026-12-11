@@ -11,7 +11,9 @@ only on a change none of its earlier questions sent to a person.
   `test/e2e`, `test/unit`), so the sandbox snapshot holds it and each step
   only fetches what changed. The step starts from the snapshot. Without the
   clone, or with one over a week old, `prepare.cjs` fails the step: the judge
-  never runs without the Next.js it checks against.
+  never runs without the Next.js it checks against. The clone has to be a
+  repository of its own whose origin is vercel/next.js, at `origin/canary`,
+  with nothing changed or added in the three folders the judge reads.
 
   The setup command (Settings, Repositories, after the install), which
   clones again when `.nextjs-ref` isn't a repository of its own:

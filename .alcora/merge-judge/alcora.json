@@ -241,7 +241,7 @@
         "label": "The concerns the change's author could fix, as Markdown bullets",
         "type": "text",
         "default": "",
-        "truncate": 12000,
+        "truncate": 16000,
         "from": {
           "artifact": "answer.json",
           "path": "fixable"

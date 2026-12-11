@@ -34,6 +34,8 @@ const PULL_REF = /^refs\/alcora\/pulls\/(\d+)\/head$/;
 /** The canary clone, and what of it the judge reads. */
 const NEXT_REF = ".nextjs-ref";
 const NEXT_PATHS = ["packages/next/src", "test/e2e", "test/unit"];
+/** Where the clone comes from, as the setup command clones it. */
+const NEXT_ORIGIN = /^https:\/\/github\.com\/vercel\/next\.js(\.git)?\/?$/;
 /** Canary moves every day; a clone this old means setup stopped refreshing it. */
 const MAX_NEXT_AGE_DAYS = 7;
 /** The comment Merge ready fix sends a change back with: its author, and its first line. */
@@ -96,10 +98,19 @@ const nextRef = (() => {
     const top = nextGit("rev-parse", "--show-toplevel");
     if (fs.realpathSync(top) !== fs.realpathSync(dir))
       throw new Error(`it is inside the repository at ${top}, with none of its own`);
+    // vercel/next.js's canary as fetched, with nothing changed in what the judge reads.
+    const origin = nextGit("remote", "get-url", "origin");
+    if (!NEXT_ORIGIN.test(origin)) throw new Error(`its origin is ${origin}, not vercel/next.js`);
+    const head = nextGit("rev-parse", "HEAD");
+    if (head !== nextGit("rev-parse", "--verify", "refs/remotes/origin/canary^{commit}"))
+      throw new Error(`HEAD ${head.slice(0, 10)} isn't origin/canary`);
+    const changed = nextGit("status", "--porcelain", "--untracked-files=all", "--", ...NEXT_PATHS);
+    if (changed)
+      throw new Error(`files changed or added: ${changed.split("\n").slice(0, 3).join("; ")}`);
     [sha, date] = nextGit("log", "-1", "--format=%H %cI").split(" ");
   } catch (error) {
     fail(
-      `Next.js canary at ${NEXT_REF} isn't a git clone (${String(error.stderr || error.message || error).trim()})`,
+      `Next.js canary at ${NEXT_REF} isn't a clean clone of vercel/next.js's canary (${String(error.stderr || error.message || error).trim()})`,
     );
   }
   const days = (Date.now() - Date.parse(date)) / 86_400_000;

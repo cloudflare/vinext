@@ -129,7 +129,9 @@ the case it left (`parity_gap_left`).
   doesn't show it.
 
 **Every test assertion the change edits or removes**, in any test, must
-follow from the behaviour the fix changes, shown against canary. An
+follow from the behaviour the fix changes: shown against canary when that
+behaviour has a Next.js counterpart, and against the diff alone when it is
+vinext's own (its build, CLI or Cloudflare adapter). An
 assertion loosened, flipped, skipped or deleted with no behaviour change in
 the fix that explains it is a concern (`other`). For a test marked "Ported
 from Next.js", also find the upstream test in canary:

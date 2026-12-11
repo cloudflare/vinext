@@ -55,6 +55,9 @@ function addCanary(dir, date) {
   git("init", "-q", "-b", "canary");
   git("add", ".");
   git("commit", "-qm", "canary");
+  // As the setup command's clone has it: vercel/next.js's canary.
+  git("remote", "add", "origin", "https://github.com/vercel/next.js");
+  git("update-ref", "refs/remotes/origin/canary", "HEAD");
   return git("rev-parse", "HEAD");
 }
 
@@ -211,6 +214,22 @@ void describe("The judge's answer", () => {
     assert.equal(normalize({ concerns: [] }).fixable_count, 0);
   });
 
+  void it("lists every fixable concern it counts within the output's limit", () => {
+    const longest = CONCERNS.reduce((a, b) => (a.length > b.length ? a : b));
+    const out = normalize({
+      kind: "parity_fix",
+      scope: "contained",
+      concerns: Array.from({ length: 30 }, () => ({
+        id: longest === "test_hooks_or_internal_apis" ? longest : "parity_gap_left",
+        fixable: true,
+        evidence: "x".repeat(2000),
+      })),
+    });
+    const limit = judgeSpec.skill.outputs.find((o) => o.name === "fixable").truncate;
+    assert.ok(out.fixable.length <= limit, `${out.fixable.length} > ${limit}`);
+    assert.equal(out.fixable.split("\n").length, out.fixable_count);
+  });
+
   void it("keeps at most 20 concerns, and says how many it left out", () => {
     const out = normalize({
       kind: "bug_fix",
@@ -323,7 +342,7 @@ void describe("The judge's answer", () => {
             cwd: dir,
             stdio: "pipe",
           }),
-        /isn't a git clone \(it is inside the repository at /,
+        /isn't a clean clone of vercel\/next\.js's canary \(it is inside the repository at /,
       );
       mkdirSync(path.join(dir, ".nextjs-ref", ".git"));
       assert.throws(
@@ -332,7 +351,7 @@ void describe("The judge's answer", () => {
             cwd: dir,
             stdio: "pipe",
           }),
-        /isn't a git clone/,
+        /isn't a clean clone of vercel\/next\.js's canary/,
       );
       rmSync(path.join(dir, ".nextjs-ref"), { recursive: true, force: true });
       // One over a week old means setup stopped refreshing it.
@@ -347,6 +366,42 @@ void describe("The judge's answer", () => {
       );
       rmSync(path.join(dir, ".nextjs-ref"), { recursive: true, force: true });
       const canary = addCanary(dir);
+      // Only vercel/next.js's canary as fetched, with nothing changed in what the judge reads.
+      const ref = path.join(dir, ".nextjs-ref");
+      const refGit = (...args) => execFileSync("git", ["-C", ref, ...args], { encoding: "utf8" });
+      const refused = (why) =>
+        assert.throws(
+          () =>
+            execFileSync("node", [script, "--out", out, "--inputs", inputs], {
+              cwd: dir,
+              stdio: "pipe",
+            }),
+          why,
+        );
+      refGit("remote", "set-url", "origin", "https://github.com/someone/next.js");
+      refused(/its origin is https:\/\/github\.com\/someone\/next\.js/);
+      refGit("remote", "set-url", "origin", "https://github.com/vercel/next.js.git");
+      writeFileSync(path.join(ref, "test/e2e/x.ts"), "export const changed = 1;\n");
+      refused(/files changed or added: .*test\/e2e\/x\.ts/);
+      refGit("checkout", "-q", "--", "test/e2e/x.ts");
+      writeFileSync(path.join(ref, "packages/next/src/planted.ts"), "export {};\n");
+      refused(/files changed or added: .*planted\.ts/);
+      rmSync(path.join(ref, "packages/next/src/planted.ts"));
+      execFileSync("git", [
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "-C",
+        ref,
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "local",
+      ]);
+      refused(/isn't origin\/canary/);
+      refGit("reset", "-q", "--hard", "refs/remotes/origin/canary");
       // Without the pull requests' conversations it can't count the send-backs, so it fails.
       assert.throws(
         () =>
@@ -862,6 +917,11 @@ void describe("Address PR review takes back what the merge judge sent", () => {
         .find((k) => k.key === "guidance")
         .targets.some(([id]) => id === "judge_address"),
     );
+    // The approver policy applies to the review state read before Ready, as to the first.
+    assert.deepEqual(address.knobs.find((k) => k.key === "approvers").targets, [
+      ["approvals", "approvedBy"],
+      ["judge_approvals", "approvedBy"],
+    ]);
   });
 
   void it("posts the answer, makes an unchanged change ready again, and stalls what needs a person", () => {
