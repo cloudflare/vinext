@@ -3,34 +3,39 @@
   "type": "skill",
   "name": "vinext/merge-judge",
   "title": "Merge judge (vinext)",
-  "version": "0.4.3",
-  "description": "Says what kind of change a ready fix is, whether it stays within its issue, what proves it, and which changes vinext's maintainer would want to see first, with a read-only agent. It reads each of the step's Pull requests against its own merge base, their words (untrusted) and the checkout, lists the dependencies they add without the model, and never reaches the forge; the workflow's questions decide from its answer.",
+  "version": "0.5.0",
+  "description": "Says what kind of change a ready fix is, whether it stays within its issue, what proves it, and which changes vinext's maintainer would want to see first, with a read-only agent that checks what Next.js does against a canary clone in the snapshot. It reads each of the step's Pull requests against its own merge base, their words (untrusted) and the checkout, lists the dependencies they add without the model, marks the concerns the change's author could fix themselves, and never reaches the forge; the workflow's questions decide from its answer.",
   "readme": "README.md",
   "license": "MIT",
   "skill": {
     "modelAccess": "isolated",
     "needsBase": false,
-    "starts": ["checkout"],
+    "starts": ["snapshot", "setup"],
     "defaults": {
       "instance": "standard-1",
       "model": "claude-opus-5-5",
       "effort": "high",
-      "start": "checkout",
-      "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>"
+      "start": "snapshot",
+      "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: parity.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>"
     },
-    "promptHelp": "The task and the issue, fenced as untrusted. Give the step the change's pull requests in Pull requests, such as Check merge state's pulls: the judge reads their diffs and words from there.",
+    "promptHelp": "The task, the judge's lens (parity or scope: which part it goes deepest on), and the issue, fenced as untrusted. Give the step the change's pull requests in Pull requests, such as Check merge state's pulls: the judge reads their diffs and words from there. It needs the project's setup command that keeps a Next.js canary clone in .nextjs-ref, and fails without one.",
     "phases": [
+      {
+        "id": "setup",
+        "label": "Setup",
+        "builtin": "setup"
+      },
       {
         "id": "prepare",
         "label": "Diff",
-        "message": "Writing each pull request's diff against its merge base",
+        "message": "Writing each pull request's diff against its merge base, and checking the Next.js canary clone",
         "run": ["node", "{{skill}}/prepare.cjs", "--out", "{{out}}"],
         "log": "prepare.log",
         "exit": {
           "0": "continue"
         },
         "otherwise": "fail",
-        "failure": "The change couldn't be diffed",
+        "failure": "The change couldn't be diffed, or the Next.js canary clone is missing or stale",
         "reportLastLine": true
       },
       {
@@ -84,6 +89,12 @@
         "path": "{{out}}/deps.json",
         "type": "application/json",
         "label": "New dependencies"
+      },
+      {
+        "name": "next-ref.json",
+        "path": "{{out}}/next-ref.json",
+        "type": "application/json",
+        "label": "The Next.js canary commit"
       },
       {
         "name": "judge-output.jsonl",
@@ -191,7 +202,7 @@
         "name": "concerns",
         "label": "What the maintainer would want to see first",
         "type": "list",
-        "fields": ["id", "evidence"],
+        "fields": ["id", "fixable", "evidence"],
         "default": [],
         "from": {
           "artifact": "answer.json",
@@ -206,6 +217,49 @@
         "from": {
           "artifact": "answer.json",
           "path": "concern_count"
+        }
+      },
+      {
+        "name": "fixable_count",
+        "label": "How many concerns the change's author could fix themselves",
+        "type": "number",
+        "default": 0,
+        "from": {
+          "artifact": "answer.json",
+          "path": "fixable_count"
+        }
+      },
+      {
+        "name": "fixable",
+        "label": "The concerns the change's author could fix, as Markdown bullets",
+        "type": "text",
+        "default": "",
+        "truncate": 12000,
+        "from": {
+          "artifact": "answer.json",
+          "path": "fixable"
+        },
+        "untrusted": true
+      },
+      {
+        "name": "follow_ups",
+        "label": "Out-of-scope work the change leaves, for follow-up issues",
+        "type": "list",
+        "default": [],
+        "from": {
+          "artifact": "answer.json",
+          "path": "follow_ups"
+        },
+        "untrusted": true
+      },
+      {
+        "name": "next_ref",
+        "label": "The Next.js canary commit the judge checked against",
+        "type": "text",
+        "default": "",
+        "from": {
+          "artifact": "next-ref.json",
+          "path": "sha"
         }
       },
       {

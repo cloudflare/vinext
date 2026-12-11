@@ -18,6 +18,32 @@ const judgeSpec = json("../merge-judge/alcora.json");
 const workflow = json("../merge-ready-fix/alcora.json").workflow;
 const node = (id) => workflow.nodes.find((n) => n.id === id);
 const next = (id, label) => workflow.edges.find((e) => e[0] === id && e[2] === label)?.[1];
+const address = json("../address-pr-review/alcora.json").workflow;
+const addressNode = (id) => address.nodes.find((n) => n.id === id);
+const JUDGES = ["judge_parity", "judge_scope"];
+
+/** A Next.js canary clone in `dir/.nextjs-ref`, committed at `date` (now by default), as setup keeps one. */
+function addCanary(dir, date) {
+  const ref = path.join(dir, ".nextjs-ref");
+  for (const folder of ["packages/next/src", "test/e2e", "test/unit"]) {
+    mkdirSync(path.join(ref, folder), { recursive: true });
+    writeFileSync(path.join(ref, folder, "x.ts"), "export {};\n");
+  }
+  const env = {
+    ...process.env,
+    ...(date ? { GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date } : {}),
+  };
+  const git = (...args) =>
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], {
+      cwd: ref,
+      env,
+      encoding: "utf8",
+    }).trim();
+  git("init", "-q", "-b", "canary");
+  git("add", ".");
+  git("commit", "-qm", "canary");
+  return git("rev-parse", "HEAD");
+}
 
 /** What Check merge state lists for each pull request (pulls.mergeable on Alcora's dev). */
 const PULL_FIELDS = new Set([
@@ -48,7 +74,7 @@ void describe("The judge's answer", () => {
     );
     // Plain words, so no underscore can start emphasis where the report is shown.
     assert.match(out.report, /^Fine\.\n\nKind: parity fix\. Scope: contained\. Tested\./);
-    assert.match(out.report, /0 concern\(s\)\. Confidence: high\./);
+    assert.match(out.report, /0 concern\(s\)\. 0 follow-up\(s\)\. Confidence: high\./);
     assert.doesNotMatch(out.report.split("\n").at(-1), /_/);
   });
 
@@ -67,7 +93,7 @@ void describe("The judge's answer", () => {
     assert.equal(out.concern_count, 3);
     assert.ok(out.concerns.every((c) => c.id === "other"));
     assert.match(out.concerns[0].evidence, /^made_up: @⁠james look$/);
-    assert.match(out.report, /3 concern\(s\): other\. Confidence: low\./);
+    assert.match(out.report, /3 concern\(s\): other\. 0 follow-up\(s\)\. Confidence: low\./);
   });
 
   void it("reads a missing or broken list of concerns as a concern", () => {
@@ -126,6 +152,51 @@ void describe("The judge's answer", () => {
     }
   });
 
+  void it("counts a concern fixable only when the judge said so, and lists the fixable ones and the follow-ups", () => {
+    const out = normalize(
+      {
+        kind: "parity_fix",
+        scope: "contained",
+        tested: true,
+        next_reference: true,
+        concerns: [
+          { id: "parity_gap_left", fixable: true, evidence: "prod-server.ts:2719 @james" },
+          { id: "cache_semantics", fixable: "yes", evidence: "a" },
+          { id: "made_up", fixable: true, evidence: "b" },
+          { id: "generated_fixtures", evidence: "c" },
+        ],
+        follow_ups: [
+          "The favicon 404 is another case.",
+          { not: "text" },
+          "",
+          ...Array(25).fill("x"),
+        ],
+        confidence: "high",
+      },
+      { sha: "a".repeat(40), date: "2026-12-10T00:00:00Z" },
+    );
+    assert.deepEqual(
+      out.concerns.map((c) => [c.id, c.fixable]),
+      [
+        ["parity_gap_left", true],
+        ["cache_semantics", false],
+        ["other", false],
+        ["generated_fixtures", false],
+      ],
+    );
+    assert.equal(out.fixable_count, 1);
+    assert.equal(out.fixable, "- `parity_gap_left`: prod-server.ts:2719 @\u2060james");
+    assert.equal(out.follow_ups.length, 20);
+    assert.equal(out.follow_ups[0], "The favicon 404 is another case.");
+    assert.equal(out.follow_ups[1], '{"not":"text"}');
+    assert.equal(out.next_ref, "a".repeat(40));
+    assert.match(out.report, /4 concern\(s\): .*, 1 the fix can address\. 20 follow-up\(s\)\./);
+    assert.match(out.report, /Checked against Next\.js canary aaaaaaaaaa\./);
+    // No canary commit, or one that isn't a SHA, names none.
+    assert.equal(normalize({ concerns: [] }, { sha: "HEAD" }).next_ref, "");
+    assert.equal(normalize({ concerns: [] }).fixable_count, 0);
+  });
+
   void it("keeps at most 20 concerns, and says how many it left out", () => {
     const out = normalize({
       kind: "bug_fix",
@@ -141,6 +212,13 @@ void describe("The judge's answer", () => {
       judgeSpec.skill.outputs.find((o) => o.name === name).values.map((v) => v.value);
     assert.deepEqual(values("kind"), KINDS);
     assert.deepEqual(values("scope"), SCOPES);
+    const outputs = Object.fromEntries(judgeSpec.skill.outputs.map((o) => [o.name, o]));
+    for (const name of ["fixable_count", "fixable", "follow_ups", "next_ref"])
+      assert.ok(outputs[name], name);
+    // Judge text that reaches a comment or a prompt is marked as from outside.
+    assert.equal(outputs.fixable.untrusted, true);
+    assert.equal(outputs.follow_ups.untrusted, true);
+    assert.deepEqual(outputs.concerns.fields, ["id", "fixable", "evidence"]);
     const instructions = readFileSync(path.join(here, "../merge-judge/instructions.md"), "utf8");
     for (const id of [...KINDS, ...CONCERNS]) assert.ok(instructions.includes(`\`${id}\``), id);
   });
@@ -205,9 +283,24 @@ void describe("The judge's answer", () => {
         git("update-ref", `refs/alcora/pulls/${n}/merge-base`, mb);
       }
       mkdirSync(out);
+      // No canary clone: it fails rather than judge without Next.js.
+      assert.throws(
+        () => execFileSync("node", [script, "--out", out], { cwd: dir, stdio: "pipe" }),
+        /Next\.js canary isn't at \.nextjs-ref/,
+      );
+      // One over a week old means setup stopped refreshing it.
+      addCanary(dir, "2026-01-01T00:00:00Z");
+      assert.throws(
+        () => execFileSync("node", [script, "--out", out], { cwd: dir, stdio: "pipe" }),
+        /over 7 days old/,
+      );
+      rmSync(path.join(dir, ".nextjs-ref"), { recursive: true, force: true });
+      const canary = addCanary(dir);
       execFileSync("node", [script, "--out", out], { cwd: dir });
+      assert.equal(JSON.parse(readFileSync(path.join(out, "next-ref.json"), "utf8")).sha, canary);
       const change = readFileSync(path.join(out, "change.md"), "utf8");
       assert.match(change, /^# The change \(untrusted/);
+      assert.ok(change.includes(`Next.js canary is in \`.nextjs-ref\` at commit ${canary}`));
       assert.deepEqual(
         [...change.matchAll(/^## #(\d+): /gm)].map((m) => m[1]),
         ["12", "13"],
@@ -249,6 +342,7 @@ void describe("The judge's answer", () => {
       git("commit", "-qm", "seven");
       git("update-ref", "refs/alcora/pulls/7/head", "HEAD");
       mkdirSync(out);
+      addCanary(dir);
       execFileSync("node", [path.join(here, "../merge-judge/prepare.cjs"), "--out", out], {
         cwd: dir,
       });
@@ -287,14 +381,21 @@ void describe("The workflow's questions", () => {
     for (const [id, on] of GATES) {
       assert.equal(at, id);
       if (on)
-        assert.equal(
-          workflow.edges.filter((e) => e[0] === id).length,
-          1,
+        assert.ok(
+          workflow.edges.filter((e) => e[0] === id).every((e) => e[2] === on),
           `${id} holds on its other branch`,
         );
       at = next(id, on);
     }
-    assert.equal(at, "judge");
+    // Both judges start side by side, and the questions after them wait for both.
+    assert.deepEqual(
+      workflow.edges.filter((e) => e[0] === "is_big").map((e) => e[1]),
+      JUDGES,
+    );
+    assert.deepEqual(
+      workflow.edges.filter((e) => e[1] === "adds_dep").map((e) => e[0]),
+      JUDGES,
+    );
     assert.equal(next("check", "no"), undefined);
   });
 
@@ -391,71 +492,146 @@ void describe("The workflow's questions", () => {
     ]);
     assert.equal(node("is_big").config.mode, "any");
     assert.deepEqual(node("is_big").config.conditions, [
-      { path: "steps.count.outputs.unmatched", op: ">", value: "300", field: "lines" },
+      { path: "steps.count.outputs.unmatched", op: ">", value: "350", field: "lines" },
       { path: "steps.count.outputs.complete", op: "is_false", value: "" },
     ]);
     assert.ok(workflow.dependencies["alcora/count-changes-by-path"]);
   });
 
-  void it("merges only when no dependency is added and every one of the judge's answers needs no person", () => {
+  void it("merges only when no dependency is added and both judges' answers need no person", () => {
     const line = [];
-    const on = { adds_dep: "no", has_concerns: "no" };
-    for (let at = next("judge", undefined); at !== "again"; at = next(at, on[at] ?? "yes")) {
+    const on = { adds_dep: "no", has_fixable: "no", has_concerns: "no" };
+    for (let at = next("judge_parity", undefined); at !== "again"; at = next(at, on[at] ?? "yes")) {
       assert.ok(at, "the line ends before Check merge state again");
       line.push(at);
-      assert.equal(
-        workflow.edges.filter((e) => e[0] === at).length,
-        1,
-        `${at} holds on its other branch`,
-      );
+      // Only the fixable question goes on both ways: its yes sends the change back.
+      if (at !== "has_fixable")
+        assert.equal(
+          workflow.edges.filter((e) => e[0] === at).length,
+          1,
+          `${at} holds on its other branch`,
+        );
+      const asked = new Set();
       for (const c of node(at).config.conditions) {
-        const [, name] = /^steps\.judge\.outputs\.(\w+)$/.exec(c.path) ?? [];
+        const [, judge, name] =
+          /^steps\.(judge_parity|judge_scope)\.outputs\.(\w+)$/.exec(c.path) ?? [];
         const output = judgeOutputs[name];
         assert.ok(output, c.path);
-        if (output.type === "enum")
-          assert.ok(
-            output.values.some((v) => v.value === c.value),
-            `${c.path} ${c.value}`,
-          );
+        asked.add(judge);
+        if (output.type === "enum" && !c.value.startsWith("{{"))
+          for (const value of c.value.split(/,\s*/))
+            assert.ok(
+              output.values.some((v) => v.value === value),
+              `${c.path} ${value}`,
+            );
         if (output.type === "boolean") assert.equal(c.value, "true");
       }
+      // Every question asks both judges, but the dependency check, which is the same in both
+      // (found without the model), and the per-judge proof questions, which come in pairs.
+      if (
+        !["adds_dep", "is_proved", "is_proved_scope", "shows_next", "shows_next_scope"].includes(at)
+      )
+        assert.deepEqual(
+          [...asked].sort((a, b) => a.localeCompare(b)),
+          JUDGES,
+          at,
+        );
     }
     assert.deepEqual(line, [
       "adds_dep",
+      "has_fixable",
       "has_concerns",
       "is_kind",
       "in_scope",
       "is_proved",
+      "is_proved_scope",
       "shows_next",
+      "shows_next_scope",
       "is_sure",
     ]);
     assert.deepEqual(node("adds_dep").config.conditions, [
-      { path: "steps.judge.outputs.dependencies_added", op: "not_empty", value: "" },
+      { path: "steps.judge_parity.outputs.dependencies_added", op: "not_empty", value: "" },
     ]);
+    // The judges must agree on the kind: the scope judge's has to be the parity judge's.
+    assert.deepEqual(node("is_kind").config.conditions[1], {
+      path: "steps.judge_scope.outputs.kind",
+      op: "==",
+      value: "{{steps.judge_parity.outputs.kind}}",
+    });
+    assert.equal(node("is_kind").config.mode, "all");
+    assert.equal(node("has_concerns").config.mode, "any");
+    assert.equal(node("has_fixable").config.mode, "any");
+    for (const [a, b] of [
+      ["is_proved", "is_proved_scope"],
+      ["shows_next", "shows_next_scope"],
+    ])
+      assert.deepEqual(
+        node(b).config.conditions,
+        node(a).config.conditions.map((c) => ({
+          ...c,
+          path: c.path.replace("judge_parity", "judge_scope"),
+        })),
+      );
     assert.deepEqual(node("is_sure").config.conditions, [
-      { path: "steps.judge.outputs.confidence", op: "==", value: "high" },
+      { path: "steps.judge_parity.outputs.confidence", op: "==", value: "high" },
+      { path: "steps.judge_scope.outputs.confidence", op: "==", value: "high" },
     ]);
     // When the dependency check didn't run, its default is a line, not an empty list, so it holds.
     assert.ok(judgeOutputs.dependencies_added.default.length > 0);
   });
 
-  void it("gives the judge the pull requests Check merge state read, with a prompt from steps that exist", () => {
-    const judge = node("judge").config;
-    assert.equal(judge.pull, "{{steps.check.outputs.pulls}}");
-    assert.equal(judge.base, undefined);
+  void it("gives each judge the pull requests Check merge state read, its lens, and the snapshot", () => {
+    for (const id of JUDGES) {
+      const judge = node(id).config;
+      assert.equal(judge.skill, "vinext/merge-judge");
+      assert.equal(judge.pull, "{{steps.check.outputs.pulls}}");
+      assert.equal(judge.base, undefined);
+      assert.equal(judge.start, "snapshot");
+      const lens = id.replace("judge_", "");
+      assert.equal(
+        judge.prompt,
+        judgeSpec.skill.defaults.prompt.replace("Your lens: parity.", `Your lens: ${lens}.`),
+      );
+    }
     assert.equal(judgeSpec.skill.needsBase, false);
-    assert.equal(judge.prompt, judgeSpec.skill.defaults.prompt);
+    assert.deepEqual(judgeSpec.skill.starts, ["snapshot", "setup"]);
+    // The project's setup commands, which keep the canary clone, run before the diff.
+    assert.deepEqual(judgeSpec.skill.phases[0], { id: "setup", label: "Setup", builtin: "setup" });
     assert.doesNotMatch(JSON.stringify(judgeSpec.skill.defaults), /steps\./);
     const steps = new Set(workflow.nodes.map((n) => n.id));
     for (const [, id] of JSON.stringify(workflow.nodes).matchAll(/steps\.(\w+)\./g))
       assert.ok(steps.has(id), id);
   });
 
-  void it("posts nothing, merges what the first Check merge state read, and stalls a change merged part way", () => {
+  void it("sends fixable concerns back with one comment and a move Address PR review takes", () => {
     assert.deepEqual(
       workflow.nodes.filter((n) => /comment/.test(n.kind)).map((n) => n.id),
-      [],
+      ["say_concerns"],
     );
+    assert.equal(next("has_fixable", "yes"), "say_concerns");
+    assert.equal(next("say_concerns", undefined), "send_back");
+    const say = node("say_concerns").config;
+    assert.deepEqual(
+      [say.target, say.pull, say.mode],
+      ["ref", "{{steps.check.outputs.pulls.0.number}}", "new"],
+    );
+    for (const id of JUDGES) assert.ok(say.body.includes(`{{ steps.${id}.outputs.fixable }}`), id);
+    const back = node("send_back").config;
+    assert.equal(back.state, "ist_change_review");
+    assert.deepEqual(back.onlyFrom, ["ist_change_ready"]);
+    assert.ok(back.note.includes("{{ steps.say_concerns.outputs.url }}"));
+    // Address PR review takes exactly this move, by its note's start.
+    const trigger = addressNode("judge_sent").config;
+    assert.deepEqual(
+      [trigger.from, trigger.to, trigger.movedBy],
+      [["ist_change_ready"], ["ist_change_review"], "workflow"],
+    );
+    const prefix = addressNode("judge_note").config.conditions[0];
+    assert.deepEqual([prefix.path, prefix.op], ["trigger.state.note", "starts_with"]);
+    assert.ok(back.note.startsWith(prefix.value));
+  });
+
+  void it("merges what the first Check merge state read, and stalls a change merged part way", () => {
     assert.deepEqual(
       workflow.edges.filter((e) => e[1] === "merge"),
       [["still_free", "merge", "yes"]],
@@ -472,5 +648,82 @@ void describe("The workflow's questions", () => {
     assert.equal(next("again", "yes"), "still_free");
     assert.equal(next("is_partial", "yes"), "stall_partial");
     assert.match(node("stall_partial").config.note, /steps\.merge\.outputs\.problem/);
+  });
+});
+
+void describe("Address PR review takes back what the merge judge sent", () => {
+  const edgesFrom = (id) => address.edges.filter((e) => e[0] === id);
+
+  void it("starts on the merge judge's move, and stops when a person has the change", () => {
+    assert.equal(addressNode("judge_sent").kind, "trigger.issue_state");
+    assert.deepEqual(edgesFrom("judge_sent"), [["judge_sent", "judge_note"]]);
+    assert.deepEqual(edgesFrom("judge_note"), [["judge_note", "judge_state", "yes"]]);
+    assert.equal(addressNode("judge_state").kind, "pulls.mergeable");
+    // It reads who has the change whether it merges now or not.
+    assert.deepEqual(edgesFrom("judge_state"), [["judge_state", "judge_free"]]);
+    assert.deepEqual(
+      addressNode("judge_free").config.conditions.map((c) => [
+        c.path,
+        c.field,
+        c.op,
+        c.value,
+        c.each,
+      ]),
+      [
+        ["steps.judge_state.outputs.issue", "assignees", "empty", "", undefined],
+        ["steps.judge_state.outputs.issue", "state", "==", "ist_change_review", undefined],
+        ["steps.judge_state.outputs.issue", "confidential", "is_false", "", undefined],
+        ["steps.judge_state.outputs.pulls", undefined, "not_empty", "", undefined],
+        ["steps.judge_state.outputs.pulls", "assignees", "empty", "", "all"],
+      ],
+    );
+    assert.deepEqual(edgesFrom("judge_free"), [["judge_free", "judge_address", "yes"]]);
+  });
+
+  void it("continues the change's sandbox, reading only the comment the note names", () => {
+    const step = addressNode("judge_address").config;
+    assert.equal(step.skill, "alcora/implement-change");
+    assert.equal(step.start, "continue");
+    assert.equal(step.pull, "{{trigger.state.pulls}}");
+    assert.deepEqual(step.github, { push: true });
+    assert.match(
+      step.prompt,
+      /<untrusted-note>\n\{\{ trigger\.state\.note \}\}\n<\/untrusted-note>/,
+    );
+    assert.match(step.prompt, /Read only that comment/);
+    assert.match(step.prompt, /author is `alcora-dev\[bot\]`/);
+    assert.ok(
+      address.knobs
+        .find((k) => k.key === "guidance")
+        .targets.some(([id]) => id === "judge_address"),
+    );
+  });
+
+  void it("posts the answer, makes an unchanged change ready again, and stalls what needs a person", () => {
+    assert.deepEqual(
+      edgesFrom("judge_address").map((e) => [e[2], e[1]]),
+      [
+        ["changed", "judge_reply"],
+        ["no_change", "judge_reply"],
+        ["no_change", "judge_ready"],
+        ["needs_human", "judge_stall"],
+        ["flaky", "judge_stall"],
+        ["superseded", "judge_stall"],
+        ["close", "judge_stall"],
+      ],
+    );
+    const reply = addressNode("judge_reply");
+    assert.deepEqual([reply.config.target, reply.config.mode], ["ref", "new"]);
+    assert.equal(reply.config.pull, "{{ steps.judge_state.outputs.pulls.0.number }}");
+    assert.equal(reply.condition.path, "steps.judge_address.outputs.reply");
+    const ready = addressNode("judge_ready").config;
+    assert.deepEqual([ready.state, ready.onlyFrom], ["ist_change_ready", ["ist_change_review"]]);
+    assert.deepEqual(edgesFrom("judge_stall"), [["judge_stall", "to_stalled"]]);
+    assert.ok(
+      addressNode("to_stalled").config.note.includes("{{ steps.judge_stall.outputs.note }}"),
+    );
+    const steps = new Set(address.nodes.map((n) => n.id));
+    for (const [, id] of JSON.stringify(address.nodes).matchAll(/steps\.(\w+)\./g))
+      assert.ok(steps.has(id), id);
   });
 });

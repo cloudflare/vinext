@@ -302,6 +302,43 @@ Installs `alcora/implement-change`, `alcora/repository-user` and
 `alcora/classify`. Set **Guidance** to the project's rules for implementing,
 as for Implement triaged issues, such as `.agents/skills/fix/references/rules.md`.
 
+## When the merge judge sends it back
+
+**Merge ready fix** judges a ready change before it merges. When its judges
+find concerns the change's author could fix themselves (a parity gap at
+another site, a test built from strings, an assertion changed with no reason
+in the fix), it lists them in one comment on the change's first pull request
+and moves the issue from Change ready back to Change in review, with a note
+that starts "Merge judge:" and links that comment.
+
+**Merge judge sent it back**, an Issue state changed trigger, takes only that
+move: from Change ready to Change in review, made by a workflow (a run's own
+moves never start its own workflow, so this workflow's own moves don't), and
+**Sent back by the merge judge, with its pull requests?** checks the note's
+start. **Read who has the change** (Check merge state) and **Nobody assigned,
+still in Change in review, not confidential?** stop it when a person took the
+change over, moved its issue on, or made it confidential.
+
+**Address the merge judge's concerns** continues the change's sandbox, on the
+first of the issue's pull requests. Its prompt names the comment by the
+note's link, and tells the agent to read only that comment, and only if
+`alcora-dev[bot]` wrote it: no one else's comment becomes its task. It
+checks each concern against the code and Next.js canary (`.nextjs-ref`),
+then fixes it or declines it with canary evidence or an accepted deviation
+from AGENTS.md. **Post the answer** puts its reply on the pull request,
+where the judges read it next time.
+
+- **It pushed:** the checks run on the new head, BigBonk is asked about it
+  (above), and once its reviews approve it, the change is ready again and
+  Merge ready fix judges it again.
+- **It changed nothing:** **Answered without a change: Change ready** moves
+  the issue back to Change ready, since its reviews still approve the head,
+  and Merge ready fix judges it again with the reply in front of it. A
+  concern sent back once and answered is never sent back again: if the
+  judges still hold it, the change waits for a maintainer.
+- **It needs a person,** or anything else: **Stalled** marks the pull
+  requests stalled, and the issue moves to Change stalled.
+
 ## What it expects of the reviewers
 
 - Who may review is **Reviewer?**: change it to take other bots, or only some
