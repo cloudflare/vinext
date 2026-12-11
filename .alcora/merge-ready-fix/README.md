@@ -125,7 +125,7 @@ It needs:
       it if a person took the change, or someone pushed to it or changed its
       pull requests, while the judges ran. Then **List them on the pull request** posts one comment
       (on the change's first pull request) with both judges' fixable
-      concerns, and **Back to Change in review** moves the issue there from
+      concerns, and each judge's others under a "For a person" heading, and **Back to Change in review** moves the issue there from
       Change ready, with a note that starts "Merge judge:" and links the
       comment. A change sent back twice already goes on to the next
       question, where its concerns hold it for a maintainer. Address PR
@@ -135,7 +135,10 @@ It needs:
       and both judges judge it again. A concern sent back once and answered
       is never sent back again: if it still holds, it holds the change for a
       maintainer.
-    - _Either judge raised a concern?_ No.
+    - _Either judge raised a concern, or did an earlier send-back leave
+      some for a person?_ No. The skill counts the send-back comments with a
+      "For a person" heading without the model, so a concern a maintainer
+      decides holds the change even when the judges don't find it again.
     - _Both judges: a parity fix, a bug fix, or tests and docs?_ Yes. They
       may name different ones of those (one judge's parity fix is often the
       other's bug fix); a parity fix still needs its Next.js reference.

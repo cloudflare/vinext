@@ -64,6 +64,9 @@ only on a change none of its earlier questions sent to a person.
   `{{inputs}}/pulls`. Without those conversations the step fails. When the
   count didn't run, or Alcora left out a conversation's oldest entries and
   it found fewer than two, it reads 99, so nothing is sent back.
+  `for_person` is how many of those comments also listed concerns for a
+  person (a `#### For a person` heading). It reads 99 when it didn't run, or
+  when it found none and entries were left out, so the change holds.
 - **What it can't do:** reach the forge (the step grants it nothing), or
   decide whether the change merges: the workflow's questions do, from its
   outputs.
@@ -71,7 +74,8 @@ only on a change none of its earlier questions sent to a person.
   the behaviour in canary), `concerns` (each an `id`, whether the change's
   author could fix it, `fixable`, and its evidence), `concern_count`,
   `fixable_count` and `fixable` (Markdown bullets of the fixable ones, for
-  the comment that sends them back), `confidence`, and `report`, Markdown
+  the comment that sends them back), `unfixable` (the others, which that
+  comment keeps for a person), `confidence`, and `report`, Markdown
   shown in full on the run. `answer.cjs` takes them from the last JSON block
   of its final message. Any value the questions don't know reads as the one
   that sends the change to a person. A concern needs a person when the judge

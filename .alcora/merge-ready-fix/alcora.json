@@ -3,7 +3,7 @@
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.19.0",
+  "version": "0.18.0",
   "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 350, with tests and docs uncounted), and two AI judges side by side, one going deepest on parity with Next.js canary and one on scope and concerns, that each read every pull request against its merge base (new dependencies, kind, scope, proof, concerns); the change merges only when both agree it needs no person. Concerns the change's author could fix go back to Address PR review: one comment lists them, and the issue moves back to Change in review with a note naming it. Anything else that holds the change leaves it in Change ready, and its run shows the question that held it and both judges' reports. Run it in Simulate to see what it would merge.",
   "readme": "README.md",
   "license": "MIT",
@@ -377,7 +377,7 @@
           "target": "ref",
           "pull": "{{ steps.judge_parity.outputs.first_pull }}",
           "mode": "new",
-          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in its pull requests. Fix each one, or decline it in a reply with Next.js canary evidence: the judges read that reply next time. A concern sent back once is never sent back again, and a change is sent back at most twice: after that, a person decides. Any concern only a person can decide isn't listed here: it waits for one once these are addressed.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
+          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in its pull requests. Fix each one, or decline it in a reply with evidence (Next.js canary where the behaviour has a Next.js counterpart, the repository otherwise): the judges read that reply next time. A concern sent back once is never sent back again, and a change is sent back at most twice: after that, a person decides.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_parity.outputs.unfixable}}#### For a person: parity judge\n\nLeave these: a maintainer decides them, and the change waits for one once the concerns above are addressed, whatever the judges find next time.\n\n{{ steps.judge_parity.outputs.unfixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.unfixable}}#### For a person: scope judge\n\nLeave these: a maintainer decides them, and the change waits for one once the concerns above are addressed, whatever the judges find next time.\n\n{{ steps.judge_scope.outputs.unfixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
         }
       },
       {
@@ -395,7 +395,7 @@
       {
         "id": "has_concerns",
         "kind": "logic.if",
-        "name": "Either judge raised a concern?",
+        "name": "Any concerns, or a person's from an earlier send-back?",
         "at": [5, 1.6],
         "config": {
           "mode": "any",
@@ -407,6 +407,11 @@
             },
             {
               "path": "steps.judge_scope.outputs.concern_count",
+              "op": ">",
+              "value": "0"
+            },
+            {
+              "path": "steps.judge_parity.outputs.for_person",
               "op": ">",
               "value": "0"
             }

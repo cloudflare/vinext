@@ -324,9 +324,11 @@ first of the change's pull requests as Read who has the change found them. Its p
 note's link, and tells the agent to read only that comment (the step can
 read the repository's pull requests for it), and only if
 `alcora-dev[bot]` wrote it: no one else's comment becomes its task. It
-checks each concern against the code and Next.js canary (`.nextjs-ref`),
-then fixes it or declines it with canary evidence or an accepted deviation
-from AGENTS.md. **Post the answer** puts its reply on the pull request it
+addresses only the concerns listed for the change's author, leaving those
+under "For a person". It checks each against the code, and against Next.js
+canary (`.nextjs-ref`) where the behaviour has a Next.js counterpart, then
+fixes it or declines it with evidence (canary's, or the repository's for
+vinext's own behaviour) or an accepted deviation from AGENTS.md. **Post the answer** puts its reply on the pull request it
 continued, where the judges read it next time.
 
 - **It pushed:** the checks run on the new head, BigBonk is asked about it

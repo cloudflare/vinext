@@ -249,6 +249,18 @@
         "untrusted": true
       },
       {
+        "name": "unfixable",
+        "label": "The concerns only a person decides, as Markdown bullets",
+        "type": "text",
+        "default": "",
+        "truncate": 16000,
+        "from": {
+          "artifact": "answer.json",
+          "path": "unfixable"
+        },
+        "untrusted": true
+      },
+      {
         "name": "next_ref",
         "label": "The Next.js canary commit the judge checked against",
         "type": "text",
@@ -286,6 +298,16 @@
         "from": {
           "artifact": "pulls.json",
           "path": "sent_back"
+        }
+      },
+      {
+        "name": "for_person",
+        "label": "How many send-backs also left concerns for a person, found without the model",
+        "type": "number",
+        "default": 99,
+        "from": {
+          "artifact": "pulls.json",
+          "path": "for_person"
         }
       },
       {

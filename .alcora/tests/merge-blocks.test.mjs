@@ -206,6 +206,9 @@ void describe("The judge's answer", () => {
       out.fixable,
       "- `parity_gap_left`: prod-server.ts:2719 @\u2060james\n- `other`: no test drives the TRACE case",
     );
+    // The rest, for the send-back comment to keep for a person.
+    assert.equal(out.unfixable.split("\n").length, out.concern_count - out.fixable_count);
+    assert.ok(out.unfixable.startsWith("- `cache_semantics`: a"));
     assert.equal(out.next_ref, "a".repeat(40));
     assert.match(out.report, /7 concern\(s\): .*, 2 the fix can address\. Confidence: high\./);
     assert.match(out.report, /Checked against Next\.js canary aaaaaaaaaa\./);
@@ -231,6 +234,7 @@ void describe("The judge's answer", () => {
     }).concerns[0].evidence;
     assert.ok(mentions.length <= 600, String(mentions.length));
     const limit = judgeSpec.skill.outputs.find((o) => o.name === "fixable").truncate;
+    assert.equal(judgeSpec.skill.outputs.find((o) => o.name === "unfixable").truncate, limit);
     assert.ok(out.fixable.length <= limit, `${out.fixable.length} > ${limit}`);
     assert.equal(out.fixable.split("\n").length, out.fixable_count);
   });
@@ -425,14 +429,21 @@ void describe("The judge's answer", () => {
           { author: "alcora-dev[bot]", body: "/bigbonk review for issues" },
           { author: "alcora-dev[bot]", body: `Quoting:\n${SENT_BACK_HEADING}` },
         ],
-        13: [{ author: "alcora-dev[bot]", body: `\n${SENT_BACK_HEADING}\n` }],
+        13: [
+          {
+            author: "alcora-dev[bot]",
+            body: `\n${SENT_BACK_HEADING}\n\n#### For a person: scope judge\n\n- \`cache_semantics\`: x`,
+          },
+        ],
       });
       execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
       const heads = [12, 13].map((n) => git("rev-parse", `refs/alcora/pulls/${n}/head`)).join(", ");
+      // A send-back that also listed concerns for a person counts as one too.
       assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
         first: 12,
         heads,
         sent_back: 2,
+        for_person: 1,
       });
       // With older entries left out, a count under the cap isn't known: it reads the default.
       const said12 = path.join(inputs, "pulls", "vinext-12.untrusted.json");
@@ -445,7 +456,18 @@ void describe("The judge's answer", () => {
       assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
         first: 12,
         heads,
+        for_person: 1,
       });
+      // And none found for a person, with entries left out, isn't known either: the default holds.
+      const said13 = path.join(inputs, "pulls", "vinext-13.untrusted.json");
+      const doc13 = JSON.parse(readFileSync(said13, "utf8"));
+      writeFileSync(said13, JSON.stringify({ ...doc13, comments: [] }));
+      execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
+      assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
+        first: 12,
+        heads,
+      });
+      writeFileSync(said13, JSON.stringify(doc13));
       // Two found already close the cap, whatever was left out.
       writeFileSync(said12, JSON.stringify({ ...doc12, omitted: 3 }));
       execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
@@ -831,6 +853,24 @@ void describe("The workflow's questions", () => {
     );
     assert.ok(say.body.startsWith(SENT_BACK_HEADING));
     for (const id of JUDGES) assert.ok(say.body.includes(`{{ steps.${id}.outputs.fixable }}`), id);
+    // A mixed answer's concerns for a person go in the comment too, each judge's under a heading
+    // the skill counts without the model, so they hold the change after it comes back.
+    for (const [id, lens] of [
+      ["judge_parity", "parity"],
+      ["judge_scope", "scope"],
+    ])
+      assert.ok(
+        say.body.includes(
+          `{{#if steps.${id}.outputs.unfixable}}#### For a person: ${lens} judge\n\n`,
+        ) && say.body.includes(`{{ steps.${id}.outputs.unfixable }}`),
+        id,
+      );
+    assert.deepEqual(node("has_concerns").config.conditions.at(-1), {
+      path: "steps.judge_parity.outputs.for_person",
+      op: ">",
+      value: "0",
+    });
+    assert.ok(judgeOutputs.for_person.default > 0, "an uncounted change holds");
     const back = node("send_back").config;
     assert.equal(back.state, "ist_change_review");
     assert.deepEqual(back.onlyFrom, ["ist_change_ready"]);

@@ -132,6 +132,10 @@ function normalize(answer, nextRef = null) {
     fixable_count: fixable.length,
     // Markdown for the comment that sends them back: each one's id and evidence.
     fixable: fixable.map((c) => `- \`${c.id}\`: ${c.evidence}`).join("\n"),
+    unfixable: concerns
+      .filter((c) => !c.fixable)
+      .map((c) => `- \`${c.id}\`: ${c.evidence}`)
+      .join("\n"),
     next_ref: sha,
     confidence,
     report: [
