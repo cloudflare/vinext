@@ -35,7 +35,6 @@ const NEXT_PATHS = ["packages/next/src", "test/e2e", "test/unit"];
 const NEXT_ORIGIN = /^https:\/\/github\.com\/vercel\/next\.js(\.git)?\/?$/;
 /** Canary moves every day; a clone this old means setup stopped refreshing it. */
 const MAX_NEXT_AGE_DAYS = 7;
-/** The comment Merge ready fix sends a change back with: its author, and its first line. */
 
 function fail(message) {
   console.error(`prepare: ${message}`);

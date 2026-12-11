@@ -339,8 +339,10 @@ continued, where the judges read it next time.
   review, not confidential?** read who has the change again (the sandbox may
   have waited days on a question) and that its pull requests are the same,
   at the same heads, as before it ran, **Check review state** and **Whole stack
-  approved at its heads?** make sure its reviews still approve every head (a
-  push meanwhile needs review first), and **Answered without a change:
+  approved at its heads?** make sure its reviews still approve the head of
+  the pull request it continued and the rest of that one's stack (a push
+  meanwhile needs review first; a separate pull request beside it isn't
+  checked, as for Address PR review's own move to Change ready), and **Answered without a change:
   Change ready** moves the issue back to Change ready, so the judges never read the change without it (an empty reply goes
   to **Changed nothing and answered nothing?** and stalls for a person),
   since its reviews still approve the head, and Merge ready fix judges it

@@ -3,7 +3,7 @@
 A skill: a read-only agent (Claude Opus) says what kind of change a ready fix
 is and whether it stays in scope, checks what it says about Next.js against
 a canary clone, and looks for what vinext's maintainer wants to see before a
-merge. **Merge ready fix** runs two of it side by side, one with each lens,
+merge. **Merge ready fix** runs two judges side by side, one with each lens,
 only on a change none of its earlier questions sent to a person.
 
 - **What it needs:** a project setup command that keeps a shallow sparse
