@@ -38,7 +38,7 @@
       {
         "id": "unassigned",
         "kind": "logic.if",
-        "name": "Nobody assigned, in Change ready?",
+        "name": "Nobody assigned, in Change ready, no maintainer's call waiting?",
         "at": [2, 0],
         "config": {
           "mode": "all",
@@ -61,6 +61,12 @@
               "value": "",
               "each": "all",
               "field": "assignees"
+            },
+            {
+              "path": "trigger.issue.labels",
+              "op": "not_one_of",
+              "value": "merge judge: maintainer's call",
+              "each": "all"
             }
           ]
         }
@@ -381,10 +387,41 @@
         }
       },
       {
+        "id": "some_for_person",
+        "kind": "logic.if",
+        "name": "Concerns only a maintainer decides too?",
+        "at": [10, 2.4000000000000004],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge_parity.outputs.concern_count",
+              "op": ">",
+              "value": "{{steps.judge_parity.outputs.fixable_count}}"
+            },
+            {
+              "path": "steps.judge_scope.outputs.concern_count",
+              "op": ">",
+              "value": "{{steps.judge_scope.outputs.fixable_count}}"
+            }
+          ]
+        }
+      },
+      {
+        "id": "mark_for_person",
+        "kind": "issues.label",
+        "name": "Mark it for a maintainer's call",
+        "at": [11, 2.4000000000000004],
+        "config": {
+          "target": "issue",
+          "labels": ["merge judge: maintainer's call"]
+        }
+      },
+      {
         "id": "send_back",
         "kind": "issues.state",
         "name": "Back to Change in review",
-        "at": [10, 2.4000000000000004],
+        "at": [12, 2.4000000000000004],
         "config": {
           "target": "issue",
           "state": "ist_change_review",
@@ -395,7 +432,7 @@
       {
         "id": "has_concerns",
         "kind": "logic.if",
-        "name": "Any concerns, or a person's from an earlier send-back?",
+        "name": "Either judge raised a concern?",
         "at": [5, 1.6],
         "config": {
           "mode": "any",
@@ -409,11 +446,6 @@
               "path": "steps.judge_scope.outputs.concern_count",
               "op": ">",
               "value": "0"
-            },
-            {
-              "path": "steps.judge_parity.outputs.for_person",
-              "op": ">",
-              "value": "0"
             }
           ]
         }
@@ -421,7 +453,7 @@
       {
         "id": "is_kind",
         "kind": "logic.if",
-        "name": "Both judges: a parity fix, a bug fix, or tests and docs?",
+        "name": "Both judges: a parity fix, a bug fix, tests and docs, or a measured speed-up?",
         "at": [6, 1.6],
         "config": {
           "mode": "all",
@@ -429,12 +461,12 @@
             {
               "path": "steps.judge_parity.outputs.kind",
               "op": "one_of",
-              "value": "parity_fix, bug_fix, tests_docs"
+              "value": "parity_fix, bug_fix, tests_docs, perf"
             },
             {
               "path": "steps.judge_scope.outputs.kind",
               "op": "one_of",
-              "value": "parity_fix, bug_fix, tests_docs"
+              "value": "parity_fix, bug_fix, tests_docs, perf"
             }
           ]
         }
@@ -675,7 +707,10 @@
       ["can_send", "has_concerns", "no"],
       ["recheck", "free_to_send", "yes"],
       ["free_to_send", "say_concerns", "yes"],
-      ["say_concerns", "send_back"],
+      ["say_concerns", "some_for_person"],
+      ["some_for_person", "mark_for_person", "yes"],
+      ["some_for_person", "send_back", "no"],
+      ["mark_for_person", "send_back"],
       ["has_fixable", "has_concerns", "no"],
       ["has_concerns", "is_kind", "no"],
       ["is_kind", "in_scope", "yes"],

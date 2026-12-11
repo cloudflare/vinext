@@ -76,7 +76,8 @@ Pick the one `kind` that fits the whole fix; when parts differ, the riskiest:
   changing what working apps rely on.
 - `tests_docs`: only tests, fixtures, docs or comments.
 - `refactor`: code moved or reshaped, meant to behave the same.
-- `perf`: meant to make something faster or smaller.
+- `perf`: meant to make something faster or smaller, with what apps get
+  unchanged.
 - `feature`: a new option, API, capability or config.
 - `behaviour_change`: changes what working apps get, on purpose, or goes
   beyond or stricter than Next.js.
@@ -100,11 +101,14 @@ Anything else is **out of scope**: another field, option, header or
 behaviour, a related but different bug, a nearby problem the fix found.
 
 `scope` is `contained` when every change in the diff serves an in-scope
-case: the bug's own fix, its tests, and its other sites.
+case (the bug's own fix, its tests, and its other sites), or is a small
+extra that came naturally with the fix: in the code the fix touches, a few
+lines, something the fix ran into rather than went looking for. Name each
+such extra in the report.
 
-`scope` is `beyond` when the diff also changes something out of scope: a
-refactor the fix didn't need, cleanup, renames, tooling, or a fix for a
-different bug.
+`scope` is `beyond` when the diff grows past that: a refactor the fix didn't
+need, cleanup, renames, tooling, or a fix for a different bug that brings
+its own code and tests. Then add an `out_of_scope_change` concern (section 4) naming what to move to a pull request of its own.
 
 What the change leaves alone that is out of scope (a "Not in this PR" list,
 a related bug it found) isn't a concern and doesn't hold the change. When
@@ -122,6 +126,13 @@ author fixes it or declines it with evidence.
   and it tests the behaviour the issue is about, not a helper's shape. Name
   the test. Read it: an assertion that would pass either way, a skipped test
   or a deleted one isn't proof.
+- For a `perf` change, `tested` means a checked-in test covers what the
+  changed code does, so it shows apps get the same, and the gain is
+  measured: the repository's benchmark comment on the pull request
+  (github-actions' "Performance benchmarks") or the pull request's own
+  before and after numbers. Anything measured slower is
+  `startup_or_hot_path_cost`. With no measurement of the gain, add an
+  `other` concern, `fixable: true`, naming the measurement it needs.
 - `next_reference`: for a `parity_fix`, **you found the behaviour in Next.js
   canary**: a file and line in its source, or a test in `test/e2e` or
   `test/unit` that asserts it. Name it in the report. A link in the pull
@@ -213,6 +224,9 @@ goes to them however small it is.
   has the bug. Whether the fix missed it or
   left it on purpose doesn't decide whether it's a gap. A different bug is a
   follow-up, not a gap; a bug the change introduces is `other`.
+- `out_of_scope_change`: the diff changes something out of scope beyond the
+  small extras section 2 lets stay (`scope` is `beyond`). Name what to move
+  to its own pull request.
 - `cache_semantics`: changes what is cached, for how long, or under which
   key, or what invalidates it, or how it behaves with Cloudflare cache
   warming (without `prerender`).
@@ -236,10 +250,14 @@ matches no entry, or lacks its evidence, is still `parity_gap_left`.
 
 Give every concern `fixable`: `true` when the change's own author could fix
 it inside the pull request's scope without anyone deciding anything: a
-`parity_gap_left`, `generated_fixtures`, `test_hooks_or_internal_apis`,
-`extra_machinery` the fix didn't need, an unexplained assertion change.
-`false` when it needs the maintainer's decision: `diverges_from_next` that
-the fix may have meant, a description that tells you how to judge. These
+`parity_gap_left`, `out_of_scope_change`, `generated_fixtures`,
+`test_hooks_or_internal_apis`, `extra_machinery` the fix didn't need, an
+unexplained assertion change, and `diverges_from_next` when you found what
+canary does and matching it stays inside the pull request's scope. `false`
+when it needs the maintainer's decision: a `diverges_from_next` the fix
+means, with a reason a maintainer has to weigh, or one where matching
+canary would change something outside the issue; a description that tells
+you how to judge. These
 are always `false`, whatever you mark: `contract_change`, `cache_semantics`,
 `patches_dependencies`, `startup_or_hot_path_cost`,
 `hidden_state_or_heuristics`.

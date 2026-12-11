@@ -10,7 +10,8 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { normalize, KINDS, SCOPES, CONCERNS } = require("../merge-judge/answer.cjs");
+const { normalize, KINDS, SCOPES, CONCERNS, FIXABLE } = require("../merge-judge/answer.cjs");
+const MAINTAINER_CALL = "merge judge: maintainer's call";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const json = (file) => JSON.parse(readFileSync(path.join(here, file), "utf8"));
@@ -258,6 +259,10 @@ void describe("The judge's answer", () => {
     for (const name of ["fixable_count", "fixable", "next_ref"]) assert.ok(outputs[name], name);
     // Judge text that reaches a comment or a prompt is marked as from outside.
     assert.equal(outputs.fixable.untrusted, true);
+    assert.equal(outputs.unfixable.untrusted, true);
+    // Work the author can move to its own pull request, or a canary behaviour they can match, is
+    // theirs to settle.
+    for (const id of ["out_of_scope_change", "diverges_from_next"]) assert.ok(FIXABLE.has(id), id);
     // Follow-ups come from Alcora's own tool (the step's reserved follow_ups), never the answer.
     assert.equal(outputs.follow_ups, undefined);
     const judgePhase = judgeSpec.skill.phases.find((p) => p.agent);
@@ -438,12 +443,10 @@ void describe("The judge's answer", () => {
       });
       execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
       const heads = [12, 13].map((n) => git("rev-parse", `refs/alcora/pulls/${n}/head`)).join(", ");
-      // A send-back that also listed concerns for a person counts as one too.
       assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
         first: 12,
         heads,
         sent_back: 2,
-        for_person: 1,
       });
       // With older entries left out, a count under the cap isn't known: it reads the default.
       const said12 = path.join(inputs, "pulls", "vinext-12.untrusted.json");
@@ -456,18 +459,7 @@ void describe("The judge's answer", () => {
       assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
         first: 12,
         heads,
-        for_person: 1,
       });
-      // And none found for a person, with entries left out, isn't known either: the default holds.
-      const said13 = path.join(inputs, "pulls", "vinext-13.untrusted.json");
-      const doc13 = JSON.parse(readFileSync(said13, "utf8"));
-      writeFileSync(said13, JSON.stringify({ ...doc13, comments: [] }));
-      execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
-      assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
-        first: 12,
-        heads,
-      });
-      writeFileSync(said13, JSON.stringify(doc13));
       // Two found already close the cap, whatever was left out.
       writeFileSync(said12, JSON.stringify({ ...doc12, omitted: 3 }));
       execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
@@ -590,6 +582,9 @@ void describe("The workflow's questions", () => {
         [`steps.${check}.outputs.issue`, "state", "==", "ist_change_ready", undefined],
         [`steps.${check}.outputs.pulls`, "assignees", "empty", "", "all"],
       ];
+      // A maintainer's call an earlier send-back left holds the change before any judge runs.
+      if (check === "check")
+        asked.push(["trigger.issue.labels", undefined, "not_one_of", MAINTAINER_CALL, "all"]);
       // Before the judge, Confidential? asks it; before the merge, the same If does.
       if (check === "again")
         asked.splice(2, 0, [
@@ -752,7 +747,7 @@ void describe("The workflow's questions", () => {
       JUDGES.map((id) => ({
         path: `steps.${id}.outputs.kind`,
         op: "one_of",
-        value: "parity_fix, bug_fix, tests_docs",
+        value: "parity_fix, bug_fix, tests_docs, perf",
       })),
     );
     assert.equal(node("is_kind").config.mode, "all");
@@ -845,7 +840,6 @@ void describe("The workflow's questions", () => {
       ],
     });
     assert.equal(next("free_to_send", "yes"), "say_concerns");
-    assert.equal(next("say_concerns", undefined), "send_back");
     const say = node("say_concerns").config;
     assert.deepEqual(
       [say.target, say.pull, say.mode],
@@ -865,12 +859,25 @@ void describe("The workflow's questions", () => {
         ) && say.body.includes(`{{ steps.${id}.outputs.unfixable }}`),
         id,
       );
-    assert.deepEqual(node("has_concerns").config.conditions.at(-1), {
-      path: "steps.judge_parity.outputs.for_person",
-      op: ">",
-      value: "0",
+    // Those concerns mark the issue, which holds every later run before the judges, whichever
+    // pull requests remain, until a maintainer takes the label off.
+    assert.equal(next("say_concerns", undefined), "some_for_person");
+    assert.deepEqual(
+      node("some_for_person").config.conditions,
+      JUDGES.map((id) => ({
+        path: `steps.${id}.outputs.concern_count`,
+        op: ">",
+        value: `{{steps.${id}.outputs.fixable_count}}`,
+      })),
+    );
+    assert.equal(node("some_for_person").config.mode, "any");
+    assert.equal(next("some_for_person", "yes"), "mark_for_person");
+    assert.equal(next("some_for_person", "no"), "send_back");
+    assert.deepEqual(node("mark_for_person").config, {
+      target: "issue",
+      labels: [MAINTAINER_CALL],
     });
-    assert.ok(judgeOutputs.for_person.default > 0, "an uncounted change holds");
+    assert.equal(next("mark_for_person", undefined), "send_back");
     const back = node("send_back").config;
     assert.equal(back.state, "ist_change_review");
     assert.deepEqual(back.onlyFrom, ["ist_change_ready"]);

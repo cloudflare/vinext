@@ -301,16 +301,6 @@
         }
       },
       {
-        "name": "for_person",
-        "label": "How many send-backs also left concerns for a person, found without the model",
-        "type": "number",
-        "default": 99,
-        "from": {
-          "artifact": "pulls.json",
-          "path": "for_person"
-        }
-      },
-      {
         "name": "confidence",
         "label": "Judge confidence",
         "type": "enum",

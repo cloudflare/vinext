@@ -41,9 +41,6 @@ const MAX_NEXT_AGE_DAYS = 7;
 /** The comment Merge ready fix sends a change back with: its author, and its first line. */
 const SENT_BACK_BY = "alcora-dev[bot]";
 const SENT_BACK_HEADING = "### Merge judge: concerns to address";
-// A send-back that also listed concerns only a person decides: they hold the
-// change for one from then on, whatever a later judge finds.
-const FOR_PERSON = /^#### For a person\b/m;
 
 function fail(message) {
   console.error(`prepare: ${message}`);
@@ -243,8 +240,6 @@ fs.writeFileSync(path.join(opts.out, "change.md"), out.join("\n"));
 // long conversation's oldest entries first (its `omitted`), where the first
 // send-backs are: then a count under the cap isn't known, and pulls.json
 // leaves it out, so the output reads its default and nothing is sent back.
-// The same goes for the send-backs that left concerns for a person: with none
-// found and entries left out, the default holds the change.
 const saidDir = path.join(opts.inputs, "pulls");
 let said;
 try {
@@ -254,7 +249,6 @@ try {
 }
 if (said.length === 0) fail(`no pull request conversations in ${saidDir}`);
 let sentBack = 0;
-let forPerson = 0;
 let omitted = 0;
 for (const name of said) {
   const doc = JSON.parse(fs.readFileSync(path.join(saidDir, name), "utf8"));
@@ -265,10 +259,8 @@ for (const name of said) {
       String(comment.body ?? "")
         .trimStart()
         .startsWith(SENT_BACK_HEADING)
-    ) {
+    )
       sentBack++;
-      if (FOR_PERSON.test(String(comment.body))) forPerson++;
-    }
 }
 fs.writeFileSync(
   path.join(opts.out, "pulls.json"),
@@ -277,7 +269,6 @@ fs.writeFileSync(
       first: pulls[0].number,
       heads: pulls.map((pull) => pull.head).join(", "),
       ...(omitted > 0 && sentBack < 2 ? {} : { sent_back: sentBack }),
-      ...(omitted > 0 && forPerson === 0 ? {} : { for_person: forPerson }),
     },
     null,
     2,

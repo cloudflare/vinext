@@ -45,6 +45,7 @@ const CONCERNS = [
   "patches_dependencies",
   "generated_fixtures",
   "parity_gap_left",
+  "out_of_scope_change",
   "cache_semantics",
   "other",
 ];
@@ -55,6 +56,7 @@ const FIXABLE = new Set([
   "test_hooks_or_internal_apis",
   "generated_fixtures",
   "parity_gap_left",
+  "out_of_scope_change",
   "other",
 ]);
 const MAX_CONCERNS = 20;

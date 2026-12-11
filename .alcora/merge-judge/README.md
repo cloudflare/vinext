@@ -64,9 +64,6 @@ only on a change none of its earlier questions sent to a person.
   `{{inputs}}/pulls`. Without those conversations the step fails. When the
   count didn't run, or Alcora left out a conversation's oldest entries and
   it found fewer than two, it reads 99, so nothing is sent back.
-  `for_person` is how many of those comments also listed concerns for a
-  person (a `#### For a person` heading). It reads 99 when it didn't run, or
-  when it found none and entries were left out, so the change holds.
 - **What it can't do:** reach the forge (the step grants it nothing), or
   decide whether the change merges: the workflow's questions do, from its
   outputs.
