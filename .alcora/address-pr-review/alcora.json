@@ -1444,6 +1444,22 @@
         }
       },
       {
+        "id": "judge_silent",
+        "kind": "logic.if",
+        "name": "Changed nothing and answered nothing?",
+        "at": [5, 21.6],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge_address.outputs.reply",
+              "op": "empty",
+              "value": ""
+            }
+          ]
+        }
+      },
+      {
         "id": "judge_stall",
         "kind": "pulls.stall",
         "name": "Stalled",
@@ -1562,8 +1578,9 @@
       ["judge_free", "judge_address", "yes"],
       ["judge_address", "judge_reply", "changed"],
       ["judge_address", "judge_reply", "no_change"],
-      ["judge_address", "judge_ready", "no_change"],
       ["judge_reply", "judge_ready"],
+      ["judge_address", "judge_silent", "no_change"],
+      ["judge_silent", "judge_stall", "yes"],
       ["judge_address", "judge_stall", "needs_human"],
       ["judge_address", "judge_stall", "flaky"],
       ["judge_address", "judge_stall", "superseded"],

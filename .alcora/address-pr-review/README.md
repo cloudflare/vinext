@@ -332,8 +332,9 @@ continued, where the judges read it next time.
   (above), and once its reviews approve it, the change is ready again and
   Merge ready fix judges it again.
 - **It changed nothing:** **Answered without a change: Change ready** moves
-  the issue back to Change ready once the answer is posted (it waits for
-  **Post the answer**, so the judges never read the change without it),
+  the issue back to Change ready once **Post the answer** has posted its
+  reply, so the judges never read the change without it (an empty reply goes
+  to **Changed nothing and answered nothing?** and stalls for a person),
   since its reviews still approve the head, and Merge ready fix judges it
   again with the reply in front of it. A concern sent back once and answered
   is never sent back again, and Merge ready fix sends a change back at most

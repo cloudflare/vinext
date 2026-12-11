@@ -20,6 +20,7 @@ only on a change none of its earlier questions sent to a person.
   if [ "$(git -C .nextjs-ref rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)/.nextjs-ref" ]; then
     git -C .nextjs-ref fetch -q --depth 1 --filter=blob:none origin canary \
       && git -C .nextjs-ref reset -q --hard FETCH_HEAD \
+      && git -C .nextjs-ref sparse-checkout set packages/next/src test/e2e test/unit \
       || echo "next.js canary refresh failed; keeping $(git -C .nextjs-ref rev-parse --short HEAD)"
   else
     rm -rf .nextjs-ref
@@ -56,8 +57,9 @@ only on a change none of its earlier questions sent to a person.
   sends back. `sent_back` is how many times the change was sent back
   already: the comments on its pull requests by `alcora-dev[bot]` that start
   with `### Merge judge: concerns to address`, from their conversations in
-  `{{inputs}}/pulls`. Without those conversations the step fails, and when
-  the count didn't run it reads 99, so nothing is sent back.
+  `{{inputs}}/pulls`. Without those conversations the step fails. When the
+  count didn't run, or Alcora left out a conversation's oldest entries and
+  it found fewer than two, it reads 99, so nothing is sent back.
 - **What it can't do:** reach the forge (the step grants it nothing), or
   decide whether the change merges: the workflow's questions do, from its
   outputs.

@@ -372,6 +372,21 @@ void describe("The judge's answer", () => {
         first: 12,
         sent_back: 2,
       });
+      // With older entries left out, a count under the cap isn't known: it reads the default.
+      const said12 = path.join(inputs, "pulls", "vinext-12.untrusted.json");
+      const doc12 = JSON.parse(readFileSync(said12, "utf8"));
+      writeFileSync(
+        said12,
+        JSON.stringify({ ...doc12, comments: doc12.comments.slice(1), omitted: 3 }),
+      );
+      execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
+      assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
+        first: 12,
+      });
+      // Two found already close the cap, whatever was left out.
+      writeFileSync(said12, JSON.stringify({ ...doc12, omitted: 3 }));
+      execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
+      assert.equal(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")).sent_back, 2);
       assert.equal(JSON.parse(readFileSync(path.join(out, "next-ref.json"), "utf8")).sha, canary);
       const change = readFileSync(path.join(out, "change.md"), "utf8");
       assert.match(change, /^# The change \(untrusted/);
@@ -816,7 +831,7 @@ void describe("Address PR review takes back what the merge judge sent", () => {
       [
         ["changed", "judge_reply"],
         ["no_change", "judge_reply"],
-        ["no_change", "judge_ready"],
+        ["no_change", "judge_silent"],
         ["needs_human", "judge_stall"],
         ["flaky", "judge_stall"],
         ["superseded", "judge_stall"],
@@ -828,8 +843,17 @@ void describe("Address PR review takes back what the merge judge sent", () => {
     // On the pull request the step continued, which Alcora names.
     assert.equal(reply.config.pull, "{{ steps.judge_address.outputs.pull_request | number }}");
     assert.equal(reply.condition.path, "steps.judge_address.outputs.reply");
-    // Ready again only once the answer settles, so the judges never read the change without it.
+    // Ready again only once the answer is posted, so the judges never read the change without it.
     assert.deepEqual(edgesFrom("judge_reply"), [["judge_reply", "judge_ready"]]);
+    assert.deepEqual(
+      address.edges.filter((e) => e[1] === "judge_ready"),
+      [["judge_reply", "judge_ready"]],
+    );
+    // Changing nothing and answering nothing needs a person.
+    assert.deepEqual(addressNode("judge_silent").config.conditions, [
+      { path: "steps.judge_address.outputs.reply", op: "empty", value: "" },
+    ]);
+    assert.deepEqual(edgesFrom("judge_silent"), [["judge_silent", "judge_stall", "yes"]]);
     assert.deepEqual(addressNode("judge_ready").condition, {
       path: "steps.judge_address.outputs.branch",
       op: "==",

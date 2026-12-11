@@ -224,7 +224,10 @@ fs.writeFileSync(path.join(opts.out, "change.md"), out.join("\n"));
 
 // How many times the change was sent back: the send-back comments on its pull
 // requests. Only the App's bot posts as it, and nobody else can take its name.
-// Without the conversations it fails, rather than count none.
+// Without the conversations it fails, rather than count none. Alcora drops a
+// long conversation's oldest entries first (its `omitted`), where the first
+// send-backs are: then a count under the cap isn't known, and pulls.json
+// leaves it out, so the output reads its default and nothing is sent back.
 const saidDir = path.join(opts.inputs, "pulls");
 let said;
 try {
@@ -234,8 +237,10 @@ try {
 }
 if (said.length === 0) fail(`no pull request conversations in ${saidDir}`);
 let sentBack = 0;
+let omitted = 0;
 for (const name of said) {
   const doc = JSON.parse(fs.readFileSync(path.join(saidDir, name), "utf8"));
+  omitted += Number(doc.omitted) > 0 ? Number(doc.omitted) : 0;
   for (const comment of Array.isArray(doc.comments) ? doc.comments : [])
     if (
       comment?.author === SENT_BACK_BY &&
@@ -247,8 +252,8 @@ for (const name of said) {
 }
 fs.writeFileSync(
   path.join(opts.out, "pulls.json"),
-  `${JSON.stringify({ first: pulls[0].number, sent_back: sentBack }, null, 2)}\n`,
+  `${JSON.stringify({ first: pulls[0].number, ...(omitted > 0 && sentBack < 2 ? {} : { sent_back: sentBack }) }, null, 2)}\n`,
 );
 console.log(
-  `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies, sent back ${sentBack} time(s), Next.js canary ${nextRef.sha.slice(0, 10)}`,
+  `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies, sent back ${sentBack} time(s)${omitted ? ` (${omitted} older entries left out)` : ""}, Next.js canary ${nextRef.sha.slice(0, 10)}`,
 );
