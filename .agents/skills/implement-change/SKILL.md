@@ -108,11 +108,12 @@ suite. Never claim a run that didn't happen.
 
 Commit the change on a branch of its own, under the prefix your run gives
 you, and push it. Name the branch for the kind of change: `fix`, `feat`,
-`docs` or `perf`. Stage the files you changed, by name, so nothing else you
-made (a reproduction, a build, a rewritten lockfile) goes in.
+`docs` or `perf`. Stage the files you changed, by name, the regression test
+and its fixture among them, so nothing else you made (a standalone
+reproduction, a build, a rewritten lockfile) goes in.
 
 ```sh
-git checkout -b "${ALCORA_BRANCH_PREFIX}fix"
+git checkout -b "${ALCORA_BRANCH_PREFIX}<kind>"
 git add <the files you changed>
 git commit -m "<type>(<area>): <behaviour>"
 git push origin HEAD
