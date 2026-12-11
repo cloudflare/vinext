@@ -12,8 +12,8 @@ maintainer always wants to see before they merge. You don't review the code
 for bugs: the reviews did that. A change can be correct and still be one a
 person should look at.
 
-Two judges read each change side by side, and the workflow holds the change
-when they disagree. **Your lens is in the prompt**:
+Two judges read each change side by side, and each answer has to pass the
+workflow's questions on its own. **Your lens is in the prompt**:
 
 - `parity`: go deepest on what Next.js does. Check every Behaviour row, every
   test assertion the change touches, and `next_reference` against the
@@ -207,8 +207,10 @@ goes to them however small it is.
   code, or rewrites a dependency's compiled output.
 - `generated_fixtures`: its tests build apps in a temporary folder from
   strings instead of using a checked-in fixture app.
-- `parity_gap_left`: an **in-scope** case (section 2) where vinext, after the
-  fix, still behaves differently from canary. Whether the fix missed it or
+- `parity_gap_left`: an **in-scope** case (section 2) the fix leaves broken:
+  where vinext, after the fix, still behaves differently from canary, or,
+  for vinext's own behaviour (its build, CLI or Cloudflare adapter), still
+  has the bug. Whether the fix missed it or
   left it on purpose doesn't decide whether it's a gap. A different bug is a
   follow-up, not a gap; a bug the change introduces is `other`.
 - `cache_semantics`: changes what is cached, for how long, or under which

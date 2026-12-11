@@ -225,6 +225,11 @@ void describe("The judge's answer", () => {
         evidence: "x".repeat(2000),
       })),
     });
+    // Evidence full of mentions grows as they're neutralized: the cut comes after.
+    const mentions = normalize({
+      concerns: [{ id: "other", fixable: true, evidence: "@a ".repeat(1000) }],
+    }).concerns[0].evidence;
+    assert.ok(mentions.length <= 600, String(mentions.length));
     const limit = judgeSpec.skill.outputs.find((o) => o.name === "fixable").truncate;
     assert.ok(out.fixable.length <= limit, `${out.fixable.length} > ${limit}`);
     assert.equal(out.fixable.split("\n").length, out.fixable_count);
@@ -779,18 +784,10 @@ void describe("The workflow's questions", () => {
       ["say_concerns"],
     );
     // At most two send-backs, counted without the model; a third holds for a maintainer.
-    // Only when every concern is one the author can fix: any other goes to a person now.
-    assert.equal(next("has_fixable", "yes"), "all_fixable");
-    assert.deepEqual(
-      node("all_fixable").config.conditions,
-      JUDGES.map((id) => ({
-        path: `steps.${id}.outputs.concern_count`,
-        op: "==",
-        value: `{{steps.${id}.outputs.fixable_count}}`,
-      })),
-    );
-    assert.equal(next("all_fixable", "no"), "has_concerns");
-    assert.equal(next("all_fixable", "yes"), "can_send");
+    // Even beside concerns only a person decides: those still hold the change once these are
+    // addressed, and the person sees a change with the rest fixed.
+    assert.equal(next("has_fixable", "yes"), "can_send");
+    assert.ok(!workflow.nodes.some((n) => n.id === "all_fixable"));
     assert.deepEqual(node("can_send").config.conditions, [
       { path: "steps.judge_parity.outputs.sent_back", op: "<", value: "2" },
     ]);
@@ -917,7 +914,8 @@ void describe("Address PR review takes back what the merge judge sent", () => {
     const step = addressNode("judge_address").config;
     assert.equal(step.skill, "alcora/implement-change");
     assert.equal(step.start, "continue");
-    assert.equal(step.pull, "{{trigger.state.pulls}}");
+    // The pull requests as they are now, not as the move named them: a queued run starts later.
+    assert.equal(step.pull, "{{steps.judge_state.outputs.pulls}}");
     // It reads the comment the note names through the GitHub API.
     assert.deepEqual(step.github, { read: true, push: true });
     assert.match(
@@ -969,7 +967,15 @@ void describe("Address PR review takes back what the merge judge sent", () => {
           "steps.judge_state.",
           "steps.judge_again.",
         ),
-      ).filter((c) => c.op !== "not_empty"),
+      )
+        .filter((c) => c.op !== "not_empty")
+        .concat({
+          // The same pull requests at the same heads as before the sandbox ran: a push to any
+          // of them, side by side or stacked, waits for its review instead.
+          path: "steps.judge_state.outputs.pulls",
+          op: "==",
+          value: "{{ steps.judge_again.outputs.pulls | json }}",
+        }),
     );
     // And its reviews still approve its heads, the whole stack's: a push meanwhile needs review.
     assert.deepEqual(edgesFrom("judge_still"), [["judge_still", "judge_approvals", "yes"]]);

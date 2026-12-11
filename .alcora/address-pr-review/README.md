@@ -320,7 +320,7 @@ still in Change in review, not confidential?** stop it when a person took the
 change over, moved its issue on, or made it confidential.
 
 **Address the merge judge's concerns** continues the change's sandbox, on the
-first of the issue's pull requests. Its prompt names the comment by the
+first of the change's pull requests as Read who has the change found them. Its prompt names the comment by the
 note's link, and tells the agent to read only that comment (the step can
 read the repository's pull requests for it), and only if
 `alcora-dev[bot]` wrote it: no one else's comment becomes its task. It
@@ -335,7 +335,8 @@ continued, where the judges read it next time.
 - **It changed nothing:** once **Post the answer** has posted its reply,
   **Check merge state again** and **Still nobody assigned, in Change in
   review, not confidential?** read who has the change again (the sandbox may
-  have waited days on a question), **Check review state** and **Whole stack
+  have waited days on a question) and that its pull requests are the same,
+  at the same heads, as before it ran, **Check review state** and **Whole stack
   approved at its heads?** make sure its reviews still approve every head (a
   push meanwhile needs review first), and **Answered without a change:
   Change ready** moves the issue back to Change ready, so the judges never read the change without it (an empty reply goes

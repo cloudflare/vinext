@@ -69,8 +69,8 @@ const oneLine = (text, n) =>
   String(text ?? "")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, n)
-    .replace(/@(?=[A-Za-z0-9])/g, "@\u2060");
+    .replace(/@(?=[A-Za-z0-9])/g, "@\u2060")
+    .slice(0, n);
 
 /** An id as words: `parity_gap_left` is "parity gap left". */
 const words = (id) => id.replaceAll("_", " ");

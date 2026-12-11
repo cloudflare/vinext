@@ -3,7 +3,7 @@
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 350, with tests and docs uncounted), and two AI judges side by side, one going deepest on parity with Next.js canary and one on scope and concerns, that each read every pull request against its merge base (new dependencies, kind, scope, proof, concerns); the change merges only when both agree it needs no person. Concerns the change's author could fix go back to Address PR review: one comment lists them, and the issue moves back to Change in review with a note naming it. Anything else that holds the change leaves it in Change ready, and its run shows the question that held it and both judges' reports. Run it in Simulate to see what it would merge.",
   "readme": "README.md",
   "license": "MIT",
@@ -296,31 +296,10 @@
         }
       },
       {
-        "id": "all_fixable",
-        "kind": "logic.if",
-        "name": "Every concern one the author can fix?",
-        "at": [6, 2.4000000000000004],
-        "config": {
-          "mode": "all",
-          "conditions": [
-            {
-              "path": "steps.judge_parity.outputs.concern_count",
-              "op": "==",
-              "value": "{{steps.judge_parity.outputs.fixable_count}}"
-            },
-            {
-              "path": "steps.judge_scope.outputs.concern_count",
-              "op": "==",
-              "value": "{{steps.judge_scope.outputs.fixable_count}}"
-            }
-          ]
-        }
-      },
-      {
         "id": "can_send",
         "kind": "logic.if",
         "name": "Sent back fewer than twice?",
-        "at": [7, 2.4000000000000004],
+        "at": [6, 2.4000000000000004],
         "config": {
           "mode": "all",
           "conditions": [
@@ -336,7 +315,7 @@
         "id": "recheck",
         "kind": "pulls.mergeable",
         "name": "Check merge state before sending it back",
-        "at": [8, 2.4000000000000004],
+        "at": [7, 2.4000000000000004],
         "config": {
           "issue": "{{trigger.issue.id}}"
         }
@@ -345,7 +324,7 @@
         "id": "free_to_send",
         "kind": "logic.if",
         "name": "Still nobody assigned, in Change ready, not confidential, the same pull requests at the heads judged?",
-        "at": [9, 2.4000000000000004],
+        "at": [8, 2.4000000000000004],
         "config": {
           "mode": "all",
           "conditions": [
@@ -393,19 +372,19 @@
         "id": "say_concerns",
         "kind": "pulls.comment",
         "name": "List them on the pull request",
-        "at": [10, 2.4000000000000004],
+        "at": [9, 2.4000000000000004],
         "config": {
           "target": "ref",
           "pull": "{{ steps.judge_parity.outputs.first_pull }}",
           "mode": "new",
-          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in its pull requests. Fix each one, or decline it in a reply with Next.js canary evidence: the judges read that reply next time. A concern sent back once is never sent back again, and a change is sent back at most twice: after that, a person decides.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
+          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in its pull requests. Fix each one, or decline it in a reply with Next.js canary evidence: the judges read that reply next time. A concern sent back once is never sent back again, and a change is sent back at most twice: after that, a person decides. Any concern only a person can decide isn't listed here: it waits for one once these are addressed.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
         }
       },
       {
         "id": "send_back",
         "kind": "issues.state",
         "name": "Back to Change in review",
-        "at": [11, 2.4000000000000004],
+        "at": [10, 2.4000000000000004],
         "config": {
           "target": "issue",
           "state": "ist_change_review",
@@ -686,9 +665,7 @@
       ["judge_scope", "adds_dep"],
       ["adds_dep", "same_basis", "no"],
       ["same_basis", "has_fixable", "yes"],
-      ["has_fixable", "all_fixable", "yes"],
-      ["all_fixable", "can_send", "yes"],
-      ["all_fixable", "has_concerns", "no"],
+      ["has_fixable", "can_send", "yes"],
       ["can_send", "recheck", "yes"],
       ["can_send", "has_concerns", "no"],
       ["recheck", "free_to_send", "yes"],

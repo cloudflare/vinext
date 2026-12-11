@@ -1397,7 +1397,7 @@
           "skill": "alcora/implement-change",
           "effort": "high",
           "start": "continue",
-          "pull": "{{trigger.state.pulls}}",
+          "pull": "{{steps.judge_state.outputs.pulls}}",
           "github": {
             "read": true,
             "push": true
@@ -1444,7 +1444,7 @@
       {
         "id": "judge_still",
         "kind": "logic.if",
-        "name": "Still nobody assigned, in Change in review, not confidential?",
+        "name": "Still nobody assigned, in Change in review, not confidential, its pull requests and heads as before?",
         "at": [7, 19.2],
         "config": {
           "mode": "all",
@@ -1473,6 +1473,11 @@
               "value": "",
               "each": "all",
               "field": "assignees"
+            },
+            {
+              "path": "steps.judge_state.outputs.pulls",
+              "op": "==",
+              "value": "{{ steps.judge_again.outputs.pulls | json }}"
             }
           ]
         }
@@ -1542,7 +1547,7 @@
         "name": "Stalled",
         "at": [5, 20.8],
         "config": {
-          "pull": "{{trigger.state.pulls}}",
+          "pull": "{{steps.judge_state.outputs.pulls}}",
           "state": "stalled",
           "note": "Addressing the merge judge's concerns: {{ steps.judge_address.outputs.explanation }}"
         }

@@ -117,9 +117,8 @@ It needs:
       answers only count together when they judged the same thing against
       the same canary commit (each sandbox runs setup on its own).
     - _Concerns the change's author could fix?_ When either judge has one,
-      **Every concern one the author can fix?** (a change with any other
-      goes to a maintainer at once, rather than back and forth first), and
-      **Sent back fewer than twice?** (the skill counts the earlier
+      even beside concerns only a person decides (those still hold the
+      change once these are addressed), and **Sent back fewer than twice?** (the skill counts the earlier
       send-back comments without the model) says yes, **Check merge state
       before sending it back** and **Still nobody assigned, in Change ready,
       not confidential, the same pull requests at the heads judged?** stop
