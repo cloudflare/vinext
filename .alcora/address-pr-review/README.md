@@ -279,7 +279,7 @@ what did it, and **Close the issue** closes it as completed; otherwise the
 issue stays open, in Change stalled (**Change stalled**), for a person to
 decide what comes next. In a stack, the agent asks a person instead, unless the
 pull request is the only one of its stack still open. It needs
-`alcora/implement-change` 1.0.0 or later, whose rounds can answer `superseded` and
+`alcora/implement-change` 2.0.0 or later, whose rounds can answer `superseded` and
 `close`.
 
 An approval is only ever for the commit it was given on. After anyone pushes,
@@ -298,9 +298,13 @@ stays where it is.
 Between rounds the sandbox is saved and stopped, so nothing runs while it
 waits.
 
-Installs `alcora/implement-change`, `alcora/repository-user` and
-`alcora/classify`. Set **Guidance** to the project's rules for implementing,
-as for Implement triaged issues, such as `.agents/skills/fix/references/rules.md`.
+Installs the `alcora/implement-change` agent template, its skill
+`alcora/implement-change-skill`, `alcora/repository-user` and
+`alcora/classify`. The skill is Alcora's method for implementing a change and
+addressing a review, and each round's main skill. Set **Guidance** to the
+project's rules for implementing, as for Implement triaged issues, such as
+`.agents/skills/fix/references/rules.md`: the agent reads both, and the rules
+win wherever they say otherwise.
 
 ## What it expects of the reviewers
 

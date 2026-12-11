@@ -96,7 +96,7 @@ It needs:
     answer needing no person leaves the change to a maintainer:
     - _Adds a dependency?_ No: no package new to a `package.json`, and none
       moved to a new source (off its workspace, to an `npm:` alias, or to git
-      or a URL). The skill finds this from each `package.json` without the
+      or a URL). The judge's template finds this from each `package.json` without the
       model.
     - _Raised a concern?_ No.
     - _A parity fix, a bug fix, or tests and docs?_ Yes.

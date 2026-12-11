@@ -1,9 +1,9 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 300, with tests and docs uncounted), and an AI judge that reads each pull request against its merge base (new dependencies, kind, scope, proof, concerns). It posts nothing: a change it doesn't merge stays in Change ready, and its run shows the question that held it and the judge's report. Run it in Simulate to see what it would merge.",
   "readme": "README.md",
   "license": "MIT",
@@ -197,7 +197,7 @@
         "name": "Judge the change",
         "at": [3, 1.6],
         "config": {
-          "skill": "vinext/merge-judge",
+          "template": "vinext/merge-judge",
           "instance": "standard-1",
           "harness": "claude-code",
           "model": "claude-opus-5-5",
@@ -207,6 +207,9 @@
           "guidance": "AGENTS.md",
           "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>",
           "pull": "{{steps.check.outputs.pulls}}"
+        },
+        "vars": {
+          "guidance": "guidance"
         }
       },
       {
@@ -454,17 +457,16 @@
       ["merge", "is_partial", "not_merged"],
       ["is_partial", "stall_partial", "yes"]
     ],
-    "knobs": [
+    "variables": [
       {
         "key": "guidance",
         "label": "Guidance",
-        "help": "The project's rules the judge reads, from the repository, such as AGENTS.md.",
-        "targets": [["judge", "guidance"]]
+        "help": "The project's rules the judge reads, from the repository, such as AGENTS.md."
       }
     ],
     "dependencies": {
       "alcora/count-changes-by-path": "^1.0.0",
-      "vinext/merge-judge": "^0.4.2"
+      "vinext/merge-judge": "^0.5.0"
     }
   }
 }
