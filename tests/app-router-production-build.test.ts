@@ -1501,6 +1501,61 @@ export default async function OpenGraphImage() {
     }
   }, 120000);
 
+  it("serves Open Graph videos and metadataBase URLs in a production build", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-og-video-build-"));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "package.json"), '{"type":"module"}');
+      fs.symlinkSync(
+        path.resolve(import.meta.dirname, "../node_modules"),
+        path.join(tmpDir, "node_modules"),
+        "junction",
+      );
+      const app = path.join(tmpDir, "app");
+      fs.cpSync(path.join(APP_FIXTURE_DIR, "app/metadata-video"), app, { recursive: true });
+      fs.writeFileSync(
+        path.join(app, "layout.tsx"),
+        `export const metadata = { metadataBase: new URL("https://example.test") };
+export default function Root({ children }: { children: React.ReactNode }) {
+  return <html><body>{children}</body></html>;
+}`,
+      );
+
+      const builder = await createBuilder({
+        root: tmpDir,
+        cacheDir: testCacheDir(tmpDir),
+        configFile: false,
+        plugins: [vinext({ appDir: tmpDir })],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const built: { default?: unknown } = await import(
+        pathToFileURL(path.join(tmpDir, "dist/server/index.js")).href
+      );
+      const handler = built.default;
+      if (!isBuiltAppHandler(handler)) throw new Error("Production app handler was not exported");
+      const page = await handler(new Request("http://localhost/"));
+      if (!(page instanceof Response)) throw new Error("Expected a document response");
+      expect(page.status).toBe(200);
+      const html = await page.text();
+      const videoHref = html.match(/property="og:video" content="([^"]+)"/)?.[1];
+      expect(videoHref).toMatch(/^https:\/\/example\.test\/opengraph-video\.mp4\?\w+$/);
+      expect(html).toContain('property="og:video:type" content="video/mp4"');
+      const videoUrl = new URL(videoHref!);
+      const video = await handler(
+        new Request(`http://localhost${videoUrl.pathname}${videoUrl.search}`),
+      );
+      if (!(video instanceof Response)) throw new Error("Expected a video response");
+      expect(video.status).toBe(200);
+      expect(video.headers.get("content-type")).toBe("video/mp4");
+      expect(Buffer.from(await video.arrayBuffer())).toEqual(
+        fs.readFileSync(path.join(app, "opengraph-video.mp4")),
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 120000);
+
   it("serves production build via preview server", async () => {
     const { preview } = await import("vite");
 

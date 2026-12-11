@@ -799,6 +799,32 @@ describe("scanMetadataFiles", () => {
     fs.writeFileSync(fullPath, content);
   }
 
+  // Ported from Next.js: packages/next/src/lib/metadata/is-metadata-route.test.ts
+  // https://github.com/vercel/next.js/blob/d13f6870055df4f43317b7574fcce47196c3cbe9/packages/next/src/lib/metadata/is-metadata-route.test.ts
+  it("scans one static Open Graph video per segment, preferring MP4", () => {
+    createFile("opengraph-video.webm", "webm");
+    createFile("opengraph-video.mp4", "mp4");
+    createFile("nested/opengraph-video.webm", "webm");
+    createFile("nested/opengraph-video1.mp4", "numbered");
+    createFile("nested/opengraph-video.tsx", "generated");
+    createFile("nested/opengraph-video.mov", "unsupported");
+
+    expect(scanMetadataFiles(tmpDir, ["tsx", "mp4"])).toMatchObject([
+      {
+        type: "opengraph-video",
+        isDynamic: false,
+        servedUrl: "/nested/opengraph-video.webm",
+        contentType: "video/webm",
+      },
+      {
+        type: "opengraph-video",
+        isDynamic: false,
+        servedUrl: "/opengraph-video.mp4",
+        contentType: "video/mp4",
+      },
+    ]);
+  });
+
   it("returns empty array for non-existent directory", () => {
     const routes = scanMetadataFiles("/non/existent/path");
     expect(routes).toEqual([]);
@@ -1075,7 +1101,7 @@ describe("scanMetadataFiles", () => {
 // ─── METADATA_FILE_MAP structure ────────────────────────────────────────
 
 describe("METADATA_FILE_MAP", () => {
-  it("has all 8 metadata types", () => {
+  it("has all 9 metadata types", () => {
     expect(Object.keys(METADATA_FILE_MAP)).toEqual(
       expect.arrayContaining([
         "sitemap",
@@ -1084,6 +1110,7 @@ describe("METADATA_FILE_MAP", () => {
         "favicon",
         "icon",
         "opengraph-image",
+        "opengraph-video",
         "twitter-image",
         "apple-icon",
       ]),

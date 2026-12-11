@@ -84,7 +84,7 @@ type FileBasedMetadataOptions = {
   /**
    * The configured next.config `basePath`, prefixed to all file-based
    * metadata URLs emitted in the page <head> (icons, opengraph-image,
-   * twitter-image, manifest, apple-icon, favicon).
+   * opengraph-video, twitter-image, manifest, apple-icon, favicon).
    *
    * Mirrors Next.js, which bakes basePath into static metadata route URLs
    * during webpack build and threads it through the dynamic image loader's
@@ -97,13 +97,13 @@ type FileBasedMetadataOptions = {
   /** Shares file head data between the steps of one head (see {@link FileMetadataHeadDataCache}). */
   headDataCache?: FileMetadataHeadDataCache;
   /**
-   * Merge only the opengraph-image and twitter-image files of some directories
+   * Merge only the Open Graph image/video and Twitter image files of some directories
    * into `metadata`, the metadata resolved so far, as Next.js's
    * mergeStaticMetadata does for each loader-tree segment, so a later
    * segment's `parent` sees them.
    */
   segment?: AppPageSegmentFileRange & {
-    /** The own metadata of the segment at `routeSegments`; its explicit images keep its files out. */
+    /** The own metadata of the segment at `routeSegments`; its explicit media keeps its files out. */
     metadata: Metadata | null;
   };
 };
@@ -365,6 +365,9 @@ function normalizeAppleEntry(value: string | URL | AppleIconEntry): AppleIconEnt
 }
 
 function buildSocialEntry(headData: MetadataRouteHeadData): SocialImageEntry | null {
+  if (headData.kind === "openGraphVideo") {
+    return { url: headData.href, type: headData.type };
+  }
   if (headData.kind !== "openGraph" && headData.kind !== "twitter") {
     return null;
   }
@@ -694,27 +697,26 @@ function getSocialImageItemAt(
 }
 
 /**
- * Whether a file image route's images give way to explicit ones. Next.js's
- * mergeStaticMetadata adds an item's files unless that item's own metadata
- * sets the kind's `images`, and mergeMetadata replaces the whole `openGraph`
- * or `twitter` object with any later item's own value, `images` or not. So
- * the file gives way when the source of its own item sets the kind's
- * `images`, or any source after it sets the kind at all.
+ * Next.js adds an item's media files unless that item's metadata sets the
+ * corresponding field. Any later item that sets `openGraph` or `twitter`
+ * replaces that entire object, including its earlier files.
  */
-function socialRouteHasExplicitImagesAtSource(
+function socialRouteHasExplicitMediaAtSource(
   route: MetadataFileRoute,
-  kind: "openGraph" | "twitter",
+  kind: "openGraph" | "openGraphVideo" | "twitter",
   options: FileBasedMetadataOptions | undefined,
   fallbackMetadata: Metadata | null,
 ): boolean {
-  const hasImages = kind === "openGraph" ? hasOpenGraphImages : hasTwitterImages;
+  const key = kind === "twitter" ? "twitter" : "openGraph";
+  const field = kind === "openGraphVideo" ? "videos" : "images";
+  const hasMedia = (metadata: Metadata | null) => hasOwnProperty(metadata?.[key], field);
   const sources = options?.metadataSources;
-  if (!sources) return hasImages(fallbackMetadata);
+  if (!sources) return hasMedia(fallbackMetadata);
   if (!route.routeSegments) return false;
   const { own, next } = getSocialImageItem(route, route.routeSegments, sources);
-  if (own >= 0 && hasImages(sources[own].metadata)) return true;
+  if (own >= 0 && hasMedia(sources[own].metadata)) return true;
   for (let index = next; index < sources.length; index++) {
-    if (hasOwnProperty(sources[index].metadata, kind)) return true;
+    if (hasOwnProperty(sources[index].metadata, key)) return true;
   }
   return false;
 }
@@ -991,8 +993,8 @@ function applyBasePathToSocialHeadDataList(
   }));
 }
 
-/** Each file image, resolved against its own route's metadataBase (Next.js's resolveImages). */
-function buildSocialImages(list: readonly SocialHeadData[]): SocialImageEntry[] {
+/** Each media file, resolved against its own route's metadataBase. */
+function buildSocialMedia(list: readonly SocialHeadData[]): SocialImageEntry[] {
   const images: SocialImageEntry[] = [];
   for (const { headData, metadataBase } of list) {
     const socialEntry = buildSocialEntry(headData);
@@ -1004,7 +1006,7 @@ function buildSocialImages(list: readonly SocialHeadData[]): SocialImageEntry[] 
 }
 
 /**
- * Next.js's mergeStaticMetadata for the opengraph-image and twitter-image
+ * Next.js's mergeStaticMetadata for the Open Graph image/video and Twitter image
  * files of the directories in `segment`: each directory's files replace the
  * images resolved so far, so the deepest one in the range wins, unless the
  * segment's own metadata sets that kind's `images`. They resolve against the
@@ -1012,7 +1014,7 @@ function buildSocialImages(list: readonly SocialHeadData[]): SocialImageEntry[] 
  * Parallel slot files stay out: their directories are no step of this branch.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
-async function mergeSegmentSocialImages(
+async function mergeSegmentSocialMedia(
   metadata: Metadata,
   params: AppPageParams,
   metadataRoutes: readonly MetadataFileRoute[],
@@ -1028,6 +1030,7 @@ async function mergeSegmentSocialImages(
   const kinds = [
     ["openGraph", hasOpenGraphImages(segment.metadata)],
     ["twitter", hasTwitterImages(segment.metadata)],
+    ["openGraphVideo", hasOwnProperty(segment.metadata?.openGraph, "videos")],
   ] as const;
   const merged = await Promise.all(
     kinds.map(async ([kind, explicit]) => {
@@ -1041,20 +1044,23 @@ async function mergeSegmentSocialImages(
         { headDataCache: options.headDataCache },
         metadata,
       );
-      const images = buildSocialImages(
+      const media = buildSocialMedia(
         applyBasePathToSocialHeadDataList(headData, options.basePath ?? ""),
       );
       // Like Next.js's collectStaticImagesFiles, a directory's files that
       // generate no images still replace the images so far, with none.
-      return images;
+      return media;
     }),
   );
-  const [openGraphImages, twitterImages] = merged;
-  if (!openGraphImages && !twitterImages) return metadata;
+  const [openGraphImages, twitterImages, openGraphVideos] = merged;
+  if (!openGraphImages && !twitterImages && !openGraphVideos) return metadata;
 
   const nextMetadata: Metadata = { ...metadata };
   if (openGraphImages) {
     nextMetadata.openGraph = { ...nextMetadata.openGraph, images: openGraphImages };
+  }
+  if (openGraphVideos) {
+    nextMetadata.openGraph = { ...nextMetadata.openGraph, videos: openGraphVideos };
   }
   if (twitterImages) {
     nextMetadata.twitter = withTwitterCard({ ...nextMetadata.twitter, images: twitterImages });
@@ -1074,7 +1080,7 @@ export async function applyFileBasedMetadata(
   }
 
   if (options?.segment) {
-    return mergeSegmentSocialImages(
+    return mergeSegmentSocialMedia(
       metadata ?? {},
       params,
       metadataRoutes,
@@ -1111,10 +1117,16 @@ export async function applyFileBasedMetadata(
     (route) => !iconRouteHasExplicitIconsAtSource(route, options, metadata),
   );
   const openGraphRoutes = selectLastMergedImageRoutes(applicableOpenGraphRoutes, options).filter(
-    (route) => !socialRouteHasExplicitImagesAtSource(route, "openGraph", options, metadata),
+    (route) => !socialRouteHasExplicitMediaAtSource(route, "openGraph", options, metadata),
+  );
+  const openGraphVideoRoutes = selectLastMergedImageRoutes(
+    selectActiveImageRoutes("openGraphVideo"),
+    options,
+  ).filter(
+    (route) => !socialRouteHasExplicitMediaAtSource(route, "openGraphVideo", options, metadata),
   );
   const twitterRoutes = selectLastMergedImageRoutes(applicableTwitterRoutes, options).filter(
-    (route) => !socialRouteHasExplicitImagesAtSource(route, "twitter", options, metadata),
+    (route) => !socialRouteHasExplicitMediaAtSource(route, "twitter", options, metadata),
   );
   // Next.js's collectMetadata awaits each loader-tree item's image files
   // (resolveStaticMetadata: icon, apple, openGraph and twitter together)
@@ -1150,6 +1162,7 @@ export async function applyFileBasedMetadata(
     rawIconHeadData,
     rawAppleHeadData,
     rawOpenGraphHeadData,
+    rawOpenGraphVideoHeadData,
     rawTwitterHeadData,
     rawManifestHeadData,
   ] = await Promise.all([
@@ -1157,6 +1170,7 @@ export async function applyFileBasedMetadata(
     resolveHeadDataList(iconRoutes, params, headDataCache),
     resolveHeadDataList(appleRoutes, params, headDataCache),
     resolveSocialHeadDataList(openGraphRoutes, params, socialOptions, metadata),
+    resolveSocialHeadDataList(openGraphVideoRoutes, params, socialOptions, metadata),
     resolveSocialHeadDataList(twitterRoutes, params, socialOptions, metadata),
     resolveHeadDataList(manifestRoutes, params, options?.headDataCache),
   ]);
@@ -1170,6 +1184,10 @@ export async function applyFileBasedMetadata(
   const iconHeadData = applyBasePathToHeadDataList(rawIconHeadData, basePath);
   const appleHeadData = applyBasePathToHeadDataList(rawAppleHeadData, basePath);
   const openGraphHeadData = applyBasePathToSocialHeadDataList(rawOpenGraphHeadData, basePath);
+  const openGraphVideoHeadData = applyBasePathToSocialHeadDataList(
+    rawOpenGraphVideoHeadData,
+    basePath,
+  );
   const twitterHeadData = applyBasePathToSocialHeadDataList(rawTwitterHeadData, basePath);
   const manifestHeadData = applyBasePathToHeadDataList(rawManifestHeadData, basePath);
 
@@ -1181,6 +1199,7 @@ export async function applyFileBasedMetadata(
     iconHeadData.length === 0 &&
     appleHeadData.length === 0 &&
     openGraphRoutes.length === 0 &&
+    openGraphVideoRoutes.length === 0 &&
     twitterRoutes.length === 0 &&
     manifestHeadData.length === 0
   ) {
@@ -1249,15 +1268,22 @@ export async function applyFileBasedMetadata(
     const nextOpenGraph: NonNullable<Metadata["openGraph"]> = nextMetadata.openGraph
       ? { ...nextMetadata.openGraph }
       : {};
-    nextOpenGraph.images = buildSocialImages(openGraphHeadData);
+    nextOpenGraph.images = buildSocialMedia(openGraphHeadData);
     nextMetadata.openGraph = nextOpenGraph;
+  }
+
+  if (openGraphVideoRoutes.length > 0) {
+    nextMetadata.openGraph = {
+      ...nextMetadata.openGraph,
+      videos: buildSocialMedia(openGraphVideoHeadData),
+    };
   }
 
   if (twitterRoutes.length > 0) {
     const nextTwitter: NonNullable<Metadata["twitter"]> = nextMetadata.twitter
       ? { ...nextMetadata.twitter }
       : {};
-    nextTwitter.images = buildSocialImages(twitterHeadData);
+    nextTwitter.images = buildSocialMedia(twitterHeadData);
     // Like Next.js's mergeStaticMetadata, which re-resolves
     // `{ ...target.twitter, images }`: a card already picked stays.
     nextMetadata.twitter = withTwitterCard(nextTwitter);
