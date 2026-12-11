@@ -335,21 +335,27 @@ continued, where the judges read it next time.
 - **It pushed:** the checks run on the new head, BigBonk is asked about it
   (above), and once its reviews approve it, the change is ready again and
   Merge ready fix judges it again.
-- **It changed nothing:** once **Post the answer** has posted its reply,
-  **Check merge state again** and **Still nobody assigned, in Change in
-  review, not confidential?** read who has the change again (the sandbox may
-  have waited days on a question) and that its pull requests are the same,
-  at the same heads, as before it ran, **Check review state** and **Whole stack
-  approved at its heads?** make sure its reviews still approve the head of
-  the pull request it continued and the rest of that one's stack (a push
-  meanwhile needs review first; a separate pull request beside it isn't
-  checked, as for Address PR review's own move to Change ready), and **Answered without a change:
-  Change ready** moves the issue back to Change ready, so the judges never read the change without it (an empty reply goes
-  to **Changed nothing and answered nothing?** and stalls for a person),
-  since its reviews still approve the head, and Merge ready fix judges it
-  again with the reply in front of it. A concern sent back once and answered
-  is never sent back again, and Merge ready fix sends a change back at most
-  twice: if the judges still hold it, the change waits for a maintainer.
+- **It changed nothing:** after **Post the answer** has posted its reply,
+  these steps run in turn:
+  1. **Check merge state again** and **Still nobody assigned, in Change in
+     review, not confidential?** read who has the change again (the sandbox
+     may have waited days on a question), and check that its pull requests
+     are the same, at the same heads, as before it ran.
+  2. **Check review state** and **Whole stack approved at its heads?** make
+     sure its reviews still approve the head of the pull request it
+     continued and the rest of that one's stack. A push meanwhile needs
+     review first. A separate pull request beside it isn't checked, as for
+     Address PR review's own move to Change ready.
+  3. **Answered without a change: Change ready** moves the issue back to
+     Change ready, and Merge ready fix judges it again with the reply in
+     front of it.
+
+  An empty reply goes to **Changed nothing and answered nothing?** instead,
+  and stalls for a person, so the judges never read the change without an
+  answer. A concern sent back once and answered is never sent back again,
+  and Merge ready fix sends a change back at most twice: if the judges still
+  hold it, the change waits for a maintainer.
+
 - **It needs a person,** or anything else: **Stalled** marks the pull
   requests stalled, and the issue moves to Change stalled.
 
