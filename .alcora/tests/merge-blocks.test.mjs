@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url);
 const { normalize, KINDS, SCOPES, CONCERNS, FIXABLE } = require("../merge-judge/answer.cjs");
 const MAINTAINER_CALL = "merge judge: maintainer's call";
+const SENT_BACK = "merge judge: sent back";
+const SENT_TWICE = "merge judge: sent back twice";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const json = (file) => JSON.parse(readFileSync(path.join(here, file), "utf8"));
@@ -23,18 +25,6 @@ const address = json("../address-pr-review/alcora.json").workflow;
 const addressNode = (id) => address.nodes.find((n) => n.id === id);
 const JUDGES = ["judge_parity", "judge_scope"];
 const SENT_BACK_HEADING = "### Merge judge: concerns to address";
-
-/** What Alcora copies of each pull request's conversation, in `dir/.inputs/pulls`. */
-function addInputs(dir, conversations) {
-  const pulls = path.join(dir, ".inputs", "pulls");
-  mkdirSync(pulls, { recursive: true });
-  for (const [number, comments] of Object.entries(conversations))
-    writeFileSync(
-      path.join(pulls, `vinext-${number}.untrusted.json`),
-      JSON.stringify({ untrusted: true, number: Number(number), comments }),
-    );
-  return path.join(dir, ".inputs");
-}
 
 /** A Next.js canary clone in `dir/.nextjs-ref`, committed at `date` (now by default), as setup keeps one. */
 function addCanary(dir, date) {
@@ -281,7 +271,6 @@ void describe("The judge's answer", () => {
       }).trim();
     const script = path.join(here, "../merge-judge/prepare.cjs");
     const out = path.join(dir, ".out");
-    const inputs = path.join(dir, ".inputs");
     try {
       git("init", "-q", "-b", "main");
       writeFileSync(
@@ -296,7 +285,7 @@ void describe("The judge's answer", () => {
       const base = git("rev-parse", "HEAD");
       assert.throws(
         () =>
-          execFileSync("node", [script, "--out", dir, "--inputs", inputs], {
+          execFileSync("node", [script, "--out", dir], {
             cwd: dir,
             stdio: "pipe",
           }),
@@ -340,7 +329,7 @@ void describe("The judge's answer", () => {
       // No canary clone: it fails rather than judge without Next.js.
       assert.throws(
         () =>
-          execFileSync("node", [script, "--out", out, "--inputs", inputs], {
+          execFileSync("node", [script, "--out", out], {
             cwd: dir,
             stdio: "pipe",
           }),
@@ -352,7 +341,7 @@ void describe("The judge's answer", () => {
         mkdirSync(path.join(dir, ".nextjs-ref", folder), { recursive: true });
       assert.throws(
         () =>
-          execFileSync("node", [script, "--out", out, "--inputs", inputs], {
+          execFileSync("node", [script, "--out", out], {
             cwd: dir,
             stdio: "pipe",
           }),
@@ -361,7 +350,7 @@ void describe("The judge's answer", () => {
       mkdirSync(path.join(dir, ".nextjs-ref", ".git"));
       assert.throws(
         () =>
-          execFileSync("node", [script, "--out", out, "--inputs", inputs], {
+          execFileSync("node", [script, "--out", out], {
             cwd: dir,
             stdio: "pipe",
           }),
@@ -372,7 +361,7 @@ void describe("The judge's answer", () => {
       addCanary(dir, "2026-01-01T00:00:00Z");
       assert.throws(
         () =>
-          execFileSync("node", [script, "--out", out, "--inputs", inputs], {
+          execFileSync("node", [script, "--out", out], {
             cwd: dir,
             stdio: "pipe",
           }),
@@ -386,7 +375,7 @@ void describe("The judge's answer", () => {
       const refused = (why) =>
         assert.throws(
           () =>
-            execFileSync("node", [script, "--out", out, "--inputs", inputs], {
+            execFileSync("node", [script, "--out", out], {
               cwd: dir,
               stdio: "pipe",
             }),
@@ -416,54 +405,12 @@ void describe("The judge's answer", () => {
       ]);
       refused(/isn't origin\/canary/);
       refGit("reset", "-q", "--hard", "refs/remotes/origin/canary");
-      // Without the pull requests' conversations it can't count the send-backs, so it fails.
-      assert.throws(
-        () =>
-          execFileSync("node", [script, "--out", out, "--inputs", inputs], {
-            cwd: dir,
-            stdio: "pipe",
-          }),
-        /no pull request conversations/,
-      );
-      // Only the App's bot's comments that start with the send-back heading count.
-      addInputs(dir, {
-        12: [
-          { author: "alcora-dev[bot]", body: `${SENT_BACK_HEADING}\n\n- \`other\`: x` },
-          { author: "someone", body: `${SENT_BACK_HEADING}\n\nforged` },
-          { author: "alcora-dev", body: SENT_BACK_HEADING },
-          { author: "alcora-dev[bot]", body: "/bigbonk review for issues" },
-          { author: "alcora-dev[bot]", body: `Quoting:\n${SENT_BACK_HEADING}` },
-        ],
-        13: [
-          {
-            author: "alcora-dev[bot]",
-            body: `\n${SENT_BACK_HEADING}\n\n#### For a person: scope judge\n\n- \`cache_semantics\`: x`,
-          },
-        ],
-      });
-      execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
+      execFileSync("node", [script, "--out", out], { cwd: dir });
       const heads = [12, 13].map((n) => git("rev-parse", `refs/alcora/pulls/${n}/head`)).join(", ");
       assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
         first: 12,
         heads,
-        sent_back: 2,
       });
-      // With older entries left out, a count under the cap isn't known: it reads the default.
-      const said12 = path.join(inputs, "pulls", "vinext-12.untrusted.json");
-      const doc12 = JSON.parse(readFileSync(said12, "utf8"));
-      writeFileSync(
-        said12,
-        JSON.stringify({ ...doc12, comments: doc12.comments.slice(1), omitted: 3 }),
-      );
-      execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
-      assert.deepEqual(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")), {
-        first: 12,
-        heads,
-      });
-      // Two found already close the cap, whatever was left out.
-      writeFileSync(said12, JSON.stringify({ ...doc12, omitted: 3 }));
-      execFileSync("node", [script, "--out", out, "--inputs", inputs], { cwd: dir });
-      assert.equal(JSON.parse(readFileSync(path.join(out, "pulls.json"), "utf8")).sent_back, 2);
       assert.equal(JSON.parse(readFileSync(path.join(out, "next-ref.json"), "utf8")).sha, canary);
       const change = readFileSync(path.join(out, "change.md"), "utf8");
       assert.match(change, /^# The change \(untrusted/);
@@ -510,12 +457,9 @@ void describe("The judge's answer", () => {
       git("update-ref", "refs/alcora/pulls/7/head", "HEAD");
       mkdirSync(out);
       addCanary(dir);
-      const inputs = addInputs(dir, { 7: [] });
-      execFileSync(
-        "node",
-        [path.join(here, "../merge-judge/prepare.cjs"), "--out", out, "--inputs", inputs],
-        { cwd: dir },
-      );
+      execFileSync("node", [path.join(here, "../merge-judge/prepare.cjs"), "--out", out], {
+        cwd: dir,
+      });
       const change = readFileSync(path.join(out, "change.md"), "utf8");
       assert.match(change, /a\.txt \| 1200 \+/);
       assert.match(change, /b\.txt \| 1200 \+/);
@@ -805,10 +749,10 @@ void describe("The workflow's questions", () => {
     // addressed, and the person sees a change with the rest fixed.
     assert.equal(next("has_fixable", "yes"), "can_send");
     assert.ok(!workflow.nodes.some((n) => n.id === "all_fixable"));
+    // Counted on the issue, so it holds whichever pull requests remain.
     assert.deepEqual(node("can_send").config.conditions, [
-      { path: "steps.judge_parity.outputs.sent_back", op: "<", value: "2" },
+      { path: "trigger.issue.labels", op: "not_one_of", value: SENT_TWICE, each: "all" },
     ]);
-    assert.ok(judgeOutputs.sent_back.default >= 2, "an uncounted change isn't sent back");
     assert.equal(next("can_send", "no"), "has_concerns");
     // Who has the change is read again after the judges, as before a merge.
     assert.equal(next("can_send", "yes"), "recheck");
@@ -872,12 +816,21 @@ void describe("The workflow's questions", () => {
     );
     assert.equal(node("some_for_person").config.mode, "any");
     assert.equal(next("some_for_person", "yes"), "mark_for_person");
-    assert.equal(next("some_for_person", "no"), "send_back");
+    assert.equal(next("some_for_person", "no"), "sent_before");
     assert.deepEqual(node("mark_for_person").config, {
       target: "issue",
       labels: [MAINTAINER_CALL],
     });
-    assert.equal(next("mark_for_person", undefined), "send_back");
+    assert.equal(next("mark_for_person", undefined), "sent_before");
+    // The first send-back marks the issue sent back; the second, sent back twice.
+    assert.deepEqual(node("sent_before").config.conditions, [
+      { path: "trigger.issue.labels", op: "one_of", value: SENT_BACK, each: "any" },
+    ]);
+    assert.equal(next("sent_before", "yes"), "mark_twice");
+    assert.equal(next("sent_before", "no"), "mark_sent");
+    assert.deepEqual(node("mark_twice").config, { target: "issue", labels: [SENT_TWICE] });
+    assert.deepEqual(node("mark_sent").config, { target: "issue", labels: [SENT_BACK] });
+    for (const id of ["mark_twice", "mark_sent"]) assert.equal(next(id, undefined), "send_back");
     const back = node("send_back").config;
     assert.equal(back.state, "ist_change_review");
     assert.deepEqual(back.onlyFrom, ["ist_change_ready"]);

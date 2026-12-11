@@ -29,7 +29,7 @@
         "id": "prepare",
         "label": "Diff",
         "message": "Writing each pull request's diff against its merge base, and checking the Next.js canary clone",
-        "run": ["node", "{{skill}}/prepare.cjs", "--out", "{{out}}", "--inputs", "{{inputs}}"],
+        "run": ["node", "{{skill}}/prepare.cjs", "--out", "{{out}}"],
         "log": "prepare.log",
         "exit": {
           "0": "continue"
@@ -101,7 +101,7 @@
         "name": "pulls.json",
         "path": "{{out}}/pulls.json",
         "type": "application/json",
-        "label": "The first pull request, and how many times the change was sent back"
+        "label": "The first pull request, and the heads it judged"
       },
       {
         "name": "judge-output.jsonl",
@@ -288,16 +288,6 @@
         "from": {
           "artifact": "pulls.json",
           "path": "heads"
-        }
-      },
-      {
-        "name": "sent_back",
-        "label": "How many times the change was sent back already, found without the model",
-        "type": "number",
-        "default": 99,
-        "from": {
-          "artifact": "pulls.json",
-          "path": "sent_back"
         }
       },
       {

@@ -57,13 +57,7 @@ only on a change none of its earlier questions sent to a person.
   canary commit it read. `first_pull` is the first pull request's number,
   from the refs Alcora fetched, where Merge ready fix posts the concerns it
   sends back. `heads` is the heads it judged, so the workflow can tell the
-  two judges read the same thing and nobody pushed meanwhile. `sent_back`
-  is how many times the change was sent back
-  already: the comments on its pull requests by `alcora-dev[bot]` that start
-  with `### Merge judge: concerns to address`, from their conversations in
-  `{{inputs}}/pulls`. Without those conversations the step fails. When the
-  count didn't run, or Alcora left out a conversation's oldest entries and
-  it found fewer than two, it reads 99, so nothing is sent back.
+  two judges read the same thing and nobody pushed meanwhile.
 - **What it can't do:** reach the forge (the step grants it nothing), or
   decide whether the change merges: the workflow's questions do, from its
   outputs.

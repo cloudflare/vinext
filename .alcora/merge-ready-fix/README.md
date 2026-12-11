@@ -61,7 +61,10 @@ It needs:
    Assigning the issue or any of its pull requests hands the change to a
    person, so nothing happens. Neither does it when the issue has left
    Change ready, or has the `merge judge: maintainer's call` label, which a
-   send-back puts there (step 12) until a maintainer takes it off.
+   send-back puts there (step 12). Such a change waits for a maintainer:
+   they merge it by hand, as any change this workflow holds, or take the
+   label off, and the change is judged again the next time Address PR
+   review moves it to Change ready (its next approved head).
 4. **Into main?** The change ends up in `main`: a stack's bottom goes into
    it, and separate pull requests each do. The rubric is `main`'s.
 5. **Confidential?** A confidential change is never judged and never merges
@@ -120,8 +123,8 @@ It needs:
       the same canary commit (each sandbox runs setup on its own).
     - _Concerns the change's author could fix?_ When either judge has one,
       even beside concerns only a person decides (those still hold the
-      change once these are addressed), and **Sent back fewer than twice?** (the skill counts the earlier
-      send-back comments without the model) says yes, **Check merge state
+      change once these are addressed), and **Sent back fewer than twice?** (the issue has no `merge judge: sent
+      back twice` label) says yes, **Check merge state
       before sending it back** and **Still nobody assigned, in Change ready,
       not confidential, the same pull requests at the heads judged?** stop
       it if a person took the change, or someone pushed to it or changed its
@@ -131,7 +134,11 @@ It needs:
       When there are any of those, **Mark it for a maintainer's call** labels
       the issue `merge judge: maintainer's call`, so the change waits for a
       maintainer whatever the judges find next time and whichever of its
-      pull requests remain. Then **Back to Change in review** moves the issue there from
+      pull requests remain. **Sent back before?** then labels the issue
+      `merge judge: sent back` the first time (**Mark it sent back**) and
+      `merge judge: sent back twice` the second (**Mark it sent back
+      twice**): counted on the issue, the cap holds whichever pull requests
+      remain. Then **Back to Change in review** moves the issue there from
       Change ready, with a note that starts "Merge judge:" and links the
       comment. A change sent back twice already goes on to the next
       question, where its concerns hold it for a maintainer. Address PR

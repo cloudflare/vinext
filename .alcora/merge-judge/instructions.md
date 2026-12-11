@@ -128,11 +128,13 @@ author fixes it or declines it with evidence.
   or a deleted one isn't proof.
 - For a `perf` change, `tested` means a checked-in test covers what the
   changed code does, so it shows apps get the same, and the gain is
-  measured: the repository's benchmark comment on the pull request
-  (github-actions' "Performance benchmarks") or the pull request's own
-  before and after numbers. Anything measured slower is
-  `startup_or_hot_path_cost`. With no measurement of the gain, add an
-  `other` concern, `fixable: true`, naming the measurement it needs.
+  measured by the repository's own benchmark comment on the pull request:
+  one from `github-actions[bot]` headed "Performance benchmarks", on its
+  current head. Numbers in the pull request's description or its author's
+  comments are its claim, not a measurement. Anything that comment
+  measures slower is `startup_or_hot_path_cost`. When it shows no gain, or
+  there is none, add an `other` concern, `fixable: true`, naming the
+  measurement it needs.
 - `next_reference`: for a `parity_fix`, **you found the behaviour in Next.js
   canary**: a file and line in its source, or a test in `test/e2e` or
   `test/unit` that asserts it. Name it in the report. A link in the pull

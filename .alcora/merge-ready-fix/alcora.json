@@ -310,9 +310,10 @@
           "mode": "all",
           "conditions": [
             {
-              "path": "steps.judge_parity.outputs.sent_back",
-              "op": "<",
-              "value": "2"
+              "path": "trigger.issue.labels",
+              "op": "not_one_of",
+              "value": "merge judge: sent back twice",
+              "each": "all"
             }
           ]
         }
@@ -418,10 +419,47 @@
         }
       },
       {
+        "id": "sent_before",
+        "kind": "logic.if",
+        "name": "Sent back before?",
+        "at": [12, 2.4000000000000004],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "trigger.issue.labels",
+              "op": "one_of",
+              "value": "merge judge: sent back",
+              "each": "any"
+            }
+          ]
+        }
+      },
+      {
+        "id": "mark_twice",
+        "kind": "issues.label",
+        "name": "Mark it sent back twice",
+        "at": [13, 2.4000000000000004],
+        "config": {
+          "target": "issue",
+          "labels": ["merge judge: sent back twice"]
+        }
+      },
+      {
+        "id": "mark_sent",
+        "kind": "issues.label",
+        "name": "Mark it sent back",
+        "at": [13, 3.2],
+        "config": {
+          "target": "issue",
+          "labels": ["merge judge: sent back"]
+        }
+      },
+      {
         "id": "send_back",
         "kind": "issues.state",
         "name": "Back to Change in review",
-        "at": [12, 2.4000000000000004],
+        "at": [15, 2.4000000000000004],
         "config": {
           "target": "issue",
           "state": "ist_change_review",
@@ -709,8 +747,12 @@
       ["free_to_send", "say_concerns", "yes"],
       ["say_concerns", "some_for_person"],
       ["some_for_person", "mark_for_person", "yes"],
-      ["some_for_person", "send_back", "no"],
-      ["mark_for_person", "send_back"],
+      ["some_for_person", "sent_before", "no"],
+      ["mark_for_person", "sent_before"],
+      ["sent_before", "mark_twice", "yes"],
+      ["sent_before", "mark_sent", "no"],
+      ["mark_twice", "send_back"],
+      ["mark_sent", "send_back"],
       ["has_fixable", "has_concerns", "no"],
       ["has_concerns", "is_kind", "no"],
       ["is_kind", "in_scope", "yes"],

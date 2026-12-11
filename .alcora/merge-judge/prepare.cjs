@@ -8,12 +8,9 @@
  * package.json files add, or take from a new source (deps.json), which the workflow checks itself;
  * and which Next.js canary commit the judge reads (next-ref.json); and, for
  * the workflow (pulls.json), the first pull request's number, where the
- * concerns go, the heads it read, so the workflow can tell they haven't
- * moved, and how many times the change was sent back already: the
- * comments on its pull requests that the App's bot posted with the send-back
- * heading, from what Alcora copied of their conversations to
- * `{{inputs}}/pulls`. It runs no code from the repository: git with no
- * external diff and no text conversion.
+ * concerns go, and the heads it read, so the workflow can tell they haven't
+ * moved. It runs no code from the repository: git with no external diff and
+ * no text conversion.
  *
  * The canary clone is `.nextjs-ref` in the checkout, which a project setup
  * command keeps (a shallow sparse clone of vercel/next.js's canary, built into
@@ -21,7 +18,7 @@
  * when its commit is over a week old, the step fails: the judge never runs
  * without the Next.js it is told to check against.
  *
- *   node prepare.cjs --out <dir> --inputs <dir>
+ *   node prepare.cjs --out <dir>
  */
 "use strict";
 const fs = require("node:fs");
@@ -39,8 +36,6 @@ const NEXT_ORIGIN = /^https:\/\/github\.com\/vercel\/next\.js(\.git)?\/?$/;
 /** Canary moves every day; a clone this old means setup stopped refreshing it. */
 const MAX_NEXT_AGE_DAYS = 7;
 /** The comment Merge ready fix sends a change back with: its author, and its first line. */
-const SENT_BACK_BY = "alcora-dev[bot]";
-const SENT_BACK_HEADING = "### Merge judge: concerns to address";
 
 function fail(message) {
   console.error(`prepare: ${message}`);
@@ -50,7 +45,7 @@ function fail(message) {
 const argv = process.argv.slice(2);
 const opts = {};
 for (let i = 0; i < argv.length; i += 2) opts[argv[i].replace(/^--/, "")] = argv[i + 1];
-if (!opts.out || !opts.inputs) fail("--out and --inputs are required");
+if (!opts.out) fail("--out is required");
 
 const git = (args, quiet = false) =>
   execFileSync("git", ["-c", "core.quotePath=false", ...args], {
@@ -234,46 +229,17 @@ for (const pull of pulls) {
 }
 fs.writeFileSync(path.join(opts.out, "change.md"), out.join("\n"));
 
-// How many times the change was sent back: the send-back comments on its pull
-// requests. Only the App's bot posts as it, and nobody else can take its name.
-// Without the conversations it fails, rather than count none. Alcora drops a
-// long conversation's oldest entries first (its `omitted`), where the first
-// send-backs are: then a count under the cap isn't known, and pulls.json
-// leaves it out, so the output reads its default and nothing is sent back.
-const saidDir = path.join(opts.inputs, "pulls");
-let said;
-try {
-  said = fs.readdirSync(saidDir).filter((name) => name.endsWith(".untrusted.json"));
-} catch {
-  said = [];
-}
-if (said.length === 0) fail(`no pull request conversations in ${saidDir}`);
-let sentBack = 0;
-let omitted = 0;
-for (const name of said) {
-  const doc = JSON.parse(fs.readFileSync(path.join(saidDir, name), "utf8"));
-  omitted += Number(doc.omitted) > 0 ? Number(doc.omitted) : 0;
-  for (const comment of Array.isArray(doc.comments) ? doc.comments : [])
-    if (
-      comment?.author === SENT_BACK_BY &&
-      String(comment.body ?? "")
-        .trimStart()
-        .startsWith(SENT_BACK_HEADING)
-    )
-      sentBack++;
-}
 fs.writeFileSync(
   path.join(opts.out, "pulls.json"),
   `${JSON.stringify(
     {
       first: pulls[0].number,
       heads: pulls.map((pull) => pull.head).join(", "),
-      ...(omitted > 0 && sentBack < 2 ? {} : { sent_back: sentBack }),
     },
     null,
     2,
   )}\n`,
 );
 console.log(
-  `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies, sent back ${sentBack} time(s)${omitted ? ` (${omitted} older entries left out)` : ""}, Next.js canary ${nextRef.sha.slice(0, 10)}`,
+  `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies, Next.js canary ${nextRef.sha.slice(0, 10)}`,
 );
