@@ -273,7 +273,10 @@ A fixable concern the workflow sent back once already (a comment from
 and that lists it), which the change's
 author then answered, by fixing it or by declining it in a later comment, is
 **never `fixable` again**: if it still holds after their answer, give it
-`fixable: false`, so a person sees it.
+`fixable: false`, so a person sees it. When the prompt's issue labels
+include `merge judge: sent back` but you can't find that comment on the
+step's pull requests (the one that carried it is gone), you can't tell
+which concerns were answered: give every concern `fixable: false`.
 
 ## 5. Confidence
 

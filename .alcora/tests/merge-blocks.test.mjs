@@ -750,6 +750,14 @@ void describe("The workflow's questions", () => {
     assert.equal(next("has_fixable", "yes"), "can_send");
     assert.ok(!workflow.nodes.some((n) => n.id === "all_fixable"));
     // Counted on the issue, so it holds whichever pull requests remain.
+    // The judges see the labels too: a send-back whose comment is gone makes nothing fixable.
+    for (const id of JUDGES)
+      assert.ok(
+        node(id).config.prompt.endsWith(
+          "The issue's labels: {{ trigger.issue.labels | default:(none) }}",
+        ),
+        id,
+      );
     assert.deepEqual(node("can_send").config.conditions, [
       { path: "trigger.issue.labels", op: "not_one_of", value: SENT_TWICE, each: "all" },
     ]);

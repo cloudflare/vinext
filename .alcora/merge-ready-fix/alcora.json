@@ -211,7 +211,7 @@
           "start": "snapshot",
           "ref": "main",
           "guidance": "AGENTS.md",
-          "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: parity.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>",
+          "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: parity.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>\n\nThe issue's labels: {{ trigger.issue.labels | default:(none) }}",
           "pull": "{{steps.check.outputs.pulls}}"
         }
       },
@@ -229,7 +229,7 @@
           "start": "snapshot",
           "ref": "main",
           "guidance": "AGENTS.md",
-          "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: scope.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>",
+          "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: scope.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>\n\nThe issue's labels: {{ trigger.issue.labels | default:(none) }}",
           "pull": "{{steps.check.outputs.pulls}}"
         }
       },

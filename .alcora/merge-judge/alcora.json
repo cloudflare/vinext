@@ -16,7 +16,7 @@
       "model": "claude-opus-5-5",
       "effort": "high",
       "start": "snapshot",
-      "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: parity.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>"
+      "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: parity.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>\n\nThe issue's labels: {{ trigger.issue.labels | default:(none) }}"
     },
     "promptHelp": "The task, the judge's lens (parity or scope: which part it goes deepest on), and the issue, fenced as untrusted. Give the step the change's pull requests in Pull requests, such as Check merge state's pulls: the judge reads their diffs and words from there. It needs the project's setup command that keeps a Next.js canary clone in .nextjs-ref, and fails without one.",
     "phases": [
