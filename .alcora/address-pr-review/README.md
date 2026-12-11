@@ -335,8 +335,10 @@ continued, where the judges read it next time.
 - **It changed nothing:** once **Post the answer** has posted its reply,
   **Check merge state again** and **Still nobody assigned, in Change in
   review, not confidential?** read who has the change again (the sandbox may
-  have waited days on a question), and **Answered without a change: Change
-  ready** moves the issue back to Change ready, so the judges never read the change without it (an empty reply goes
+  have waited days on a question), **Check review state** and **Whole stack
+  approved at its heads?** make sure its reviews still approve every head (a
+  push meanwhile needs review first), and **Answered without a change:
+  Change ready** moves the issue back to Change ready, so the judges never read the change without it (an empty reply goes
   to **Changed nothing and answered nothing?** and stalls for a person),
   since its reviews still approve the head, and Merge ready fix judges it
   again with the reply in front of it. A concern sent back once and answered

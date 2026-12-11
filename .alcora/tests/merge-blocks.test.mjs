@@ -748,6 +748,12 @@ void describe("The workflow's questions", () => {
           each: "all",
           field: "head_sha",
         },
+        // Exactly the pull requests Check merge state read: none left out or added since.
+        {
+          path: "steps.check.outputs.pulls",
+          op: "==",
+          value: "{{ steps.recheck.outputs.pulls | json }}",
+        },
       ],
     });
     assert.equal(next("free_to_send", "yes"), "say_concerns");
@@ -891,9 +897,21 @@ void describe("Address PR review takes back what the merge judge sent", () => {
         ),
       ).filter((c) => c.op !== "not_empty"),
     );
+    // And its reviews still approve its heads, the whole stack's: a push meanwhile needs review.
+    assert.deepEqual(edgesFrom("judge_still"), [["judge_still", "judge_approvals", "yes"]]);
+    assert.equal(addressNode("judge_approvals").kind, "pulls.check_approvals");
+    assert.deepEqual(addressNode("judge_approvals").config, {
+      pull: "{{ steps.judge_address.outputs.pull_request | number }}",
+      approvedBy: addressNode("approvals").config.approvedBy,
+    });
+    assert.deepEqual(edgesFrom("judge_approvals"), [["judge_approvals", "judge_stack", "yes"]]);
+    assert.deepEqual(addressNode("judge_stack").config, {
+      mode: "all",
+      conditions: [{ path: "steps.judge_approvals.outputs.stack_ready", op: "==", value: "true" }],
+    });
     assert.deepEqual(
       address.edges.filter((e) => e[1] === "judge_ready"),
-      [["judge_still", "judge_ready", "yes"]],
+      [["judge_stack", "judge_ready", "yes"]],
     );
     // Changing nothing and answering nothing needs a person.
     assert.deepEqual(addressNode("judge_silent").config.conditions, [

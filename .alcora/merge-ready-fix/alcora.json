@@ -323,7 +323,7 @@
       {
         "id": "free_to_send",
         "kind": "logic.if",
-        "name": "Still nobody assigned, in Change ready, not confidential, at the heads judged?",
+        "name": "Still nobody assigned, in Change ready, not confidential, the same pull requests at the heads judged?",
         "at": [7.5, 2.4000000000000004],
         "config": {
           "mode": "all",
@@ -359,6 +359,11 @@
               "value": "{{ steps.judge_parity.outputs.heads }}",
               "each": "all",
               "field": "head_sha"
+            },
+            {
+              "path": "steps.check.outputs.pulls",
+              "op": "==",
+              "value": "{{ steps.recheck.outputs.pulls | json }}"
             }
           ]
         }

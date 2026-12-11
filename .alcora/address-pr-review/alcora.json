@@ -1478,10 +1478,36 @@
         }
       },
       {
+        "id": "judge_approvals",
+        "kind": "pulls.check_approvals",
+        "name": "Check review state",
+        "at": [8, 19.2],
+        "config": {
+          "pull": "{{ steps.judge_address.outputs.pull_request | number }}",
+          "approvedBy": []
+        }
+      },
+      {
+        "id": "judge_stack",
+        "kind": "logic.if",
+        "name": "Whole stack approved at its heads?",
+        "at": [9, 19.2],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge_approvals.outputs.stack_ready",
+              "op": "==",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      {
         "id": "judge_ready",
         "kind": "issues.state",
         "name": "Answered without a change: Change ready, once the answer is posted",
-        "at": [8, 19.2],
+        "at": [10, 19.2],
         "config": {
           "target": "issue",
           "state": "ist_change_ready",
@@ -1631,7 +1657,9 @@
       ["judge_address", "judge_reply", "no_change"],
       ["judge_reply", "judge_again"],
       ["judge_again", "judge_still", "yes"],
-      ["judge_still", "judge_ready", "yes"],
+      ["judge_still", "judge_approvals", "yes"],
+      ["judge_approvals", "judge_stack", "yes"],
+      ["judge_stack", "judge_ready", "yes"],
       ["judge_address", "judge_silent", "no_change"],
       ["judge_silent", "judge_stall", "yes"],
       ["judge_address", "judge_stall", "needs_human"],

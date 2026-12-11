@@ -120,8 +120,9 @@ It needs:
       and **Sent back fewer than twice?** (the skill counts the earlier
       send-back comments without the model) says yes, **Check merge state
       before sending it back** and **Still nobody assigned, in Change ready,
-      not confidential, at the heads judged?** stop it if a person took the
-      change, or someone pushed to it, while the judges ran. Then **List them on the pull request** posts one comment
+      not confidential, the same pull requests at the heads judged?** stop
+      it if a person took the change, or someone pushed to it or changed its
+      pull requests, while the judges ran. Then **List them on the pull request** posts one comment
       (on the change's first pull request) with both judges' fixable
       concerns, and **Back to Change in review** moves the issue there from
       Change ready, with a note that starts "Merge judge:" and links the
