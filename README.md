@@ -129,6 +129,9 @@ Your existing `pages/`, `app/`, `next.config.js`, and `public/` directories work
 | `vinext check`                     | Scan your Next.js app for compatibility issues before migrating                                    |
 | `vinext lint`                      | Delegate to eslint or oxlint                                                                       |
 
+Use `vinext start [directory]` to serve a project from its parent directory. Relative
+`--outDir` paths are resolved from the selected project, not the caller's directory.
+
 `vinext dev` and `vinext build` remain as thin aliases for the project-local Vite commands.
 They require a Vite config; if one is missing, run `vinext init`. Vite owns their options,
 output, and exit behavior. For older configured projects, the aliases still preload dotenv
