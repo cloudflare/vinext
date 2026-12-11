@@ -6,6 +6,13 @@
  * of the answer's values reads as the answer that sends the fix to a person:
  * kind `other`, scope `beyond`, not tested, no Next.js reference, confidence
  * `low`, and a concern for each part it got wrong, a missing concerns list too.
+ * A concern is fixable only when the judge said `fixable: true` and its id is
+ * one the change's author can settle (FIXABLE): the ones it added for a wrong
+ * answer, any it didn't mark, and the kinds only the maintainer decides need a
+ * person. Follow-ups aren't in the answer: the agent suggests them with
+ * Alcora's follow-up tool. The report
+ * names the Next.js canary commit the judge read, from prepare.cjs's
+ * next-ref.json beside it.
  *
  *   node answer.cjs --transcript <judge.jsonl> --out <dir>
  *
@@ -38,9 +45,20 @@ const CONCERNS = [
   "patches_dependencies",
   "generated_fixtures",
   "parity_gap_left",
+  "out_of_scope_change",
   "cache_semantics",
   "other",
 ];
+/** The concerns the change's author can settle; the rest need the maintainer's decision. */
+const FIXABLE = new Set([
+  "diverges_from_next",
+  "extra_machinery",
+  "test_hooks_or_internal_apis",
+  "generated_fixtures",
+  "parity_gap_left",
+  "out_of_scope_change",
+  "other",
+]);
 const MAX_CONCERNS = 20;
 
 function fail(message) {
@@ -53,17 +71,21 @@ const oneLine = (text, n) =>
   String(text ?? "")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, n)
-    .replace(/@(?=[A-Za-z0-9])/g, "@\u2060");
+    .replace(/@(?=[A-Za-z0-9])/g, "@\u2060")
+    .slice(0, n);
 
 /** An id as words: `parity_gap_left` is "parity gap left". */
 const words = (id) => id.replaceAll("_", " ");
 
-/** The answer as the step's outputs: every value one the questions know, or the one that sends the fix to a person. */
-function normalize(answer) {
+/**
+ * The answer as the step's outputs: every value one the questions know, or the
+ * one that sends the fix to a person. `nextRef` is the canary commit the judge
+ * read (`{ sha, date }`), when prepare.cjs found one.
+ */
+function normalize(answer, nextRef = null) {
   const concerns = [];
-  const add = (id, evidence) =>
-    concerns.push({ id, evidence: oneLine(evidence, 600) || "No evidence given." });
+  const add = (id, evidence, fixable = false) =>
+    concerns.push({ id, fixable, evidence: oneLine(evidence, 600) || "No evidence given." });
   // Not answering is a concern: no list, or an entry that isn't one.
   const given = Array.isArray(answer.concerns) ? answer.concerns : [];
   if (!Array.isArray(answer.concerns))
@@ -81,6 +103,7 @@ function normalize(answer) {
     add(
       known ? item.id : "other",
       known || !item.id ? item.evidence : `${item.id}: ${item.evidence ?? ""}`,
+      known && FIXABLE.has(item.id) && item.fixable === true,
     );
   }
   if (given.length > MAX_CONCERNS)
@@ -99,6 +122,8 @@ function normalize(answer) {
       `The judge gave no scope the workflow knows (${oneLine(answer.scope, 80) || "none"}).`,
     );
   const report = String(answer.report ?? "").trim();
+  const fixable = concerns.filter((c) => c.fixable);
+  const sha = /^[0-9a-f]{40}$/.test(String(nextRef?.sha ?? "")) ? nextRef.sha : "";
   return {
     kind,
     scope,
@@ -106,17 +131,25 @@ function normalize(answer) {
     next_reference: answer.next_reference === true,
     concerns,
     concern_count: concerns.length,
+    fixable_count: fixable.length,
+    // Markdown for the comment that sends them back: each one's id and evidence.
+    fixable: fixable.map((c) => `- \`${c.id}\`: ${c.evidence}`).join("\n"),
+    unfixable: concerns
+      .filter((c) => !c.fixable)
+      .map((c) => `- \`${c.id}\`: ${c.evidence}`)
+      .join("\n"),
+    next_ref: sha,
     confidence,
     report: [
       report.replace(/@(?=[A-Za-z0-9])/g, "@\u2060") || "_The judge wrote no report._",
       "",
       // Plain words, no italics or ids: an underscore in one can start emphasis in a renderer.
-      `Kind: ${words(kind)}. Scope: ${scope}. ${answer.tested === true ? "Tested" : "Not tested"}. ${answer.next_reference === true ? "Next.js reference shown" : "No Next.js reference"}. ${concerns.length} concern(s)${concerns.length ? `: ${[...new Set(concerns.map((c) => words(c.id)))].join(", ")}` : ""}. Confidence: ${confidence}. Judged by an AI agent from untrusted pull requests, so it may be wrong.`,
+      `Kind: ${words(kind)}. Scope: ${scope}. ${answer.tested === true ? "Tested" : "Not tested"}. ${answer.next_reference === true ? "Next.js reference found" : "No Next.js reference"}. ${concerns.length} concern(s)${concerns.length ? `: ${[...new Set(concerns.map((c) => words(c.id)))].join(", ")}` : ""}${fixable.length ? `, ${fixable.length} the fix can address` : ""}. Confidence: ${confidence}. ${sha ? `Checked against Next.js canary ${sha.slice(0, 10)}. ` : ""}Judged by an AI agent from untrusted pull requests, so it may be wrong.`,
     ].join("\n"),
   };
 }
 
-module.exports = { normalize, KINDS, SCOPES, CONCERNS };
+module.exports = { normalize, KINDS, SCOPES, CONCERNS, FIXABLE };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
@@ -148,9 +181,13 @@ if (require.main === module) {
   if (!answer || typeof answer !== "object" || Array.isArray(answer))
     fail("the judge's last ```json block isn't an answer");
 
-  const out = normalize(answer);
+  let nextRef = null;
+  try {
+    nextRef = JSON.parse(fs.readFileSync(path.join(opts.out, "next-ref.json"), "utf8"));
+  } catch {}
+  const out = normalize(answer, nextRef);
   fs.writeFileSync(path.join(opts.out, "answer.json"), `${JSON.stringify(out, null, 2)}\n`);
   console.log(
-    `${out.kind}, ${out.scope}, ${out.concern_count} concern(s), confidence ${out.confidence}`,
+    `${out.kind}, ${out.scope}, ${out.concern_count} concern(s), ${out.fixable_count} fixable, confidence ${out.confidence}`,
   );
 }

@@ -3,16 +3,21 @@
 Takes a change that **Address PR review** made ready, so its issue reached
 **Change ready**, and merges it when it is the kind of change that needs no
 person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved
-by a test, with nothing a maintainer would want to see first. Anything else is
-left in Change ready for a maintainer. Where in the code a change is doesn't
-decide it. Its kind and scope do, along with a few facts no judge can make
-safe.
+by a test, with nothing a maintainer would want to see first. Concerns the
+change's own author could fix go back to **Address PR review** to fix.
+Anything else is left in Change ready for a maintainer. Where in the code a
+change is doesn't decide it. Its kind and scope do, along with a few facts no
+judge can make safe.
 
 Every decision is a question (an If) on the canvas. Each asks about a fact
 from an official step, from **Count changes by path**, or from an answer of
-**Merge judge** (`vinext/merge-judge`). It posts nothing anywhere. A change
-it doesn't merge stops at the question that held it, and its run shows that
-question and the judge's report. To see what it would merge without merging
+**Merge judge** (`vinext/merge-judge`), which runs twice side by side, with
+two lenses: one goes deepest on parity with Next.js canary, the other on
+scope and concerns. A question that asks the judges holds unless both answer
+the way that needs no person, so where they disagree, the change is held. It
+posts one thing: the comment that sends fixable concerns back (step 12). A
+change it doesn't merge stops at the question that held it, and its run
+shows that question and both judges' reports. To see what it would merge without merging
 anything, run it in **Simulate**.
 
 It works with one pull request, a stack, or several side by side: each
@@ -27,7 +32,13 @@ It needs:
   over lists (`each`, `field`), and a Sandbox step's **Pull requests**
   (`pull`);
 - the registry's **Count changes by path** (`alcora/count-changes-by-path`).
-  Installing the workflow installs it.
+  Installing the workflow installs it;
+- a project setup command (Settings → Repositories) that keeps a shallow
+  sparse clone of Next.js canary in `.nextjs-ref`, and **Sandbox snapshot**
+  on, so the judges start from a snapshot that holds it. Without the clone
+  the judges fail rather than judge (see the Merge judge's README);
+- **Address PR review** 2.2 or later, whose **Merge judge sent it back**
+  trigger takes the move that sends concerns back.
 
 ## When a change is ready
 
@@ -46,9 +57,14 @@ It needs:
    assignees), the branches the change ends up in (`into`) and the issue as
    it is now are what the rest asks about and merges.
 
-3. **Nobody assigned, in Change ready?** Assigning the issue or any of its
-   pull requests hands the change to a person, so nothing happens. Neither
-   does it when the issue has left Change ready.
+3. **Nobody assigned, in Change ready, no maintainer's call waiting?**
+   Assigning the issue or any of its pull requests hands the change to a
+   person, so nothing happens. Neither does it when the issue has left
+   Change ready, or has the `merge judge: maintainer's call` label, which a
+   send-back puts there (step 12). Such a change waits for a maintainer:
+   they merge it by hand, as any change this workflow holds, or take the
+   label off, and the change is judged again the next time Address PR
+   review moves it to Change ready (its next approved head).
 4. **Into main?** The change ends up in `main`: a stack's bottom goes into
    it, and separate pull requests each do. The rubric is `main`'s.
 5. **Confidential?** A confidential change is never judged and never merges
@@ -72,46 +88,88 @@ It needs:
 
 9. **Touches CI, release or the merge workflow?** Held for any `guarded`
    file.
-10. **Over 300 source lines, or not counted whole?** Tests, fixtures and
+10. **Over 350 source lines, or not counted whole?** Tests, fixtures and
     docs have no limit. Held when the forge didn't list every file.
 
     No sandbox starts and no model runs before this point.
 
-11. **Judge the change** (Merge judge, a sandbox with no forge access) is
-    given the pull requests in its **Pull requests**. It reads each one's
-    diff against its own merge base, what was said on it (its Behaviour
-    table too, as a map of what to check, never as evidence) and the issue.
-    It answers:
+11. **Judge the change: parity** and **Judge the change: scope** (Merge
+    judge, two sandboxes side by side with no forge access, started from the
+    snapshot) are each given the pull requests in their **Pull requests**.
+    Each reads every one's diff against its own merge base, what was said on
+    it (its Behaviour table too, as a map of what to check against canary,
+    never as evidence), the issue and Next.js canary. Each answers:
     - what kind of change it is;
-    - whether it stays in scope (the same bug at its other sites, dev and
-      production or Node and Workers, is in scope);
-    - whether a test and a Next.js reference prove it;
+    - whether it stays in scope (the issue's cases and the same bug at its
+      other sites, dev and production or Node and Workers, are in scope;
+      anything else is a follow-up, which the scope judge suggests in
+      Alcora's inbox and which never holds the change);
+    - whether a test proves it, and whether canary shows the behaviour it
+      matches;
     - its concerns, drawn from what the maintainer has pushed back on
-      before. A contract change that brings vinext to Next.js's contract
-      isn't one.
+      before, each marked fixable when the change's author could fix it
+      without anyone deciding. A contract change that brings vinext to
+      Next.js's contract isn't one.
 
-    Its `report` is on the run.
+    Both `report`s are on the run. The questions after them wait for both.
 
-12. **Its answers**, each a question, in turn. The first that isn't the
-    answer needing no person leaves the change to a maintainer:
+12. **Their answers**, each a question, in turn:
     - _Adds a dependency?_ No: no package new to a `package.json`, and none
       moved to a new source (off its workspace, to an `npm:` alias, or to git
       or a URL). The skill finds this from each `package.json` without the
       model.
-    - _Raised a concern?_ No.
-    - _A parity fix, a bug fix, or tests and docs?_ Yes.
-    - _Kept to its issue?_ Yes.
-    - _Proved by a test?_ Yes (tests and docs need none).
-    - _Shows the Next.js behaviour it matches?_ Yes (only a parity fix needs
-      one).
-    - _Judge sure?_ Yes: its confidence is high.
-13. **Check merge state again**, once the judge is done, and **Still nobody
+    - _Both judges read the same heads and Next.js canary?_ Yes: their
+      answers only count together when they judged the same thing against
+      the same canary commit (each sandbox runs setup on its own).
+    - _Concerns the change's author could fix?_ When either judge has one,
+      even beside concerns only a person decides (those still hold the
+      change once these are addressed), and **Sent back fewer than twice?** (the issue has no `merge judge: sent
+      back twice` label) says yes, **Check merge state
+      before sending it back** and **Still nobody assigned, in Change ready,
+      not confidential, the same pull requests at the heads judged?** stop
+      it if a person took the change, or someone pushed to it or changed its
+      pull requests, while the judges ran. Then **List them on the pull request** posts one comment
+      (on the change's first pull request) with both judges' fixable
+      concerns, and each judge's others under a "For a person" heading.
+      When there are any of those, **Mark it for a maintainer's call** labels
+      the issue `merge judge: maintainer's call`, so the change waits for a
+      maintainer whatever the judges find next time and whichever of its
+      pull requests remain. **Sent back before?** then labels the issue
+      `merge judge: sent back` the first time (**Mark it sent back**) and
+      `merge judge: sent back twice` the second (**Mark it sent back
+      twice**): counted on the issue, the cap holds whichever pull requests
+      remain. Then **Back to Change in review** moves the issue there from
+      Change ready, with a note that starts "Merge judge:" and links the
+      comment. A change sent back twice already goes on to the next
+      question, where its concerns hold it for a maintainer. Address PR
+      review's **Merge judge sent it back** takes that move: the change's
+      author fixes each concern or declines it in a reply, and once its
+      reviews approve its head again, the issue comes back to Change ready
+      and both judges judge it again. A concern sent back once and answered
+      is never sent back again: if it still holds, it holds the change for a
+      maintainer.
+    - _Either judge raised a concern?_ No.
+    - _Both judges: a parity fix, a bug fix, tests and docs, or a measured
+      speed-up?_ Yes (a speed-up needs its gain measured and nothing
+      slower; anything slower is a concern for a maintainer). They
+      may name different ones of those (one judge's parity fix is often the
+      other's bug fix); a parity fix still needs its Next.js reference.
+    - _Both judges: kept to its issue?_ Yes.
+    - _Proved by a test?_ Yes, for each judge (tests and docs need none).
+    - _Found the Next.js behaviour it matches?_ Yes, for each judge (only a
+      parity fix needs it).
+    - _Both judges sure?_ Yes: both confidences are high.
+
+    The first that isn't the answer needing no person leaves the change to
+    a maintainer.
+
+13. **Check merge state again**, once the judges are done, and **Still nobody
     assigned, in Change ready, not confidential?** asks steps 3 and 5 of
     what it reads now. A person who took the change over, moved its issue
-    or made it confidential while the judge ran stops the merge here. It ends the run too when the change
+    or made it confidential while the judges ran stops the merge here. It ends the run too when the change
     can't merge now.
 14. **Merge changes** squash-merges exactly the pull requests the first
-    Check merge state read, the ones the judge read, at those heads, bases
+    Check merge state read, the ones the judges read, at those heads, bases
     and titles. When the change is held up now, or an open pull request
     isn't one of them, nothing merges. A stack merges as one where GitHub
     stacks it, otherwise each in turn from the bottom.
@@ -121,12 +179,14 @@ It needs:
       merged, the issue moves to Change stalled with the problem as its
       note.
 
-In every case but a merge, the issue stays in Change ready, where the Inbox
-lists it for the maintainers.
+In every case but a merge or a send-back, the issue stays in Change ready,
+where the Inbox lists it for the maintainers.
 
 ## Knobs
 
-- **Guidance:** the project's rules the judge reads, `AGENTS.md` by default.
+- **Guidance:** the project's rules both judges read, `AGENTS.md` by
+  default. Its "Parity Target, Scope and Accepted Deviations" section is the
+  policy they apply.
 
 To change what a question asks (the source-line limit, a role, a kind that
 may merge), change the question on the canvas. To change what counts as

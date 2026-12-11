@@ -302,6 +302,63 @@ Installs `alcora/implement-change`, `alcora/repository-user` and
 `alcora/classify`. Set **Guidance** to the project's rules for implementing,
 as for Implement triaged issues, such as `.agents/skills/fix/references/rules.md`.
 
+## When the merge judge sends it back
+
+**Merge ready fix** judges a ready change before it merges. When its judges
+find concerns the change's author could fix themselves (a parity gap at
+another site, a test built from strings, an assertion changed with no reason
+in the fix), it lists them in one comment on the change's first pull request
+and moves the issue from Change ready back to Change in review, with a note
+that starts "Merge judge:" and links that comment.
+
+**Merge judge sent it back**, an Issue state changed trigger, takes only that
+move: from Change ready to Change in review, made by a workflow (a run's own
+moves never start its own workflow, so this workflow's own moves don't), and
+**Sent back by the merge judge, with its pull requests?** checks the note's
+start. **Read who has the change** (Check merge state) and **Nobody assigned,
+still in Change in review, not confidential?** stop it when a person took the
+change over, moved its issue on, or made it confidential.
+
+**Address the merge judge's concerns** continues the change's sandbox, on the
+change's current pull requests: those **Read who has the change** just read,
+not the ones the move named, starting with the first. Its prompt names the comment by the
+note's link, and tells the agent to read only that comment (the step can
+read the repository's pull requests for it), and only if
+`alcora-dev[bot]` wrote it: no one else's comment becomes its task. It
+addresses only the concerns listed for the change's author, leaving those
+under "For a person". It checks each against the code, and against Next.js
+canary (`.nextjs-ref`) where the behaviour has a Next.js counterpart, then
+fixes it or declines it with evidence (canary's, or the repository's for
+vinext's own behaviour) or an accepted deviation from AGENTS.md. **Post the answer** puts its reply on the pull request it
+continued, where the judges read it next time.
+
+- **It pushed:** the checks run on the new head, BigBonk is asked about it
+  (above), and once its reviews approve it, the change is ready again and
+  Merge ready fix judges it again.
+- **It changed nothing:** after **Post the answer** has posted its reply,
+  these steps run in turn:
+  1. **Check merge state again** and **Still nobody assigned, in Change in
+     review, not confidential?** read who has the change again (the sandbox
+     may have waited days on a question), and check that its pull requests
+     are the same, at the same heads, as before it ran.
+  2. **Check review state** and **Whole stack approved at its heads?** make
+     sure its reviews still approve the head of the pull request it
+     continued and the rest of that one's stack. A push meanwhile needs
+     review first. A separate pull request beside it isn't checked, as for
+     Address PR review's own move to Change ready.
+  3. **Answered without a change: Change ready** moves the issue back to
+     Change ready, and Merge ready fix judges it again with the reply in
+     front of it.
+
+  An empty reply goes to **Changed nothing and answered nothing?** instead,
+  and stalls for a person, so the judges never read the change without an
+  answer. A concern sent back once and answered is never sent back again,
+  and Merge ready fix sends a change back at most twice: if the judges still
+  hold it, the change waits for a maintainer.
+
+- **It needs a person,** or anything else: **Stalled** marks the pull
+  requests stalled, and the issue moves to Change stalled.
+
 ## What it expects of the reviewers
 
 - Who may review is **Reviewer?**: change it to take other bots, or only some

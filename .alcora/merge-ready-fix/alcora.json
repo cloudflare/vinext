@@ -3,8 +3,8 @@
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.17.1",
-  "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 300, with tests and docs uncounted), and an AI judge that reads each pull request against its merge base (new dependencies, kind, scope, proof, concerns). It posts nothing: a change it doesn't merge stays in Change ready, and its run shows the question that held it and the judge's report. Run it in Simulate to see what it would merge.",
+  "version": "0.18.0",
+  "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 350, with tests and docs uncounted), and two AI judges side by side, one going deepest on parity with Next.js canary and one on scope and concerns, that each read every pull request against its merge base (new dependencies, kind, scope, proof, concerns); the change merges only when both agree it needs no person. Concerns the change's author could fix go back to Address PR review: one comment lists them, and the issue moves back to Change in review with a note naming it. Anything else that holds the change leaves it in Change ready, and its run shows the question that held it and both judges' reports. Run it in Simulate to see what it would merge.",
   "readme": "README.md",
   "license": "MIT",
   "workflow": {
@@ -15,7 +15,7 @@
         "id": "ready",
         "kind": "trigger.issue_state",
         "name": "Change ready",
-        "at": [0, 0.0],
+        "at": [0, 0],
         "config": {
           "to": ["ist_change_ready"],
           "from": [],
@@ -30,7 +30,7 @@
         "id": "check",
         "kind": "pulls.mergeable",
         "name": "Check merge state",
-        "at": [1, 0.0],
+        "at": [1, 0],
         "config": {
           "issue": "{{trigger.issue.id}}"
         }
@@ -38,8 +38,8 @@
       {
         "id": "unassigned",
         "kind": "logic.if",
-        "name": "Nobody assigned, in Change ready?",
-        "at": [2, 0.0],
+        "name": "Nobody assigned, in Change ready, no maintainer's call waiting?",
+        "at": [2, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -61,6 +61,12 @@
               "value": "",
               "each": "all",
               "field": "assignees"
+            },
+            {
+              "path": "trigger.issue.labels",
+              "op": "not_one_of",
+              "value": "merge judge: maintainer's call",
+              "each": "all"
             }
           ]
         }
@@ -69,7 +75,7 @@
         "id": "into_main",
         "kind": "logic.if",
         "name": "Into main?",
-        "at": [3, 0.0],
+        "at": [3, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -86,7 +92,7 @@
         "id": "confidential",
         "kind": "logic.if",
         "name": "Confidential?",
-        "at": [4, 0.0],
+        "at": [4, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -103,7 +109,7 @@
         "id": "is_author",
         "kind": "logic.if",
         "name": "Any author outside the trusted roles?",
-        "at": [5, 0.0],
+        "at": [5, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -128,7 +134,7 @@
         "id": "is_breaking",
         "kind": "logic.if",
         "name": "Marked as a breaking change?",
-        "at": [6, 0.0],
+        "at": [6, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -172,7 +178,7 @@
       {
         "id": "is_big",
         "kind": "logic.if",
-        "name": "Over 300 source lines, or not counted whole?",
+        "name": "Over 350 source lines, or not counted whole?",
         "at": [2, 1.6],
         "config": {
           "mode": "any",
@@ -180,7 +186,7 @@
             {
               "path": "steps.count.outputs.unmatched",
               "op": ">",
-              "value": "300",
+              "value": "350",
               "field": "lines"
             },
             {
@@ -192,9 +198,9 @@
         }
       },
       {
-        "id": "judge",
+        "id": "judge_parity",
         "kind": "sandbox.skill",
-        "name": "Judge the change",
+        "name": "Judge the change: parity",
         "at": [3, 1.6],
         "config": {
           "skill": "vinext/merge-judge",
@@ -202,10 +208,28 @@
           "harness": "claude-code",
           "model": "claude-opus-5-5",
           "effort": "high",
-          "start": "checkout",
+          "start": "snapshot",
           "ref": "main",
           "guidance": "AGENTS.md",
-          "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>",
+          "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: parity.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>\n\nThe issue's labels: {{ trigger.issue.labels | default:(none) }}",
+          "pull": "{{steps.check.outputs.pulls}}"
+        }
+      },
+      {
+        "id": "judge_scope",
+        "kind": "sandbox.skill",
+        "name": "Judge the change: scope",
+        "at": [3, 2.4000000000000004],
+        "config": {
+          "skill": "vinext/merge-judge",
+          "instance": "standard-1",
+          "harness": "claude-code",
+          "model": "claude-opus-5-5",
+          "effort": "high",
+          "start": "snapshot",
+          "ref": "main",
+          "guidance": "AGENTS.md",
+          "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: scope.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>\n\nThe issue's labels: {{ trigger.issue.labels | default:(none) }}",
           "pull": "{{steps.check.outputs.pulls}}"
         }
       },
@@ -218,7 +242,7 @@
           "mode": "all",
           "conditions": [
             {
-              "path": "steps.judge.outputs.dependencies_added",
+              "path": "steps.judge_parity.outputs.dependencies_added",
               "op": "not_empty",
               "value": ""
             }
@@ -226,15 +250,238 @@
         }
       },
       {
-        "id": "has_concerns",
+        "id": "same_basis",
         "kind": "logic.if",
-        "name": "Raised a concern?",
-        "at": [5, 1.6],
+        "name": "Both judges read the same heads and Next.js canary?",
+        "at": [4, 2.4000000000000004],
         "config": {
           "mode": "all",
           "conditions": [
             {
-              "path": "steps.judge.outputs.concern_count",
+              "path": "steps.judge_scope.outputs.heads",
+              "op": "==",
+              "value": "{{steps.judge_parity.outputs.heads}}"
+            },
+            {
+              "path": "steps.judge_parity.outputs.heads",
+              "op": "not_empty",
+              "value": ""
+            },
+            {
+              "path": "steps.judge_scope.outputs.next_ref",
+              "op": "==",
+              "value": "{{steps.judge_parity.outputs.next_ref}}"
+            },
+            {
+              "path": "steps.judge_parity.outputs.next_ref",
+              "op": "not_empty",
+              "value": ""
+            }
+          ]
+        }
+      },
+      {
+        "id": "has_fixable",
+        "kind": "logic.if",
+        "name": "Concerns the change's author could fix?",
+        "at": [5, 2.4000000000000004],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge_parity.outputs.fixable_count",
+              "op": ">",
+              "value": "0"
+            },
+            {
+              "path": "steps.judge_scope.outputs.fixable_count",
+              "op": ">",
+              "value": "0"
+            }
+          ]
+        }
+      },
+      {
+        "id": "can_send",
+        "kind": "logic.if",
+        "name": "Sent back fewer than twice?",
+        "at": [6, 2.4000000000000004],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "trigger.issue.labels",
+              "op": "not_one_of",
+              "value": "merge judge: sent back twice",
+              "each": "all"
+            }
+          ]
+        }
+      },
+      {
+        "id": "recheck",
+        "kind": "pulls.mergeable",
+        "name": "Check merge state before sending it back",
+        "at": [7, 2.4000000000000004],
+        "config": {
+          "issue": "{{trigger.issue.id}}"
+        }
+      },
+      {
+        "id": "free_to_send",
+        "kind": "logic.if",
+        "name": "Still nobody assigned, in Change ready, not confidential, the same pull requests at the heads judged?",
+        "at": [8, 2.4000000000000004],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.recheck.outputs.issue",
+              "op": "empty",
+              "value": "",
+              "field": "assignees"
+            },
+            {
+              "path": "steps.recheck.outputs.issue",
+              "op": "==",
+              "value": "ist_change_ready",
+              "field": "state"
+            },
+            {
+              "path": "steps.recheck.outputs.issue",
+              "op": "is_false",
+              "value": "",
+              "field": "confidential"
+            },
+            {
+              "path": "steps.recheck.outputs.pulls",
+              "op": "empty",
+              "value": "",
+              "each": "all",
+              "field": "assignees"
+            },
+            {
+              "path": "steps.recheck.outputs.pulls",
+              "op": "one_of",
+              "value": "{{ steps.judge_parity.outputs.heads }}",
+              "each": "all",
+              "field": "head_sha"
+            },
+            {
+              "path": "steps.check.outputs.pulls",
+              "op": "==",
+              "value": "{{ steps.recheck.outputs.pulls | json }}"
+            }
+          ]
+        }
+      },
+      {
+        "id": "say_concerns",
+        "kind": "pulls.comment",
+        "name": "List them on the pull request",
+        "at": [9, 2.4000000000000004],
+        "config": {
+          "target": "ref",
+          "pull": "{{ steps.judge_parity.outputs.first_pull }}",
+          "mode": "new",
+          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in its pull requests. Fix each one, or decline it in a reply with evidence (Next.js canary where the behaviour has a Next.js counterpart, the repository otherwise): the judges read that reply next time. A concern sent back once is never sent back again, and a change is sent back at most twice: after that, a person decides.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_parity.outputs.unfixable}}#### For a person: parity judge\n\nLeave these: a maintainer decides them, and the change waits for one once the concerns above are addressed, whatever the judges find next time.\n\n{{ steps.judge_parity.outputs.unfixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.unfixable}}#### For a person: scope judge\n\nLeave these: a maintainer decides them, and the change waits for one once the concerns above are addressed, whatever the judges find next time.\n\n{{ steps.judge_scope.outputs.unfixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
+        }
+      },
+      {
+        "id": "some_for_person",
+        "kind": "logic.if",
+        "name": "Concerns only a maintainer decides too?",
+        "at": [10, 2.4000000000000004],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge_parity.outputs.concern_count",
+              "op": ">",
+              "value": "{{steps.judge_parity.outputs.fixable_count}}"
+            },
+            {
+              "path": "steps.judge_scope.outputs.concern_count",
+              "op": ">",
+              "value": "{{steps.judge_scope.outputs.fixable_count}}"
+            }
+          ]
+        }
+      },
+      {
+        "id": "mark_for_person",
+        "kind": "issues.label",
+        "name": "Mark it for a maintainer's call",
+        "at": [11, 2.4000000000000004],
+        "config": {
+          "target": "issue",
+          "labels": ["merge judge: maintainer's call"]
+        }
+      },
+      {
+        "id": "sent_before",
+        "kind": "logic.if",
+        "name": "Sent back before?",
+        "at": [12, 2.4000000000000004],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "trigger.issue.labels",
+              "op": "one_of",
+              "value": "merge judge: sent back",
+              "each": "any"
+            }
+          ]
+        }
+      },
+      {
+        "id": "mark_twice",
+        "kind": "issues.label",
+        "name": "Mark it sent back twice",
+        "at": [13, 2.4000000000000004],
+        "config": {
+          "target": "issue",
+          "labels": ["merge judge: sent back twice"]
+        }
+      },
+      {
+        "id": "mark_sent",
+        "kind": "issues.label",
+        "name": "Mark it sent back",
+        "at": [13, 3.2],
+        "config": {
+          "target": "issue",
+          "labels": ["merge judge: sent back"]
+        }
+      },
+      {
+        "id": "send_back",
+        "kind": "issues.state",
+        "name": "Back to Change in review",
+        "at": [15, 2.4000000000000004],
+        "config": {
+          "target": "issue",
+          "state": "ist_change_review",
+          "onlyFrom": ["ist_change_ready"],
+          "note": "Merge judge: concerns for the change's author to address are listed in {{ steps.say_concerns.outputs.url }}"
+        }
+      },
+      {
+        "id": "has_concerns",
+        "kind": "logic.if",
+        "name": "Either judge raised a concern?",
+        "at": [5, 1.6],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge_parity.outputs.concern_count",
+              "op": ">",
+              "value": "0"
+            },
+            {
+              "path": "steps.judge_scope.outputs.concern_count",
               "op": ">",
               "value": "0"
             }
@@ -244,25 +491,20 @@
       {
         "id": "is_kind",
         "kind": "logic.if",
-        "name": "A parity fix, a bug fix, or tests and docs?",
+        "name": "Both judges: a parity fix, a bug fix, tests and docs, or a measured speed-up?",
         "at": [6, 1.6],
         "config": {
-          "mode": "any",
+          "mode": "all",
           "conditions": [
             {
-              "path": "steps.judge.outputs.kind",
-              "op": "==",
-              "value": "parity_fix"
+              "path": "steps.judge_parity.outputs.kind",
+              "op": "one_of",
+              "value": "parity_fix, bug_fix, tests_docs, perf"
             },
             {
-              "path": "steps.judge.outputs.kind",
-              "op": "==",
-              "value": "bug_fix"
-            },
-            {
-              "path": "steps.judge.outputs.kind",
-              "op": "==",
-              "value": "tests_docs"
+              "path": "steps.judge_scope.outputs.kind",
+              "op": "one_of",
+              "value": "parity_fix, bug_fix, tests_docs, perf"
             }
           ]
         }
@@ -270,13 +512,18 @@
       {
         "id": "in_scope",
         "kind": "logic.if",
-        "name": "Kept to its issue?",
+        "name": "Both judges: kept to its issue?",
         "at": [0, 3.2],
         "config": {
           "mode": "all",
           "conditions": [
             {
-              "path": "steps.judge.outputs.scope",
+              "path": "steps.judge_parity.outputs.scope",
+              "op": "==",
+              "value": "contained"
+            },
+            {
+              "path": "steps.judge_scope.outputs.scope",
               "op": "==",
               "value": "contained"
             }
@@ -286,18 +533,39 @@
       {
         "id": "is_proved",
         "kind": "logic.if",
-        "name": "Proved by a test?",
+        "name": "Parity judge: proved by a test?",
         "at": [1, 3.2],
         "config": {
           "mode": "any",
           "conditions": [
             {
-              "path": "steps.judge.outputs.tested",
+              "path": "steps.judge_parity.outputs.tested",
               "op": "==",
               "value": "true"
             },
             {
-              "path": "steps.judge.outputs.kind",
+              "path": "steps.judge_parity.outputs.kind",
+              "op": "==",
+              "value": "tests_docs"
+            }
+          ]
+        }
+      },
+      {
+        "id": "is_proved_scope",
+        "kind": "logic.if",
+        "name": "Scope judge: proved by a test?",
+        "at": [1, 4],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge_scope.outputs.tested",
+              "op": "==",
+              "value": "true"
+            },
+            {
+              "path": "steps.judge_scope.outputs.kind",
               "op": "==",
               "value": "tests_docs"
             }
@@ -307,18 +575,39 @@
       {
         "id": "shows_next",
         "kind": "logic.if",
-        "name": "Shows the Next.js behaviour it matches?",
+        "name": "Parity judge: found the Next.js behaviour it matches?",
         "at": [2, 3.2],
         "config": {
           "mode": "any",
           "conditions": [
             {
-              "path": "steps.judge.outputs.next_reference",
+              "path": "steps.judge_parity.outputs.next_reference",
               "op": "==",
               "value": "true"
             },
             {
-              "path": "steps.judge.outputs.kind",
+              "path": "steps.judge_parity.outputs.kind",
+              "op": "!=",
+              "value": "parity_fix"
+            }
+          ]
+        }
+      },
+      {
+        "id": "shows_next_scope",
+        "kind": "logic.if",
+        "name": "Scope judge: found the Next.js behaviour it matches?",
+        "at": [2, 4],
+        "config": {
+          "mode": "any",
+          "conditions": [
+            {
+              "path": "steps.judge_scope.outputs.next_reference",
+              "op": "==",
+              "value": "true"
+            },
+            {
+              "path": "steps.judge_scope.outputs.kind",
               "op": "!=",
               "value": "parity_fix"
             }
@@ -328,13 +617,18 @@
       {
         "id": "is_sure",
         "kind": "logic.if",
-        "name": "Judge sure?",
+        "name": "Both judges sure?",
         "at": [3, 3.2],
         "config": {
           "mode": "all",
           "conditions": [
             {
-              "path": "steps.judge.outputs.confidence",
+              "path": "steps.judge_parity.outputs.confidence",
+              "op": "==",
+              "value": "high"
+            },
+            {
+              "path": "steps.judge_scope.outputs.confidence",
               "op": "==",
               "value": "high"
             }
@@ -440,14 +734,33 @@
       ["is_breaking", "count", "no"],
       ["count", "is_guarded"],
       ["is_guarded", "is_big", "no"],
-      ["is_big", "judge", "no"],
-      ["judge", "adds_dep"],
-      ["adds_dep", "has_concerns", "no"],
+      ["is_big", "judge_parity", "no"],
+      ["is_big", "judge_scope", "no"],
+      ["judge_parity", "adds_dep"],
+      ["judge_scope", "adds_dep"],
+      ["adds_dep", "same_basis", "no"],
+      ["same_basis", "has_fixable", "yes"],
+      ["has_fixable", "can_send", "yes"],
+      ["can_send", "recheck", "yes"],
+      ["can_send", "has_concerns", "no"],
+      ["recheck", "free_to_send", "yes"],
+      ["free_to_send", "say_concerns", "yes"],
+      ["say_concerns", "some_for_person"],
+      ["some_for_person", "mark_for_person", "yes"],
+      ["some_for_person", "sent_before", "no"],
+      ["mark_for_person", "sent_before"],
+      ["sent_before", "mark_twice", "yes"],
+      ["sent_before", "mark_sent", "no"],
+      ["mark_twice", "send_back"],
+      ["mark_sent", "send_back"],
+      ["has_fixable", "has_concerns", "no"],
       ["has_concerns", "is_kind", "no"],
       ["is_kind", "in_scope", "yes"],
       ["in_scope", "is_proved", "yes"],
-      ["is_proved", "shows_next", "yes"],
-      ["shows_next", "is_sure", "yes"],
+      ["is_proved", "is_proved_scope", "yes"],
+      ["is_proved_scope", "shows_next", "yes"],
+      ["shows_next", "shows_next_scope", "yes"],
+      ["shows_next_scope", "is_sure", "yes"],
       ["is_sure", "again", "yes"],
       ["again", "still_free", "yes"],
       ["still_free", "merge", "yes"],
@@ -459,12 +772,15 @@
         "key": "guidance",
         "label": "Guidance",
         "help": "The project's rules the judge reads, from the repository, such as AGENTS.md.",
-        "targets": [["judge", "guidance"]]
+        "targets": [
+          ["judge_parity", "guidance"],
+          ["judge_scope", "guidance"]
+        ]
       }
     ],
     "dependencies": {
       "alcora/count-changes-by-path": "^1.0.0",
-      "vinext/merge-judge": "^0.4.2"
+      "vinext/merge-judge": "^0.5.0"
     }
   }
 }
