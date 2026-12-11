@@ -123,10 +123,12 @@ as the rules' "Automated Runs" maps it:
   version, steps or error). Say exactly what you need, as a list the
   reporter can answer in one reply. Never ask for a repository to run.
 
-Say what should happen and what happens instead, each in a sentence, naming
-the Next.js evidence (the test, source file or probe), and where in the code
-to look: `path/from/the/root.ts:42 what to look at there`, with the
-root-cause hypothesis and the narrowest chokepoint.
+Say what should happen and what happens instead, each in a sentence, as
+far as you established them. For a bug you reproduced, name the Next.js
+evidence (the test, source file or probe), when Next.js defines the
+behaviour, and where in the code to look:
+`path/from/the/root.ts:42 what to look at there`, with the root-cause
+hypothesis and the narrowest chokepoint.
 
 ## 4. Answer the reporter
 
@@ -134,7 +136,8 @@ Write the reply plain and short, for the reporter, as the rules' section 6
 says for each verdict: open with the outcome in one sentence, in the
 reporter's terms, without mentions. Leave out what the maintainers see
 anyway (the reproduction, its test, where to look, the verdict's name) and
-what happens next. For a feature, say in a sentence or two what you
+what happens next: the workflow says that itself (the rules' "Automated
+Runs"). For a feature, say in a sentence or two what you
 understood it to ask for, and nothing about its size or whether it fits. For
 a duplicate, point to the earlier issue.
 
