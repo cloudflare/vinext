@@ -4,7 +4,7 @@
   "name": "vinext/merge-judge",
   "title": "Merge judge (vinext)",
   "version": "0.5.0",
-  "description": "Says what kind of change a ready fix is, whether it stays within its issue, what proves it, and which changes vinext's maintainer would want to see first, with a read-only agent that checks what Next.js does against a canary clone in the snapshot. It reads each of the step's Pull requests against its own merge base, their words (untrusted) and the checkout, lists the dependencies they add without the model, marks the concerns the change's author could fix themselves, and never reaches the forge; the workflow's questions decide from its answer.",
+  "description": "Says what kind of change a ready fix is, whether it stays within its issue, what proves it, and which changes vinext's maintainer would want to see first, with a read-only agent that checks what Next.js does against a canary clone in the snapshot. It reads each of the step's Pull requests against its own merge base, their words (untrusted) and the checkout, lists the dependencies they add without the model, marks the concerns the change's author could fix themselves, suggests the out-of-scope work it finds as follow-ups, and never reaches the forge; the workflow's questions decide from its answer.",
   "readme": "README.md",
   "license": "MIT",
   "skill": {
@@ -29,7 +29,7 @@
         "id": "prepare",
         "label": "Diff",
         "message": "Writing each pull request's diff against its merge base, and checking the Next.js canary clone",
-        "run": ["node", "{{skill}}/prepare.cjs", "--out", "{{out}}"],
+        "run": ["node", "{{skill}}/prepare.cjs", "--out", "{{out}}", "--inputs", "{{inputs}}"],
         "log": "prepare.log",
         "exit": {
           "0": "continue"
@@ -47,6 +47,7 @@
           "output": "{{out}}/judge-output.jsonl",
           "log": "judge.log",
           "tools": ["Read", "Grep", "Glob"],
+          "followUps": true,
           "guidance": true,
           "maxBudgetUsd": 8
         }
@@ -95,6 +96,12 @@
         "path": "{{out}}/next-ref.json",
         "type": "application/json",
         "label": "The Next.js canary commit"
+      },
+      {
+        "name": "pulls.json",
+        "path": "{{out}}/pulls.json",
+        "type": "application/json",
+        "label": "The first pull request, and how many times the change was sent back"
       },
       {
         "name": "judge-output.jsonl",
@@ -242,17 +249,6 @@
         "untrusted": true
       },
       {
-        "name": "follow_ups",
-        "label": "Out-of-scope work the change leaves, for follow-up issues",
-        "type": "list",
-        "default": [],
-        "from": {
-          "artifact": "answer.json",
-          "path": "follow_ups"
-        },
-        "untrusted": true
-      },
-      {
         "name": "next_ref",
         "label": "The Next.js canary commit the judge checked against",
         "type": "text",
@@ -260,6 +256,26 @@
         "from": {
           "artifact": "next-ref.json",
           "path": "sha"
+        }
+      },
+      {
+        "name": "first_pull",
+        "label": "The first of the step's pull requests, by number, from the refs Alcora fetched",
+        "type": "number",
+        "default": 0,
+        "from": {
+          "artifact": "pulls.json",
+          "path": "first"
+        }
+      },
+      {
+        "name": "sent_back",
+        "label": "How many times the change was sent back already, found without the model",
+        "type": "number",
+        "default": 99,
+        "from": {
+          "artifact": "pulls.json",
+          "path": "sent_back"
         }
       },
       {

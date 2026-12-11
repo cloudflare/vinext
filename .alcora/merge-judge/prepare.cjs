@@ -6,8 +6,13 @@
  * diffstat and diff against its own merge base, so a stack's layers and
  * separate pull requests read the same way; and the dependencies their
  * package.json files add, or take from a new source (deps.json), which the workflow checks itself;
- * and which Next.js canary commit the judge reads (next-ref.json). It runs no
- * code from the repository: git with no external diff and no text conversion.
+ * and which Next.js canary commit the judge reads (next-ref.json); and, for
+ * the workflow (pulls.json), the first pull request's number, where the
+ * concerns go, and how many times the change was sent back already: the
+ * comments on its pull requests that the App's bot posted with the send-back
+ * heading, from what Alcora copied of their conversations to
+ * `{{inputs}}/pulls`. It runs no code from the repository: git with no
+ * external diff and no text conversion.
  *
  * The canary clone is `.nextjs-ref` in the checkout, which a project setup
  * command keeps (a shallow sparse clone of vercel/next.js's canary, built into
@@ -15,7 +20,7 @@
  * when its commit is over a week old, the step fails: the judge never runs
  * without the Next.js it is told to check against.
  *
- *   node prepare.cjs --out <dir>
+ *   node prepare.cjs --out <dir> --inputs <dir>
  */
 "use strict";
 const fs = require("node:fs");
@@ -30,6 +35,9 @@ const NEXT_REF = ".nextjs-ref";
 const NEXT_PATHS = ["packages/next/src", "test/e2e", "test/unit"];
 /** Canary moves every day; a clone this old means setup stopped refreshing it. */
 const MAX_NEXT_AGE_DAYS = 7;
+/** The comment Merge ready fix sends a change back with: its author, and its first line. */
+const SENT_BACK_BY = "alcora-dev[bot]";
+const SENT_BACK_HEADING = "### Merge judge: concerns to address";
 
 function fail(message) {
   console.error(`prepare: ${message}`);
@@ -39,7 +47,7 @@ function fail(message) {
 const argv = process.argv.slice(2);
 const opts = {};
 for (let i = 0; i < argv.length; i += 2) opts[argv[i].replace(/^--/, "")] = argv[i + 1];
-if (!opts.out) fail("--out is required");
+if (!opts.out || !opts.inputs) fail("--out and --inputs are required");
 
 const git = (args, quiet = false) =>
   execFileSync("git", ["-c", "core.quotePath=false", ...args], {
@@ -78,16 +86,19 @@ const nextRef = (() => {
   let date;
   try {
     // The clone belongs to setup's user: name it safe for this git alone.
-    [sha, date] = execFileSync(
-      "git",
-      ["-c", `safe.directory=${dir}`, "-C", dir, "log", "-1", "--format=%H %cI"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    )
-      .trim()
-      .split(" ");
+    const nextGit = (...args) =>
+      execFileSync("git", ["-c", `safe.directory=${dir}`, "-C", dir, ...args], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    // Its own repository, not the checkout's that git finds above a broken one.
+    const top = nextGit("rev-parse", "--show-toplevel");
+    if (fs.realpathSync(top) !== fs.realpathSync(dir))
+      throw new Error(`it is inside the repository at ${top}, with none of its own`);
+    [sha, date] = nextGit("log", "-1", "--format=%H %cI").split(" ");
   } catch (error) {
     fail(
-      `Next.js canary at ${NEXT_REF} isn't a git clone (${String(error.stderr ?? error).trim()})`,
+      `Next.js canary at ${NEXT_REF} isn't a git clone (${String(error.stderr || error.message || error).trim()})`,
     );
   }
   const days = (Date.now() - Date.parse(date)) / 86_400_000;
@@ -210,6 +221,34 @@ for (const pull of pulls) {
   if (shown) out.push(`${fence}diff`, shown.trimEnd(), fence, "");
 }
 fs.writeFileSync(path.join(opts.out, "change.md"), out.join("\n"));
+
+// How many times the change was sent back: the send-back comments on its pull
+// requests. Only the App's bot posts as it, and nobody else can take its name.
+// Without the conversations it fails, rather than count none.
+const saidDir = path.join(opts.inputs, "pulls");
+let said;
+try {
+  said = fs.readdirSync(saidDir).filter((name) => name.endsWith(".untrusted.json"));
+} catch {
+  said = [];
+}
+if (said.length === 0) fail(`no pull request conversations in ${saidDir}`);
+let sentBack = 0;
+for (const name of said) {
+  const doc = JSON.parse(fs.readFileSync(path.join(saidDir, name), "utf8"));
+  for (const comment of Array.isArray(doc.comments) ? doc.comments : [])
+    if (
+      comment?.author === SENT_BACK_BY &&
+      String(comment.body ?? "")
+        .trimStart()
+        .startsWith(SENT_BACK_HEADING)
+    )
+      sentBack++;
+}
+fs.writeFileSync(
+  path.join(opts.out, "pulls.json"),
+  `${JSON.stringify({ first: pulls[0].number, sent_back: sentBack }, null, 2)}\n`,
+);
 console.log(
-  `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies, Next.js canary ${nextRef.sha.slice(0, 10)}`,
+  `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies, sent back ${sentBack} time(s), Next.js canary ${nextRef.sha.slice(0, 10)}`,
 );

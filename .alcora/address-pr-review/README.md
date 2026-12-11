@@ -325,17 +325,19 @@ note's link, and tells the agent to read only that comment, and only if
 `alcora-dev[bot]` wrote it: no one else's comment becomes its task. It
 checks each concern against the code and Next.js canary (`.nextjs-ref`),
 then fixes it or declines it with canary evidence or an accepted deviation
-from AGENTS.md. **Post the answer** puts its reply on the pull request,
-where the judges read it next time.
+from AGENTS.md. **Post the answer** puts its reply on the pull request it
+continued, where the judges read it next time.
 
 - **It pushed:** the checks run on the new head, BigBonk is asked about it
   (above), and once its reviews approve it, the change is ready again and
   Merge ready fix judges it again.
 - **It changed nothing:** **Answered without a change: Change ready** moves
-  the issue back to Change ready, since its reviews still approve the head,
-  and Merge ready fix judges it again with the reply in front of it. A
-  concern sent back once and answered is never sent back again: if the
-  judges still hold it, the change waits for a maintainer.
+  the issue back to Change ready once the answer is posted (it waits for
+  **Post the answer**, so the judges never read the change without it),
+  since its reviews still approve the head, and Merge ready fix judges it
+  again with the reply in front of it. A concern sent back once and answered
+  is never sent back again, and Merge ready fix sends a change back at most
+  twice: if the judges still hold it, the change waits for a maintainer.
 - **It needs a person,** or anything else: **Stalled** marks the pull
   requests stalled, and the issue moves to Change stalled.
 

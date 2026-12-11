@@ -97,7 +97,8 @@ It needs:
     - what kind of change it is;
     - whether it stays in scope (the issue's cases and the same bug at its
       other sites, dev and production or Node and Workers, are in scope;
-      anything else is a follow-up, which never holds the change);
+      anything else is a follow-up, which the scope judge suggests in
+      Alcora's inbox and which never holds the change);
     - whether a test proves it, and whether canary shows the behaviour it
       matches;
     - its concerns, drawn from what the maintainer has pushed back on
@@ -113,10 +114,16 @@ It needs:
       or a URL). The skill finds this from each `package.json` without the
       model.
     - _Concerns the change's author could fix?_ When either judge has one,
-      **List them on the pull request** posts one comment (on the change's
-      first pull request) with both judges' fixable concerns, and **Back to
-      Change in review** moves the issue there from Change ready, with a
-      note that starts "Merge judge:" and links the comment. Address PR
+      and **Sent back fewer than twice?** (the skill counts the earlier
+      send-back comments without the model) says yes, **Check merge state
+      before sending it back** and **Still nobody assigned, in Change ready,
+      not confidential?** stop it if a person took the change while the
+      judges ran. Then **List them on the pull request** posts one comment
+      (on the change's first pull request) with both judges' fixable
+      concerns, and **Back to Change in review** moves the issue there from
+      Change ready, with a note that starts "Merge judge:" and links the
+      comment. A change sent back twice already goes on to the next
+      question, where its concerns hold it for a maintainer. Address PR
       review's **Merge judge sent it back** takes that move: the change's
       author fixes each concern or declines it in a reply, and once its
       reviews approve its head again, the issue comes back to Change ready

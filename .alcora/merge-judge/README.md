@@ -12,6 +12,24 @@ only on a change none of its earlier questions sent to a person.
   only fetches what changed. The step starts from the snapshot. Without the
   clone, or with one over a week old, `prepare.cjs` fails the step: the judge
   never runs without the Next.js it checks against.
+
+  The setup command (Settings, Repositories, after the install), which
+  clones again when `.nextjs-ref` isn't a repository of its own:
+
+  ```sh
+  if [ "$(git -C .nextjs-ref rev-parse --show-toplevel 2>/dev/null)" = "$(pwd -P)/.nextjs-ref" ]; then
+    git -C .nextjs-ref fetch -q --depth 1 --filter=blob:none origin canary \
+      && git -C .nextjs-ref reset -q --hard FETCH_HEAD \
+      || echo "next.js canary refresh failed; keeping $(git -C .nextjs-ref rev-parse --short HEAD)"
+  else
+    rm -rf .nextjs-ref
+    { git clone -q --depth 1 --filter=blob:none --sparse --branch canary \
+        https://github.com/vercel/next.js .nextjs-ref \
+      && git -C .nextjs-ref sparse-checkout set packages/next/src test/e2e test/unit; } \
+      || echo "next.js canary clone failed"
+  fi
+  ```
+
 - **What it reads:** the step's **Pull requests** (give it Check merge
   state's `pulls`), which Alcora fetches as `refs/alcora/pulls/<number>/head`
   and `/merge-base`. `prepare.cjs` writes each one's diff against its own
@@ -33,7 +51,13 @@ only on a change none of its earlier questions sent to a person.
   moved off its workspace, to another package by an `npm:` alias, or to a
   git or URL source is. It reads `package.json` files alone, not the
   lockfile. When the check didn't run, it isn't empty. `next_ref` is the
-  canary commit it read.
+  canary commit it read. `first_pull` is the first pull request's number,
+  from the refs Alcora fetched, where Merge ready fix posts the concerns it
+  sends back. `sent_back` is how many times the change was sent back
+  already: the comments on its pull requests by `alcora-dev[bot]` that start
+  with `### Merge judge: concerns to address`, from their conversations in
+  `{{inputs}}/pulls`. Without those conversations the step fails, and when
+  the count didn't run it reads 99, so nothing is sent back.
 - **What it can't do:** reach the forge (the step grants it nothing), or
   decide whether the change merges: the workflow's questions do, from its
   outputs.
@@ -41,12 +65,16 @@ only on a change none of its earlier questions sent to a person.
   the behaviour in canary), `concerns` (each an `id`, whether the change's
   author could fix it, `fixable`, and its evidence), `concern_count`,
   `fixable_count` and `fixable` (Markdown bullets of the fixable ones, for
-  the comment that sends them back), `follow_ups` (out-of-scope work, which
-  never holds the change), `confidence`, and `report`, Markdown shown in full
-  on the run. `answer.cjs` takes them from the last JSON block of its final
-  message. Any value the questions don't know reads as the one that sends
-  the change to a person, a concern it didn't mark fixable needs a person,
-  and a judge that didn't finish fails the step.
+  the comment that sends them back), `confidence`, and `report`, Markdown
+  shown in full on the run. `answer.cjs` takes them from the last JSON block
+  of its final message. Any value the questions don't know reads as the one
+  that sends the change to a person. A concern needs a person when the judge
+  didn't mark it fixable, or when it is a kind only the maintainer decides (a
+  contract, cache semantics, a patched dependency, hot-path cost, hidden
+  state). A judge that didn't finish fails the step.
+- **Follow-ups:** with the scope lens, the judge suggests the out-of-scope
+  work it finds as Alcora follow-ups (the step's `follow_ups`), which a
+  member opens as issues or dismisses. They never hold the change.
 
 [`instructions.md`](instructions.md) is what it's told: canary is the parity
 target, the kinds, what is in scope (the issue's cases and the same mistake

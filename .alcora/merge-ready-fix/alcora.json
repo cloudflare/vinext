@@ -15,7 +15,7 @@
         "id": "ready",
         "kind": "trigger.issue_state",
         "name": "Change ready",
-        "at": [0, 0.0],
+        "at": [0, 0],
         "config": {
           "to": ["ist_change_ready"],
           "from": [],
@@ -30,7 +30,7 @@
         "id": "check",
         "kind": "pulls.mergeable",
         "name": "Check merge state",
-        "at": [1, 0.0],
+        "at": [1, 0],
         "config": {
           "issue": "{{trigger.issue.id}}"
         }
@@ -39,7 +39,7 @@
         "id": "unassigned",
         "kind": "logic.if",
         "name": "Nobody assigned, in Change ready?",
-        "at": [2, 0.0],
+        "at": [2, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -69,7 +69,7 @@
         "id": "into_main",
         "kind": "logic.if",
         "name": "Into main?",
-        "at": [3, 0.0],
+        "at": [3, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -86,7 +86,7 @@
         "id": "confidential",
         "kind": "logic.if",
         "name": "Confidential?",
-        "at": [4, 0.0],
+        "at": [4, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -103,7 +103,7 @@
         "id": "is_author",
         "kind": "logic.if",
         "name": "Any author outside the trusted roles?",
-        "at": [5, 0.0],
+        "at": [5, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -128,7 +128,7 @@
         "id": "is_breaking",
         "kind": "logic.if",
         "name": "Marked as a breaking change?",
-        "at": [6, 0.0],
+        "at": [6, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -265,22 +265,83 @@
         }
       },
       {
+        "id": "can_send",
+        "kind": "logic.if",
+        "name": "Sent back fewer than twice?",
+        "at": [5.5, 2.4000000000000004],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge_parity.outputs.sent_back",
+              "op": "<",
+              "value": "2"
+            }
+          ]
+        }
+      },
+      {
+        "id": "recheck",
+        "kind": "pulls.mergeable",
+        "name": "Check merge state before sending it back",
+        "at": [6.5, 2.4000000000000004],
+        "config": {
+          "issue": "{{trigger.issue.id}}"
+        }
+      },
+      {
+        "id": "free_to_send",
+        "kind": "logic.if",
+        "name": "Still nobody assigned, in Change ready, not confidential?",
+        "at": [7.5, 2.4000000000000004],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.recheck.outputs.issue",
+              "op": "empty",
+              "value": "",
+              "field": "assignees"
+            },
+            {
+              "path": "steps.recheck.outputs.issue",
+              "op": "==",
+              "value": "ist_change_ready",
+              "field": "state"
+            },
+            {
+              "path": "steps.recheck.outputs.issue",
+              "op": "is_false",
+              "value": "",
+              "field": "confidential"
+            },
+            {
+              "path": "steps.recheck.outputs.pulls",
+              "op": "empty",
+              "value": "",
+              "each": "all",
+              "field": "assignees"
+            }
+          ]
+        }
+      },
+      {
         "id": "say_concerns",
         "kind": "pulls.comment",
         "name": "List them on the pull request",
-        "at": [5.5, 2.4000000000000004],
+        "at": [8.5, 2.4000000000000004],
         "config": {
           "target": "ref",
-          "pull": "{{steps.check.outputs.pulls.0.number}}",
+          "pull": "{{ steps.judge_parity.outputs.first_pull }}",
           "mode": "new",
-          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in the pull request{{#if steps.check.outputs.pulls.1.number}} (they may be about any pull request of the change){{/if}}. Fix each one, or decline it in a reply with Next.js canary evidence: the judges read that reply next time, and a concern sent back once is never sent back again.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
+          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in its pull requests. Fix each one, or decline it in a reply with Next.js canary evidence: the judges read that reply next time. A concern sent back once is never sent back again, and a change is sent back at most twice: after that, a person decides.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
         }
       },
       {
         "id": "send_back",
         "kind": "issues.state",
         "name": "Back to Change in review",
-        "at": [6.5, 2.4000000000000004],
+        "at": [9.5, 2.4000000000000004],
         "config": {
           "target": "issue",
           "state": "ist_change_review",
@@ -376,7 +437,7 @@
         "id": "is_proved_scope",
         "kind": "logic.if",
         "name": "Scope judge: proved by a test?",
-        "at": [1, 4.0],
+        "at": [1, 4],
         "config": {
           "mode": "any",
           "conditions": [
@@ -418,7 +479,7 @@
         "id": "shows_next_scope",
         "kind": "logic.if",
         "name": "Scope judge: found the Next.js behaviour it matches?",
-        "at": [2, 4.0],
+        "at": [2, 4],
         "config": {
           "mode": "any",
           "conditions": [
@@ -560,7 +621,11 @@
       ["judge_parity", "adds_dep"],
       ["judge_scope", "adds_dep"],
       ["adds_dep", "has_fixable", "no"],
-      ["has_fixable", "say_concerns", "yes"],
+      ["has_fixable", "can_send", "yes"],
+      ["can_send", "recheck", "yes"],
+      ["can_send", "has_concerns", "no"],
+      ["recheck", "free_to_send", "yes"],
+      ["free_to_send", "say_concerns", "yes"],
       ["say_concerns", "send_back"],
       ["has_fixable", "has_concerns", "no"],
       ["has_concerns", "is_kind", "no"],

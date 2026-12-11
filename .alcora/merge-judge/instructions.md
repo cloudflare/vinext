@@ -107,8 +107,10 @@ refactor the fix didn't need, cleanup, renames, tooling, or a fix for a
 different bug.
 
 What the change leaves alone that is out of scope (a "Not in this PR" list,
-a related bug it found) isn't a concern and doesn't hold the change: list
-each in `follow_ups`, one line with its evidence. A pull request that calls
+a related bug it found) isn't a concern and doesn't hold the change. When
+your lens is `scope`, suggest each as a follow-up with your follow-up tool,
+with its evidence, so a member can open it as an issue; with the `parity`
+lens, leave them to the scope judge. A pull request that calls
 an in-scope case out of scope to leave it is a concern (`other`), and so is
 the case it left (`parity_gap_left`).
 
@@ -210,8 +212,9 @@ goes to them however small it is.
   key, or what invalidates it, or how it behaves with Cloudflare cache
   warming (without `prerender`).
 - `other`: anything else in the change itself a maintainer would want to see
-  first, said plainly. Not your doubts about its proof (that is `tested`),
-  not what you couldn't check (say it in the report), and not a description
+  first, said plainly. Not your doubts about its proof (that is `tested`;
+  a scenario with no test at all is the one exception, below), not what
+  you couldn't check (say it in the report), and not a description
   that says less than the code does while the code stays within the issue
   (that is `scope`).
 
@@ -229,14 +232,20 @@ matches no entry, or lacks its evidence, is still `parity_gap_left`.
 Give every concern `fixable`: `true` when the change's own author could fix
 it inside the pull request's scope without anyone deciding anything: a
 `parity_gap_left`, `generated_fixtures`, `test_hooks_or_internal_apis`,
-`extra_machinery` the fix didn't need, an unexplained assertion change, a
-missing test. `false` when it needs the maintainer's decision:
-`diverges_from_next` that the fix may have meant, `contract_change`,
-`cache_semantics`, `patches_dependencies`, `startup_or_hot_path_cost`,
-`hidden_state_or_heuristics`, a description that tells you how to judge.
+`extra_machinery` the fix didn't need, an unexplained assertion change.
+`false` when it needs the maintainer's decision: `diverges_from_next` that
+the fix may have meant, a description that tells you how to judge. These
+are always `false`, whatever you mark: `contract_change`, `cache_semantics`,
+`patches_dependencies`, `startup_or_hot_path_cost`,
+`hidden_state_or_heuristics`.
+
+When `tested` is false because a scenario the fix changes has no test at
+all, add an `other` concern, `fixable: true`, that names the scenario and
+the test it needs: that is work the author can do, not a doubt.
 
 A fixable concern the workflow sent back once already (a comment from
-`alcora-dev[bot]` that starts "Merge judge" and lists it), which the change's
+`alcora-dev[bot]` whose first line is `### Merge judge: concerns to address`
+and that lists it), which the change's
 author then answered, by fixing it or by declining it in a later comment, is
 **never `fixable` again**: if it still holds after their answer, give it
 `fixable: false`, so a person sees it.
@@ -277,14 +286,11 @@ nothing after it:
       "evidence": "packages/vinext/src/server/prod-server.ts:2719 still answers a stale-buildId _next/data miss with JSON; canary's router-server.ts:915 sends the plain 404."
     }
   ],
-  "follow_ups": [
-    "The dev server's favicon 404 is a different case (router-server.ts:926), untouched here."
-  ],
   "confidence": "high",
   "report": "Markdown for the maintainer: what the fix changes, in two or three sentences; its kind and why; what proves it (the test, the canary file and line); each concern with its evidence; rows that need a probe; anything you couldn't check."
 }
 ```
 
-`concerns` and `follow_ups` are `[]` when there are none. Answer each part
+`concerns` is `[]` when there are none. Answer each part
 on its own evidence: what the workflow does with your answer isn't yours to
 weigh.

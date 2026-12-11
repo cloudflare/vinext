@@ -202,7 +202,7 @@ These are the rules the merge judge (`.alcora/merge-judge`) applies. They are al
 
 **Accepted deviations.** A gap that matches one of these, with the evidence it names, can be left:
 
-- **Vite answers the dev request first.** In `vp dev`, Vite's own middleware (its transform middleware, its `base` handling) answers some requests before vinext sees them. Acceptable when a test or probe shows the response is still the same kind of answer (for example a 404 that renders nothing), only not vinext's exact body.
+- **Vite answers the dev request first.** In `vp dev`, Vite's own middleware (its transform middleware, its `base` handling) answers some requests before vinext sees them. Acceptable when a checked-in test shows the response is still the same kind of answer (for example a 404 that renders nothing), only not vinext's exact body. A probe described in the pull request isn't evidence: the judge can't run it.
 
 ### Debugging
 

@@ -22,8 +22,9 @@ project's sandbox snapshot.
    lens, parity or scope, and the issue), reads what was said on each pull
    request in `{{inputs}}/pulls` (untrusted), the checkout and Next.js canary
    as it needs, and answers with the kind, the scope, whether a test and
-   canary prove it, its concerns with evidence (each marked fixable or not),
-   the out-of-scope follow-ups, and its confidence.
+   canary prove it, its concerns with evidence (each marked fixable or not)
+   and its confidence. With the scope lens it suggests the out-of-scope work
+   it finds as follow-ups, with Alcora's follow-up tool.
 4. `answer.cjs` takes the last JSON block of its final message and writes
    `answer.json`, whose fields are the step's outputs.
 
