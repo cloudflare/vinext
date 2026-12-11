@@ -278,7 +278,7 @@
         "id": "has_fixable",
         "kind": "logic.if",
         "name": "Concerns the change's author could fix?",
-        "at": [4.5, 2.4000000000000004],
+        "at": [5, 2.4000000000000004],
         "config": {
           "mode": "any",
           "conditions": [
@@ -296,10 +296,31 @@
         }
       },
       {
+        "id": "all_fixable",
+        "kind": "logic.if",
+        "name": "Every concern one the author can fix?",
+        "at": [6, 2.4000000000000004],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "steps.judge_parity.outputs.concern_count",
+              "op": "==",
+              "value": "{{steps.judge_parity.outputs.fixable_count}}"
+            },
+            {
+              "path": "steps.judge_scope.outputs.concern_count",
+              "op": "==",
+              "value": "{{steps.judge_scope.outputs.fixable_count}}"
+            }
+          ]
+        }
+      },
+      {
         "id": "can_send",
         "kind": "logic.if",
         "name": "Sent back fewer than twice?",
-        "at": [5.5, 2.4000000000000004],
+        "at": [7, 2.4000000000000004],
         "config": {
           "mode": "all",
           "conditions": [
@@ -315,7 +336,7 @@
         "id": "recheck",
         "kind": "pulls.mergeable",
         "name": "Check merge state before sending it back",
-        "at": [6.5, 2.4000000000000004],
+        "at": [8, 2.4000000000000004],
         "config": {
           "issue": "{{trigger.issue.id}}"
         }
@@ -324,7 +345,7 @@
         "id": "free_to_send",
         "kind": "logic.if",
         "name": "Still nobody assigned, in Change ready, not confidential, the same pull requests at the heads judged?",
-        "at": [7.5, 2.4000000000000004],
+        "at": [9, 2.4000000000000004],
         "config": {
           "mode": "all",
           "conditions": [
@@ -372,7 +393,7 @@
         "id": "say_concerns",
         "kind": "pulls.comment",
         "name": "List them on the pull request",
-        "at": [8.5, 2.4000000000000004],
+        "at": [10, 2.4000000000000004],
         "config": {
           "target": "ref",
           "pull": "{{ steps.judge_parity.outputs.first_pull }}",
@@ -384,7 +405,7 @@
         "id": "send_back",
         "kind": "issues.state",
         "name": "Back to Change in review",
-        "at": [9.5, 2.4000000000000004],
+        "at": [11, 2.4000000000000004],
         "config": {
           "target": "issue",
           "state": "ist_change_review",
@@ -416,7 +437,7 @@
       {
         "id": "is_kind",
         "kind": "logic.if",
-        "name": "Both judges: a parity fix, a bug fix, or tests and docs, the same kind?",
+        "name": "Both judges: a parity fix, a bug fix, or tests and docs?",
         "at": [6, 1.6],
         "config": {
           "mode": "all",
@@ -428,8 +449,8 @@
             },
             {
               "path": "steps.judge_scope.outputs.kind",
-              "op": "==",
-              "value": "{{steps.judge_parity.outputs.kind}}"
+              "op": "one_of",
+              "value": "parity_fix, bug_fix, tests_docs"
             }
           ]
         }
@@ -665,7 +686,9 @@
       ["judge_scope", "adds_dep"],
       ["adds_dep", "same_basis", "no"],
       ["same_basis", "has_fixable", "yes"],
-      ["has_fixable", "can_send", "yes"],
+      ["has_fixable", "all_fixable", "yes"],
+      ["all_fixable", "can_send", "yes"],
+      ["all_fixable", "has_concerns", "no"],
       ["can_send", "recheck", "yes"],
       ["can_send", "has_concerns", "no"],
       ["recheck", "free_to_send", "yes"],

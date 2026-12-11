@@ -117,7 +117,9 @@ It needs:
       answers only count together when they judged the same thing against
       the same canary commit (each sandbox runs setup on its own).
     - _Concerns the change's author could fix?_ When either judge has one,
-      and **Sent back fewer than twice?** (the skill counts the earlier
+      **Every concern one the author can fix?** (a change with any other
+      goes to a maintainer at once, rather than back and forth first), and
+      **Sent back fewer than twice?** (the skill counts the earlier
       send-back comments without the model) says yes, **Check merge state
       before sending it back** and **Still nobody assigned, in Change ready,
       not confidential, the same pull requests at the heads judged?** stop
@@ -135,8 +137,9 @@ It needs:
       is never sent back again: if it still holds, it holds the change for a
       maintainer.
     - _Either judge raised a concern?_ No.
-    - _Both judges: a parity fix, a bug fix, or tests and docs, the same
-      kind?_ Yes.
+    - _Both judges: a parity fix, a bug fix, or tests and docs?_ Yes. They
+      may name different ones of those (one judge's parity fix is often the
+      other's bug fix); a parity fix still needs its Next.js reference.
     - _Both judges: kept to its issue?_ Yes.
     - _Proved by a test?_ Yes, for each judge (tests and docs need none).
     - _Found the Next.js behaviour it matches?_ Yes, for each judge (only a

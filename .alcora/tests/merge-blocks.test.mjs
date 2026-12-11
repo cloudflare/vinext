@@ -719,12 +719,15 @@ void describe("The workflow's questions", () => {
     assert.deepEqual(node("adds_dep").config.conditions, [
       { path: "steps.judge_parity.outputs.dependencies_added", op: "not_empty", value: "" },
     ]);
-    // The judges must agree on the kind: the scope judge's has to be the parity judge's.
-    assert.deepEqual(node("is_kind").config.conditions[1], {
-      path: "steps.judge_scope.outputs.kind",
-      op: "==",
-      value: "{{steps.judge_parity.outputs.kind}}",
-    });
+    // Each judge's kind has to be one that needs no person; they may name different ones.
+    assert.deepEqual(
+      node("is_kind").config.conditions,
+      JUDGES.map((id) => ({
+        path: `steps.${id}.outputs.kind`,
+        op: "one_of",
+        value: "parity_fix, bug_fix, tests_docs",
+      })),
+    );
     assert.equal(node("is_kind").config.mode, "all");
     assert.equal(node("has_concerns").config.mode, "any");
     assert.equal(node("has_fixable").config.mode, "any");
@@ -776,7 +779,18 @@ void describe("The workflow's questions", () => {
       ["say_concerns"],
     );
     // At most two send-backs, counted without the model; a third holds for a maintainer.
-    assert.equal(next("has_fixable", "yes"), "can_send");
+    // Only when every concern is one the author can fix: any other goes to a person now.
+    assert.equal(next("has_fixable", "yes"), "all_fixable");
+    assert.deepEqual(
+      node("all_fixable").config.conditions,
+      JUDGES.map((id) => ({
+        path: `steps.${id}.outputs.concern_count`,
+        op: "==",
+        value: `{{steps.${id}.outputs.fixable_count}}`,
+      })),
+    );
+    assert.equal(next("all_fixable", "no"), "has_concerns");
+    assert.equal(next("all_fixable", "yes"), "can_send");
     assert.deepEqual(node("can_send").config.conditions, [
       { path: "steps.judge_parity.outputs.sent_back", op: "<", value: "2" },
     ]);

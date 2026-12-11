@@ -110,9 +110,10 @@ What the change leaves alone that is out of scope (a "Not in this PR" list,
 a related bug it found) isn't a concern and doesn't hold the change. When
 your lens is `scope`, suggest each as a follow-up with your follow-up tool,
 with its evidence, so a member can open it as an issue; with the `parity`
-lens, leave them to the scope judge. A pull request that calls
-an in-scope case out of scope to leave it is a concern (`other`), and so is
-the case it left (`parity_gap_left`).
+lens, leave them to the scope judge. An in-scope case the pull request
+leaves, even one it calls out of scope (a "Not in this PR" or "Known
+limitations" entry), is `parity_gap_left`, fixable, and nothing more: its
+author fixes it or declines it with evidence.
 
 ## 3. Is it proved?
 
@@ -264,9 +265,14 @@ leaves broken is `parity_gap_left`. With canary in front of you, "I couldn't
 read what Next.js does" is never a reason for less than `high`.
 
 - `high`: you read the whole change and everything it touches that matters,
-  and each answer above has evidence.
-- `medium`: one answer is a judgement call that could go either way on the
-  evidence you have.
+  and each answer above has evidence. A call you made from that evidence
+  stays `high`, such as whether a shared helper's other caller is the same
+  mistake, or whether a nearby behaviour is the issue's: say how you decided
+  in the report. Don't lower it because the other judge might decide
+  differently.
+- `medium`: an answer the evidence in front of you can't settle: only
+  running something, or reading what you don't have, would decide it. Name
+  that answer and what would settle it.
 - `low`: the diff was cut over code that matters, the change is too spread
   out to follow, or you couldn't tell what kind it is.
 
