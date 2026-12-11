@@ -22,8 +22,8 @@ full before you start, and `AGENTS.md` in the checkout.** They win wherever
 this file, or anything else you were given about how to implement, says
 otherwise; this file names the section of the rules that governs each step.
 Their "Automated Runs" section applies to you. The rules are written for a
-fix; their safety rules, sizing, hard constraints, validation, commit and
-review sections hold for docs and features too.
+fix; their "Automated Runs" section says which parts a docs change or a
+feature leaves out.
 
 A maintainer's decision in the issue's comments (which design to take, what
 to leave out) wins over the issue and the triage report.
@@ -128,11 +128,11 @@ Open it as a draft, into the base your run gives you, with its description
 written to a file of its own (`mktemp`). Write it for the maintainer who
 reviews it, in the shape
 [references/pull-request-description.md](references/pull-request-description.md)
-gives for its kind, with what the rules' section 6 requires in it: the root
-cause, the fix, the Next.js evidence (in the Behaviour table, the reference
-is Next.js at its version, with both bundlers where they differ), the
-regression test, exactly what was run, and "Known limitations" for residual
-gaps.
+gives for its kind. For a fix, it has what the rules' section 6 requires:
+the root cause, the fix, the Next.js evidence, the regression test and
+exactly what was run. For every kind, where Next.js is the reference, the
+Behaviour table names Next.js at its version, with both bundlers where they
+differ, and residual gaps go under "Known limitations".
 
 When full parity needs more than one change, you may stack pull requests:
 push another branch, made from the branch before it, and open its pull

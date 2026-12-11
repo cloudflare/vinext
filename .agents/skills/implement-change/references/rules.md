@@ -125,6 +125,7 @@ When the run is part of an automated fix workflow with no chat (an Alcora step, 
 - "The project's tests" means the targeted files from section 5, plus `vp check`. Never the full suite.
 - **Never post on GitHub yourself:** no PR or issue comments, no review-thread replies, no labels, no review-bot triggers, and never mark the PR ready. The workflow does all of that. Answers to reviewers go in the report's `reply` and `threads` (see "Review Rounds").
 - If a step had to be skipped because a tool or network access was missing, name it in `explanation`.
+- **A docs change or a feature** follows these rules too, less what only a fix has. Sections 1 and 3, and section 5's regression test with its pre-fix failure, are for a fix. A feature's new tests pass, on checked-in fixtures, within one to three targeted test files; a docs change runs the docs checks instead of test files. Both run `vp check`. In section 6, the body gives the root cause, the fix and the regression test for a fix only.
 
 ### Asking the Maintainers
 
@@ -150,7 +151,7 @@ A later round resumes the same session with a review (Big Bonk, clanky or a main
   - `changed`: you pushed commits;
   - `no_change`: everything was declined or already handled, and nothing was pushed;
   - `flaky`: nothing was pushed, and every failure was a flake or the infrastructure's, so re-running the checks should pass (only when the task says flaky checks can be re-run; otherwise `no_change`);
-  - `superseded`: nothing was pushed, because the default branch already has the fix by another change, and the regression test passes there without yours (only when the task says the workflow closes pull requests);
+  - `superseded`: nothing was pushed, because the branch the PR goes into already has the fix by another change, and the regression test passes there without yours (only when the task says the workflow closes pull requests);
   - `close`: nothing was pushed, because the maintainers decided the PR should close without merging (same condition);
   - `needs_human`: a maintainer decision is needed and you can't ask, or you are blocked.
 - `explanation` says what changed and why. `tests` lists each command run and its result.

@@ -99,7 +99,7 @@ When the run is part of an automated triage workflow with no chat (an Alcora ste
 | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | Valid bug                                                                                                 | `reproduced`                                                            |
 | Parity / not a bug, Documented limitation, Upstream, App-owned, Misconfiguration, Accepted gap / declined | `not_a_bug`, with the finer verdict named in `explanation` and `labels` |
-| Already fixed                                                                                             | `not_reproduced`                                                        |
+| Already fixed, or a reproduction was run and couldn't be made to fail (section 4)                         | `not_reproduced`                                                        |
 | Duplicate                                                                                                 | `duplicate`, naming the canonical issue in `explanation` and `comment`  |
 | Needs info                                                                                                | `needs_info`                                                            |
 | Inconclusive (couldn't be probed here)                                                                    | `inconclusive`                                                          |
