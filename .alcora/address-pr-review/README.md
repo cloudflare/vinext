@@ -298,13 +298,13 @@ stays where it is.
 Between rounds the sandbox is saved and stopped, so nothing runs while it
 waits.
 
-Installs the `alcora/implement-change` agent template, its skill
-`alcora/implement-change-skill`, `alcora/repository-user` and
-`alcora/classify`. The skill is Alcora's method for implementing a change and
-addressing a review, and each round's main skill. Set **Guidance** to the
-project's rules for implementing, as for Implement triaged issues, such as
-`.agents/skills/fix/references/rules.md`: the agent reads both, and the rules
-win wherever they say otherwise.
+Installs the `alcora/implement-change` agent template, `alcora/repository-user`
+and `alcora/classify`. Each round's main skill is `local/implement-change`,
+this repository's own `.agents/skills/implement-change`: a fork of Alcora's
+Implement change skill with Vinext's fix rules built in. It has to be turned
+on in the project before this workflow installs (**Repository packages**
+finds it), since a workflow's install never fetches a skill from a
+repository by itself. **Guidance** stays empty: the skill holds the rules.
 
 ## What it expects of the reviewers
 

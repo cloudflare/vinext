@@ -501,7 +501,7 @@
         "at": [8, 8.8],
         "config": {
           "template": "alcora/implement-change",
-          "mainSkill": "alcora/implement-change-skill",
+          "mainSkill": "local/implement-change",
           "effort": "high",
           "start": "continue",
           "pull": "{{trigger.pull_request.number}}",
@@ -558,7 +558,7 @@
         "at": [10, 10.3],
         "config": {
           "template": "alcora/implement-change",
-          "mainSkill": "alcora/implement-change-skill",
+          "mainSkill": "local/implement-change",
           "effort": "high",
           "start": "continue",
           "pull": "{{trigger.pull_request.number}}",
@@ -1423,7 +1423,7 @@
       {
         "key": "guidance",
         "label": "Guidance",
-        "help": "The project's rules for implementing, from the repository: a folder with a SKILL.md, or a single file, such as .agents/skills/fix/references/rules.md. Every round reads it; give Implement triaged issues the same."
+        "help": "Extra guidance for a round, from the repository: a folder with a SKILL.md, or a single file. Leave it empty: each round's main skill, local/implement-change (.agents/skills/implement-change), already holds Vinext's rules."
       },
       {
         "key": "approvers",
@@ -1438,7 +1438,7 @@
     ],
     "dependencies": {
       "alcora/implement-change": "^2.0.0",
-      "alcora/implement-change-skill": "^1.0.0",
+      "local/implement-change": "^1.0.0",
       "alcora/repository-user": "^1.0.0",
       "alcora/classify": "^1.1.0"
     },
