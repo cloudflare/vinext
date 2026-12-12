@@ -675,6 +675,40 @@ export async function buildBarrelExportMap(
   const cached = exportMapCache.get(entryPath);
   if (cached) return cached;
 
+  // The cache is only filled once a whole walk has finished, so modules that
+  // import the same barrel and are transformed at the same time would each walk
+  // it again. Share the walk in flight for this cache and entry instead.
+  let pending = pendingBarrelWalks.get(exportMapCache);
+  if (!pending) {
+    pending = new Map();
+    pendingBarrelWalks.set(exportMapCache, pending);
+  }
+  const inFlight = pending.get(entryPath);
+  if (inFlight) return inFlight;
+
+  const walk = walkBarrelEntry(entryPath, readFile, exportMapCache);
+  pending.set(entryPath, walk);
+  try {
+    return await walk;
+  } finally {
+    pending.delete(entryPath);
+  }
+}
+
+/**
+ * Barrel walks in progress, per export map cache and entry path. Keyed weakly
+ * by the cache so a cache that is dropped takes its pending walks with it.
+ */
+const pendingBarrelWalks = new WeakMap<
+  Map<string, BarrelExportMap>,
+  Map<string, Promise<BarrelExportMap | null>>
+>();
+
+async function walkBarrelEntry(
+  entryPath: string,
+  readFile: (filepath: string) => Promise<string | null>,
+  exportMapCache: Map<string, BarrelExportMap>,
+): Promise<BarrelExportMap | null> {
   // Verify the entry file is readable before delegating to the recursive helper.
   // This lets us return null (instead of an empty map) for unresolvable entries,
   // giving callers a clear signal that the package barrel could not be analyzed.
@@ -689,15 +723,7 @@ export async function buildBarrelExportMap(
   // readFile call for the entry file (it would otherwise read it a second time).
   // buildExportMapFromFile also stores the result in exportMapCache (keyed by
   // filePath === entryPath), so no additional cache.set is needed here.
-  const exportMap = await buildExportMapFromFile(
-    entryPath,
-    readFile,
-    exportMapCache,
-    visited,
-    content,
-  );
-
-  return exportMap;
+  return buildExportMapFromFile(entryPath, readFile, exportMapCache, visited, content);
 }
 
 /**
@@ -767,8 +793,10 @@ export function createOptimizeImportsPlugin(
       // Clear all caches across rebuilds so stale data doesn't linger.
       // exportMapCache and subpkgOrigin hold barrel AST analysis and sub-package
       // origin mappings which may change if a dependency is updated mid-dev.
+      // exportMapCache is replaced rather than cleared, so a walk still in flight
+      // from before can neither be joined by new transforms nor fill the new map.
       entryPathCache.clear();
-      barrelCaches.exportMapCache.clear();
+      barrelCaches.exportMapCache = new Map<string, BarrelExportMap>();
       barrelCaches.subpkgOrigin.clear();
       registeredBarrels.clear();
     },
