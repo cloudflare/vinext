@@ -83,8 +83,20 @@ async function scanPageRoutes(pagesDir: string, matcher: ValidFileMatcher): Prom
   // The client takes the first match. Keep the validation tree's segment order
   // so a route like /docs/[[...path]] wins over /[...slug], as it does on the server.
   const pages = validateRoutePatterns(routes.map((route) => route.pattern));
-  const byPage = new Map(routes.map((route) => [patternToNextFormat(route.pattern), route]));
-  return pages.map((page) => byPage.get(page)!);
+
+  // A literal %5Bid%5D and a dynamic [id] share a bracket path. Keep both
+  // and use the original route ordering only to break ties within a group.
+  const byPage = new Map<string, Route[]>();
+  for (const route of routes) {
+    const page = patternToNextFormat(route.pattern);
+    const group = byPage.get(page);
+    if (group) group.push(route);
+    else byPage.set(page, [route]);
+  }
+  return pages.flatMap((page) => {
+    const group = byPage.get(page)!;
+    return group.length > 1 ? sortRoutes(group) : group;
+  });
 }
 
 /**

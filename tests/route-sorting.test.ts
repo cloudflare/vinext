@@ -87,6 +87,21 @@ describe("Pages Router route sorting", () => {
     }
   });
 
+  it("keeps literal and dynamic pages with the same bracket path", async () => {
+    const pagesDir = await makeTempDir("vinext-pages-literal-brackets-");
+    try {
+      await fs.writeFile(path.join(pagesDir, "%5Bid%5D.tsx"), "");
+      await fs.writeFile(path.join(pagesDir, "[id].tsx"), "");
+
+      const routes = await pagesRouter(pagesDir);
+      expect(matchRoute("/[id]", routes)?.route.filePath).toBe(canonical(pagesDir, "%5Bid%5D.tsx"));
+      expect(matchRoute("/42", routes)?.route.filePath).toBe(canonical(pagesDir, "[id].tsx"));
+    } finally {
+      invalidateRouteCache(pagesDir);
+      await fs.rm(pagesDir, { recursive: true, force: true });
+    }
+  });
+
   it("sorts deterministically (alphabetic tiebreaker)", async () => {
     const routes1 = await pagesRouter(PAGES_DIR);
     const routes2 = await pagesRouter(PAGES_DIR);
