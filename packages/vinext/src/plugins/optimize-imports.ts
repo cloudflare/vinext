@@ -793,10 +793,8 @@ export function createOptimizeImportsPlugin(
       // Clear all caches across rebuilds so stale data doesn't linger.
       // exportMapCache and subpkgOrigin hold barrel AST analysis and sub-package
       // origin mappings which may change if a dependency is updated mid-dev.
-      // exportMapCache is replaced rather than cleared, so a walk still in flight
-      // from before can neither be joined by new transforms nor fill the new map.
       entryPathCache.clear();
-      barrelCaches.exportMapCache = new Map<string, BarrelExportMap>();
+      barrelCaches.exportMapCache.clear();
       barrelCaches.subpkgOrigin.clear();
       registeredBarrels.clear();
     },
