@@ -2066,18 +2066,21 @@ function registerServerActionCallback(): void {
                 .finally(() => sourcePageHandle.finish())
                 .then(requireCompleteSupplementalRefresh);
             }
+            // The target's params, read as a navigation reads them.
+            const targetParams =
+              parseEncodedJsonHeader<Record<string, string | string[]>>(target.paramsHeader) ?? {};
             void renderNavigationPayload({
               actionType: target.type === "push" ? "navigate" : "replace",
               historyUpdateMode: target.type === "push" ? "push" : "replace",
               navigationInitiationState: actionInitiation.routerState,
               navigationSnapshot: createClientNavigationRenderSnapshot(
                 target.href,
-                actionInitiation.routerState.navigationSnapshot.params,
+                targetParams,
                 target.renderedPathAndSearch,
               ),
               navId: actionInitiation.navigationId,
               operationLane: resolveServerActionOperationLane(revalidation),
-              params: {},
+              params: targetParams,
               payload,
               payloadOrigin: FRESH_APP_NAVIGATION_PAYLOAD_ORIGIN,
               pendingRouterState: null,
