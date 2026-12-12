@@ -5,7 +5,7 @@ import {
   scanWithExtensions,
   type ValidFileMatcher,
 } from "./file-matcher.js";
-import { validateRoutePatterns } from "./route-validation.js";
+import { patternToNextFormat, validateRoutePatterns } from "./route-validation.js";
 import { createRouteTrieCache, matchRouteWithTrieRawPathname } from "./route-matching.js";
 
 export type Route = {
@@ -80,12 +80,11 @@ async function scanPageRoutes(pagesDir: string, matcher: ValidFileMatcher): Prom
     if (route) routes.push(route);
   }
 
-  validateRoutePatterns(routes.map((route) => route.pattern));
-
-  // Sort: static routes first, then dynamic, then catch-all
-  sortRoutes(routes);
-
-  return routes;
+  // The client takes the first match. Keep the validation tree's segment order
+  // so a route like /docs/[[...path]] wins over /[...slug], as it does on the server.
+  const pages = validateRoutePatterns(routes.map((route) => route.pattern));
+  const byPage = new Map(routes.map((route) => [patternToNextFormat(route.pattern), route]));
+  return pages.map((page) => byPage.get(page)!);
 }
 
 /**
@@ -265,4 +264,4 @@ async function scanApiRoutes(pagesDir: string, matcher: ValidFileMatcher): Promi
  * to Next.js bracket format (e.g., "/posts/[id]", "/docs/[...slug]").
  * Used for __NEXT_DATA__.page which apps expect in Next.js format.
  */
-export { patternToNextFormat } from "./route-validation.js";
+export { patternToNextFormat };
