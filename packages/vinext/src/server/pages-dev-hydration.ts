@@ -1,5 +1,32 @@
-import { createNonceAttribute, safeJsonStringify } from "./html.js";
+import { createNonceAttribute, escapeHtmlAttr, safeJsonStringify } from "./html.js";
 import { resolveClientRuntimeModule } from "../entries/runtime-entry-module.js";
+
+const HYDRATION_ENTRY_MARKER = "<!--vinext:pages-dev-hydration-->";
+
+export function wirePagesDevHydration(html: string, base: string, nonce?: string): string {
+  const modulePath = resolveClientRuntimeModule("pages-dev-hmr");
+  const moduleUrl = encodeURI(modulePath).replaceAll("#", "%23").replaceAll("?", "%3F");
+  const hmrUrl = `${base}@fs/${moduleUrl}`;
+  // Load the Pages listeners in the same module evaluation as Vite's client,
+  // before socket messages can dispatch and before the hydration graph loads.
+  return html
+    .replace(
+      `src="${escapeHtmlAttr(`${base}@vite/client`)}"`,
+      () => `src="${escapeHtmlAttr(hmrUrl)}"`,
+    )
+    .replace(
+      // Vite rewrites the inline hydration entry to a script with an HTML proxy URL.
+      /<!--vinext:pages-dev-hydration-->\s*<script\b([^>]*?)\bsrc="([^"]+)"([^>]*)><\/script>/,
+      (_match, before: string, source: string, after: string) => {
+        const nonceAttr = /\bnonce=/.test(before + after) ? "" : createNonceAttribute(nonce);
+        return `<script${before}data-vinext-hydration-entry="${source}"${after}${nonceAttr}>
+import { startPagesDevHydration } from ${safeJsonStringify(hmrUrl)};
+const entry = document.querySelector("script[data-vinext-hydration-entry]");
+void startPagesDevHydration(() => import(entry.dataset.vinextHydrationEntry));
+</script>`;
+      },
+    );
+}
 
 export type PagesDevHydrationOptions = {
   appModuleSource: string | null;
@@ -80,13 +107,14 @@ export function createPagesDevHydrationScript(options: PagesDevHydrationOptions)
   `;
 
   return `
+${HYDRATION_ENTRY_MARKER}
 <script type="module"${nonceAttr}>
 import ${safeJsonStringify(reactInstanceBootstrapPath)};
 import ${safeJsonStringify(canonicalLocationPath)};
 import "vinext/instrumentation-client";
 import React from "react";
 import { hydrateRoot } from "react-dom/client";
-import Router, { wrapWithRouterContext, _initializePagesRouterReadyFromNextData, _registerPagesRouteAnnouncer } from "next/router";
+import Router, { wrapWithRouterContext, _initializePagesRouterReadyFromNextData, _registerPagesRouteAnnouncer, _waitForPagesRouterReady } from "next/router";
 import { PagesRouteAnnouncer } from "vinext/route-announcer";
 
 _registerPagesRouteAnnouncer(PagesRouteAnnouncer);
@@ -114,7 +142,7 @@ ${sspPatterns ? `window.__VINEXT_PAGES_SSP_PATTERNS__ = ${safeJsonStringify(sspP
 window.__VINEXT_APP_LOADER__ = ${options.appModuleSource ? `() => import(${safeJsonStringify(options.appModuleSource)})` : "undefined"};
 window.__VINEXT_REACT_STRICT_MODE__ = ${JSON.stringify(options.reactStrictMode)};
 
-async function hydrate() {
+export default async function hydrate() {
   let hydrateRootOptions;
   if (import.meta.env.DEV) {
     const overlay = await import("vinext/dev-error-overlay");
@@ -132,8 +160,12 @@ async function hydrate() {
   let element;
   ${createElement}
   let resolveHydrationCommit;
-  const hydrationCommitted = new Promise((resolve) => { resolveHydrationCommit = resolve; });
-  element = wrapWithRouterContext(element, resolveHydrationCommit);
+  let rejectHydrationCommit;
+  const hydrationCommitted = new Promise((resolve, reject) => {
+    resolveHydrationCommit = resolve;
+    rejectHydrationCommit = reject;
+  });
+  element = wrapWithRouterContext(element, resolveHydrationCommit, rejectHydrationCommit);
   const root = hydrateRoot(document.getElementById("__next"), element, hydrateRootOptions);
   window.__VINEXT_ROOT__ = root;
   await hydrationCommitted;
@@ -142,7 +174,9 @@ async function hydrate() {
   window.__NEXT_HYDRATED = true;
   window.__NEXT_HYDRATED_AT = hydratedAt;
   window.__NEXT_HYDRATED_CB?.();${hydrationQueryUpdate}
+
+  await _waitForPagesRouterReady();
+  return Router;
 }
-hydrate();
 </script>`;
 }

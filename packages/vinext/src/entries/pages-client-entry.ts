@@ -78,6 +78,7 @@ export async function generateClientEntry(
   options: {
     appPrefetchRoutes?: readonly VinextLinkPrefetchRoute[];
     appRouteHandlers?: readonly VinextLinkPrefetchRoute[];
+    development?: boolean;
     instrumentationClientPath?: string | null;
     middlewareMatcher?: StaticMiddlewareMatcher | undefined;
     reactPreamble?: boolean;
@@ -166,6 +167,11 @@ export async function generateClientEntry(
   // the initial hydration here and every client-side navigation — mirroring
   // Next.js's `process.env.__NEXT_STRICT_MODE` branch in `client/index.tsx`.
   const reactStrictModeEnabled = nextConfig.reactStrictMode === true;
+  const development = options.development === true;
+  const failHydration = (messageExpression: string) =>
+    development
+      ? `throw new Error(${messageExpression});`
+      : `console.error(${messageExpression}); return;`;
 
   return `import ${JSON.stringify(reactInstanceBootstrapPath)};
 import ${JSON.stringify(canonicalLocationPath)};
@@ -177,6 +183,7 @@ import Router, {
   wrapWithRouterContext,
   _initializePagesRouterReadyFromNextData,
   _registerPagesRouteAnnouncer,
+  ${development ? "_waitForPagesRouterReady," : ""}
 } from "next/router";
 import { PagesRouteAnnouncer } from "vinext/route-announcer";
 
@@ -251,11 +258,10 @@ if (nextDataElement?.textContent) {
   window.__VINEXT_DEFAULT_LOCALE__ = window.__NEXT_DATA__.defaultLocale;
 }
 
-async function hydrate() {
+${development ? "export default " : ""}async function hydrate() {
   const nextData = window.__NEXT_DATA__;
   if (!nextData) {
-    console.error("[vinext] No __NEXT_DATA__ found");
-    return;
+    ${failHydration('"[vinext] No __NEXT_DATA__ found"')}
   }
 
   _initializePagesRouterReadyFromNextData(nextData);
@@ -277,15 +283,13 @@ async function hydrate() {
   const pageProps = rawPageProps && typeof rawPageProps === "object" ? rawPageProps : {};
   const loader = pageLoaders[nextData.page];
   if (!loader) {
-    console.error("[vinext] No page loader for route:", nextData.page);
-    return;
+    ${failHydration('"[vinext] No page loader for route: " + nextData.page')}
   }
 
   const pageModule = await loader();
   const PageComponent = pageModule.default;
   if (!PageComponent) {
-    console.error("[vinext] Page module has no default export");
-    return;
+    ${failHydration('"[vinext] Page module has no default export"')}
   }
 
   let element;
@@ -311,20 +315,21 @@ async function hydrate() {
   }
 
   let resolveHydrationCommit;
-  const hydrationCommitted = new Promise((resolve) => {
+  ${development ? "let rejectHydrationCommit;" : ""}
+  const hydrationCommitted = new Promise((resolve${development ? ", reject" : ""}) => {
     resolveHydrationCommit = resolve;
+    ${development ? "rejectHydrationCommit = reject;" : ""}
   });
 
   // Wrap with RouterContext.Provider so next/router and next/compat/router work during hydration.
   // When reactStrictMode is enabled, wrapWithRouterContext also wraps the tree
   // in <React.StrictMode> (see next/router) — applied here and on every
   // navigation render, matching Next.js.
-  element = wrapWithRouterContext(element, resolveHydrationCommit);
+  element = wrapWithRouterContext(element, resolveHydrationCommit${development ? ", rejectHydrationCommit" : ""});
 
   const container = document.getElementById("__next");
   if (!container) {
-    console.error("[vinext] No #__next element found");
-    return;
+    ${failHydration('"[vinext] No #__next element found"')}
   }
 
   const root = hydrateRoot(container, element, hydrateRootOptions);
@@ -350,8 +355,9 @@ async function hydrate() {
       { _h: 1, scroll: false, shallow: !nextData.isFallback && !initialMatchesMiddleware },
     );
   }
+  ${development ? "await _waitForPagesRouterReady();\n  return Router;" : ""}
 }
 
-hydrate();
+${development ? "" : "hydrate();"}
 `;
 }

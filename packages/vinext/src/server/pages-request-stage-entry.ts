@@ -188,6 +188,12 @@ const {
 export const pagesRequestStageBuildId: string | null = pagesEntry.buildId ?? null;
 export const pagesRequestStagePrerenderSecret: string | null = pagesEntry.prerenderSecret ?? null;
 
+// Vite's Worker module runner handles these messages in order, after it
+// finishes re-importing its entrypoints for the preceding full reload.
+import.meta.hot?.on("vinext:pages-worker-sync", (pages) => {
+  import.meta.hot?.send("vinext:pages-worker-synced", pages);
+});
+
 const basePath: string = vinextConfig?.basePath ?? "";
 const assetPathPrefix: string = assetPrefixPathname(vinextConfig?.assetPrefix ?? "");
 const trailingSlash: boolean = vinextConfig?.trailingSlash ?? false;

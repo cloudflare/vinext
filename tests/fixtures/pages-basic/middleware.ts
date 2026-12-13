@@ -8,6 +8,12 @@ import {
 export function middleware(request: NextRequest) {
   const url = new URL(request.url);
 
+  if (url.pathname === "/hmr-before-hydration") {
+    const headers = new Headers(request.headers);
+    headers.set("x-hmr-middleware", "Middleware one");
+    return NextResponse.next({ request: { headers } });
+  }
+
   // Coverage: tests/pages-router.test.ts ("drops a request-line fragment")
   if (url.pathname === "/mw-request-url") {
     return Response.json({ url: request.url, hash: request.nextUrl.hash });

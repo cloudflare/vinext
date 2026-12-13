@@ -79,6 +79,7 @@ import { collectPagesDevInitialStylesheetHeadHTML } from "./pages-dev-stylesheet
 import { createPagesDevModuleUrl } from "./pages-dev-module-url.js";
 import {
   createPagesDevHydrationScript,
+  wirePagesDevHydration,
   type PagesDevHydrationOptions,
 } from "./pages-dev-hydration.js";
 import { isSerializableProps } from "./pages-serializable-props.js";
@@ -528,6 +529,7 @@ async function streamPageToResponseImpl(
   // Apply Vite's HTML transforms (injects HMR client, etc.) on the full
   // shell template, then split at the body marker.
   let transformedShell = await server.transformIndexHtml(toHtmlTransformPath(url), shellTemplate);
+  transformedShell = wirePagesDevHydration(transformedShell, server.config.base, scriptNonce);
   transformedShell = stripDocumentAssetPropsProtectionMarkers(
     applyDocumentAssetProps(transformedShell, documentAssetProps, {
       configuredCrossOrigin: crossOrigin,
@@ -2251,7 +2253,11 @@ async function renderErrorPage(
 </html>`;
         const transformedHtml = stripDocumentAssetPropsProtectionMarkers(
           applyDocumentAssetProps(
-            await server.transformIndexHtml(toHtmlTransformPath(url), html),
+            wirePagesDevHydration(
+              await server.transformIndexHtml(toHtmlTransformPath(url), html),
+              server.config.base,
+              scriptNonce,
+            ),
             {},
             {
               configuredCrossOrigin: context.crossOrigin,

@@ -26,6 +26,7 @@ import {
   isTypeOnlyImport,
   parseModuleRecord,
   parseProgram,
+  scriptParserLanguage,
   TRIVIA_PATTERN,
   type ModuleRecord,
 } from "./plugins/ast-utils.js";
@@ -34,6 +35,7 @@ import {
   apiRouter,
   invalidateRouteCache,
   matchRoute,
+  patternToNextFormat as pagesPatternToNextFormat,
 } from "./routing/pages-router.js";
 import { matchRouteWithTrieRawPathnameExcluding } from "./routing/route-matching.js";
 import {
@@ -93,7 +95,10 @@ import {
   rootBoundaryRouteFiles,
 } from "./entries/app-rsc-manifest.js";
 import { generateSsrEntry } from "./entries/app-ssr-entry.js";
-import { resolveRuntimeEntryModule } from "./entries/runtime-entry-module.js";
+import {
+  resolveClientRuntimeModule,
+  resolveRuntimeEntryModule,
+} from "./entries/runtime-entry-module.js";
 import {
   VIRTUAL_CDN_CACHE_ADAPTER,
   VIRTUAL_CACHE_ADAPTERS,
@@ -842,7 +847,7 @@ function toRelativeFileEntry(root: string, absPath: string): string {
   return path.relative(root, absPath);
 }
 
-const DEV_PAGES_CLIENT_ENTRY = "/@id/__x00__virtual:vinext-client-entry";
+const DEV_PAGES_CLIENT_ENTRY = "/@id/__x00__virtual:vinext-pages-dev-client";
 const STYLESHEET_IMPORT_RE = /\.(?:css|scss|sass)$/i;
 const STYLESHEET_FILE_RE = /\.(?:css|scss|sass)$/i;
 const SCRIPT_IMPORT_RE = /\.(?:[cm]?[jt]sx?)$/i;
@@ -1790,6 +1795,8 @@ const VIRTUAL_PAGES_RESPONSE_ENTRY = "virtual:vinext-pages-response-entry";
 const RESOLVED_PAGES_RESPONSE_ENTRY = VIRTUAL_PREFIX + VIRTUAL_PAGES_RESPONSE_ENTRY;
 const VIRTUAL_CLIENT_ENTRY = "virtual:vinext-client-entry";
 const RESOLVED_CLIENT_ENTRY = VIRTUAL_PREFIX + VIRTUAL_CLIENT_ENTRY;
+const VIRTUAL_PAGES_DEV_CLIENT = "virtual:vinext-pages-dev-client";
+const RESOLVED_PAGES_DEV_CLIENT = VIRTUAL_PREFIX + VIRTUAL_PAGES_DEV_CLIENT;
 const VIRTUAL_PAGES_CLIENT_ASSETS = "virtual:vinext-pages-client-assets";
 const RESOLVED_PAGES_CLIENT_ASSETS = VIRTUAL_PREFIX + VIRTUAL_PAGES_CLIENT_ASSETS;
 
@@ -2368,6 +2375,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     string,
     ModuleDependencyStore<DevPagesModuleDependency>
   >();
+  const devPagesServerCode = new Map<string, string>();
+  const pendingWorkerPageUpdates = new Map<DevEnvironment, Set<string>>();
   // Workers must keep this module inside their deployable output directory.
   // An App Router ssr output nested inside the rsc output (the default
   // dist/server/ssr, and Cloudflare's child ssr environment) ships with it,
@@ -2578,7 +2587,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
    * code-splits each page into its own chunk. At runtime it reads
    * __NEXT_DATA__ to determine which page to hydrate.
    */
-  async function generateClientEntry(): Promise<string> {
+  async function generateClientEntry(development = false): Promise<string> {
     // In a hybrid Pages + App Router build, expose the App Router prefetch
     // manifest to the Pages Router client entry so `<Link>`s and
     // `Router.prefetch` can mark App Router targets on `Router.components`
@@ -2590,6 +2599,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     return _generateClientEntry(pagesDir, nextConfig, fileMatcher, {
       appPrefetchRoutes: toLinkPrefetchRoutes(appRoutes),
       appRouteHandlers: toHashedRouteHandlerRoutes(appRoutes),
+      development,
       instrumentationClientPath,
       middlewareMatcher: middlewarePath
         ? extractMiddlewareMatcherConfig(middlewarePath)
@@ -5948,6 +5958,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           if (cleanId === VIRTUAL_PAGES_REQUEST_ENTRY) return RESOLVED_PAGES_REQUEST_ENTRY;
           if (cleanId === VIRTUAL_PAGES_RESPONSE_ENTRY) return RESOLVED_PAGES_RESPONSE_ENTRY;
           if (cleanId === VIRTUAL_CLIENT_ENTRY) return RESOLVED_CLIENT_ENTRY;
+          if (cleanId === VIRTUAL_PAGES_DEV_CLIENT) return RESOLVED_PAGES_DEV_CLIENT;
           if (cleanId.endsWith("/" + VIRTUAL_SERVER_ENTRY)) {
             return RESOLVED_SERVER_ENTRY;
           }
@@ -5959,6 +5970,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           }
           if (cleanId.endsWith("/" + VIRTUAL_CLIENT_ENTRY)) {
             return RESOLVED_CLIENT_ENTRY;
+          }
+          if (cleanId.endsWith("/" + VIRTUAL_PAGES_DEV_CLIENT)) {
+            return RESOLVED_PAGES_DEV_CLIENT;
           }
           // App Router virtual modules
           if (cleanId === VIRTUAL_RSC_ENTRY) return RESOLVED_RSC_ENTRY;
@@ -6124,7 +6138,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             return await generatePagesResponseEntry();
           }
           if (id === RESOLVED_CLIENT_ENTRY) {
-            return await generateClientEntry();
+            return await generateClientEntry(this.environment.mode === "dev");
+          }
+          if (id === RESOLVED_PAGES_DEV_CLIENT) {
+            const hmrModule = resolveClientRuntimeModule("pages-dev-hmr");
+            return `import { startPagesDevHydration } from ${JSON.stringify(hmrModule)};
+              void startPagesDevHydration(() => import(${JSON.stringify(VIRTUAL_CLIENT_ENTRY)}));`;
           }
           if (id === RESOLVED_PAGES_CLIENT_ASSETS) {
             const metadata: {
@@ -7116,7 +7135,7 @@ export const loadServerActionClient = ${
       // browser state for Pages Router Fast Refresh, including edits to _app.
       hotUpdate: {
         order: "post",
-        handler(options: HotUpdateOptions) {
+        async handler(options: HotUpdateOptions) {
           if (!hasPagesDir) return;
           const isPagesAppFile = (filePath: string): boolean => {
             const relativePath = path.relative(pagesDir, filePath);
@@ -7154,17 +7173,79 @@ export const loadServerActionClient = ${
               if (mod) env.moduleGraph.invalidateModule(mod);
             }
           }
-          if (this.environment?.name === "ssr" && pagesAssetGraphScriptChanged) {
-            for (const mod of options.modules) {
-              this.environment.moduleGraph.invalidateModule(
-                mod,
-                new Set(),
-                options.timestamp,
-                true,
-              );
+          const environment = this.environment;
+          if (!environment) return;
+          const workerEntries = hasCloudflarePlugin
+            ? serverEntryKindsByEnvironment.get(environment.name)
+            : undefined;
+          const isPagesWorker =
+            workerEntries?.has(RESOLVED_PAGES_REQUEST_ENTRY) ||
+            workerEntries?.has(RESOLVED_SERVER_ENTRY);
+          if (environment.name !== "ssr" && !isPagesWorker) return;
+
+          let pages: string[] = [];
+          if (options.type === "update" && options.modules.length > 0) {
+            const collectAffectedFiles = (modules: Iterable<(typeof options.modules)[number]>) => {
+              const affected = new Set(modules);
+              const files = new Set<string>();
+              for (const module of affected) {
+                if (module.file) files.add(module.file);
+                for (const importer of module.importers) affected.add(importer);
+              }
+              return files;
+            };
+            const serverFiles = collectAffectedFiles(options.modules);
+            const clientGraph = options.server.environments.client?.moduleGraph;
+            const clientFiles = collectAffectedFiles(
+              clientGraph?.getModulesByFile(options.file) ?? [],
+            );
+            const changedFile = canonicalizePageTransformPath(options.file);
+            let serverCodeChanged = false;
+            // Both snapshots must use on-disk source, including JSX and types.
+            const language = scriptParserLanguage(changedFile);
+            if (
+              language &&
+              isWithinPagesDirectory(changedFile) &&
+              fileMatcher.isPageFile(changedFile)
+            ) {
+              try {
+                const previousServerCode = devPagesServerCode.get(changedFile) ?? "";
+                const nextServerCode =
+                  stripServerExports(await options.read(), language)?.serverCode ?? "";
+                serverCodeChanged = nextServerCode !== previousServerCode;
+                devPagesServerCode.set(changedFile, nextServerCode);
+              } catch {
+                // Let Vite report invalid source from its normal transform pipeline.
+              }
             }
-            return [];
+            const routes = await pagesRouter(pagesDir, nextConfig?.pageExtensions, fileMatcher);
+            pages = routes
+              .filter(
+                (route) =>
+                  serverFiles.has(route.filePath) &&
+                  (!clientFiles.has(route.filePath) ||
+                    (serverCodeChanged &&
+                      canonicalizePageTransformPath(route.filePath) === changedFile)),
+              )
+              .map((route) => pagesPatternToNextFormat(route.pattern));
           }
+          if (isPagesWorker) {
+            if (pages.length > 0) {
+              const pending = pendingWorkerPageUpdates.get(environment) ?? new Set<string>();
+              for (const page of pages) pending.add(page);
+              pendingWorkerPageUpdates.set(environment, pending);
+            }
+            return;
+          }
+          if (pagesAssetGraphScriptChanged || pages.length > 0) {
+            for (const mod of options.modules) {
+              environment.moduleGraph.invalidateModule(mod, new Set(), options.timestamp, true);
+            }
+          }
+          if (pages.length > 0) {
+            options.server.ws.send("vinext:pages-data-update", pages);
+          }
+          if (pagesAssetGraphScriptChanged) return [];
         },
       },
 
@@ -7175,6 +7256,29 @@ export const loadServerActionClient = ${
         // Dependency lists from a previous server may have been resolved with
         // other config, such as next.config aliases.
         devPagesModuleDependencyStores.clear();
+        devPagesServerCode.clear();
+        pendingWorkerPageUpdates.clear();
+        if (hasCloudflarePlugin) {
+          for (const environment of Object.values(server.environments)) {
+            if (!isServerEnvironment(environment)) continue;
+            environment.hot.on("vinext:pages-worker-synced", (pages) => {
+              server.ws.send("vinext:pages-data-update", pages);
+            });
+          }
+          const runHotUpdates = server.config.server.hotUpdateEnvironments;
+          server.config.server.hotUpdateEnvironments = async (devServer, hotUpdate) => {
+            const updateEnvironment = async (environment: DevEnvironment) => {
+              const pages = pendingWorkerPageUpdates.get(environment);
+              pendingWorkerPageUpdates.delete(environment);
+              await hotUpdate(environment);
+              // The Worker handles this after Vite's own update and sends
+              // back an acknowledgement before the browser refetches.
+              if (pages) environment.hot.send("vinext:pages-worker-sync", [...pages]);
+            };
+            if (runHotUpdates) await runHotUpdates(devServer, updateEnvironment);
+            else await Promise.all(Object.values(devServer.environments).map(updateEnvironment));
+          };
+        }
 
         const devBuildId = nextConfig?.buildId ?? process.env.__VINEXT_BUILD_ID ?? "development";
 
@@ -7291,10 +7395,8 @@ export const loadServerActionClient = ${
         function invalidateHybridClientEntries() {
           if (!hasAppDir || !hasPagesDir) return;
           for (const env of Object.values(server.environments)) {
-            for (const id of [RESOLVED_CLIENT_ENTRY, RESOLVED_APP_BROWSER_ENTRY]) {
-              const mod = env.moduleGraph.getModuleById(id);
-              if (mod) env.moduleGraph.invalidateModule(mod);
-            }
+            const mod = env.moduleGraph.getModuleById(RESOLVED_APP_BROWSER_ENTRY);
+            if (mod) env.moduleGraph.invalidateModule(mod);
           }
           server.ws.send({ type: "full-reload" });
         }
@@ -7343,13 +7445,15 @@ export const loadServerActionClient = ${
           pagesRunner?.clearCache();
         }
 
-        function invalidatePagesHydrationProxies() {
+        function invalidatePagesClientRouting() {
           // Vite caches transformed inline HTML modules by their proxy ID.
           // A newly rendered page can replace the proxy's source without
           // invalidating that transformed module, leaving the old route data
           // manifest in browsers even after a full reload.
           const graph = server.environments.client?.moduleGraph;
           if (!graph) return;
+          const pagesEntry = graph.getModuleById(RESOLVED_CLIENT_ENTRY);
+          if (pagesEntry) graph.invalidateModule(pagesEntry);
           for (const mod of graph.idToModuleMap.values()) {
             if (mod.id?.includes("?html-proxy&index=")) {
               graph.invalidateModule(mod);
@@ -7532,9 +7636,11 @@ export const loadServerActionClient = ${
 
         function invalidatePagesMiddlewareMatcher(filePath: string) {
           if (!hasPagesDir || !middlewarePath || toSlash(filePath) !== middlewarePath) return;
-          // The handler snapshots this matcher in each __NEXT_DATA__ response.
+          // Node snapshots this matcher in __NEXT_DATA__ and Workers compile it
+          // into the virtual Pages client entry.
           // Editors may save via unlink/add instead of a change event.
           cachedSSRHandler = null;
+          invalidatePagesClientRouting();
           server.ws.send({ type: "full-reload" });
         }
 
@@ -7575,7 +7681,7 @@ export const loadServerActionClient = ${
           }
           if (routeChanged) {
             invalidatePagesServerEntry();
-            if (hasPagesDir) invalidatePagesHydrationProxies();
+            if (hasPagesDir) invalidatePagesClientRouting();
             if (!hasAppDir) server.ws.send({ type: "full-reload" });
             invalidateHybridClientEntries();
             revalidateHybridRoutes();
@@ -7596,7 +7702,7 @@ export const loadServerActionClient = ${
             devPageRouteDataKinds.delete(pageFile);
             if (previousKind !== undefined && previousKind !== classifyDevPageFile(pageFile)) {
               cachedSSRHandler = null;
-              invalidatePagesHydrationProxies();
+              invalidatePagesClientRouting();
               server.ws.send({ type: "full-reload" });
             }
           }
@@ -7610,6 +7716,7 @@ export const loadServerActionClient = ${
           }
         });
         server.watcher.on("unlink", (filePath: string) => {
+          devPagesServerCode.delete(toSlash(filePath));
           invalidatePagesModuleDependencies(filePath, "delete");
           invalidatePagesMiddlewareMatcher(filePath);
           updatePublicFileRoute(filePath, false);
@@ -7639,7 +7746,7 @@ export const loadServerActionClient = ${
           }
           if (routeChanged) {
             invalidatePagesServerEntry();
-            if (hasPagesDir) invalidatePagesHydrationProxies();
+            if (hasPagesDir) invalidatePagesClientRouting();
             if (!hasAppDir) server.ws.send({ type: "full-reload" });
             invalidateHybridClientEntries();
             revalidateHybridRoutes();
@@ -8984,6 +9091,20 @@ export const loadServerActionClient = ${
 
           // stripServerExports returns { code, map }; thread the map through so
           // line shifts from removed exports stay debuggable in client builds.
+          if (this.environment.mode === "dev" && !devPagesServerCode.has(canonicalId)) {
+            const language = scriptParserLanguage(canonicalId);
+            if (language) {
+              try {
+                const source = fs.readFileSync(canonicalId, "utf8");
+                devPagesServerCode.set(
+                  canonicalId,
+                  stripServerExports(source, language)?.serverCode ?? "",
+                );
+              } catch {
+                // The file may be mid-save. Vite still owns the transform and diagnostics.
+              }
+            }
+          }
           return stripServerExports(code);
         },
       },

@@ -186,10 +186,10 @@ function getStylesheetHrefs(html: string): string[] {
     .filter((href): href is string => href !== null);
 }
 
-// Vite escapes `&` in attribute values, so decode the src like a browser would.
+// Vite escapes `&` in attribute values, so decode the proxy URL like a browser would.
 function getHtmlProxyScriptPath(html: string): string | undefined {
   return html
-    .match(/<script type="module" src="([^"]*html-proxy[^"]*)"/)?.[1]
+    .match(/\bdata-vinext-hydration-entry="([^"]*html-proxy[^"]*)"/)?.[1]
     ?.replaceAll("&amp;", "&");
 }
 
@@ -1977,7 +1977,11 @@ export default function About({ source }) { return <h1>{source}</h1>; }
   it("includes the Vite client script for HMR", async () => {
     const res = await fetch(`${baseUrl}/`);
     const html = await res.text();
-    expect(html).toContain("@vite/client");
+    const hmrScript = html.match(/<script[^>]+src="([^"]*\/pages-dev-hmr\.[jt]s)"/)?.[1];
+    expect(hmrScript).toBeDefined();
+    const client = await fetch(new URL(hmrScript!, baseUrl));
+    expect(client.status).toBe(200);
+    expect(await client.text()).toContain("@vite/client");
   });
 
   it("installs the vinext dev error overlay in the hydration script", async () => {
@@ -4777,7 +4781,7 @@ describe("Virtual server entry generation", () => {
         clientEntry?: string;
         ssrManifest?: Record<string, string[]>;
       };
-      expect(assets.clientEntry).toBe("/@id/__x00__virtual:vinext-client-entry");
+      expect(assets.clientEntry).toBe("/@id/__x00__virtual:vinext-pages-dev-client");
       expect(assets.ssrManifest?.[fixture.appPath]).toEqual([
         "styles/aliased.css",
         ...fixture.appManifestAssets,
@@ -5475,7 +5479,11 @@ describe("Virtual server entry generation", () => {
     fs.mkdirSync(path.join(tmpDir, "app"), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, "pages"), { recursive: true });
     fs.mkdirSync(path.dirname(sharedPath), { recursive: true });
-    fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(tmpDir, "node_modules"));
+    fs.symlinkSync(
+      path.join(process.cwd(), "node_modules"),
+      path.join(tmpDir, "node_modules"),
+      "junction",
+    );
     fs.writeFileSync(sharedPath, 'export const shared = "shared";\n');
     fs.writeFileSync(
       path.join(tmpDir, "app", "layout.tsx"),
@@ -5547,7 +5555,11 @@ describe("Virtual server entry generation", () => {
     const pagePath = path.join(tmpDir, "pages", "index.tsx");
     fs.mkdirSync(path.join(tmpDir, "pages"), { recursive: true });
     fs.mkdirSync(path.dirname(sharedPath), { recursive: true });
-    fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(tmpDir, "node_modules"));
+    fs.symlinkSync(
+      path.join(process.cwd(), "node_modules"),
+      path.join(tmpDir, "node_modules"),
+      "junction",
+    );
     fs.writeFileSync(sharedPath, 'export const shared = "shared";\n');
     fs.writeFileSync(appPath, PAGES_APP_COMPONENT);
     fs.writeFileSync(
