@@ -136,9 +136,9 @@ void describe("The judge's answer", () => {
     assert.match(out.concerns.at(-1).evidence, /5 more concerns left out/);
   });
 
-  void it("knows the same values as the skill's outputs and its instructions", () => {
+  void it("knows the same values as the template's outputs and its instructions", () => {
     const values = (name) =>
-      judgeSpec.skill.outputs.find((o) => o.name === name).values.map((v) => v.value);
+      judgeSpec.template.outputs.find((o) => o.name === name).values.map((v) => v.value);
     assert.deepEqual(values("kind"), KINDS);
     assert.deepEqual(values("scope"), SCOPES);
     const instructions = readFileSync(path.join(here, "../merge-judge/instructions.md"), "utf8");
@@ -265,7 +265,7 @@ void describe("The judge's answer", () => {
 });
 
 void describe("The workflow's questions", () => {
-  const judgeOutputs = Object.fromEntries(judgeSpec.skill.outputs.map((o) => [o.name, o]));
+  const judgeOutputs = Object.fromEntries(judgeSpec.template.outputs.map((o) => [o.name, o]));
   /** Each step between Check merge state and the judge, and the branch that goes on. */
   const GATES = [
     ["into_main", "yes"],
@@ -443,9 +443,9 @@ void describe("The workflow's questions", () => {
     const judge = node("judge").config;
     assert.equal(judge.pull, "{{steps.check.outputs.pulls}}");
     assert.equal(judge.base, undefined);
-    assert.equal(judgeSpec.skill.needsBase, false);
-    assert.equal(judge.prompt, judgeSpec.skill.defaults.prompt);
-    assert.doesNotMatch(JSON.stringify(judgeSpec.skill.defaults), /steps\./);
+    assert.equal(judgeSpec.template.needsBase, false);
+    assert.equal(judge.prompt, judgeSpec.template.defaults.prompt);
+    assert.doesNotMatch(JSON.stringify(judgeSpec.template.defaults), /steps\./);
     const steps = new Set(workflow.nodes.map((n) => n.id));
     for (const [, id] of JSON.stringify(workflow.nodes).matchAll(/steps\.(\w+)\./g))
       assert.ok(steps.has(id), id);

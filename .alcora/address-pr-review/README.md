@@ -202,8 +202,8 @@ the pull request, and every step of it is in the graph:
 
 Each inline comment gets its answer in its own thread: the agent says what it
 did about it, and whether to resolve the thread. It resolves the ones it
-fixed, and leaves open the ones it declined or put off, for the reviewer to
-weigh. The replies go before the next request for a review, since a later
+answered (fixed, declined or put off, each with its reason), and leaves open
+only the ones that wait on a person. The replies go before the next request for a review, since a later
 comment would replace a BigBonk request that is still waiting. Findings in a
 review's own text are answered in a comment to the reviewer, before BigBonk
 is asked.
@@ -279,7 +279,7 @@ what did it, and **Close the issue** closes it as completed; otherwise the
 issue stays open, in Change stalled (**Change stalled**), for a person to
 decide what comes next. In a stack, the agent asks a person instead, unless the
 pull request is the only one of its stack still open. It needs
-`alcora/implement-change` 1.0.0 or later, whose rounds can answer `superseded` and
+`alcora/implement-change` 2.0.0 or later, whose rounds can answer `superseded` and
 `close`.
 
 An approval is only ever for the commit it was given on. After anyone pushes,
@@ -298,9 +298,13 @@ stays where it is.
 Between rounds the sandbox is saved and stopped, so nothing runs while it
 waits.
 
-Installs `alcora/implement-change`, `alcora/repository-user` and
-`alcora/classify`. Set **Guidance** to the project's rules for implementing,
-as for Implement triaged issues, such as `.agents/skills/fix/references/rules.md`.
+Installs the `alcora/implement-change` agent template, `alcora/repository-user`
+and `alcora/classify`. Each round's main skill is `local/implement-change`,
+this repository's own `.agents/skills/implement-change`: a fork of Alcora's
+Implement change skill with Vinext's fix rules built in. It has to be turned
+on in the project before this workflow installs (**Repository packages**
+finds it), since a workflow's install never fetches a skill from a
+repository by itself. **Guidance** stays empty: the skill holds the rules.
 
 ## What it expects of the reviewers
 

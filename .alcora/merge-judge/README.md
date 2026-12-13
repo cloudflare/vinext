@@ -1,6 +1,6 @@
 # Merge judge (vinext)
 
-A skill: a read-only agent (Claude Opus) says what kind of change a ready fix
+An agent template: a read-only agent (Claude Opus) says what kind of change a ready fix
 is and whether it stays in scope, and looks for what vinext's maintainer
 wants to see before a merge. **Merge ready fix** runs it only on a change
 none of its earlier questions sent to a person.
