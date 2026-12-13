@@ -950,6 +950,27 @@ test("a failed backlog flush run keeps the flush work queued during the backlog 
   assert.equal(await stub.getAlarmForTest(), flushAt);
 });
 
+test("work handed off to the alarm during a backlog is sent once the backlog is, not a minute later", async () => {
+  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+  const stub = await queueEdgeRows(450, "handoff-backlog");
+  assert.equal(await stub.retryPendingTombstones(), true);
+  const storage = await mf.unsafeGetDurableObjectStorage("user-worker", "CacheMetadata", {
+    name: metadataName,
+  });
+  // Edge work of a later invalidation, past the backlog's sequence, whose call left it.
+  await storage.exec(`
+    UPDATE metadata_state SET tombstone_sequence = 1000;
+    INSERT INTO pending_r2_tombstones
+      (key_hash, cache_key, object_key, revision, r2_complete, edge_invalidate, tombstone_sequence)
+    VALUES ('handoff-later', '/handoff-later', '', 1, 1, 0, 1000)
+  `);
+  await stub.scheduleTombstoneFlush();
+  await vi.waitFor(async () => assert.equal(await metadataRowCount("pending_r2_tombstones"), 0), {
+    interval: 100,
+    timeout: 10_000,
+  });
+});
+
 test("a purge queued while an invalidation's R2 rewrite runs stays a purge", async () => {
   await worker.fetch("https://user.test/admin/edge-purge?mode=success&metadata-r2-delay-ms=500");
   await put("/batched-merge", "first", { tags: ["batched-merge"] });

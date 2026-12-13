@@ -199,7 +199,7 @@ type ResponseStoreMutationResult = {
 
 `edgePurgeAccepted` reports whether Workers Cache accepted the edge update: a purge for `put()` and `purge()`, or an invalidation for `refresh()` and `invalidate()` (which purges entries without a revalidator). Local Miniflare does not implement `ctx.cache.invalidate()` yet, so `refresh()` and `invalidate()` purge there instead. With [`purgeBatchWindow`](#batched-edge-purges), it reports that the update was queued for the window's batch, except for `refresh()` and `purgeEverything`, which still send theirs.
 
-`invalidate()` and `purge()` rewrite the R2 object of each matching entry for about two seconds before they return. When a selector matches more entries than that covers, they return anyway and leave the rest to the metadata Durable Object's alarm, which starts at once and also sends those entries' edge updates; `edgePurgeAccepted` is then `false`, unless `purgeBatchWindow` queued the update. Until the alarm reaches an entry, reads of it keep getting the response stored before the call.
+`invalidate()` and `purge()` rewrite the R2 object of each matching entry for about two seconds before they return. When a selector matches more entries than that covers, they return anyway and leave the rest to the metadata Durable Object's alarm, which starts at once and also sends those entries' edge updates; `edgePurgeAccepted` is then `false`, unless `purgeBatchWindow` queued the update. Until the alarm reaches an entry, reads of it keep getting the response stored before the call. If the alarm can't be scheduled, the call writes the rest itself before it returns, however long that takes, since nothing else might.
 
 ### Cache keys
 
