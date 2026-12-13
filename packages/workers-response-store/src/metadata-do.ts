@@ -159,6 +159,7 @@ export type CacheMetadataStub = DurableObjectStub & {
     tombstoneSequence?: number,
   ): Promise<TombstoneDrainResult>;
   retryPendingTombstones(): Promise<boolean>;
+  scheduleTombstoneFlush(): Promise<void>;
   listPendingEdgePurges(limit: number, tombstoneSequence?: number): Promise<PurgedEntry[]>;
   markTombstonesEdgePurged(entries: PurgedEntry[]): Promise<void>;
   markTombstonesEdgePurgedThrough(tombstoneSequence: number): Promise<void>;
@@ -861,6 +862,11 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
 
   async retryPendingTombstones(): Promise<boolean> {
     return (await this.flushPendingTombstones()).state !== "none";
+  }
+
+  /** Run the alarm now, to write the R2 updates and send the edge work a caller left queued. */
+  async scheduleTombstoneFlush(): Promise<void> {
+    await this.scheduleCleanupAlarm(Date.now());
   }
 
   /** Whether R2 or edge work is left once this run's batch is flushed, and why. */

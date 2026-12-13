@@ -199,6 +199,8 @@ type ResponseStoreMutationResult = {
 
 `edgePurgeAccepted` reports whether Workers Cache accepted the edge update: a purge for `put()` and `purge()`, or an invalidation for `refresh()` and `invalidate()` (which purges entries without a revalidator). Local Miniflare does not implement `ctx.cache.invalidate()` yet, so `refresh()` and `invalidate()` purge there instead. With [`purgeBatchWindow`](#batched-edge-purges), it reports that the update was queued for the window's batch, except for `refresh()` and `purgeEverything`, which still send theirs.
 
+`invalidate()` and `purge()` rewrite the R2 object of each matching entry for about two seconds before they return. When a selector matches more entries than that covers, they return anyway and leave the rest to the metadata Durable Object's alarm, which starts at once and also sends those entries' edge updates; `edgePurgeAccepted` is then `false`, unless `purgeBatchWindow` queued the update. Until the alarm reaches an entry, reads of it keep getting the response stored before the call.
+
 ### Cache keys
 
 - Keys must be `GET` requests.
@@ -284,7 +286,7 @@ const responseStore = createWorkersResponseStore<Env>({
 });
 ```
 
-`purgeBatchWindow` must be a positive integer, and works in both deployment modes. With it, `put()`, `invalidate()`, and `purge()` update R2 and the metadata as before, but queue their edge purges and invalidations in the metadata Durable Object instead of sending them. When the window opened by the first of them ends, or an earlier metadata alarm runs, it sends everything queued in as few requests as it can: purges and invalidations are separate requests of up to 100 tags each. A refused request is retried about once a minute, so it is eventually sent; requests that went through aren't sent again. Edge responses can therefore stay fresh for up to the window (plus any retries) after the call that changed them; the Response Store itself serves the change at once to any read that reaches it. Each metadata shard sends its own batch. `refresh()` and `purge({ purgeEverything: true })` still send their edge update at once.
+`purgeBatchWindow` must be a positive integer, and works in both deployment modes. With it, `put()`, `invalidate()`, and `purge()` update R2 and the metadata as before, but queue their edge purges and invalidations in the metadata Durable Object instead of sending them. When the window opened by the first of them ends, or an earlier metadata alarm runs, it sends everything queued in as few requests as it can: purges and invalidations are separate requests of up to 100 tags each. A refused request is retried about once a minute, so it is eventually sent; requests that went through aren't sent again. Edge responses can therefore stay fresh for up to the window (plus any retries) after the call that changed them; the Response Store itself serves the change to any read that reaches it once its R2 object is rewritten, at once unless the call [left that to the alarm](#api). Each metadata shard sends its own batch. `refresh()` and `purge({ purgeEverything: true })` still send their edge update at once.
 
 ## Storage and operational behavior
 
