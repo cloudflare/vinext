@@ -54,13 +54,15 @@ const APP_ROUTE_REWRITE_ERROR =
 const APP_ROUTE_NEXT_ERROR =
   "NextResponse.next() was used in a app route handler, this is not supported. See here for more info: https://nextjs.org/docs/messages/next-response-next-in-app-route-handler";
 
-// Like Next.js's sendResponse for a Node response, a route handler's Response
-// never frames the body that is sent. Its body may have been transparently
-// decoded: Node's fetch() decompresses a gzip body but keeps the upstream
-// Content-Length and Content-Encoding, so forwarding them would describe bytes
-// that are no longer there. The server frames (and may compress) the body
-// itself.
-// https://github.com/vercel/next.js/blob/canary/packages/next/src/server/send-response.ts
+// Node's fetch() transparently decompresses a gzip/br/deflate upstream body
+// while leaving the upstream Content-Length and Content-Encoding headers on
+// the returned Response, so forwarding them would describe bytes that are no
+// longer there. Only fetch()-originated responses (which carry a non-empty
+// `response.url` per the Fetch spec, including deduped and cached fetch
+// responses) have transparently decoded bodies; a handler-constructed
+// `new Response(compressed, { headers: { "content-encoding": "gzip" } })` has
+// `response.url === ""` and its Content-Encoding/Content-Length describe the
+// actual bytes it returns. Transfer-Encoding is always hop-by-hop on Node.
 //
 // workerd frames the body itself and keeps Content-Encoding accurate: it
 // ignores a set Content-Length, passes a returned fetch() body through still
@@ -70,21 +72,34 @@ const APP_ROUTE_NEXT_ERROR =
 // and is absent when a Worker build runs on Node through `vinext start`.
 // https://developers.cloudflare.com/workers/runtime-apis/fetch/#passthrough-behavior
 // https://developers.cloudflare.com/workers/runtime-apis/response/
-const ROUTE_HANDLER_FRAMING_HEADERS = ["content-length", "content-encoding", "transfer-encoding"];
+const FETCH_DECODED_FRAMING_HEADERS = ["content-length", "content-encoding", "transfer-encoding"];
+const HOP_BY_HOP_FRAMING_HEADERS = ["transfer-encoding"];
 
-function shouldDropRouteHandlerFramingHeaders(headers: Headers): boolean {
-  if ("WebSocketPair" in globalThis) return false;
-  return ROUTE_HANDLER_FRAMING_HEADERS.some((name) => headers.has(name));
+function isNodeFetchResponse(response: Response): boolean {
+  return Boolean(response.url);
 }
 
-function deleteRouteHandlerFramingHeaders(headers: Headers): void {
-  for (const name of ROUTE_HANDLER_FRAMING_HEADERS) headers.delete(name);
+function getFramingHeadersToDrop(response: Response): readonly string[] {
+  if ("WebSocketPair" in globalThis) return [];
+  return isNodeFetchResponse(response)
+    ? FETCH_DECODED_FRAMING_HEADERS
+    : HOP_BY_HOP_FRAMING_HEADERS;
+}
+
+function shouldDropRouteHandlerFramingHeaders(response: Response): boolean {
+  const headersToDrop = getFramingHeadersToDrop(response);
+  return headersToDrop.some((name) => response.headers.has(name));
+}
+
+function deleteHeaders(headers: Headers, names: readonly string[]): void {
+  for (const name of names) headers.delete(name);
 }
 
 export function stripRouteHandlerFramingHeaders(response: Response): Response {
-  if (!shouldDropRouteHandlerFramingHeaders(response.headers)) return response;
+  const headersToDrop = getFramingHeadersToDrop(response);
+  if (!headersToDrop.some((name) => response.headers.has(name))) return response;
   const headers = new Headers(response.headers);
-  deleteRouteHandlerFramingHeaders(headers);
+  deleteHeaders(headers, headersToDrop);
   return preserveFullyBufferedBodyMetadata(
     response,
     new Response(response.body, {
@@ -177,7 +192,9 @@ export function buildRouteHandlerCachedResponse(
   headers.delete(VINEXT_METADATA_ROUTE_CACHE_HEADER);
   // Only a framework 404 carries the route-miss marker, and none is stored.
   headers.delete(VINEXT_ROUTE_MISS_HEADER);
-  if (shouldDropRouteHandlerFramingHeaders(headers)) deleteRouteHandlerFramingHeaders(headers);
+  if (!("WebSocketPair" in globalThis)) {
+    deleteHeaders(headers, HOP_BY_HOP_FRAMING_HEADERS);
+  }
   setCacheStateHeaders(headers, options.cacheState);
   // HIT/STALE served from the origin store: route the cache header through the
   // CDN adapter (default: identical single Cache-Control). Edge adapters never
@@ -321,12 +338,15 @@ export async function buildAppRouteCacheValue(
 ): Promise<CachedRouteValue> {
   const body = await response.arrayBuffer();
   const headers: CachedRouteValue["headers"] = {};
+  const dropDecodedFetchEncoding =
+    !("WebSocketPair" in globalThis) && isNodeFetchResponse(response);
 
   response.headers.forEach((value, key) => {
     if (
       key === "set-cookie" ||
       key === "connection" ||
       key === "content-length" ||
+      (dropDecodedFetchEncoding && key === "content-encoding") ||
       key === "date" ||
       key === "keep-alive" ||
       key === "transfer-encoding" ||
@@ -366,13 +386,14 @@ export function finalizeRouteHandlerResponse(
     !draftCookie &&
     !isHead &&
     !hasMiddlewareHeader(response.headers) &&
-    !shouldDropRouteHandlerFramingHeaders(response.headers)
+    !shouldDropRouteHandlerFramingHeaders(response)
   ) {
     return response;
   }
 
   const headers = new Headers(response.headers);
-  if (shouldDropRouteHandlerFramingHeaders(headers)) deleteRouteHandlerFramingHeaders(headers);
+  const framingHeadersToDrop = getFramingHeadersToDrop(response);
+  if (framingHeadersToDrop.length > 0) deleteHeaders(headers, framingHeadersToDrop);
   processMiddlewareHeaders(headers);
   applyMutableCookieFallbacks(headers, pendingCookies);
   if (draftCookie) {

@@ -391,8 +391,9 @@ describe("app route handler response helpers", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
   });
 
-  it("drops a returned response's framing headers", async () => {
-    // Node's fetch() decodes a gzip body but keeps the upstream framing headers.
+  it("drops a fetch() response's framing headers on Node", async () => {
+    // Node's fetch() decodes a gzip body but keeps the upstream framing headers,
+    // and marks the Response with a non-empty `url`.
     const response = new Response("decoded body", {
       status: 201,
       statusText: "Created",
@@ -400,7 +401,12 @@ describe("app route handler response helpers", () => {
         "content-type": "text/plain",
         "content-encoding": "gzip",
         "content-length": "4",
+        "transfer-encoding": "chunked",
       },
+    });
+    Object.defineProperty(response, "url", {
+      value: "https://upstream.example/data",
+      configurable: true,
     });
 
     const result = finalizeRouteHandlerResponse(response, {
@@ -414,7 +420,76 @@ describe("app route handler response helpers", () => {
     expect(result.headers.get("content-type")).toBe("text/plain");
     expect(result.headers.has("content-encoding")).toBe(false);
     expect(result.headers.has("content-length")).toBe(false);
+    expect(result.headers.has("transfer-encoding")).toBe(false);
     await expect(result.text()).resolves.toBe("decoded body");
+  });
+
+  it("preserves Content-Encoding and Content-Length on handler-constructed pre-compressed responses", async () => {
+    // Issue #5215: a route handler that compresses its own body constructs a
+    // Response directly (`response.url === ""`). Dropping Content-Encoding
+    // causes prod-server to gzip the already-compressed body a second time.
+    const response = new Response("precompressed-bytes", {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-encoding": "gzip",
+        "content-length": "19",
+      },
+    });
+
+    const result = finalizeRouteHandlerResponse(response, {
+      pendingCookies: [],
+      draftCookie: null,
+      isHead: false,
+    });
+
+    expect(result).toBe(response);
+    expect(result.headers.get("content-encoding")).toBe("gzip");
+    expect(result.headers.get("content-length")).toBe("19");
+
+    // Hop-by-hop Transfer-Encoding is still stripped while preserving Content-Encoding.
+    const withTransferEncoding = new Response("precompressed-bytes", {
+      status: 200,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-encoding": "gzip",
+        "content-length": "19",
+        "transfer-encoding": "chunked",
+      },
+    });
+    const stripped = finalizeRouteHandlerResponse(withTransferEncoding, {
+      pendingCookies: [],
+      draftCookie: null,
+      isHead: false,
+    });
+    expect(stripped.headers.get("content-encoding")).toBe("gzip");
+    expect(stripped.headers.get("content-length")).toBe("19");
+    expect(stripped.headers.has("transfer-encoding")).toBe(false);
+
+    // Cached handler-constructed pre-compressed responses keep Content-Encoding,
+    // while cached fetch() responses drop stale upstream Content-Encoding.
+    const cachedHandler = await buildAppRouteCacheValue(
+      new Response("precompressed-bytes", {
+        headers: { "content-type": "application/json", "content-encoding": "gzip" },
+      }),
+    );
+    expect(cachedHandler.headers["content-encoding"]).toBe("gzip");
+    const replayedHandler = buildRouteHandlerCachedResponse(cachedHandler, {
+      cacheState: "HIT",
+      isHead: false,
+      revalidateSeconds: 60,
+    });
+    expect(replayedHandler.headers.get("content-encoding")).toBe("gzip");
+
+    const fetchRes = new Response("decoded body", {
+      headers: { "content-type": "application/json", "content-encoding": "gzip" },
+    });
+    Object.defineProperty(fetchRes, "url", {
+      value: "https://upstream.example/data",
+      configurable: true,
+    });
+    const cachedFetch = await buildAppRouteCacheValue(fetchRes);
+    expect(cachedFetch.headers["content-encoding"]).toBeUndefined();
   });
 
   it("keeps a returned response's framing headers on Workers", async () => {
