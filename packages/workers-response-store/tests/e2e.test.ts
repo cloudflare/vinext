@@ -971,6 +971,23 @@ test("work handed off to the alarm during a backlog is sent once the backlog is,
   });
 });
 
+test("a failed backlog flush run retries a handed-off flush within the minute, not at once", async () => {
+  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+  const stub = await queueEdgeRows(450, "handoff-failed");
+  assert.equal(await stub.retryPendingTombstones(), true);
+  await worker.fetch("https://user.test/admin/edge-purge?mode=rate-limit");
+  // The alarm runs at once and its edge requests are refused.
+  await stub.scheduleTombstoneFlush();
+  await vi.waitFor(async () => assert.ok((await edgeCallSizes()).length > 0), {
+    interval: 100,
+    timeout: 10_000,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  const retryAt = await stub.getAlarmForTest();
+  assert.ok(retryAt > Date.now() + 50_000, `retry at ${retryAt - Date.now()} ms`);
+  assert.equal((await edgeCallSizes()).length, 1);
+});
+
 test("a purge queued while an invalidation's R2 rewrite runs stays a purge", async () => {
   await worker.fetch("https://user.test/admin/edge-purge?mode=success&metadata-r2-delay-ms=500");
   await put("/batched-merge", "first", { tags: ["batched-merge"] });

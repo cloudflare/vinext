@@ -853,11 +853,13 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
         }),
       );
       // Work queued since this started keeps an earlier flush it scheduled, and work queued during
-      // a backlog the flush it recorded.
+      // a backlog the flush it recorded. A flush already due is retried like the failed run, so a
+      // failure doesn't rerun at once.
       const backlog = await this.ctx.storage.get<EdgeFlushBacklog>(EDGE_FLUSH_BACKLOG_KEY);
-      await this.scheduleCleanupAlarm(
-        Math.min(backlog?.flushAt ?? Infinity, Date.now() + ORPHAN_CLEANUP_RETRY_MS),
-      );
+      const now = Date.now();
+      const flushAt =
+        backlog?.flushAt !== undefined && backlog.flushAt > now ? backlog.flushAt : Infinity;
+      await this.scheduleCleanupAlarm(Math.min(flushAt, now + ORPHAN_CLEANUP_RETRY_MS));
     }
   }
 
