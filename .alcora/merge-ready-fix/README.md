@@ -15,7 +15,8 @@ from an official step, from **Count changes by path**, or from an answer of
 two lenses: one goes deepest on parity with Next.js canary, the other on
 scope and concerns. A question that asks the judges holds unless both answer
 the way that needs no person, so where they disagree, the change is held. It
-posts one thing: the comment that sends fixable concerns back (step 12). A
+posts one thing: the comment that sends fixable concerns back (step 11),
+and it asks one: whether to merge a change over the size limit (step 12). A
 change it doesn't merge stops at the question that held it, and its run
 shows that question and both judges' reports. To see what it would merge without merging
 anything, run it in **Simulate**.
@@ -30,14 +31,14 @@ It needs:
   `issue` output and each pull request's `assignees`), and where the change
   ends up (`into`), **Merge changes** (`pulls.merge`), If conditions
   over lists (`each`, `field`), and a Sandbox step's **Pull requests**
-  (`pull`);
+  (`pull`); and **Ask a person** (`logic.ask`) with actions;
 - the registry's **Count changes by path** (`alcora/count-changes-by-path`).
   Installing the workflow installs it;
 - a project setup command (Settings → Repositories) that keeps a shallow
   sparse clone of Next.js canary in `.nextjs-ref`, and **Sandbox snapshot**
   on, so the judges start from a snapshot that holds it. Without the clone
   the judges fail rather than judge (see the Merge judge's README);
-- **Address PR review** 2.2 or later, whose **Merge judge sent it back**
+- **Address PR review** 3.1 or later, whose **Merge judge sent it back**
   trigger takes the move that sends concerns back.
 
 ## When a change is ready
@@ -61,7 +62,7 @@ It needs:
    Assigning the issue or any of its pull requests hands the change to a
    person, so nothing happens. Neither does it when the issue has left
    Change ready, or has the `merge judge: maintainer's call` label, which a
-   send-back puts there (step 12). Such a change waits for a maintainer:
+   send-back puts there (step 11). Such a change waits for a maintainer:
    they merge it by hand, as any change this workflow holds, or take the
    label off, and the change is judged again the next time Address PR
    review moves it to Change ready (its next approved head).
@@ -84,16 +85,15 @@ It needs:
 
    AGENTS.md, lint plugins, Playwright configs, package.json files and the
    lockfile aren't held for being touched. A new dependency is held after
-   the judge (11).
+   the judges (10).
 
 9. **Touches CI, release or the merge workflow?** Held for any `guarded`
    file.
-10. **Over 350 source lines, or not counted whole?** Tests, fixtures and
-    docs have no limit. Held when the forge didn't list every file.
 
-    No sandbox starts and no model runs before this point.
+   No sandbox starts and no model runs before this point. The size limit
+   comes after the judges (12), so a large change is judged too.
 
-11. **Judge the change: parity** and **Judge the change: scope** (Merge
+10. **Judge the change: parity** and **Judge the change: scope** (Merge
     judge, two sandboxes side by side with no forge access, started from the
     snapshot) are each given the pull requests in their **Pull requests**.
     Each reads every one's diff against its own merge base, what was said on
@@ -113,10 +113,10 @@ It needs:
 
     Both `report`s are on the run. The questions after them wait for both.
 
-12. **Their answers**, each a question, in turn:
+11. **Their answers**, each a question, in turn:
     - _Adds a dependency?_ No: no package new to a `package.json`, and none
       moved to a new source (off its workspace, to an `npm:` alias, or to git
-      or a URL). The skill finds this from each `package.json` without the
+      or a URL). The judge's template finds this from each `package.json` without the
       model.
     - _Both judges read the same heads and Next.js canary?_ Yes: their
       answers only count together when they judged the same thing against
@@ -163,7 +163,19 @@ It needs:
     The first that isn't the answer needing no person leaves the change to
     a maintainer.
 
-13. **Check merge state again**, once the judges are done, and **Still nobody
+12. **Over 350 source lines, or not counted whole?** Tests, fixtures and
+    docs have no limit. A count is whole when the forge listed every file.
+    A change within the limit, counted whole, goes on to the merge. Any
+    other, which the judges and every other question would merge, waits on
+    **Merge it at this size?** (Ask a person), which asks the project's
+    members in Alcora: it shows the source lines (and whether every file was counted),
+    the change's first pull request, both judges' kinds and both reports.
+    **Merge it** goes on to the merge, through the same takeover check as any
+    other. **Leave it with me**, or no answer within a week, leaves the
+    change in Change ready. A newer move to Change ready cancels a run still
+    waiting, and asks again if that run gets this far.
+13. **Check merge state again**, once the judges are done (and a maintainer
+    has answered, for a large change), and **Still nobody
     assigned, in Change ready, not confidential?** asks steps 3 and 5 of
     what it reads now. A person who took the change over, moved its issue
     or made it confidential while the judges ran stops the merge here. It ends the run too when the change
@@ -182,7 +194,7 @@ It needs:
 In every case but a merge or a send-back, the issue stays in Change ready,
 where the Inbox lists it for the maintainers.
 
-## Knobs
+## Variables
 
 - **Guidance:** the project's rules both judges read, `AGENTS.md` by
   default. Its "Parity Target, Scope and Accepted Deviations" section is the
@@ -205,6 +217,8 @@ tests, docs or guarded, change Count changes by path's groups.
 - Examples count as source.
 - A takeover in the moment between step 13's question and the merge isn't
   seen.
+- A large change runs both judges before the size question, so it costs
+  their sandboxes even when a maintainer then leaves it.
 
 ## Not done here
 

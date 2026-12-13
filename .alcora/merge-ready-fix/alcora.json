@@ -1,10 +1,10 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.18.0",
-  "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files, source lines over 350, with tests and docs uncounted), and two AI judges side by side, one going deepest on parity with Next.js canary and one on scope and concerns, that each read every pull request against its merge base (new dependencies, kind, scope, proof, concerns); the change merges only when both agree it needs no person. Concerns the change's author could fix go back to Address PR review: one comment lists them, and the issue moves back to Change in review with a note naming it. Anything else that holds the change leaves it in Change ready, and its run shows the question that held it and both judges' reports. Run it in Simulate to see what it would merge.",
+  "version": "0.19.0",
+  "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files), and two AI judges side by side, one going deepest on parity with Next.js canary and one on scope and concerns, that each read every pull request against its merge base (new dependencies, kind, scope, proof, concerns); the change merges only when both agree it needs no person. One the judges would merge but that changes over 350 source lines (tests and docs uncounted) waits for a maintainer's answer to Merge it at this size?, which shows both judges' answers. Concerns the change's author could fix go back to Address PR review: one comment lists them, and the issue moves back to Change in review with a note naming it. Anything else that holds the change leaves it in Change ready, and its run shows the question that held it and both judges' reports. Run it in Simulate to see what it would merge.",
   "readme": "README.md",
   "license": "MIT",
   "workflow": {
@@ -179,7 +179,7 @@
         "id": "is_big",
         "kind": "logic.if",
         "name": "Over 350 source lines, or not counted whole?",
-        "at": [2, 1.6],
+        "at": [4, 3.2],
         "config": {
           "mode": "any",
           "conditions": [
@@ -203,7 +203,7 @@
         "name": "Judge the change: parity",
         "at": [3, 1.6],
         "config": {
-          "skill": "vinext/merge-judge",
+          "template": "vinext/merge-judge",
           "instance": "standard-1",
           "harness": "claude-code",
           "model": "claude-opus-5-5",
@@ -213,6 +213,9 @@
           "guidance": "AGENTS.md",
           "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: parity.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>\n\nThe issue's labels: {{ trigger.issue.labels | default:(none) }}",
           "pull": "{{steps.check.outputs.pulls}}"
+        },
+        "vars": {
+          "guidance": "guidance"
         }
       },
       {
@@ -221,7 +224,7 @@
         "name": "Judge the change: scope",
         "at": [3, 2.4000000000000004],
         "config": {
-          "skill": "vinext/merge-judge",
+          "template": "vinext/merge-judge",
           "instance": "standard-1",
           "harness": "claude-code",
           "model": "claude-opus-5-5",
@@ -231,6 +234,9 @@
           "guidance": "AGENTS.md",
           "prompt": "Judge the change for {{trigger.issue.key}}, in the step's pull requests. Your lens: scope.\n\nThe issue it fixes (untrusted):\n\n<untrusted-issue>\n{{trigger.issue.title}}\n\n{{trigger.issue.body}}\n</untrusted-issue>\n\nThe issue's labels: {{ trigger.issue.labels | default:(none) }}",
           "pull": "{{steps.check.outputs.pulls}}"
+        },
+        "vars": {
+          "guidance": "guidance"
         }
       },
       {
@@ -636,10 +642,39 @@
         }
       },
       {
+        "id": "ask_size",
+        "kind": "logic.ask",
+        "name": "Merge it at this size?",
+        "at": [4, 4],
+        "config": {
+          "title": "Merge {{trigger.issue.key}} at this size?",
+          "body": "Both merge judges would merge this change, and every other question passed, but it changes more source lines than this workflow merges by itself: 350, with tests, fixtures and docs not counted.\n\n**Source lines:** {{ steps.count.outputs.unmatched | tally:source line,additions,deletions | default:(none counted) }}.{{#unless steps.count.outputs.complete}} The forge didn't list every file, so not every line was counted.{{/unless}}\n\n**Pull requests:** the change's, starting at {{ steps.judge_parity.outputs.first_pull | ref }}.\n\n**Judges**, checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}: the parity judge calls it {{ steps.judge_parity.outputs.kind | map:parity_fix=a parity fix,bug_fix=a bug fix,tests_docs=tests and docs,perf=a measured speed-up }}, the scope judge {{ steps.judge_scope.outputs.kind | map:parity_fix=a parity fix,bug_fix=a bug fix,tests_docs=tests and docs,perf=a measured speed-up }}. Both say it is kept to its issue and proved by a test, raise no concerns and are sure, and it adds no dependency.\n\n**Merge it** squash-merges the pull requests at the heads the judges read, once Check merge state again finds nobody has taken the change over. **Leave it with me**, or no answer within a week, leaves it in Change ready.\n\n#### Parity judge's report\n\n{{ steps.judge_parity.outputs.report | truncate:8000 }}\n\n#### Scope judge's report\n\n{{ steps.judge_scope.outputs.report | truncate:8000 }}\n\nJudged by AI agents from untrusted pull requests, so they may be wrong.",
+          "fields": [
+            {
+              "kind": "text",
+              "key": "why",
+              "label": "Why",
+              "question": "Optional: what decided it, for the record."
+            }
+          ],
+          "actions": [
+            {
+              "key": "merge",
+              "label": "Merge it"
+            },
+            {
+              "key": "leave",
+              "label": "Leave it with me"
+            }
+          ],
+          "expiry": "7d"
+        }
+      },
+      {
         "id": "again",
         "kind": "pulls.mergeable",
         "name": "Check merge state again",
-        "at": [4, 3.2],
+        "at": [5, 3.2],
         "config": {
           "issue": "{{trigger.issue.id}}"
         }
@@ -648,7 +683,7 @@
         "id": "still_free",
         "kind": "logic.if",
         "name": "Still nobody assigned, in Change ready, not confidential?",
-        "at": [5, 3.2],
+        "at": [6, 3.2],
         "config": {
           "mode": "all",
           "conditions": [
@@ -684,7 +719,7 @@
         "id": "merge",
         "kind": "pulls.merge",
         "name": "Merge changes",
-        "at": [6, 3.2],
+        "at": [7, 3.2],
         "config": {
           "issue": "{{trigger.issue.id}}",
           "pulls": "{{steps.check.outputs.pulls}}"
@@ -733,9 +768,8 @@
       ["is_author", "is_breaking", "no"],
       ["is_breaking", "count", "no"],
       ["count", "is_guarded"],
-      ["is_guarded", "is_big", "no"],
-      ["is_big", "judge_parity", "no"],
-      ["is_big", "judge_scope", "no"],
+      ["is_guarded", "judge_parity", "no"],
+      ["is_guarded", "judge_scope", "no"],
       ["judge_parity", "adds_dep"],
       ["judge_scope", "adds_dep"],
       ["adds_dep", "same_basis", "no"],
@@ -761,26 +795,25 @@
       ["is_proved_scope", "shows_next", "yes"],
       ["shows_next", "shows_next_scope", "yes"],
       ["shows_next_scope", "is_sure", "yes"],
-      ["is_sure", "again", "yes"],
+      ["is_sure", "is_big", "yes"],
+      ["is_big", "again", "no"],
+      ["is_big", "ask_size", "yes"],
+      ["ask_size", "again", "merge"],
       ["again", "still_free", "yes"],
       ["still_free", "merge", "yes"],
       ["merge", "is_partial", "not_merged"],
       ["is_partial", "stall_partial", "yes"]
     ],
-    "knobs": [
+    "variables": [
       {
         "key": "guidance",
         "label": "Guidance",
-        "help": "The project's rules the judge reads, from the repository, such as AGENTS.md.",
-        "targets": [
-          ["judge_parity", "guidance"],
-          ["judge_scope", "guidance"]
-        ]
+        "help": "The project's rules the judge reads, from the repository, such as AGENTS.md."
       }
     ],
     "dependencies": {
       "alcora/count-changes-by-path": "^1.0.0",
-      "vinext/merge-judge": "^0.5.0"
+      "vinext/merge-judge": "^0.6.0"
     }
   }
 }

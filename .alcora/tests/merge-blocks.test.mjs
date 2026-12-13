@@ -224,8 +224,8 @@ void describe("The judge's answer", () => {
       concerns: [{ id: "other", fixable: true, evidence: "@a ".repeat(1000) }],
     }).concerns[0].evidence;
     assert.ok(mentions.length <= 600, String(mentions.length));
-    const limit = judgeSpec.skill.outputs.find((o) => o.name === "fixable").truncate;
-    assert.equal(judgeSpec.skill.outputs.find((o) => o.name === "unfixable").truncate, limit);
+    const limit = judgeSpec.template.outputs.find((o) => o.name === "fixable").truncate;
+    assert.equal(judgeSpec.template.outputs.find((o) => o.name === "unfixable").truncate, limit);
     assert.ok(out.fixable.length <= limit, `${out.fixable.length} > ${limit}`);
     assert.equal(out.fixable.split("\n").length, out.fixable_count);
   });
@@ -240,12 +240,12 @@ void describe("The judge's answer", () => {
     assert.match(out.concerns.at(-1).evidence, /5 more concerns left out/);
   });
 
-  void it("knows the same values as the skill's outputs and its instructions", () => {
+  void it("knows the same values as the template's outputs and its instructions", () => {
     const values = (name) =>
-      judgeSpec.skill.outputs.find((o) => o.name === name).values.map((v) => v.value);
+      judgeSpec.template.outputs.find((o) => o.name === name).values.map((v) => v.value);
     assert.deepEqual(values("kind"), KINDS);
     assert.deepEqual(values("scope"), SCOPES);
-    const outputs = Object.fromEntries(judgeSpec.skill.outputs.map((o) => [o.name, o]));
+    const outputs = Object.fromEntries(judgeSpec.template.outputs.map((o) => [o.name, o]));
     for (const name of ["fixable_count", "fixable", "next_ref"]) assert.ok(outputs[name], name);
     // Judge text that reaches a comment or a prompt is marked as from outside.
     assert.equal(outputs.fixable.untrusted, true);
@@ -255,7 +255,7 @@ void describe("The judge's answer", () => {
     for (const id of ["out_of_scope_change", "diverges_from_next"]) assert.ok(FIXABLE.has(id), id);
     // Follow-ups come from Alcora's own tool (the step's reserved follow_ups), never the answer.
     assert.equal(outputs.follow_ups, undefined);
-    const judgePhase = judgeSpec.skill.phases.find((p) => p.agent);
+    const judgePhase = judgeSpec.template.phases.find((p) => p.agent);
     assert.equal(judgePhase.agent.followUps, true);
     assert.deepEqual(outputs.concerns.fields, ["id", "fixable", "evidence"]);
     const instructions = readFileSync(path.join(here, "../merge-judge/instructions.md"), "utf8");
@@ -473,7 +473,7 @@ void describe("The judge's answer", () => {
 });
 
 void describe("The workflow's questions", () => {
-  const judgeOutputs = Object.fromEntries(judgeSpec.skill.outputs.map((o) => [o.name, o]));
+  const judgeOutputs = Object.fromEntries(judgeSpec.template.outputs.map((o) => [o.name, o]));
   /** Each step between Check merge state and the judge, and the branch that goes on. */
   const GATES = [
     ["into_main", "yes"],
@@ -482,7 +482,6 @@ void describe("The workflow's questions", () => {
     ["is_breaking", "no"],
     ["count", undefined],
     ["is_guarded", "no"],
-    ["is_big", "no"],
   ];
 
   void it("checks the issue's merge state, then holds at each fact in turn before the judge", () => {
@@ -503,7 +502,7 @@ void describe("The workflow's questions", () => {
     }
     // Both judges start side by side, and the questions after them wait for both.
     assert.deepEqual(
-      workflow.edges.filter((e) => e[0] === "is_big").map((e) => e[1]),
+      workflow.edges.filter((e) => e[0] === "is_guarded").map((e) => e[1]),
       JUDGES,
     );
     assert.deepEqual(
@@ -617,18 +616,21 @@ void describe("The workflow's questions", () => {
 
   void it("merges only when no dependency is added and both judges' answers need no person", () => {
     const line = [];
-    const on = { adds_dep: "no", has_fixable: "no", has_concerns: "no" };
+    const on = { adds_dep: "no", has_fixable: "no", has_concerns: "no", is_big: "no" };
     for (let at = next("judge_parity", undefined); at !== "again"; at = next(at, on[at] ?? "yes")) {
       assert.ok(at, "the line ends before Check merge state again");
       line.push(at);
-      // Only the fixable question goes on both ways: its yes sends the change back.
-      if (at !== "has_fixable")
+      // Only the fixable question and the size question go on both ways: the first's yes sends
+      // the change back, the second's asks a maintainer.
+      if (at !== "has_fixable" && at !== "is_big")
         assert.equal(
           workflow.edges.filter((e) => e[0] === at).length,
           1,
           `${at} holds on its other branch`,
         );
       const asked = new Set();
+      // The size question asks Count changes by path, not the judges.
+      if (at === "is_big") continue;
       for (const c of node(at).config.conditions) {
         const [, judge, name] =
           /^steps\.(judge_parity|judge_scope)\.outputs\.(\w+)$/.exec(c.path) ?? [];
@@ -666,6 +668,7 @@ void describe("The workflow's questions", () => {
       "shows_next",
       "shows_next_scope",
       "is_sure",
+      "is_big",
     ]);
     // The two answers count together only when both judges read the same heads and canary.
     assert.deepEqual(node("same_basis").config.conditions, [
@@ -719,21 +722,25 @@ void describe("The workflow's questions", () => {
   void it("gives each judge the pull requests Check merge state read, its lens, and the snapshot", () => {
     for (const id of JUDGES) {
       const judge = node(id).config;
-      assert.equal(judge.skill, "vinext/merge-judge");
+      assert.equal(judge.template, "vinext/merge-judge");
       assert.equal(judge.pull, "{{steps.check.outputs.pulls}}");
       assert.equal(judge.base, undefined);
       assert.equal(judge.start, "snapshot");
       const lens = id.replace("judge_", "");
       assert.equal(
         judge.prompt,
-        judgeSpec.skill.defaults.prompt.replace("Your lens: parity.", `Your lens: ${lens}.`),
+        judgeSpec.template.defaults.prompt.replace("Your lens: parity.", `Your lens: ${lens}.`),
       );
     }
-    assert.equal(judgeSpec.skill.needsBase, false);
-    assert.deepEqual(judgeSpec.skill.starts, ["snapshot", "setup"]);
+    assert.equal(judgeSpec.template.needsBase, false);
+    assert.deepEqual(judgeSpec.template.starts, ["snapshot", "setup"]);
     // The project's setup commands, which keep the canary clone, run before the diff.
-    assert.deepEqual(judgeSpec.skill.phases[0], { id: "setup", label: "Setup", builtin: "setup" });
-    assert.doesNotMatch(JSON.stringify(judgeSpec.skill.defaults), /steps\./);
+    assert.deepEqual(judgeSpec.template.phases[0], {
+      id: "setup",
+      label: "Setup",
+      builtin: "setup",
+    });
+    assert.doesNotMatch(JSON.stringify(judgeSpec.template.defaults), /steps\./);
     const steps = new Set(workflow.nodes.map((n) => n.id));
     for (const [, id] of JSON.stringify(workflow.nodes).matchAll(/steps\.(\w+)\./g))
       assert.ok(steps.has(id), id);
@@ -854,6 +861,44 @@ void describe("The workflow's questions", () => {
     assert.ok(back.note.startsWith(prefix.value));
   });
 
+  void it("asks a maintainer before merging a change over the size limit the judges would merge", () => {
+    // The judges run whatever the change's size: only an answer that would merge meets the limit.
+    assert.equal(
+      workflow.edges.some((e) => e[1] === "is_big" && e[0] !== "is_sure"),
+      false,
+    );
+    assert.deepEqual(
+      workflow.edges.filter((e) => e[0] === "is_big").map((e) => [e[2], e[1]]),
+      [
+        ["no", "again"],
+        ["yes", "ask_size"],
+      ],
+    );
+    const ask = node("ask_size");
+    assert.equal(ask.kind, "logic.ask");
+    assert.deepEqual(
+      ask.config.actions.map((a) => a.key),
+      ["merge", "leave"],
+    );
+    // Only Merge it goes on, to the same takeover check as any merge; Leave it and no answer stop.
+    assert.deepEqual(
+      workflow.edges.filter((e) => e[0] === "ask_size"),
+      [["ask_size", "again", "merge"]],
+    );
+    // It shows the count, whether it was whole, and both judges' answers and reports.
+    const body = ask.config.body;
+    assert.match(
+      body,
+      /\{\{ steps\.count\.outputs\.unmatched \| tally:source line,additions,deletions/,
+    );
+    assert.match(body, /\{\{#unless steps\.count\.outputs\.complete\}\}/);
+    for (const id of JUDGES) {
+      assert.ok(body.includes(`{{ steps.${id}.outputs.kind |`), id);
+      assert.ok(body.includes(`{{ steps.${id}.outputs.report | truncate:8000 }}`), id);
+    }
+    assert.ok(ask.config.fields.length >= 1);
+  });
+
   void it("merges what the first Check merge state read, and stalls a change merged part way", () => {
     assert.deepEqual(
       workflow.edges.filter((e) => e[1] === "merge"),
@@ -867,7 +912,8 @@ void describe("The workflow's questions", () => {
       workflow.edges.filter((e) => e[0] === "merge"),
       [["merge", "is_partial", "not_merged"]],
     );
-    assert.equal(next("is_sure", "yes"), "again");
+    assert.equal(next("is_sure", "yes"), "is_big");
+    assert.equal(next("is_big", "no"), "again");
     assert.equal(next("again", "yes"), "still_free");
     assert.equal(next("is_partial", "yes"), "stall_partial");
     assert.match(node("stall_partial").config.note, /steps\.merge\.outputs\.problem/);
@@ -920,7 +966,8 @@ void describe("Address PR review takes back what the merge judge sent", () => {
 
   void it("continues the change's sandbox, reading only the comment the note names", () => {
     const step = addressNode("judge_address").config;
-    assert.equal(step.skill, "alcora/implement-change");
+    assert.equal(step.template, "alcora/implement-change");
+    assert.equal(step.mainSkill, "local/implement-change");
     assert.equal(step.start, "continue");
     // The pull requests as they are now, not as the move named them: a queued run starts later.
     assert.equal(step.pull, "{{steps.judge_state.outputs.pulls}}");
@@ -932,16 +979,10 @@ void describe("Address PR review takes back what the merge judge sent", () => {
     );
     assert.match(step.prompt, /Read only that comment/);
     assert.match(step.prompt, /author is `alcora-dev\[bot\]`/);
-    assert.ok(
-      address.knobs
-        .find((k) => k.key === "guidance")
-        .targets.some(([id]) => id === "judge_address"),
-    );
-    // The approver policy applies to the review state read before Ready, as to the first.
-    assert.deepEqual(address.knobs.find((k) => k.key === "approvers").targets, [
-      ["approvals", "approvedBy"],
-      ["judge_approvals", "approvedBy"],
-    ]);
+    // The project's guidance and approver policy apply to it as to the first round.
+    assert.deepEqual(addressNode("judge_address").vars, { guidance: "guidance" });
+    assert.deepEqual(addressNode("judge_approvals").vars, { approvedBy: "approvers" });
+    assert.deepEqual(addressNode("approvals").vars, { approvedBy: "approvers" });
   });
 
   void it("posts the answer, makes an unchanged change ready again, and stalls what needs a person", () => {
