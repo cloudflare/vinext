@@ -16,7 +16,7 @@
  *   honours `config.api?.bodyParser !== false` and
  *   `config.api?.bodyParser?.sizeLimit`.
  */
-import { PassThrough, Transform } from "node:stream";
+import { PassThrough, Readable, Transform } from "node:stream";
 import { Buffer } from "node:buffer";
 import http from "node:http";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -293,14 +293,22 @@ describe("handleApiRoute body parser config (Node/dev path)", () => {
     "returns 400 without reporting a server error when the upload fails %s",
     async (timing) => {
       const handler = vi.fn();
-      const req = mockReq("POST", "/api/upload", "partial upload", {
-        "content-type": "text/plain",
-      });
+      const req = Object.assign(
+        new Readable({
+          read() {
+            this.push(Buffer.from("partial upload"));
+            this.destroy(new Error("connection reset"));
+          },
+        }),
+        {
+          method: "POST",
+          url: "/api/upload",
+          headers: { "content-type": "text/plain" },
+        },
+      ) as http.IncomingMessage;
       if (timing === "before parsing") {
         req.on("error", () => {});
         req.destroy(new Error("connection reset"));
-      } else {
-        req.once("data", () => req.destroy(new Error("connection reset")));
       }
       const res = mockRes();
 
