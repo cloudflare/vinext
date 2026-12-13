@@ -96,7 +96,8 @@ A bug in a web page, and a performance problem, each have a way of their own:
 [references/reproducing.md](references/reproducing.md). Its example command is generic. In Vinext, serve the page from a
 checked-in fixture and run the spec with the repository's Playwright
 set-up, which starts and stops the fixture's server on its own port:
-`PLAYWRIGHT_PROJECT=<name> vp exec playwright test --project=<name> <spec>`.
+`PLAYWRIGHT_PROJECT=<name> vp exec playwright test --project=<name> --no-deps <spec>`
+(`--no-deps` keeps the project's isolated HMR specs from running too).
 A performance report is only worth a fix when there is a measurable end-to-end
 gain.
 
