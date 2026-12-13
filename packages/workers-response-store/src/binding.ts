@@ -1956,15 +1956,54 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     reservations: DrainedReservation[],
     failures: unknown[],
   ): Promise<boolean> {
-    const left = reservations.filter(({ drained }) => !drained);
-    const scheduled = await Promise.allSettled(
-      left.map(({ metadata }) => metadata.scheduleTombstoneFlush()),
+    const handled = await Promise.all(
+      reservations
+        .filter(({ drained }) => !drained)
+        .map(async ({ metadata, reservation }) => {
+          try {
+            await metadata.scheduleTombstoneFlush();
+          } catch {
+            // Without the alarm nothing may retry the work (a purge's entries no longer match its
+            // selectors), so write it all now instead.
+            return this.drainRemaining(metadata, reservation, failures);
+          }
+          // With `purgeBatchWindow`, the update was queued for the alarm either way.
+          return reservation.edgeFlushScheduled === true;
+        }),
     );
-    for (const result of scheduled) {
-      if (result.status === "rejected") failures.push(result.reason);
+    return handled.every(Boolean);
+  }
+
+  /**
+   * Write all of a reservation's R2 work still queued and send its edge updates, collecting
+   * failures. Returns whether every edge update was accepted or queued.
+   */
+  private async drainRemaining(
+    metadata: CacheMetadataStub,
+    reservation: PurgeReservation,
+    failures: unknown[],
+  ): Promise<boolean> {
+    let cursor: string | undefined;
+    try {
+      for (;;) {
+        const drained = await metadata.drainPendingTombstones(
+          PURGE_TOMBSTONE_BATCH_SIZE,
+          undefined,
+          cursor,
+          reservation.tombstoneSequence,
+        );
+        cursor = drained.cursor;
+        failures.push(...drained.failures.map((failure) => new Error(failure)));
+        if (drained.pending.length < PURGE_TOMBSTONE_BATCH_SIZE) break;
+      }
+      return (
+        reservation.edgeFlushScheduled === true ||
+        (await this.purgePendingEdgeEntries(metadata, reservation.tombstoneSequence))
+      );
+    } catch (error) {
+      failures.push(error);
+      return false;
     }
-    // With `purgeBatchWindow`, the update was queued for the alarm either way.
-    return left.every(({ reservation }) => reservation.edgeFlushScheduled);
   }
 
   /**

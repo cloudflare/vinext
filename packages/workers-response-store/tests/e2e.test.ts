@@ -826,16 +826,21 @@ test("a purge marks the edge requests that were accepted before one was refused"
   assert.equal(await metadataRowCount("pending_r2_tombstones"), 1);
 });
 
+async function putTagged(tag: string, count: number): Promise<string[]> {
+  const paths = Array.from({ length: count }, (_, index) => `/${tag}/${index}`);
+  for (let start = 0; start < paths.length; start += 30) {
+    await Promise.all(
+      paths.slice(start, start + 30).map((path) => put(path, "first", { tags: [tag] })),
+    );
+  }
+  return paths;
+}
+
 for (const operation of ["invalidate", "purge"] as const) {
   test(`${operation}() leaves the R2 rewrites past its inline budget to the metadata alarm`, async () => {
     await worker.fetch("https://user.test/admin/edge-purge?mode=success");
     const tag = `broad-${operation}`;
-    const paths = Array.from({ length: 120 }, (_, index) => `/${tag}/${index}`);
-    for (let start = 0; start < paths.length; start += 30) {
-      await Promise.all(
-        paths.slice(start, start + 30).map((path) => put(path, "first", { tags: [tag] })),
-      );
-    }
+    const paths = await putTagged(tag, 120);
     // Each rewrite takes at least 200 ms here, so about two seconds of them can't reach every
     // entry, six at a time.
     await worker.fetch("https://user.test/admin/edge-purge?mode=success&metadata-r2-delay-ms=100");
@@ -882,6 +887,21 @@ for (const operation of ["invalidate", "purge"] as const) {
     }
   });
 }
+
+test("purge() writes the R2 work past its inline budget itself when the alarm can't be scheduled", async () => {
+  await worker.fetch("https://user.test/admin/edge-purge?mode=success");
+  const paths = await putTagged("broad-unscheduled", 120);
+  // A retried purge of the tag matches nothing, so no later call would reach these rows either.
+  await worker.fetch(
+    "https://user.test/admin/edge-purge?mode=success&fail-alarm&metadata-r2-delay-ms=100",
+  );
+  const { response, json } = await purge({ tags: ["broad-unscheduled"] });
+  assert.equal(response.status, 200, JSON.stringify(json));
+  assert.deepEqual(json, { backingStoreUpdated: true, edgePurgeAccepted: true });
+  assert.equal(await metadataRowCount("pending_r2_tombstones"), 0);
+  assert.equal((await edgeCallTags()).flatMap(({ tags }) => tags).length, paths.length);
+  for (const path of paths) assert.equal((await read(path)).status, 404);
+});
 
 test("a backlog's later flush runs leave edge work queued during it for its own flush", async () => {
   await worker.fetch("https://user.test/admin/edge-purge?mode=success");
