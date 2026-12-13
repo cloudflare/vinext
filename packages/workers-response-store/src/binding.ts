@@ -437,6 +437,14 @@ function notModifiedResponse(response: Response): Response {
 const BACKGROUND_REVALIDATION_LEASE_MS = 30_000;
 const CACHE_PURGE_BATCH_SIZE = 100;
 const PURGE_TOMBSTONE_BATCH_SIZE = 400;
+/**
+ * How long `invalidate()` and `purge()` rewrite matched R2 objects before leaving the rest to the
+ * metadata alarm. Each rewrite reads and writes a whole object, so a selector matching thousands of
+ * entries takes minutes, longer than a caller can wait.
+ */
+const INLINE_TOMBSTONE_DRAIN_MS = 2_000;
+/** Rewrites per inline batch: a few rounds of R2 concurrency, so a batch overruns the budget little. */
+const INLINE_TOMBSTONE_BATCH_SIZE = 36;
 const REFRESH_CONCURRENCY = 6;
 const ISOLATE_MISS_CACHE_CAPACITY = 1_024;
 const ISOLATE_MISS_CACHE_TTL_MS = 1_000;
@@ -1875,14 +1883,14 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         : invalidatedAt + Math.ceil(options.expire * 1000);
     const selectors = { tags: options.tags, pathPrefixes: options.pathPrefixes };
     const edgeFlushAt = this.edgeFlushAt();
-    const { failures, reservations } = await this.drainReservations(
+    const { deferred, failures, reservations } = await this.drainReservations(
       await Promise.allSettled(
         this.getMetadataShards().map((metadata) =>
           metadata.invalidateMatching(selectors, invalidatedAt, expiresAt, edgeFlushAt),
         ),
       ),
     );
-    const edgePurgeAccepted = await this.updatePendingEdges(reservations, failures);
+    const edgePurgeAccepted = (await this.updatePendingEdges(reservations, failures)) && !deferred;
 
     if (failures.length) {
       throw new AggregateError(failures, "One or more metadata shards failed to invalidate");
@@ -1894,11 +1902,17 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     };
   }
 
-  /** Write each shard's queued R2 tombstones and stale rewrites in bounded batches. */
+  /**
+   * Write each shard's queued R2 tombstones and stale rewrites in bounded batches, for up to
+   * `INLINE_TOMBSTONE_DRAIN_MS`. A shard with rewrites left starts its alarm, which writes them and
+   * then sends their edge updates, as it retries failed ones; `deferred` reports that.
+   */
   private async drainReservations(settled: PromiseSettledResult<PurgeReservation>[]): Promise<{
+    deferred: boolean;
     failures: unknown[];
     reservations: { metadata: CacheMetadataStub; reservation: PurgeReservation }[];
   }> {
+    const deadline = Date.now() + INLINE_TOMBSTONE_DRAIN_MS;
     const failures: unknown[] = settled.flatMap((result) =>
       result.status === "rejected" ? [result.reason] : [],
     );
@@ -1907,13 +1921,18 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         ? [{ metadata: this.getMetadataShard(index), reservation: result.value }]
         : [],
     );
+    const handedOff: CacheMetadataStub[] = [];
     for (const { metadata, reservation } of reservations) {
-      const batchCount = Math.ceil(reservation.pendingTombstones / PURGE_TOMBSTONE_BATCH_SIZE);
+      const batchCount = Math.ceil(reservation.pendingTombstones / INLINE_TOMBSTONE_BATCH_SIZE);
       let cursor: string | undefined;
       for (let batch = 0; batch < batchCount; batch++) {
+        if (Date.now() >= deadline) {
+          handedOff.push(metadata);
+          break;
+        }
         try {
           const drained = await metadata.drainPendingTombstones(
-            PURGE_TOMBSTONE_BATCH_SIZE,
+            INLINE_TOMBSTONE_BATCH_SIZE,
             undefined,
             cursor,
             reservation.tombstoneSequence,
@@ -1925,7 +1944,20 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
         }
       }
     }
-    return { failures, reservations };
+    // Each reservation already scheduled the alarm as a fallback; start it now instead.
+    for (const result of await Promise.allSettled(
+      handedOff.map((metadata) => metadata.flushPendingTombstonesNow()),
+    )) {
+      if (result.status === "rejected") {
+        console.error(
+          JSON.stringify({
+            message: "Workers Response Store cleanup scheduling failed",
+            error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+          }),
+        );
+      }
+    }
+    return { deferred: handedOff.length > 0, failures, reservations };
   }
 
   /**
@@ -1964,7 +1996,7 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
     const invalidatedAt = Date.now();
     // A purge of everything is one edge request, so it isn't queued.
     const edgeFlushAt = options.purgeEverything ? undefined : this.edgeFlushAt();
-    const { failures, reservations } = await this.drainReservations(
+    const { deferred, failures, reservations } = await this.drainReservations(
       await Promise.allSettled(
         this.getMetadataShards().map((metadata) =>
           metadata.purgeMatching(options, invalidatedAt, edgeFlushAt),
@@ -2003,7 +2035,8 @@ export class ResponseStoreBinding extends WorkerEntrypoint<
       backingStoreUpdated: reservations.some(
         ({ reservation }) => reservation.backingStoreUpdated || reservation.pendingTombstones > 0,
       ),
-      edgePurgeAccepted,
+      // Edge copies of entries the alarm hasn't rewritten yet are updated once it has.
+      edgePurgeAccepted: edgePurgeAccepted && !deferred,
     };
   }
 }

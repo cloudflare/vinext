@@ -3684,6 +3684,58 @@ test("purge batches more entries than the SQL and R2 drain limits", async () => 
   assert.equal((await r2Objects()).objects.length, 401);
 });
 
+async function pendingR2Rewrites(): Promise<number> {
+  const storage = await mf.unsafeGetDurableObjectStorage("user-worker", "CacheMetadata", {
+    name: metadataName,
+  });
+  const [{ count }] = (await storage.exec(
+    "SELECT COUNT(*) AS count FROM pending_r2_tombstones WHERE r2_complete = 0",
+  )) as { count: number }[];
+  return count;
+}
+
+for (const mutation of ["invalidate", "purge"] as const) {
+  test(`${mutation} leaves the R2 rewrites past its time budget to the alarm`, async () => {
+    const paths = Array.from({ length: 200 }, (_, index) => `/large-${mutation}/${index}`);
+    await worker.fetch("https://user.test/admin/edge-purge?mode=success&invalidate");
+    await Promise.all(
+      paths.map((path) =>
+        put(path, path, {
+          cacheControl: "public, max-age=3600, stale-while-revalidate=3600",
+          tags: [`large-${mutation}`],
+        }),
+      ),
+    );
+    // Each R2 rewrite takes 300ms, so the inline batches outlast the budget.
+    await worker.fetch(
+      "https://user.test/admin/edge-purge?mode=success&invalidate&metadata-r2-delay-ms=150",
+    );
+
+    const startedAt = Date.now();
+    const result = await (mutation === "invalidate" ? invalidate : purge)({
+      tags: [`large-${mutation}`],
+    });
+    assert.ok(Date.now() - startedAt < 8_000, `${mutation}() waited for every rewrite`);
+    assert.deepEqual(result.json, { backingStoreUpdated: true, edgePurgeAccepted: false });
+    assert.ok((await pendingR2Rewrites()) > 0);
+    const stub = await metadataStub();
+    assert.ok((await stub.getAlarmForTest()) <= Date.now());
+
+    await worker.fetch("https://user.test/admin/edge-purge?mode=success&invalidate");
+    await stub.runAlarmForTest();
+    assert.equal(await pendingR2Rewrites(), 0);
+    for (const path of paths) {
+      const response = await read(path);
+      if (mutation === "invalidate") {
+        assert.equal(response.headers.get("X-Workers-Response-Store"), "BLOB-STALE", path);
+      } else {
+        assert.equal(response.status, 404, path);
+      }
+      await response.body?.cancel();
+    }
+  });
+}
+
 test("a newer put wins and the superseded candidate is cleaned up", async () => {
   const slow = put("/race", "slow", { bodyDelayMs: 300 });
   await new Promise((resolve) => setTimeout(resolve, 50));

@@ -159,6 +159,7 @@ export type CacheMetadataStub = DurableObjectStub & {
     tombstoneSequence?: number,
   ): Promise<TombstoneDrainResult>;
   retryPendingTombstones(): Promise<boolean>;
+  flushPendingTombstonesNow(): Promise<void>;
   listPendingEdgePurges(limit: number, tombstoneSequence?: number): Promise<PurgedEntry[]>;
   markTombstonesEdgePurged(entries: PurgedEntry[]): Promise<void>;
   markTombstonesEdgePurgedThrough(tombstoneSequence: number): Promise<void>;
@@ -857,6 +858,11 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
         Math.min(backlog?.flushAt ?? Infinity, Date.now() + ORPHAN_CLEANUP_RETRY_MS),
       );
     }
+  }
+
+  /** Start the alarm now, for R2 rewrites an `invalidate()` or `purge()` left queued. */
+  async flushPendingTombstonesNow(): Promise<void> {
+    await this.scheduleCleanupAlarm(Date.now());
   }
 
   async retryPendingTombstones(): Promise<boolean> {
