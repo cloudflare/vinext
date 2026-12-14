@@ -14,6 +14,7 @@ const { normalize, KINDS, SCOPES, CONCERNS, FIXABLE } = require("../merge-judge/
 const MAINTAINER_CALL = "merge judge: maintainer's call";
 const SENT_BACK = "merge judge: sent back";
 const SENT_TWICE = "merge judge: sent back twice";
+const SENT_THRICE = "merge judge: sent back three times";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const json = (file) => JSON.parse(readFileSync(path.join(here, file), "utf8"));
@@ -766,7 +767,7 @@ void describe("The workflow's questions", () => {
         id,
       );
     assert.deepEqual(node("can_send").config.conditions, [
-      { path: "trigger.issue.labels", op: "not_one_of", value: SENT_TWICE, each: "all" },
+      { path: "trigger.issue.labels", op: "not_one_of", value: SENT_THRICE, each: "all" },
     ]);
     assert.equal(next("can_send", "no"), "has_concerns");
     // Who has the change is read again after the judges, as before a merge.
@@ -831,13 +832,20 @@ void describe("The workflow's questions", () => {
     );
     assert.equal(node("some_for_person").config.mode, "any");
     assert.equal(next("some_for_person", "yes"), "mark_for_person");
-    assert.equal(next("some_for_person", "no"), "sent_before");
+    assert.equal(next("some_for_person", "no"), "sent_twice_before");
     assert.deepEqual(node("mark_for_person").config, {
       target: "issue",
       labels: [MAINTAINER_CALL],
     });
-    assert.equal(next("mark_for_person", undefined), "sent_before");
-    // The first send-back marks the issue sent back; the second, sent back twice.
+    assert.equal(next("mark_for_person", undefined), "sent_twice_before");
+    // The first send-back marks the issue sent back; the second, sent back twice; the third,
+    // sent back three times, which Sent back fewer than three times? stops at.
+    assert.deepEqual(node("sent_twice_before").config.conditions, [
+      { path: "trigger.issue.labels", op: "one_of", value: SENT_TWICE, each: "any" },
+    ]);
+    assert.equal(next("sent_twice_before", "yes"), "mark_thrice");
+    assert.equal(next("sent_twice_before", "no"), "sent_before");
+    assert.deepEqual(node("mark_thrice").config, { target: "issue", labels: [SENT_THRICE] });
     assert.deepEqual(node("sent_before").config.conditions, [
       { path: "trigger.issue.labels", op: "one_of", value: SENT_BACK, each: "any" },
     ]);
@@ -845,7 +853,8 @@ void describe("The workflow's questions", () => {
     assert.equal(next("sent_before", "no"), "mark_sent");
     assert.deepEqual(node("mark_twice").config, { target: "issue", labels: [SENT_TWICE] });
     assert.deepEqual(node("mark_sent").config, { target: "issue", labels: [SENT_BACK] });
-    for (const id of ["mark_twice", "mark_sent"]) assert.equal(next(id, undefined), "send_back");
+    for (const id of ["mark_thrice", "mark_twice", "mark_sent"])
+      assert.equal(next(id, undefined), "send_back");
     const back = node("send_back").config;
     assert.equal(back.state, "ist_change_review");
     assert.deepEqual(back.onlyFrom, ["ist_change_ready"]);

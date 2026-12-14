@@ -3,7 +3,7 @@
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "Merges a Change ready fix that needs no person: a parity fix, bug fix, or tests and docs, kept to its issue and proved by a test. Two AI judges (parity with Next.js canary, scope and concerns) must both agree; changes over 350 source lines wait for a maintainer, and fixable concerns go back to Address PR review.",
   "readme": "README.md",
   "license": "MIT",
@@ -152,7 +152,7 @@
         "id": "count",
         "kind": "alcora/count-changes-by-path",
         "name": "Count changes by path",
-        "at": [0, 1.6],
+        "at": [7, 0],
         "config": {
           "pulls": "{{steps.check.outputs.pulls}}",
           "groups": "tests: tests/**, **/*.test.*, **/*.spec.*, **/fixtures/**, **/e2e/**\ndocs: docs/**, **/*.md, **/*.mdx\nguarded: .github/**, .changeset/**, patches/**, scripts/**, .alcora/**, pnpm-workspace.yaml, **/.npmrc"
@@ -162,7 +162,7 @@
         "id": "is_guarded",
         "kind": "logic.if",
         "name": "Touches CI, release or the merge workflow?",
-        "at": [1, 1.6],
+        "at": [8, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -179,7 +179,7 @@
         "id": "is_big",
         "kind": "logic.if",
         "name": "Over 350 source lines, or not counted whole?",
-        "at": [4, 3.2],
+        "at": [10, 2.6],
         "config": {
           "mode": "any",
           "conditions": [
@@ -201,7 +201,7 @@
         "id": "judge_parity",
         "kind": "sandbox.skill",
         "name": "Judge the change: parity",
-        "at": [3, 1.6],
+        "at": [9, 0],
         "config": {
           "template": "vinext/merge-judge",
           "instance": "standard-1",
@@ -222,7 +222,7 @@
         "id": "judge_scope",
         "kind": "sandbox.skill",
         "name": "Judge the change: scope",
-        "at": [3, 2.4000000000000004],
+        "at": [9, 1],
         "config": {
           "template": "vinext/merge-judge",
           "instance": "standard-1",
@@ -243,7 +243,7 @@
         "id": "adds_dep",
         "kind": "logic.if",
         "name": "Adds a dependency?",
-        "at": [4, 1.6],
+        "at": [10, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -259,7 +259,7 @@
         "id": "same_basis",
         "kind": "logic.if",
         "name": "Both judges read the same heads and Next.js canary?",
-        "at": [4, 2.4000000000000004],
+        "at": [11, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -290,7 +290,7 @@
         "id": "has_fixable",
         "kind": "logic.if",
         "name": "Concerns the change's author could fix?",
-        "at": [5, 2.4000000000000004],
+        "at": [0, 2.6],
         "config": {
           "mode": "any",
           "conditions": [
@@ -310,15 +310,15 @@
       {
         "id": "can_send",
         "kind": "logic.if",
-        "name": "Sent back fewer than twice?",
-        "at": [6, 2.4000000000000004],
+        "name": "Sent back fewer than three times?",
+        "at": [1, 4.4],
         "config": {
           "mode": "all",
           "conditions": [
             {
               "path": "trigger.issue.labels",
               "op": "not_one_of",
-              "value": "merge judge: sent back twice",
+              "value": "merge judge: sent back three times",
               "each": "all"
             }
           ]
@@ -328,7 +328,7 @@
         "id": "recheck",
         "kind": "pulls.mergeable",
         "name": "Check merge state before sending it back",
-        "at": [7, 2.4000000000000004],
+        "at": [2, 4.4],
         "config": {
           "issue": "{{trigger.issue.id}}"
         }
@@ -337,7 +337,7 @@
         "id": "free_to_send",
         "kind": "logic.if",
         "name": "Still nobody assigned, in Change ready, not confidential, the same pull requests at the heads judged?",
-        "at": [8, 2.4000000000000004],
+        "at": [3, 4.4],
         "config": {
           "mode": "all",
           "conditions": [
@@ -385,19 +385,19 @@
         "id": "say_concerns",
         "kind": "pulls.comment",
         "name": "List them on the pull request",
-        "at": [9, 2.4000000000000004],
+        "at": [4, 4.4],
         "config": {
           "target": "ref",
           "pull": "{{ steps.judge_parity.outputs.first_pull }}",
           "mode": "new",
-          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in its pull requests. Fix each one, or decline it in a reply with evidence (Next.js canary where the behaviour has a Next.js counterpart, the repository otherwise): the judges read that reply next time. A concern sent back once is never sent back again, and a change is sent back at most twice: after that, a person decides.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_parity.outputs.unfixable}}#### For a person: parity judge\n\nLeave these: a maintainer decides them, and the change waits for one once the concerns above are addressed, whatever the judges find next time.\n\n{{ steps.judge_parity.outputs.unfixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.unfixable}}#### For a person: scope judge\n\nLeave these: a maintainer decides them, and the change waits for one once the concerns above are addressed, whatever the judges find next time.\n\n{{ steps.judge_scope.outputs.unfixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
+          "body": "### Merge judge: concerns to address\n\nThe merge judges found concerns this change's author can address in its pull requests. Fix each one, or decline it in a reply with evidence (Next.js canary where the behaviour has a Next.js counterpart, the repository otherwise): the judges read that reply next time. A concern sent back once is never sent back again, and a change is sent back at most three times: after that, a person decides.\n\n{{#if steps.judge_parity.outputs.fixable}}**Parity judge**\n\n{{ steps.judge_parity.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.fixable}}**Scope judge**\n\n{{ steps.judge_scope.outputs.fixable }}\n\n{{/if}}{{#if steps.judge_parity.outputs.unfixable}}#### For a person: parity judge\n\nLeave these: a maintainer decides them, and the change waits for one once the concerns above are addressed, whatever the judges find next time.\n\n{{ steps.judge_parity.outputs.unfixable }}\n\n{{/if}}{{#if steps.judge_scope.outputs.unfixable}}#### For a person: scope judge\n\nLeave these: a maintainer decides them, and the change waits for one once the concerns above are addressed, whatever the judges find next time.\n\n{{ steps.judge_scope.outputs.unfixable }}\n\n{{/if}}Checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}. Judged by AI agents from untrusted pull requests, so they may be wrong."
         }
       },
       {
         "id": "some_for_person",
         "kind": "logic.if",
         "name": "Concerns only a maintainer decides too?",
-        "at": [10, 2.4000000000000004],
+        "at": [5, 4.4],
         "config": {
           "mode": "any",
           "conditions": [
@@ -418,17 +418,34 @@
         "id": "mark_for_person",
         "kind": "issues.label",
         "name": "Mark it for a maintainer's call",
-        "at": [11, 2.4000000000000004],
+        "at": [6, 6.0],
         "config": {
           "target": "issue",
           "labels": ["merge judge: maintainer's call"]
         }
       },
       {
+        "id": "sent_twice_before",
+        "kind": "logic.if",
+        "name": "Sent back twice before?",
+        "at": [7, 4.4],
+        "config": {
+          "mode": "all",
+          "conditions": [
+            {
+              "path": "trigger.issue.labels",
+              "op": "one_of",
+              "value": "merge judge: sent back twice",
+              "each": "any"
+            }
+          ]
+        }
+      },
+      {
         "id": "sent_before",
         "kind": "logic.if",
         "name": "Sent back before?",
-        "at": [12, 2.4000000000000004],
+        "at": [8, 6.0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -442,10 +459,20 @@
         }
       },
       {
+        "id": "mark_thrice",
+        "kind": "issues.label",
+        "name": "Mark it sent back three times",
+        "at": [9, 4.4],
+        "config": {
+          "target": "issue",
+          "labels": ["merge judge: sent back three times"]
+        }
+      },
+      {
         "id": "mark_twice",
         "kind": "issues.label",
         "name": "Mark it sent back twice",
-        "at": [13, 2.4000000000000004],
+        "at": [9, 6.0],
         "config": {
           "target": "issue",
           "labels": ["merge judge: sent back twice"]
@@ -455,7 +482,7 @@
         "id": "mark_sent",
         "kind": "issues.label",
         "name": "Mark it sent back",
-        "at": [13, 3.2],
+        "at": [9, 7.2],
         "config": {
           "target": "issue",
           "labels": ["merge judge: sent back"]
@@ -465,7 +492,7 @@
         "id": "send_back",
         "kind": "issues.state",
         "name": "Back to Change in review",
-        "at": [15, 2.4000000000000004],
+        "at": [10, 6.0],
         "config": {
           "target": "issue",
           "state": "ist_change_review",
@@ -477,7 +504,7 @@
         "id": "has_concerns",
         "kind": "logic.if",
         "name": "Either judge raised a concern?",
-        "at": [5, 1.6],
+        "at": [2, 2.6],
         "config": {
           "mode": "any",
           "conditions": [
@@ -498,7 +525,7 @@
         "id": "is_kind",
         "kind": "logic.if",
         "name": "Both judges: a parity fix, a bug fix, tests and docs, or a measured speed-up?",
-        "at": [6, 1.6],
+        "at": [3, 2.6],
         "config": {
           "mode": "all",
           "conditions": [
@@ -519,7 +546,7 @@
         "id": "in_scope",
         "kind": "logic.if",
         "name": "Both judges: kept to its issue?",
-        "at": [0, 3.2],
+        "at": [4, 2.6],
         "config": {
           "mode": "all",
           "conditions": [
@@ -540,7 +567,7 @@
         "id": "is_proved",
         "kind": "logic.if",
         "name": "Parity judge: proved by a test?",
-        "at": [1, 3.2],
+        "at": [5, 2.6],
         "config": {
           "mode": "any",
           "conditions": [
@@ -561,7 +588,7 @@
         "id": "is_proved_scope",
         "kind": "logic.if",
         "name": "Scope judge: proved by a test?",
-        "at": [1, 4],
+        "at": [6, 2.6],
         "config": {
           "mode": "any",
           "conditions": [
@@ -582,7 +609,7 @@
         "id": "shows_next",
         "kind": "logic.if",
         "name": "Parity judge: found the Next.js behaviour it matches?",
-        "at": [2, 3.2],
+        "at": [7, 2.6],
         "config": {
           "mode": "any",
           "conditions": [
@@ -603,7 +630,7 @@
         "id": "shows_next_scope",
         "kind": "logic.if",
         "name": "Scope judge: found the Next.js behaviour it matches?",
-        "at": [2, 4],
+        "at": [8, 2.6],
         "config": {
           "mode": "any",
           "conditions": [
@@ -624,7 +651,7 @@
         "id": "is_sure",
         "kind": "logic.if",
         "name": "Both judges sure?",
-        "at": [3, 3.2],
+        "at": [9, 2.6],
         "config": {
           "mode": "all",
           "conditions": [
@@ -645,7 +672,7 @@
         "id": "ask_size",
         "kind": "logic.ask",
         "name": "Merge it at this size?",
-        "at": [4, 4],
+        "at": [11, 4.4],
         "config": {
           "title": "Merge {{trigger.issue.key}} at this size?",
           "body": "Both merge judges would merge this change, and every other question passed, but it changes more source lines than this workflow merges by itself: 350, with tests, fixtures and docs not counted.\n\n**Source lines:** {{ steps.count.outputs.unmatched | tally:source line,additions,deletions | default:(none counted) }}.{{#unless steps.count.outputs.complete}} The forge didn't list every file, so not every line was counted.{{/unless}}\n\n**Pull requests:** the change's, starting at {{ steps.judge_parity.outputs.first_pull | ref }}.\n\n**Judges**, checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}: the parity judge calls it {{ steps.judge_parity.outputs.kind | map:parity_fix=a parity fix,bug_fix=a bug fix,tests_docs=tests and docs,perf=a measured speed-up }}, the scope judge {{ steps.judge_scope.outputs.kind | map:parity_fix=a parity fix,bug_fix=a bug fix,tests_docs=tests and docs,perf=a measured speed-up }}. Both say it is kept to its issue and proved by a test, raise no concerns and are sure, and it adds no dependency.\n\n**Merge it** squash-merges the pull requests at the heads the judges read, once Check merge state again finds nobody has taken the change over. **Leave it with me**, or no answer within a week, leaves it in Change ready.\n\n#### Parity judge's report\n\n{{ steps.judge_parity.outputs.report | truncate:8000 }}\n\n#### Scope judge's report\n\n{{ steps.judge_scope.outputs.report | truncate:8000 }}\n\nJudged by AI agents from untrusted pull requests, so they may be wrong.",
@@ -674,7 +701,7 @@
         "id": "again",
         "kind": "pulls.mergeable",
         "name": "Check merge state again",
-        "at": [5, 3.2],
+        "at": [12, 2.6],
         "config": {
           "issue": "{{trigger.issue.id}}"
         }
@@ -683,7 +710,7 @@
         "id": "still_free",
         "kind": "logic.if",
         "name": "Still nobody assigned, in Change ready, not confidential?",
-        "at": [6, 3.2],
+        "at": [13, 2.6],
         "config": {
           "mode": "all",
           "conditions": [
@@ -719,7 +746,7 @@
         "id": "merge",
         "kind": "pulls.merge",
         "name": "Merge changes",
-        "at": [7, 3.2],
+        "at": [14, 2.6],
         "config": {
           "issue": "{{trigger.issue.id}}",
           "pulls": "{{steps.check.outputs.pulls}}"
@@ -729,7 +756,7 @@
         "id": "is_partial",
         "kind": "logic.if",
         "name": "Merged only part of it?",
-        "at": [0, 4.8],
+        "at": [15, 2.6],
         "config": {
           "mode": "all",
           "conditions": [
@@ -745,7 +772,7 @@
         "id": "stall_partial",
         "kind": "issues.state",
         "name": "Stalled part way",
-        "at": [1, 4.8],
+        "at": [16, 2.6],
         "config": {
           "target": "issue",
           "state": "ist_change_stalled",
@@ -781,10 +808,13 @@
       ["free_to_send", "say_concerns", "yes"],
       ["say_concerns", "some_for_person"],
       ["some_for_person", "mark_for_person", "yes"],
-      ["some_for_person", "sent_before", "no"],
-      ["mark_for_person", "sent_before"],
+      ["some_for_person", "sent_twice_before", "no"],
+      ["mark_for_person", "sent_twice_before"],
+      ["sent_twice_before", "mark_thrice", "yes"],
+      ["sent_twice_before", "sent_before", "no"],
       ["sent_before", "mark_twice", "yes"],
       ["sent_before", "mark_sent", "no"],
+      ["mark_thrice", "send_back"],
       ["mark_twice", "send_back"],
       ["mark_sent", "send_back"],
       ["has_fixable", "has_concerns", "no"],
