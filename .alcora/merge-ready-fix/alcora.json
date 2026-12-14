@@ -3,7 +3,7 @@
   "type": "workflow",
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "description": "Merges a Change ready fix that needs no person: a parity fix, bug fix, or tests and docs, kept to its issue and proved by a test. Two AI judges (parity with Next.js canary, scope and concerns) must both agree; changes over 350 source lines wait for a maintainer, and fixable concerns go back to Address PR review.",
   "readme": "README.md",
   "license": "MIT",
@@ -252,7 +252,7 @@
       {
         "id": "same_basis",
         "kind": "logic.if",
-        "name": "Both judges read the same heads and Next.js canary?",
+        "name": "Both judges read the same heads, each against Next.js canary?",
         "at": [10, 0],
         "config": {
           "mode": "all",
@@ -268,12 +268,12 @@
               "value": ""
             },
             {
-              "path": "steps.judge_scope.outputs.next_ref",
-              "op": "==",
-              "value": "{{steps.judge_parity.outputs.next_ref}}"
+              "path": "steps.judge_parity.outputs.next_ref",
+              "op": "not_empty",
+              "value": ""
             },
             {
-              "path": "steps.judge_parity.outputs.next_ref",
+              "path": "steps.judge_scope.outputs.next_ref",
               "op": "not_empty",
               "value": ""
             }
@@ -715,7 +715,7 @@
         "at": [12, 1.3],
         "config": {
           "title": "Merge {{trigger.issue.key}}? The merge judges left it to you",
-          "body": "The merge judges didn't clear this change to merge by itself. One of these held it: a concern the change's author can't fix (or one sent back three times already), an answer that needs a person (its kind, its scope, its proof, its Next.js reference or a judge's confidence), a dependency it adds, or a maintainer's call an earlier send-back left (the `merge judge: maintainer's call` label). The run shows the question that held it.\n\n| | Parity judge | Scope judge |\n| --- | --- | --- |\n| Kind | {{ steps.judge_parity.outputs.kind | map:parity_fix=a parity fix,bug_fix=a bug fix,tests_docs=tests and docs,perf=a measured speed-up,behaviour_change=a behaviour change }} | {{ steps.judge_scope.outputs.kind | map:parity_fix=a parity fix,bug_fix=a bug fix,tests_docs=tests and docs,perf=a measured speed-up,behaviour_change=a behaviour change }} |\n| Kept to its issue | {{ steps.judge_parity.outputs.scope | map:contained=yes,*=no | default:no }} | {{ steps.judge_scope.outputs.scope | map:contained=yes,*=no | default:no }} |\n| Proved by a test | {{ steps.judge_parity.outputs.tested | map:true=yes,*=no | default:no }} | {{ steps.judge_scope.outputs.tested | map:true=yes,*=no | default:no }} |\n| Found the Next.js behaviour | {{ steps.judge_parity.outputs.next_reference | map:true=yes,*=no | default:no }} | {{ steps.judge_scope.outputs.next_reference | map:true=yes,*=no | default:no }} |\n| Concerns | {{ steps.judge_parity.outputs.concern_count | default:0 }}, {{ steps.judge_parity.outputs.fixable_count | default:0 }} the author could fix | {{ steps.judge_scope.outputs.concern_count | default:0 }}, {{ steps.judge_scope.outputs.fixable_count | default:0 }} the author could fix |\n| Confidence | {{ steps.judge_parity.outputs.confidence }} | {{ steps.judge_scope.outputs.confidence }} |\n\n**Dependencies added:** {{ steps.judge_parity.outputs.dependencies_added | list | default:none }}.\n\n**Source lines:** {{ steps.count.outputs.unmatched | tally:source line,additions,deletions | default:(none counted) }}.{{#unless steps.count.outputs.complete}} The forge didn't list every file, so not every line was counted.{{/unless}}\n\n**Pull requests:** the change's, starting at {{ steps.judge_parity.outputs.first_pull | ref }}, checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }}.\n\n**Merge it** squash-merges the pull requests at the heads the judges read, once Check merge state again finds nobody has taken the change over; the size limit isn't asked again. **Leave it with me**, or no answer within a week, leaves it in Change ready.\n\n#### Parity judge's report\n\n{{ steps.judge_parity.outputs.report | truncate:8000 }}\n\n#### Scope judge's report\n\n{{ steps.judge_scope.outputs.report | truncate:8000 }}\n\nJudged by AI agents from untrusted pull requests, so they may be wrong.",
+          "body": "The merge judges didn't clear this change to merge by itself. One of these held it: a concern the change's author can't fix (or one sent back three times already), an answer that needs a person (its kind, its scope, its proof, its Next.js reference or a judge's confidence), a dependency it adds, or a maintainer's call an earlier send-back left (the `merge judge: maintainer's call` label). The run shows the question that held it.\n\n| | Parity judge | Scope judge |\n| --- | --- | --- |\n| Kind | {{ steps.judge_parity.outputs.kind | map:parity_fix=a parity fix,bug_fix=a bug fix,tests_docs=tests and docs,perf=a measured speed-up,behaviour_change=a behaviour change }} | {{ steps.judge_scope.outputs.kind | map:parity_fix=a parity fix,bug_fix=a bug fix,tests_docs=tests and docs,perf=a measured speed-up,behaviour_change=a behaviour change }} |\n| Kept to its issue | {{ steps.judge_parity.outputs.scope | map:contained=yes,*=no | default:no }} | {{ steps.judge_scope.outputs.scope | map:contained=yes,*=no | default:no }} |\n| Proved by a test | {{ steps.judge_parity.outputs.tested | map:true=yes,*=no | default:no }} | {{ steps.judge_scope.outputs.tested | map:true=yes,*=no | default:no }} |\n| Found the Next.js behaviour | {{ steps.judge_parity.outputs.next_reference | map:true=yes,*=no | default:no }} | {{ steps.judge_scope.outputs.next_reference | map:true=yes,*=no | default:no }} |\n| Concerns | {{ steps.judge_parity.outputs.concern_count | default:0 }}, {{ steps.judge_parity.outputs.fixable_count | default:0 }} the author could fix | {{ steps.judge_scope.outputs.concern_count | default:0 }}, {{ steps.judge_scope.outputs.fixable_count | default:0 }} the author could fix |\n| Confidence | {{ steps.judge_parity.outputs.confidence }} | {{ steps.judge_scope.outputs.confidence }} |\n\n**Dependencies added:** {{ steps.judge_parity.outputs.dependencies_added | list | default:none }}.\n\n**Source lines:** {{ steps.count.outputs.unmatched | tally:source line,additions,deletions | default:(none counted) }}.{{#unless steps.count.outputs.complete}} The forge didn't list every file, so not every line was counted.{{/unless}}\n\n**Pull requests:** the change's, starting at {{ steps.judge_parity.outputs.first_pull | ref }}, checked against Next.js canary {{ steps.judge_parity.outputs.next_ref | short }} (parity) and {{ steps.judge_scope.outputs.next_ref | short }} (scope).\n\n**Merge it** squash-merges the pull requests at the heads the judges read, once Check merge state again finds nobody has taken the change over; the size limit isn't asked again. **Leave it with me**, or no answer within a week, leaves it in Change ready.\n\n#### Parity judge's report\n\n{{ steps.judge_parity.outputs.report | truncate:8000 }}\n\n#### Scope judge's report\n\n{{ steps.judge_scope.outputs.report | truncate:8000 }}\n\nJudged by AI agents from untrusted pull requests, so they may be wrong.",
           "fields": [
             {
               "kind": "text",

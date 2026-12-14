@@ -111,9 +111,13 @@ It needs:
     Both `report`s are on the run. The questions after them wait for both.
 
 11. **Their answers**, each a question, in turn:
-    - _Both judges read the same heads and Next.js canary?_ Yes: their
-      answers only count together when they judged the same thing against
-      the same canary commit (each sandbox runs setup on its own).
+    - _Both judges read the same heads, each against Next.js canary?_ Yes:
+      their answers only count together when they judged the same pull
+      requests at the same heads, and each found a canary clone. Each sandbox
+      runs setup on its own, so the two may read different canary commits
+      when canary moved, or one judge's refresh failed and it kept the
+      snapshot's; that doesn't hold the change, and the maintainer's question
+      shows both.
     - _Adds a dependency?_ No: no package new to a `package.json`, and none
       moved to a new source (off its workspace, to an `npm:` alias, or to git
       or a URL). The judge's template finds this from each `package.json` without the
@@ -229,9 +233,9 @@ tests, docs or guarded, change Count changes by path's groups.
 - A large change runs both judges before the size question, so it costs
   their sandboxes even when a maintainer then leaves it. So does a change
   that comes back with a maintainer's call waiting.
-- A change held only because the judges read different heads or canary
-  commits isn't asked about: nothing in it is for a maintainer to decide, so
-  it waits in Change ready for its next move there.
+- A change held only because the judges read different heads, which a push
+  while they ran does, isn't asked about: their answers are about different
+  code, so it waits for its next move to Change ready.
 
 ## Not done here
 
