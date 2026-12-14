@@ -979,8 +979,11 @@ void describe("Address PR review takes back what the merge judge sent", () => {
     );
     assert.match(step.prompt, /Read only that comment/);
     assert.match(step.prompt, /author is `alcora-dev\[bot\]`/);
-    // The project's guidance and approver policy apply to it as to the first round.
-    assert.deepEqual(addressNode("judge_address").vars, { guidance: "guidance" });
+    // The project's guidance, main skill and approver policy apply to it as to the first round.
+    for (const id of ["address", "answer_rest", "judge_address"]) {
+      assert.deepEqual(addressNode(id).vars, { guidance: "guidance", mainSkill: "main_skill" });
+    }
+    assert.ok(address.variables.some((v) => v.key === "main_skill"));
     assert.deepEqual(addressNode("judge_approvals").vars, { approvedBy: "approvers" });
     assert.deepEqual(addressNode("approvals").vars, { approvedBy: "approvers" });
   });
