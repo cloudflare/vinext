@@ -111,13 +111,13 @@ It needs:
     Both `report`s are on the run. The questions after them wait for both.
 
 11. **Their answers**, each a question, in turn:
+    - _Both judges read the same heads and Next.js canary?_ Yes: their
+      answers only count together when they judged the same thing against
+      the same canary commit (each sandbox runs setup on its own).
     - _Adds a dependency?_ No: no package new to a `package.json`, and none
       moved to a new source (off its workspace, to an `npm:` alias, or to git
       or a URL). The judge's template finds this from each `package.json` without the
       model.
-    - _Both judges read the same heads and Next.js canary?_ Yes: their
-      answers only count together when they judged the same thing against
-      the same canary commit (each sandbox runs setup on its own).
     - _A maintainer's call waiting?_ No: the issue has no `merge judge:
       maintainer's call` label, which an earlier send-back put there for
       concerns only a person decides. With it, the judges' answers go

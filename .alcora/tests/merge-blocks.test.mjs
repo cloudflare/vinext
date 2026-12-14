@@ -507,7 +507,7 @@ void describe("The workflow's questions", () => {
       JUDGES,
     );
     assert.deepEqual(
-      workflow.edges.filter((e) => e[1] === "adds_dep").map((e) => e[0]),
+      workflow.edges.filter((e) => e[1] === "same_basis").map((e) => e[0]),
       JUDGES,
     );
     assert.equal(next("check", "no"), undefined);
@@ -663,8 +663,8 @@ void describe("The workflow's questions", () => {
         );
     }
     assert.deepEqual(line, [
-      "adds_dep",
       "same_basis",
+      "adds_dep",
       "call_waiting",
       "has_fixable",
       "has_concerns",
@@ -935,8 +935,10 @@ void describe("The workflow's questions", () => {
         "shows_next:no",
       ],
     );
+    // Only answers both judges gave on the same heads and canary reach the question.
+    assert.equal(next("same_basis", "yes"), "adds_dep");
+    assert.equal(next("adds_dep", "no"), "call_waiting");
     // A concern the author could fix still goes back first, unless a maintainer's call waits.
-    assert.equal(next("same_basis", "yes"), "call_waiting");
     assert.equal(next("call_waiting", "no"), "has_fixable");
     assert.deepEqual(node("call_waiting").config.conditions, [
       { path: "trigger.issue.labels", op: "one_of", value: MAINTAINER_CALL, each: "any" },

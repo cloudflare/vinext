@@ -237,7 +237,7 @@
         "id": "adds_dep",
         "kind": "logic.if",
         "name": "Adds a dependency?",
-        "at": [10, 0],
+        "at": [11, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -253,7 +253,7 @@
         "id": "same_basis",
         "kind": "logic.if",
         "name": "Both judges read the same heads and Next.js canary?",
-        "at": [11, 0],
+        "at": [10, 0],
         "config": {
           "mode": "all",
           "conditions": [
@@ -837,11 +837,11 @@
       ["count", "is_guarded"],
       ["is_guarded", "judge_parity", "no"],
       ["is_guarded", "judge_scope", "no"],
-      ["judge_parity", "adds_dep"],
-      ["judge_scope", "adds_dep"],
-      ["adds_dep", "same_basis", "no"],
+      ["judge_parity", "same_basis"],
+      ["judge_scope", "same_basis"],
+      ["same_basis", "adds_dep", "yes"],
+      ["adds_dep", "call_waiting", "no"],
       ["adds_dep", "ask_call", "yes"],
-      ["same_basis", "call_waiting", "yes"],
       ["call_waiting", "has_fixable", "no"],
       ["call_waiting", "ask_call", "yes"],
       ["has_fixable", "can_send", "yes"],
