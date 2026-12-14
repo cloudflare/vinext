@@ -507,7 +507,7 @@ void describe("The workflow's questions", () => {
       JUDGES,
     );
     assert.deepEqual(
-      workflow.edges.filter((e) => e[1] === "adds_dep").map((e) => e[0]),
+      workflow.edges.filter((e) => e[1] === "same_basis").map((e) => e[0]),
       JUDGES,
     );
     assert.equal(next("check", "no"), undefined);
@@ -526,9 +526,6 @@ void describe("The workflow's questions", () => {
         [`steps.${check}.outputs.issue`, "state", "==", "ist_change_ready", undefined],
         [`steps.${check}.outputs.pulls`, "assignees", "empty", "", "all"],
       ];
-      // A maintainer's call an earlier send-back left holds the change before any judge runs.
-      if (check === "check")
-        asked.push(["trigger.issue.labels", undefined, "not_one_of", MAINTAINER_CALL, "all"]);
       // Before the judge, Confidential? asks it; before the merge, the same If does.
       if (check === "again")
         asked.splice(2, 0, [
@@ -617,21 +614,29 @@ void describe("The workflow's questions", () => {
 
   void it("merges only when no dependency is added and both judges' answers need no person", () => {
     const line = [];
-    const on = { adds_dep: "no", has_fixable: "no", has_concerns: "no", is_big: "no" };
+    const on = {
+      adds_dep: "no",
+      call_waiting: "no",
+      has_fixable: "no",
+      has_concerns: "no",
+      is_big: "no",
+    };
     for (let at = next("judge_parity", undefined); at !== "again"; at = next(at, on[at] ?? "yes")) {
       assert.ok(at, "the line ends before Check merge state again");
       line.push(at);
-      // Only the fixable question and the size question go on both ways: the first's yes sends
-      // the change back, the second's asks a maintainer.
-      if (at !== "has_fixable" && at !== "is_big")
-        assert.equal(
-          workflow.edges.filter((e) => e[0] === at).length,
-          1,
-          `${at} holds on its other branch`,
+      // Every other branch asks a maintainer, but the fixable question's yes, which sends the
+      // change back, the size question's, which asks its own, and a basis the judges don't share.
+      const others = workflow.edges.filter((e) => e[0] === at && e[2] !== (on[at] ?? "yes"));
+      if (at === "same_basis") assert.deepEqual(others, [], `${at} holds on its other branch`);
+      else if (at !== "has_fixable" && at !== "is_big")
+        assert.deepEqual(
+          others.map((e) => e[1]),
+          ["ask_call"],
+          `${at} asks a maintainer on its other branch`,
         );
       const asked = new Set();
-      // The size question asks Count changes by path, not the judges.
-      if (at === "is_big") continue;
+      // The size question asks Count changes by path, and the maintainer's call the issue's labels.
+      if (at === "is_big" || at === "call_waiting") continue;
       for (const c of node(at).config.conditions) {
         const [, judge, name] =
           /^steps\.(judge_parity|judge_scope)\.outputs\.(\w+)$/.exec(c.path) ?? [];
@@ -658,8 +663,9 @@ void describe("The workflow's questions", () => {
         );
     }
     assert.deepEqual(line, [
-      "adds_dep",
       "same_basis",
+      "adds_dep",
+      "call_waiting",
       "has_fixable",
       "has_concerns",
       "is_kind",
@@ -905,6 +911,68 @@ void describe("The workflow's questions", () => {
       assert.ok(body.includes(`{{ steps.${id}.outputs.kind |`), id);
       assert.ok(body.includes(`{{ steps.${id}.outputs.report | truncate:8000 }}`), id);
     }
+    assert.ok(ask.config.fields.length >= 1);
+  });
+
+  void it("asks a maintainer whenever the judges leave the change to one", () => {
+    // Every question after the judges that leaves the change to a maintainer asks one, and so does
+    // a maintainer's call an earlier send-back left.
+    assert.deepEqual(
+      workflow.edges
+        .filter((e) => e[1] === "ask_call")
+        .map((e) => `${e[0]}:${e[2]}`)
+        .sort((a, b) => a.localeCompare(b)),
+      [
+        "adds_dep:yes",
+        "call_waiting:yes",
+        "has_concerns:yes",
+        "in_scope:no",
+        "is_kind:no",
+        "is_proved_scope:no",
+        "is_proved:no",
+        "is_sure:no",
+        "shows_next_scope:no",
+        "shows_next:no",
+      ],
+    );
+    // Only answers both judges gave on the same heads and canary reach the question.
+    assert.equal(next("same_basis", "yes"), "adds_dep");
+    assert.equal(next("adds_dep", "no"), "call_waiting");
+    // A concern the author could fix still goes back first, unless a maintainer's call waits.
+    assert.equal(next("call_waiting", "no"), "has_fixable");
+    assert.deepEqual(node("call_waiting").config.conditions, [
+      { path: "trigger.issue.labels", op: "one_of", value: MAINTAINER_CALL, each: "any" },
+    ]);
+    // The label no longer stops the run before the judges: they judge it, then a maintainer decides.
+    assert.ok(node("unassigned").config.conditions.every((c) => c.path !== "trigger.issue.labels"));
+    const ask = node("ask_call");
+    assert.equal(ask.kind, "logic.ask");
+    assert.deepEqual(
+      ask.config.actions.map((a) => a.key),
+      ["merge", "leave"],
+    );
+    // Only Merge it goes on, to the same takeover check as any merge; Leave it and no answer stop.
+    assert.deepEqual(
+      workflow.edges.filter((e) => e[0] === "ask_call"),
+      [["ask_call", "again", "merge"]],
+    );
+    // It shows each judge's answers, the dependencies, the count and both reports.
+    const body = ask.config.body;
+    for (const id of JUDGES) {
+      for (const name of [
+        "kind",
+        "scope",
+        "tested",
+        "next_reference",
+        "concern_count",
+        "fixable_count",
+        "confidence",
+      ])
+        assert.ok(body.includes(`{{ steps.${id}.outputs.${name}`), `${id} ${name}`);
+      assert.ok(body.includes(`{{ steps.${id}.outputs.report | truncate:8000 }}`), id);
+    }
+    assert.match(body, /\{\{ steps\.judge_parity\.outputs\.dependencies_added \| list/);
+    assert.match(body, /\{\{ steps\.count\.outputs\.unmatched \| tally:source line/);
     assert.ok(ask.config.fields.length >= 1);
   });
 
