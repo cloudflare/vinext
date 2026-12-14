@@ -5,9 +5,8 @@ Takes a change that **Address PR review** made ready, so its issue reached
 person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved
 by a test, with nothing a maintainer would want to see first. Concerns the
 change's own author could fix go back to **Address PR review** to fix.
-Anything else the judges leave to a maintainer asks a maintainer whether to
-merge it. Where in the code a
-change is doesn't decide it. Its kind and scope do, along with a few facts no
+For anything else the judges leave to a maintainer, it asks a maintainer
+whether to merge it. Where in the code a change is doesn't decide it. Its kind and scope do, along with a few facts no
 judge can make safe.
 
 Every decision is a question (an If) on the canvas. Each asks about a fact
