@@ -1,0 +1,3 @@
+# Codex: an Alcora step runs this skill; never pick it up implicitly.
+policy:
+  allow_implicit_invocation: false

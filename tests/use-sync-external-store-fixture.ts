@@ -59,6 +59,7 @@ export default defineConfig({
   customLogger: logger,
   cacheDir: ".vite",
   plugins: [vinext()],
+  server: { fs: { allow: [".", ${JSON.stringify(path.join(repo, "packages/vinext/dist"))}] } },
   optimizeDeps: {
     // Keep the parent on one raw ESM path for RSC client references. Its
     // CommonJS children still need prebundling even with this exclusion.

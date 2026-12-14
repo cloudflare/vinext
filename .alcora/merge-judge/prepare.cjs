@@ -5,9 +5,18 @@
  * fetched as `refs/alcora/pulls/<number>/head` and `.../merge-base`), its
  * diffstat and diff against its own merge base, so a stack's layers and
  * separate pull requests read the same way; and the dependencies their
- * package.json files add, or take from a new source (deps.json), which the workflow checks itself. It
- * runs no code from the repository: git with no external diff and no text
- * conversion.
+ * package.json files add, or take from a new source (deps.json), which the workflow checks itself;
+ * and which Next.js canary commit the judge reads (next-ref.json); and, for
+ * the workflow (pulls.json), the first pull request's number, where the
+ * concerns go, and the heads it read, so the workflow can tell they haven't
+ * moved. It runs no code from the repository: git with no external diff and
+ * no text conversion.
+ *
+ * The canary clone is `.nextjs-ref` in the checkout, which a project setup
+ * command keeps (a shallow sparse clone of vercel/next.js's canary, built into
+ * the sandbox snapshot and fetched again as setup catches up). Without it, or
+ * when its commit is over a week old, the step fails: the judge never runs
+ * without the Next.js it is told to check against.
  *
  *   node prepare.cjs --out <dir>
  */
@@ -19,6 +28,13 @@ const { execFileSync } = require("node:child_process");
 /** The most of the diffs the judge reads; past it, it's told what it didn't see. */
 const MAX_DIFF = 200_000;
 const PULL_REF = /^refs\/alcora\/pulls\/(\d+)\/head$/;
+/** The canary clone, and what of it the judge reads. */
+const NEXT_REF = ".nextjs-ref";
+const NEXT_PATHS = ["packages/next/src", "test/e2e", "test/unit"];
+/** Where the clone comes from, as the setup command clones it. */
+const NEXT_ORIGIN = /^https:\/\/github\.com\/vercel\/next\.js(\.git)?\/?$/;
+/** Canary moves every day; a clone this old means setup stopped refreshing it. */
+const MAX_NEXT_AGE_DAYS = 7;
 
 function fail(message) {
   console.error(`prepare: ${message}`);
@@ -54,6 +70,51 @@ if (pulls.length === 0)
 
 const diff = (pull, ...args) =>
   git(["diff", "--no-color", "--no-ext-diff", "--no-textconv", ...args, pull.base, pull.head]);
+
+// The Next.js canary the judge reads, which has to be there and recent.
+const nextRef = (() => {
+  const dir = path.resolve(NEXT_REF);
+  const missing = NEXT_PATHS.filter((p) => !fs.existsSync(path.join(dir, p)));
+  if (missing.length)
+    fail(
+      `Next.js canary isn't at ${NEXT_REF} (missing ${missing.join(", ")}): add the project setup command that clones it, and start the step from the snapshot`,
+    );
+  let sha;
+  let date;
+  try {
+    // The clone belongs to setup's user: name it safe for this git alone.
+    const nextGit = (...args) =>
+      execFileSync("git", ["-c", `safe.directory=${dir}`, "-C", dir, ...args], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    // Its own repository, not the checkout's that git finds above a broken one.
+    const top = nextGit("rev-parse", "--show-toplevel");
+    if (fs.realpathSync(top) !== fs.realpathSync(dir))
+      throw new Error(`it is inside the repository at ${top}, with none of its own`);
+    // vercel/next.js's canary as fetched, with nothing changed in what the judge reads.
+    const origin = nextGit("remote", "get-url", "origin");
+    if (!NEXT_ORIGIN.test(origin)) throw new Error(`its origin is ${origin}, not vercel/next.js`);
+    const head = nextGit("rev-parse", "HEAD");
+    if (head !== nextGit("rev-parse", "--verify", "refs/remotes/origin/canary^{commit}"))
+      throw new Error(`HEAD ${head.slice(0, 10)} isn't origin/canary`);
+    const changed = nextGit("status", "--porcelain", "--untracked-files=all", "--", ...NEXT_PATHS);
+    if (changed)
+      throw new Error(`files changed or added: ${changed.split("\n").slice(0, 3).join("; ")}`);
+    [sha, date] = nextGit("log", "-1", "--format=%H %cI").split(" ");
+  } catch (error) {
+    fail(
+      `Next.js canary at ${NEXT_REF} isn't a clean clone of vercel/next.js's canary (${String(error.stderr || error.message || error).trim()})`,
+    );
+  }
+  const days = (Date.now() - Date.parse(date)) / 86_400_000;
+  if (!(days <= MAX_NEXT_AGE_DAYS))
+    fail(
+      `Next.js canary at ${NEXT_REF} is at ${sha.slice(0, 10)} from ${date}, over ${MAX_NEXT_AGE_DAYS} days old: setup stopped refreshing it`,
+    );
+  return { sha, date };
+})();
+fs.writeFileSync(path.join(opts.out, "next-ref.json"), `${JSON.stringify(nextRef, null, 2)}\n`);
 
 // New dependencies: a package.json naming a source of code at the head that
 // it didn't name for that package at its merge base, in any of its dependency
@@ -143,6 +204,8 @@ const out = [
   "",
   `${pulls.length} pull request(s), each against its own merge base. The checkout is the branch they go into, not their heads.`,
   "",
+  `Next.js canary is in \`${NEXT_REF}\` at commit ${nextRef.sha} (${nextRef.date}).`,
+  "",
 ];
 for (const pull of pulls) {
   const stat = diff(pull, "--stat=200").trimEnd();
@@ -164,6 +227,18 @@ for (const pull of pulls) {
   if (shown) out.push(`${fence}diff`, shown.trimEnd(), fence, "");
 }
 fs.writeFileSync(path.join(opts.out, "change.md"), out.join("\n"));
+
+fs.writeFileSync(
+  path.join(opts.out, "pulls.json"),
+  `${JSON.stringify(
+    {
+      first: pulls[0].number,
+      heads: pulls.map((pull) => pull.head).join(", "),
+    },
+    null,
+    2,
+  )}\n`,
+);
 console.log(
-  `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies`,
+  `${pulls.length} pull request(s), ${MAX_DIFF - left} characters of diff, ${added.length} new dependencies, Next.js canary ${nextRef.sha.slice(0, 10)}`,
 );

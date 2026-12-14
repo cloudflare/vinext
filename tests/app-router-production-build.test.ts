@@ -1037,11 +1037,14 @@ export default function Page() {
       expect(fs.readFileSync(path.join(outDir, "server", "BUILD_ID"), "utf-8").trim()).toBe(
         sharedBuildId,
       );
-      // The shared ID is baked into the App Router runtime bundle (the value
-      // process.env.__VINEXT_BUILD_ID is defined as), so cache keys and data
+      // The shared ID is baked into the module the App Router runtime bundle
+      // reads process.env.__VINEXT_BUILD_ID from, so cache keys and data
       // routes line up with the BUILD_ID file.
-      const rscEntry = fs.readFileSync(path.join(outDir, "server", "index.js"), "utf-8");
-      expect(rscEntry).toContain(sharedBuildId);
+      const buildValues = fs.readFileSync(
+        path.join(outDir, "server", "__vinext_build_values.js"),
+        "utf-8",
+      );
+      expect(buildValues).toContain(sharedBuildId);
     } finally {
       if (previous === undefined) delete process.env.__VINEXT_SHARED_BUILD_ID;
       else process.env.__VINEXT_SHARED_BUILD_ID = previous;
@@ -1067,9 +1070,9 @@ export default function Page() {
       expect(
         JSON.parse(fs.readFileSync(path.join(outDir, "server", "vinext-server.json"), "utf-8")),
       ).toEqual({ prerenderSecret: sharedSecret, compress: true });
-      expect(fs.readFileSync(path.join(outDir, "server", "index.js"), "utf-8")).toContain(
-        sharedSecret,
-      );
+      expect(
+        fs.readFileSync(path.join(outDir, "server", "__vinext_build_values.js"), "utf-8"),
+      ).toContain(sharedSecret);
     } finally {
       if (previous === undefined) delete process.env.__VINEXT_SHARED_PRERENDER_SECRET;
       else process.env.__VINEXT_SHARED_PRERENDER_SECRET = previous;
@@ -1101,8 +1104,11 @@ export default function Page() {
       expect(fs.readFileSync(path.join(outDir, "server", "BUILD_ID"), "utf-8").trim()).toBe(
         sharedBuildId,
       );
-      const rscEntry = fs.readFileSync(path.join(outDir, "server", "index.js"), "utf-8");
-      expect(rscEntry).toContain(sharedBuildId);
+      const buildValues = fs.readFileSync(
+        path.join(outDir, "server", "__vinext_build_values.js"),
+        "utf-8",
+      );
+      expect(buildValues).toContain(sharedBuildId);
     } finally {
       if (previous === undefined) delete process.env.__VINEXT_SHARED_BUILD_ID;
       else process.env.__VINEXT_SHARED_BUILD_ID = previous;

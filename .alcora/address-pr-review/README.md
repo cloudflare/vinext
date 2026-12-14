@@ -202,8 +202,8 @@ the pull request, and every step of it is in the graph:
 
 Each inline comment gets its answer in its own thread: the agent says what it
 did about it, and whether to resolve the thread. It resolves the ones it
-fixed, and leaves open the ones it declined or put off, for the reviewer to
-weigh. The replies go before the next request for a review, since a later
+answered (fixed, declined or put off, each with its reason), and leaves open
+only the ones that wait on a person. The replies go before the next request for a review, since a later
 comment would replace a BigBonk request that is still waiting. Findings in a
 review's own text are answered in a comment to the reviewer, before BigBonk
 is asked.
@@ -279,7 +279,7 @@ what did it, and **Close the issue** closes it as completed; otherwise the
 issue stays open, in Change stalled (**Change stalled**), for a person to
 decide what comes next. In a stack, the agent asks a person instead, unless the
 pull request is the only one of its stack still open. It needs
-`alcora/implement-change` 1.0.0 or later, whose rounds can answer `superseded` and
+`alcora/implement-change` 2.0.0 or later, whose rounds can answer `superseded` and
 `close`.
 
 An approval is only ever for the commit it was given on. After anyone pushes,
@@ -298,9 +298,70 @@ stays where it is.
 Between rounds the sandbox is saved and stopped, so nothing runs while it
 waits.
 
-Installs `alcora/implement-change`, `alcora/repository-user` and
-`alcora/classify`. Set **Guidance** to the project's rules for implementing,
-as for Implement triaged issues, such as `.agents/skills/fix/references/rules.md`.
+Installs the `alcora/implement-change` agent template, `alcora/repository-user`
+and `alcora/classify`. Each round's main skill is `local/implement-change`,
+this repository's own `.agents/skills/implement-change`: a fork of Alcora's
+Implement change skill with Vinext's fix rules built in. It has to be turned
+on in the project before this workflow installs (**Repository packages**
+finds it), since a workflow's install never fetches a skill from a
+repository by itself. **Guidance** stays empty: the skill holds the rules.
+
+## When the merge judge sends it back
+
+**Merge ready fix** judges a ready change before it merges. When its judges
+find concerns the change's author could fix themselves (a parity gap at
+another site, a test built from strings, an assertion changed with no reason
+in the fix), it lists them in one comment on the change's first pull request
+and moves the issue from Change ready back to Change in review, with a note
+that starts "Merge judge:" and links that comment.
+
+**Merge judge sent it back**, an Issue state changed trigger, takes only that
+move: from Change ready to Change in review, made by a workflow (a run's own
+moves never start its own workflow, so this workflow's own moves don't), and
+**Sent back by the merge judge, with its pull requests?** checks the note's
+start. **Read who has the change** (Check merge state) and **Nobody assigned,
+still in Change in review, not confidential?** stop it when a person took the
+change over, moved its issue on, or made it confidential.
+
+**Address the merge judge's concerns** continues the change's sandbox, on the
+change's current pull requests: those **Read who has the change** just read,
+not the ones the move named, starting with the first. Its prompt names the comment by the
+note's link, and tells the agent to read only that comment (the step can
+read the repository's pull requests for it), and only if
+`alcora-dev[bot]` wrote it: no one else's comment becomes its task. It
+addresses only the concerns listed for the change's author, leaving those
+under "For a person". It checks each against the code, and against Next.js
+canary (`.nextjs-ref`) where the behaviour has a Next.js counterpart, then
+fixes it or declines it with evidence (canary's, or the repository's for
+vinext's own behaviour) or an accepted deviation from AGENTS.md. **Post the answer** puts its reply on the pull request it
+continued, where the judges read it next time.
+
+- **It pushed:** the checks run on the new head, BigBonk is asked about it
+  (above), and once its reviews approve it, the change is ready again and
+  Merge ready fix judges it again.
+- **It changed nothing:** after **Post the answer** has posted its reply,
+  these steps run in turn:
+  1. **Check merge state again** and **Still nobody assigned, in Change in
+     review, not confidential?** read who has the change again (the sandbox
+     may have waited days on a question), and check that its pull requests
+     are the same, at the same heads, as before it ran.
+  2. **Check review state** and **Whole stack approved at its heads?** make
+     sure its reviews still approve the head of the pull request it
+     continued and the rest of that one's stack. A push meanwhile needs
+     review first. A separate pull request beside it isn't checked, as for
+     Address PR review's own move to Change ready.
+  3. **Answered without a change: Change ready** moves the issue back to
+     Change ready, and Merge ready fix judges it again with the reply in
+     front of it.
+
+  An empty reply goes to **Changed nothing and answered nothing?** instead,
+  and stalls for a person, so the judges never read the change without an
+  answer. A concern sent back once and answered is never sent back again,
+  and Merge ready fix sends a change back at most twice: if the judges still
+  hold it, the change waits for a maintainer.
+
+- **It needs a person,** or anything else: **Stalled** marks the pull
+  requests stalled, and the issue moves to Change stalled.
 
 ## What it expects of the reviewers
 
