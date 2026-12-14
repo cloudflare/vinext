@@ -357,7 +357,7 @@ continued, where the judges read it next time.
   An empty reply goes to **Changed nothing and answered nothing?** instead,
   and stalls for a person, so the judges never read the change without an
   answer. A concern sent back once and answered is never sent back again,
-  and Merge ready fix sends a change back at most twice: if the judges still
+  and Merge ready fix sends a change back at most three times: if the judges still
   hold it, the change waits for a maintainer.
 
 - **It needs a person,** or anything else: **Stalled** marks the pull
