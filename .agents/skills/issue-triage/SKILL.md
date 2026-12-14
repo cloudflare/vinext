@@ -1,6 +1,6 @@
 ---
 name: issue-triage
-description: Triage a reported Vinext issue in an Alcora step - decide what it is (a bug, a docs change, a feature, a question, a duplicate, spam), check it against real Next.js, reproduce a bug with a failing test on a checked-in fixture, and scope a feature in the code with a size its evidence supports. A fork of Alcora's Issue triage skill with Vinext's triage rules built in. Use as the main skill of an Alcora triage step; for interactive triage use the triage skill.
+description: Triage a Vinext issue in an Alcora step - classify it, check it against real Next.js, reproduce bugs with a failing test, and scope features. Fork of Alcora's Issue triage skill.
 metadata:
   # Maintainer-only: keeps `npx skills add cloudflare/vinext` from offering it.
   internal: "true"

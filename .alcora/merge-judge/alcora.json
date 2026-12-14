@@ -3,8 +3,8 @@
   "type": "agent-template",
   "name": "vinext/merge-judge",
   "title": "Merge judge (vinext)",
-  "version": "0.6.0",
-  "description": "Says what kind of change a ready fix is, whether it stays within its issue, what proves it, and which changes vinext's maintainer would want to see first, with a read-only agent that checks what Next.js does against a canary clone in the snapshot. It reads each of the step's Pull requests against its own merge base, their words (untrusted) and the checkout, lists the dependencies they add without the model, marks the concerns the change's author could fix themselves, suggests the out-of-scope work it finds as follow-ups, and never reaches the forge; the workflow's questions decide from its answer.",
+  "version": "0.6.1",
+  "description": "Read-only agent that judges a ready fix against Next.js canary: its kind, whether it stays within its issue, what proves it, new dependencies, and concerns a maintainer would want to see first or its author could fix. Suggests out-of-scope work as follow-ups and never reaches the forge.",
   "readme": "README.md",
   "license": "MIT",
   "template": {

@@ -4,7 +4,7 @@
   "name": "vinext/merge-ready-fix",
   "title": "Merge ready fix",
   "version": "0.19.0",
-  "description": "Merges a change that reaches Change ready when it is the kind that needs no person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved by a test, with nothing a maintainer would want to see first. Each fact is a question on the canvas: Check merge state's pull requests (into main, their authors' roles, a breaking title), Count changes by path (CI and release files), and two AI judges side by side, one going deepest on parity with Next.js canary and one on scope and concerns, that each read every pull request against its merge base (new dependencies, kind, scope, proof, concerns); the change merges only when both agree it needs no person. One the judges would merge but that changes over 350 source lines (tests and docs uncounted) waits for a maintainer's answer to Merge it at this size?, which shows both judges' answers. Concerns the change's author could fix go back to Address PR review: one comment lists them, and the issue moves back to Change in review with a note naming it. Anything else that holds the change leaves it in Change ready, and its run shows the question that held it and both judges' reports. Run it in Simulate to see what it would merge.",
+  "description": "Merges a Change ready fix that needs no person: a parity fix, bug fix, or tests and docs, kept to its issue and proved by a test. Two AI judges (parity with Next.js canary, scope and concerns) must both agree; changes over 350 source lines wait for a maintainer, and fixable concerns go back to Address PR review.",
   "readme": "README.md",
   "license": "MIT",
   "workflow": {
