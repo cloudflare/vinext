@@ -5,7 +5,8 @@ Takes a change that **Address PR review** made ready, so its issue reached
 person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved
 by a test, with nothing a maintainer would want to see first. Concerns the
 change's own author could fix go back to **Address PR review** to fix.
-Anything else the judges leave to a maintainer asks one whether to merge it. Where in the code a
+Anything else the judges leave to a maintainer asks a maintainer whether to
+merge it. Where in the code a
 change is doesn't decide it. Its kind and scope do, along with a few facts no
 judge can make safe.
 
@@ -16,7 +17,7 @@ two lenses: one goes deepest on parity with Next.js canary, the other on
 scope and concerns. A question that asks the judges holds unless both answer
 the way that needs no person, so where they disagree, the change is held. It
 posts one thing: the comment that sends fixable concerns back (step 11),
-and it asks a maintainer two: whether to merge a change the judges left to
+and it asks a maintainer two questions: whether to merge a change the judges left to
 a maintainer (step 11), and whether to merge one over the size limit (step
 12). A change it doesn't merge stops at the question that held it, or at
 the maintainer's answer, and its run shows that question and both judges'
