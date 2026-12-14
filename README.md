@@ -8,8 +8,6 @@ Run Next.js applications on Vite, with Cloudflare Workers as the primary deploym
 
 > **Read the announcement:** [How we rebuilt Next.js with AI in one week](https://blog.cloudflare.com/vinext/)
 
-> **Under active development.** vinext supports substantial Next.js applications today, but it is not yet a drop-in replacement for every application or production workload. Expect compatibility gaps, especially in newer App Router features, and evaluate it against your own application before adopting it.
-
 vinext reimplements the Next.js API surface on Vite rather than consuming `next build` output. It supports both the App Router and Pages Router, React Server Components, Server Actions, middleware, route handlers, ISR, static export, and the most commonly used `next/*` modules. Cloudflare Workers has the deepest integration; Node.js and other platforms are available with different levels of support.
 
 ## Project status
@@ -1068,7 +1066,7 @@ The required peer dependencies are `react ^19.3.1`, `react-dom ^19.3.1`, `vite ^
 
 ## Contributing
 
-This project is under active development. Issues and PRs are welcome.
+Issues and PRs are welcome.
 
 ### CI
 
