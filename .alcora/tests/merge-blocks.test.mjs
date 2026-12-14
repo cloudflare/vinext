@@ -677,7 +677,7 @@ void describe("The workflow's questions", () => {
       "is_sure",
       "is_big",
     ]);
-    // The two answers count together only when both judges read the same heads and canary.
+    // The two answers count together only when both judges read the same heads, each with canary.
     assert.deepEqual(node("same_basis").config.conditions, [
       {
         path: "steps.judge_scope.outputs.heads",
@@ -685,12 +685,9 @@ void describe("The workflow's questions", () => {
         value: "{{steps.judge_parity.outputs.heads}}",
       },
       { path: "steps.judge_parity.outputs.heads", op: "not_empty", value: "" },
-      {
-        path: "steps.judge_scope.outputs.next_ref",
-        op: "==",
-        value: "{{steps.judge_parity.outputs.next_ref}}",
-      },
+      // Each sandbox refreshes canary on its own, so the two may read different canary commits.
       { path: "steps.judge_parity.outputs.next_ref", op: "not_empty", value: "" },
+      { path: "steps.judge_scope.outputs.next_ref", op: "not_empty", value: "" },
     ]);
     assert.deepEqual(node("adds_dep").config.conditions, [
       { path: "steps.judge_parity.outputs.dependencies_added", op: "not_empty", value: "" },
