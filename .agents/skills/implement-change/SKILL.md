@@ -1,6 +1,6 @@
 ---
 name: implement-change
-description: Implement what a Vinext issue asks for in an Alcora step, by its kind (fix a bug, a security report or a performance problem from its reproduction, change the docs, or build a feature from a proposal), and open a draft pull request for it; then address the pull request's reviews and failed checks. A fork of Alcora's Implement change skill with Vinext's fix rules built in. Use as the main skill of an Alcora implement or review step; for an interactive fix use the fix skill.
+description: Implement a triaged Vinext issue in an Alcora step (bug, security, perf, docs or feature), open a draft PR, then address its reviews and failed checks. Fork of Alcora's Implement change skill.
 metadata:
   # Maintainer-only: keeps `npx skills add cloudflare/vinext` from offering it.
   internal: "true"
