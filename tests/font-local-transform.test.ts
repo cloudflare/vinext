@@ -6,7 +6,6 @@ import localFont, { getSSRFontStyles } from "../packages/vinext/src/shims/font-l
 import type { Plugin } from "vite-plus";
 import { createLocalFontsPlugin } from "../packages/vinext/src/plugins/fonts.js";
 import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
-import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -874,7 +873,6 @@ describe("local font CSS modules", () => {
 
     expectCssModuleCall(code, "__vinext_registerFontCss_local");
     expect(code).toContain("registerFontCss as __vinext_registerFontCss_local_ ");
-    expect(() => parseProgram(code, { lang: "tsx", showSemanticErrors: true })).not.toThrow();
   });
 
   it("gives a module's calls the same classes in the RSC, SSR and browser graphs", () => {

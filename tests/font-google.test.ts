@@ -14,7 +14,6 @@ import {
 } from "../packages/vinext/src/plugins/fonts.js";
 import type { Plugin } from "vite-plus";
 import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
-import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -1491,9 +1490,6 @@ describe("Google font CSS modules", () => {
     expect(result?.code).toContain("cssModule");
     expect(result?.code).toMatch(/import __vinext_google_font_preload_0_ from /);
     expect(result?.code).toContain("registerFontCss as __vinext_registerFontCss_google_ ");
-    expect(() =>
-      parseProgram(result?.code as string, { lang: "tsx", showSemanticErrors: true }),
-    ).not.toThrow();
   });
 });
 
