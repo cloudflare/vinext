@@ -124,61 +124,49 @@ export type AppRouterPopstateListenerRegistration = {
   moveLast(): void;
 };
 
+type PopstateListenerTarget = {
+  addEventListener(type: "popstate", listener: (event: Event) => void): void;
+};
+
 // Adds the App Router's popstate listener as hydration starts, so a Back/Forward
 // press during hydration is still handled. Listeners on window run in the order
 // they were added, so moveLast() is how the listener is put behind the ones the
 // app adds while hydrating, the order Next.js gets from adding its listener in
 // the root AppRouter's passive effect (client/components/app-router.tsx).
 //
-// A listener removed while an event is dispatched is skipped for that event, and
-// one added during the dispatch is not invoked either. moveLast() runs from a
-// passive effect, which an earlier popstate listener can flush mid-dispatch (with
-// flushSync, say), so moving then would drop the traversal. While a popstate the
-// router has not handled yet is being dispatched, the move waits: the listener
-// moves itself when it runs, or after the dispatch if it never runs.
-type PopstateListenerTarget = {
-  addEventListener(type: "popstate", listener: (event: Event) => void): void;
-  removeEventListener(type: "popstate", listener: (event: Event) => void): void;
-};
-
+// moveLast() runs from a passive effect, which an earlier popstate listener can
+// flush while a popstate is dispatched (with flushSync, or by dispatching an
+// event React handles synchronously). The DOM skips a listener removed during a
+// dispatch and doesn't invoke one added during it, so moving the listener by
+// removing it would drop that traversal. Instead the early listener stays, and
+// moveLast() adds a late one. The early listener still handles a popstate
+// created before the late one was added, the only kind the late one can miss,
+// and the late listener handles the rest. A popstate is created as it is
+// dispatched, so its timeStamp tells which kind it is; where clock precision
+// makes the two equal, the early listener handles it, so nothing is dropped.
 export function registerAppRouterPopstateListener(
   target: PopstateListenerTarget,
   listener: (event: PopStateEvent) => void,
-  getDispatchingEvent: () => Event | undefined,
+  now: () => number,
 ): AppRouterPopstateListenerRegistration {
-  let lastHandledEvent: Event | null = null;
-  let movePending = false;
+  const handledEvents = new WeakSet<Event>();
+  let lateListenerAddedAt: number | null = null;
 
-  const move = () => {
-    movePending = false;
-    target.removeEventListener("popstate", registeredListener);
-    target.addEventListener("popstate", registeredListener);
+  const handle = (event: Event): void => {
+    if (handledEvents.has(event)) return;
+    handledEvents.add(event);
+    listener(event as PopStateEvent);
   };
 
-  function registeredListener(event: Event): void {
-    lastHandledEvent = event;
-    // This listener is already being invoked for this event, so moving it now
-    // cannot skip it.
-    if (movePending) move();
-    listener(event as PopStateEvent);
-  }
-
-  target.addEventListener("popstate", registeredListener);
+  target.addEventListener("popstate", (event) => {
+    if (lateListenerAddedAt === null || event.timeStamp <= lateListenerAddedAt) handle(event);
+  });
 
   return {
     moveLast() {
-      const dispatchingEvent = getDispatchingEvent();
-      if (dispatchingEvent?.type === "popstate" && dispatchingEvent !== lastHandledEvent) {
-        if (movePending) return;
-        movePending = true;
-        // Covers an earlier listener that stops immediate propagation, so this
-        // listener never runs for the event being dispatched.
-        setTimeout(() => {
-          if (movePending) move();
-        }, 0);
-        return;
-      }
-      move();
+      if (lateListenerAddedAt !== null) return;
+      lateListenerAddedAt = now();
+      target.addEventListener("popstate", handle);
     },
   };
 }

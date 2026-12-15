@@ -3521,12 +3521,9 @@ function bootstrapHydration(
     browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
     handlePopstate(event);
   };
-  // window.event is the event being dispatched, if any: moveLast() uses it to
-  // avoid moving the listener while a popstate is dispatched.
-  appRouterPopstateListener = registerAppRouterPopstateListener(
-    window,
-    onPopstate,
-    () => window.event,
+  // Event timeStamps and performance.now() share the document's time origin.
+  appRouterPopstateListener = registerAppRouterPopstateListener(window, onPopstate, () =>
+    performance.now(),
   );
 
   if (import.meta.env.DEV && import.meta.hot) {
