@@ -20,14 +20,18 @@ import {
   type PrerenderedCacheEntry,
 } from "vinext/shims/cache-handler";
 import { getOutputPath } from "../utils/prerender-output-paths.js";
-import { pagesIsrCacheKey } from "./isr-cache.js";
+import { pagesI18nCacheVariant, pagesIsrCacheKey } from "./isr-cache.js";
 import { readPrerenderManifest, type PrerenderManifestRoute } from "./prerender-manifest.js";
 
-/** The Pages ISR key a prerendered URL is served under, as the request handler builds it. */
+/**
+ * The Pages ISR key a prerendered URL is served under, as the request handler
+ * builds it: for a request on `domain` (an `i18n.domains` host) when given.
+ */
 export function prerenderedPagesCacheKey(
   pathname: string,
   locale: string | undefined,
   buildId: string,
+  domain?: string,
 ): string {
   // Strip the explicit prerender locale, just as the request handler does.
   let pagesPathname = new URL(`https://vinext.invalid${pathname}`).pathname;
@@ -37,7 +41,11 @@ export function prerenderedPagesCacheKey(
     else if (pagesPathname.startsWith(`${prefix}/`))
       pagesPathname = pagesPathname.slice(prefix.length);
   }
-  return pagesIsrCacheKey(pagesPathname, buildId, locale ? `locale:${locale}` : undefined);
+  return pagesIsrCacheKey(
+    pagesPathname,
+    buildId,
+    locale ? pagesI18nCacheVariant(locale, domain) : undefined,
+  );
 }
 
 /** The cache policy a prerendered route was rendered with, when it reported one. */
@@ -57,6 +65,8 @@ export type PrerenderedPagesValue = {
   locale: string | undefined;
   /** `null` is a getStaticProps `notFound` snapshot. */
   value: CachedPagesValue | CachedRedirectValue | null;
+  /** An automatically static page (no data function), not getStaticProps output. */
+  autoExport: boolean;
 };
 
 /**
@@ -68,9 +78,13 @@ export function readPrerenderedPagesValue(
   route: PrerenderManifestRoute,
   html: string,
 ): PrerenderedPagesValue | undefined {
-  if (route.notFound) return { locale: route.locale, value: null };
+  if (route.notFound) return { locale: route.locale, value: null, autoExport: false };
   if (route.redirectProps) {
-    return { locale: route.locale, value: { kind: "REDIRECT", props: route.redirectProps } };
+    return {
+      locale: route.locale,
+      value: { kind: "REDIRECT", props: route.redirectProps },
+      autoExport: false,
+    };
   }
   const json = extractVinextNextDataJson(html);
   // Only GSP terminal results receive manifest metadata above. Redirects
@@ -98,6 +112,7 @@ export function readPrerenderedPagesValue(
       status:
         route.route === "/404" ? 404 : route.route === "/500" ? 500 : (route.responseStatus ?? 200),
     },
+    autoExport: nextData.autoExport === true,
   };
 }
 
@@ -118,6 +133,7 @@ async function readPrerenderedPagesEntry(
       value: prerendered.value,
       cacheControl: prerenderedCacheControl(route),
       lastModified: stat.mtimeMs,
+      autoExport: prerendered.autoExport,
     };
   } catch (error) {
     console.warn(`[vinext] Failed to read prerendered page ${file}:`, error);
@@ -131,11 +147,17 @@ async function readPrerenderedPagesEntry(
  * lookup, so a large build costs nothing at startup and an evicted entry is
  * simply read again, until a regeneration or revalidation writes a newer one.
  *
+ * A localized page is also read under each `i18n.domains` host's key: like
+ * `next start`, which reads `<locale>/<path>.html` whatever the domain.
+ *
  * `null` removes the reader, for a server that must render every page.
  *
- * @returns The number of prerendered Pages entries that can be read.
+ * @returns The number of cache keys a prerendered Pages entry can be read under.
  */
-export function installPrerenderedPagesReader(serverDir: string | null): number {
+export function installPrerenderedPagesReader(
+  serverDir: string | null,
+  i18n?: { domains?: ReadonlyArray<{ domain: string }> } | null,
+): number {
   const files = new Map<string, { file: string; route: PrerenderManifestRoute }>();
   const manifest = serverDir
     ? readPrerenderManifest(path.join(serverDir, "vinext-prerender.json"))
@@ -146,10 +168,18 @@ export function installPrerenderedPagesReader(serverDir: string | null): number 
       if (route.status !== "rendered" || route.router !== "pages") continue;
       if (typeof route.revalidate === "number" && route.revalidate <= 0) continue;
       const pathname = route.path ?? route.route;
-      files.set(prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId), {
+      const entry = {
         file: path.join(prerenderDir, getOutputPath(pathname, manifest.trailingSlash ?? false)),
         route,
-      });
+      };
+      files.set(prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId), entry);
+      if (!route.locale) continue;
+      for (const { domain } of i18n?.domains ?? []) {
+        files.set(
+          prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId, domain),
+          entry,
+        );
+      }
     }
   }
 

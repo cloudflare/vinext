@@ -47,7 +47,10 @@ import {
 import { registerCdnPurgeRoutes } from "../packages/vinext/src/shims/cdn-purge-routes.js";
 import { setHeadersAccessPhase } from "../packages/vinext/src/shims/headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
-import { setPrerenderedPagesReader } from "../packages/vinext/src/shims/cache-handler.js";
+import {
+  NoOpCacheHandler,
+  setPrerenderedPagesReader,
+} from "../packages/vinext/src/shims/cache-handler.js";
 
 function resetAdapters(): void {
   setDataCacheHandler(new MemoryCacheHandler());
@@ -78,6 +81,7 @@ describe("MemoryCacheHandler prerendered Pages reader", () => {
           },
           cacheControl: { revalidate: 60 },
           lastModified,
+          autoExport: false,
         }),
       has: () => true,
       supersede: () => {},
@@ -110,6 +114,50 @@ describe("MemoryCacheHandler prerendered Pages reader", () => {
     const result = await readWithMtime(0);
     expect(result).toMatchObject({ lastModified: now });
     expect(result?.cacheState).toBeUndefined();
+  });
+});
+
+// Next.js serves an automatically static page's `.html` whatever the cache
+// handler (server/require.ts `requirePage`, server/base-server.ts), while a
+// custom handler replaces the FileSystemCache read of getStaticProps output.
+describe("DefaultCdnCacheAdapter prerendered Pages output with a custom data cache", () => {
+  const html = "<p>built</p>";
+
+  function installReader(autoExport: boolean): void {
+    setPrerenderedPagesReader({
+      read: (key) =>
+        key === "pages:/page"
+          ? Promise.resolve({
+              value: { kind: "PAGES", html, pageData: {}, headers: undefined, status: 200 },
+              cacheControl: { revalidate: false },
+              lastModified: 1_000,
+              autoExport,
+            })
+          : null,
+      has: (key) => key === "pages:/page",
+      supersede: () => {},
+    });
+  }
+
+  afterEach(() => setPrerenderedPagesReader(undefined));
+
+  it("serves an automatically static page from the build when the handler misses", async () => {
+    setDataCacheHandler(new NoOpCacheHandler());
+    installReader(true);
+    const adapter = new DefaultCdnCacheAdapter();
+    expect(adapter.hasPrerenderedPages).toBe(true);
+    expect(await adapter.get("pages:/page")).toEqual({
+      lastModified: 1_000,
+      value: { kind: "PAGES", html, pageData: {}, headers: undefined, status: 200 },
+      cacheControl: { revalidate: false },
+    });
+    expect(await adapter.get("pages:/other")).toBeNull();
+  });
+
+  it("leaves getStaticProps output to the custom handler", async () => {
+    setDataCacheHandler(new NoOpCacheHandler());
+    installReader(false);
+    expect(await new DefaultCdnCacheAdapter().get("pages:/page")).toBeNull();
   });
 });
 

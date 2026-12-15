@@ -1714,10 +1714,11 @@ function resolveAppRouterHandler(
 async function installPrerenderedPagesReader(
   serverDir: string,
   purpose: ProdServerOptions["purpose"],
+  i18nConfig: NextI18nConfig | null | undefined,
 ): Promise<void> {
   // Loaded on demand for the same reason as seed-cache below.
   const { installPrerenderedPagesReader: install } = await import("./prerendered-pages.js");
-  install(purpose === "prerender" ? null : serverDir);
+  install(purpose === "prerender" ? null : serverDir, i18nConfig);
 }
 
 type AppRouterPrerenderSeeder = (serverDir: string) => Promise<number>;
@@ -2000,7 +2001,9 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
   // Seed the memory cache with pre-rendered routes so the first request to
   // any pre-rendered page is a cache HIT instead of a full re-render.
-  if (appRouterHasPagesDir) await installPrerenderedPagesReader(serverDir, purpose);
+  if (appRouterHasPagesDir) {
+    await installPrerenderedPagesReader(serverDir, purpose, appRouterI18nConfig);
+  }
   const seedPrerenderedRoutes = resolveAppRouterPrerenderSeeder(rscModule);
   const seededRoutes = await runWithServerEntryRequire(rscEntryRequire, () =>
     seedPrerenderedRoutes(serverDir),
@@ -2555,7 +2558,7 @@ async function createPagesRouterRequestHandler(
     crossOrigin: vinextConfig?.crossOrigin ?? "",
   });
 
-  await installPrerenderedPagesReader(options.prerenderServerDir ?? serverDir, purpose);
+  await installPrerenderedPagesReader(options.prerenderServerDir ?? serverDir, purpose, i18nConfig);
 
   // Build the static file metadata cache at startup (same as App Router).
   const staticCache = await StaticFileCache.create(clientDir);

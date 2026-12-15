@@ -65,6 +65,7 @@ import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prere
 import {
   isrGet,
   isrSet,
+  pagesI18nCacheVariant,
   pagesIsrCacheKey,
   coalesceOnDemandResponse,
   triggerBackgroundRegeneration,
@@ -628,9 +629,7 @@ export function createPagesPageHandler(
     // A domain can serve prefixed locales as well as its default locale. Keep
     // both dimensions, and leave old domain-only entries unreachable.
     const i18nCacheVariant = i18nConfig
-      ? localeInfo.domainLocale
-        ? JSON.stringify([String(localeInfo.domainLocale.domain).toLowerCase(), locale])
-        : "locale:" + String(locale)
+      ? pagesI18nCacheVariant(locale, localeInfo.domainLocale?.domain)
       : null;
     const pageIsrCacheKey = isrCacheKeyForRequest(i18nCacheVariant);
 

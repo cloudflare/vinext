@@ -26,7 +26,7 @@
  */
 
 import {
-  readsPrerenderedPages,
+  hasPrerenderedPagesReader,
   type CacheHandlerValue,
   type IncrementalCacheValue,
 } from "./cache-handler.js";
@@ -305,14 +305,16 @@ export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
 
   constructor(private readonly buildIdentity?: string) {}
 
-  /** The memory cache reads prerendered Pages output on the Node production server. */
+  /** The Node production server serves prerendered Pages output. */
   get hasPrerenderedPages(): boolean {
-    return readsPrerenderedPages();
+    return hasPrerenderedPagesReader();
   }
 
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
-    const { getDataCacheHandler } = await import("./cache-handler.js");
-    return getDataCacheHandler().get(key, ctx);
+    const { getDataCacheHandler, readPrerenderedStaticPage } = await import("./cache-handler.js");
+    // A custom data cache never stores automatically static pages; serve their
+    // build HTML as `next start` does whatever the cache handler.
+    return (await getDataCacheHandler().get(key, ctx)) ?? readPrerenderedStaticPage(key);
   }
 
   async set(

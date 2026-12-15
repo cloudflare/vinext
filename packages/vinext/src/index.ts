@@ -9941,7 +9941,10 @@ export const loadServerActionClient = ${
           // The prerender writes its manifest and pages to <build.outDir>/server
           // whatever `rscOutDir` says (build/run-prerender.ts).
           const { installPrerenderedPagesReader } = await import("./server/prerendered-pages.js");
-          installPrerenderedPagesReader(path.resolve(root, build.outDir, "server"));
+          installPrerenderedPagesReader(
+            path.resolve(root, build.outDir, "server"),
+            nextConfig?.i18n,
+          );
           return;
         }
         const { createPagesPreviewHandler } = await import("./server/prod-server.js");

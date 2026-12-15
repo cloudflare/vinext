@@ -421,6 +421,15 @@ export function isrCacheKey(router: string, pathname: string, buildId?: string):
   return buildCacheKey(prefix, pathname);
 }
 
+/**
+ * The i18n part of a Pages ISR key: the locale, or the domain and the locale
+ * for a request on an `i18n.domains` host. A domain can serve prefixed locales
+ * as well as its default locale, so both dimensions are kept.
+ */
+export function pagesI18nCacheVariant(locale: string | undefined, domain?: string): string {
+  return domain ? JSON.stringify([domain.toLowerCase(), locale]) : `locale:${String(locale)}`;
+}
+
 /** Build and request time share the same locale-stripped Pages pathname identity. */
 export function pagesIsrCacheKey(
   pathname: string,

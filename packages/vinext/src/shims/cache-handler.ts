@@ -218,6 +218,8 @@ export type PrerenderedCacheEntry = {
   cacheControl?: CacheControlMetadata;
   /** When the artifact was rendered: its file's mtime, as Next.js dates it. */
   lastModified: number;
+  /** An automatically static page (no data function), not getStaticProps output. */
+  autoExport: boolean;
 };
 
 export type PrerenderedPagesReader = {
@@ -241,8 +243,9 @@ const MEMORY_CACHE_HANDLER_BRAND = Symbol.for("vinext.memoryCacheHandler");
 /**
  * Install (or with `undefined`, remove) the reader the built-in memory cache
  * falls back to on a miss, as Next.js's FileSystemCache reads the build output
- * when its memory cache misses. A custom cache handler replaces it, as in
- * Next.js.
+ * when its memory cache misses. As in Next.js, a custom cache handler replaces
+ * it for getStaticProps output; automatically static pages are still read
+ * (`readPrerenderedStaticPage`).
  */
 export function setPrerenderedPagesReader(reader: PrerenderedPagesReader | undefined): void {
   const g = globalThis as unknown as Record<PropertyKey, unknown>;
@@ -256,13 +259,34 @@ function getPrerenderedPagesReader(): PrerenderedPagesReader | undefined {
   ];
 }
 
-/** Whether the active data cache serves prerendered Pages Router output. */
-export function readsPrerenderedPages(): boolean {
-  if (!getPrerenderedPagesReader()) return false;
+/** Whether prerendered Pages Router output can be served. */
+export function hasPrerenderedPagesReader(): boolean {
+  return getPrerenderedPagesReader() !== undefined;
+}
+
+/**
+ * An automatically static page's prerendered HTML, for a data cache other than
+ * the built-in memory handler (which reads it on a miss itself). Next.js serves
+ * a static page's `.html` whatever the cache handler (`requirePage` in
+ * server/require.ts, then the `typeof components.Component === "string"`
+ * branch in server/base-server.ts); a custom handler only replaces the
+ * FileSystemCache read of getStaticProps output.
+ */
+export async function readPrerenderedStaticPage(key: string): Promise<CacheHandlerValue | null> {
+  const reader = getPrerenderedPagesReader();
+  if (!reader) return null;
   const handler = globalHandlers[HANDLER_KEY] as unknown as
     | Record<PropertyKey, unknown>
     | undefined;
-  return handler?.[MEMORY_CACHE_HANDLER_BRAND] === true;
+  if (handler?.[MEMORY_CACHE_HANDLER_BRAND] === true) return null;
+  const pending = reader.read(key);
+  const entry = pending ? await pending : null;
+  if (!entry?.autoExport) return null;
+  return {
+    lastModified: entry.lastModified || Date.now(),
+    value: entry.value,
+    ...(entry.cacheControl ? { cacheControl: entry.cacheControl } : {}),
+  };
 }
 
 export class MemoryCacheHandler implements CacheHandler {

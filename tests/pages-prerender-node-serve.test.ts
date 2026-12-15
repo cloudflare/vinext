@@ -1,17 +1,51 @@
 import fs from "node:fs/promises";
-import type http from "node:http";
+import http from "node:http";
 import path from "node:path";
 import { createBuilder, preview, type Plugin, type PreviewServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
+import { resolveNextConfig, type NextConfig } from "../packages/vinext/src/config/next-config.js";
+import type {
+  CacheHandler,
+  CacheHandlerValue,
+  IncrementalCacheValue,
+} from "../packages/vinext/src/shims/cache-handler.js";
 import { createIsolatedFixture } from "./helpers.js";
 
 const MARKER = "<!--VINEXT_PRERENDER_MARKER-->";
+const FR_DOMAIN = "fr.example.test";
+
+// A data cache handler other than the built-in memory one.
+class MapCacheHandler implements CacheHandler {
+  private readonly store = new Map<string, CacheHandlerValue>();
+  async get(key: string): Promise<CacheHandlerValue | null> {
+    return this.store.get(key) ?? null;
+  }
+  async set(key: string, value: IncrementalCacheValue | null): Promise<void> {
+    this.store.set(key, { lastModified: Date.now(), value });
+  }
+  async revalidateTag(): Promise<void> {}
+}
+
+type Setup = {
+  name: string;
+  fixture: string;
+  hybrid: boolean;
+  nextConfig?: NextConfig;
+  viaPreview?: boolean;
+  rscOutDir?: string;
+  ssrOutDir?: string;
+  /** The Host the requests are sent to. */
+  domain?: string;
+  /** The locale directory of the prerendered pages under test. */
+  localePrefix?: string;
+  customCacheHandler?: boolean;
+};
 
 // `next start` serves prerendered Pages output from `.next/server/pages/<route>.html`
 // from the first request, and dates it with the file's mtime, so `revalidate`
 // counts from the build (server/lib/incremental-cache/file-system-cache.ts).
-describe.each([
+describe.each<Setup>([
   { name: "Pages Router", fixture: "pages-prerender-node-serve", hybrid: false },
   {
     name: "hybrid App and Pages Router",
@@ -55,9 +89,45 @@ describe.each([
     viaPreview: true,
     rscOutDir: "dist/rsc",
   },
+  // `next start` reads `<locale>/<path>.html` whatever the domain
+  // (server/lib/incremental-cache/file-system-cache.ts).
+  ...[false, true].map((hybrid) => ({
+    name: `${hybrid ? "hybrid App and Pages Router" : "Pages Router"} on an i18n.domains host`,
+    fixture: hybrid ? "pages-prerender-node-serve-hybrid" : "pages-prerender-node-serve",
+    hybrid,
+    nextConfig: {
+      i18n: {
+        locales: ["en", "fr"],
+        defaultLocale: "en",
+        domains: [{ domain: FR_DOMAIN, defaultLocale: "fr" }],
+      },
+    },
+    domain: FR_DOMAIN,
+    localePrefix: "/fr",
+  })),
+  // A custom handler replaces the FileSystemCache that reads getStaticProps
+  // output (server/lib/incremental-cache/index.ts), but `next start` still
+  // serves an automatically static page's `.html` (server/require.ts
+  // `requirePage`, server/base-server.ts `typeof components.Component === "string"`).
+  {
+    name: "Pages Router with a custom data cache handler",
+    fixture: "pages-prerender-node-serve",
+    hybrid: false,
+    customCacheHandler: true,
+  },
 ])(
   "$name: prerendered Pages routes on the Node production server",
-  ({ fixture, hybrid, nextConfig, viaPreview, rscOutDir, ssrOutDir }) => {
+  ({
+    fixture,
+    hybrid,
+    nextConfig,
+    viaPreview,
+    rscOutDir,
+    ssrOutDir,
+    domain,
+    localePrefix = "",
+    customCacheHandler,
+  }) => {
     const ssrOutDirPlugin: Plugin = {
       name: "test:ssr-out-dir",
       configEnvironment(name) {
@@ -68,6 +138,32 @@ describe.each([
     let server: http.Server | undefined;
     let previewServer: PreviewServer | undefined;
     let baseUrl: string;
+
+    /** A GET request, on the setup's domain when it has one (fetch can't set Host). */
+    function get(
+      pathname: string,
+    ): Promise<{ status: number; cache: string | null; html: string }> {
+      return new Promise((resolve, reject) => {
+        const request = http.get(
+          `${baseUrl}${pathname}`,
+          domain ? { headers: { host: domain } } : {},
+          (response) => {
+            let html = "";
+            response.setEncoding("utf8");
+            response.on("data", (chunk: string) => (html += chunk));
+            response.on("end", () =>
+              resolve({
+                status: response.statusCode ?? 0,
+                cache: (response.headers["x-vinext-cache"] as string | undefined) ?? null,
+                html,
+              }),
+            );
+            response.on("error", reject);
+          },
+        );
+        request.on("error", reject);
+      });
+    }
 
     beforeAll(async () => {
       root = await createIsolatedFixture(
@@ -96,6 +192,8 @@ describe.each([
           ? {}
           : { pagesBundlePath: path.join(root, ssrOutDir ?? "dist/server", "entry.js") }),
         ...(rscOutDir ? { routeRootConfig: { rscOutDir } } : {}),
+        // The inline config, which the prerender would otherwise load from next.config.
+        ...(nextConfig ? { nextConfig: await resolveNextConfig(nextConfig, root) } : {}),
         concurrency: 1,
       });
 
@@ -107,24 +205,26 @@ describe.each([
         expect(manifest.routes).toContainEqual(
           expect.objectContaining({ route, status: "rendered", router: "pages" }),
         );
-        const file = path.join(serverDir, "prerendered-routes", `${route.slice(1)}.html`);
+        const file = path.join(serverDir, "prerendered-routes", `${localePrefix}${route}.html`);
         const html = await fs.readFile(file, "utf-8");
         await fs.writeFile(file, html.replace("</body>", `${MARKER}</body>`));
       }
       // Built half an hour ago: past `/stale`'s 60 s revalidate, within `/isr`'s hour.
       const builtAt = new Date(Date.now() - 30 * 60 * 1000);
       for (const route of ["/isr", "/stale"]) {
-        const file = path.join(serverDir, "prerendered-routes", `${route.slice(1)}.html`);
+        const file = path.join(serverDir, "prerendered-routes", `${localePrefix}${route}.html`);
         await fs.utimes(file, builtAt, builtAt);
       }
 
       // The prerender ran in this process and left its own memory cache
       // installed. A `vinext start` process has the one its server entry
       // configures from next.config.
-      const { configureMemoryCacheHandler } =
+      const { configureMemoryCacheHandler, setDataCacheHandler } =
         await import("../packages/vinext/src/shims/cache-handler.js");
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.cacheHandler")];
-      configureMemoryCacheHandler({ cacheMaxMemorySize: nextConfig?.cacheMaxMemorySize });
+      delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.explicitCacheHandler")];
+      if (customCacheHandler) setDataCacheHandler(new MapCacheHandler());
+      else configureMemoryCacheHandler({ cacheMaxMemorySize: nextConfig?.cacheMaxMemorySize });
 
       let address: ReturnType<http.Server["address"]>;
       if (viaPreview) {
@@ -163,51 +263,48 @@ describe.each([
       if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
       await previewServer?.close();
       if (root) await fs.rm(root, { recursive: true, force: true });
+      delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.cacheHandler")];
+      delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.explicitCacheHandler")];
     });
 
     it("serves an automatically static page from its prerendered HTML", async () => {
-      const response = await fetch(`${baseUrl}/static`);
+      const response = await get("/static");
       expect(response.status).toBe(200);
-      expect(await response.text()).toContain(MARKER);
+      expect(response.html).toContain(MARKER);
     });
 
+    // With a custom handler, getStaticProps pages render on their first request.
+    const firstRequest = customCacheHandler ? { cache: "MISS", hasMarker: false } : undefined;
+
     it("serves a getStaticProps page from its prerendered HTML on the first request", async () => {
-      const response = await fetch(`${baseUrl}/isr`);
+      const response = await get("/isr");
       expect(response.status).toBe(200);
-      const html = await response.text();
-      expect({
-        cache: response.headers.get("x-vinext-cache"),
-        hasMarker: html.includes(MARKER),
-      }).toEqual({ cache: "HIT", hasMarker: true });
+      expect({ cache: response.cache, hasMarker: response.html.includes(MARKER) }).toEqual(
+        firstRequest ?? { cache: "HIT", hasMarker: true },
+      );
     });
 
     it("counts revalidate from the prerendered file's mtime", async () => {
-      const response = await fetch(`${baseUrl}/stale`);
+      const response = await get("/stale");
       expect(response.status).toBe(200);
-      const html = await response.text();
-      expect({
-        cache: response.headers.get("x-vinext-cache"),
-        hasMarker: html.includes(MARKER),
-      }).toEqual({ cache: "STALE", hasMarker: true });
+      expect({ cache: response.cache, hasMarker: response.html.includes(MARKER) }).toEqual(
+        firstRequest ?? { cache: "STALE", hasMarker: true },
+      );
     });
 
     // Regeneration replaces the stale build artifact; it is never served again,
     // even when memory is too small to keep the regenerated page.
     it("serves the regenerated page once a stale artifact has regenerated", async () => {
       await expect
-        .poll(
-          async () => {
-            const response = await fetch(`${baseUrl}/stale`);
-            return (await response.text()).includes(MARKER);
-          },
-          { timeout: 10_000, interval: 100 },
-        )
+        .poll(async () => (await get("/stale")).html.includes(MARKER), {
+          timeout: 10_000,
+          interval: 100,
+        })
         .toBe(false);
-      const response = await fetch(`${baseUrl}/stale`);
-      const html = await response.text();
+      const response = await get("/stale");
       expect({
-        stale: response.headers.get("x-vinext-cache") === "STALE",
-        hasMarker: html.includes(MARKER),
+        stale: response.cache === "STALE",
+        hasMarker: response.html.includes(MARKER),
       }).toEqual({ stale: false, hasMarker: false });
     });
   },
