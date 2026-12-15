@@ -1535,6 +1535,16 @@ describe("Pages Router integration", () => {
     });
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers, for an unmatched path and a
+    // `fallback: false` rejection; its other headers stay.
+    for (const pathname of ["/subresource-404/mw-status.png", "/blog/mw-status-rejected"]) {
+      const res = await fetch(`${baseUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("x-subresource-mw"), pathname).toBe("1");
+      expect(await res.text()).toBe("Not Found");
+    }
 
     // Next.js checks before its `_next/data` miss response, so a data miss
     // gets the same 404, while a fetch() of it keeps the JSON miss.
@@ -9379,6 +9389,16 @@ describe("Production server middleware (Pages Router)", () => {
     });
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers, for an unmatched path and a
+    // `fallback: false` rejection; its other headers stay.
+    for (const pathname of ["/subresource-404/mw-status.png", "/blog/mw-status-rejected"]) {
+      const res = await fetch(`${prodUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("x-subresource-mw"), pathname).toBe("1");
+      expect(await res.text()).toBe("Not Found");
+    }
 
     // Next.js checks before its `_next/data` miss response, so a data miss
     // gets the same 404, while a fetch() of it keeps the JSON miss.

@@ -1308,6 +1308,15 @@ describe("App Router integration", () => {
     });
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    const overridden = await fetch(`${baseUrl}/subresource-404/mw-status.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(overridden.status).toBe(404);
+    expect(overridden.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(overridden.headers.get("x-subresource-mw")).toBe("1");
+    expect(await overridden.text()).toBe("Not Found");
 
     // Next.js routes a dynamicParams = false rejection on to the same 404
     // case (NoFallbackError). Here fallback rewrites remain, so routing
@@ -2960,6 +2969,16 @@ describe("App Router dynamicParams = false rejections of subresource requests", 
       });
       expect(document.status, pathname).toBe(404);
       expect(await document.text()).toContain("app not found");
+    }
+
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    for (const pathname of ["/closed/mw-status", "/closed-data/mw-status"]) {
+      const res = await fetch(`${baseUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("x-subresource-mw"), pathname).toBe("1");
+      expect(await res.text()).toBe("Not Found");
     }
 
     // A listed param is not affected.

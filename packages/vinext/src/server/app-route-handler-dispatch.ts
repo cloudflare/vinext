@@ -345,7 +345,11 @@ async function dispatchAppRouteHandlerImpl(
         (getHeadersContext()?.headers ?? options.request.headers).get("sec-fetch-dest"),
       )
     ) {
-      return markRouteMissResponse(finalizeFrameworkResponse(notFoundStaticAssetResponse()));
+      // Like Next.js, keep the staged cookies and middleware headers, but its
+      // 404 case sets the status and content type after middleware's.
+      const finalized = finalizeFrameworkResponse(notFoundStaticAssetResponse());
+      finalized.body?.cancel().catch(() => {});
+      return markRouteMissResponse(notFoundStaticAssetResponse(finalized.headers));
     }
     if (!options.renderNotFound) {
       return markRouteMissResponse(finalizeFrameworkResponse(notFoundResponse()));

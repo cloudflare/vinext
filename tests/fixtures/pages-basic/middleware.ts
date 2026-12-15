@@ -410,6 +410,16 @@ export function middleware(request: NextRequest) {
     headers.delete("sec-fetch-dest");
     return NextResponse.next({ request: { headers } });
   }
+  // The plain-text 404 keeps its status and content type over these.
+  if (
+    url.pathname === "/subresource-404/mw-status.png" ||
+    url.pathname === "/blog/mw-status-rejected"
+  ) {
+    return NextResponse.next({
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
 
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);

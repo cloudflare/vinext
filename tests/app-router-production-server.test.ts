@@ -2287,6 +2287,15 @@ describe("App Router Production server (startProdServer)", () => {
     });
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    const overridden = await fetch(`${baseUrl}/subresource-404/mw-status.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(overridden.status).toBe(404);
+    expect(overridden.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(overridden.headers.get("x-subresource-mw")).toBe("1");
+    expect(await overridden.text()).toBe("Not Found");
 
     // Next.js routes a dynamicParams = false rejection on to the same 404
     // case (NoFallbackError). Here fallback rewrites remain, so routing

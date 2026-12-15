@@ -467,7 +467,7 @@ describe("middleware", () => {
         isDataRequest: true,
         runMiddleware: makeMiddleware({
           continue: true,
-          responseHeaders: [["x-middleware-seen", "1"]],
+          responseHeaders: [["x-mw-seen", "1"]],
         }),
       }),
     );
@@ -475,7 +475,63 @@ describe("middleware", () => {
     expect(result.type).toBe("response");
     if (result.type !== "response") return;
     expect(result.response.status).toBe(404);
-    expect(result.response.headers.get("x-middleware-seen")).toBe("1");
+    expect(result.response.headers.get("x-mw-seen")).toBe("1");
+  });
+
+  // Next.js routes a stale data URL through middleware to router-server.ts's
+  // 404 case, which reads `Sec-Fetch-Dest` from the request as middleware
+  // left it (`isNonHtmlSecFetchDest()`), and sets its status and content type
+  // after middleware's.
+  it("chooses the deferred data 404 from middleware's request header overrides", async () => {
+    const added = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json"),
+      baseDeps({
+        dataNotFoundResponse: new Response("{}", { status: 404 }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          status: 201,
+          responseHeaders: [
+            ["x-middleware-override-headers", "sec-fetch-dest"],
+            ["x-middleware-request-sec-fetch-dest", "image"],
+            ["content-type", "image/png"],
+            ["x-mw-seen", "1"],
+          ],
+        }),
+      }),
+    );
+    expect(added.type).toBe("response");
+    if (added.type !== "response") return;
+    expect(added.response.status).toBe(404);
+    expect(added.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(added.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(added.response.headers.get("x-mw-seen")).toBe("1");
+    await expect(added.response.text()).resolves.toBe("Not Found");
+
+    const deleted = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json", { "Sec-Fetch-Dest": "image" }),
+      baseDeps({
+        dataNotFoundResponse: new Response("Not Found", { status: 404 }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          // The override list leaves Sec-Fetch-Dest out, which deletes it.
+          responseHeaders: [
+            ["x-middleware-override-headers", "accept"],
+            ["x-middleware-request-accept", "*/*"],
+          ],
+        }),
+      }),
+    );
+    expect(deleted.type).toBe("response");
+    if (deleted.type !== "response") return;
+    expect(deleted.response.status).toBe(404);
+    expect(deleted.response.headers.get("content-type")).toBe("application/json");
+    await expect(deleted.response.text()).resolves.toBe("{}");
   });
 
   it("adds the final matched path to rewritten data responses", async () => {
