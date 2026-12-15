@@ -163,17 +163,15 @@ async function readPrerenderedPagesEntry(
  * lookup, so a large build costs nothing at startup and an evicted entry is
  * simply read again, until a regeneration or revalidation writes a newer one.
  *
- * A localized page is also read under each `i18n.domains` host's key: like
- * `next start`, which reads `<locale>/<path>.html` whatever the domain.
+ * A localized page is also read under the key of each `i18n.domains` host the
+ * build's config listed (the manifest's `i18nDomains`): like `next start`,
+ * which reads `<locale>/<path>.html` whatever the domain.
  *
  * `null` removes the reader, for a server that must render every page.
  *
  * @returns The number of cache keys a prerendered Pages entry can be read under.
  */
-export function installPrerenderedPagesReader(
-  serverDir: string | null,
-  i18n?: { domains?: ReadonlyArray<{ domain: string }> } | null,
-): number {
+export function installPrerenderedPagesReader(serverDir: string | null): number {
   // Every key of an entry shares one object, so superseding one key retires
   // them all: Next.js rewrites the one page file every domain reads.
   const files = new Map<string, { file: string; route: PrerenderManifestRoute; keys: string[] }>();
@@ -188,7 +186,7 @@ export function installPrerenderedPagesReader(
       const pathname = route.path ?? route.route;
       const keys = [prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId)];
       if (route.locale) {
-        for (const { domain } of i18n?.domains ?? []) {
+        for (const domain of manifest.i18nDomains ?? []) {
           keys.push(prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId, domain));
         }
       }

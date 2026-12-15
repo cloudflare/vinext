@@ -19,6 +19,8 @@ import { createIsolatedFixture } from "./helpers.js";
 
 const MARKER = "<!--VINEXT_PRERENDER_MARKER-->";
 const FR_DOMAIN = "fr.example.test";
+// Set only while the build and the prerender run.
+const BUILD_ONLY_ENV = "VINEXT_TEST_PRERENDER_I18N_DOMAINS";
 
 // A data cache handler other than the built-in memory one.
 class MapCacheHandler implements CacheHandler {
@@ -110,8 +112,9 @@ describe.each<Setup>([
     domain: FR_DOMAIN,
     localePrefix: "/fr",
   })),
-  // `vite preview` resolves the plugin's config for the development phase; the
-  // server entry keys requests with the production build's.
+  // `vite preview` resolves the plugin's config again, for the development
+  // phase and with the environment it runs in; the server entry keys requests
+  // with what the build resolved.
   {
     name: "hybrid App and Pages Router on an i18n.domains host only the build config sets, under vite preview",
     fixture: "pages-prerender-node-serve-hybrid",
@@ -121,7 +124,7 @@ describe.each<Setup>([
       i18n: {
         locales: ["en", "fr"],
         defaultLocale: "en",
-        ...(phase === PHASE_PRODUCTION_BUILD
+        ...(phase === PHASE_PRODUCTION_BUILD && process.env[BUILD_ONLY_ENV] === "1"
           ? { domains: [{ domain: FR_DOMAIN, defaultLocale: "fr" }] }
           : {}),
       },
@@ -195,6 +198,7 @@ describe.each<Setup>([
         path.resolve(import.meta.dirname, "fixtures", fixture),
         "vinext-pages-prerender-node-",
       );
+      process.env[BUILD_ONLY_ENV] = "1";
       const builder = await createBuilder({
         root,
         configFile: false,
@@ -224,11 +228,17 @@ describe.each<Setup>([
         ...(buildConfig ? { nextConfig: await resolveNextConfig(buildConfig, root) } : {}),
         concurrency: 1,
       });
+      delete process.env[BUILD_ONLY_ENV];
 
       const serverDir = path.join(root, "dist", "server");
       const manifest = JSON.parse(
         await fs.readFile(path.join(serverDir, "vinext-prerender.json"), "utf-8"),
-      ) as { routes: Array<{ route: string; status: string; router?: string }> };
+      ) as {
+        i18nDomains?: string[];
+        routes: Array<{ route: string; status: string; router?: string }>;
+      };
+      // The hosts the build's config listed, which the reader keys pages by.
+      expect(manifest.i18nDomains).toEqual(domain ? [domain] : undefined);
       for (const route of ["/static", "/isr", "/stale"]) {
         expect(manifest.routes).toContainEqual(
           expect.objectContaining({ route, status: "rendered", router: "pages" }),
@@ -291,6 +301,7 @@ describe.each<Setup>([
       if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
       await previewServer?.close();
       if (root) await fs.rm(root, { recursive: true, force: true });
+      delete process.env[BUILD_ONLY_ENV];
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.cacheHandler")];
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.explicitCacheHandler")];
     });
