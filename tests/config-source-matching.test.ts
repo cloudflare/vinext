@@ -483,6 +483,19 @@ describe("config source matching regressions", () => {
     ).toBe("/y");
   });
 
+  it("canonicalizes unreserved escapes in a local rewrite destination's pathname", () => {
+    const ctx = requestContextFromRequest(new Request("http://localhost/"));
+    const rewrite = (destination: string, pathname = "/from") =>
+      matchRewrite(pathname, [{ source: "/from", destination }], ctx);
+    expect(rewrite("/%61bout#%61")).toBe("/about#%61");
+    // Reserved and `%25` escapes stay raw, and an escaped dot segment stays a value.
+    expect(rewrite("/a%2Fb/%2561/caf%C3%A9")).toBe("/a%2Fb/%2561/caf%C3%A9");
+    expect(
+      matchRewrite("/from/%2E%2E", [{ source: "/from/:v", destination: "/x/:v/admin" }], ctx),
+    ).toBe("/x/%2E%2E/admin");
+    expect(rewrite("https://example.com/%61bout")).toBe("https://example.com/%61bout");
+  });
+
   it("keeps a matched duplicate param when a later one is unmatched", () => {
     // Next.js's regexpToFunction skips unmatched captures.
     const ctx = requestContextFromRequest(new Request("http://localhost/"));

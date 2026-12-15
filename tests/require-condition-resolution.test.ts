@@ -33,13 +33,30 @@ function createPlugin(
   return plugin;
 }
 
-function createTransform(resolve: TestResolve, filter?: TestFilter) {
-  const hook = createPlugin(resolve, filter).transform;
+function getTransform(plugin: ReturnType<typeof createPlugin>) {
+  const hook = plugin.transform;
   const handler = typeof hook === "function" ? hook : hook?.handler;
-  return handler!.bind({ environment: {} } as never) as (
-    code: string,
-    id: string,
-  ) => Promise<{ code: string } | null>;
+  if (!handler) throw new Error("missing transform hook");
+  return async (code: string, id: string) => {
+    const moduleType = id.endsWith(".tsx") ? "tsx" : /\.c?ts$/.test(id) ? "ts" : "js";
+    const result = await handler.call({ environment: {} } as never, code, id, {
+      moduleType,
+      rawId: id,
+      attributes: {},
+    });
+    if (typeof result === "string") throw new Error("expected transform result with code");
+    return result;
+  };
+}
+
+function loadTarget(plugin: ReturnType<typeof createPlugin>, id: string, addWatchFile = vi.fn()) {
+  const load = plugin.load;
+  if (typeof load !== "function") throw new Error("expected function load hook");
+  return load.call({ addWatchFile } as never, id, { rawId: id, attributes: {} });
+}
+
+function createTransform(resolve: TestResolve, filter?: TestFilter) {
+  return getTransform(createPlugin(resolve, filter));
 }
 
 describe("vinext:require-condition-resolution", () => {
@@ -172,27 +189,17 @@ describe("vinext:require-condition-resolution", () => {
           isRequire ? target : `${target}.mjs`,
         ),
       );
-      const transformHook = plugin.transform;
-      const transformHandler =
-        typeof transformHook === "function" ? transformHook : transformHook?.handler;
-      if (!transformHandler) throw new Error("missing transform hook");
-      const transform = transformHandler.bind({ environment: {} } as never) as (
-        code: string,
-        id: string,
-      ) => Promise<{ code: string }>;
-
+      const transform = getTransform(plugin);
       const transformed = await transform(`require("library");`, path.join(root, "page.tsx"));
       const virtualId = `${target}.vinext-require.js`;
-      expect(transformed.code).toContain(JSON.stringify(virtualId));
+      expect(transformed?.code).toContain(JSON.stringify(virtualId));
 
       const resolveId = plugin.resolveId;
       expect(typeof resolveId).toBe("function");
       expect(await (resolveId as Function).call({} as never, virtualId)).toBe(virtualId);
 
       const addWatchFile = vi.fn();
-      const load = plugin.load;
-      expect(typeof load).toBe("function");
-      expect(await (load as Function).call({ addWatchFile } as never, virtualId)).toEqual({
+      expect(await loadTarget(plugin, virtualId, addWatchFile)).toEqual({
         code: `"use client"; module.exports = () => "cjs";\n`,
         moduleType: "js",
       });
@@ -230,23 +237,12 @@ describe("vinext:require-condition-resolution", () => {
           isRequire ? target : path.join(root, "data.js"),
         ),
       );
-      const transformHook = plugin.transform;
-      const transformHandler =
-        typeof transformHook === "function" ? transformHook : transformHook?.handler;
-      if (!transformHandler) throw new Error("missing transform hook");
-      const transformed = await transformHandler.call(
-        { environment: {} } as never,
-        `require("library");`,
-        path.join(root, "page.tsx"),
-      );
+      const transform = getTransform(plugin);
+      const transformed = await transform(`require("library");`, path.join(root, "page.tsx"));
       const virtualId = `${target}.vinext-require.json`;
-      const transformedCode =
-        typeof transformed === "string" ? transformed : (transformed?.code ?? "");
-      expect(transformedCode).toContain(JSON.stringify(virtualId));
+      expect(transformed?.code).toContain(JSON.stringify(virtualId));
 
-      const load = plugin.load;
-      expect(typeof load).toBe("function");
-      expect(await (load as Function).call({ addWatchFile: vi.fn() } as never, virtualId)).toEqual({
+      expect(await loadTarget(plugin, virtualId)).toEqual({
         code: `{"condition":"require"}\n`,
         moduleType: "json",
       });
@@ -264,24 +260,10 @@ describe("vinext:require-condition-resolution", () => {
           isRequire ? target : path.join(root, "index.mjs"),
         ),
       );
-      const transformHook = plugin.transform;
-      const transformHandler =
-        typeof transformHook === "function" ? transformHook : transformHook?.handler;
-      if (!transformHandler) throw new Error("missing transform hook");
-      await transformHandler.call(
-        { environment: {} } as never,
-        `require("library");`,
-        path.join(root, "page.tsx"),
-      );
+      const transform = getTransform(plugin);
+      await transform(`require("library");`, path.join(root, "page.tsx"));
 
-      const load = plugin.load;
-      expect(typeof load).toBe("function");
-      expect(
-        await (load as Function).call(
-          { addWatchFile: vi.fn() } as never,
-          `${target}.vinext-require.js`,
-        ),
-      ).toBeUndefined();
+      expect(await loadTarget(plugin, `${target}.vinext-require.js`)).toBeUndefined();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

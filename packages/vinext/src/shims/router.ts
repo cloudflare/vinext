@@ -58,8 +58,9 @@ import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-ro
 import { installWindowNext, type PagesRouterPublicInstance } from "../client/window-next.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isExternalUrl } from "../utils/external-url.js";
-import { sortRoutes, splitPathSegments } from "../routing/utils.js";
+import { decodePercentEncodedUnreserved, sortRoutes, splitPathSegments } from "../routing/utils.js";
 import {
+  canonicalizeHrefPathname,
   isAbsoluteUrl,
   isAbsoluteOrProtocolRelativeUrl,
   isHashOnlyBrowserUrlChange,
@@ -541,6 +542,32 @@ function resolvePagesUrlPath(formatted: string): string {
 
 function hasUrlObjectAuthority(url: UrlObject): boolean {
   return Boolean(url.host || url.hostname || url.slashes);
+}
+
+// Checks the brand tag rather than `instanceof`, so a URL from another realm
+// (an iframe) matches too.
+function isWhatwgUrl(url: UrlObject | URL): url is URL {
+  return Object.prototype.toString.call(url) === "[object URL]";
+}
+
+function canonicalizeNavigationUrl(url: Url): Url {
+  if (typeof url === "string") return canonicalizeHrefPathname(url);
+  if (!url.pathname) return url;
+  if (
+    (url.protocol || hasUrlObjectAuthority(url)) &&
+    toSameOriginPath(formatUrlObject(url)) === null
+  ) {
+    return url;
+  }
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
+  if (pathname === url.pathname) return url;
+  // A WHATWG URL keeps its fields on prototype accessors, which a spread drops.
+  if (isWhatwgUrl(url)) {
+    const canonical = new URL(url.href);
+    canonical.pathname = pathname;
+    return canonical;
+  }
+  return { ...url, pathname };
 }
 
 function resolveUrl(url: string | UrlObject, resolveQueryFromRoute = false): string {
@@ -3362,6 +3389,9 @@ async function performNavigation(
   // it follows keeps that href, since history moves before the target commits.
   const hydrationHref =
     options?._h === 1 ? (options._vinextHydrationHref ?? window.location.href) : undefined;
+  // Route and display the canonical pathname, as the server does.
+  url = canonicalizeNavigationUrl(url);
+  if (as) as = canonicalizeNavigationUrl(as);
   const inputHref = resolveUrl(url);
   const sameOriginPath = isAbsoluteUrl(inputHref) ? toSameOriginPath(inputHref) : null;
   const origin = getWindowOrigin();
@@ -3422,9 +3452,10 @@ async function performNavigation(
 
   const isHydrationQueryUpdate = options?._h === 1;
   const navigationLocale = resolveTransitionLocale(options?.locale);
-  const urlForResolution = isQueryOnlyString
-    ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
-    : url;
+  const urlForResolution =
+    isQueryOnlyString && typeof url === "string"
+      ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
+      : url;
   const unlocalizedRouteHref = resolveRelativeRoutePath(resolveUrl(urlForResolution));
   const localRouteHref = isExternalUrl(unlocalizedRouteHref)
     ? toSameOriginAppPath(unlocalizedRouteHref, __basePath)
@@ -3899,6 +3930,9 @@ async function performNavigation(
  */
 async function prefetchUrl(url: string, as?: string): Promise<void> {
   if (typeof document === "undefined") return;
+  // Prefetch the route a navigation to the canonical pathname loads.
+  url = canonicalizeHrefPathname(url);
+  if (as !== undefined) as = canonicalizeHrefPathname(as);
 
   const displayUrl = as ?? url;
   const dataTarget = resolvePagesDataNavigationTarget(url, __basePath);
