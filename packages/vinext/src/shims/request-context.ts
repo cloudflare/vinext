@@ -80,8 +80,10 @@ export type ExecutionContextLike = {
   isStoredEntryRegeneration?: boolean;
   /**
    * Set only by the prerender server, on a request carrying the build's
-   * prerender secret. Like Next.js's export worker, the build renders the
-   * page itself, so userland middleware does not run for it.
+   * prerender secret, and by the App response stage, on a full request whose
+   * prerender state the request stage authenticated. Like Next.js's export
+   * worker, the build renders the page itself, so userland middleware does not
+   * run for it.
    */
   isBuildPrerender?: boolean;
   /**
