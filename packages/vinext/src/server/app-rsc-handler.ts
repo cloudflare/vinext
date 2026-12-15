@@ -1457,11 +1457,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     return resolveInvalidRscCacheBustingRequest({ isRscRequest, request });
   };
 
-  const runMiddleware = isOnDemandRevalidateRequest(
-    request.headers.get(PRERENDER_REVALIDATE_HEADER),
-  )
-    ? undefined
-    : options.runMiddleware;
+  // Like Next.js, middleware doesn't run for an authenticated on-demand
+  // revalidation, or for the build's own prerender of a page: the export
+  // worker renders the route directly, so a proxy that redirects the concrete
+  // path (next-intl's `localePrefix: "never"`) can't fail the build.
+  const runMiddleware =
+    isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER)) ||
+    getRequestExecutionContext()?.isBuildPrerender === true
+      ? undefined
+      : options.runMiddleware;
   // Branch the exact downstream body owner before creating URL aliases. URL
   // reconstruction shares a stream; cloning an alias would lock the body still
   // referenced by `request` and break the subsequent action/route-handler read.

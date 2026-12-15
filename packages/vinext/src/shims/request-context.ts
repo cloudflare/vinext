@@ -79,6 +79,12 @@ export type ExecutionContextLike = {
   /** Marks an adapter-invoked regeneration of an entry stored for this build. */
   isStoredEntryRegeneration?: boolean;
   /**
+   * Set only by the prerender server, on a request carrying the build's
+   * prerender secret. Like Next.js's export worker, the build renders the
+   * page itself, so userland middleware does not run for it.
+   */
+  isBuildPrerender?: boolean;
+  /**
    * Installed only by the prerender server: records the page's special error
    * that escaped the shell, with the headers to store, for the build.
    */
