@@ -24,4 +24,5 @@ TypeScript source: its barrel `src/index.ts` has `export type`, an inline
 It also has a NodeNext-style `export * from "./scale.js"` whose target is
 `scale.ts`. It lives outside `node_modules`, as a workspace package does once
 its link is resolved, so dev watches its files; the test links it into a
-temporary app's `node_modules`.
+temporary app's `node_modules`, next to a link to `node-cjs-icons` for
+barrels that share a sub-package source.

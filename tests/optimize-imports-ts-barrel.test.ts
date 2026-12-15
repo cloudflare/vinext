@@ -33,6 +33,12 @@ beforeAll(async () => {
   );
   await fs.mkdir(path.join(appRoot, "node_modules"));
   await fs.symlink(PACKAGE_DIR, path.join(appRoot, "node_modules/ts-barrel-shapes"), "junction");
+  // A second optimized barrel, for barrels that share a sub-package source.
+  await fs.symlink(
+    path.join(FIXTURE_ROOT, "node_modules/node-cjs-icons"),
+    path.join(appRoot, "node_modules/node-cjs-icons"),
+    "junction",
+  );
 });
 
 afterAll(async () => {
@@ -64,19 +70,30 @@ function createPlugin(root: () => string = () => appRoot) {
   };
   const watchChange = (file: string) =>
     unwrapHook((plugin as any).watchChange)?.call(plugin, file, { event: "update" });
-  return { transform, watchChange, watchFiles };
+  /** Calls resolveId, returning the importer it resolved `source` from, if any. */
+  const resolveFrom = async (envName: string, source: string) => {
+    const resolve = vi.fn(async () => null);
+    await unwrapHook(plugin.resolveId)!.call(
+      { ...plugin, environment: { name: envName }, resolve },
+      source,
+      path.posix.join(root(), "app/other.tsx"),
+    );
+    return resolve.mock.calls.length > 0 ? (resolve.mock.calls[0] as any[])[1] : undefined;
+  };
+  return { transform, watchChange, watchFiles, resolveFrom };
 }
 
 async function transformImport(envName: string, code: string) {
   return createPlugin().transform(envName, code);
 }
 
-/** Serve `file` from disk with `extra` appended, as if it had been edited. */
-function editFile(file: string, extra: string) {
+/** Serve each file from disk with its text appended, as if it had been edited. */
+function editFiles(edits: Record<string, string>) {
   const readFile = fs.readFile;
   return vi.spyOn(fs, "readFile").mockImplementation((async (target: any, ...rest: any[]) => {
     const content = await (readFile as any)(target, ...rest);
-    return toSlash(String(target)) === file ? `${content}${extra}` : content;
+    const extra = edits[toSlash(String(target))];
+    return extra === undefined ? content : `${content}${extra}`;
   }) as any);
 }
 
@@ -197,7 +214,7 @@ describe("optimize-imports TypeScript barrel", () => {
       const importSurface = `import { surface } from "ts-barrel-shapes";\nexport { surface };`;
       expect(await transform("ssr", importSurface)).toBe("<import left unchanged>");
 
-      const spy = editFile(INDEX, `\nexport { area as surface } from "./area";\n`);
+      const spy = editFiles({ [INDEX]: `\nexport { area as surface } from "./area";\n` });
       try {
         // A change to another file keeps the cached map.
         watchChange(path.posix.join(appRoot, "app/page.tsx"));
@@ -217,12 +234,45 @@ describe("optimize-imports TypeScript barrel", () => {
       const importShade = `import { Color, Shade } from "ts-barrel-shapes";\nexport { Color, Shade };`;
       expect(await transform("rsc", importShade)).toBe("<import left unchanged>");
 
-      const spy = editFile(VALUES, `\nexport const Shade = "dark";\n`);
+      const spy = editFiles({ [VALUES]: `\nexport const Shade = "dark";\n` });
       try {
         watchChange(VALUES);
         expect(await transform("rsc", importShade)).toContain(
           `import { Color, Shade } from ${JSON.stringify(VALUES)}`,
         );
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("resolves a shared sub-package from another barrel once the barrel that registered it stops exporting it", async () => {
+      const { transform, watchChange, resolveFrom } = createPlugin();
+      const ICONS = path.posix.join(
+        FIXTURE_ROOT,
+        "node_modules/node-cjs-icons/dist/esm/node-cjs-icons.mjs",
+      );
+      const reexport = `\nexport { shared } from "shared-dep";\n`;
+      const importFromShapes = `import { shared } from "ts-barrel-shapes";\nexport { shared };`;
+      const importFromIcons = `import { shared } from "node-cjs-icons";\nexport { shared };`;
+
+      // Both barrels re-export the bare `shared-dep`; the first one transformed
+      // registers it.
+      let spy = editFiles({ [INDEX]: reexport, [ICONS]: reexport });
+      try {
+        expect(await transform("ssr", importFromShapes)).toContain(`from "shared-dep"`);
+        expect(await transform("ssr", importFromIcons)).toContain(`from "shared-dep"`);
+        expect(await resolveFrom("ssr", "shared-dep")).toBe(INDEX);
+      } finally {
+        spy.mockRestore();
+      }
+
+      // The workspace barrel stops re-exporting it.
+      spy = editFiles({ [ICONS]: reexport });
+      try {
+        watchChange(INDEX);
+        expect(await transform("ssr", importFromShapes)).toBe("<import left unchanged>");
+        expect(await transform("ssr", importFromIcons)).toContain(`from "shared-dep"`);
+        expect(await resolveFrom("ssr", "shared-dep")).toBe(ICONS);
       } finally {
         spy.mockRestore();
       }

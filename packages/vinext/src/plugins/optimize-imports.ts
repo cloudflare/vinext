@@ -829,15 +829,26 @@ export function createOptimizeImportsPlugin(
       // re-runs (the file is a watch dependency of each module whose imports
       // the map rewrote) see its new exports.
       const file = toSlash(id);
-      let changed = false;
+      const invalidated = new Set<string>();
       for (const [entry, exportMap] of barrelCaches.exportMapCache) {
         if (exportMapFiles.get(exportMap)?.has(file)) {
           barrelCaches.exportMapCache.delete(entry);
-          changed = true;
+          invalidated.add(entry);
         }
       }
-      // Re-register the rebuilt maps' sub-package specifiers.
-      if (changed) registeredBarrels.clear();
+      if (invalidated.size === 0) return;
+      // Drop the sub-package specifiers those barrels registered: the edit may
+      // have removed them, and registration keeps the first barrel to claim a
+      // specifier, so another barrel that still exports it could never take
+      // it over.
+      for (const envOriginMap of barrelCaches.subpkgOrigin.values()) {
+        for (const [source, barrelEntry] of envOriginMap) {
+          if (invalidated.has(barrelEntry)) envOriginMap.delete(source);
+        }
+      }
+      // Re-register every barrel on its next transform: the rebuilt maps, and
+      // the others, which may claim the specifiers dropped above.
+      registeredBarrels.clear();
     },
 
     async resolveId(source) {
