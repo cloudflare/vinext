@@ -60,9 +60,6 @@ export async function middleware(request: NextRequest) {
   if (request.nextUrl.pathname === "/encoded-parity/sibling/guarded") {
     return new NextResponse("blocked by middleware", { status: 403 });
   }
-  if (request.nextUrl.pathname === "/%61dmin") {
-    return NextResponse.rewrite(new URL("/admin", request.url));
-  }
   if (request.nextUrl.pathname.startsWith("/encoded-parity/rewrite/")) {
     const target = request.nextUrl.clone();
     target.pathname = request.nextUrl.pathname.replace(

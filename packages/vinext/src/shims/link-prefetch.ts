@@ -1,4 +1,5 @@
 import { hasBasePath, stripBasePath } from "../utils/base-path.js";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import { collapseLeadingSlashes, isAbsoluteOrProtocolRelativeUrl } from "./url-utils.js";
 
 export type LinkPrefetchIntent = "viewport" | "intent";
@@ -75,7 +76,8 @@ export function getLinkPrefetchHref(input: {
     if (parsed.origin !== current.origin) return null;
 
     // Never a protocol-relative "//host" path, matching toSameOriginAppPath().
-    const pathname = collapseLeadingSlashes(parsed.pathname);
+    // Unreserved escapes are decoded first, as navigation does.
+    const pathname = collapseLeadingSlashes(decodePercentEncodedUnreserved(parsed.pathname));
     if (!basePath) {
       return pathname + parsed.search + parsed.hash;
     }

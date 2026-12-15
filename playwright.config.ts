@@ -1,6 +1,7 @@
 import { defineConfig, type Project } from "@playwright/test";
 
 const appRouterBrowserSpecificTests = "**/app-router/**/*.browser.spec.ts";
+const sentryFixture = "./tests/e2e/sentry-nextjs-16-static/fixture";
 const appRouterServer = {
   command: "npx vp dev --port 4174",
   cwd: "./tests/fixtures/app-basic",
@@ -26,12 +27,18 @@ const appRouterBfcacheServer = {
 // and runs only its own spec file. Preview binds IPv4 because the domain specs
 // map their hostnames to 127.0.0.1.
 function cloudflareNextIntlProject(useCase: string, port: number) {
+  // Vite previews share a project lock and a single Wrangler deployment file.
+  // Serve each build from its own Worker config and keep its local state separate.
+  const outputRoot = useCase === "main" ? "dist" : `.vinext/${useCase}`;
   return {
     testDir: "./tests/e2e",
     testMatch: [`**/cloudflare-next-intl/${useCase}.spec.ts`],
     use: { baseURL: `http://localhost:${port}` },
     server: {
-      command: `npx vp build && npx vp preview --host 127.0.0.1 --port ${port}`,
+      command: [
+        "npx vp build",
+        `npx wrangler dev --config ${outputRoot}/server/wrangler.json --persist-to .wrangler/state/${useCase} --ip 127.0.0.1 --port ${port} --inspector-port 0`,
+      ].join(" && "),
       cwd: "./tests/fixtures/cf-next-intl",
       port,
       reuseExistingServer: !process.env.CI,
@@ -368,12 +375,19 @@ const projectServers = {
     },
   },
   "sentry-nextjs-16-static": {
-    testDir: "./tests/e2e/sentry-nextjs-16-static/fixture/tests",
+    testDir: `${sentryFixture}/tests`,
     use: { baseURL: "http://localhost:3030" },
     server: {
-      command:
-        "node -e \"fs.accessSync('node_modules')\" && npx vp run vinext#build && node ../../../../packages/vinext/dist/cli.js build && node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
-      cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+      // The fixture pins TypeScript 5. Run npx at the workspace root so vp pack
+      // resolves the TypeScript 7 compiler it needs for declaration files.
+      command: [
+        `node -e "fs.accessSync('${sentryFixture}/node_modules')"`,
+        "npx vp run vinext#build",
+        `cd ${sentryFixture}`,
+        "node ../../../../packages/vinext/dist/cli.js build",
+        "node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
+      ].join(" && "),
+      cwd: ".",
       port: 3030,
       reuseExistingServer: false,
       timeout: 120_000,
@@ -386,7 +400,7 @@ const projectServers = {
     additionalServers: [
       {
         command: "node event-proxy.mjs",
-        cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+        cwd: sentryFixture,
         port: 3031,
         reuseExistingServer: false,
         timeout: 30_000,
