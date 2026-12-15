@@ -164,8 +164,9 @@ type ParallelSlot = {
   /**
    * `routeSegments` as the filesystem names them, for file-based metadata
    * directories: an `@children` folder stays `@children` rather than the
-   * virtual `(__SLOT__)` segment. Set only when they differ, so a route group
-   * literally named `(__SLOT__)` keeps its own name.
+   * virtual `(__SLOT__)` segment, and a root page's route groups stay in.
+   * Set only when they differ, so a route group literally named `(__SLOT__)`
+   * keeps its own name.
    */
   folderSegments?: string[] | null;
   /**
@@ -2651,15 +2652,21 @@ function findSlotRootPage(slotDir: string, matcher: ValidFileMatcher): string | 
 }
 
 /**
- * The raw segments of a slot's root page. A root page inside an `@children`
- * folder keeps that level, which becomes its `(__SLOT__)` segment, as for
- * sub-pages. Route groups alone stay out, so useSelectedLayoutSegment()
- * returns null for them.
+ * A slot root page's `routeSegments` and `folderSegments`. A root page inside
+ * an `@children` folder keeps that level as its `(__SLOT__)` segment, as for
+ * sub-pages. Route groups alone stay out of its `routeSegments`, so
+ * useSelectedLayoutSegment() returns null for them, but its `folderSegments`
+ * keep them: each is a loader-tree segment with its own metadata files.
  */
-function findSlotRootPageSegments(slotDir: string, pagePath: string): string[] {
+function findSlotRootPageSegmentFields(
+  slotDir: string,
+  pagePath: string | null,
+): Pick<ParallelSlot, "folderSegments" | "routeSegments"> {
+  if (!pagePath) return toSlotSegmentFields(null);
   const relativeDir = path.relative(slotDir, path.dirname(pagePath));
   const segments = relativeDir ? relativeDir.split(path.sep) : [];
-  return segments.includes("@children") ? segments : [];
+  if (segments.includes("@children")) return toSlotSegmentFields(segments);
+  return { folderSegments: segments.length > 0 ? segments : null, routeSegments: [] };
 }
 
 function isRouteGroupName(name: string): boolean {
@@ -2738,7 +2745,7 @@ function discoverParallelSlots(
       ...findSlotNotFoundFields(slotDir, pagePath, matcher),
       interceptingRoutes,
       layoutIndex: -1, // Will be set by discoverInheritedParallelSlots
-      ...toSlotSegmentFields(pagePath ? findSlotRootPageSegments(slotDir, pagePath) : null),
+      ...findSlotRootPageSegmentFields(slotDir, pagePath),
     });
   }
 

@@ -188,8 +188,8 @@ type AppPageHeadSlot<TModule extends AppPageHeadModule = AppPageHeadModule> = {
   pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
   /**
-   * `routeSegments` with an `@children` folder named as on disk, set only
-   * when they differ.
+   * `routeSegments` as on disk: an `@children` folder named as such, and a
+   * root page's route groups kept. Set only when they differ.
    */
   folderSegments?: readonly string[] | null;
 };
@@ -680,9 +680,9 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
     const pageTreePosition = slot.pageTreePosition;
     // The slot's folders down to its page, as on disk: routeSegments keep
     // them but for an `@children` folder, which the route scanner names
-    // separately, so a route group literally named `(__SLOT__)` stays itself.
-    // A root page's drop its route groups, so a directory deeper than they
-    // reach isn't known.
+    // separately, so a route group literally named `(__SLOT__)` stays itself,
+    // and a root page's route groups, which folderSegments keep. A directory
+    // deeper than they reach isn't known.
     const slotFolders = slot.folderSegments ?? slot.routeSegments ?? [];
     const slotDirectory = (treePosition: number | null | undefined) =>
       treePosition != null && treePosition <= slotFolders.length
@@ -1140,9 +1140,13 @@ export type AppPageSegmentFileStep = {
 export function placeAppPageSegmentFiles(
   steps: readonly AppPageSegmentFileStep[],
   startDepth: number,
-): (AppPageSegmentFiles | undefined)[] {
+): {
+  /** The deepest directory merged by the end of the steps, or `startDepth`. */
+  depth: number;
+  files: (AppPageSegmentFiles | undefined)[];
+} {
   let previousDepth = startDepth;
-  return steps.map(({ beforeDirectory, directory }) => {
+  const files = steps.map(({ beforeDirectory, directory }) => {
     if (!directory) return undefined;
     // A layout's own directory merges after it; a page's merges before it too
     // when no layout stands for that directory.
@@ -1160,6 +1164,7 @@ export function placeAppPageSegmentFiles(
     previousDepth = Math.max(previousDepth, directory.length, beforeSegments?.length ?? -1);
     return { after, before };
   });
+  return { depth: previousDepth, files };
 }
 
 /**
@@ -1204,8 +1209,9 @@ function filterSegmentFiles(
 
 /**
  * Give a branch's segments, at `directories`, the files that merge around
- * them. A slot's files fill their URLs with its segments' params, which hold
- * the slot's own values (see AppPageSegmentFiles).
+ * them, and return the deepest directory merged by its end (see
+ * placeAppPageSegmentFiles). A slot's files fill their URLs with its
+ * segments' params, which hold the slot's own values (see AppPageSegmentFiles).
  */
 function placeBranchSegmentFiles<TModule extends AppPageHeadModule>(
   segments: readonly AppPageHeadSegment<TModule>[],
@@ -1213,8 +1219,8 @@ function placeBranchSegmentFiles<TModule extends AppPageHeadModule>(
   startDepth: number,
   socialFiles: readonly MetadataFileRoute[],
   ownParams = false,
-): void {
-  if (socialFiles.length === 0) return;
+): number {
+  if (socialFiles.length === 0) return startDepth;
   const placed = placeAppPageSegmentFiles(
     segments.map((segment, index) => {
       const directory = directories[index] ?? null;
@@ -1223,9 +1229,24 @@ function placeBranchSegmentFiles<TModule extends AppPageHeadModule>(
     startDepth,
   );
   segments.forEach((segment, index) => {
-    const files = filterSegmentFiles(placed[index], socialFiles);
+    const files = filterSegmentFiles(placed.files[index], socialFiles);
     if (files) segment.files = ownParams ? { ...files, params: segment.params } : files;
   });
+  return placed.depth;
+}
+
+/**
+ * Where a slot's branch starts placing files: just above its `@name` folder,
+ * or higher when the branches walked before it didn't merge every directory
+ * above that folder, as a route with no page of its own (a sibling intercept
+ * heading it) merges only down to its last layout. Next.js's walk pushes
+ * every folder's files before the parallel routes below it.
+ */
+function resolveSlotFileStartDepth(
+  parallelRoute: Pick<AppPageHeadParallelRoute, "slotSegments">,
+  mergedDepth: number,
+): number {
+  return Math.min((parallelRoute.slotSegments?.length ?? 0) - 1, mergedDepth);
 }
 
 function slotTreePositionAt(
@@ -1236,12 +1257,18 @@ function slotTreePositionAt(
   return slotTreePosition === undefined ? {} : { slotTreePosition };
 }
 
+/**
+ * A slot's branch, its files placed below `fileStartDepth` (see
+ * resolveSlotFileStartDepth), with `fileDepth` the deepest directory merged by
+ * its end.
+ */
 function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
   parallelRoute: AppPageHeadParallelRoute<TModule>,
   fallbackParams: AppPageParams,
   fallbackRouteSegments: readonly string[],
   socialFiles: readonly MetadataFileRoute[],
-): AppPageHeadBranch<TModule> {
+  fileStartDepth: number,
+): AppPageHeadBranch<TModule> & { fileDepth: number } {
   const params = parallelRoute.params ?? fallbackParams;
   const routeSegments = parallelRoute.routeSegments ?? fallbackRouteSegments;
   const moduleRoutePrefixSegments = parallelRoute.moduleRoutePrefixSegments ?? [];
@@ -1278,22 +1305,24 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
       ...slotTreePositionAt(parallelRoute, segments.length),
     });
   }
-  // The route's walk merged the directories above the slot's `@name` folder.
-  // An unmatched slot is Next.js's `__DEFAULT__` node, without the slot's
-  // layouts, so no file image merges at them.
+  // The branches walked before merged the directories down to
+  // `fileStartDepth`. An unmatched slot is Next.js's `__DEFAULT__` node,
+  // without the slot's layouts, so no file image merges at them.
+  let fileDepth = fileStartDepth;
   if (parallelRoute.slotSegments && parallelRoute.pageModule) {
     const layoutDirectories = parallelRoute.layoutDirectories ?? [];
-    placeBranchSegmentFiles(
+    fileDepth = placeBranchSegmentFiles(
       segments,
       segments.map((segment, index) =>
         segment.page ? parallelRoute.pageDirectory : layoutDirectories[index],
       ),
-      parallelRoute.slotSegments.length - 1,
+      fileStartDepth,
       socialFiles,
       true,
     );
   }
   return {
+    fileDepth,
     routeSegments,
     segments,
     ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
@@ -1307,14 +1336,17 @@ function createHiddenHeadBranch<TModule extends AppPageHeadModule>(
   fallbackParams: AppPageParams,
   fallbackRouteSegments: readonly string[],
   socialFiles: readonly MetadataFileRoute[],
+  mergedDepth: number,
 ): AppPageHeadHiddenBranch<TModule> {
   // Its files are placed along the whole branch: the shared layouts' merged in
-  // the slot, before the branch starts.
+  // the slot, before the branch starts. `mergedDepth` is how deep the branches
+  // walked before its slot merged.
   const branch = createParallelRouteHeadBranch(
     hidden.route,
     fallbackParams,
     fallbackRouteSegments,
     socialFiles,
+    resolveSlotFileStartDepth(hidden.route, mergedDepth),
   );
   const sharedLayoutCount = slot
     ? Math.min(hidden.sharedLayoutCount, slot.segments.filter((segment) => !segment.page).length)
@@ -1749,7 +1781,9 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     hasDynamicMetadata && applyFileBasedMetadata
       ? options.metadataRoutes.filter(isSocialImageFile)
       : [];
-  placeBranchSegmentFiles(
+  // How deep along the route's path the branches walked so far merged their
+  // directories' files, in walk order: the route, then each slot.
+  let mergedDepth = placeBranchSegmentFiles(
     route.segments,
     route.segments.map((segment, index) =>
       routeSegments.slice(
@@ -1760,9 +1794,23 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     -1,
     socialFiles,
   );
-  const slots = parallelRoutes.map((parallelRoute) =>
-    createParallelRouteHeadBranch(parallelRoute, options.params, routeSegments, socialFiles),
-  );
+  const slotMergedDepths: number[] = [];
+  const slots = parallelRoutes.map((parallelRoute) => {
+    slotMergedDepths.push(mergedDepth);
+    const slot = createParallelRouteHeadBranch(
+      parallelRoute,
+      options.params,
+      routeSegments,
+      socialFiles,
+      resolveSlotFileStartDepth(parallelRoute, mergedDepth),
+    );
+    // Only the folders above its `@name` one lie on the route's path.
+    mergedDepth = Math.max(
+      mergedDepth,
+      Math.min(slot.fileDepth, (parallelRoute.slotSegments?.length ?? 0) - 1),
+    );
+    return slot;
+  });
   const hiddenBranches = (options.hiddenParallelRoutes ?? []).map((hidden) =>
     createHiddenHeadBranch(
       hidden,
@@ -1770,6 +1818,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       options.params,
       routeSegments,
       socialFiles,
+      slotMergedDepths[hidden.parallelRouteIndex] ?? mergedDepth,
     ),
   );
   const outletIndex =

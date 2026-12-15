@@ -1840,6 +1840,120 @@ describe("file images in generateMetadata's parent outside the route branch", ()
     expect(imageUrls(seen[0])).toEqual(["https://site.example/feed/(.)photo/opengraph-image.png"]);
   });
 
+  it("gives a sibling intercept's page the files of a layout-less folder above its marker", async () => {
+    const sourcePageSegments = ["feed", "(.)photo", "[id]"];
+    const params = { id: "1" };
+    const seen: Record<string, any>[] = [];
+
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      // app/layout.js only: app/feed/ holds an image but no layout.
+      layoutModules: [site],
+      layoutTreePositions: [0],
+      metadataRoutes: [
+        socialFile("opengraph-image", ["feed"]),
+        socialFile("twitter-image", ["feed", "(.)photo"]),
+      ],
+      // app/feed/(.)photo/[id]/page.js
+      parallelRoutes: [
+        {
+          ...resolveSiblingInterceptDirectories({ layoutSegments: [], sourcePageSegments }),
+          layoutModules: [],
+          pageModule: readParent(seen),
+          params,
+          routeSegments: sourcePageSegments,
+          slotSegments: resolveSiblingInterceptSlotSegments(sourcePageSegments),
+        },
+      ],
+      params,
+      pathname: "/photo/1",
+      routePath: "/photo/[id]",
+      routeSegments: ["feed"],
+    });
+
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/feed/opengraph-image.png"]);
+    expect(seen[0]?.twitter?.images).toEqual([
+      { url: "https://site.example/feed/(.)photo/twitter-image.png" },
+    ]);
+  });
+
+  it("gives a sibling intercept's not-found the files of a layout-less folder above its marker", async () => {
+    const sourcePageSegments = ["feed", "(.)photo", "[id]"];
+    const params = { id: "1" };
+    const seen: Record<string, any>[] = [];
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      // app/not-found.js
+      boundaryModule: readParent(seen),
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site],
+      layoutTreePositions: [0],
+      metadataRoutes: [socialFile("opengraph-image", ["feed"])],
+      params,
+      pathname: "/photo/1",
+      primaryParallelBranch: {
+        head: {
+          ...resolveSiblingInterceptDirectories({ layoutSegments: [], sourcePageSegments }),
+          layoutModules: [],
+          pageModule: {},
+          params,
+          routeSegments: sourcePageSegments,
+          slotSegments: resolveSiblingInterceptSlotSegments(sourcePageSegments),
+        },
+        ownerTreePosition: 1,
+      },
+      routePath: "/photo/[id]",
+      routeSegments: ["feed"],
+    });
+
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/feed/opengraph-image.png"]);
+  });
+
+  it("gives a slot's root page in a route group the group folder's files", async () => {
+    const routeSegments = ["dashboard"];
+    const layoutTreePositions = [0, 1];
+    const params = {};
+    const slotPage: Record<string, any>[] = [];
+    const parallelRoutes = resolveActiveParallelRouteHeadInputs({
+      layoutTreePositions,
+      params,
+      routeSegments,
+      slots: {
+        modal: {
+          // app/dashboard/@modal/(group)/page.js, as the route graph gives it.
+          folderSegments: ["(group)"],
+          layoutIndex: 1,
+          page: readParent(slotPage),
+          pageTreePosition: 1,
+          routeSegments: [],
+        },
+      },
+    }).map((input) => input.head);
+
+    await resolveAppPageHead<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      layoutModules: [site, {}],
+      layoutTreePositions,
+      metadataRoutes: [
+        socialFile("opengraph-image", ["dashboard", "@modal"]),
+        socialFile("opengraph-image", ["dashboard", "@modal", "(group)"]),
+      ],
+      pageModule: {},
+      parallelRoutes,
+      params,
+      pathname: "/dashboard",
+      routePath: "/dashboard",
+      routeSegments,
+    });
+
+    expect(imageUrls(slotPage[0])).toEqual([
+      "https://site.example/dashboard/(group)/opengraph-image.png",
+    ]);
+  });
+
   it.each(["not-found", "forbidden", "unauthorized"] as const)(
     "gives a %s boundary the files of the directories down to the route",
     async (errorConvention) => {

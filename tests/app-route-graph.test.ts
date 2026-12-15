@@ -716,6 +716,9 @@ describe("App Router route graph builder", () => {
           expect(team("/slot-root-children")?.routeSegments).toEqual(["(__SLOT__)"]);
           expect(team("/slot-root-children")?.folderSegments).toEqual(["@children"]);
           expect(team("/slot-root-groups")?.routeSegments).toEqual([]);
+          // The route group is a loader-tree segment with its own metadata
+          // files, so file-based metadata names it.
+          expect(team("/slot-root-groups")?.folderSegments).toEqual(["(a)"]);
         } finally {
           spy.mockRestore();
         }
