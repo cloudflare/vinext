@@ -466,6 +466,10 @@ async function buildExportMapFromFile(
       // types emits nothing, so mapping it could rewrite an import to a module
       // without that export. Importing one keeps the whole-barrel import.
       collectBindingNames(node.id, names);
+    } else if (node.type === "TSImportEqualsDeclaration" && node.importKind !== "type") {
+      // `import X = A.B` emits `var X = A.B`, and `export import X = A.B`
+      // emits `export var X = A.B`, whatever `A.B` refers to.
+      collectBindingNames(node.id, names);
     }
     return names;
   }
@@ -520,6 +524,7 @@ async function buildExportMapFromFile(
       case "ClassDeclaration":
       case "VariableDeclaration":
       case "TSEnumDeclaration":
+      case "TSImportEqualsDeclaration":
         recordLocalDeclaration(node);
         break;
       case "ExportNamedDeclaration":

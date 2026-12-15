@@ -145,6 +145,23 @@ describe("optimize-imports TypeScript barrel", () => {
       );
       expect(code).toBe("<import left unchanged>");
     });
+
+    it(`rewrites \`import X = …\` aliases to their module, not to an \`export *\` that also exports them (${envName})`, async () => {
+      // `tokens.ts` exports `Token` (`export import`) and `Accent` (`import`,
+      // then `export { Accent }`), and reaches `token-defaults.ts`, which
+      // exports the same names, through `export *`. Explicit exports win.
+      const code = await transformImport(
+        envName,
+        `import { Token, Accent, Spacing } from "ts-barrel-shapes";\nexport { Token, Accent, Spacing };`,
+      );
+      expect(code).toContain(
+        `import { Token, Accent } from ${JSON.stringify(path.posix.join(PACKAGE_SRC, "tokens.ts"))}`,
+      );
+      expect(code).toContain(
+        `import { Spacing } from ${JSON.stringify(path.posix.join(PACKAGE_SRC, "token-defaults.ts"))}`,
+      );
+      expect(code).not.toContain(`from "ts-barrel-shapes"`);
+    });
   }
 
   it("maps only the barrel's runtime exports", async () => {
@@ -173,6 +190,23 @@ describe("optimize-imports TypeScript barrel", () => {
       Color: fromValues("Color"),
       Direction: fromValues("Direction"),
       Size: fromValues("Size"),
+      // `import X = …` aliases emit runtime bindings, which take precedence
+      // over the same names from `export *`.
+      Token: {
+        source: path.posix.join(PACKAGE_SRC, "tokens.ts"),
+        isNamespace: false,
+        originalName: "Token",
+      },
+      Accent: {
+        source: path.posix.join(PACKAGE_SRC, "tokens.ts"),
+        isNamespace: false,
+        originalName: "Accent",
+      },
+      Spacing: {
+        source: path.posix.join(PACKAGE_SRC, "token-defaults.ts"),
+        isNamespace: false,
+        originalName: "Spacing",
+      },
       scale: {
         source: path.posix.join(PACKAGE_SRC, "scale.ts"),
         isNamespace: false,
@@ -193,7 +227,15 @@ describe("optimize-imports TypeScript barrel", () => {
       );
       expect(code).not.toContain(`from "ts-barrel-shapes"`);
       expect([...watchFiles].sort()).toEqual(
-        ["index.ts", "perimeter.ts", "scale.ts", "types.ts", "values.ts"]
+        [
+          "index.ts",
+          "perimeter.ts",
+          "scale.ts",
+          "token-defaults.ts",
+          "tokens.ts",
+          "types.ts",
+          "values.ts",
+        ]
           .map((file) => path.posix.join(PACKAGE_SRC, file))
           .sort(),
       );
