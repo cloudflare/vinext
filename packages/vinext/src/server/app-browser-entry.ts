@@ -3521,10 +3521,20 @@ function bootstrapHydration(
     browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
     handlePopstate(event);
   };
-  // Event timeStamps and performance.now() share the document's time origin.
-  appRouterPopstateListener = registerAppRouterPopstateListener(window, onPopstate, () =>
-    performance.now(),
-  );
+  appRouterPopstateListener = registerAppRouterPopstateListener(window, onPopstate, {
+    // Event timeStamps and performance.now() share the document's time origin.
+    now: () => performance.now(),
+    // A posted message is a task of its own, without the clamping and
+    // background throttling of timers.
+    queueTask: (callback) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        callback();
+      };
+      channel.port2.postMessage(null);
+    },
+  });
 
   if (import.meta.env.DEV && import.meta.hot) {
     const applyRscHmrUpdate = async (updateId: number): Promise<void> => {

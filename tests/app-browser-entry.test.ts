@@ -9291,8 +9291,11 @@ describe("registerAppRouterPopstateListener", () => {
   // cloned when the dispatch starts, so a listener added during it is not
   // invoked. Node's EventTarget invokes listeners added during a dispatch, so it
   // cannot show the race. Each dispatch creates its event one clock tick later.
+  // A popstate dispatch is a task of its own: tasks queued before it run first,
+  // unless the test says otherwise.
   function createWindowLike() {
     const listeners = new Map<string, Array<(event: Event) => void>>();
+    const tasks: Array<() => void> = [];
     let time = 0;
     let stopped = false;
     const target = {
@@ -9319,8 +9322,16 @@ describe("registerAppRouterPopstateListener", () => {
     return {
       target,
       now: () => time,
+      queueTask: (task: () => void) => {
+        tasks.push(task);
+      },
       dispatch,
-      dispatchPopstate: (options?: { sameTick?: boolean }) => dispatch("popstate", options),
+      dispatchPopstate: (options: { sameTick?: boolean; beforeQueuedTasks?: boolean } = {}) => {
+        if (!options.beforeQueuedTasks) {
+          for (const task of tasks.splice(0)) task();
+        }
+        return dispatch("popstate", options);
+      },
       stopImmediatePropagation() {
         stopped = true;
       },
@@ -9335,7 +9346,7 @@ describe("registerAppRouterPopstateListener", () => {
         handled.push(event);
         onHandle?.();
       },
-      win.now,
+      { now: win.now, queueTask: win.queueTask },
     );
     return { handled, registration };
   }
@@ -9428,7 +9439,7 @@ describe("registerAppRouterPopstateListener", () => {
     expect(router.handled).toHaveLength(2);
   });
 
-  it("handles a popstate once when the clock cannot tell it from the move", () => {
+  it("runs the router last for a later popstate the clock cannot tell from the move", () => {
     const win = createWindowLike();
     const calls: string[] = [];
     const router = registerRouter(win, () => calls.push("router"));
@@ -9436,6 +9447,19 @@ describe("registerAppRouterPopstateListener", () => {
 
     router.registration.moveLast();
     const event = win.dispatchPopstate({ sameTick: true });
+
+    expect(calls).toEqual(["guard", "router"]);
+    expect(router.handled).toEqual([event]);
+  });
+
+  it("handles a popstate once when it runs before the move's task at the same time", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    const router = registerRouter(win, () => calls.push("router"));
+    win.target.addEventListener("popstate", () => calls.push("guard"));
+
+    router.registration.moveLast();
+    const event = win.dispatchPopstate({ sameTick: true, beforeQueuedTasks: true });
 
     expect(calls).toEqual(["router", "guard"]);
     expect(router.handled).toEqual([event]);

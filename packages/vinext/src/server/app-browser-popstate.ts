@@ -139,18 +139,27 @@ type PopstateListenerTarget = {
 // event React handles synchronously). The DOM skips a listener removed during a
 // dispatch and doesn't invoke one added during it, so moving the listener by
 // removing it would drop that traversal. Instead the early listener stays, and
-// moveLast() adds a late one. The early listener still handles a popstate
-// created before the late one was added, the only kind the late one can miss,
-// and the late listener handles the rest. A popstate is created as it is
-// dispatched, so its timeStamp tells which kind it is; where clock precision
-// makes the two equal, the early listener handles it, so nothing is dropped.
+// moveLast() adds a late one. The early listener still handles the popstate
+// that was being dispatched when the late one was added, the only kind the late
+// one can miss, and the late listener handles the rest.
+//
+// That popstate's dispatch finishes in the task moveLast() ran in, and it was
+// created before moveLast() ran, so the early listener handles a popstate only
+// until a task queued by moveLast() runs, and only when its timeStamp is not
+// after the move. A microtask can't mark the end of that task: the browser runs
+// microtasks after each listener of a popstate it dispatches, so one queued by
+// a move flushed in an earlier listener would run before the early listener.
 export function registerAppRouterPopstateListener(
   target: PopstateListenerTarget,
   listener: (event: PopStateEvent) => void,
-  now: () => number,
+  deps: {
+    now: () => number;
+    queueTask: (callback: () => void) => void;
+  },
 ): AppRouterPopstateListenerRegistration {
   const handledEvents = new WeakSet<Event>();
   let lateListenerAddedAt: number | null = null;
+  let isMoveTaskRunning = false;
 
   const handle = (event: Event): void => {
     if (handledEvents.has(event)) return;
@@ -159,13 +168,22 @@ export function registerAppRouterPopstateListener(
   };
 
   target.addEventListener("popstate", (event) => {
-    if (lateListenerAddedAt === null || event.timeStamp <= lateListenerAddedAt) handle(event);
+    if (
+      lateListenerAddedAt === null ||
+      (isMoveTaskRunning && event.timeStamp <= lateListenerAddedAt)
+    ) {
+      handle(event);
+    }
   });
 
   return {
     moveLast() {
       if (lateListenerAddedAt !== null) return;
-      lateListenerAddedAt = now();
+      lateListenerAddedAt = deps.now();
+      isMoveTaskRunning = true;
+      deps.queueTask(() => {
+        isMoveTaskRunning = false;
+      });
       target.addEventListener("popstate", handle);
     },
   };
