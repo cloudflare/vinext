@@ -161,6 +161,8 @@ type AppFallbackRenderer<TModule extends AppPageModule = AppPageModule> = {
       intercept?: AppPageInterceptOptions<TModule> | null;
       /** The document may be stored, so it must not carry the request's query. */
       isCacheCandidate?: boolean;
+      /** The route is `dynamic = "force-static"`, so the document reads an empty query. */
+      isForceStatic?: boolean;
       layouts?: readonly (TModule | null | undefined)[] | null;
       matchedParams?: AppPageParams;
       /** The route's render threw the signal, so the document keeps the route's head. */
@@ -383,6 +385,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         intercept: opts?.intercept ?? null,
         isCacheCandidate: opts?.isCacheCandidate,
         isEdgeRuntime: callContext?.isEdgeRuntime,
+        isForceStatic: opts?.isForceStatic,
         isRscRequest,
         layoutModules: useStandaloneNotFound ? [] : (opts?.layouts ?? null),
         loadSsrHandler: ssrLoader,

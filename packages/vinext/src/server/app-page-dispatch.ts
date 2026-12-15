@@ -527,6 +527,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
       isCacheCandidate?: boolean;
       /** The runtime the render ran under: an interception's own, from its segment config. */
       isEdgeRuntime?: boolean;
+      /** The route is `dynamic = "force-static"`, so the document reads an empty query. */
+      isForceStatic?: boolean;
       layouts?: readonly AppPageModule[];
       matchedParams: AppPageParams;
       /** The route's render threw the signal, so the document keeps the route's head. */
@@ -1386,7 +1388,10 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
                   specialError,
                   false,
                   revalidationTarget.interceptOpts,
-                  true,
+                  {
+                    isCacheCandidate: true,
+                    isForceStatic: revalidationDynamicConfig === "force-static",
+                  },
                   undefined,
                   revalidationRouteHead,
                 );
@@ -1780,7 +1785,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
           specialError,
           serveStreamingMetadata,
           interceptResult.interceptOpts,
-          false,
+          { isForceStatic },
           undefined,
           renderedRouteHead,
         );
@@ -1924,7 +1929,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         specialError,
         serveStreamingMetadata,
         interceptResult.interceptOpts,
-        renderOptions?.isCacheCandidate === true,
+        { isCacheCandidate: renderOptions?.isCacheCandidate === true, isForceStatic },
         renderOptions?.caughtDocument,
         renderedRouteHead,
       );
@@ -1982,6 +1987,24 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
  */
 export function catchesAppPageRouteSignals(route: Pick<AppPageDispatchRoute, "slots">): boolean {
   return Object.keys(route.slots ?? {}).length > 0;
+}
+
+/**
+ * How a special error's fallback document renders, carried over from the
+ * page's render so the fallback reads the query as the page would.
+ */
+type AppPageFallbackRenderFlags = {
+  /** The document may be stored, so it must not carry the request's query. */
+  isCacheCandidate?: boolean;
+  /** The route is `dynamic = "force-static"`, so the document reads an empty query. */
+  isForceStatic?: boolean;
+};
+
+function pickFallbackRenderFlags(flags: AppPageFallbackRenderFlags): AppPageFallbackRenderFlags {
+  return {
+    ...(flags.isCacheCandidate ? { isCacheCandidate: true } : {}),
+    ...(flags.isForceStatic ? { isForceStatic: true } : {}),
+  };
 }
 
 /** One render's head, once it prepares one, and how that render resolves it. */
@@ -2061,7 +2084,7 @@ function renderLayoutBoundaryFallback<TRoute extends AppPageDispatchRoute>(
     headLayouts: readonly AppPageModule[];
     insideLayout?: boolean;
     intercept?: AppPageDispatchInterceptOptions | null;
-    isCacheCandidate?: boolean;
+    renderFlags: AppPageFallbackRenderFlags;
     routeHead: AppPageFallbackRouteHead | null;
   },
 ): Promise<Response | null> {
@@ -2124,7 +2147,7 @@ function renderLayoutBoundaryFallback<TRoute extends AppPageDispatchRoute>(
       headBoundaryModule: headBoundary?.module ?? boundaryModule,
       headLayouts: fallbackOptions.headLayouts,
       ...(fallbackOptions.intercept ? { intercept: fallbackOptions.intercept } : {}),
-      ...(fallbackOptions.isCacheCandidate ? { isCacheCandidate: true } : {}),
+      ...pickFallbackRenderFlags(fallbackOptions.renderFlags),
       isEdgeRuntime: options.isEdgeRuntime,
       layouts: route.layouts.filter(
         (_, index) =>
@@ -2151,7 +2174,7 @@ function renderPageSegmentBoundaryFallback<TRoute extends AppPageDispatchRoute>(
   options: DispatchAppPageOptions<TRoute>,
   statusCode: number,
   intercept: AppPageDispatchInterceptOptions | null | undefined,
-  isCacheCandidate: boolean,
+  renderFlags: AppPageFallbackRenderFlags,
   routeHead: AppPageFallbackRouteHead | null,
 ): Promise<Response | null> | null {
   const { route } = options;
@@ -2195,7 +2218,7 @@ function renderPageSegmentBoundaryFallback<TRoute extends AppPageDispatchRoute>(
       // Every layout on the route still contributes metadata.
       headLayouts: route.layouts,
       intercept,
-      ...(isCacheCandidate ? { isCacheCandidate } : {}),
+      ...pickFallbackRenderFlags(renderFlags),
       isEdgeRuntime: options.isEdgeRuntime,
       layouts: route.layouts.filter(
         (_, index) => (layoutTreePositions[index] ?? 0) <= boundaryTreePosition,
@@ -2213,7 +2236,7 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
   specialError: AppPageSpecialError,
   serveStreamingMetadata: boolean,
   intercept: AppPageDispatchInterceptOptions | null | undefined,
-  isCacheCandidate = false,
+  renderFlags: AppPageFallbackRenderFlags = {},
   caughtDocument?: Response,
   renderedRouteHead: RouteHeadRef | null = null,
 ): Promise<Response> {
@@ -2255,7 +2278,7 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
           return renderLayoutBoundaryFallback(options, statusCode, layoutIndex, {
             headLayouts: options.route.layouts.slice(0, layoutIndex),
             intercept,
-            isCacheCandidate,
+            renderFlags,
             routeHead,
           });
         }
@@ -2277,7 +2300,7 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
             specialError.slotLayoutIndex === 0 &&
             (statusCode === 404 || isAppClientReference(options.route.layouts[0]?.default)),
           intercept,
-          isCacheCandidate,
+          renderFlags,
           routeHead,
         });
       }
@@ -2285,7 +2308,7 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
         options,
         statusCode,
         intercept,
-        isCacheCandidate,
+        renderFlags,
         routeHead,
       );
       if (pageBoundaryFallback) return pageBoundaryFallback;
@@ -2325,7 +2348,7 @@ async function renderPageSpecialError<TRoute extends AppPageDispatchRoute>(
         (routeBoundaryModule === null || routeBoundaryModule === parentBoundaryModule);
       const fallbackOptions: Parameters<typeof options.renderHttpAccessFallbackPage>[1] = {
         intercept,
-        ...(isCacheCandidate ? { isCacheCandidate } : {}),
+        ...pickFallbackRenderFlags(renderFlags),
         isEdgeRuntime: options.isEdgeRuntime,
         matchedParams: options.params,
         route: options.route,
