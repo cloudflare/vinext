@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   canUseFontCssModule,
   createFontCssPlugin,
   createFontCssStore,
+  relativeFontCssUrl,
   setFontCss,
 } from "../packages/vinext/src/plugins/font-css.js";
 
@@ -69,6 +70,45 @@ describe("vinext:font-css watchChange", () => {
     });
     expect(store.has("/srv/app/page.tsx")).toBe(false);
     expect(store.has("/srv/app/other.tsx")).toBe(true);
+  });
+});
+
+describe("relativeFontCssUrl", () => {
+  it("names a directory relative to the owner", () => {
+    expect(relativeFontCssUrl("/srv/app/app/page.tsx", "/srv/app/.vinext/fonts")).toBe(
+      "../.vinext/fonts",
+    );
+    expect(relativeFontCssUrl("/srv/app/page.tsx", "/srv/app/fonts")).toBe("./fonts");
+    expect(relativeFontCssUrl("/srv/app/page.tsx", "/srv/app")).toBe(".");
+  });
+
+  describe("on Windows", () => {
+    afterEach(() => {
+      vi.doUnmock("pathslash");
+      vi.resetModules();
+    });
+
+    async function windowsRelativeFontCssUrl() {
+      vi.resetModules();
+      vi.doMock("pathslash", async (importOriginal) => {
+        const actual = await importOriginal<typeof import("pathslash")>();
+        return { ...actual, default: actual.win32 };
+      });
+      const mod = await import("../packages/vinext/src/plugins/font-css.js");
+      return mod.relativeFontCssUrl;
+    }
+
+    it("names a directory on the owner's drive relative to the owner", async () => {
+      const relative = await windowsRelativeFontCssUrl();
+      expect(relative("C:/repo/app/page.tsx", "C:/repo/.vinext/fonts")).toBe("../.vinext/fonts");
+    });
+
+    it("names a directory on another drive by its absolute path", async () => {
+      // path.relative gives the drive path itself; prefixing it with `./`
+      // would make Vite look for the files beneath the owner.
+      const relative = await windowsRelativeFontCssUrl();
+      expect(relative("D:/app/page.tsx", "C:/repo/.vinext/fonts")).toBe("C:/repo/.vinext/fonts");
+    });
   });
 });
 

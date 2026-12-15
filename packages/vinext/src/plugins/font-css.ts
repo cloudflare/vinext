@@ -125,9 +125,13 @@ export function fontCssRegistration(options: {
  * directory `dir`, so Vite resolves and emits the files it names.
  */
 export function relativeFontCssUrl(ownerFile: string, dir: string): string {
-  const relative = toSlash(path.relative(path.dirname(ownerFile), dir));
-  if (relative === "") return ".";
-  return relative.startsWith("../") ? relative : `./${relative}`;
+  const relative = path.relative(path.dirname(ownerFile), dir);
+  // On Windows, a `dir` on another drive has no relative path: name it by its
+  // absolute path, as the preloads import its files.
+  if (path.isAbsolute(relative)) return toSlash(dir);
+  const slashed = toSlash(relative);
+  if (slashed === "") return ".";
+  return slashed.startsWith("../") ? slashed : `./${slashed}`;
 }
 
 // The file a Vite `/@fs/` URL names, from what follows the prefix: a Windows

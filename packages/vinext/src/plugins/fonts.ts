@@ -1436,23 +1436,28 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
           const lastChar = lastSignificantChar(optionsStr.slice(0, -1));
           const separator = lastChar === "{" || lastChar === "," ? "" : ", ";
           const internalFontProperties = [`family: ${JSON.stringify(bindingName)}`];
-          // A statically read call of a server module with an owner key ships
-          // its CSS as a CSS module, with the font files named as written,
-          // relative to the module, for Vite to resolve. Its classes get an
-          // identity of their own, as the runtime's hashes the files' URLs,
-          // which Vite has not given them yet.
-          const staticOptions = cssModuleCalls ? parseStaticObjectLiteral(optionsStr) : null;
-          const { _vinextOwner: ownerKey, ...fontOptions } = staticOptions ?? {};
-          if (staticOptions && typeof ownerKey === "string") {
+          // A statically read call gets a class identity from its source, in
+          // every environment, so a module that both server and client
+          // components import exports the same classes in each graph. The
+          // runtime's identity hashes the files' URLs, which a CSS module
+          // names as written. A server module's call with an owner key ships
+          // its CSS as that CSS module, with the font files named relative to
+          // the module, for Vite to resolve.
+          const staticOptions = parseStaticObjectLiteral(optionsStr);
+          if (staticOptions) {
+            const { _vinextOwner: ownerKey, ...fontOptions } = staticOptions;
             const fontId = fnv1a64(JSON.stringify([moduleKey, bindingName, fontOptions]));
-            moduleCss.push(
-              getLocalFontCss({
-                ...(fontOptions as Parameters<typeof getLocalFontCss>[0]),
-                _vinext: { font: { family: bindingName, id: fontId } },
-              }),
-            );
-            cssModuleOwnerKey = ownerKey;
-            internalFontProperties.push(`id: ${JSON.stringify(fontId)}`, "cssModule: true");
+            internalFontProperties.push(`id: ${JSON.stringify(fontId)}`);
+            if (cssModuleCalls && typeof ownerKey === "string") {
+              moduleCss.push(
+                getLocalFontCss({
+                  ...(fontOptions as Parameters<typeof getLocalFontCss>[0]),
+                  _vinext: { font: { family: bindingName, id: fontId } },
+                }),
+              );
+              cssModuleOwnerKey = ownerKey;
+              internalFontProperties.push("cssModule: true");
+            }
           }
           s.appendLeft(
             insertAt,
