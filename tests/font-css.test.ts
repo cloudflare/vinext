@@ -32,6 +32,46 @@ describe("vinext:font-css resolveId", () => {
   });
 });
 
+describe("vinext:font-css load", () => {
+  it("serves an owner's Google rules before its local ones, whichever was recorded last", async () => {
+    // As the runtime path orders them: getSSRFontStyles of next/font/google,
+    // then of next/font/local.
+    const store = createFontCssStore();
+    const owner = "/srv/app/page.tsx";
+    setFontCss(store, owner, "google", [".google-a{}"]);
+    setFontCss(store, owner, "local", [".local{}"]);
+    // A dev edit drops the Google call, then brings it back.
+    setFontCss(store, owner, "google", []);
+    setFontCss(store, owner, "google", [".google-b{}"]);
+    const plugin = createFontCssPlugin(store);
+    (plugin.configResolved as (config: { root: string }) => void)({ root: "/srv/app" });
+    const { handler } = plugin.load as {
+      handler: (this: unknown, id: string) => Promise<string | null>;
+    };
+    const css = await handler.call(
+      { addWatchFile() {}, environment: { name: "rsc" } },
+      `${owner}.__vinext_font.css`,
+    );
+    expect(css).toBe(".google-b{}\n.local{}");
+  });
+});
+
+describe("vinext:font-css watchChange", () => {
+  it("drops an edited owner's CSS, which its font plugins may not record again", async () => {
+    // An edit that removes a module's last next/font import keeps the font
+    // plugins' code-filtered transforms from running on it again.
+    const store = createFontCssStore();
+    setFontCss(store, "/srv/app/page.tsx", "google", [".google{}"]);
+    setFontCss(store, "/srv/app/other.tsx", "local", [".local{}"]);
+    const plugin = createFontCssPlugin(store);
+    (plugin.watchChange as (id: string, change: { event: string }) => void)("/srv/app/page.tsx", {
+      event: "update",
+    });
+    expect(store.has("/srv/app/page.tsx")).toBe(false);
+    expect(store.has("/srv/app/other.tsx")).toBe(true);
+  });
+});
+
 describe("canUseFontCssModule", () => {
   it("accepts server modules of the RSC environment", () => {
     expect(canUseFontCssModule("rsc", 'import x from "next/font/local";')).toBe(true);

@@ -830,7 +830,9 @@ export function createGoogleFontsPlugin(
         const ownerFile = fontCssOwnerFile(id);
         const cssModuleCalls =
           fontCss !== undefined && canUseFontCssModule(this.environment?.name, code);
-        const moduleCss: string[] = [];
+        // Each call's CSS by the call's position: named and member calls are
+        // matched in separate passes, but the CSS keeps their source order.
+        const moduleCss: Array<[callStart: number, css: string]> = [];
         let cssModuleOwnerKey: string | null = null;
         const preloadImports: string[] = [];
         const fontLocals = new Map<string, string>();
@@ -1068,7 +1070,10 @@ export function createGoogleFontsPlugin(
                 },
               },
             });
-            moduleCss.push(css.split(servedRoot).join(relativeFontCssUrl(ownerFile, cacheDir)));
+            moduleCss.push([
+              callStart,
+              css.split(servedRoot).join(relativeFontCssUrl(ownerFile, cacheDir)),
+            ]);
             cssModuleOwnerKey = ownerKey;
           }
 
@@ -1185,7 +1190,12 @@ export function createGoogleFontsPlugin(
         }
 
         if (fontCss && cssModuleCalls) {
-          setFontCss(fontCss.store, ownerFile, "google", moduleCss);
+          setFontCss(
+            fontCss.store,
+            ownerFile,
+            "google",
+            moduleCss.sort(([a], [b]) => a - b).map(([, css]) => css),
+          );
           if (cssModuleOwnerKey !== null) {
             s.append(
               [

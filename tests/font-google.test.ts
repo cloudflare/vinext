@@ -6,12 +6,14 @@ import { http, HttpResponse } from "msw";
 import { server } from "./_msw/server.js";
 import vinext from "../packages/vinext/src/index.js";
 import {
+  createGoogleFontsPlugin,
   parseStaticObjectLiteral,
   _findBalancedObject as findBalancedObject,
   _findCallEnd as findCallEnd,
   _rewriteCachedFontCssToServedUrls as rewriteCachedFontCssToServedUrls,
 } from "../packages/vinext/src/plugins/fonts.js";
 import type { Plugin } from "vite-plus";
+import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -1360,6 +1362,48 @@ describe("vinext:google-fonts plugin", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Google font CSS modules", () => {
+  const root = path.join(import.meta.dirname, ".test-font-root-css-module");
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("records a server module's calls in source order across named and member calls", async () => {
+    // The runtime path registered each call's rules as it ran; the CSS module
+    // keeps that order, though the transform matches member calls after named
+    // ones.
+    const store = createFontCssStore();
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", {
+      store,
+      fontUtilsPath: "/shims/font-utils.js",
+    });
+    initPlugin(plugin, { command: "build", root });
+    mockGoogleFontsCSS("@font-face { font-family: 'Test'; src: url(/test.woff2); }");
+
+    const transform = unwrapHook(plugin.transform);
+    const owner = "app/layout.tsx";
+    const code = [
+      `import fonts, { Inter } from 'next/font/google';`,
+      `const mono = fonts.Roboto_Mono({ weight: '400', subsets: ['latin'], _vinextOwner: ${JSON.stringify(owner)} });`,
+      `const inter = Inter({ weight: '400', subsets: ['latin'], _vinextOwner: ${JSON.stringify(owner)} });`,
+    ].join("\n");
+    const ownerFile = path.join(root, owner);
+    const result = await transform.call(
+      { environment: { name: "rsc", config: { root, build: {} } } },
+      code,
+      ownerFile,
+    );
+    expect(result?.code).toContain("cssModule");
+
+    const css = store.get(toSlash(ownerFile))?.get("google") ?? "";
+    const mono = css.indexOf("__font_roboto_mono_");
+    const inter = css.indexOf("__font_inter_");
+    expect(mono).toBeGreaterThan(-1);
+    expect(inter).toBeGreaterThan(mono);
   });
 });
 

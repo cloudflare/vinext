@@ -553,14 +553,19 @@ async function renderAppPageBoundaryElementResponse<TModule extends AppPageModul
   const requestUrl = new URL(options.requestUrl);
   const pathname = requestUrl.pathname;
   const fontStylesheets = (await options.getFontStylesheets?.()) ?? [];
+  // The rules the render still carries as text (a local font's `:root`
+  // variable rule, a call the build couldn't read statically), as a matched
+  // page's payload does: a client navigation to the boundary adds the ones
+  // the document lacks.
+  const fontStyles = options.getFontStyles();
   const payload = createAppPageBoundaryRscPayload({
     element:
-      fontStylesheets.length > 0
+      fontStylesheets.length > 0 || fontStyles.length > 0
         ? createElement(
             Fragment,
             null,
             createElement(RouteFontsInsertion, {
-              styles: [],
+              styles: fontStyles,
               preloads: [],
               links: [],
               stylesheets: fontStylesheets,

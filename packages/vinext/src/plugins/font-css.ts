@@ -33,6 +33,9 @@ const FONT_CSS_LINKS_SUFFIX = ".__vinext_font.js";
 
 export type FontCssLoaderKind = "google" | "local";
 
+/** The order in which an owner's stylesheet holds each loader's rules. */
+const FONT_CSS_LOADER_KINDS: readonly FontCssLoaderKind[] = ["google", "local"];
+
 /** The CSS each owner file's calls of each loader recorded, by absolute path. */
 export type FontCssStore = Map<string, Map<FontCssLoaderKind, string>>;
 
@@ -155,6 +158,12 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
     configureServer(devServer) {
       server = devServer;
     },
+    // An edited owner records its CSS again when the font plugins transform
+    // it, but they skip a module whose last font import the edit removed.
+    // Drop what it recorded first, so its CSS module stops serving the rules.
+    watchChange(id) {
+      store.delete(fontCssOwnerFile(id));
+    },
     resolveId: {
       filter: { id: /\.__vinext_font\.(?:css|js)(?:[?#]|$)/ },
       handler(source) {
@@ -194,8 +203,10 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
         if (rsc && this.environment.name !== "rsc") {
           await rsc.transformRequest(owner).catch(() => null);
         }
+        // Google's rules before local ones, as the runtime path orders them
+        // (whichever loader's transform recorded its CSS last).
         const css = store.get(owner);
-        return [...(css?.values() ?? [])].join("\n");
+        return FONT_CSS_LOADER_KINDS.flatMap((kind) => css?.get(kind) ?? []).join("\n");
       },
     },
   } satisfies Plugin;

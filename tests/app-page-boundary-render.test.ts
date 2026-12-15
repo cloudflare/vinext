@@ -406,6 +406,35 @@ describe("app page boundary render helpers", () => {
     expect(link).toContain(`crossorigin="${expected}"`);
   });
 
+  it("sends the boundary's runtime font rules with its stylesheets in a navigation payload", async () => {
+    // A local font's `:root` variable rule stays a runtime rule beside its
+    // CSS module, so a client navigation to a not-found boundary needs it in
+    // the payload, as a matched page's payload carries it.
+    const rootRule = ":root { --font-boundary: 'boundaryFont', sans-serif; }\n";
+    const response = await renderAppPageHttpAccessFallback<TestModule>({
+      ...createCommonOptions(),
+      getFontStyles: () => [rootRule],
+      getFontStylesheets: async () => ["/assets/font.css"],
+      isRscRequest: true,
+      matchedParams: { slug: "missing" },
+      renderToReadableStream: renderWirePayloadToStream,
+      rootLayouts: [rootLayoutModule],
+      route: {
+        layoutTreePositions: [0, 1],
+        layouts: [rootLayoutModule, leafLayoutModule],
+        notFound: notFoundModule,
+        params: { slug: "missing" },
+        pattern: "/posts/[slug]",
+        routeSegments: ["posts", "[slug]"],
+      },
+      statusCode: 404,
+    });
+
+    const payload = (await response?.text()) ?? "";
+    expect(payload).toContain('"stylesheets":["/assets/font.css"]');
+    expect(payload).toContain(`"styles":${JSON.stringify([rootRule])}`);
+  });
+
   it("renders not-found boundary metadata exactly once for HTTP access fallbacks", async () => {
     // Ported from Next.js:
     // test/e2e/app-dir/metadata-streaming/metadata-streaming.test.ts
