@@ -431,9 +431,11 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     it("writes a generation's entry under the root param key it claimed", async () => {
       const handler = getUseCacheHandler("");
       const writes: string[] = [];
+      let redirectTags: string[] = [];
       const set = handler.set.bind(handler);
       const spy = vi.spyOn(handler, "set").mockImplementation(async (key, data, ctx) => {
         if (data?.kind === "FETCH" && data.data.body !== "") writes.push(key);
+        else if (data?.kind === "FETCH") redirectTags = data.tags ?? [];
         return set(key, data, ctx);
       });
       try {
@@ -486,6 +488,14 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
         // the last for the "region" key it never claimed.
         expect(writes).toHaveLength(4);
         expect(new Set(writes).size).toBe(4);
+        // The coarse redirect it wrote last still names every known root param,
+        // so a cold reader keys on "region" too.
+        const rootParamTags = redirectTags
+          .filter((tag) => tag.startsWith("__vinext_use_cache_root_param__:"))
+          .sort();
+        expect(rootParamTags).toEqual(
+          ["country", "lang", "region"].map((name) => `__vinext_use_cache_root_param__:${name}`),
+        );
       } finally {
         spy.mockRestore();
       }
@@ -811,6 +821,39 @@ describe('"use cache" handler routing without an adapter', () => {
       expect(adapter.calls).toEqual([]);
     } finally {
       vi.useRealTimers();
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
+  it('doesn\'t serve an expire 0 entry made before an adapter is registered', async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+      "vinext.useCacheDefaultHandler",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ expire: 0 });
+        return `value-${++runs}`;
+      }, "test:expire-zero-before-adapter");
+
+      // Instrumentation stores it in the shared handler, before the adapter.
+      expect(await cached()).toBe("value-1");
+
+      registerDataCacheHandler(() => new RemoteAdapter());
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(await inDynamicRender(() => cached())).toBe("value-3");
+    } finally {
       keys.forEach((key, index) => {
         if (previous[index] === undefined) delete globals[key];
         else globals[key] = previous[index];

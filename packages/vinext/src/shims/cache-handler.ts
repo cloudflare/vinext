@@ -302,7 +302,10 @@ export class MemoryCacheHandler implements CacheHandler {
     const isPastRevalidate =
       (entry.revalidateAt !== null && now > entry.revalidateAt) ||
       (requestedRevalidateAt !== null && now > requestedRevalidateAt) ||
-      (entry.expireAt !== null && now > entry.expireAt);
+      (entry.expireAt !== null && now > entry.expireAt) ||
+      // Stored by the shared handler before it became the default kind's alone,
+      // which no longer stores `expire: 0` entries (see `set`).
+      entry.cacheControl?.expire === 0;
     if (this[MISS_ON_TIME_REVALIDATE] && isPastRevalidate) {
       // Not worth serving stale and warming in a store likely to evict it.
       this.deleteEntry(key);

@@ -1069,9 +1069,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             if (rootParamNames && rootParamNames.size > 0 && rootParams) {
               const specificCacheKey =
                 coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, rootParamNames);
+              // The redirect tells a cold reader which root params to key on, so it
+              // carries every name known now, including ones another generation
+              // published while this one awaited: readers key on that union.
+              const redirectNames = knownRootParamsByFunctionId.get(id) ?? rootParamNames;
               const redirectTags = [
                 ...ctx.tags,
-                ...[...rootParamNames].map((name) => ROOT_PARAM_TAG_PREFIX + name),
+                ...[...redirectNames].map((name) => ROOT_PARAM_TAG_PREFIX + name),
               ];
               // Write the useful entry last, once the redirect's write settles. A
               // bounded LRU that can retain only one of the pair must keep the
