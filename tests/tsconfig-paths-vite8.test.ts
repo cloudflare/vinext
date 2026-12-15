@@ -53,6 +53,27 @@ async function findNamedPlugin(plugins: ReturnType<typeof vinext>, name: string)
   return collected.find((plugin) => plugin.name === name);
 }
 
+function runScanTransform(scanPlugin: Plugin, root: string) {
+  if (!scanPlugin.transform || typeof scanPlugin.transform === "function") {
+    throw new Error("vinext:typeof-window-scan transform hook not found");
+  }
+  const id = path.join(root, "app.js");
+  return scanPlugin.transform.handler.call(
+    {
+      environment: {
+        config: {
+          build: { write: true },
+          cacheDir: path.join(root, ".vite"),
+          consumer: "server",
+        },
+      },
+    } as never,
+    `export const browser = typeof window !== "undefined"`,
+    id,
+    { moduleType: "js", rawId: id, attributes: {} },
+  );
+}
+
 function expectedServerConsumerDefines(nativeTypeofWindow: boolean) {
   return {
     define: {
@@ -122,9 +143,7 @@ describe("Vite tsconfig paths support", () => {
     if (typeof definePlugin?.configEnvironment !== "function") {
       throw new Error("vinext:typeof-window configEnvironment hook not found");
     }
-    if (!scanPlugin?.transform || typeof scanPlugin.transform === "function") {
-      throw new Error("vinext:typeof-window-scan transform hook not found");
-    }
+    if (!scanPlugin) throw new Error("vinext:typeof-window-scan plugin not found");
 
     expect(typeof scanPlugin.apply).toBe("function");
     expect((scanPlugin.apply as Function)({}, { command: "serve" })).toBe(true);
@@ -136,21 +155,7 @@ describe("Vite tsconfig paths support", () => {
         {} as never,
       ),
     ).toEqual(expectedServerConsumerDefines(false));
-    expect(
-      await scanPlugin.transform.handler.call(
-        {
-          environment: {
-            config: {
-              build: { write: true },
-              cacheDir: path.join(root, ".vite"),
-              consumer: "server",
-            },
-          },
-        } as never,
-        `export const browser = typeof window !== "undefined"`,
-        path.join(root, "app.js"),
-      ),
-    ).not.toBeNull();
+    expect(await runScanTransform(scanPlugin, root)).not.toBeNull();
   });
 
   it("uses native typeof window folding from Vite 8.1.4", async () => {
@@ -163,9 +168,7 @@ describe("Vite tsconfig paths support", () => {
     if (typeof definePlugin?.configEnvironment !== "function") {
       throw new Error("vinext:typeof-window configEnvironment hook not found");
     }
-    if (!scanPlugin?.transform || typeof scanPlugin.transform === "function") {
-      throw new Error("vinext:typeof-window-scan transform hook not found");
-    }
+    if (!scanPlugin) throw new Error("vinext:typeof-window-scan plugin not found");
 
     expect(typeof scanPlugin.apply).toBe("function");
     expect((scanPlugin.apply as Function)({}, { command: "serve" })).toBe(false);
@@ -177,21 +180,7 @@ describe("Vite tsconfig paths support", () => {
         {} as never,
       ),
     ).toEqual(expectedServerConsumerDefines(true));
-    expect(
-      await scanPlugin.transform.handler.call(
-        {
-          environment: {
-            config: {
-              build: { write: true },
-              cacheDir: path.join(root, ".vite"),
-              consumer: "server",
-            },
-          },
-        } as never,
-        `export const browser = typeof window !== "undefined"`,
-        path.join(root, "app.js"),
-      ),
-    ).toBeNull();
+    expect(await runScanTransform(scanPlugin, root)).toBeNull();
   });
 
   it("uses bundled Rolldown capability from npm alias packages", async () => {
@@ -208,9 +197,7 @@ describe("Vite tsconfig paths support", () => {
     if (typeof definePlugin?.configEnvironment !== "function") {
       throw new Error("vinext:typeof-window configEnvironment hook not found");
     }
-    if (!scanPlugin?.transform || typeof scanPlugin.transform === "function") {
-      throw new Error("vinext:typeof-window-scan transform hook not found");
-    }
+    if (!scanPlugin) throw new Error("vinext:typeof-window-scan plugin not found");
 
     expect(
       definePlugin.configEnvironment.call(
@@ -220,21 +207,7 @@ describe("Vite tsconfig paths support", () => {
         {} as never,
       ),
     ).toEqual(expectedServerConsumerDefines(true));
-    expect(
-      await scanPlugin.transform.handler.call(
-        {
-          environment: {
-            config: {
-              build: { write: true },
-              cacheDir: path.join(root, ".vite"),
-              consumer: "server",
-            },
-          },
-        } as never,
-        `export const browser = typeof window !== "undefined"`,
-        path.join(root, "app.js"),
-      ),
-    ).toBeNull();
+    expect(await runScanTransform(scanPlugin, root)).toBeNull();
   });
 
   it("keeps custom folding for npm alias packages with older bundled Rolldown", async () => {

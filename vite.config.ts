@@ -91,6 +91,8 @@ export default defineConfig({
       {
         files: ["**.spec.ts", "**.test.ts"],
         rules: {
+          // Tests use `void` to mark Playwright fixtures and type assertions as used.
+          "typescript/no-meaningless-void-operator": "off",
           "@typescript-eslint/no-explicit-any": "off",
           "@typescript-eslint/no-unsafe-function-type": "off",
           "typescript/no-misused-promises": "error",
@@ -222,6 +224,7 @@ export default defineConfig({
             "tests/app-router-rsc-renderer.test.ts",
             "tests/app-router-static-export.test.ts",
             "tests/app-router-worker-entry.test.ts",
+            "tests/app-rsc-server-chunk-stability.test.ts",
             "tests/app-search-params-gate-production.test.ts",
             "tests/app-ssr-collection-production.test.ts",
             "tests/app-ssr-collection-worker.test.ts",
@@ -238,6 +241,7 @@ export default defineConfig({
             "tests/dotenv-dev-restart.test.ts",
             "tests/dynamic-requests-build.test.ts",
             "tests/ecosystem.test.ts",
+            "tests/encoded-unreserved-pathname.test.ts",
             "tests/entry-templates.test.ts",
             "tests/esm-externals.test.ts",
             "tests/features.test.ts",
@@ -339,6 +343,7 @@ export default defineConfig({
             "tests/app-router-rsc-renderer.test.ts",
             "tests/app-router-static-export.test.ts",
             "tests/app-router-worker-entry.test.ts",
+            "tests/app-rsc-server-chunk-stability.test.ts",
             "tests/app-search-params-gate-production.test.ts",
             "tests/app-ssr-collection-production.test.ts",
             "tests/app-ssr-collection-worker.test.ts",
@@ -355,6 +360,7 @@ export default defineConfig({
             "tests/dotenv-dev-restart.test.ts",
             "tests/dynamic-requests-build.test.ts",
             "tests/ecosystem.test.ts",
+            "tests/encoded-unreserved-pathname.test.ts",
             "tests/entry-templates.test.ts",
             "tests/esm-externals.test.ts",
             "tests/favicon-short-circuit.test.ts",

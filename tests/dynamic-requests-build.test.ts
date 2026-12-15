@@ -287,7 +287,11 @@ describe("App Router dynamic requests", () => {
       throw new Error("dynamic request transform hook not found");
     }
     const runTransform = (consumer: "client" | "server", id: string, code = "import(request)") =>
-      transform.handler.call({ environment: { config: { consumer } } } as never, code, id);
+      transform.handler.call({ environment: { config: { consumer } } } as never, code, id, {
+        moduleType: id.endsWith(".tsx") ? "tsx" : "js",
+        rawId: id,
+        attributes: {},
+      });
 
     const cachedServerResult = runTransform("server", "/app/page.tsx");
     expect(cachedServerResult).toBeTruthy();
@@ -333,6 +337,7 @@ describe("App Router dynamic requests", () => {
         { environment: { mode, config: { consumer: "server", build: { sourcemap } } } } as never,
         "import(request)",
         "/app/page.tsx",
+        { moduleType: "tsx", rawId: "/app/page.tsx", attributes: {} },
       ) as never;
 
     const withoutMap = runTransform("build");
