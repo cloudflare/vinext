@@ -41,7 +41,14 @@ describe("CSS Module import compatibility", () => {
       'export default function Page(): React.ReactNode { return <div className={classes["red-text"]} />; }',
     ].join("\n");
 
-    expect(transform?.call({} as never, source, "/project/Page.TSX")).toMatchObject({
+    const id = "/project/Page.TSX";
+    expect(
+      transform?.call({} as never, source, id, {
+        moduleType: "tsx",
+        rawId: id,
+        attributes: {},
+      }),
+    ).toMatchObject({
       code: expect.stringContaining('import classes from "example/index.module.scss";'),
     });
   });
@@ -97,10 +104,11 @@ describe("CSS Module import compatibility", () => {
       transform: (code: string, id: string) => Promise<string | { code: string } | undefined>;
     };
     mdxPlugin.config({}, { command: "build", mode: "production" });
+    const id = "/project/page.mdx";
     const compiled = await mdxPlugin.transform.call(
       {} as never,
       'import * as styles from "./styles.module.scss";\n\n# Hello',
-      "/project/page.mdx",
+      id,
     );
     expect(compiled).toBeTruthy();
 
@@ -113,7 +121,8 @@ describe("CSS Module import compatibility", () => {
     const result = await compatibilityTransform?.call(
       {} as never,
       typeof compiled === "string" ? compiled : compiled!.code,
-      "/project/page.mdx",
+      id,
+      { moduleType: "js", rawId: id, attributes: {} },
     );
 
     expect(result && typeof result !== "string" ? result.code : result).toContain(
