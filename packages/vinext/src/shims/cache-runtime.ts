@@ -974,10 +974,21 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           (value) => serializeCacheResult(value, rsc),
         );
 
-        const rootParamNames =
-          ctx.readRootParamNames && ctx.readRootParamNames.size > 0
-            ? addKnownRootParamNames(id, ctx.readRootParamNames)
-            : knownRootParamsByFunctionId.get(id);
+        let rootParamNames = knownRootParamsByFunctionId.get(id);
+        if (ctx.readRootParamNames && ctx.readRootParamNames.size > 0) {
+          if (rootParams) {
+            // Once these names are published, a call reads the root param's own key
+            // first. Like Next.js, which starts that key's write (recording its
+            // pending set) in the same turn, claim it before publishing them.
+            const names = new Set([...(rootParamNames ?? []), ...ctx.readRootParamNames]);
+            claimPendingUseCacheGeneration(
+              handler,
+              coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, names),
+              generation,
+            );
+          }
+          rootParamNames = addKnownRootParamNames(id, ctx.readRootParamNames);
+        }
 
         if (propagate) {
           // Bubble the cache scope's tags up to the surrounding request so the

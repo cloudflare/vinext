@@ -7,6 +7,7 @@ import {
   getDataCacheHandler,
   getUseCacheHandler,
   getUseCacheHandlers,
+  registerLazyDataCacheHandler,
   setDataCacheHandler,
   type CacheHandler,
   type CacheHandlerValue,
@@ -337,6 +338,59 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(runs).toBe(3);
     });
 
+    // Next.js publishes the root param names and starts the specific key's write,
+    // which records its pending set, in the same turn.
+    it("makes a call that reads the root param's key first wait for its cold generation", async () => {
+      const encoding = deferred();
+      const encodingStarted = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(
+        async () => {
+          const lang = await getRootParam("lang");
+          return `${String(lang)}-${++runs}`;
+        },
+        "test:default-kind-root-param-publish",
+        undefined,
+        {
+          serverReferenceId: "test:default-kind-root-param-publish",
+          encodeInvocation: async () => {
+            encodingStarted.resolve();
+            await encoding.promise;
+            return "encoded";
+          },
+        },
+      );
+      const withLang = (lang: string) =>
+        inDynamicRender(() => runWithRootParamsScope({ lang }, () => cached()));
+
+      // The cold call has published "lang" and is still writing its entries.
+      const first = withLang("en");
+      await encodingStarted.promise;
+      const second = withLang("en");
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      encoding.resolve();
+      expect(await first).toBe("en-1");
+      expect(await second).toBe("en-1");
+      expect(runs).toBe(1);
+    });
+
+    // Like `cacheLife` in Next.js, `expire: 0` makes the entry expire as soon as
+    // it is written (use-cache-wrapper's `timestamp + expire * 1000` check).
+    it("doesn't serve an entry stored with expire 0", async () => {
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ expire: 0 });
+        return `value-${++runs}`;
+      }, "test:default-kind-expire-zero");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 1);
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(runs).toBe(2);
+      expect(adapter.calls).toEqual([]);
+    });
+
     it("refreshes a tag-stale entry once, and later reads wait for the refresh", async () => {
       const refresh = deferred();
       const started = deferred();
@@ -502,6 +556,46 @@ describe('"use cache" handler routing without an adapter', () => {
     expect(runs).toBe(1);
     release.resolve();
     expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
+  });
+
+  it("shares one generation in the memory fallback of an adapter that fails to load", async () => {
+    // A declaratively configured adapter whose module registers nothing: the
+    // lazy handler falls back to memory, as the generated adapter module documents.
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      registerLazyDataCacheHandler(async () => {});
+      const release = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(
+        async () => {
+          const run = ++runs;
+          await release.promise;
+          return `value-${run}`;
+        },
+        "test:remote-kind-lazy-fallback-concurrent",
+        "remote",
+      );
+
+      const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+      release.resolve();
+      expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
+    } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
   });
 
   it("sizes the fallback memory handler in a stage that never configures it", async () => {

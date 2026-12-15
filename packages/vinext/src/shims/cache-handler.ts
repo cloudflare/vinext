@@ -365,8 +365,11 @@ export class MemoryCacheHandler implements CacheHandler {
       typeof effectiveRevalidate === "number" && effectiveRevalidate > 0
         ? now + effectiveRevalidate * 1000
         : null;
+    // Like Next.js's `timestamp + expire * 1000` check, plain "use cache" treats
+    // `expire: 0` as expiring once written.
     const expireAt =
-      typeof effectiveExpire === "number" && effectiveExpire > 0
+      typeof effectiveExpire === "number" &&
+      (effectiveExpire > 0 || (effectiveExpire === 0 && this.missOnTimeRevalidate))
         ? now + effectiveExpire * 1000
         : null;
     // Absent fields stay absent rather than becoming explicit `undefined`, so a
@@ -456,11 +459,19 @@ function createFallbackMemoryHandler(): MemoryCacheHandler {
   return new MemoryCacheHandler(globalSizes[DEFAULT_KIND_MAX_SIZE_KEY]);
 }
 
+// The handler a lazy proxy delegates to once loaded, read through a shared symbol
+// so another copy of the module sees it too.
+const RESOLVED_HANDLER = Symbol.for("vinext.resolvedCacheHandler");
+
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
   private loadedHandler: CacheHandler | undefined;
 
   constructor(private readonly load: () => Promise<void>) {}
+
+  get [RESOLVED_HANDLER](): CacheHandler | undefined {
+    return this.loadedHandler;
+  }
 
   private resolve(): Promise<CacheHandler> {
     return (this.resolved ??= shareIsolatePromise(
@@ -545,11 +556,16 @@ function getPendingGenerations(
   // adapter, "use cache: remote" too, as Next's `remote` falls back to its
   // default handler): there a waiting miss reads the pending entry. A no-op
   // store would only serialize the misses, and an adapter is shared by other
-  // isolates this map can't see.
-  if (isolateLocalStorage(handler) !== "memory") return undefined;
+  // isolates this map can't see. A lazy adapter that failed to load delegates to
+  // a memory fallback, which callers still reach through the proxy.
+  const store =
+    (handler as Partial<Record<typeof RESOLVED_HANDLER, CacheHandler | undefined>>)[
+      RESOLVED_HANDLER
+    ] ?? handler;
+  if (isolateLocalStorage(store) !== "memory") return undefined;
   const byHandler = (globalPending[PENDING_GENERATIONS_KEY] ??= new WeakMap());
-  let pending = byHandler.get(handler);
-  if (!pending && create) byHandler.set(handler, (pending = new Map()));
+  let pending = byHandler.get(store);
+  if (!pending && create) byHandler.set(store, (pending = new Map()));
   return pending;
 }
 
