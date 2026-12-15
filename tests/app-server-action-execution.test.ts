@@ -2638,7 +2638,8 @@ describe("app server action execution helpers", () => {
     );
 
     // The wrapper's protocol headers steer the action client: a stray Location
-    // would turn it into an HTTP redirect, which a fetch action's isn't, a foreign Content-Type flips the client to a hard navigation, a stale
+    // would turn it into an HTTP redirect, which a fetch action's isn't, a
+    // foreign Content-Type flips the client to a hard navigation, a stale
     // Content-Length misframes the generated Flight stream, and
     // x-action-redirect is the destination itself. Ordinary middleware headers
     // must still come through.
@@ -3526,6 +3527,104 @@ describe("app server action execution helpers", () => {
     expect(response?.headers.get("x-action-redirect")).toBe("/delayed-action/node");
     expect(JSON.parse(await response!.text())).toEqual({
       root: "delayed-action-node:{}:none",
+      returnValue: { ok: true },
+    });
+  });
+
+  it("returns cross-runtime action redirects with a 200 wrapper response", async () => {
+    // Ported from Next.js: test/e2e/app-dir/actions/app-action-runtime.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action-runtime.test.ts
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        cleanPathname: "/delayed-action/edge/other",
+        loadServerAction() {
+          return Promise.resolve(() => redirect("/delayed-action/node"));
+        },
+        matchRoute(pathname) {
+          if (pathname === "/delayed-action/edge/other") {
+            return {
+              params: {},
+              route: {
+                id: "delayed-action-edge-other",
+                params: [],
+                pattern: "/delayed-action/edge/other",
+                runtime: "edge",
+              },
+            };
+          }
+          if (pathname === "/delayed-action/node") {
+            return {
+              params: {},
+              route: {
+                id: "delayed-action-node",
+                page: {},
+                params: [],
+                pattern: "/delayed-action/node",
+                runtime: null,
+              },
+            };
+          }
+          return null;
+        },
+        request: createFetchActionRequest({
+          "next-action": "action-id",
+          rsc: "1",
+        }),
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-action-redirect")).toBe("/delayed-action/node");
+    expect(JSON.parse(await response!.text())).toEqual({
+      root: "delayed-action-node:{}:none",
+      returnValue: { ok: true },
+    });
+  });
+
+  it("returns cross-runtime action redirects with a 200 wrapper response (implicit Node -> Edge)", async () => {
+    const response = await handleServerActionRscRequest(
+      createRscOptions({
+        cleanPathname: "/delayed-action/node",
+        loadServerAction() {
+          return Promise.resolve(() => redirect("/delayed-action/edge"));
+        },
+        matchRoute(pathname) {
+          if (pathname === "/delayed-action/node") {
+            return {
+              params: {},
+              route: {
+                id: "delayed-action-node",
+                params: [],
+                pattern: "/delayed-action/node",
+                runtime: null, // implicit Node
+              },
+            };
+          }
+          if (pathname === "/delayed-action/edge") {
+            return {
+              params: {},
+              route: {
+                id: "delayed-action-edge",
+                page: {},
+                params: [],
+                pattern: "/delayed-action/edge",
+                runtime: "edge",
+              },
+            };
+          }
+          return null;
+        },
+        request: createFetchActionRequest({
+          "next-action": "action-id",
+          rsc: "1",
+        }),
+      }),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(response?.headers.get("x-action-redirect")).toBe("/delayed-action/edge");
+    expect(JSON.parse(await response!.text())).toEqual({
+      root: "delayed-action-edge:{}:none",
       returnValue: { ok: true },
     });
   });
