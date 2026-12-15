@@ -2,7 +2,8 @@
  * With `cacheComponents: true`, a static App Router page that reads no dynamic
  * API and claims no cacheLife is stored like Next.js's prerender, which keeps
  * INFINITE_CACHE and stores it as `revalidate: false`. A second request is a
- * cache HIT. A page that reads a request API is still never stored.
+ * cache HIT. A page that reads a request API or makes an uncached fetch is
+ * still never stored.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -69,6 +70,13 @@ describe("cacheComponents static page without cacheLife", () => {
   it("never stores a page that reads cookies()", async () => {
     const { second, body } = await twice("/dynamic", { headers: { cookie: "theme=dark" } });
     expect(body).toContain("dark");
+    expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
+    expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+  });
+
+  it("never stores a page that makes an uncached fetch", async () => {
+    const { second, body } = await twice("/uncached-fetch");
+    expect(body).toContain("uncached-value");
     expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
     expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
   });

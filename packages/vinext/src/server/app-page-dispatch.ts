@@ -1820,6 +1820,19 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // it answers, so `await res.revalidate()` resolves once the entry is stored.
   const onDemandCacheWrites: Promise<void>[] | null = isOnDemandRevalidate ? [] : null;
 
+  // With cacheComponents, Next.js leaves a fetch with no cache config hanging
+  // in a prerender, so a page that makes one outside "use cache" is dynamic
+  // and never stored whole. The fetch shim records such fetches, so count
+  // them as the render's dynamic usage.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
+  const countsDynamicFetches = options.pprRuntime !== undefined;
+  const consumeRenderDynamicUsage = countsDynamicFetches
+    ? () => consumeDynamicUsage() || peekDynamicFetchObservations().length > 0
+    : consumeDynamicUsage;
+  const peekRenderDynamicUsage = countsDynamicFetches
+    ? () => peekDynamicUsage() || peekDynamicFetchObservations().length > 0
+    : peekDynamicUsage;
+
   const lifecycleOptions: Parameters<typeof renderAppPageLifecycle>[0] = {
     basePath: options.basePath,
     bypassInterceptionContextCache: options.bypassInterceptionContextCache,
@@ -1828,8 +1841,8 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     reactMaxHeadersLength: options.reactMaxHeadersLength,
     cleanPathname: options.cleanPathname,
     clearRequestContext: options.clearRequestContext,
-    consumeDynamicUsage,
-    peekDynamicUsage,
+    consumeDynamicUsage: consumeRenderDynamicUsage,
+    peekDynamicUsage: peekRenderDynamicUsage,
     consumeInvalidDynamicUsageError,
     consumeRenderObservationState: consumeAppPageRenderObservationState,
     createRscOnErrorHandler(pathname, routePath, overrides) {
