@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -396,6 +397,30 @@ describe("staticAssetsAdapter", () => {
     expect(cached?.value).toEqual(expected);
     await adapter.set(key, null);
     expect(await adapter.get(key)).toEqual(cached);
+  });
+
+  it("reads the index and bodies from a host that names the adapter", async () => {
+    const key = "/cached-page";
+    const id = createHash("sha256").update(key).digest("hex");
+    const fetch = vi.fn(async (input: string) => {
+      const { pathname } = new URL(input);
+      if (pathname === "/_vinext/static-cache/index.json") {
+        return Response.json({ [id]: { kind: "html", lastModified: 1 } });
+      }
+      if (pathname === `/_vinext/static-cache/${id}.html`) return new Response("<h1>cached</h1>");
+      return new Response(null, { status: 404 });
+    });
+    const adapter = new StaticAssetsCacheAdapter({ fetch });
+
+    expect((await adapter.get(key))?.value).toMatchObject({ html: "<h1>cached</h1>" });
+    await adapter.get(key);
+
+    // The index is read once per isolate, then each served response is one read.
+    expect(fetch.mock.calls.map(([input]) => input)).toEqual([
+      "https://static-cache.vinext.invalid/_vinext/static-cache/index.json",
+      `https://static-cache.vinext.invalid/_vinext/static-cache/${id}.html`,
+      `https://static-cache.vinext.invalid/_vinext/static-cache/${id}.html`,
+    ]);
   });
 
   it("retries a cache index fetch that failed", async () => {
