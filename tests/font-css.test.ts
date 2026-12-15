@@ -77,6 +77,7 @@ describe("vinext:font-css watchChange", () => {
 describe("fontCssRegistration", () => {
   it("escapes the characters of a path that could end its code's context", () => {
     const code = fontCssRegistration({
+      code: "",
       ownerFile: "/srv/app/</script>\u2028page.tsx",
       ownerKey: "app/</script>\u2028page.tsx",
       fontUtilsPath: "/shims/font-utils.js",

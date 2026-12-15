@@ -14,6 +14,7 @@ import {
 } from "../packages/vinext/src/plugins/fonts.js";
 import type { Plugin } from "vite-plus";
 import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
+import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -1457,6 +1458,42 @@ describe("Google font CSS modules", () => {
     const inter = css.indexOf("__font_inter_");
     expect(mono).toBeGreaterThan(-1);
     expect(inter).toBeGreaterThan(mono);
+  });
+
+  it("names its generated bindings apart from the owner's own", async () => {
+    // A module may declare any binding; the preload imports and the CSS
+    // registration it is given must not redeclare one.
+    const store = createFontCssStore();
+    const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", {
+      store,
+      fontUtilsPath: "/shims/font-utils.js",
+    });
+    initPlugin(plugin, { command: "build", root });
+    mockGoogleFontsCSS(
+      "/* latin */\n@font-face { font-family: 'Inter'; src: url(https://fonts.gstatic.com/s/inter/v1/a.woff2) format('woff2'); }",
+    );
+    mockGoogleFontFiles();
+
+    const transform = unwrapHook(plugin.transform);
+    const owner = "app/layout.tsx";
+    const code = [
+      `import { Inter } from 'next/font/google';`,
+      `const __vinext_registerFontCss_google = 1;`,
+      `const __vinext_google_font_preload_0 = 2;`,
+      `const inter = Inter({ weight: '400', subsets: ['latin'], _vinextOwner: ${JSON.stringify(owner)} });`,
+    ].join("\n");
+    const result = await transform.call(
+      { environment: { name: "rsc", config: { root, build: {} } } },
+      code,
+      path.join(root, owner),
+    );
+
+    expect(result?.code).toContain("cssModule");
+    expect(result?.code).toMatch(/import __vinext_google_font_preload_0_ from /);
+    expect(result?.code).toContain("registerFontCss as __vinext_registerFontCss_google_ ");
+    expect(() =>
+      parseProgram(result?.code as string, { lang: "tsx", showSemanticErrors: true }),
+    ).not.toThrow();
   });
 });
 

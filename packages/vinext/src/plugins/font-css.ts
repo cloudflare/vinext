@@ -98,17 +98,29 @@ export function setFontCss(
 }
 
 /**
+ * A name for a binding generated into a module, from `base`: one `code` does
+ * not contain anywhere, so it can't collide with a binding the module declares.
+ */
+export function unusedBindingName(code: string, base: string): string {
+  let name = base;
+  while (code.includes(name)) name += "_";
+  return name;
+}
+
+/**
  * The code to append to an owner module: the registration of its font CSS
  * links under its owner key. Each loader's plugin appends its own, under its
- * own local name, and registering twice keeps one entry.
+ * own local name, unused in the owner's `code`, and registering twice keeps
+ * one entry.
  */
 export function fontCssRegistration(options: {
+  code: string;
   ownerFile: string;
   ownerKey: string;
   fontUtilsPath: string;
   kind: FontCssLoaderKind;
 }): string {
-  const local = `__vinext_registerFontCss_${options.kind}`;
+  const local = unusedBindingName(options.code, `__vinext_registerFontCss_${options.kind}`);
   return [
     "",
     `import { registerFontCss as ${local} } from ${toJavaScriptString(options.fontUtilsPath)};`,

@@ -51,6 +51,7 @@ import {
   canUseFontCssModule,
   fontCssOwnerFile,
   fontCssRegistration,
+  unusedBindingName,
   relativeFontCssUrl,
   setFontCss,
   type FontCssStore,
@@ -1071,7 +1072,10 @@ export function createGoogleFontsPlugin(
           if (cssModule) {
             const preloadLocals = preloadUrls.map((url) => {
               if (!url.startsWith(`${servedRoot}/`)) return JSON.stringify(url);
-              const local = `__vinext_google_font_preload_${preloadImports.length}`;
+              const local = unusedBindingName(
+                code,
+                `__vinext_google_font_preload_${preloadImports.length}`,
+              );
               const file = path.join(cacheDir, url.slice(servedRoot.length + 1));
               preloadImports.push(`import ${local} from ${JSON.stringify(file)};`);
               return local;
@@ -1224,6 +1228,7 @@ export function createGoogleFontsPlugin(
                 "",
                 ...preloadImports,
                 fontCssRegistration({
+                  code,
                   ownerFile,
                   ownerKey: cssModuleOwnerKey,
                   fontUtilsPath: fontCss.fontUtilsPath,
@@ -1472,6 +1477,7 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
           if (cssModuleOwnerKey !== null) {
             s.append(
               fontCssRegistration({
+                code,
                 ownerFile,
                 ownerKey: cssModuleOwnerKey,
                 fontUtilsPath: fontCss.fontUtilsPath,

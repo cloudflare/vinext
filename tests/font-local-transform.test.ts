@@ -6,6 +6,7 @@ import localFont, { getSSRFontStyles } from "../packages/vinext/src/shims/font-l
 import type { Plugin } from "vite-plus";
 import { createLocalFontsPlugin } from "../packages/vinext/src/plugins/fonts.js";
 import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
+import { parseProgram } from "../packages/vinext/src/plugins/ast-utils.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -859,6 +860,21 @@ describe("local font CSS modules", () => {
     const start = performance.now();
     transformServerModule(code);
     expect(performance.now() - start).toBeLessThan(1000);
+  });
+
+  it("names the CSS registration's binding apart from the owner's own", () => {
+    // A module may declare any binding; the registration it is given must not
+    // redeclare one.
+    const { code } = transformServerModule(
+      [
+        `import localFont from 'next/font/local';`,
+        `const __vinext_registerFontCss_local = localFont({ src: './a.woff2', _vinextOwner: ${owner} });`,
+      ].join("\n"),
+    );
+
+    expectCssModuleCall(code, "__vinext_registerFontCss_local");
+    expect(code).toContain("registerFontCss as __vinext_registerFontCss_local_ ");
+    expect(() => parseProgram(code, { lang: "tsx", showSemanticErrors: true })).not.toThrow();
   });
 
   it("gives a module's calls the same classes in the RSC, SSR and browser graphs", () => {
