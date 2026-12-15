@@ -3,6 +3,7 @@ import {
   canUseFontCssModule,
   createFontCssPlugin,
   createFontCssStore,
+  fontCssRegistration,
   relativeFontCssUrl,
   setFontCss,
 } from "../packages/vinext/src/plugins/font-css.js";
@@ -70,6 +71,24 @@ describe("vinext:font-css watchChange", () => {
     });
     expect(store.has("/srv/app/page.tsx")).toBe(false);
     expect(store.has("/srv/app/other.tsx")).toBe(true);
+  });
+});
+
+describe("fontCssRegistration", () => {
+  it("escapes the characters of a path that could end its code's context", () => {
+    const code = fontCssRegistration({
+      ownerFile: "/srv/app/</script>\u2028page.tsx",
+      ownerKey: "app/</script>\u2028page.tsx",
+      fontUtilsPath: "/shims/font-utils.js",
+      kind: "local",
+    });
+    expect(code).not.toMatch(/<\/script>|\u2028/);
+    expect(code).toContain(
+      'import("/srv/app/\\u003C/script\\u003E\\u2028page.tsx.__vinext_font.js")',
+    );
+    expect(code).toContain(
+      'import { registerFontCss as __vinext_registerFontCss_local } from "/shims/font-utils.js";',
+    );
   });
 });
 

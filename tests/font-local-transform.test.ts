@@ -852,6 +852,15 @@ describe("local font CSS modules", () => {
     expect(css.indexOf("./b.woff2")).toBeGreaterThan(-1);
   });
 
+  it("scans an import clause of many braces in linear time", () => {
+    // An import clause's brace group and its other characters must not both
+    // match a `{`, or the scan backtracks exponentially.
+    const code = `import ${"{{}}".repeat(50_000)}\nimport localFont from 'next/font/local';`;
+    const start = performance.now();
+    transformServerModule(code);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it("gives a module's calls the same classes in the RSC, SSR and browser graphs", () => {
     // A fonts module that both a Server Component and a Client Component
     // import runs in every graph. Only the RSC one links its CSS module, but

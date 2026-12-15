@@ -109,15 +109,29 @@ export function fontCssRegistration(options: {
   kind: FontCssLoaderKind;
 }): string {
   const local = `__vinext_registerFontCss_${options.kind}`;
-  // `ownerFile` is the transformed module's own path, JSON-encoded into a
-  // build-time codegen template, as in `entries/app-rsc-manifest.ts`. CodeQL
-  // flags the `import()` form as code construction; it is not runtime input.
   return [
     "",
-    `import { registerFontCss as ${local} } from ${JSON.stringify(options.fontUtilsPath)};`,
-    `${local}(${JSON.stringify(options.ownerKey)}, () => import(${JSON.stringify(options.ownerFile + FONT_CSS_LINKS_SUFFIX)}));`,
+    `import { registerFontCss as ${local} } from ${toJavaScriptString(options.fontUtilsPath)};`,
+    `${local}(${toJavaScriptString(options.ownerKey)}, () => import(${toJavaScriptString(options.ownerFile + FONT_CSS_LINKS_SUFFIX)}));`,
     "",
   ].join("\n");
+}
+
+const JAVASCRIPT_STRING_ESCAPES: Readonly<Record<string, string>> = {
+  "<": "\\u003C",
+  ">": "\\u003E",
+  "\u2028": "\\u2028",
+  "\u2029": "\\u2029",
+};
+
+// A string literal of generated code for a file path, with the characters
+// that could end the code's context escaped, as in
+// `plugins/extensionless-dynamic-import.ts`.
+function toJavaScriptString(value: string): string {
+  return JSON.stringify(value).replace(
+    /[<>\u2028\u2029]/g,
+    (character) => JAVASCRIPT_STRING_ESCAPES[character],
+  );
 }
 
 /**
@@ -192,7 +206,7 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
         const linksOwner = ownerOf(file, FONT_CSS_LINKS_SUFFIX);
         if (linksOwner) {
           return [
-            `import ${JSON.stringify(linksOwner + FONT_CSS_SUFFIX)};`,
+            `import ${toJavaScriptString(linksOwner + FONT_CSS_SUFFIX)};`,
             "export default import.meta.viteRsc.loadCss();",
             "",
           ].join("\n");

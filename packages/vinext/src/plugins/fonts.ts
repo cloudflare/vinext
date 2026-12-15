@@ -1361,7 +1361,7 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
         // path beside CSS module ones would apply out of source order.
         const localFontCallees: string[] = [];
         const importRe =
-          /\bimport\s+((?:\{[^}]*?\}|[^;\n])+?)\s+from\s*(['"])next\/font\/local(?:\.js)?\2/g;
+          /\bimport\s+((?:\{[^}]*\}|[^;\n{])+?)\s+from\s*(['"])next\/font\/local(?:\.js)?\2/g;
         let importMatch;
         while ((importMatch = importRe.exec(code)) !== null) {
           const parsed = parseGoogleFontImportClause(importMatch[1]);
