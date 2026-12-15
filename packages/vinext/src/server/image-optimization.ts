@@ -23,6 +23,7 @@
 import { isAnimatedImage } from "./image-animation.js";
 import { ImageSourceReader, ImageSourceTooLargeError } from "./image-source-reader.js";
 import { hasLocalMatch, type LocalPattern } from "./image-local-patterns.js";
+import { decodePercentEncodedUnreserved } from "../routing/utils.js";
 import { setCacheStateHeaders } from "./cache-headers.js";
 import { badRequestResponse } from "./http-error-responses.js";
 
@@ -371,11 +372,14 @@ export function parseImageParams(
     // Next.js then requires a match in `images.localPatterns` (`"url"
     // parameter is not allowed`). Dev skips it: Vite serves statically
     // imported images from their source paths, which no pattern names.
-    if (
-      !options.isDev &&
-      !hasLocalMatch(options.localPatterns ?? DEFAULT_LOCAL_PATTERNS, resolved)
-    ) {
-      return null;
+    // Patterns match the pathname the source request is routed as, whose
+    // unreserved escapes are decoded, so `/%70hotos/a.png` is `/photos/a.png`.
+    if (!options.isDev) {
+      const patternUrl = new URL(resolved);
+      patternUrl.pathname = decodePercentEncodedUnreserved(resolved.pathname);
+      if (!hasLocalMatch(options.localPatterns ?? DEFAULT_LOCAL_PATTERNS, patternUrl)) {
+        return null;
+      }
     }
   } catch {
     return null;
