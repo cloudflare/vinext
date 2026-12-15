@@ -1931,6 +1931,8 @@ describe("app route handler shared cacheability record", () => {
   async function execute(options: {
     bypassSharedCache?: boolean;
     cacheControl?: string;
+    /** More headers the handler sets on its response. */
+    responseHeaders?: HeadersInit;
     dynamic?: "auto" | "force-dynamic";
     method?: string;
     pathname?: string;
@@ -1976,7 +1978,7 @@ describe("app route handler shared cacheability record", () => {
         }
         if (options.special === "notFound") throw { digest: "NEXT_NOT_FOUND" };
         if (options.special === "throws") throw new Error("handler failed");
-        const headers = new Headers();
+        const headers = new Headers(options.responseHeaders);
         if (options.cacheControl) headers.set("Cache-Control", options.cacheControl);
         if (options.link) headers.set("Link", options.link);
         return new Response("body", {
@@ -2022,10 +2024,8 @@ describe("app route handler shared cacheability record", () => {
   // stands in for it here.
   const keyFor = (method: string, pathname: string) => `${method} ${pathname}`;
 
-  // Only vinext's own never-cache answer marks a dispatch. A handler's own
-  // policy, even `private` or `no-store`, can still be stored: its
-  // `Cache-Control` is the browser's, and a provider header or the route's
-  // revalidate config may admit the response.
+  // vinext's own never-cache answer marks a dispatch, and so does a policy of
+  // the handler's own that the adapter reads as opting out of storage.
   it.each([
     {
       name: "reads the request and sets no policy",
@@ -2050,18 +2050,24 @@ describe("app route handler shared cacheability record", () => {
       name: "reads the request and sets a private policy",
       readsRequest: true,
       cacheControl: "private, max-age=60",
-      sharedUncacheable: false,
+      sharedUncacheable: true,
     },
     {
       name: "sets a private policy without reading the request",
       readsRequest: false,
       cacheControl: "private, max-age=60",
-      sharedUncacheable: false,
+      sharedUncacheable: true,
     },
     {
       name: "sets a no-store policy without reading the request",
       readsRequest: false,
       cacheControl: "no-store",
+      sharedUncacheable: true,
+    },
+    {
+      name: "sets a browser-only max-age without reading the request",
+      readsRequest: false,
+      cacheControl: "max-age=60",
       sharedUncacheable: false,
     },
     {
@@ -2083,6 +2089,68 @@ describe("app route handler shared cacheability record", () => {
         dynamic,
         lookedUp: false,
         readsRequest,
+        routePattern,
+      });
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
+      recordAppRouteSharedCacheability(dispatchOf(keyFor("GET", routePattern)), true);
+    },
+  );
+
+  it.each<{
+    name: string;
+    headers: Record<string, string>;
+    middlewareHeaders?: Record<string, string>;
+    sharedUncacheable: boolean;
+  }>([
+    {
+      name: "a private browser policy with a cacheable provider policy from middleware",
+      headers: { "Cache-Control": "private, max-age=10" },
+      middlewareHeaders: { "Cloudflare-CDN-Cache-Control": "max-age=3600" },
+      sharedUncacheable: false,
+    },
+    {
+      name: "a private browser policy beside a cacheable provider policy",
+      headers: {
+        "Cache-Control": "private, max-age=10",
+        "Cloudflare-CDN-Cache-Control": "max-age=3600",
+      },
+      sharedUncacheable: false,
+    },
+    {
+      name: "a no-store browser policy beside a cacheable provider policy",
+      headers: {
+        "Cache-Control": "no-store",
+        "Cloudflare-CDN-Cache-Control": "public, max-age=1, stale-while-revalidate=60",
+      },
+      sharedUncacheable: false,
+    },
+    {
+      name: "a private browser policy alone",
+      headers: { "Cache-Control": "private, max-age=10" },
+      sharedUncacheable: true,
+    },
+    {
+      name: "a no-store provider policy",
+      headers: {
+        "Cache-Control": "public, max-age=10",
+        "Cloudflare-CDN-Cache-Control": "no-store",
+      },
+      sharedUncacheable: true,
+    },
+  ])(
+    "reads a handler's own policy as the Cloudflare adapter does: $name",
+    async ({ name, headers, middlewareHeaders, sharedUncacheable }) => {
+      // The Workers Response Store reads its provider headers before the
+      // browser's Cache-Control, so only what it can never store marks.
+      setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+      const routePattern = `/api/shared-record/cloudflare-${name.replaceAll(" ", "-")}`;
+      await execute({
+        middlewareContext: {
+          headers: middlewareHeaders ? new Headers(middlewareHeaders) : null,
+          status: null,
+        },
+        readsRequest: false,
+        responseHeaders: headers,
         routePattern,
       });
       expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
@@ -2122,7 +2190,7 @@ describe("app route handler shared cacheability record", () => {
   });
 
   it.each(["permanentRedirect", "notFound"] as const)(
-    "records a %s response and keeps a request-dependent one private",
+    "records a %s response, leaving its policy as Next.js does unless the record bypassed",
     async (special) => {
       const routePattern = `/api/shared-record/special-${special}`;
       // A normal response that read the request marks the route, so the
@@ -2130,11 +2198,32 @@ describe("app route handler shared cacheability record", () => {
       await execute({ readsRequest: true, routePattern });
       expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
 
-      // That request reads the request again and answers specially. No
-      // shared stage admission runs for it, so it must say no-store itself.
-      const dynamicSpecial = await execute({ readsRequest: true, routePattern, special });
-      expect(dynamicSpecial.status).toBe(special === "notFound" ? 404 : 308);
-      expect(dynamicSpecial.headers.get("cache-control")).toBe(
+      // Next.js sends a special response with no Cache-Control, and on the
+      // shared stage admission adds its policy, so execution adds none.
+      const sharedSpecial = await execute({ readsRequest: true, routePattern, special });
+      expect(sharedSpecial.status).toBe(special === "notFound" ? 404 : 308);
+      expect(sharedSpecial.headers.get("cache-control")).toBeNull();
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);
+      // Without a response stage, nothing is recorded and nothing is added.
+      const unstagedSpecial = await execute({
+        readsRequest: true,
+        routePattern,
+        sharedCacheabilityKey: null,
+        special,
+      });
+      expect(unstagedSpecial.headers.get("cache-control")).toBeNull();
+
+      // A request the record sent around the shared stage reads the request
+      // again and answers specially. No admission runs for it, so it says
+      // no-store itself.
+      const bypassedSpecial = await execute({
+        lookedUp: false,
+        readsRequest: true,
+        routePattern,
+        sharedStageBypassedByRecord: true,
+        special,
+      });
+      expect(bypassedSpecial.headers.get("cache-control")).toBe(
         "private, no-cache, no-store, max-age=0, must-revalidate",
       );
       expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(true);

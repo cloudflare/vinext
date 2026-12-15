@@ -149,6 +149,37 @@ describe("shared response stage for request-reading Route Handlers", () => {
     expect(dispatchResponseStage.mock.calls[1]?.[2]?.cache).toBe("bypass");
     expect(dispatchResponseStage.mock.calls[2]?.[2]?.cache).toBe("bypass");
   });
+  it("stops sending a GET handler whose own policy opts out of storage to the shared stage", async () => {
+    // The handler reads nothing, but its own policy is one the adapter never
+    // stores, so a shared lookup for it can only miss too.
+    const route: TestRoute = {
+      isDynamic: false,
+      page: null,
+      pattern: "/api/own-private",
+      routeHandler: {
+        GET() {
+          return Response.json(
+            { ok: true },
+            { headers: { "Cache-Control": "private, max-age=0" } },
+          );
+        },
+      },
+      routeSegments: ["api", "own-private"],
+    };
+    const handler = createHandler(route);
+    const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+      (stageRequest: Request, props: AppWorkerResponseStageProps, options) =>
+        handler.handleResponseStage(stageRequest, null, props, options),
+    );
+    const request = () => new Request("https://example.test/api/own-private");
+
+    await handler(request(), null, false, dispatchResponseStage);
+    const second = await handler(request(), null, false, dispatchResponseStage);
+    // A handler's own policy is kept when the record bypassed the shared stage.
+    expect(second.headers.get("cache-control")).toBe("private, max-age=0");
+    expect(dispatchResponseStage.mock.calls[0]?.[2]?.cache).toBe("shared");
+    expect(dispatchResponseStage.mock.calls[1]?.[2]?.cache).toBe("bypass");
+  });
   it("keeps a request-dependent redirect private after the request stage bypassed the shared stage", async () => {
     let redirectNext = false;
     const route: TestRoute = {

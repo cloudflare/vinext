@@ -494,26 +494,6 @@ async function executeAppRouteHandlerImpl(
     if (dynamicUsedInHandler) {
       markKnownDynamicAppRoute(options.routePattern);
     }
-    if (
-      options.sharedCacheability !== undefined &&
-      (options.method === "GET" || options.method === "HEAD")
-    ) {
-      // Whether a shared response stage could have kept this response, for the
-      // request stage to skip a lookup that would only miss. Only vinext's own
-      // never-cache answer counts: a handler that read the request and set no
-      // policy. A handler's own policy, even `private` or `no-store`, can
-      // still be stored (its `Cache-Control` is the browser's, and a provider
-      // header or the route's revalidate config may admit it), so it never
-      // marks the dispatch. Only an execution whose shared lookup missed marks
-      // it (see the record), and any response that allows a shared cache
-      // clears the mark.
-      recordAppRouteSharedCacheability(
-        options.sharedCacheability,
-        handlerSetCachePolicy ||
-          !(dynamicUsedInHandler || options.handler.dynamic === "force-dynamic"),
-      );
-    }
-
     const pendingCookies = options.getAndClearPendingCookies();
     const handlerDraftCookie =
       options.getDraftModeCookieHeader() ?? handlerDraftCookieBeforeCompletion;
@@ -655,6 +635,35 @@ async function executeAppRouteHandlerImpl(
     // owns fail-closed policy until the completed response is authorized.
     const preserveHandlerPolicy = handlerSetCachePolicy;
     if (
+      options.sharedCacheability !== undefined &&
+      (options.method === "GET" || options.method === "HEAD")
+    ) {
+      // Whether a shared response stage could have kept this response, for the
+      // request stage to skip a lookup that would only miss. Two answers can't
+      // be kept: vinext's own never-cache answer (the handler read the request,
+      // or is force-dynamic, and set no policy), and a policy of the handler's
+      // own that the adapter reads as opting out of storage. The adapter reads
+      // its provider headers first, so `Cache-Control: private` or `no-store`
+      // beside a cacheable `Cloudflare-CDN-Cache-Control` is still kept, and
+      // the handler's own policy keeps the framework `revalidate` policy off
+      // the response. Middleware headers count, as admission sees them. A
+      // draft-mode answer says nothing about other requests, so its policy
+      // never marks. Only an execution whose shared lookup missed marks the
+      // dispatch (see the record), and any response that allows a shared
+      // cache clears the mark.
+      const vinextNeverCache =
+        !handlerSetCachePolicy &&
+        (dynamicUsedInHandler || options.handler.dynamic === "force-dynamic");
+      const handlerOptedOut =
+        handlerSetCachePolicy &&
+        !shouldApplyDraftPolicy &&
+        hasExplicitNonCacheableResponsePolicy(finalized.headers);
+      recordAppRouteSharedCacheability(
+        options.sharedCacheability,
+        !vinextNeverCache && !handlerOptedOut,
+      );
+    }
+    if (
       options.bypassSharedCache === true ||
       (responseMustStayPrivate && !preserveHandlerPolicy) ||
       (options.sharedCacheability?.bypassedByRecord === true &&
@@ -708,7 +717,7 @@ async function executeAppRouteHandlerImpl(
     options.clearRequestContext();
 
     if (specialError) {
-      const specialResponseMustStayPrivate =
+      const specialResponseNeverCached =
         dynamicUsedBeforeSpecialError || options.handler.dynamic === "force-dynamic";
       if (
         options.sharedCacheability !== undefined &&
@@ -716,10 +725,7 @@ async function executeAppRouteHandlerImpl(
       ) {
         // A special response sets no policy of its own, so it is recorded as
         // the normal path records a handler that set none.
-        recordAppRouteSharedCacheability(
-          options.sharedCacheability,
-          !specialResponseMustStayPrivate,
-        );
+        recordAppRouteSharedCacheability(options.sharedCacheability, !specialResponseNeverCached);
       }
       let specialResponse =
         specialError.kind === "redirect"
@@ -749,14 +755,14 @@ async function executeAppRouteHandlerImpl(
               ),
               shouldApplyDraftPolicy,
             );
-      // As on the normal path: a request-dependent or bypassed special
-      // response carries the never-cache policy itself, since a request the
-      // request stage sent around the shared stage gets no admission there.
+      // Next.js sends a special response with no Cache-Control. On the shared
+      // stage, admission gives one without a policy the never-cache policy. A
+      // dispatch the record sent around that stage gets no admission, so it
+      // takes the same policy here, rather than leaving a 308 or 404 for a
+      // client to keep heuristically.
       if (
-        options.bypassSharedCache === true ||
-        specialResponseMustStayPrivate ||
-        (options.sharedCacheability?.bypassedByRecord === true &&
-          !hasCdnResponsePolicy(specialResponse.headers))
+        options.sharedCacheability?.bypassedByRecord === true &&
+        !hasCdnResponsePolicy(specialResponse.headers)
       ) {
         const headers = new Headers(specialResponse.headers);
         applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
