@@ -1,3 +1,5 @@
+import path, { toSlash } from "pathslash";
+import type { ResolvedConfig } from "vite";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   canUseFontCssModule,
@@ -8,17 +10,33 @@ import {
   setFontCss,
 } from "../packages/vinext/src/plugins/font-css.js";
 
+// What Vite's `isFileLoadingAllowed` reads of a config in `server.fs.strict`
+// mode, with `allow` as the only allowed directory.
+function strictFsConfig(root: string, allow: string): ResolvedConfig {
+  return {
+    root,
+    server: { fs: { strict: true, allow: [allow], deny: [] } },
+    fsDenyGlob: () => false,
+    safeModulePaths: new Set<string>(),
+  } as unknown as ResolvedConfig;
+}
+
+type ResolveIdHandler = (
+  this: { environment: { config: ResolvedConfig } },
+  source: string,
+) => string | null;
+type LoadHandler = (this: unknown, id: string) => Promise<string | null>;
+
 describe("vinext:font-css resolveId", () => {
   // A dev stylesheet request names the CSS module by its `/@fs/` URL.
   function resolve(root: string, owner: string, source: string) {
     const store = createFontCssStore();
     setFontCss(store, owner, "local", ["@font-face{}"]);
     const plugin = createFontCssPlugin(store);
-    (plugin.configResolved as (config: { root: string }) => void)({ root });
-    const { handler } = plugin.resolveId as {
-      handler: (source: string) => string | null;
-    };
-    return handler(source);
+    const config = strictFsConfig(root, root);
+    (plugin.configResolved as (config: ResolvedConfig) => void)(config);
+    const { handler } = plugin.resolveId as { handler: ResolveIdHandler };
+    return handler.call({ environment: { config } }, source);
   }
 
   it("resolves a POSIX /@fs/ URL to its absolute path", () => {
@@ -31,6 +49,49 @@ describe("vinext:font-css resolveId", () => {
     expect(
       resolve("C:/app", "C:/app/page.tsx", "/@fs/C:/app/page.tsx.__vinext_font.css?direct"),
     ).toBe("C:/app/page.tsx.__vinext_font.css?direct");
+  });
+});
+
+describe("vinext:font-css server.fs boundary", () => {
+  // Real files on disk: an owner inside the allowed directory, and one beside
+  // it, outside it. Neither has recorded CSS, as before the RSC environment
+  // transforms an owner in dev.
+  const repoRoot = toSlash(path.resolve(import.meta.dirname, ".."));
+  const appRoot = `${repoRoot}/tests/fixtures/app-basic`;
+  const allowedOwner = `${appRoot}/middleware.ts`;
+  const outsideOwner = `${repoRoot}/package.json`;
+
+  function setup() {
+    const plugin = createFontCssPlugin(createFontCssStore());
+    const config = strictFsConfig(appRoot, appRoot);
+    (plugin.configResolved as (config: ResolvedConfig) => void)(config);
+    const environment = { name: "client", config };
+    return {
+      resolve: (source: string) =>
+        (plugin.resolveId as { handler: ResolveIdHandler }).handler.call({ environment }, source),
+      load: (id: string) =>
+        (plugin.load as { handler: LoadHandler }).handler.call(
+          { addWatchFile() {}, environment },
+          id,
+        ),
+    };
+  }
+
+  it("resolves an allowed owner before its CSS is recorded", async () => {
+    const { resolve, load } = setup();
+    expect(resolve(`/@fs${allowedOwner}.__vinext_font.css?direct`)).toBe(
+      `${allowedOwner}.__vinext_font.css?direct`,
+    );
+    expect(await load(`${allowedOwner}.__vinext_font.css`)).toBe("");
+  });
+
+  it("refuses an existing file outside the allowed directories", async () => {
+    const { resolve, load } = setup();
+    expect(resolve(`/@fs${outsideOwner}.__vinext_font.css?direct`)).toBeNull();
+    expect(resolve(`/@fs${outsideOwner}.__vinext_font.js`)).toBeNull();
+    // Vite's own resolver still hands the `/@fs/` path to load.
+    expect(await load(`${outsideOwner}.__vinext_font.css`)).toBeNull();
+    expect(await load(`${outsideOwner}.__vinext_font.js`)).toBeNull();
   });
 });
 
