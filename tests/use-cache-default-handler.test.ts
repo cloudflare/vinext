@@ -828,7 +828,7 @@ describe('"use cache" handler routing without an adapter', () => {
     }
   });
 
-  it('doesn\'t serve an expire 0 entry made before an adapter is registered', async () => {
+  it("doesn't serve an expire 0 entry made before an adapter is registered", async () => {
     const keys = [
       "vinext.cacheHandler",
       "vinext.configuredCacheHandler",
