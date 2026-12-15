@@ -1457,11 +1457,16 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     return resolveInvalidRscCacheBustingRequest({ isRscRequest, request });
   };
 
-  const runMiddleware = isOnDemandRevalidateRequest(
-    request.headers.get(PRERENDER_REVALIDATE_HEADER),
-  )
-    ? undefined
-    : options.runMiddleware;
+  // Next.js static generation renders the route in the export worker
+  // (packages/next/src/export/routes/app-page.ts, lazyPrerenderAppPage) and
+  // never calls NextNodeServer.runMiddleware. A proxy redirect — next-intl
+  // localePrefix "never" answers 307 for /en — must not fail the prerender.
+  // Runtime requests still run proxy. On-demand revalidation already skips it.
+  const runMiddleware =
+    isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER)) ||
+    (typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1")
+      ? undefined
+      : options.runMiddleware;
   // Branch the exact downstream body owner before creating URL aliases. URL
   // reconstruction shares a stream; cloning an alias would lock the body still
   // referenced by `request` and break the subsequent action/route-handler read.

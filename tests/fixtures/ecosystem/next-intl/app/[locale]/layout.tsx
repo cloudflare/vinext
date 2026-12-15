@@ -1,5 +1,5 @@
 import { hasLocale, NextIntlClientProvider } from "next-intl";
-import { getMessages } from "next-intl/server";
+import { getMessages, setRequestLocale } from "next-intl/server";
 import { notFound } from "next/navigation";
 
 const locales = ["en", "de"] as const;
@@ -16,6 +16,9 @@ export default async function LocaleLayout({
     notFound();
   }
 
+  // Static rendering reads the locale from the route param. Without this,
+  // getMessages() falls back to headers() and the page stays dynamic.
+  setRequestLocale(locale);
   const messages = await getMessages();
 
   return (

@@ -74,6 +74,43 @@ describe("next-intl static rendering (production)", () => {
     expect(outcomes.sort((a, b) => a.localeCompare(b))).toEqual(["/ssg/de/about", "/ssg/en/about"]);
   });
 
+  it("prerenders [locale] paths that proxy redirects when localePrefix is never", () => {
+    // next-intl localePrefix "never" answers 307 for /en/plain. Next.js still
+    // prerenders that path: the export worker renders the page and does not
+    // run proxy (packages/next/src/export/routes/app-page.ts).
+    // https://github.com/cloudflare/vinext/issues/5238
+    const outcomes = routes
+      .filter((result) => result.route === "/:locale/plain")
+      .map((result) => {
+        if (result.status === "rendered") return result.path ?? result.route;
+        if (result.status === "error") return `error: ${result.error}`;
+        return `${result.status}: ${result.reason}`;
+      });
+    expect(outcomes.sort((a, b) => a.localeCompare(b))).toEqual(["/de/plain", "/en/plain"]);
+
+    for (const locale of ["en", "de"]) {
+      const rendered = routes.find(
+        (result) => result.status === "rendered" && result.path === `/${locale}/plain`,
+      );
+      expect(rendered?.status).toBe("rendered");
+      if (rendered?.status !== "rendered") continue;
+      const htmlFile = rendered.outputFiles.find((file) => file.endsWith(".html"));
+      expect(htmlFile).toBeDefined();
+      const html = fs.readFileSync(path.join(prerenderDir, htmlFile!), "utf8");
+      expect(html).toContain(`data-testid="plain-locale">${locale}`);
+    }
+  });
+
+  it("still redirects a prefixed localePrefix never URL at runtime", async () => {
+    const redirected = await fetch(`${baseUrl}/en/plain`, { redirect: "manual" });
+    expect(redirected.status).toBe(307);
+    expect(new URL(redirected.headers.get("location") ?? "", baseUrl).pathname).toBe("/plain");
+
+    const page = await fetch(`${baseUrl}/plain`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('data-testid="plain-locale">en');
+  });
+
   it("serves the page from the ISR cache with the layout's locale", async () => {
     const first = await fetch(`${baseUrl}/ssg/de/about`);
     expect(first.status).toBe(200);
