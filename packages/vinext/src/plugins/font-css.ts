@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path, { toSlash } from "pathslash";
-import { isFileLoadingAllowed, type Plugin, type ResolvedConfig, type ViteDevServer } from "vite";
+import { isFileLoadingAllowed, type Plugin, type ViteDevServer } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 
 /**
@@ -166,6 +166,8 @@ function fsPathOfUrl(rest: string): string {
   return /^[A-Za-z]:\//.test(rest) ? rest : `/${rest}`;
 }
 
+type EnvironmentConfig = Parameters<typeof isFileLoadingAllowed>[0];
+
 function splitQuery(id: string): [string, string] {
   const index = id.search(/[?#]/);
   return index === -1 ? [id, ""] : [id.slice(0, index), id.slice(index)];
@@ -173,7 +175,6 @@ function splitQuery(id: string): [string, string] {
 
 export function createFontCssPlugin(store: FontCssStore): Plugin {
   let root = "";
-  let resolvedConfig: ResolvedConfig | undefined;
   let server: ViteDevServer | undefined;
 
   // The owner file of a font CSS module id, or null for another id.
@@ -185,23 +186,15 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
   // existing file Vite would load. Vite doesn't check `server.fs` for what a
   // plugin resolves and loads, so apply it here: a `/@fs/` URL must not make
   // the RSC environment transform, or reveal the existence of, a file outside
-  // the allowed directories.
-  const isOwner = (owner: string, config: ResolvedConfig | undefined) => {
-    if (store.has(owner)) return true;
-    const loadingConfig = config ?? resolvedConfig;
-    return (
-      loadingConfig !== undefined &&
-      isFileLoadingAllowed(loadingConfig, owner) &&
-      fs.existsSync(owner)
-    );
-  };
+  // the allowed directories, under the requesting environment's `server.fs`.
+  const isOwner = (owner: string, config: EnvironmentConfig) =>
+    store.has(owner) || (isFileLoadingAllowed(config, owner) && fs.existsSync(owner));
 
   return {
     name: "vinext:font-css",
     enforce: "pre",
     configResolved(config) {
       root = toSlash(config.root);
-      resolvedConfig = config;
     },
     configureServer(devServer) {
       server = devServer;
@@ -215,7 +208,7 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
     resolveId: {
       filter: { id: /\.__vinext_font\.(?:css|js)(?:[?#]|$)/ },
       handler(source) {
-        const config = this.environment?.config;
+        const config = this.environment.config;
         const [file, query] = splitQuery(toSlash(source));
         const suffix = file.endsWith(FONT_CSS_SUFFIX) ? FONT_CSS_SUFFIX : FONT_CSS_LINKS_SUFFIX;
         const unprefixed = file.startsWith("/@fs/")
@@ -234,7 +227,7 @@ export function createFontCssPlugin(store: FontCssStore): Plugin {
       filter: { id: /\.__vinext_font\.(?:css|js)(?:[?#]|$)/ },
       async handler(id) {
         const [file] = splitQuery(toSlash(id));
-        const config = this.environment?.config;
+        const config = this.environment.config;
         const linksOwner = ownerOf(file, FONT_CSS_LINKS_SUFFIX);
         if (linksOwner) {
           if (!isOwner(linksOwner, config)) return null;

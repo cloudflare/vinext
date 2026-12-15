@@ -112,7 +112,10 @@ describe("vinext:font-css load", () => {
       handler: (this: unknown, id: string) => Promise<string | null>;
     };
     const css = await handler.call(
-      { addWatchFile() {}, environment: { name: "rsc" } },
+      {
+        addWatchFile() {},
+        environment: { name: "rsc", config: strictFsConfig("/srv/app", "/srv/app") },
+      },
       `${owner}.__vinext_font.css`,
     );
     expect(css).toBe(".google-b{}\n.local{}");
