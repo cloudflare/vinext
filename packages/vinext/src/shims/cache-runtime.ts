@@ -981,7 +981,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             // first. Like Next.js, which starts that key's write (recording its
             // pending set) in the same turn, claim it before publishing them.
             const names = new Set([...(rootParamNames ?? []), ...ctx.readRootParamNames]);
-            claimPendingUseCacheGeneration(
+            // This call generates either way: another holder's write isn't awaited.
+            void claimPendingUseCacheGeneration(
               handler,
               coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, names),
               generation,
