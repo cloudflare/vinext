@@ -34,11 +34,19 @@ function createTransform(command: "build" | "serve", root: string): TransformHan
     root,
     command,
   });
-  const { handler } = plugin.transform as { handler: TransformHandler };
+  if (!plugin.transform || typeof plugin.transform === "function") {
+    throw new Error("Expected transform handler");
+  }
+  const { handler } = plugin.transform;
   const error = (message: string): never => {
     throw new Error(message);
   };
-  return (code, id, environment) => handler.call({ environment, error }, code, id);
+  return (code, id, environment) =>
+    handler.call({ environment, error } as never, code, id, {
+      moduleType: "js",
+      rawId: id,
+      attributes: {},
+    }) as ReturnType<TransformHandler>;
 }
 
 let copyCount = 0;

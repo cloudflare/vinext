@@ -3,11 +3,11 @@
  * manifest at `<serverDir>/.vite/manifest.json` to check that the Worker graph
  * statically imports the cacheability manifest. @cloudflare/vite-plugin 1.x
  * and the 2.0 betas enabled `build.manifest` for the entry Worker, but
- * 2.0.0-rc.9 (what `vinext init` and `create-vinext-app` install for the `cf`
- * toolchain) no longer does, so vinext has to enable it itself.
+ * 2.0 (since rc.9; what `vinext init` and `create-vinext-app` install for the
+ * `cf` toolchain) no longer does, so vinext has to enable it itself.
  *
  * The workspace pins @cloudflare/vite-plugin 1.x, so these builds model the
- * rc.9 Worker environment config by stripping the plugin's own
+ * 2.0 Worker environment config by stripping the plugin's own
  * `build.manifest`, then run the same artifact step the warm deploy runs.
  */
 import fs from "node:fs";
@@ -36,7 +36,7 @@ type ConfigResult = { environments?: Record<string, { build?: { manifest?: unkno
 
 /**
  * Drop only the `build.manifest` the Cloudflare plugin sets on its Worker
- * environments, as @cloudflare/vite-plugin 2.0.0-rc.9 does, so whatever vinext
+ * environments, as @cloudflare/vite-plugin 2.0 does, so whatever vinext
  * configures still applies.
  */
 function withoutPluginWorkerManifest(plugins: Plugin | Plugin[]): Plugin[] {

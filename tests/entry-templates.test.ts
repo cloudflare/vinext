@@ -3508,7 +3508,9 @@ describe("Pages Router entry template", () => {
         ["/public.txt"],
       );
 
-      expect(code).toContain('export const buildId = "split-build"');
+      // The build ID comes from the server define, never a literal (#5140).
+      expect(code).toContain("export const buildId = process.env.__VINEXT_BUILD_ID ?? null");
+      expect(code).not.toContain('"split-build"');
       // Middleware and instrumentation can run plain "use cache" in this stage.
       expect(code).toContain(
         "__configureUseCacheMemorySize({ cacheMaxMemorySize: vinextConfig.cacheMaxMemorySize });",
