@@ -47,6 +47,7 @@ import {
 import { registerCdnPurgeRoutes } from "../packages/vinext/src/shims/cdn-purge-routes.js";
 import { setHeadersAccessPhase } from "../packages/vinext/src/shims/headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { readPrerenderedPagesValue } from "../packages/vinext/src/server/prerendered-pages.js";
 import {
   NoOpCacheHandler,
   setPrerenderedPagesReader,
@@ -158,6 +159,29 @@ describe("DefaultCdnCacheAdapter prerendered Pages output with a custom data cac
     setDataCacheHandler(new NoOpCacheHandler());
     installReader(false);
     expect(await new DefaultCdnCacheAdapter().get("pages:/page")).toBeNull();
+  });
+});
+
+describe("readPrerenderedPagesValue", () => {
+  const route = { route: "/page", status: "rendered", router: "pages" };
+  const nextData = '{"props":{"pageProps":{}},"page":"/page","autoExport":true}';
+
+  it("reads the data script vinext writes, with or without a nonce", () => {
+    for (const attrs of ["", ' nonce="n"']) {
+      const html = `<script src="/a.js"></script><script id="__NEXT_DATA__" type="application/json"${attrs}>${nextData}</script>`;
+      expect(readPrerenderedPagesValue(route, html)).toMatchObject({
+        value: { kind: "PAGES", pageData: { pageProps: {} } },
+        autoExport: true,
+      });
+    }
+  });
+
+  it("stays linear on many unterminated script tags", () => {
+    const started = performance.now();
+    const html = '<script id="__NEXT_DATA__" type="application/json" '.repeat(20_000);
+    expect(readPrerenderedPagesValue(route, html)).toBeUndefined();
+    expect(readPrerenderedPagesValue(route, "<script ".repeat(20_000))).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 });
 

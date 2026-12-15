@@ -11,7 +11,6 @@
 
 import fs from "node:fs";
 import path from "pathslash";
-import { extractVinextNextDataJson } from "../client/vinext-next-data.js";
 import {
   setPrerenderedPagesReader,
   type CacheControlMetadata,
@@ -46,6 +45,23 @@ export function prerenderedPagesCacheKey(
     buildId,
     locale ? pagesI18nCacheVariant(locale, domain) : undefined,
   );
+}
+
+// How the Pages renderer writes the data script (pages-page-response.ts), with
+// a nonce attribute after it when the render had one.
+const NEXT_DATA_SCRIPT_OPEN = '<script id="__NEXT_DATA__" type="application/json"';
+
+/**
+ * The `__NEXT_DATA__` JSON of a page vinext prerendered. Only the form vinext
+ * writes is read, with `indexOf`, so the scan stays linear on any input.
+ */
+function readPrerenderedNextDataJson(html: string): string | null {
+  const open = html.indexOf(NEXT_DATA_SCRIPT_OPEN);
+  if (open === -1) return null;
+  const tagEnd = html.indexOf(">", open + NEXT_DATA_SCRIPT_OPEN.length);
+  if (tagEnd === -1) return null;
+  const close = html.indexOf("</script>", tagEnd);
+  return close === -1 ? null : html.slice(tagEnd + 1, close);
 }
 
 /** The cache policy a prerendered route was rendered with, when it reported one. */
@@ -86,7 +102,7 @@ export function readPrerenderedPagesValue(
       autoExport: false,
     };
   }
-  const json = extractVinextNextDataJson(html);
+  const json = readPrerenderedNextDataJson(html);
   // Only GSP terminal results receive manifest metadata above. Redirects
   // produced before page rendering must keep running at request time.
   if (json === null) return undefined;
