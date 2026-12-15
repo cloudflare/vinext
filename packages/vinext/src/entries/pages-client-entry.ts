@@ -115,6 +115,7 @@ export async function generateClientEntry(
   const clientRewrites = toClientRewrites(nextConfig.rewrites);
   const clientMiddlewareMatchers = compileClientMiddlewareMatchers(options.middlewareMatcher);
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
+  const canonicalLocationPath = resolveClientRuntimeModule("canonical-location");
 
   // Build a map of route pattern -> dynamic import.
   // Keys must use Next.js bracket format (e.g. "/user/[id]") to match
@@ -167,6 +168,7 @@ export async function generateClientEntry(
   const reactStrictModeEnabled = nextConfig.reactStrictMode === true;
 
   return `import ${JSON.stringify(reactInstanceBootstrapPath)};
+import ${JSON.stringify(canonicalLocationPath)};
 ${userInstrumentationImport}${reactPreambleImport}
 import "vinext/instrumentation-client";
 import React from "react";

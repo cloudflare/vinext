@@ -177,7 +177,7 @@ import {
   normalizeTrailingSlash,
   normalizeTrailingSlashPathname,
   resolvePublicFileRoute,
-  stripRequestUrlFragment,
+  canonicalizeRequestUrl,
 } from "./request-pipeline.js";
 import {
   matchPrerenderRouteParamsPayload,
@@ -3732,8 +3732,9 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     // connection signal only until a clone materializes its native Request,
     // whose signal merely follows it.
     const rawRequestSignal = hostRequest.signal;
-    // srvx (Nitro, `vite preview`) keeps a `#fragment` sent on the request line.
-    const rawRequest = stripRequestUrlFragment(hostRequest);
+    // srvx (Nitro, `vite preview`) keeps a `#fragment` sent on the request line,
+    // and `/%61dmin` must reach middleware and config rules as `/admin`.
+    const rawRequest = canonicalizeRequestUrl(hostRequest);
     // Strip forged internal headers at the App Router request boundary.
     // Must happen BEFORE headersContextFromRequest() and
     // requestContextFromRequest() so the captured context never contains

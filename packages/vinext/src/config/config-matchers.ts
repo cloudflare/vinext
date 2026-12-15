@@ -32,6 +32,7 @@ import { isFetchForbiddenStandIn } from "../server/fetch-forbidden-method.js";
 import { compileConfigSource, execConfigSource, matchConfigPattern } from "./config-source.js";
 import { requestContextFromRequest, type RequestContext } from "./request-context.js";
 import { isExternalUrl } from "../utils/external-url.js";
+import { canonicalizeLocalDestination } from "../routing/utils.js";
 import { attachRequestCfMetadata } from "../server/request-pipeline.js";
 import {
   substituteDestinationParams,
@@ -735,10 +736,14 @@ export function matchRewrite(
         ...conditionParams,
       };
       // Collapse protocol-relative URLs (e.g. //evil.com from decoded %2F in catch-all params).
-      return substituteAndSanitizeRewriteDestination(
-        serializeRewriteDestinationTemplate(rewrite.destination),
-        rewriteParams,
-        unmatched.filter((key) => !(key in conditionParams)),
+      // A local destination is routed like a request to it, whose unreserved
+      // escapes are decoded at the request boundary.
+      return canonicalizeLocalDestination(
+        substituteAndSanitizeRewriteDestination(
+          serializeRewriteDestinationTemplate(rewrite.destination),
+          rewriteParams,
+          unmatched.filter((key) => !(key in conditionParams)),
+        ),
       );
     }
   }

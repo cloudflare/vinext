@@ -3100,7 +3100,7 @@ describe("App Router public files whose route starts with basePath in dev", () =
   });
 
   // Next.js routes `_next/data` by the raw page path, like the page request:
-  // an encoded locale names no locale and dynamic params decode once.
+  // a reserved-escaped spelling stays raw and dynamic params decode once.
   it("routes Pages data requests by the raw page path behind basePath and i18n", async () => {
     const html = await (await fetch(`${baseUrl}/docs/pages-to-app/x`)).text();
     const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
@@ -3113,18 +3113,20 @@ describe("App Router public files whose route starts with basePath in dev", () =
       expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a%61" } });
     }
 
+    // Unreserved escapes are canonicalized at the request boundary, so
+    // `%66r` is the `fr` locale, `%70ages` the `pages` segment, and
+    // `_next/%64ata` the `_next/data` prefix, for middleware and routing alike.
     for (const page of ["%66r/pages-to-app/a", "%70ages-to-app/a"]) {
       const res = await fetch(dataUrl(page));
-      expect(res.status, page).toBeLessThan(500);
-      expect(await res.text(), page).not.toContain("pageProps");
+      expect(res.status, page).toBe(200);
+      expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a" } });
     }
 
-    // An encoded `_next/data` prefix is an ordinary page path, as in production.
     const encodedPrefix = await fetch(
       `${baseUrl}/docs/_next/%64ata/${buildId}/pages-to-app/a.json`,
     );
-    expect(encodedPrefix.status).toBe(404);
-    expect(await encodedPrefix.text()).not.toContain("pageProps");
+    expect(encodedPrefix.status).toBe(200);
+    expect((await encodedPrefix.json()).pageProps).toEqual({ params: { slug: "a" } });
   });
 
   // Next.js parses every rewrite destination as a URL, so the static

@@ -102,7 +102,7 @@ describe("default cf init build", () => {
     expect(fs.existsSync(path.join(root, "wrangler.jsonc"))).toBe(false);
     const outputDir = resolveBuildOutputDir(root);
     expect(JSON.parse(fs.readFileSync(path.join(outputDir, "config.json"), "utf8"))).toMatchObject({
-      accountId,
+      settings: { accountId },
     });
     const responseStoreConfig = JSON.parse(
       fs.readFileSync(
