@@ -2324,6 +2324,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let hasNitroPlugin = false;
   let nitroHostRuntime: "node" | "worker" = "node";
   let finishNitroOutputFileTracing: (() => void) | undefined;
+  let nitroOutputFileTracingRegistered = false;
   // Whether vinext's Nitro runtime plugin runs requests for public files
   // through vinext and serves the files through Nitro's static handler.
   let nitroPublicFiles = false;
@@ -9788,11 +9789,14 @@ export const loadServerActionClient = ${
           }
 
           // Nitro's file trace misses files a package only reads at runtime;
-          // outputFileTracingIncludes/Excludes name them, as in Next.js. Nitro
-          // sets up its nitro-prerender instance with this module too, before
-          // the production build writes its output; that one must not replace
-          // the production build's step.
-          if (nitro.options.preset !== "nitro-prerender") {
+          // outputFileTracingIncludes/Excludes name them, as in Next.js. The
+          // first Nitro instance set up is the production one. Nitro sets up
+          // its prerender instance with this module too, later but before
+          // the production build writes its output, and that one must not
+          // replace the production build's step. Its preset doesn't tell it
+          // apart: the prerender:config hook can change it.
+          if (!nitroOutputFileTracingRegistered) {
+            nitroOutputFileTracingRegistered = true;
             finishNitroOutputFileTracing = registerNitroOutputFileTracing(nitro, root, nextConfig);
           }
         },

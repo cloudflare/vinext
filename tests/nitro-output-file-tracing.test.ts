@@ -52,10 +52,15 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
           preset: "node-server",
           serveStatic: false,
           buildDir: path.join(root, ".nitro"),
-          // Nitro sets up its nitro-prerender instance with vinext's module
-          // too, before the production build writes its output.
+          // Nitro sets up its prerender instance with vinext's module too,
+          // before the production build writes its output.
           prerender: { routes: ["/"] },
           hooks: {
+            // The public prerender:config hook can change the renderer's
+            // preset, so vinext can't tell that instance by its preset.
+            "prerender:config"(config: { preset?: string }) {
+              config.preset = path.join(root, "prerender-preset.mjs");
+            },
             // Presets package the server directory from their compiled hooks
             // (Vercel copies it into each function), which Nitro adds before
             // vinext's setup runs, as it adds these.
@@ -292,6 +297,21 @@ describe("outputFileTracingIncludes through links", () => {
       { target: "assets/z/file.txt", symlink: undefined },
       { target: "assets/z/loop", symlink: "." },
       { target: "chains/dangling", symlink: "missing" },
+    ]);
+  });
+
+  it("keeps a link's target as written when the target goes through another link", () => {
+    // chains/through -> alias/file.txt, chains/alias -> ../assets/z. Turbopack
+    // records a link's target as read_link resolves it against the link's
+    // directory, without resolving the links in it.
+    const { includes } = resolveOutputFileTracing(LINKED_ASSETS, {
+      outputFileTracingIncludes: { "/": ["./chains/through"] },
+      outputFileTracingExcludes: {},
+    });
+    expect(includes.map(({ target, symlink }) => ({ target, symlink }))).toEqual([
+      { target: "chains/alias", symlink: "../assets/z" },
+      { target: "chains/through", symlink: "alias/file.txt" },
+      { target: "assets/z/file.txt", symlink: undefined },
     ]);
   });
 

@@ -179,12 +179,18 @@ function keepLink(
   const target = projectPath(walk, linkPath);
   if (target === null) return undefined;
   if (chain.has(linkPath)) return null;
-  const next = resolveLinksAbove(
+  // The link points at its own target, joined to its directory as written,
+  // as Turbopack records it (`read_link`'s resolved target, which
+  // `FileSource` turns into the link's redirect in
+  // turbopack/crates/turbopack-core/src/file_source.rs). The links in that
+  // target are resolved only to walk on.
+  const linked = belowGivenRoot(
     walk,
-    belowGivenRoot(walk, path.resolve(path.dirname(linkPath), toSlash(linkContent))),
+    path.resolve(path.dirname(linkPath), toSlash(linkContent)),
   );
-  const nextPlace = projectPath(walk, next, { root: true });
-  if (nextPlace === null) return undefined;
+  const linkedPlace = projectPath(walk, linked, { root: true });
+  if (linkedPlace === null) return undefined;
+  const next = resolveLinksAbove(walk, linked);
   let real: string | undefined;
   try {
     real = fs.realpathSync(next);
@@ -197,7 +203,7 @@ function keepLink(
     walk.link({
       source: linkPath,
       target,
-      symlink: path.relative(path.dirname(target), nextPlace) || ".",
+      symlink: path.relative(path.dirname(target), linkedPlace) || ".",
     });
   }
   chain.add(linkPath);
@@ -300,7 +306,8 @@ export function resolveOutputFileTracing(
    */
   outputDirs: readonly string[] = [],
 ): OutputFileTracing {
-  const realRoot = fs.realpathSync(root);
+  // On Windows, realpathSync returns backslashes and pathslash forward slashes.
+  const realRoot = toSlash(fs.realpathSync(root));
   const skippedDirs = outputDirs.flatMap((dir) => {
     const resolved = path.resolve(dir);
     return fs.existsSync(resolved) ? [resolved, toSlash(fs.realpathSync(resolved))] : [resolved];
@@ -410,7 +417,7 @@ export function registerNitroOutputFileTracing(
       // Excludes run last, as in Next.js, so files an app hook adds still go.
       await appHook?.(packages);
       const { isExcluded } = resolveTracing();
-      const realRoot = fs.realpathSync(root);
+      const realRoot = toSlash(fs.realpathSync(root));
       for (const [name, pkg] of Object.entries(packages)) {
         tracedVersions.set(name, Object.keys(pkg.versions));
         for (const version of Object.values(pkg.versions)) {
