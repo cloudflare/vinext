@@ -1912,6 +1912,71 @@ describe("file images in generateMetadata's parent outside the route branch", ()
     expect(imageUrls(seen[0])).toEqual(["https://site.example/feed/opengraph-image.png"]);
   });
 
+  it("does not count a not-found's own folder as merging the folders above it", async () => {
+    const sourcePageSegments = ["feed", "(.)photo", "[id]"];
+    const params = { id: "1" };
+    const seen: Record<string, any>[] = [];
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: {},
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site],
+      layoutTreePositions: [0],
+      // app/feed/(.)photo/ holds an image, shared by the intercept's two slots.
+      metadataRoutes: [socialFile("opengraph-image", ["feed", "(.)photo"])],
+      // app/feed/(.)photo/@modal/layout.js reads its parent; the deeper
+      // app/feed/(.)photo/[id]/@team slot is unmatched.
+      parallelBranches: [
+        {
+          head: {
+            layoutDirectories: [["feed", "(.)photo", "@modal"]],
+            layoutModules: [readParent(seen)],
+            layoutTreePositions: [0],
+            pageDirectory: ["feed", "(.)photo", "@modal"],
+            pageModule: {},
+            params,
+            routeSegments: [],
+            slotSegments: ["feed", "(.)photo", "@modal"],
+            slotTreePositions: [0],
+          },
+          ownerTreePosition: 2,
+        },
+        {
+          head: {
+            layoutModules: [],
+            params,
+            routeSegments: [],
+            slotSegments: ["feed", "(.)photo", "[id]", "@team"],
+          },
+          ownerTreePosition: 3,
+        },
+      ],
+      params,
+      pathname: "/photo/1",
+      // A sibling intercept whose directories couldn't be named, with
+      // app/feed/(.)photo/[id]/not-found.js.
+      primaryParallelBranch: {
+        head: {
+          layoutModules: [],
+          pageModule: {},
+          params,
+          routeSegments: sourcePageSegments,
+          slotSegments: resolveSiblingInterceptSlotSegments(sourcePageSegments),
+        },
+        notFoundModule: {},
+        notFoundSegments: sourcePageSegments,
+        ownerTreePosition: 1,
+      },
+      routePath: "/photo/[id]",
+      routeSegments: ["feed"],
+    });
+
+    expect(imageUrls(seen[0])).toEqual(["https://site.example/feed/(.)photo/opengraph-image.png"]);
+  });
+
   it("gives a slot's root page in a route group the group folder's files", async () => {
     const routeSegments = ["dashboard"];
     const layoutTreePositions = [0, 1];

@@ -1141,11 +1141,17 @@ export function placeAppPageSegmentFiles(
   steps: readonly AppPageSegmentFileStep[],
   startDepth: number,
 ): {
-  /** The deepest directory merged by the end of the steps, or `startDepth`. */
+  /**
+   * How deep the steps merged every directory below `startDepth`, or
+   * `startDepth`. A directory merged only after its item, with the ones above
+   * it left out (`beforeDirectory: null`), doesn't count.
+   */
   depth: number;
   files: (AppPageSegmentFiles | undefined)[];
 } {
+  // The deepest directory merged so far, so none merges twice.
   let previousDepth = startDepth;
+  let depth = startDepth;
   const files = steps.map(({ beforeDirectory, directory }) => {
     if (!directory) return undefined;
     // A layout's own directory merges after it; a page's merges before it too
@@ -1161,10 +1167,12 @@ export function placeAppPageSegmentFiles(
         ? { afterDepth: previousDepth, routeSegments: beforeSegments }
         : undefined;
     const after = { afterDepth: directory.length - 1, routeSegments: directory };
+    if (before && before.afterDepth <= depth) depth = before.routeSegments.length;
+    if (after.afterDepth <= depth) depth = Math.max(depth, directory.length);
     previousDepth = Math.max(previousDepth, directory.length, beforeSegments?.length ?? -1);
     return { after, before };
   });
-  return { depth: previousDepth, files };
+  return { depth, files };
 }
 
 /**
