@@ -117,3 +117,68 @@ export function createPopstateRestoreHandler(
     });
   };
 }
+
+export type AppRouterPopstateListenerRegistration = {
+  // Moves the listener behind every popstate listener added since it was
+  // registered.
+  moveLast(): void;
+};
+
+// Adds the App Router's popstate listener as hydration starts, so a Back/Forward
+// press during hydration is still handled. Listeners on window run in the order
+// they were added, so moveLast() is how the listener is put behind the ones the
+// app adds while hydrating, the order Next.js gets from adding its listener in
+// the root AppRouter's passive effect (client/components/app-router.tsx).
+//
+// A listener removed while an event is dispatched is skipped for that event, and
+// one added during the dispatch is not invoked either. moveLast() runs from a
+// passive effect, which an earlier popstate listener can flush mid-dispatch (with
+// flushSync, say), so moving then would drop the traversal. While a popstate the
+// router has not handled yet is being dispatched, the move waits: the listener
+// moves itself when it runs, or after the dispatch if it never runs.
+type PopstateListenerTarget = {
+  addEventListener(type: "popstate", listener: (event: Event) => void): void;
+  removeEventListener(type: "popstate", listener: (event: Event) => void): void;
+};
+
+export function registerAppRouterPopstateListener(
+  target: PopstateListenerTarget,
+  listener: (event: PopStateEvent) => void,
+  getDispatchingEvent: () => Event | undefined,
+): AppRouterPopstateListenerRegistration {
+  let lastHandledEvent: Event | null = null;
+  let movePending = false;
+
+  const move = () => {
+    movePending = false;
+    target.removeEventListener("popstate", registeredListener);
+    target.addEventListener("popstate", registeredListener);
+  };
+
+  function registeredListener(event: Event): void {
+    lastHandledEvent = event;
+    // This listener is already being invoked for this event, so moving it now
+    // cannot skip it.
+    if (movePending) move();
+    listener(event as PopStateEvent);
+  }
+
+  target.addEventListener("popstate", registeredListener);
+
+  return {
+    moveLast() {
+      const dispatchingEvent = getDispatchingEvent();
+      if (dispatchingEvent?.type === "popstate" && dispatchingEvent !== lastHandledEvent) {
+        if (movePending) return;
+        movePending = true;
+        // Covers an earlier listener that stops immediate propagation, so this
+        // listener never runs for the event being dispatched.
+        setTimeout(() => {
+          if (movePending) move();
+        }, 0);
+        return;
+      }
+      move();
+    },
+  };
+}

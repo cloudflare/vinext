@@ -46,6 +46,7 @@ import {
 } from "../packages/vinext/src/server/app-visited-response-cache.js";
 import {
   createPopstateRestoreHandler,
+  registerAppRouterPopstateListener,
   restoreSynchronousPopstateScrollPosition,
   shouldCommitPopstateUrlWithoutNavigation,
 } from "../packages/vinext/src/server/app-browser-popstate.js";
@@ -9282,6 +9283,163 @@ describe("app browser entry bfcacheId helpers", () => {
 
     const freshIdNumber = Number(/^_b_(\d+)_$/.exec(next[pageX2Id] ?? "")?.[1]);
     expect(freshIdNumber).toBeGreaterThan(900000);
+  });
+});
+
+describe("registerAppRouterPopstateListener", () => {
+  // Dispatches as the DOM spec says (and Chromium does): the listener list is
+  // cloned when the dispatch starts, so a listener added during it is not
+  // invoked, and one removed during it is skipped. Node's EventTarget invokes
+  // listeners added during a dispatch, so it cannot show the race.
+  function createWindowLike() {
+    type Entry = { listener: (event: Event) => void; removed: boolean };
+    let entries: Entry[] = [];
+    let dispatchingEvent: Event | undefined;
+    let stopped = false;
+    const target = {
+      addEventListener(_type: "popstate", listener: (event: Event) => void) {
+        if (entries.some((entry) => entry.listener === listener)) return;
+        entries = [...entries, { listener, removed: false }];
+      },
+      removeEventListener(_type: "popstate", listener: (event: Event) => void) {
+        const entry = entries.find((candidate) => candidate.listener === listener);
+        if (!entry) return;
+        entry.removed = true;
+        entries = entries.filter((candidate) => candidate !== entry);
+      },
+    };
+    return {
+      target,
+      getDispatchingEvent: () => dispatchingEvent,
+      stopImmediatePropagation() {
+        stopped = true;
+      },
+      dispatchPopstate() {
+        const event = new Event("popstate");
+        dispatchingEvent = event;
+        stopped = false;
+        try {
+          // Adds and removes replace the array, so this is the dispatch's clone.
+          const listeners = entries;
+          for (const entry of listeners) {
+            if (entry.removed) continue;
+            entry.listener(event);
+            if (stopped) break;
+          }
+        } finally {
+          dispatchingEvent = undefined;
+        }
+        return event;
+      },
+    };
+  }
+
+  it("moves the router listener behind listeners added after it", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    const registration = registerAppRouterPopstateListener(
+      win.target,
+      () => calls.push("router"),
+      win.getDispatchingEvent,
+    );
+    win.target.addEventListener("popstate", () => calls.push("guard"));
+
+    registration.moveLast();
+    win.dispatchPopstate();
+
+    expect(calls).toEqual(["guard", "router"]);
+  });
+
+  it("still handles a popstate whose dispatch flushes the move before the router runs", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let registration: ReturnType<typeof registerAppRouterPopstateListener> | null = null;
+    let flushedHydrationEffects = false;
+    // An earlier listener (added before hydration) that flushes React's pending
+    // passive effects, which add the app's guard and move the router listener.
+    win.target.addEventListener("popstate", () => {
+      calls.push("earlier");
+      if (flushedHydrationEffects) return;
+      flushedHydrationEffects = true;
+      win.target.addEventListener("popstate", () => calls.push("guard"));
+      registration?.moveLast();
+    });
+    const handled: Event[] = [];
+    registration = registerAppRouterPopstateListener(
+      win.target,
+      (event) => {
+        calls.push("router");
+        handled.push(event);
+      },
+      win.getDispatchingEvent,
+    );
+
+    const first = win.dispatchPopstate();
+    expect(calls).toEqual(["earlier", "router"]);
+    expect(handled).toEqual([first]);
+
+    calls.length = 0;
+    const second = win.dispatchPopstate();
+    expect(calls).toEqual(["earlier", "guard", "router"]);
+    expect(handled).toEqual([first, second]);
+  });
+
+  it("moves the router listener after a dispatch that stopped before it", () => {
+    vi.useFakeTimers();
+    try {
+      const win = createWindowLike();
+      const calls: string[] = [];
+      let registration: ReturnType<typeof registerAppRouterPopstateListener> | null = null;
+      let stop = true;
+      win.target.addEventListener("popstate", () => {
+        calls.push("earlier");
+        if (!stop) return;
+        stop = false;
+        win.target.addEventListener("popstate", () => calls.push("guard"));
+        registration?.moveLast();
+        win.stopImmediatePropagation();
+      });
+      registration = registerAppRouterPopstateListener(
+        win.target,
+        () => calls.push("router"),
+        win.getDispatchingEvent,
+      );
+
+      win.dispatchPopstate();
+      expect(calls).toEqual(["earlier"]);
+      vi.runAllTimers();
+
+      calls.length = 0;
+      win.dispatchPopstate();
+      expect(calls).toEqual(["earlier", "guard", "router"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("moves the router listener at once when its own handling flushed the move", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let registration: ReturnType<typeof registerAppRouterPopstateListener> | null = null;
+    let flushed = false;
+    registration = registerAppRouterPopstateListener(
+      win.target,
+      () => {
+        calls.push("router");
+        if (flushed) return;
+        flushed = true;
+        win.target.addEventListener("popstate", () => calls.push("guard"));
+        registration?.moveLast();
+      },
+      win.getDispatchingEvent,
+    );
+
+    win.dispatchPopstate();
+    expect(calls).toEqual(["router"]);
+
+    calls.length = 0;
+    win.dispatchPopstate();
+    expect(calls).toEqual(["guard", "router"]);
   });
 });
 

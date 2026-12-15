@@ -180,7 +180,9 @@ import {
 } from "./app-visited-response-cache.js";
 import {
   createPopstateRestoreHandler,
+  registerAppRouterPopstateListener,
   restoreSynchronousPopstateScrollPosition,
+  type AppRouterPopstateListenerRegistration,
   shouldCommitPopstateUrlWithoutNavigation,
 } from "./app-browser-popstate.js";
 import {
@@ -498,18 +500,7 @@ let mpaNavigationRestore: { promise: Promise<void>; resolve: () => void } | null
 // The App Router's popstate listener. It is added as hydration starts, so a
 // Back/Forward press during hydration is still handled, then moved behind the
 // listeners the app adds while hydrating (see BrowserRoot).
-let appRouterPopstateListener: ((event: PopStateEvent) => void) | null = null;
-
-// Listeners on window run in the order they were added, capturing or not. Next.js
-// adds its popstate listener from the root AppRouter's passive effect
-// (client/components/app-router.tsx), which runs after the effects of every layout
-// and page in the same commit, so an app's guard sees Back while the page being
-// left is still mounted. Removing and re-adding the listener moves it to the end.
-function moveAppRouterPopstateListenerLast(): void {
-  if (!appRouterPopstateListener) return;
-  window.removeEventListener("popstate", appRouterPopstateListener);
-  window.addEventListener("popstate", appRouterPopstateListener);
-}
+let appRouterPopstateListener: AppRouterPopstateListenerRegistration | null = null;
 
 // A navigation the document load replaces stays pending until unload, or until
 // bfcache restores this document and the navigation's transition can finish.
@@ -1639,7 +1630,7 @@ function BrowserRoot({
   // A passive effect of the root, like Next.js's AppRouter popstate effect: it
   // runs after the passive effects of every layout and page in this commit.
   useEffect(() => {
-    moveAppRouterPopstateListenerLast();
+    appRouterPopstateListener?.moveLast();
   }, []);
 
   // This effect snapshots treeState against the controller's current traversal
@@ -3478,7 +3469,7 @@ function bootstrapHydration(
     shouldSkipScrollRestore: (navId) => synchronousPopstateScrollRestoreNavigationId === navId,
   });
 
-  appRouterPopstateListener = (event) => {
+  const onPopstate = (event: PopStateEvent): void => {
     // The browser has already applied the history entry by the time popstate
     // fires. App Router state does not include hashes, so matching the
     // committed pathname/search proves this traversal does not need a new RSC
@@ -3530,7 +3521,13 @@ function bootstrapHydration(
     browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
     handlePopstate(event);
   };
-  window.addEventListener("popstate", appRouterPopstateListener);
+  // window.event is the event being dispatched, if any: moveLast() uses it to
+  // avoid moving the listener while a popstate is dispatched.
+  appRouterPopstateListener = registerAppRouterPopstateListener(
+    window,
+    onPopstate,
+    () => window.event,
+  );
 
   if (import.meta.env.DEV && import.meta.hot) {
     const applyRscHmrUpdate = async (updateId: number): Promise<void> => {
