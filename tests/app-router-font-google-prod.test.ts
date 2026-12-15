@@ -372,7 +372,10 @@ describe("App Router Production server self-hosted next/font/google headers", ()
     const res = await fetch(`${fontBaseUrl}/`);
     const html = await res.text();
     expect(html).not.toContain("@font-face");
-    expect(html).not.toContain("<style data-vinext-fonts");
+    // The only rules left inline are local fonts' `:root` variable rules, a
+    // vinext-only extra emitted once per render (the first claimant wins).
+    const inline = html.match(/<style data-vinext-fonts[^>]*>([\s\S]*?)<\/style>/)?.[1] ?? "";
+    expect(inline.replace(/:root \{ --[\w-]+: [^}]*\}/g, "").trim()).toBe("");
     const hrefs = linkedStylesheets(html);
     expect(hrefs.length).toBeGreaterThan(0);
     for (const href of hrefs) {
