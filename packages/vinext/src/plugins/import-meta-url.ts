@@ -547,12 +547,9 @@ function rewriteModuleIdentity(
   let changed = false;
 
   if (options.importMetaUrlReplacement !== undefined) {
-    const importMetaRanges = collectImportMetaUrlRanges(ast);
-    if (importMetaRanges.length > 0) {
-      for (const range of importMetaRanges) {
-        output.overwrite(range.start, range.end, options.importMetaUrlReplacement);
-        changed = true;
-      }
+    for (const range of collectImportMetaUrlRanges(ast)) {
+      output.overwrite(range.start, range.end, options.importMetaUrlReplacement);
+      changed = true;
     }
   }
 

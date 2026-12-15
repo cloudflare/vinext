@@ -1,5 +1,18 @@
 # vinext
 
+## 1.4.9
+
+### Bug Fixes
+
+- **Build:** keep per-build server values in one fixed-name module (#5141)
+- **Cloudflare:** emit the Worker Vite manifest needed by warm-cache deploys (#5148)
+- **Dev:** don't serve the build output directories from the dev server (#5098)
+- **Routing:** canonicalize percent-encoded unreserved pathname characters at the request boundary (#5096)
+
+### Contributors
+
+- @james-elicx
+
 ## 1.4.8
 
 ### Bug Fixes
@@ -61,7 +74,7 @@
 
 #### Pages
 
-- keep the request query out of **NEXT_DATA**.__vinext.routeUrl (#4969)
+- keep the request query out of **NEXT_DATA**.\_\_vinext.routeUrl (#4969)
 - resume routing past a fallback: false page in hybrid apps (#4980)
 - resume routing past a fallback: false page that rejects the path (#4945)
 
@@ -75,14 +88,14 @@
 - **Server:** serve public files whose names hold a literal percent escape (#5045)
 - **Optimize Imports:** pick the barrel entry in the package's exports key order (#4851)
 - **Prerender:** fail the build for function, symbol and bigint generateStaticParams values (#5020)
-- **AssetPrefix:** keep public/ file URLs in CSS out of _next/static (#4966)
+- **AssetPrefix:** keep public/ file URLs in CSS out of \_next/static (#4966)
 - **Cache:** keep responses private when a final-response veto is recorded while the body streams (#4960)
 - **Fonts:** ignore comments when scanning next/font options objects (#4958)
 - keep a route's redirect status over middleware's status (#4963)
 - **Config:** retry a CommonJS config whose require() is inside an expression (#4959)
 - **Root Params:** fail generateStaticParams that reads a root param no parent provided (#4965)
 - **Tracing:** emit instrumentation lifecycle spans like Next.js 16.4 (#4913)
-- **Shims:** give next/* shims the default export of Next's CommonJS entries (#4902)
+- **Shims:** give next/\* shims the default export of Next's CommonJS entries (#4902)
 - **Resolve:** try every tsconfig paths target in order and skip .d.ts targets (#4899)
 - **Routing:** skip TypeScript declaration files during page discovery (#4898)
 - **Prerender:** accept undefined optional catch-all params in static path discovery (#4891)
