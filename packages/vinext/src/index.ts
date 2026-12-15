@@ -9788,8 +9788,13 @@ export const loadServerActionClient = ${
           }
 
           // Nitro's file trace misses files a package only reads at runtime;
-          // outputFileTracingIncludes/Excludes name them, as in Next.js.
-          finishNitroOutputFileTracing = registerNitroOutputFileTracing(nitro, root, nextConfig);
+          // outputFileTracingIncludes/Excludes name them, as in Next.js. Nitro
+          // sets up its nitro-prerender instance with this module too, before
+          // the production build writes its output; that one must not replace
+          // the production build's step.
+          if (nitro.options.preset !== "nitro-prerender") {
+            finishNitroOutputFileTracing = registerNitroOutputFileTracing(nitro, root, nextConfig);
+          }
         },
       },
     } as Plugin & {

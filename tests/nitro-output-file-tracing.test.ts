@@ -52,6 +52,9 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
           preset: "node-server",
           serveStatic: false,
           buildDir: path.join(root, ".nitro"),
+          // Nitro sets up its nitro-prerender instance with vinext's module
+          // too, before the production build writes its output.
+          prerender: { routes: ["/"] },
           hooks: {
             // Presets package the server directory from their compiled hooks
             // (Vercel copies it into each function), which Nitro adds before
@@ -274,6 +277,40 @@ describe("outputFileTracingIncludes through links", () => {
     ]);
   });
 
+  it("keeps every link of a chain, and a dangling link", () => {
+    // chains/alias-chain -> alias -> ../assets/z, chains/dangling -> missing.
+    // Turbopack keeps each link realpath_with_links meets, even when the path
+    // doesn't resolve (glob_includes_resolve_files_and_retain_symlinks in
+    // crates/next-api/src/nft.rs).
+    const { includes } = resolveOutputFileTracing(LINKED_ASSETS, {
+      outputFileTracingIncludes: { "/": ["./chains/alias-chain", "./chains/dangling"] },
+      outputFileTracingExcludes: {},
+    });
+    expect(includes.map(({ target, symlink }) => ({ target, symlink }))).toEqual([
+      { target: "chains/alias-chain", symlink: "alias" },
+      { target: "chains/alias", symlink: "../assets/z" },
+      { target: "assets/z/file.txt", symlink: undefined },
+      { target: "assets/z/loop", symlink: "." },
+      { target: "chains/dangling", symlink: "missing" },
+    ]);
+  });
+
+  it("keeps a link to the project root as a link", () => {
+    // root-link -> . ships as the link, not the project again below it.
+    const { includes } = resolveOutputFileTracing(LINKED_ASSETS, {
+      outputFileTracingIncludes: { "/": ["./root-link"] },
+      outputFileTracingExcludes: {},
+    });
+    const targets = includes.map(({ target }) => target);
+    expect(includes[0]).toEqual({
+      source: path.join(LINKED_ASSETS, "root-link"),
+      target: "root-link",
+      symlink: ".",
+    });
+    expect(targets).toContain("assets/z/file.txt");
+    expect(targets.filter((target) => target.startsWith("root-link/"))).toEqual([]);
+  });
+
   it("recreates the links in the output, reaching the files through them", () => {
     const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-tracing-links-"));
     try {
@@ -372,6 +409,33 @@ describe("registerNitroOutputFileTracing", () => {
         },
         root,
         { outputFileTracingIncludes: { "*": ["./dist/**"] }, outputFileTracingExcludes: {} },
+      );
+      finish?.();
+      expect(fs.readdirSync(serverDir)).toEqual([]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("doesn't include Nitro's build directory", () => {
+    // Nitro writes its build directory before the includes are resolved; a
+    // non-hidden one is matched by a broad glob.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-nitro-build-dir-"));
+    try {
+      const serverDir = path.join(root, ".output/server");
+      fs.mkdirSync(path.join(root, "nitro-build"), { recursive: true });
+      fs.writeFileSync(path.join(root, "nitro-build/index.mjs"), "");
+      fs.mkdirSync(serverDir, { recursive: true });
+      const finish = registerNitroOutputFileTracing(
+        {
+          options: {
+            node: true,
+            buildDir: "nitro-build",
+            output: { dir: path.join(root, ".output"), serverDir },
+          },
+        },
+        root,
+        { outputFileTracingIncludes: { "*": ["./**/*.mjs"] }, outputFileTracingExcludes: {} },
       );
       finish?.();
       expect(fs.readdirSync(serverDir)).toEqual([]);

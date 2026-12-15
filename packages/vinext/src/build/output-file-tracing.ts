@@ -118,6 +118,8 @@ type IncludeWalk = {
    * directory above a file, and each is walked only once.
    */
   visited: Set<string>;
+  /** Project links already kept. */
+  keptLinks: Set<string>;
   /** Directories with the project links above them resolved, by matched path. */
   resolvedDirs: Map<string, string>;
   file: (file: MatchedFile) => void;
@@ -127,42 +129,81 @@ type IncludeWalk = {
 /**
  * A path's place in the output when it's a project path that can hold a link:
  * below the root, and not in a package. The output's packages are copied flat
- * and dereferenced, so a link into or inside one has nothing to point at.
+ * and dereferenced, so a link into or inside one has nothing to point at. A
+ * link may point at the root itself, `.`.
  */
-function projectPath(walk: IncludeWalk, filePath: string): string | null {
-  for (const root of walk.roots) {
-    const relative = relativeBelow(root, filePath);
+function projectPath(
+  walk: IncludeWalk,
+  filePath: string,
+  { root = false }: { root?: boolean } = {},
+): string | null {
+  for (const projectRoot of walk.roots) {
+    if (root && path.resolve(filePath) === projectRoot) return ".";
+    const relative = relativeBelow(projectRoot, filePath);
     if (relative !== null) return relative.split("/").includes("node_modules") ? null : relative;
   }
   return null;
 }
 
+/** A path below the real root at its place below the root as given. */
+function belowGivenRoot(walk: IncludeWalk, filePath: string): string {
+  const [givenRoot, realRoot] = walk.roots;
+  if (filePath === givenRoot || relativeBelow(givenRoot, filePath) !== null) return filePath;
+  if (filePath === realRoot) return givenRoot;
+  const relative = relativeBelow(realRoot, filePath);
+  return relative === null ? filePath : path.join(givenRoot, relative);
+}
+
 /**
- * Keeps a project link as a link, as Turbopack does (a match is traced as the
- * links that reach it plus its real path: `get_glob_includes` in
- * crates/next-api/src/nft.rs), and returns its real path. Returns null for
- * any other path.
+ * Keeps a project link as a link, as Turbopack does: a match is traced as
+ * every link on the way to it plus its real path (`get_glob_includes` in
+ * crates/next-api/src/nft.rs, with `realpath_with_links` in
+ * turbopack/crates/turbo-tasks-fs/src/path.rs). Each link of a chain is kept,
+ * pointing at the next one, and the links are kept when the chain dangles or
+ * loops too. Returns the path the link leads to, null when it leads nowhere,
+ * or undefined when the path isn't a project link into the project.
  */
-function keepLink(walk: IncludeWalk, linkPath: string): string | null {
-  let source: string;
+function keepLink(
+  walk: IncludeWalk,
+  linkPath: string,
+  /** The links of the chain so far, to stop at a loop. */
+  chain: Set<string> = new Set(),
+): string | null | undefined {
+  let linkContent: string;
   try {
-    if (!fs.lstatSync(linkPath).isSymbolicLink()) return null;
-    source = fs.realpathSync(linkPath);
+    if (!fs.lstatSync(linkPath).isSymbolicLink()) return undefined;
+    linkContent = fs.readlinkSync(linkPath);
   } catch {
-    return null;
+    return undefined;
   }
   const target = projectPath(walk, linkPath);
-  const real = projectPath(walk, source);
-  if (target === null || real === null) return null;
-  if (!walk.visited.has(linkPath)) {
-    walk.visited.add(linkPath);
+  if (target === null) return undefined;
+  if (chain.has(linkPath)) return null;
+  const next = resolveLinksAbove(
+    walk,
+    belowGivenRoot(walk, path.resolve(path.dirname(linkPath), toSlash(linkContent))),
+  );
+  const nextPlace = projectPath(walk, next, { root: true });
+  if (nextPlace === null) return undefined;
+  let real: string | undefined;
+  try {
+    real = fs.realpathSync(next);
+  } catch {}
+  if (walk.isInOutput(toSlash(next)) || (real !== undefined && walk.isInOutput(toSlash(real)))) {
+    return undefined;
+  }
+  if (!walk.keptLinks.has(linkPath)) {
+    walk.keptLinks.add(linkPath);
     walk.link({
       source: linkPath,
       target,
-      symlink: path.relative(path.dirname(target), real) || ".",
+      symlink: path.relative(path.dirname(target), nextPlace) || ".",
     });
   }
-  return source;
+  chain.add(linkPath);
+  const further = keepLink(walk, next, chain);
+  if (further !== undefined) return further;
+  return real === undefined ? null : next;
 }
 
 /** A matched path with each project link in the directories above it kept. */
@@ -172,6 +213,8 @@ function resolveLinksAbove(walk: IncludeWalk, matched: string): string {
     let resolved = walk.resolvedDirs.get(dir);
     if (resolved === undefined) {
       const logical = path.join(resolveDir(path.dirname(dir)), path.basename(dir));
+      // A link pointing below itself comes back here while it's resolved.
+      walk.resolvedDirs.set(dir, logical);
       resolved = keepLink(walk, logical) ?? logical;
       walk.resolvedDirs.set(dir, resolved);
     }
@@ -191,7 +234,15 @@ function visitFilesAt(
   /** Real paths of the directories above, to stop at a link cycle. */
   ancestors: ReadonlySet<string> = new Set(),
 ): void {
-  if (walk.visited.has(matched)) return;
+  if (walk.visited.has(matched) || walk.isInOutput(toSlash(matched))) return;
+  // A project link ships as a link, and what it points to at its real path.
+  // A link that dangles or loops still ships.
+  const linked = keepLink(walk, matched);
+  if (linked !== undefined) {
+    walk.visited.add(matched);
+    if (linked !== null) visitFilesAt(walk, linked, ancestors);
+    return;
+  }
   let source: string;
   let stats: fs.Stats;
   try {
@@ -200,13 +251,7 @@ function visitFilesAt(
   } catch {
     return;
   }
-  if (walk.isInOutput(toSlash(matched)) || walk.isInOutput(toSlash(source))) return;
-  // A project link ships as a link, and what it points to at its real path.
-  const linked = keepLink(walk, matched);
-  if (linked !== null) {
-    visitFilesAt(walk, linked, ancestors);
-    return;
-  }
+  if (walk.isInOutput(toSlash(source))) return;
   if (stats.isFile()) {
     walk.visited.add(matched);
     walk.file({ matched, source });
@@ -272,6 +317,7 @@ export function resolveOutputFileTracing(
     roots: [resolvedRoot, realRoot],
     isInOutput,
     visited: new Set(),
+    keptLinks: new Set(),
     resolvedDirs: new Map(),
     // The matched path places the file, as Next.js keeps it in the trace: a
     // workspace package linked into node_modules resolves outside the root.
@@ -308,6 +354,7 @@ export type NitroOutputFileTracingContext = {
     node?: boolean;
     static?: boolean;
     preset?: string;
+    buildDir?: string;
     output?: { dir?: string; serverDir?: string; publicDir?: string };
     traceOpts?: {
       hooks?: { tracedPackages?: (packages: NitroTracedPackages) => void | Promise<void> };
@@ -345,10 +392,14 @@ export function registerNitroOutputFileTracing(
       root,
       config,
       // Nitro resolves these separately: serverDir and publicDir needn't be
-      // inside dir, and the client assets are in publicDir by now.
-      [options.output?.dir, options.output?.serverDir, options.output?.publicDir].filter(
-        (dir): dir is string => dir !== undefined,
-      ),
+      // inside dir, and the client assets are in publicDir by now. Nitro has
+      // written its build directory by now too.
+      [
+        options.output?.dir,
+        options.output?.serverDir,
+        options.output?.publicDir,
+        options.buildDir,
+      ].flatMap((dir) => (dir === undefined ? [] : [path.resolve(root, dir)])),
     ));
 
   const tracedVersions = new Map<string, string[]>();
