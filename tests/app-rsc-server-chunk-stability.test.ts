@@ -119,14 +119,21 @@ describe("server chunk names across identical builds", () => {
     300_000,
   );
 
-  it("names stage chunks with the host's chunkFileNames, keeping them in the output root", async () => {
+  it("names stage chunks with the host's chunkFileNames when they stay in the output root", async () => {
     const root = await isolatedFixture();
     const built = await buildOnce(root, true, {
       environments: {
         rsc: {
           build: {
             rolldownOptions: {
-              output: { chunkFileNames: (chunk) => `stable/${chunk.name}.js` },
+              output: {
+                // A root name for the request stage's chunk, a directory for
+                // every other chunk.
+                chunkFileNames: (chunk) =>
+                  chunk.name.endsWith("~virtual_vinext-request-stage")
+                    ? `${chunk.name}.js`
+                    : `stable/${chunk.name}.js`,
+              },
             },
           },
         },
@@ -136,11 +143,15 @@ describe("server chunk names across identical builds", () => {
       [...built].map(([file, source]) => [file.split(path.sep).join("/"), source]),
     );
 
-    // Stage chunks take the host's name, without the directory it adds.
+    // A stage chunk given a root name takes it; one given a directory keeps
+    // its own hashed name in the root.
     const requestStage = "vinext-stage-runtime~virtual_vinext-request-stage.js";
-    const responseStage = "vinext-stage-runtime~virtual_vinext-response-stage.js";
     expect(server.has(requestStage)).toBe(true);
-    expect(server.has(responseStage)).toBe(true);
+    const responseStages = [...server.keys()].filter((file) =>
+      /^vinext-stage-runtime~virtual_vinext-response-stage-[\w-]+\.js$/.test(file),
+    );
+    expect(responseStages).toHaveLength(1);
+    const responseStage = responseStages[0]!;
     const stageChunk = /app-router-entry|virtual_vinext-(?:rsc-entry|request-stage|response-stage)/;
     const hostDirFiles = [...server.keys()].filter((file) => file.startsWith("stable/"));
     expect(hostDirFiles.length).toBeGreaterThan(0);

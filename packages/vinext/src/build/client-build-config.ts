@@ -596,8 +596,8 @@ export function createMultiStageCodeSplittingConfig(
  * Router stage and entry chunks stay in the server output root, beside the
  * server entry, where deploy steps find them and the files they import
  * (`vinext-client-assets.js`, the deploy-filled cacheability manifest) live.
- * The host's `chunkFileNames` (a pattern or a function) still names them, but
- * any directory it adds is dropped; without one they are `[name]-[hash].js`.
+ * The host's `chunkFileNames` (a pattern or a function) names them when the
+ * name it gives is in the output root; otherwise they are `[name]-[hash].js`.
  * Other chunks keep the host's output pattern (or vinext's server-assets
  * default) unchanged.
  */
@@ -627,8 +627,14 @@ export function createMultiStageChunkFileNames(
         "virtual_vinext-response-stage",
       ].some((entryName) => name.includes(entryName))
     ) {
-      if (existing === undefined) return `${name}-[hash].js`;
-      return path.posix.basename(hostFileName(chunk, name));
+      // Vite's own default (`assets/[name]-[hash].js`, `.mjs` under a CommonJS
+      // root) and directory patterns land here as `<name>-[hash].js`, so
+      // their names don't change, and array outputs that differ only by
+      // directory don't write the same root file.
+      const fileName = hostFileName(chunk, name);
+      return path.posix.dirname(path.posix.normalize(fileName)) === "."
+        ? fileName
+        : `${name}-[hash].js`;
     }
     return hostFileName(chunk, name);
   };

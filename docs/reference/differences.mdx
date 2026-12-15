@@ -38,7 +38,7 @@ vinext warns about string patterns it can't serve correctly. Keep them:
 
 Function patterns are left to you to keep within these rules. Array-shaped client `output` isn't supported: Vite appends vinext's own client output to the array, which builds an extra bundle.
 
-A server environment's `chunkFileNames` names its chunks too. In a multi-stage server output (`cache.cdn.output.type: "multi-stage"`), the request- and response-stage chunks get the name from your pattern or function, but vinext drops any directory in it. They stay in the server output root, beside the server entry, because the files they import there are rewritten by deploy steps. Without a `chunkFileNames`, they're named `[name]-[hash].js`.
+A server environment's `chunkFileNames` names its chunks too. In a multi-stage server output (`cache.cdn.output.type: "multi-stage"`), the request- and response-stage chunks must stay in the server output root, beside the server entry, because the files they import there are rewritten by deploy steps. They take the name from your pattern or function only when that name has no directory, such as `[name].js`. Otherwise, including Vite's default `assets/[name]-[hash].js`, they're named `[name]-[hash].js`.
 
 ## React
 
