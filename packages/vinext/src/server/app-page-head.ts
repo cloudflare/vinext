@@ -931,15 +931,10 @@ async function finalizeAppPageMetadata(
   metadataSources: readonly AppPageHeadSource[],
   options: AppPageMetadataOutputOptions,
   headDataCache?: FileMetadataHeadDataCache,
-  segmentFileError?: { error: unknown } | null,
 ): Promise<Metadata | null> {
   let resolvedMetadata = metadata;
   if (options.applyFileBasedMetadata && options.metadataRoutes.length > 0) {
     try {
-      // The walk's own rejection, the first of a segment's files to fail: the
-      // walk started that segment's icon, apple and social image files
-      // together, and ran no later segment's.
-      if (segmentFileError) throw segmentFileError.error;
       resolvedMetadata = await options.applyFileBasedMetadata(
         metadata,
         options.routePath,
@@ -1044,18 +1039,6 @@ function createRouteHeadBranch<TModule extends AppPageHeadModule>(
   }
   return { routeSegments, segments };
 }
-
-/**
- * The files Next.js's resolveStaticMetadata starts together for a segment, in
- * one Promise.all, so the first of them to reject is the segment's error.
- * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
- */
-const SEGMENT_STEP_FILE_TYPES: ReadonlySet<string> = new Set([
-  "icon",
-  "apple-icon",
-  "opengraph-image",
-  "twitter-image",
-]);
 
 /**
  * Place a route branch's opengraph-image and twitter-image files where
@@ -1513,13 +1496,13 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   // is applied once, at the end (finalizeAppPageMetadata), from the same
   // resolved files.
   const headDataCache: FileMetadataHeadDataCache = new Map();
-  // The first rejection of a segment's files in the walk (see `mergeFiles`).
-  let segmentFileError: { error: unknown } | null = null;
   if (hasDynamicMetadata && applyFileBasedMetadata) {
     placeRouteSegmentFiles(
       route,
       layoutInputs,
-      options.metadataRoutes.filter((file) => SEGMENT_STEP_FILE_TYPES.has(file.type)),
+      options.metadataRoutes.filter(
+        (file) => file.type === "opengraph-image" || file.type === "twitter-image",
+      ),
     );
   }
   const slots = parallelRoutes.map((parallelRoute) =>
@@ -1563,11 +1546,8 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       },
       // A file that fails here leaves `parent` as it was; the head fails with
       // the same cached rejection where it applies the file, at the end.
-      // A file that fails here leaves `parent` as it was; the head fails with
-      // this rejection where it applies the files, at the end. No later
-      // segment's files run after it, as Next.js's walk stops there.
       mergeFiles: (resolved, range, own) =>
-        applyFileBasedMetadata && !segmentFileError
+        applyFileBasedMetadata
           ? applyFileBasedMetadata(
               resolved,
               options.routePath,
@@ -1580,10 +1560,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
               },
             ).then(
               (merged) => merged ?? resolved,
-              (error: unknown) => {
-                segmentFileError = { error };
-                return resolved;
-              },
+              () => resolved,
             )
           : Promise.resolve(resolved),
       resolve: (segment, parent) =>
@@ -1673,7 +1650,6 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       metadataSources,
       options,
       headDataCache,
-      segmentFileError,
     );
   });
   const viewport = viewportWalk.resolved;
