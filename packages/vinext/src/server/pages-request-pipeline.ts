@@ -800,13 +800,14 @@ export async function runPagesRequest(
   if (deps.dataNotFoundResponse && resolvedUrl === originalResolvedUrl) {
     // Next.js reaches router-server.ts's 404 case with the request headers
     // middleware left, so they decide whether a subresource gets the
-    // plain-text 404, whose status and content type follow middleware's.
+    // plain-text 404. That case sets status 404 after middleware's, so both
+    // responses keep middleware's headers but not its status.
     deps.dataNotFoundResponse.body?.cancel().catch(() => {});
     return {
       type: "response",
       response: isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
         ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders))
-        : mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders, middlewareStatus),
+        : mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
     };
   }
   if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {

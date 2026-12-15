@@ -519,6 +519,7 @@ describe("middleware", () => {
         isDataRequest: true,
         runMiddleware: makeMiddleware({
           continue: true,
+          status: 201,
           // The override list leaves Sec-Fetch-Dest out, which deletes it.
           responseHeaders: [
             ["x-middleware-override-headers", "accept"],

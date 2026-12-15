@@ -580,10 +580,28 @@ function withStoredSpecialErrorStatus(response: Response, isSegmentPrefetch: boo
 }
 
 /** Send a routing-level not-found from a dispatch as an unmatched route's 404. */
-function withRouteMissCacheControl(response: Response): Response {
+function withRouteMissCacheControl(
+  response: Response,
+  isNonHtmlSubresource?: () => boolean,
+): Response {
   if (!response.headers.has(VINEXT_ROUTE_MISS_HEADER)) return response;
   // Dispatch rejects the params after the matched route was recorded.
   replaceFrameworkRequestRoute("/404");
+  if (isNonHtmlSubresource?.()) {
+    // Dispatch answered a subresource with the plain-text 404. Next.js's
+    // router-server.ts 404 case sets its status and content type after
+    // middleware's, which a split stage's outer composition applies, so
+    // reassert them and keep the other headers.
+    const headers = new Headers(response.headers);
+    headers.delete(VINEXT_ROUTE_MISS_HEADER);
+    headers.delete(VINEXT_PARAMS_HEADER);
+    response.body?.cancel().catch(() => {});
+    const notFound = notFoundStaticAssetResponse(headers);
+    if (isAppRscResponseConfigHeadersApplied(response)) {
+      markAppRscResponseConfigHeadersApplied(notFound);
+    }
+    return withUnmatchedRouteCacheControl(notFound);
+  }
   let unmarkedResponse = response;
   try {
     // Keep the response itself, whose config headers may already be applied.
@@ -3437,6 +3455,12 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     const rootParams = pickRootParams(renderParams, route.rootParamNames);
     setRootParams(rootParams);
 
+    // Dispatch clears the headers context, so keep middleware's request headers
+    // for a route miss to read.
+    const routeMissRequestHeaders = getHeadersContext()?.headers ?? request.headers;
+    const isNonHtmlSubresourceMiss = () =>
+      isNonHtmlSubresourceRequest(request.method, routeMissRequestHeaders.get("sec-fetch-dest"));
+
     if (route.routeHandler) {
       // Next.js edge route handlers run through web/adapter.ts, which strips
       // internal search params from the request URL. Node route handlers only
@@ -3489,6 +3513,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             // The miss renders the not-found page, which takes page config headers.
             response.headers.has(VINEXT_ROUTE_MISS_HEADER) ? undefined : routeHandlerRuntime,
           ),
+          isNonHtmlSubresourceMiss,
         );
       }
       const { setCurrentFetchSoftTags } = await import("vinext/shims/fetch-cache");
@@ -3523,7 +3548,9 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
       if (routeHandlerResponse.headers.has(VINEXT_ROUTE_MISS_HEADER)) {
         // The not-found render is application code, so a redirect it throws
         // still gets config headers, as for an unmatched URL.
-        return markAppRscApplicationResponse(withRouteMissCacheControl(routeHandlerResponse));
+        return markAppRscApplicationResponse(
+          withRouteMissCacheControl(routeHandlerResponse, isNonHtmlSubresourceMiss),
+        );
       }
       return markAppRscRouteHandlerResponse(routeHandlerResponse, routeHandlerRuntime);
     }
@@ -3622,7 +3649,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           renderMode,
         });
     const pageResponse = withStoredSpecialErrorStatus(
-      withRouteMissCacheControl(renderedPageResponse),
+      withRouteMissCacheControl(renderedPageResponse, isNonHtmlSubresourceMiss),
       // Next.js reads the segment header only on a prefetch.
       isRscRequest &&
         request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&

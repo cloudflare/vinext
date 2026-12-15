@@ -33,6 +33,7 @@ import { getRequestContext } from "../packages/vinext/src/shims/unified-request-
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
 import { captureFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
 import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-response.js";
+import { notFoundStaticAssetResponse } from "../packages/vinext/src/server/http-error-responses.js";
 import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
@@ -6592,6 +6593,83 @@ describe("createAppRscHandler", () => {
       expect(response.headers.getSetCookie()).toEqual(["config=1"]);
       expect(tracedRoute).toBe("/404");
     });
+
+    // Next.js's router-server.ts 404 case answers a subresource with the
+    // plain-text 404, setting its status and content type after middleware's.
+    it.each([
+      ["page", false],
+      ["page", true],
+      ["route handler", false],
+      ["route handler", true],
+    ])(
+      "keeps a %s rejection's plain-text 404 over a middleware status (staged: %s)",
+      async (kind, staged) => {
+        const handlerRoute = createPageRoute({
+          __loadPage: undefined,
+          isDynamic: true,
+          page: undefined,
+          params: ["slug"],
+          pattern: "/products/:slug",
+          routeHandler: { GET: () => new Response("route") },
+          routeSegments: ["products", "[slug]"],
+        });
+        // What dispatch returns for a subresource whose params it rejects.
+        const plainTextMiss = async ({
+          middlewareContext,
+        }: {
+          middlewareContext: { headers: Headers | null };
+        }) => {
+          const headers = new Headers();
+          mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+          return markRouteMissResponse(notFoundStaticAssetResponse(headers));
+        };
+        const handler = createHandler({
+          configHeaders,
+          dispatchMatchedPage: plainTextMiss,
+          dispatchMatchedRouteHandler: plainTextMiss,
+          matchRoute:
+            kind === "page"
+              ? matchRoute
+              : (pathname: string) => {
+                  const match = matchRoute(pathname);
+                  return match ? { ...match, route: handlerRoute } : null;
+                },
+          middlewareModule: {
+            default() {
+              return new Response(null, {
+                headers: {
+                  "content-type": "image/png",
+                  "x-middleware-next": "1",
+                  "x-subresource-mw": "1",
+                },
+                status: 201,
+              });
+            },
+          },
+        });
+
+        const response = await handler(
+          new Request("https://example.test/docs/products/rejected", {
+            headers: { "sec-fetch-dest": "image" },
+          }),
+          null,
+          false,
+          staged
+            ? (stageRequest: Request, props: AppWorkerResponseStageProps) =>
+                handler.handleResponseStage(stageRequest, null, props)
+            : undefined,
+        );
+
+        expect(response.status).toBe(404);
+        expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(response.headers.get("x-subresource-mw")).toBe("1");
+        expect(response.headers.has(VINEXT_ROUTE_MISS_HEADER)).toBe(false);
+        await expect(response.text()).resolves.toBe("Not Found");
+      },
+    );
 
     it("sends a staged RSC not-found without the rejected params", async () => {
       const handler = createHandler({
