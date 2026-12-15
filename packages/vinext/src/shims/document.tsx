@@ -56,6 +56,7 @@ export interface Head {
   context: HtmlProps;
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class Head extends React.Component<HeadProps> {
   static contextType = HtmlContext;
 
@@ -132,6 +133,7 @@ export interface NextScript {
   context: HtmlProps;
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class NextScript extends React.Component<OriginProps> {
   static contextType = HtmlContext;
 

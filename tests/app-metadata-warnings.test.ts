@@ -24,6 +24,11 @@ describe("App Router metadata warnings", () => {
   beforeAll(async () => {
     warn.mockImplementation(() => {});
     ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, { appRouter: true }));
+    // Warm the dev server so the first test doesn't pay the cold compile
+    // against its 5s timeout. Warnings are collected per request, so this
+    // doesn't hide the measured request's warnings.
+    const warm = await fetch(`${baseUrl}/unsupported-metadata`);
+    await warm.text();
   }, 60_000);
 
   afterAll(async () => {
