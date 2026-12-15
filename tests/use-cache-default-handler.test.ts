@@ -598,6 +598,48 @@ describe('"use cache" handler routing without an adapter', () => {
     }
   });
 
+  it('keeps plain "use cache" entries made before a lazy adapter falls back to memory', async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      registerLazyDataCacheHandler(async () => {});
+      let plainRuns = 0;
+      const plain = registerCachedFunction(
+        async () => `plain-${++plainRuns}`,
+        "test:plain-before-lazy-fallback",
+      );
+      const remote = registerCachedFunction(
+        async () => "remote",
+        "test:remote-triggers-lazy-fallback",
+        "remote",
+      );
+
+      // While the proxy is unresolved, plain "use cache" has a handler of its own.
+      const before = getUseCacheHandler("");
+      expect(await inDynamicRender(() => plain())).toBe("plain-1");
+
+      // A remote lookup resolves the proxy to its memory fallback.
+      expect(await inDynamicRender(() => remote())).toBe("remote");
+
+      expect(getUseCacheHandler("")).toBe(before);
+      expect(await inDynamicRender(() => plain())).toBe("plain-1");
+      expect(plainRuns).toBe(1);
+    } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
   it("sizes the fallback memory handler in a stage that never configures it", async () => {
     // A request-only stage (middleware, instrumentation) with no adapter: only
     // configureUseCacheMemorySize ran, and no data handler is registered yet.

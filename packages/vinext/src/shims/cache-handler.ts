@@ -462,6 +462,8 @@ function createFallbackMemoryHandler(): MemoryCacheHandler {
 // The handler a lazy proxy delegates to once loaded, read through a shared symbol
 // so another copy of the module sees it too.
 const RESOLVED_HANDLER = Symbol.for("vinext.resolvedCacheHandler");
+// The memory handler a lazy proxy fell back to when its adapter registered none.
+const LAZY_FALLBACK_HANDLER_KEY = Symbol.for("vinext.lazyFallbackCacheHandler");
 
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
@@ -485,6 +487,7 @@ class LazyDataCacheHandler implements CacheHandler {
         const fallback = createFallbackMemoryHandler();
         globalHandlers[HANDLER_KEY] = fallback;
         globalHandlers[CONFIGURED_HANDLER_KEY] = fallback;
+        globalHandlers[LAZY_FALLBACK_HANDLER_KEY] = fallback;
         delete globalHandlers[LAZY_HANDLER_KEY];
         this.loadedHandler = fallback;
         return fallback;
@@ -638,7 +641,12 @@ function getDefaultKindMemoryHandler(): CacheHandler {
 export function getUseCacheHandler(kind: string): CacheHandler {
   const dataHandler = getActiveHandler();
   const isDefaultKind = kind === "" || kind === "default";
-  if (!isDefaultKind || isIsolateLocalHandler(dataHandler)) return dataHandler;
+  if (!isDefaultKind) return dataHandler;
+  // Plain "use cache" ran on its own memory handler while the lazy proxy was
+  // unresolved; keep its entries there after the proxy falls back to memory.
+  const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  if (defaultKind && dataHandler === globalHandlers[LAZY_FALLBACK_HANDLER_KEY]) return defaultKind;
+  if (isIsolateLocalHandler(dataHandler)) return dataHandler;
   return getDefaultKindMemoryHandler();
 }
 
