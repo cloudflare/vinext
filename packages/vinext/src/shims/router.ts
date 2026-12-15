@@ -1884,7 +1884,18 @@ type ClientConfigRouteContext = {
   search: string;
 };
 
-function getClientConfigRouteContext(href: string): ClientConfigRouteContext | null {
+/** Cookies and headers, which are the same for every href of a resolution. */
+type ClientConfigRequestInputs = { cookies?: Record<string, string>; headers?: Headers };
+
+/**
+ * Cookies and headers are getters, read only when a matched rule has a cookie
+ * or header condition, and shared through `inputs` across the rules of one
+ * resolution.
+ */
+function getClientConfigRouteContext(
+  href: string,
+  inputs: ClientConfigRequestInputs = {},
+): ClientConfigRouteContext | null {
   let parsed: URL;
   try {
     parsed = new URL(href, window.location.href);
@@ -1895,17 +1906,40 @@ function getClientConfigRouteContext(href: string): ClientConfigRouteContext | n
 
   const hadBasePath = __basePath ? hasBasePath(parsed.pathname, __basePath) : true;
   const pathname = hadBasePath ? stripBasePath(parsed.pathname, __basePath) : parsed.pathname;
-  const headers = new Headers({ "user-agent": globalThis.navigator?.userAgent ?? "" });
   return {
     basePathState: { basePath: __basePath, hadBasePath },
     context: {
-      cookies: parseCookieHeader(globalThis.document?.cookie ?? ""),
-      headers,
+      get cookies() {
+        return (inputs.cookies ??= parseCookieHeader(globalThis.document?.cookie ?? ""));
+      },
+      get headers() {
+        return (inputs.headers ??= new Headers({
+          "user-agent": globalThis.navigator?.userAgent ?? "",
+        }));
+      },
       host: parsed.hostname,
       query: parsed.searchParams,
     },
     pathname,
     search: parsed.search,
+  };
+}
+
+/**
+ * The route contexts of one rewrite resolution: built once per href instead
+ * of once per rule, and rebuilt only when a rewrite changes the href, so later
+ * rules still match against the rewritten URL.
+ */
+function createClientConfigRouteScope(): (href: string) => ClientConfigRouteContext | null {
+  const inputs: ClientConfigRequestInputs = {};
+  let cachedHref: string | undefined;
+  let cached: ClientConfigRouteContext | null = null;
+  return (href) => {
+    if (href !== cachedHref) {
+      cachedHref = href;
+      cached = getClientConfigRouteContext(href, inputs);
+    }
+    return cached;
   };
 }
 
@@ -1956,8 +1990,9 @@ function applyClientConfigRewrite(
   href: string,
   rewrite: ClientRewrite,
   matchClientRewrite: typeof import("../client/client-rewrite-matcher.js").matchClientRewrite,
+  scope: (href: string) => ClientConfigRouteContext | null,
 ): { href: string; kind: "rewrite" } | { kind: "document" } | null {
-  const routeContext = getClientConfigRouteContext(href);
+  const routeContext = scope(href);
   if (!routeContext) return null;
 
   const result = matchClientRewrite(
@@ -2025,10 +2060,11 @@ function resolveClientConfigRewriteSync(href: string): ClientConfigRewriteResolu
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
   if (!rewrites) return null;
 
+  const scope = createClientConfigRouteScope();
   let currentHref = href;
   let matched = false;
   for (const rewrite of rewrites.beforeFiles) {
-    const routeContext = getClientConfigRouteContext(currentHref);
+    const routeContext = scope(currentHref);
     if (!routeContext) return null;
     if (!shouldEvaluateClientConfigRule(rewrite.basePath, routeContext.basePathState)) {
       continue;
@@ -2105,10 +2141,11 @@ async function resolveClientConfigRewrite(
   if (!rewrites || rewrites.beforeFiles.length === 0) return null;
 
   const { matchClientRewrite } = await import("../client/client-rewrite-matcher.js");
+  const scope = createClientConfigRouteScope();
   let currentHref = href;
   let matched = false;
   for (const rewrite of rewrites.beforeFiles) {
-    const result = applyClientConfigRewrite(currentHref, rewrite, matchClientRewrite);
+    const result = applyClientConfigRewrite(currentHref, rewrite, matchClientRewrite, scope);
     if (result?.kind === "document") return result;
     if (result?.kind !== "rewrite") continue;
     currentHref = result.href;
