@@ -12,7 +12,7 @@ export function SiteFooter() {
           >
             Cloudflare
           </a>{" "}
-          project under active development. Issues and PRs are welcome.
+          project. Issues and PRs are welcome.
         </Text>
       </div>
     </footer>

@@ -15,6 +15,7 @@ import { DefaultCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import type { StaticAssetsAdapterOptions } from "./static-assets-adapter.js";
 import {
+  STATIC_ASSET_CACHE_ORIGIN,
   STATIC_ASSET_CACHE_PATH,
   type StaticAssetCacheIndex,
   type StaticAssetCacheMetadata,
@@ -73,7 +74,7 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
 
   private async fetchIndex(): Promise<StaticAssetCacheIndex | null> {
     const response = await this.assets.fetch(
-      `https://vinext.invalid${STATIC_ASSET_CACHE_PATH}/index.json`,
+      `${STATIC_ASSET_CACHE_ORIGIN}${STATIC_ASSET_CACHE_PATH}/index.json`,
     );
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
@@ -94,7 +95,7 @@ export class StaticAssetsCacheAdapter implements CdnCacheAdapter {
 
     const extension = metadata.kind;
     const bodyResponse = await this.assets.fetch(
-      `https://vinext.invalid${STATIC_ASSET_CACHE_PATH}/${id}.${extension}`,
+      `${STATIC_ASSET_CACHE_ORIGIN}${STATIC_ASSET_CACHE_PATH}/${id}.${extension}`,
     );
     if (!bodyResponse.ok) return null;
 

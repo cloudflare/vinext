@@ -1,5 +1,7 @@
 # create-vinext-app
 
+## 1.4.9
+
 ## 1.1.0
 
 Read the [Vinext 1.2 release post](https://vinext.dev/blog/vinext-1-2) for the highlights.
