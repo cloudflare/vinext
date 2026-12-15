@@ -18,8 +18,10 @@ directory renders a provider around an icon from a Server Component and from
 a Client Component, so a rewrite that loads a second copy of `context.mjs`
 loses the provider's color.
 
-`ts-barrel-shapes` is laid out like a workspace package that exports its
+`packages/ts-barrel-shapes` is a workspace package that exports its
 TypeScript source: its barrel `src/index.ts` has `export type`, an inline
 `type` specifier and an `export *` into a `.ts` file with type annotations.
 It also has a NodeNext-style `export * from "./scale.js"` whose target is
-`scale.ts`.
+`scale.ts`. It lives outside `node_modules`, as a workspace package does once
+its link is resolved, so dev watches its files; the test links it into a
+temporary app's `node_modules`.

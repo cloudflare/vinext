@@ -69,6 +69,13 @@ type BarrelExportEntry = {
 
 type BarrelExportMap = Map<string, BarrelExportEntry>;
 
+/**
+ * The files each built export map was read from: the barrel file itself and
+ * every file it reached through `export *`. In dev, editing one of them must
+ * rebuild the map and re-transform the modules whose imports it rewrote.
+ */
+const exportMapFiles = new WeakMap<BarrelExportMap, ReadonlySet<string>>();
+
 /** Caches used by the optimize-imports plugin, scoped to a plugin instance. */
 type BarrelCaches = {
   /** Barrel export maps keyed by resolved entry file path. */
@@ -421,6 +428,7 @@ async function buildExportMapFromFile(
   }
 
   const exportMap: BarrelExportMap = new Map();
+  const files = new Set<string>([filePath]);
   const boundaryDirective = findBoundaryDirective(ast);
 
   // Track import bindings: local name → { source, isNamespace, originalName }
@@ -588,6 +596,10 @@ async function buildExportMapFromFile(
                   visited,
                   candidateContent,
                 );
+                // Added directly too: a sub-module that fails to parse
+                // returns an uncached map with no files of its own.
+                files.add(candidate);
+                for (const file of exportMapFiles.get(subMap) ?? []) files.add(file);
                 for (const [name, entry] of subMap) {
                   if (!exportMap.has(name)) {
                     exportMap.set(name, entry);
@@ -681,6 +693,7 @@ async function buildExportMapFromFile(
     }
   }
 
+  exportMapFiles.set(exportMap, files);
   cache.set(filePath, exportMap);
   return exportMap;
 }
@@ -810,6 +823,23 @@ export function createOptimizeImportsPlugin(
       registeredBarrels.clear();
     },
 
+    watchChange(id) {
+      // A barrel file, or a file it reaches through `export *`, changed in dev:
+      // drop every export map built from it, so the transforms that Vite
+      // re-runs (the file is a watch dependency of each module whose imports
+      // the map rewrote) see its new exports.
+      const file = toSlash(id);
+      let changed = false;
+      for (const [entry, exportMap] of barrelCaches.exportMapCache) {
+        if (exportMapFiles.get(exportMap)?.has(file)) {
+          barrelCaches.exportMapCache.delete(entry);
+          changed = true;
+        }
+      }
+      // Re-register the rebuilt maps' sub-package specifiers.
+      if (changed) registeredBarrels.clear();
+    },
+
     async resolveId(source) {
       // Only apply on server environments (RSC/SSR). The client uses Vite's
       // dep optimizer which handles barrel CJS→ESM conversion correctly.
@@ -909,6 +939,14 @@ export function createOptimizeImportsPlugin(
             barrelCaches.exportMapCache,
           );
           if (!exportMap || !barrelEntry) continue;
+          // The rewritten module no longer imports the barrel, so make the
+          // files its map came from watch dependencies: editing one then
+          // re-runs this transform. Files in node_modules are skipped, as Vite
+          // doesn't watch them and an app can import a barrel with hundreds of
+          // `export *` files (date-fns) from many modules.
+          for (const file of exportMapFiles.get(exportMap) ?? []) {
+            if (!file.includes("/node_modules/")) this.addWatchFile(file);
+          }
           // The module to import a name from in this environment, stopping at
           // the module that this environment replaces with references.
           const getEntry = (name: string): BarrelExportEntry | undefined => {

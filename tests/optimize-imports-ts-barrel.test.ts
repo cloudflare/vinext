@@ -3,10 +3,12 @@
  * workspace packages that export `.ts` source directly are. The barrel and the
  * files it reaches through `export *` are read from disk unstripped, so they
  * must be parsed as TypeScript, and their type-only exports, which TypeScript
- * erases, must not become rewrite targets.
+ * erases, must not become rewrite targets. In dev, editing those files must
+ * rebuild the barrel's export map and re-run the transforms it rewrote.
  */
-import { describe, it, expect } from "vite-plus/test";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { Plugin } from "vite-plus";
 import {
@@ -18,26 +20,64 @@ import { toSlash } from "pathslash";
 const FIXTURE_ROOT = toSlash(
   path.resolve(import.meta.dirname, "fixtures/optimize-imports-node-cjs"),
 );
-const PACKAGE_SRC = path.posix.join(FIXTURE_ROOT, "node_modules/ts-barrel-shapes/src");
+// A workspace package, outside any node_modules directory. The app links it
+// into its node_modules, as a package manager links a workspace package.
+const PACKAGE_DIR = path.posix.join(FIXTURE_ROOT, "packages/ts-barrel-shapes");
+const PACKAGE_SRC = path.posix.join(PACKAGE_DIR, "src");
+
+let appRoot: string;
+
+beforeAll(async () => {
+  appRoot = toSlash(
+    await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "vinext-ts-barrel-"))),
+  );
+  await fs.mkdir(path.join(appRoot, "node_modules"));
+  await fs.symlink(PACKAGE_DIR, path.join(appRoot, "node_modules/ts-barrel-shapes"), "junction");
+});
+
+afterAll(async () => {
+  if (appRoot) await fs.rm(appRoot, { recursive: true, force: true });
+});
 
 function unwrapHook(hook: any): ((...args: any[]) => any) | undefined {
   return typeof hook === "function" ? hook : hook?.handler;
 }
 
-async function transformImport(envName: string, code: string) {
+function createPlugin(root: () => string = () => appRoot) {
   const plugin = createOptimizeImportsPlugin(
-    () => ({ optimizePackageImports: ["ts-barrel-shapes"] }) as any,
-    () => FIXTURE_ROOT,
+    () => ({ optimizePackageImports: ["ts-barrel-shapes", "node-cjs-icons"] }) as any,
+    root,
   ) as Plugin;
-  await unwrapHook((plugin as any).buildStart)?.call(plugin);
+  unwrapHook((plugin as any).buildStart)?.call(plugin);
+  const watchFiles = new Set<string>();
+  const transform = async (envName: string, code: string) => {
+    const result = await unwrapHook(plugin.transform)!.call(
+      {
+        ...plugin,
+        environment: { name: envName },
+        addWatchFile: (file: string) => watchFiles.add(file),
+      },
+      code,
+      path.posix.join(root(), "app/page.tsx"),
+    );
+    return result?.code ?? "<import left unchanged>";
+  };
+  const watchChange = (file: string) =>
+    unwrapHook((plugin as any).watchChange)?.call(plugin, file, { event: "update" });
+  return { transform, watchChange, watchFiles };
+}
 
-  const transform = unwrapHook(plugin.transform)!;
-  const result = await transform.call(
-    { ...plugin, environment: { name: envName } },
-    code,
-    path.posix.join(FIXTURE_ROOT, "app/page.tsx"),
-  );
-  return result?.code ?? "<import left unchanged>";
+async function transformImport(envName: string, code: string) {
+  return createPlugin().transform(envName, code);
+}
+
+/** Serve `file` from disk with `extra` appended, as if it had been edited. */
+function editFile(file: string, extra: string) {
+  const readFile = fs.readFile;
+  return vi.spyOn(fs, "readFile").mockImplementation((async (target: any, ...rest: any[]) => {
+    const content = await (readFile as any)(target, ...rest);
+    return toSlash(String(target)) === file ? `${content}${extra}` : content;
+  }) as any);
 }
 
 describe("optimize-imports TypeScript barrel", () => {
@@ -121,6 +161,71 @@ describe("optimize-imports TypeScript barrel", () => {
         isNamespace: false,
         originalName: "scale",
       },
+    });
+  });
+
+  describe("in dev", () => {
+    const INDEX = path.posix.join(PACKAGE_SRC, "index.ts");
+    const VALUES = path.posix.join(PACKAGE_SRC, "values.ts");
+
+    it("makes the barrel and the files it reaches through `export *` watch dependencies of the rewritten module", async () => {
+      const { transform, watchFiles } = createPlugin();
+      const code = await transform(
+        "rsc",
+        `import { area } from "ts-barrel-shapes";\nexport { area };`,
+      );
+      expect(code).not.toContain(`from "ts-barrel-shapes"`);
+      expect([...watchFiles].sort()).toEqual(
+        ["index.ts", "perimeter.ts", "scale.ts", "types.ts", "values.ts"]
+          .map((file) => path.posix.join(PACKAGE_SRC, file))
+          .sort(),
+      );
+    });
+
+    it("doesn't watch barrels in node_modules, which Vite doesn't watch", async () => {
+      const { transform, watchFiles } = createPlugin(() => FIXTURE_ROOT);
+      const code = await transform(
+        "rsc",
+        `import { Monitor } from "node-cjs-icons";\nexport { Monitor };`,
+      );
+      expect(code).not.toContain(`from "node-cjs-icons"`);
+      expect([...watchFiles]).toEqual([]);
+    });
+
+    it("rebuilds the export map when the barrel changes", async () => {
+      const { transform, watchChange } = createPlugin();
+      const importSurface = `import { surface } from "ts-barrel-shapes";\nexport { surface };`;
+      expect(await transform("ssr", importSurface)).toBe("<import left unchanged>");
+
+      const spy = editFile(INDEX, `\nexport { area as surface } from "./area";\n`);
+      try {
+        // A change to another file keeps the cached map.
+        watchChange(path.posix.join(appRoot, "app/page.tsx"));
+        expect(await transform("ssr", importSurface)).toBe("<import left unchanged>");
+
+        watchChange(INDEX);
+        expect(await transform("ssr", importSurface)).toContain(
+          `import { area as surface } from ${JSON.stringify(path.posix.join(PACKAGE_SRC, "area"))}`,
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("rebuilds the export map when a file it reaches through `export *` changes", async () => {
+      const { transform, watchChange } = createPlugin();
+      const importShade = `import { Color, Shade } from "ts-barrel-shapes";\nexport { Color, Shade };`;
+      expect(await transform("rsc", importShade)).toBe("<import left unchanged>");
+
+      const spy = editFile(VALUES, `\nexport const Shade = "dark";\n`);
+      try {
+        watchChange(VALUES);
+        expect(await transform("rsc", importShade)).toContain(
+          `import { Color, Shade } from ${JSON.stringify(VALUES)}`,
+        );
+      } finally {
+        spy.mockRestore();
+      }
     });
   });
 });
