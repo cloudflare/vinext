@@ -879,7 +879,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // filling what a read missed.
       const cacheRead = {};
       // The key this call reads first, and waits on while another call generates it.
-      const lookupKey = cacheKey;
+      let lookupKey = cacheKey;
       const readsExisting = !_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate();
       const isServableHit = (
         entry: CacheHandlerValue | null,
@@ -901,6 +901,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // like Next's pending set releasing every reader, generate rather than
       // queue behind the next caller to claim it.
       const waitedKeys = new Set<string>();
+      // Like Next.js after joining a pending invocation, a call that waited
+      // recomputes its key from the root param names known now: the call it
+      // waited on may have found more.
+      const currentLookupKey = () => {
+        const knownNames = knownRootParamsByFunctionId.get(id);
+        return knownNames && rootParams
+          ? coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, knownNames)
+          : coarseCacheKey;
+      };
       for (;;) {
         cacheKey = lookupKey;
         existing = null;
@@ -914,6 +923,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               if (pending) {
                 waitedKeys.add(lookupKey);
                 await pending;
+                cacheKey = lookupKey = currentLookupKey();
               }
             }
             existing = await handler.get(cacheKey, { kind: "FETCH", softTags, cacheRead });
@@ -956,6 +966,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         if (!holder || !readsExisting || waitedKeys.has(cacheKey)) break;
         waitedKeys.add(cacheKey);
         await holder;
+        lookupKey = currentLookupKey();
       }
       // Execute the function and store its result. A background regeneration doesn't
       // propagate: the request already used the stale value, which it passes as staleEntry.

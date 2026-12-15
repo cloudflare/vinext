@@ -242,8 +242,11 @@ export class MemoryCacheHandler implements CacheHandler {
     this[ISOLATE_LOCAL_HANDLER] = this.maxMemoryCacheSize === 0 ? "none" : "memory";
   }
 
-  private estimateEntrySize(entry: MemoryEntry): number {
+  // Like Next.js's memory caches, the key counts too: "use cache" keys carry the
+  // serialized arguments.
+  private estimateEntrySize(key: string, entry: MemoryEntry): number {
     return (
+      key.length +
       estimateIncrementalCacheValueSize(entry.value) +
       entry.tags.reduce((sum, tag) => sum + tag.length, 0) +
       64
@@ -253,7 +256,7 @@ export class MemoryCacheHandler implements CacheHandler {
   private deleteEntry(key: string): void {
     const existing = this.store.get(key);
     if (!existing) return;
-    this.currentMemoryCacheSize -= this.estimateEntrySize(existing);
+    this.currentMemoryCacheSize -= this.estimateEntrySize(key, existing);
     this.store.delete(key);
   }
 
@@ -359,17 +362,17 @@ export class MemoryCacheHandler implements CacheHandler {
       effectiveRevalidate ??= false;
     }
     if (effectiveRevalidate === 0) return;
+    // Like Next.js's default "use cache" handler in production, an `expire: 0`
+    // entry is regenerated on every read, so it isn't stored.
+    if (this.missOnTimeRevalidate && effectiveExpire === 0) return;
 
     const now = readCacheTimestamp(ctx, Date.now());
     const revalidateAt =
       typeof effectiveRevalidate === "number" && effectiveRevalidate > 0
         ? now + effectiveRevalidate * 1000
         : null;
-    // Like Next.js's `timestamp + expire * 1000` check, plain "use cache" treats
-    // `expire: 0` as expiring once written.
     const expireAt =
-      typeof effectiveExpire === "number" &&
-      (effectiveExpire > 0 || (effectiveExpire === 0 && this.missOnTimeRevalidate))
+      typeof effectiveExpire === "number" && effectiveExpire > 0
         ? now + effectiveExpire * 1000
         : null;
     // Absent fields stay absent rather than becoming explicit `undefined`, so a
@@ -394,7 +397,7 @@ export class MemoryCacheHandler implements CacheHandler {
       expireAt,
       cacheControl,
     };
-    const entrySize = this.estimateEntrySize(entry);
+    const entrySize = this.estimateEntrySize(key, entry);
     if (entrySize > this.maxMemoryCacheSize) {
       this.deleteEntry(key);
       return;

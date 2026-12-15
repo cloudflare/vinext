@@ -376,8 +376,8 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(runs).toBe(1);
     });
 
-    // Like `cacheLife` in Next.js, `expire: 0` makes the entry expire as soon as
-    // it is written (use-cache-wrapper's `timestamp + expire * 1000` check).
+    // Next.js canary's default handler skips storing an `expire: 0` entry in
+    // production, so the next read is a miss, even in the same millisecond.
     it("doesn't serve an entry stored with expire 0", async () => {
       let runs = 0;
       const cached = registerCachedFunction(async () => {
@@ -385,10 +385,44 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
         return `value-${++runs}`;
       }, "test:default-kind-expire-zero");
       expect(await inDynamicRender(() => cached())).toBe("value-1");
-      vi.setSystemTime(Date.now() + 1);
       expect(await inDynamicRender(() => cached())).toBe("value-2");
       expect(runs).toBe(2);
       expect(adapter.calls).toEqual([]);
+    });
+
+    // Next.js canary recomputes the key from the known root param names after
+    // waiting on a pending invocation.
+    it("makes a waiting call read the key of a root param its holder discovered", async () => {
+      let readsCountry = false;
+      const country = deferred();
+      const countryRead = deferred();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        const lang = await getRootParam("lang");
+        let suffix = "";
+        if (readsCountry) {
+          suffix = `-${String(await getRootParam("country"))}`;
+          countryRead.resolve();
+          await country.promise;
+        }
+        return `${String(lang)}${suffix}-${++runs}`;
+      }, "test:default-kind-root-param-expansion");
+      const withParams = (params: Record<string, string>) =>
+        inDynamicRender(() => runWithRootParamsScope(params, () => cached()));
+
+      // "lang" is known; the next generation reads "country" as well.
+      expect(await withParams({ lang: "de", country: "de" })).toBe("de-1");
+      readsCountry = true;
+      const first = withParams({ lang: "en", country: "us" });
+      await countryRead.promise;
+      const second = withParams({ lang: "en", country: "us" });
+      await settleMicrotasks();
+      expect(runs).toBe(1);
+
+      country.resolve();
+      expect(await first).toBe("en-us-2");
+      expect(await second).toBe("en-us-2");
+      expect(runs).toBe(2);
     });
 
     it("refreshes a tag-stale entry once, and later reads wait for the refresh", async () => {
@@ -451,6 +485,32 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(await inDynamicRender(() => cached())).toBe("value-2");
       expect(runs).toBe(2);
     });
+  });
+
+  // Like Next.js canary's default LRU (`entry.size + cacheKey.length`), keys
+  // count toward cacheMaxMemorySize: "use cache" keys carry the arguments.
+  it("counts cache keys toward the default kind's cacheMaxMemorySize", async () => {
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 1024 });
+      const handler = getUseCacheHandler("");
+      const value: IncrementalCacheValue = {
+        kind: "FETCH",
+        data: { headers: {}, body: "x", url: "" },
+        tags: [],
+        revalidate: 60,
+      };
+      const ctx = { revalidate: 60 };
+
+      await handler.set("k".repeat(2048), value, ctx);
+      expect(await handler.get("k".repeat(2048))).toBeNull();
+
+      await handler.set("a".repeat(600), value, ctx);
+      await handler.set("b".repeat(600), value, ctx);
+      expect(await handler.get("a".repeat(600))).toBeNull();
+      expect(await handler.get("b".repeat(600))).not.toBeNull();
+    } finally {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    }
   });
 
   it("sizes the default kind's memory handler from cacheMaxMemorySize", async () => {

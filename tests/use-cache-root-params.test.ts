@@ -109,7 +109,8 @@ describe('"use cache" root-param entry generation', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const { getRootParam, runWithRootParamsScope } =
       await import("../packages/vinext/src/shims/root-params.js");
-    setCacheHandler(new MemoryCacheHandler({ cacheMaxMemorySize: 300 }));
+    // Room for the specific entry, keys included, but not for the redirect too.
+    setCacheHandler(new MemoryCacheHandler({ cacheMaxMemorySize: 500 }));
 
     let calls = 0;
     const cached = registerCachedFunction(async () => {
