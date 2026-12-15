@@ -184,10 +184,7 @@ function keepLink(
   // `FileSource` turns into the link's redirect in
   // turbopack/crates/turbopack-core/src/file_source.rs). The links in that
   // target are resolved only to walk on.
-  const linked = belowGivenRoot(
-    walk,
-    path.resolve(path.dirname(linkPath), toSlash(linkContent)),
-  );
+  const linked = belowGivenRoot(walk, path.resolve(path.dirname(linkPath), toSlash(linkContent)));
   const linkedPlace = projectPath(walk, linked, { root: true });
   if (linkedPlace === null) return undefined;
   const next = resolveLinksAbove(walk, linked);
