@@ -139,60 +139,62 @@ type PopstateListenerTarget = {
 // event React handles synchronously). The DOM skips a listener removed during a
 // dispatch and doesn't invoke one added during it, so moving the listener by
 // removing it would drop that traversal. Instead the early listener stays, and
-// moveLast() adds a late one. The early listener still handles the popstate
-// that was being dispatched when the late one was added, the only kind the late
-// one can miss, and the late listener handles the rest.
+// moveLast() adds a late one, which handles every popstate it is invoked for.
 //
-// That popstate's dispatch finishes in the task moveLast() ran in, and the
-// traversal behind it had already moved history to its entry. So the early
-// listener handles a popstate only until a task queued by moveLast() runs, and
-// only when it is for the entry that was current when moveLast() ran, told
-// apart by the traversal index every app entry carries (the bootstrap write
-// gives one to the initial entry). A traversal started before moveLast() but
-// dispatched later, such as a history.back() from a hydration effect, goes to
-// another entry and is left to the late listener. A microtask can't mark the
-// end of that task: the browser runs microtasks after each listener of a
-// popstate it dispatches, so one queued by a move flushed in an earlier
-// listener would run before the early listener.
+// After the move the early listener never runs the router itself. That
+// in-flight dispatch is part of the task moveLast() ran in, so it ends before a
+// task queued by moveLast() runs. Until then, the early listener records each
+// popstate created by the time of the move (the in-flight one is among them),
+// and the late listener claims it if that dispatch reaches it. The queued task
+// runs the router for the dispatches left unclaimed: the in-flight one, which
+// the late listener wasn't invoked for. A popstate created after the move is
+// left to the late listener alone, so a guard that stops its propagation keeps
+// the router from running. A microtask can't mark the end of that task: the
+// browser runs microtasks after each listener of a popstate it dispatches, so
+// one queued by a move flushed in an earlier listener would run before the
+// early listener.
 export function registerAppRouterPopstateListener(
   target: PopstateListenerTarget,
   listener: (event: PopStateEvent) => void,
   deps: {
+    // The clock event.timeStamp is measured on (performance.now()).
+    now: () => number;
     queueTask: (callback: () => void) => void;
-    readHistoryState: () => unknown;
   },
 ): AppRouterPopstateListenerRegistration {
-  const handledEvents = new WeakSet<Event>();
   let isMoved = false;
-  let isMoveTaskRunning = false;
-  let historyIndexAtMove: number | null = null;
-
-  const handle = (event: Event): void => {
-    if (handledEvents.has(event)) return;
-    handledEvents.add(event);
-    listener(event as PopStateEvent);
-  };
+  let moveTime = 0;
+  // One entry per dispatch the early listener recorded, until the move's task.
+  let unclaimedDispatches: Event[] | null = null;
 
   target.addEventListener("popstate", (event) => {
-    if (
-      !isMoved ||
-      (isMoveTaskRunning &&
-        readHistoryStateTraversalIndex((event as PopStateEvent).state) === historyIndexAtMove)
-    ) {
-      handle(event);
+    if (!isMoved) {
+      listener(event as PopStateEvent);
+    } else if (unclaimedDispatches && event.timeStamp <= moveTime) {
+      unclaimedDispatches.push(event);
     }
   });
+
+  const lateListener = (event: Event): void => {
+    // The same event can't be dispatched while it is being dispatched, so the
+    // last entry for it is this dispatch's.
+    const index = unclaimedDispatches?.lastIndexOf(event) ?? -1;
+    if (index !== -1) unclaimedDispatches?.splice(index, 1);
+    listener(event as PopStateEvent);
+  };
 
   return {
     moveLast() {
       if (isMoved) return;
       isMoved = true;
-      historyIndexAtMove = readHistoryStateTraversalIndex(deps.readHistoryState());
-      isMoveTaskRunning = true;
+      moveTime = deps.now();
+      unclaimedDispatches = [];
       deps.queueTask(() => {
-        isMoveTaskRunning = false;
+        const unclaimed = unclaimedDispatches ?? [];
+        unclaimedDispatches = null;
+        for (const event of unclaimed) listener(event as PopStateEvent);
       });
-      target.addEventListener("popstate", handle);
+      target.addEventListener("popstate", lateListener);
     },
   };
 }

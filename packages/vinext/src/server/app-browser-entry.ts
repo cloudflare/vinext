@@ -3532,7 +3532,7 @@ function bootstrapHydration(
       };
       channel.port2.postMessage(null);
     },
-    readHistoryState: () => window.history.state,
+    now: () => performance.now(),
   });
 
   if (import.meta.env.DEV && import.meta.hot) {
