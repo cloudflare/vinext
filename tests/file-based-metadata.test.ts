@@ -678,7 +678,8 @@ describe("applyFileBasedMetadata", () => {
         metadataSources: [{ routeSegments: [], metadata: null }],
       });
 
-      expect(result).toBeNull();
+      // Like Next.js, the selected route still creates openGraph, with no images.
+      expect(result).toEqual({ openGraph: { images: [] } });
       expect(warn).toHaveBeenCalledWith(
         '[vinext] Skipping metadata route /opengraph-image image id "a/b" because metadata image ids must match /^[a-zA-Z0-9-_.]+$/.',
       );
@@ -711,7 +712,8 @@ describe("applyFileBasedMetadata", () => {
         metadataSources: [{ routeSegments: [], metadata: null }],
       });
 
-      expect(result).toBeNull();
+      // Like Next.js, the selected route still creates openGraph, with no images.
+      expect(result).toEqual({ openGraph: { images: [] } });
       expect(warn).toHaveBeenCalledWith(
         "[vinext] Skipping metadata route /opengraph-image image metadata entry because generateImageMetadata entries must include an id.",
       );

@@ -33,6 +33,7 @@ import { markRouteCacheabilityExplicitResponsePolicy } from "vinext/shims/cachea
 import { hasCdnResponsePolicy } from "./cache-control.js";
 import { tracePagesApiHandler } from "./pages-execution-tracing.js";
 import { isWebSocketUpgradeResponse } from "./websocket-upgrade-response.js";
+import { isFetchForbiddenStandIn } from "./fetch-forbidden-method.js";
 
 type PagesApiRouteConfig = {
   runtime?: string;
@@ -187,6 +188,15 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
 
   try {
     if (isEdgeApiRouteModule(route.module)) {
+      // On Node a TRACE, TRACK or CONNECT request is carried under a stand-in
+      // method. An edge handler gets a Fetch Request, which can't carry the
+      // real one, so answer 405 as a route handler does.
+      if (isFetchForbiddenStandIn(options.request.method)) {
+        return withInitialResponseHeaders(
+          new Response(null, { status: 405 }),
+          options.initialResponseHeaders,
+        );
+      }
       const handler = route.module.default;
       // Next.js wraps the incoming Request in a NextRequest before invoking
       // edge API handlers, so handlers can use `req.nextUrl.searchParams`,

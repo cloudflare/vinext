@@ -15,6 +15,7 @@ import type { ThenableParamsObserver } from "vinext/shims/thenable-params";
 import type { AppPageParams } from "./app-page-boundary.js";
 import { tagAppPageMetadataError } from "./app-page-execution.js";
 import { createAppMetadataModuleRoute, traceGenerateMetadata } from "./app-metadata-tracing.js";
+import { createAppMetadataWarnings } from "./app-metadata-warnings.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { canonicalizeAppPageParams } from "./app-page-segment-state.js";
 import type { AppPageSegmentFileRange, FileMetadataHeadDataCache } from "./file-based-metadata.js";
@@ -80,8 +81,6 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   slotSegments?: readonly string[];
   /** Its directory depth below the slot root (see AppPageHeadParallelRoute). */
   slotTreePosition?: number;
-  /** A layout of a slot that renders its default.tsx (see file-based-metadata). */
-  unmatchedSlot?: boolean;
   /**
    * An HTTP-access convention appended at a leaf, and the branch it closes,
    * whose place in the tree is `leafBranchSegments`: the page's directory for
@@ -379,8 +378,6 @@ type AppPageHeadBranch<TModule extends AppPageHeadModule> = {
   segments: AppPageHeadSegment<TModule>[];
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
-  /** A slot without a page, which renders its default.tsx. */
-  unmatchedSlot?: boolean;
 };
 
 /**
@@ -453,6 +450,8 @@ type AppPageHeadWalk<TResolved, TValue> = {
   route: Promise<TValue | null>[];
   /** Each value of each slot's segments. */
   slots: Promise<TValue | null>[][];
+  /** Each hidden branch's last item's `resolved`, which the head doesn't wait for. */
+  hidden: Promise<TResolved>[];
 };
 
 /** Whether each intercepting layout is in its intercepting page's own directory. */
@@ -998,9 +997,17 @@ function toShownMetadata(accumulated: Metadata): Metadata {
   return result;
 }
 
-function getParallelRouteModules<TModule extends AppPageHeadModule>(
+/**
+ * The layouts a slot branch puts in the head. An unmatched slot renders its
+ * default.tsx as Next.js's bare `['__DEFAULT__', {}, { defaultPage }]` node,
+ * which carries none of the slot directory's modules, so its layouts take no
+ * part in metadata or viewport.
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/build/webpack/loaders/next-app-loader/index.ts (adjacentParallelSegments)
+ */
+export function getParallelRouteModules<TModule extends AppPageHeadModule>(
   parallelRoute: AppPageHeadParallelRoute<TModule>,
 ): TModule[] {
+  if (!parallelRoute.pageModule) return [];
   return [...(parallelRoute.layoutModules ?? []), parallelRoute.layoutModule].filter(isPresent);
 }
 
@@ -1134,7 +1141,6 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
     routeSegments,
     segments,
     ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
-    ...(parallelRoute.pageModule ? {} : { unmatchedSlot: true }),
   };
 }
 
@@ -1319,6 +1325,7 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
     }
     return item.result;
   };
+  const hiddenResolved: Promise<TResolved>[] = [];
   const startHidden = (parallelRouteIndex: number, sharedLayoutCount: number) => {
     for (const hidden of hiddenBranches) {
       if (
@@ -1331,6 +1338,7 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
       slotBranchParent = resolved;
       let parent = resolved;
       for (const segment of hidden.segments) parent = start(segment, parent).resolved;
+      hiddenResolved.push(parent);
       slotBranchParent = shownBranchParent;
     }
   };
@@ -1351,7 +1359,14 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
   });
   startHidden(-1, 0);
 
-  return { deferredErrors, errors, resolved, route: routeResults, slots: slotResults };
+  return {
+    deferredErrors,
+    errors,
+    hidden: hiddenResolved,
+    resolved,
+    route: routeResults,
+    slots: slotResults,
+  };
 }
 
 /**
@@ -1409,7 +1424,6 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
               ...(source.slotTreePosition === undefined
                 ? {}
                 : { slotTreePosition: source.slotTreePosition }),
-              ...(source.unmatchedSlot ? { unmatchedSlot: true } : {}),
               ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
               ...(source.leafBranchSegments
                 ? { leafBranchSegments: source.leafBranchSegments }
@@ -1420,11 +1434,18 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
         : [];
     });
 
-    return finalizeAppPageMetadata(
-      metadataEntries.length > 0 ? mergeMetadataEntries(metadataEntries, urlOptions) : null,
+    // Each segment's metadata merges once here, so its warnings are
+    // collected as it does.
+    const warnings = createAppMetadataWarnings(options.routePath);
+    const finalized = await finalizeAppPageMetadata(
+      metadataEntries.length > 0
+        ? mergeMetadataEntries(metadataEntries, urlOptions, warnings.collect)
+        : null,
       metadataSources,
       options,
     );
+    warnings.log();
+    return finalized;
   });
 }
 
@@ -1519,6 +1540,9 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     segment.page ? pageSearchParams : undefined;
   const segmentSearchParamsObserver = (segment: AppPageHeadSegment<AppPageHeadModule>) =>
     segment.page ? options.searchParamsObserver : undefined;
+  // Every item's metadata, hidden branches' included, merges once in
+  // `merge`, so its warnings are collected as it does.
+  const metadataWarnings = createAppMetadataWarnings(options.routePath);
   const metadataWalk = walkAppPageHead<TModule, Metadata, Metadata>(
     {
       initial: {},
@@ -1539,6 +1563,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
                   { metadata },
                 ],
             { pathname: options.pathname, trailingSlash: options.trailingSlash },
+            metadataWarnings.collect,
           );
         } catch (error) {
           throw tagAppPageMetadataError(error);
@@ -1632,7 +1657,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     // own place in the tree comes with them.
     metadataSources.push(
       ...slotResults.flatMap((results, index) => {
-        const { routeSegments: slotRouteSegments, slotSegments, unmatchedSlot } = slots[index];
+        const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
         return results.map((entry, segmentIndex) => {
           const slotTreePosition = slots[index].segments[segmentIndex]?.slotTreePosition;
           return {
@@ -1640,17 +1665,24 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
             routeSegments: slotRouteSegments,
             ...(slotSegments ? { slotSegments } : {}),
             ...(slotTreePosition === undefined ? {} : { slotTreePosition }),
-            ...(unmatchedSlot ? { unmatchedSlot } : {}),
           };
         });
       }),
     );
-    return finalizeAppPageMetadata(
+    const finalized = await finalizeAppPageMetadata(
       hasMetadata ? toShownMetadata(accumulated) : null,
       metadataSources,
       options,
       headDataCache,
     );
+    // Like Next's accumulateMetadata(), log once every item has merged, and
+    // nothing if one fails. Hidden branches merge too, but the head doesn't
+    // wait for them.
+    void Promise.all(metadataWalk.hidden).then(
+      () => metadataWarnings.log(),
+      () => {},
+    );
+    return finalized;
   });
   const viewport = viewportWalk.resolved;
 

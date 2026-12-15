@@ -51,6 +51,61 @@ export const RSC_ENTRIES = {
   client: "virtual:vinext-app-browser-entry",
 } as const;
 
+type DefineResult = { define?: Record<string, string> } | null | void;
+type ServerDefinePlugin = {
+  name: string;
+  configEnvironment?: (name: string, config: unknown, env: { command: string }) => DefineResult;
+};
+
+/**
+ * vinext's server-define plugin, with each define that a build points at the
+ * per-build values module (`__vinext_build_values.js`) resolved to the literal
+ * that module holds, the way dev inlines it.
+ */
+export function serverDefinesWithBuildValues(plugins: readonly unknown[]): ServerDefinePlugin {
+  const byName = (name: string) =>
+    plugins.find((plugin) => (plugin as { name?: string } | null)?.name === name) as
+      | Record<string, unknown>
+      | undefined;
+  const definePlugin = byName("vinext:compiler-define-server") as ServerDefinePlugin;
+  const valuesPlugin = byName("vinext:build-values-module") as {
+    renderChunk: (this: unknown, code: string, chunk: { fileName: string }) => unknown;
+    generateBundle: (this: unknown) => void;
+  };
+  const readValues = (): Record<string, string> => {
+    let source = "";
+    // The leaf module is emitted for an environment whose chunks read it.
+    const context = {
+      environment: { name: "rsc", config: { consumer: "server" } },
+      emitFile: (file: { source: string }) => {
+        source = file.source;
+      },
+    };
+    valuesPlugin.renderChunk.call(
+      context,
+      "export const id = import.meta.__vinextBuildValues.__VINEXT_BUILD_ID;",
+      { fileName: "index.js" },
+    );
+    valuesPlugin.generateBundle.call(context);
+    return JSON.parse(source.slice(source.indexOf("{"), source.lastIndexOf("}") + 1));
+  };
+  return {
+    name: definePlugin.name,
+    configEnvironment(name, config, env) {
+      const result = definePlugin.configEnvironment!(name, config, env);
+      if (!result?.define) return result;
+      const values = readValues();
+      const define = Object.fromEntries(
+        Object.entries(result.define).map(([key, value]) => {
+          const name = /^import\.meta\.__vinextBuildValues\.(\w+)$/.exec(value)?.[1];
+          return [key, name === undefined ? value : JSON.stringify(values[name])];
+        }),
+      );
+      return { ...result, define };
+    },
+  };
+}
+
 const testCacheDirs = new Map<string, string>();
 let testCacheRoot: string | undefined;
 
@@ -106,6 +161,8 @@ export async function startFixtureServer(
     /** The vinext() `cache` option (declarative cache adapters). */
     cache?: VinextCacheConfig;
     listen?: boolean;
+    /** The vinext() `nextConfig` option. */
+    nextConfig?: NextConfigInput;
     /** Plugins listed ahead of vinext() in the plugins array. */
     prependPlugins?: PluginOption[];
     publicDir?: string | false;
@@ -127,12 +184,16 @@ export async function startFixtureServer(
     const previousCwd = process.cwd();
     try {
       process.chdir(fixtureDir);
-      plugin = vinext({ cache: opts?.cache });
+      plugin = vinext({ cache: opts?.cache, nextConfig: opts?.nextConfig });
     } finally {
       process.chdir(previousCwd);
     }
   } else {
-    plugin = vinext({ appDir: opts?.appDir ?? fixtureDir, cache: opts?.cache });
+    plugin = vinext({
+      appDir: opts?.appDir ?? fixtureDir,
+      cache: opts?.cache,
+      nextConfig: opts?.nextConfig,
+    });
   }
   const plugins = [...(opts?.prependPlugins ?? []), plugin];
 
@@ -300,6 +361,15 @@ export const SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
 export function sourceVinextWorkerDeps(): Plugin {
   return {
     name: "test:source-vinext-worker-deps",
+    config() {
+      // These temporary apps link to vinext outside their root. Vite 8.4 checks
+      // file access separately when SSR loads client references from source.
+      return {
+        server: {
+          fs: { allow: [".", path.resolve(import.meta.dirname, "../packages/vinext/src")] },
+        },
+      };
+    },
     configEnvironment(name, config) {
       if ((config.consumer ?? name) === "client") return;
       return { optimizeDeps: { include: [...SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE] } };
@@ -796,6 +866,43 @@ export async function startGzipUpstream(): Promise<{
 export const EXTERNAL_REWRITE_PATHS = ["before-files", "after-files", "fallback", "middleware"].map(
   (phase) => `/external-headers/${phase}/a`,
 );
+
+/**
+ * Send an /external-headers/* request with a raw method (fetch() refuses
+ * TRACE) and return its status and the methods the upstream received.
+ */
+export async function requestExternalRewriteWithMethod(
+  baseUrl: string,
+  requestPath: string,
+  method: string,
+): Promise<{ status: number; upstreamMethods: string[] }> {
+  const upstreamMethods: string[] = [];
+  const upstream = http.createServer((req, res) => {
+    upstreamMethods.push(req.method ?? "");
+    res.end("upstream");
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = upstream.address() as { port: number };
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(new URL(requestPath, baseUrl), {
+        agent: false,
+        method,
+        headers: { "x-test-upstream-port": String(port) },
+      });
+      req.on("response", (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    return { status, upstreamMethods };
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+}
 
 /**
  * Request an /external-headers/* path with middleware's `x-mw-request-header`

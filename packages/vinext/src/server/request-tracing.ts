@@ -11,6 +11,7 @@ import {
   VINEXT_TRACE_ROUTE_HEADER,
 } from "./headers.js";
 import { frameworkTracer } from "./tracer.js";
+import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 import { getResponseStartCompletion } from "./response-start-tracing.js";
 
 type ActiveRequestTrace = {
@@ -188,7 +189,9 @@ function createActiveRequestTrace(state: RequestTraceState): ActiveRequestTrace 
 export function traceFrameworkRequest<T>(input: RequestTraceInput<T>): Promise<T> {
   if (activeRequestTrace.getStore() && !input.detached) return input.callback();
 
-  const method = input.method.toUpperCase();
+  // On Node a TRACE request's Fetch Request carries a stand-in method; trace
+  // the method the client sent.
+  const method = fromFetchRequestMethod(input.method.toUpperCase());
   const trace = () =>
     frameworkTracer.withPropagatedContext(input.headers, () => {
       const parentSpan = frameworkTracer.getActiveScopeSpan();

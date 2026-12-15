@@ -1,6 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import type { APIRequestContext } from "@playwright/test";
+import { packageBin } from "../../package-bin.js";
+import { killProcessTree } from "../../process-tree.js";
 import { expect, test } from "../fixtures";
 
 const FIXTURE_DIR = `${process.cwd()}/tests/fixtures/cf-app-basic`;
@@ -8,17 +10,25 @@ const BASE_URL = "http://localhost:4195";
 
 let server: ChildProcess;
 
-function stopWorker(child: ChildProcess | undefined): void {
-  if (!child?.pid) return;
-  if (process.platform === "win32") {
-    child.kill();
-    return;
-  }
-  try {
-    process.kill(-child.pid, "SIGTERM");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
+/** Builds cf-app-basic with `viteConfig` and serves the build with `wrangler dev`. */
+function startWorker(viteConfig: string, wranglerConfig: string, port: number): ChildProcess {
+  execFileSync(
+    process.execPath,
+    [packageBin(FIXTURE_DIR, "vite-plus", "vp"), "build", "--config", viteConfig],
+    { cwd: FIXTURE_DIR, stdio: "inherit" },
+  );
+  return spawn(
+    process.execPath,
+    [
+      packageBin(FIXTURE_DIR, "wrangler"),
+      "dev",
+      "--config",
+      wranglerConfig,
+      "--port",
+      String(port),
+    ],
+    { cwd: FIXTURE_DIR, stdio: "inherit", detached: process.platform !== "win32" },
+  );
 }
 
 async function waitForServer(): Promise<void> {
@@ -107,16 +117,11 @@ function browserPolicyRegressions(baseURL: string, prefix: string) {
 test.describe("Cloudflare route-handler draft-mode cache isolation", () => {
   browserPolicyRegressions(BASE_URL, "browser-cache");
   test.beforeAll(async () => {
-    server = spawn(
-      "created_node_modules=0; if ! test -e node_modules && ! test -L node_modules; then ln -s ../../../node_modules node_modules; created_node_modules=1; fi; trap 'if test \"$created_node_modules\" = 1; then rm node_modules; fi' EXIT; ../../../node_modules/.bin/vp build --config vite.cdn-cache.config.ts && npx wrangler dev --config dist/server/wrangler.json --port 4195",
-      { cwd: FIXTURE_DIR, shell: true, stdio: "inherit", detached: process.platform !== "win32" },
-    );
+    server = startWorker("vite.cdn-cache.config.ts", "dist/server/wrangler.json", 4195);
     await waitForServer();
   });
 
-  test.afterAll(() => {
-    stopWorker(server);
-  });
+  test.afterAll(() => killProcessTree(server));
 
   // Next.js preserves user Cache-Control in build/templates/app-route.ts.
   // The browser/edge split and gateway personalization are Workers-specific.
@@ -533,9 +538,10 @@ test.describe("Cloudflare Pages-only completed-response admission", () => {
 
   test.beforeAll(async () => {
     test.setTimeout(90_000);
-    pagesServer = spawn(
-      "../../../node_modules/.bin/vp build --config vite.pages-cdn-cache.config.ts && npx wrangler dev --config dist/cf_app_basic/wrangler.json --port 4196",
-      { cwd: FIXTURE_DIR, shell: true, stdio: "inherit", detached: process.platform !== "win32" },
+    pagesServer = startWorker(
+      "vite.pages-cdn-cache.config.ts",
+      "dist/cf_app_basic/wrangler.json",
+      4196,
     );
     for (let attempt = 0; attempt < 240; attempt++) {
       if (pagesServer.exitCode !== null) {
@@ -550,9 +556,7 @@ test.describe("Cloudflare Pages-only completed-response admission", () => {
     throw new Error("Timed out waiting for cf-app-basic Pages Worker");
   });
 
-  test.afterAll(() => {
-    stopWorker(pagesServer);
-  });
+  test.afterAll(() => killProcessTree(pagesServer));
 
   test("clears inner CDN policy when outer config keeps a response private", async ({
     request,

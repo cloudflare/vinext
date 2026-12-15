@@ -11,7 +11,7 @@ import type {
 } from "../../client/vinext-next-data.js";
 import { hashRoutePathname } from "../../routing/hashed-route-patterns.js";
 import { createRouteTrieCache, matchRouteWithTrie } from "../../routing/route-matching.js";
-import { compareHybridRoutePatterns } from "../../routing/utils.js";
+import { compareHybridRoutePatterns, decodePercentEncodedUnreserved } from "../../routing/utils.js";
 import { stripBasePath } from "../../utils/base-path.js";
 import { getLocalePathPrefix } from "../../utils/domain-locale.js";
 
@@ -53,7 +53,8 @@ function resolveSameOriginPathnames(
     return null;
   }
   if (url.origin !== window.location.origin) return null;
-  const appPathname = stripBasePath(url.pathname, basePath);
+  // Owned like a request to it, whose unreserved escapes are decoded.
+  const appPathname = stripBasePath(decodePercentEncodedUnreserved(url.pathname), basePath);
   const locale = getLocalePathPrefix(appPathname, window.__VINEXT_LOCALES__);
   const localePrefixLength = locale ? locale.length + 1 : 0;
   const pagesPathname = !locale

@@ -648,9 +648,18 @@ export function postProcessMetadata(merged: Metadata): Metadata {
 export function mergeMetadataEntries(
   entries: readonly MetadataMergeEntry[],
   urlOptions?: MetadataUrlOptions,
+  onMergeKey?: MetadataMergeKeyCallback,
 ): Metadata {
-  return mergeEntries(entries, false, urlOptions);
+  return mergeEntries(entries, false, urlOptions, onMergeKey);
 }
+
+/**
+ * Called with each key and value of an entry that isn't `resolved`, as the
+ * merge reads it, so a caller can inspect the user's metadata without
+ * reading its properties again (like the warnings Next.js's mergeMetadata
+ * collects).
+ */
+export type MetadataMergeKeyCallback = (key: string, value: unknown) => void;
 
 /**
  * Merge metadata into the `parent` a later segment's resolver receives. Like
@@ -664,8 +673,9 @@ export function mergeMetadataEntries(
 export function mergeParentMetadataEntries(
   entries: readonly MetadataMergeEntry[],
   urlOptions?: MetadataUrlOptions,
+  onMergeKey?: MetadataMergeKeyCallback,
 ): Metadata {
-  return mergeEntries(entries, true, urlOptions);
+  return mergeEntries(entries, true, urlOptions, onMergeKey);
 }
 
 // The other keys whose `title` takes its own template, like `title`'s.
@@ -694,6 +704,7 @@ function mergeEntries(
   entries: readonly MetadataMergeEntry[],
   resolvedTitle: boolean,
   urlOptions: MetadataUrlOptions = {},
+  onMergeKey?: MetadataMergeKeyCallback,
 ): Metadata {
   if (entries.length === 0) return {};
 
@@ -727,6 +738,7 @@ function mergeEntries(
 
       const incoming = meta[key];
       const existing = merged[key];
+      if (onMergeKey && !entry.resolved) onMergeKey(key, incoming);
 
       if (key === "other" && isOtherMetadata(existing) && isOtherMetadata(incoming)) {
         merged.other = { ...existing, ...incoming };

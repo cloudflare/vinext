@@ -69,6 +69,27 @@ describe("Worker prerender path discovery authorization", () => {
     expect(unauthorized?.headers.get("cache-control")).toBe("no-store");
   });
 
+  it("owns every spelling of a reserved path that routing canonicalizes to it", () => {
+    // `%69` is an unreserved `i`, so routing sees `/__vinext/...` for these.
+    const unauthorized = createWorkerPrerenderReadinessResponse(
+      base,
+      new Request("https://example.com/__v%69next/prerender/readiness"),
+    );
+    expect(unauthorized?.status).toBe(404);
+
+    const request = new Request("https://example.com/__vinext/prerender/%72eadiness", {
+      headers: {
+        "x-vinext-expected-worker-version": "version-a",
+        "x-vinext-prerender-secret": "build-secret",
+      },
+    });
+    const authorized = createWorkerPrerenderDiscoveryContext(base, request, "build-secret");
+    expect(createWorkerPrerenderReadinessResponse(authorized, request)?.status).toBe(204);
+    expect(
+      createWorkerPrerenderReadinessResponse(base, new Request("https://example.com/caf%C3%A9")),
+    ).toBeNull();
+  });
+
   it("accepts POST readiness probes so custom entries do not treat them as public documents", () => {
     const request = new Request("https://example.com/__vinext/prerender/readiness", {
       method: "POST",
