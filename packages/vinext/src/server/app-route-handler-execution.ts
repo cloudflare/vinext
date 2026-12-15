@@ -644,20 +644,27 @@ async function executeAppRouteHandlerImpl(
       // or is force-dynamic, and set no policy), and a policy of the handler's
       // own that the adapter reads as opting out of storage. The adapter reads
       // its provider headers first, so `Cache-Control: private` or `no-store`
-      // beside a cacheable `Cloudflare-CDN-Cache-Control` is still kept, and
-      // the handler's own policy keeps the framework `revalidate` policy off
-      // the response. Middleware headers count, as admission sees them. A
-      // draft-mode answer says nothing about other requests, so its policy
-      // never marks. Only an execution whose shared lookup missed marks the
-      // dispatch (see the record), and any response that allows a shared
-      // cache clears the mark.
+      // beside a cacheable `Cloudflare-CDN-Cache-Control` is still kept.
+      // Middleware headers count, as admission sees them. A response the
+      // framework stores for the route's own `revalidate` (or
+      // `revalidate = false`) is stored whatever its browser `Cache-Control`
+      // says, as in Next.js: admission's veto then reads only the provider
+      // headers, and so does this check. A draft-mode answer says nothing about
+      // other requests, so its policy never marks. Only an execution whose
+      // shared lookup missed marks the dispatch (see the record), and any
+      // response that allows a shared cache clears the mark.
       const vinextNeverCache =
         !handlerSetCachePolicy &&
         (dynamicUsedInHandler || options.handler.dynamic === "force-dynamic");
+      let handlerPolicyHeaders = finalized.headers;
+      if (frameworkCacheable) {
+        handlerPolicyHeaders = new Headers(finalized.headers);
+        handlerPolicyHeaders.delete("Cache-Control");
+      }
       const handlerOptedOut =
         handlerSetCachePolicy &&
         !shouldApplyDraftPolicy &&
-        hasExplicitNonCacheableResponsePolicy(finalized.headers);
+        hasExplicitNonCacheableResponsePolicy(handlerPolicyHeaders);
       recordAppRouteSharedCacheability(
         options.sharedCacheability,
         !vinextNeverCache && !handlerOptedOut,

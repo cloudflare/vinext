@@ -1947,6 +1947,8 @@ describe("app route handler shared cacheability record", () => {
     special?: "notFound" | "permanentRedirect" | "throws";
     middlewareContext?: { headers: Headers | null; status: number | null };
     link?: string;
+    /** The route's own `revalidate`; `Infinity` for `revalidate = false`. */
+    revalidateSeconds?: number | null;
     runtime?: "edge";
   }): Promise<Response> {
     const dynamicUsage = createDynamicUsageState();
@@ -2000,7 +2002,7 @@ describe("app route handler shared cacheability record", () => {
       request: new Request(`https://example.com${pathname}`, {
         method: options.method ?? "GET",
       }),
-      revalidateSeconds: null,
+      revalidateSeconds: options.revalidateSeconds ?? null,
       routePattern: options.routePattern,
       setHeadersAccessPhase() {
         return "render";
@@ -2151,6 +2153,59 @@ describe("app route handler shared cacheability record", () => {
         },
         readsRequest: false,
         responseHeaders: headers,
+        routePattern,
+      });
+      expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
+      recordAppRouteSharedCacheability(dispatchOf(keyFor("GET", routePattern)), true);
+    },
+  );
+
+  // Next.js stores a Route Handler's revalidation apart from its response
+  // headers, so the framework stores a response with route `revalidate` (or
+  // `revalidate = false`) whatever its browser policy; only a provider policy
+  // that opts out of storage keeps it from a shared cache.
+  it.each<{
+    name: string;
+    revalidateSeconds: number;
+    headers: Record<string, string>;
+    sharedUncacheable: boolean;
+  }>([
+    {
+      name: "revalidate false with a no-store browser policy",
+      revalidateSeconds: Infinity,
+      headers: { "Cache-Control": "no-store" },
+      sharedUncacheable: false,
+    },
+    {
+      name: "revalidate 60 with a no-store browser policy",
+      revalidateSeconds: 60,
+      headers: { "Cache-Control": "no-store" },
+      sharedUncacheable: false,
+    },
+    {
+      name: "revalidate 60 with a private browser policy",
+      revalidateSeconds: 60,
+      headers: { "Cache-Control": "private, max-age=300" },
+      sharedUncacheable: false,
+    },
+    {
+      name: "revalidate 60 with a no-store provider policy",
+      revalidateSeconds: 60,
+      headers: {
+        "Cache-Control": "public, max-age=10",
+        "Cloudflare-CDN-Cache-Control": "no-store",
+      },
+      sharedUncacheable: true,
+    },
+  ])(
+    "reads a framework-stored handler's own policy as admission does: $name",
+    async ({ name, revalidateSeconds, headers, sharedUncacheable }) => {
+      setCdnCacheAdapter(new CloudflareCdnCacheAdapter());
+      const routePattern = `/api/shared-record/framework-${name.replaceAll(" ", "-")}`;
+      await execute({
+        readsRequest: false,
+        responseHeaders: headers,
+        revalidateSeconds,
         routePattern,
       });
       expect(isKnownSharedUncacheableAppRoute(keyFor("GET", routePattern))).toBe(sharedUncacheable);
