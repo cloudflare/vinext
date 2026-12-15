@@ -638,6 +638,22 @@ export function extractLocaleFromUrl(
 }
 
 /**
+ * Send Next.js's plain-text 404 for a subresource request (an image, a
+ * font...) that reaches router-server.ts's 404 case, instead of rendering the
+ * 404 page (`isNonHtmlSecFetchDest()`).
+ */
+function sendSubresourceNotFound(res: ServerResponse): void {
+  res.removeHeader("content-encoding");
+  res.removeHeader("content-length");
+  res.removeHeader("transfer-encoding");
+  res.writeHead(404, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": ISR_NEVER_CACHE_CONTROL,
+  });
+  res.end("Not Found");
+}
+
+/**
  * Create an SSR request handler for the Pages Router.
  *
  * For each request:
@@ -828,14 +844,7 @@ export function createSSRHandler(
       // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
       // its `_next/data` miss response too.
       if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
-        res.removeHeader("content-encoding");
-        res.removeHeader("content-length");
-        res.removeHeader("transfer-encoding");
-        res.writeHead(404, {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": ISR_NEVER_CACHE_CONTROL,
-        });
-        res.end("Not Found");
+        sendSubresourceNotFound(res);
         return;
       }
       if (isDataReq) {
@@ -1118,6 +1127,12 @@ export function createSSRHandler(
             // to the next matching route (router-server.ts). This page's 404
             // answers only when the request pipeline finds none.
             if (await noFallback?.resume?.(route.pattern)) return;
+            // Nothing else answers, so Next.js reaches router-server.ts's 404
+            // case, where a subresource gets the plain-text 404.
+            if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {
+              sendSubresourceNotFound(res);
+              return;
+            }
             if (isDataReq) {
               // Data requests get Next.js's canonical notFound JSON so the
               // client router can render the 404 route without parsing HTML.

@@ -160,6 +160,7 @@ import {
 import { findMiddlewareFile, isProxyFile, runMiddleware } from "./server/middleware.js";
 import { validateMiddlewareMatcherPatterns } from "./server/middleware-matcher-pattern.js";
 import {
+  buildStaleNextDataNotFoundResponse,
   encodeUrlParserIgnoredCharacters,
   isNextDataPathname,
   normalizeNextDataPagePathname,
@@ -174,7 +175,6 @@ import {
 import {
   MIDDLEWARE_NEXT_HEADER,
   MIDDLEWARE_REWRITE_HEADER,
-  NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_MW_CTX_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_TIMING_HEADER,
@@ -8050,25 +8050,19 @@ export const loadServerActionClient = ${
                 } else {
                   // Stale buildId or malformed path. Return a JSON 404 here
                   // (matching the prod-server path) so clients hard-navigate
-                  // instead of trying to parse Vite's HTML 404 as JSON.
-                  // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
-                  // `_next/data` notFound exits for deployment-skew protection. Fixes #1829.
-                  const deploymentId =
-                    process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
-                  const notFoundHeaders: Record<string, string> = {
-                    "Content-Type": "application/json",
-                  };
-                  if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
+                  // instead of trying to parse Vite's HTML 404 as JSON. Its
+                  // x-nextjs-deployment-id header protects against deployment
+                  // skew (#1829); a subresource gets the plain-text 404.
+                  const notFound = buildStaleNextDataNotFoundResponse(
+                    req.method,
+                    req.headers["sec-fetch-dest"],
+                  );
                   if (!nextConfig?.skipProxyUrlNormalize) {
-                    res.writeHead(404, notFoundHeaders);
-                    res.end("{}");
+                    await writeWebResponseToNodeRes(res, notFound);
                     return;
                   }
                   isDataReq = true;
-                  dataNotFoundResponse = new Response("{}", {
-                    status: 404,
-                    headers: notFoundHeaders,
-                  });
+                  dataNotFoundResponse = notFound;
                 }
               }
 

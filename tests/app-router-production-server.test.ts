@@ -2288,6 +2288,26 @@ describe("App Router Production server (startProdServer)", () => {
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toContain("404 - Page Not Found");
 
+    // Next.js routes a dynamicParams = false rejection on to the same 404
+    // case (NoFallbackError). Here fallback rewrites remain, so routing
+    // resumes past the rejected page and route handler before the miss.
+    for (const pathname of [
+      "/encoded-parity/static/unlisted",
+      "/metadata-static-params/unlisted-draft/data",
+    ]) {
+      const rejected = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(rejected.status, pathname).toBe(404);
+      expect(rejected.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(await rejected.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/encoded-parity/static/unlisted`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+
     // A matched route is not affected.
     const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
     expect(matched.status).toBe(200);

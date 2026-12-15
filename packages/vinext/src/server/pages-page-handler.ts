@@ -1337,6 +1337,17 @@ export function createPagesPageHandler(
           return rejection;
         }
 
+        // Nothing else answers the rejected path, so Next.js reaches
+        // router-server.ts's 404 case, where a subresource (an image, a
+        // font...) gets the plain-text 404 instead of the 404 page.
+        if (
+          pageDataResult.kind !== "render" &&
+          pageDataResult.noFallback &&
+          isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ) {
+          return notFoundStaticAssetResponse();
+        }
+
         if (pageDataResult.kind === "notFound") {
           const notFoundRoute = findNotFoundRoute();
           let notFoundResponse: Response;

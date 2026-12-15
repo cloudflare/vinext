@@ -19,6 +19,10 @@
  */
 
 import { NEXTJS_DEPLOYMENT_ID_HEADER } from "./headers.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import { hasBasePath, restoreBasePath, stripBasePath } from "../utils/base-path.js";
 import { MIDDLEWARE_SKIP_HEADER } from "../utils/protocol-headers.js";
 import { cloneRequestWithUrl, hasUrlParserDotSegment } from "./request-pipeline.js";
@@ -209,6 +213,22 @@ export function buildNextDataNotFoundResponse(): Response {
   return new Response("{}", { status: 404, headers });
 }
 
+/**
+ * The 404 for a `_next/data` URL with another buildId (or a malformed one).
+ * Next.js doesn't normalize such a URL (resolve-routes.ts), so it reaches
+ * router-server.ts's 404 case, where a subresource (an image, a font...) gets
+ * the plain-text 404 (`isNonHtmlSecFetchDest()`). Anything else keeps the
+ * JSON miss.
+ */
+export function buildStaleNextDataNotFoundResponse(
+  method: string | undefined,
+  secFetchDest: string | string[] | null | undefined,
+): Response {
+  return isNonHtmlSubresourceRequest(method, secFetchDest)
+    ? notFoundStaticAssetResponse()
+    : buildNextDataNotFoundResponse();
+}
+
 export function buildMiddlewarePrefetchSkipResponse(matchedPathname: string): Response {
   return new Response("{}", {
     headers: {
@@ -291,7 +311,10 @@ export function normalizePagesDataRequest(
       request,
       normalizedPathname: null,
       search: reqUrl.search,
-      notFoundResponse: buildNextDataNotFoundResponse(),
+      notFoundResponse: buildStaleNextDataNotFoundResponse(
+        request.method,
+        request.headers.get("sec-fetch-dest"),
+      ),
     };
   }
   const pagePathname = normalizeNextDataPagePathname(dataMatch.pagePathname, trailingSlash);

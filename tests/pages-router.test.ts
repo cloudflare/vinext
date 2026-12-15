@@ -1498,11 +1498,13 @@ describe("Pages Router integration", () => {
   // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
   // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
   it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
-    // `script` is left out: Vite's dev transform middleware answers it first.
-    for (const dest of ["image", "font", "manifest", "style"]) {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
       for (const method of ["GET", "HEAD"]) {
-        // A next.config rule sets a public Cache-Control on this path.
-        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+        // A next.config rule sets a public Cache-Control on this path. In dev,
+        // Vite's asset plugin answers a script request for an asset extension
+        // (below), so the script request asks for a path without one.
+        const pathname = dest === "script" ? "missing" : "missing.png";
+        const res = await fetch(`${baseUrl}/subresource-404/${pathname}`, {
           method,
           headers: { "sec-fetch-dest": dest },
         });
@@ -1545,6 +1547,41 @@ describe("Pages Router integration", () => {
     const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
     expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
     expect(await fetchedDataMiss.text()).toBe("{}");
+
+    // Next.js routes a `fallback: false` rejection on (NoFallbackError) and
+    // doesn't normalize a stale buildId's data URL (resolve-routes.ts), so
+    // both reach the same 404 case.
+    for (const pathname of ["/blog/nonexistent-post", "/_next/data/stale-build/about.json"]) {
+      const res = await fetch(`${baseUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("cache-control"), pathname).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(await res.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/blog/nonexistent-post`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+    const staleData = await fetch(`${baseUrl}/_next/data/stale-build/about.json`, {
+      headers: { "sec-fetch-dest": "empty" },
+    });
+    expect(staleData.status).toBe(404);
+    expect(staleData.headers.get("content-type")).toContain("application/json");
+
+    // Vite dev only: its asset plugin answers a script request for an asset
+    // extension with the asset's URL module before vinext sees it. It renders
+    // no page; production sends the plain-text 404 (production server test).
+    const viteAsset = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+      headers: { "sec-fetch-dest": "script" },
+    });
+    expect(viteAsset.status).toBe(200);
+    expect(viteAsset.headers.get("content-type")).toBe("text/javascript");
+    expect(await viteAsset.text()).toMatch(
+      /^export default "\/@fs\/subresource-404\/missing\.png"/,
+    );
 
     // A matched route is not affected.
     const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
@@ -9354,6 +9391,29 @@ describe("Production server middleware (Pages Router)", () => {
     const fetchedDataMiss = await fetch(dataUrl, { headers: { "sec-fetch-dest": "empty" } });
     expect(fetchedDataMiss.headers.get("content-type")).toContain("application/json");
     expect(await fetchedDataMiss.text()).toBe("{}");
+
+    // Next.js routes a `fallback: false` rejection on (NoFallbackError) and
+    // doesn't normalize a stale buildId's data URL (resolve-routes.ts), so
+    // both reach the same 404 case.
+    for (const pathname of ["/blog/nonexistent-post", "/_next/data/stale-build/about.json"]) {
+      const res = await fetch(`${prodUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("cache-control"), pathname).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(await res.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${prodUrl}/blog/nonexistent-post`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+    const staleData = await fetch(`${prodUrl}/_next/data/stale-build/about.json`, {
+      headers: { "sec-fetch-dest": "empty" },
+    });
+    expect(staleData.status).toBe(404);
+    expect(staleData.headers.get("content-type")).toContain("application/json");
 
     // A matched route is not affected.
     const matched = await fetch(`${prodUrl}/about`, { headers: { "sec-fetch-dest": "image" } });

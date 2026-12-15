@@ -24,6 +24,10 @@ const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/root-layout-not-found-redirect",
 );
+const MULTIPLE_ROOT_LAYOUTS_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-multiple-root-layouts",
+);
 
 function decodeHtmlText(text: string): string {
   return text
@@ -1268,11 +1272,13 @@ describe("App Router integration", () => {
   // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
   // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
   it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
-    // `script` is left out: Vite's dev transform middleware answers it first.
-    for (const dest of ["image", "font", "manifest", "style"]) {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
       for (const method of ["GET", "HEAD"]) {
-        // A next.config rule sets a public Cache-Control on this path.
-        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+        // A next.config rule sets a public Cache-Control on this path. In dev,
+        // Vite's asset plugin answers a script request for an asset extension
+        // (below), so the script request asks for a path without one.
+        const pathname = dest === "script" ? "missing" : "missing.png";
+        const res = await fetch(`${baseUrl}/subresource-404/${pathname}`, {
           method,
           headers: { "sec-fetch-dest": dest },
         });
@@ -1302,6 +1308,38 @@ describe("App Router integration", () => {
     });
     expect(deleted.status).toBe(404);
     expect(await deleted.text()).toContain("404 - Page Not Found");
+
+    // Next.js routes a dynamicParams = false rejection on to the same 404
+    // case (NoFallbackError). Here fallback rewrites remain, so routing
+    // resumes past the rejected page and route handler before the miss.
+    for (const pathname of [
+      "/encoded-parity/static/unlisted",
+      "/metadata-static-params/unlisted-draft/data",
+    ]) {
+      const rejected = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(rejected.status, pathname).toBe(404);
+      expect(rejected.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(await rejected.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/encoded-parity/static/unlisted`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+
+    // Vite dev only: its asset plugin answers a script request for an asset
+    // extension with the asset's URL module before vinext sees it. It renders
+    // no page; production sends the plain-text 404 (production server test).
+    const viteAsset = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+      headers: { "sec-fetch-dest": "script" },
+    });
+    expect(viteAsset.status).toBe(200);
+    expect(viteAsset.headers.get("content-type")).toBe("text/javascript");
+    expect(await viteAsset.text()).toMatch(
+      /^export default "\/@fs\/subresource-404\/missing\.png"/,
+    );
 
     // A matched route is not affected.
     const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
@@ -2879,6 +2917,57 @@ describe("App Router integration", () => {
   it("allows page requests without Origin header", async () => {
     const res = await fetch(`${baseUrl}/`);
     expect(res.status).toBe(200);
+  });
+});
+
+// Ported from Next.js: router-server.ts handles the NoFallbackError a
+// dynamicParams = false rejection throws (app-page-runtime.ts, app-route.ts)
+// by routing on, and a subresource request reaching its 404 case gets the
+// plain-text 404 (`isNonHtmlSecFetchDest()`).
+describe("App Router dynamicParams = false rejections of subresource requests", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    // No fallback rewrites, so the rejecting route answers the miss itself.
+    ({ server, baseUrl } = await startFixtureServer(MULTIPLE_ROOT_LAYOUTS_FIXTURE_DIR, {
+      appRouter: true,
+    }));
+  }, 30000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("returns a plain-text 404 without rendering the not-found page", async () => {
+    for (const pathname of ["/closed/unlisted", "/closed-data/unlisted"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+        });
+        expect(res.status, `${method} ${pathname}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+
+      // A document still gets the not-found page.
+      const document = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(document.status, pathname).toBe(404);
+      expect(await document.text()).toContain("app not found");
+    }
+
+    // A listed param is not affected.
+    const listed = await fetch(`${baseUrl}/closed-data/listed`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toBe("closed data listed");
   });
 });
 
