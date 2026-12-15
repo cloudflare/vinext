@@ -583,6 +583,7 @@ function withStoredSpecialErrorStatus(response: Response, isSegmentPrefetch: boo
 function withRouteMissCacheControl(
   response: Response,
   isNonHtmlSubresource?: () => boolean,
+  isHeadRequest = false,
 ): Response {
   if (!response.headers.has(VINEXT_ROUTE_MISS_HEADER)) return response;
   // Dispatch rejects the params after the matched route was recorded.
@@ -596,7 +597,12 @@ function withRouteMissCacheControl(
     headers.delete(VINEXT_ROUTE_MISS_HEADER);
     headers.delete(VINEXT_PARAMS_HEADER);
     response.body?.cancel().catch(() => {});
-    const notFound = notFoundStaticAssetResponse(headers);
+    let notFound = notFoundStaticAssetResponse(headers);
+    if (isHeadRequest) {
+      // A split stage has already dropped a HEAD response's body.
+      notFound.body?.cancel().catch(() => {});
+      notFound = new Response(null, { headers: notFound.headers, status: notFound.status });
+    }
     if (isAppRscResponseConfigHeadersApplied(response)) {
       markAppRscResponseConfigHeadersApplied(notFound);
     }
@@ -3460,6 +3466,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     const routeMissRequestHeaders = getHeadersContext()?.headers ?? request.headers;
     const isNonHtmlSubresourceMiss = () =>
       isNonHtmlSubresourceRequest(request.method, routeMissRequestHeaders.get("sec-fetch-dest"));
+    const isHeadRequest = request.method.toUpperCase() === "HEAD";
 
     if (route.routeHandler) {
       // Next.js edge route handlers run through web/adapter.ts, which strips
@@ -3514,6 +3521,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             response.headers.has(VINEXT_ROUTE_MISS_HEADER) ? undefined : routeHandlerRuntime,
           ),
           isNonHtmlSubresourceMiss,
+          isHeadRequest,
         );
       }
       const { setCurrentFetchSoftTags } = await import("vinext/shims/fetch-cache");
@@ -3549,7 +3557,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
         // The not-found render is application code, so a redirect it throws
         // still gets config headers, as for an unmatched URL.
         return markAppRscApplicationResponse(
-          withRouteMissCacheControl(routeHandlerResponse, isNonHtmlSubresourceMiss),
+          withRouteMissCacheControl(routeHandlerResponse, isNonHtmlSubresourceMiss, isHeadRequest),
         );
       }
       return markAppRscRouteHandlerResponse(routeHandlerResponse, routeHandlerRuntime);
@@ -3649,7 +3657,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           renderMode,
         });
     const pageResponse = withStoredSpecialErrorStatus(
-      withRouteMissCacheControl(renderedPageResponse, isNonHtmlSubresourceMiss),
+      withRouteMissCacheControl(renderedPageResponse, isNonHtmlSubresourceMiss, isHeadRequest),
       // Next.js reads the segment header only on a prefetch.
       isRscRequest &&
         request.headers.get(NEXT_ROUTER_PREFETCH_HEADER) === "1" &&

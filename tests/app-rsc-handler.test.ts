@@ -6597,13 +6597,15 @@ describe("createAppRscHandler", () => {
     // Next.js's router-server.ts 404 case answers a subresource with the
     // plain-text 404, setting its status and content type after middleware's.
     it.each([
-      ["page", false],
-      ["page", true],
-      ["route handler", false],
-      ["route handler", true],
+      ["page", false, "GET"],
+      ["page", true, "GET"],
+      ["page", true, "HEAD"],
+      ["route handler", false, "GET"],
+      ["route handler", true, "GET"],
+      ["route handler", true, "HEAD"],
     ])(
-      "keeps a %s rejection's plain-text 404 over a middleware status (staged: %s)",
-      async (kind, staged) => {
+      "keeps a %s rejection's plain-text 404 over a middleware status (staged: %s, %s)",
+      async (kind, staged, method) => {
         const handlerRoute = createPageRoute({
           __loadPage: undefined,
           isDynamic: true,
@@ -6651,6 +6653,7 @@ describe("createAppRscHandler", () => {
         const response = await handler(
           new Request("https://example.test/docs/products/rejected", {
             headers: { "sec-fetch-dest": "image" },
+            method,
           }),
           null,
           false,
@@ -6667,7 +6670,11 @@ describe("createAppRscHandler", () => {
         );
         expect(response.headers.get("x-subresource-mw")).toBe("1");
         expect(response.headers.has(VINEXT_ROUTE_MISS_HEADER)).toBe(false);
-        await expect(response.text()).resolves.toBe("Not Found");
+        if (method === "HEAD") {
+          expect(response.body).toBeNull();
+        } else {
+          await expect(response.text()).resolves.toBe("Not Found");
+        }
       },
     );
 
