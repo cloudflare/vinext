@@ -311,10 +311,17 @@ export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
   }
 
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
-    const { getDataCacheHandler, readPrerenderedStaticPage } = await import("./cache-handler.js");
-    // A custom data cache never stores automatically static pages; serve their
-    // build HTML as `next start` does whatever the cache handler.
-    return (await getDataCacheHandler().get(key, ctx)) ?? readPrerenderedStaticPage(key);
+    const { getDataCacheHandler, isBuiltInMemoryCacheHandler, readPrerenderedStaticPage } =
+      await import("./cache-handler.js");
+    const handler = getDataCacheHandler();
+    // `next start` serves an automatically static page's build HTML whatever
+    // the cache handler, without asking it. A custom handler never stores these
+    // pages, so whatever it holds under the key isn't this build's page. The
+    // built-in memory handler reads the build HTML on a miss itself.
+    if (ctx?.autoExport === true && !isBuiltInMemoryCacheHandler(handler)) {
+      return readPrerenderedStaticPage(key);
+    }
+    return handler.get(key, ctx);
   }
 
   async set(

@@ -48,10 +48,7 @@ import { registerCdnPurgeRoutes } from "../packages/vinext/src/shims/cdn-purge-r
 import { setHeadersAccessPhase } from "../packages/vinext/src/shims/headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import { readPrerenderedPagesValue } from "../packages/vinext/src/server/prerendered-pages.js";
-import {
-  NoOpCacheHandler,
-  setPrerenderedPagesReader,
-} from "../packages/vinext/src/shims/cache-handler.js";
+import { setPrerenderedPagesReader } from "../packages/vinext/src/shims/cache-handler.js";
 
 function resetAdapters(): void {
   setDataCacheHandler(new MemoryCacheHandler());
@@ -85,7 +82,7 @@ describe("MemoryCacheHandler prerendered Pages reader", () => {
           autoExport: false,
         }),
       has: () => true,
-      supersede: () => {},
+      supersede: () => [],
     });
     return new MemoryCacheHandler().get("pages:/page");
   }
@@ -136,29 +133,108 @@ describe("DefaultCdnCacheAdapter prerendered Pages output with a custom data cac
             })
           : null,
       has: (key) => key === "pages:/page",
-      supersede: () => {},
+      supersede: () => [],
     });
   }
 
   afterEach(() => setPrerenderedPagesReader(undefined));
 
-  it("serves an automatically static page from the build when the handler misses", async () => {
-    setDataCacheHandler(new NoOpCacheHandler());
+  // A durable handler can hold an older entry under the same key, for example
+  // from a deployment with the same build ID where the page had getStaticProps.
+  function handlerWithEntry(): CacheHandler {
+    return {
+      get: async () => ({
+        lastModified: 1,
+        value: { kind: "PAGES", html: "<p>old</p>", pageData: {}, headers: undefined, status: 200 },
+      }),
+      set: async () => {},
+      revalidateTag: async () => {},
+    };
+  }
+
+  it("serves an automatically static page from the build without asking the handler", async () => {
+    const handler = handlerWithEntry();
+    const get = vi.spyOn(handler, "get");
+    setDataCacheHandler(handler);
     installReader(true);
     const adapter = new DefaultCdnCacheAdapter();
     expect(adapter.hasPrerenderedPages).toBe(true);
-    expect(await adapter.get("pages:/page")).toEqual({
+    expect(await adapter.get("pages:/page", { autoExport: true })).toEqual({
       lastModified: 1_000,
       value: { kind: "PAGES", html, pageData: {}, headers: undefined, status: 200 },
       cacheControl: { revalidate: false },
     });
-    expect(await adapter.get("pages:/other")).toBeNull();
+    expect(await adapter.get("pages:/other", { autoExport: true })).toBeNull();
+    expect(get).not.toHaveBeenCalled();
   });
 
   it("leaves getStaticProps output to the custom handler", async () => {
-    setDataCacheHandler(new NoOpCacheHandler());
+    setDataCacheHandler(handlerWithEntry());
     installReader(false);
-    expect(await new DefaultCdnCacheAdapter().get("pages:/page")).toBeNull();
+    const adapter = new DefaultCdnCacheAdapter();
+    // Not automatically static: no build HTML, even when the route is.
+    expect(await adapter.get("pages:/page", { autoExport: true })).toBeNull();
+    // An ordinary lookup reads the handler, not the build output.
+    installReader(true);
+    expect(await adapter.get("pages:/page")).toMatchObject({ value: { html: "<p>old</p>" } });
+  });
+});
+
+// Next.js rewrites the one page file every `i18n.domains` host reads, so a
+// regeneration under one key retires the artifact under all of them.
+describe("MemoryCacheHandler prerendered artifact under several keys", () => {
+  afterEach(() => setPrerenderedPagesReader(undefined));
+
+  it("drops the copies under its other keys when one key is written", async () => {
+    const aliases = new Set(["pages:/page::locale", "pages:/page::domain"]);
+    setPrerenderedPagesReader({
+      read: (key) =>
+        aliases.has(key)
+          ? Promise.resolve({
+              value: {
+                kind: "PAGES",
+                html: "<p>built</p>",
+                pageData: {},
+                headers: undefined,
+                status: 200,
+              },
+              cacheControl: { revalidate: false },
+              lastModified: Date.now(),
+              autoExport: false,
+            })
+          : null,
+      has: (key) => aliases.has(key),
+      supersede: (key) => {
+        if (!aliases.has(key)) return [];
+        const keys = [...aliases];
+        aliases.clear();
+        return keys;
+      },
+    });
+    const handler = new MemoryCacheHandler();
+    await handler.set("pages:/other", {
+      kind: "PAGES",
+      html: "<p>other</p>",
+      pageData: {},
+      headers: undefined,
+      status: 200,
+    });
+    expect(await handler.get("pages:/page::locale")).toMatchObject({
+      value: { html: "<p>built</p>" },
+    });
+
+    await handler.set("pages:/page::domain", {
+      kind: "PAGES",
+      html: "<p>new</p>",
+      pageData: {},
+      headers: undefined,
+      status: 200,
+    });
+    expect(await handler.get("pages:/page::domain")).toMatchObject({
+      value: { html: "<p>new</p>" },
+    });
+    expect(await handler.get("pages:/page::locale")).toBeNull();
+    expect(await handler.get("pages:/other")).toMatchObject({ value: { html: "<p>other</p>" } });
   });
 });
 

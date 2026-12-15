@@ -142,11 +142,12 @@ describe.each<Setup>([
     /** A GET request, on the setup's domain when it has one (fetch can't set Host). */
     function get(
       pathname: string,
+      host: string | null = domain ?? null,
     ): Promise<{ status: number; cache: string | null; html: string }> {
       return new Promise((resolve, reject) => {
         const request = http.get(
           `${baseUrl}${pathname}`,
-          domain ? { headers: { host: domain } } : {},
+          host ? { headers: { host } } : {},
           (response) => {
             let html = "";
             response.setEncoding("utf8");
@@ -306,6 +307,12 @@ describe.each<Setup>([
         stale: response.cache === "STALE",
         hasMarker: response.html.includes(MARKER),
       }).toEqual({ stale: false, hasMarker: false });
+      if (domain) {
+        // Next.js rewrites the one page file every host reads: the build
+        // artifact is not served under the locale's own key either.
+        const prefixed = await get(`${localePrefix}/stale`, null);
+        expect(prefixed.html).not.toContain(MARKER);
+      }
     });
   },
 );

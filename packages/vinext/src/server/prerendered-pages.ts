@@ -174,7 +174,9 @@ export function installPrerenderedPagesReader(
   serverDir: string | null,
   i18n?: { domains?: ReadonlyArray<{ domain: string }> } | null,
 ): number {
-  const files = new Map<string, { file: string; route: PrerenderManifestRoute }>();
+  // Every key of an entry shares one object, so superseding one key retires
+  // them all: Next.js rewrites the one page file every domain reads.
+  const files = new Map<string, { file: string; route: PrerenderManifestRoute; keys: string[] }>();
   const manifest = serverDir
     ? readPrerenderManifest(path.join(serverDir, "vinext-prerender.json"))
     : null;
@@ -184,18 +186,18 @@ export function installPrerenderedPagesReader(
       if (route.status !== "rendered" || route.router !== "pages") continue;
       if (typeof route.revalidate === "number" && route.revalidate <= 0) continue;
       const pathname = route.path ?? route.route;
+      const keys = [prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId)];
+      if (route.locale) {
+        for (const { domain } of i18n?.domains ?? []) {
+          keys.push(prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId, domain));
+        }
+      }
       const entry = {
         file: path.join(prerenderDir, getOutputPath(pathname, manifest.trailingSlash ?? false)),
         route,
+        keys,
       };
-      files.set(prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId), entry);
-      if (!route.locale) continue;
-      for (const { domain } of i18n?.domains ?? []) {
-        files.set(
-          prerenderedPagesCacheKey(pathname, route.locale, manifest.buildId, domain),
-          entry,
-        );
-      }
+      for (const key of keys) files.set(key, entry);
     }
   }
 
@@ -210,7 +212,9 @@ export function installPrerenderedPagesReader(
           },
           has: (key) => files.has(key),
           supersede(key) {
-            files.delete(key);
+            const keys = files.get(key)?.keys ?? [];
+            for (const alias of keys) files.delete(alias);
+            return keys;
           },
         },
   );

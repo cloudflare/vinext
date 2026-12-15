@@ -130,6 +130,8 @@ type MemoryEntry = {
   revalidateAt: number | null;
   expireAt: number | null;
   cacheControl?: CacheControlMetadata;
+  /** A copy of a prerendered build artifact, read on a miss. */
+  prerendered?: true;
 };
 
 const DEFAULT_MEMORY_CACHE_MAX_SIZE = 50 * 1024 * 1024;
@@ -229,10 +231,13 @@ export type PrerenderedPagesReader = {
   has(key: string): boolean;
   /**
    * A newer value was written for `key`: never serve its build artifact again,
+   * under any of its keys (a localized page has one per `i18n.domains` host),
    * even when memory keeps none of the newer value. Next.js rewrites the file
    * instead; vinext leaves the build output alone.
+   *
+   * @returns Every key the artifact was served under, `key` among them.
    */
-  supersede(key: string): void;
+  supersede(key: string): readonly string[];
 };
 
 // Shared across module instances: the Node production server installs the
@@ -264,6 +269,11 @@ export function hasPrerenderedPagesReader(): boolean {
   return getPrerenderedPagesReader() !== undefined;
 }
 
+/** Whether `handler` is the built-in memory handler, from any module instance. */
+export function isBuiltInMemoryCacheHandler(handler: CacheHandler): boolean {
+  return (handler as unknown as Record<PropertyKey, unknown>)[MEMORY_CACHE_HANDLER_BRAND] === true;
+}
+
 /**
  * An automatically static page's prerendered HTML, for a data cache other than
  * the built-in memory handler (which reads it on a miss itself). Next.js serves
@@ -275,10 +285,6 @@ export function hasPrerenderedPagesReader(): boolean {
 export async function readPrerenderedStaticPage(key: string): Promise<CacheHandlerValue | null> {
   const reader = getPrerenderedPagesReader();
   if (!reader) return null;
-  const handler = globalHandlers[HANDLER_KEY] as unknown as
-    | Record<PropertyKey, unknown>
-    | undefined;
-  if (handler?.[MEMORY_CACHE_HANDLER_BRAND] === true) return null;
   const pending = reader.read(key);
   const entry = pending ? await pending : null;
   if (!entry?.autoExport) return null;
@@ -346,6 +352,7 @@ export class MemoryCacheHandler implements CacheHandler {
           { cacheControl: prerendered.cacheControl },
           prerendered.lastModified || Date.now(),
         );
+        if (entry) entry.prerendered = true;
         // Like Next.js's FileSystemCache, serve what was read even when the
         // memory limit keeps none of it; the next miss reads it again.
         this.storeEntry(key, entry);
@@ -473,7 +480,11 @@ export class MemoryCacheHandler implements CacheHandler {
     data: IncrementalCacheValue | null,
     ctx?: Record<string, unknown>,
   ): Promise<void> {
-    getPrerenderedPagesReader()?.supersede(key);
+    // Next.js rewrites the one page file every domain reads; drop the copies
+    // of the build artifact memory holds under its other keys too.
+    for (const alias of getPrerenderedPagesReader()?.supersede(key) ?? []) {
+      if (alias !== key && this.store.get(alias)?.prerendered) this.deleteEntry(alias);
+    }
     this.storeEntry(key, this.createEntry(data, ctx));
   }
 

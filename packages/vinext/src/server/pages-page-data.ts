@@ -266,7 +266,8 @@ export type ResolvePagesPageDataOptions = {
   /** Build-time default locale, which can differ from a domain's render default. */
   staticPathsDefaultLocale?: string;
   isrCacheKey: (router: string, pathname: string) => string;
-  isrGet: (key: string) => Promise<ISRCacheEntry | null>;
+  /** `ctx.autoExport` marks the lookup of an automatically static page's prerendered HTML. */
+  isrGet: (key: string, ctx?: { autoExport?: boolean }) => Promise<ISRCacheEntry | null>;
   hasPrerenderedPages?: boolean;
   isrSet: (
     key: string,
@@ -1193,6 +1194,7 @@ export async function resolvePagesPageData(
   ) {
     const cached = await options.isrGet(
       options.isrCacheKey("pages", options.isrCachePathname ?? options.routeUrl.split("?")[0]),
+      { autoExport: true },
     );
     const value = cached?.value.value;
     if (cached && !cached.isStale && !cached.isExpired && value?.kind === "PAGES") {
