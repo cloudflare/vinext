@@ -7,6 +7,7 @@ import {
   getDataCacheHandler,
   getUseCacheHandler,
   getUseCacheHandlers,
+  registerDataCacheHandler,
   registerLazyDataCacheHandler,
   setDataCacheHandler,
   type CacheHandler,
@@ -425,6 +426,71 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(runs).toBe(2);
     });
 
+    // Next.js computes a generation's specific key from the known root param
+    // names and starts its write, recording its pending set, in the same turn.
+    it("writes a generation's entry under the root param key it claimed", async () => {
+      const handler = getUseCacheHandler("");
+      const writes: string[] = [];
+      const set = handler.set.bind(handler);
+      const spy = vi.spyOn(handler, "set").mockImplementation(async (key, data, ctx) => {
+        if (data?.kind === "FETCH" && data.data.body !== "") writes.push(key);
+        return set(key, data, ctx);
+      });
+      try {
+        let reads: "lang" | "country" | "region" = "lang";
+        let blockEncoding = false;
+        const encoding = deferred();
+        const encodingStarted = deferred();
+        let runs = 0;
+        const id = "test:default-kind-root-param-claimed-key";
+        const cached = registerCachedFunction(
+          async () => {
+            const lang = await getRootParam("lang");
+            const suffix = reads === "lang" ? "" : `-${String(await getRootParam(reads))}`;
+            return `${String(lang)}${suffix}-${++runs}`;
+          },
+          id,
+          undefined,
+          {
+            serverReferenceId: id,
+            encodeInvocation: async () => {
+              if (blockEncoding) {
+                blockEncoding = false;
+                encodingStarted.resolve();
+                await encoding.promise;
+              }
+              return "encoded";
+            },
+          },
+        );
+        const withParams = (params: Record<string, string>) =>
+          inDynamicRender(() => runWithRootParamsScope(params, () => cached()));
+
+        expect(await withParams({ lang: "de", country: "de", region: "eu" })).toBe("de-1");
+
+        // Claims the "lang" + "country" key, then waits before writing.
+        reads = "country";
+        blockEncoding = true;
+        const first = withParams({ lang: "en", country: "us", region: "eu" });
+        await encodingStarted.promise;
+
+        // Another generation discovers "region" meanwhile, and a call for the
+        // first one's params then reads (and generates) the "region" key.
+        reads = "region";
+        expect(await withParams({ lang: "fr", country: "fr", region: "eu" })).toBe("fr-eu-3");
+        expect(await withParams({ lang: "en", country: "us", region: "eu" })).toBe("en-eu-4");
+
+        encoding.resolve();
+        expect(await first).toBe("en-us-2");
+        // Each generation wrote a key of its own, rather than the first racing
+        // the last for the "region" key it never claimed.
+        expect(writes).toHaveLength(4);
+        expect(new Set(writes).size).toBe(4);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it("refreshes a tag-stale entry once, and later reads wait for the refresh", async () => {
       const refresh = deferred();
       const started = deferred();
@@ -693,6 +759,58 @@ describe('"use cache" handler routing without an adapter', () => {
       expect(await inDynamicRender(() => plain())).toBe("plain-1");
       expect(plainRuns).toBe(1);
     } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
+  // Instrumentation (and middleware) can run plain "use cache" before a request
+  // registers the configured adapter. Next.js sets its default handler up
+  // before either runs, so their entries are still there for the render.
+  it('keeps plain "use cache" entries made before an adapter is registered', async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+      "vinext.useCacheDefaultHandler",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheTag("before-adapter-tag");
+        cacheLife({ revalidate: 1, expire: 60 });
+        return `value-${++runs}`;
+      }, "test:plain-before-adapter");
+
+      // Instrumentation, with no data handler registered yet.
+      expect(await cached()).toBe("value-1");
+
+      const adapter = new RemoteAdapter();
+      registerDataCacheHandler(() => adapter);
+      expect(getDataCacheHandler()).toBe(adapter);
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(runs).toBe(1);
+      expect(adapter.calls).toEqual([]);
+
+      // The store is the default kind's alone now: past its revalidate time an
+      // entry is a miss, and tag revalidation still reaches it.
+      vi.setSystemTime(Date.now() + 1_500);
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      await inRequest(async () => revalidateTag("before-adapter-tag", { expire: 0 }));
+      vi.setSystemTime(Date.now() + 10);
+      expect(await inDynamicRender(() => cached())).toBe("value-3");
+      expect(adapter.calls).toEqual([]);
+    } finally {
+      vi.useRealTimers();
       keys.forEach((key, index) => {
         if (previous[index] === undefined) delete globals[key];
         else globals[key] = previous[index];

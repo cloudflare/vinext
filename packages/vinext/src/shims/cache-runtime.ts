@@ -985,22 +985,27 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           (value) => serializeCacheResult(value, rsc),
         );
 
-        let rootParamNames = knownRootParamsByFunctionId.get(id);
-        if (ctx.readRootParamNames && ctx.readRootParamNames.size > 0) {
-          if (rootParams) {
-            // Once these names are published, a call reads the root param's own key
-            // first. Like Next.js, which starts that key's write (recording its
-            // pending set) in the same turn, claim it before publishing them.
-            const names = new Set([...(rootParamNames ?? []), ...ctx.readRootParamNames]);
-            // This call generates either way: another holder's write isn't awaited.
-            void claimPendingUseCacheGeneration(
-              handler,
-              coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, names),
-              generation,
-            );
-          }
-          rootParamNames = addKnownRootParamNames(id, ctx.readRootParamNames);
+        // A copy: the shared set can grow while this call awaits below, and its
+        // write must land on the key it claims here.
+        const knownNames = knownRootParamsByFunctionId.get(id);
+        const readNames = ctx.readRootParamNames;
+        const rootParamNames =
+          readNames && readNames.size > 0
+            ? new Set([...(knownNames ?? []), ...readNames])
+            : knownNames && new Set(knownNames);
+        if (rootParams && rootParamNames && rootParamNames.size > 0) {
+          // Once these names are published, a call reads the root param's own key
+          // first. Like Next.js, which computes that key and starts its write
+          // (recording its pending set) in the same turn, claim it before
+          // publishing them. This call generates either way: another holder's
+          // write isn't awaited.
+          void claimPendingUseCacheGeneration(
+            handler,
+            coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, rootParamNames),
+            generation,
+          );
         }
+        if (readNames && readNames.size > 0) addKnownRootParamNames(id, readNames);
 
         if (propagate) {
           // Bubble the cache scope's tags up to the surrounding request so the
