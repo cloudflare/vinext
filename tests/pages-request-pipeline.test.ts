@@ -535,6 +535,42 @@ describe("middleware", () => {
     await expect(deleted.response.text()).resolves.toBe("{}");
   });
 
+  // A Pages Worker returns the pipeline's Response as built, and its response
+  // stage has already dropped the page handler's HEAD body.
+  it.each([
+    [
+      "a stale data URL",
+      "/_next/data/stale/journal.json",
+      { dataNotFoundResponse: new Response("{}", { status: 404 }), isDataReq: true },
+    ],
+    ["a path outside the basePath", "/missing.png", { basePath: "/app", hadBasePath: false }],
+    [
+      "an unmatched path",
+      "/missing.png",
+      { renderPage: vi.fn(async () => new Response(null, { status: 404 })) },
+    ],
+  ])("answers a subresource HEAD for %s without a body", async (_name, pathname, overrides) => {
+    const result = await runPagesRequest(
+      new Request(`http://localhost${pathname}`, {
+        headers: { "Sec-Fetch-Dest": "image" },
+        method: "HEAD",
+      }),
+      baseDeps({
+        ...overrides,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          status: 201,
+          responseHeaders: [["x-mw-seen", "1"]],
+        }),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(result.response.headers.get("x-mw-seen")).toBe("1");
+    expect(result.response.body).toBeNull();
+  });
+
   it("adds the final matched path to rewritten data responses", async () => {
     const result = await runPagesRequest(
       makeRequest("/ssr-page"),

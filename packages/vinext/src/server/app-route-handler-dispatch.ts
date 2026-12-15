@@ -349,7 +349,9 @@ async function dispatchAppRouteHandlerImpl(
       // 404 case sets the status and content type after middleware's.
       const finalized = finalizeFrameworkResponse(notFoundStaticAssetResponse());
       finalized.body?.cancel().catch(() => {});
-      return markRouteMissResponse(notFoundStaticAssetResponse(finalized.headers));
+      return markRouteMissResponse(
+        notFoundStaticAssetResponse(finalized.headers, options.request.method),
+      );
     }
     if (!options.renderNotFound) {
       return markRouteMissResponse(finalizeFrameworkResponse(notFoundResponse()));

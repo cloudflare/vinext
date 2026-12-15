@@ -673,7 +673,7 @@ export function createPagesPageHandler(
       // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
       // its `_next/data` miss response too.
       if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
-        return notFoundStaticAssetResponse();
+        return notFoundStaticAssetResponse(undefined, request.method);
       }
       if (isDataReq) {
         return buildNextDataNotFoundResponse();
@@ -1345,7 +1345,7 @@ export function createPagesPageHandler(
           pageDataResult.noFallback &&
           isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
         ) {
-          return notFoundStaticAssetResponse();
+          return notFoundStaticAssetResponse(undefined, request.method);
         }
 
         if (pageDataResult.kind === "notFound") {

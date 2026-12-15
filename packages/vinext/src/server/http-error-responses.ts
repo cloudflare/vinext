@@ -89,16 +89,19 @@ export function notFoundResponse(init?: ErrorResponseInit): Response {
  *   res.setHeader('Content-Type', 'text/plain; charset=utf-8')
  *   res.end('Not Found')
  *
+ * Pass the request `method` to answer a HEAD request without a body: a
+ * Worker returns the Response as built, and its split stages drop HEAD bodies.
+ *
  * @see packages/next/src/server/lib/router-server.ts in `.nextjs-ref`
  */
-export function notFoundStaticAssetResponse(headers?: HeadersInit): Response {
+export function notFoundStaticAssetResponse(headers?: HeadersInit, method?: string): Response {
   const responseHeaders = new Headers(headers);
   responseHeaders.delete("content-encoding");
   responseHeaders.delete("content-length");
   responseHeaders.delete("transfer-encoding");
   responseHeaders.set("Content-Type", "text/plain; charset=utf-8");
   responseHeaders.set("Cache-Control", "private, no-cache, no-store, max-age=0, must-revalidate");
-  return new Response("Not Found", {
+  return new Response(method?.toUpperCase() === "HEAD" ? null : "Not Found", {
     status: 404,
     headers: responseHeaders,
   });

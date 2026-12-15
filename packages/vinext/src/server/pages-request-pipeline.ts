@@ -806,7 +806,7 @@ export async function runPagesRequest(
     return {
       type: "response",
       response: isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
-        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders))
+        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
         : mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
     };
   }
@@ -959,20 +959,19 @@ export async function runPagesRequest(
   // middleware next() headers) on the outside-basePath 404.
   // A subresource (an image, a font...) also gets the plain-text 404, as in
   // Next.js's router-server.ts `isNonHtmlSecFetchDest()` check.
-  const isPlainTextNotFound = () =>
-    isMissingBuildAsset() ||
-    isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"));
   const outOfBasePathNotFound = (): PagesPipelineResult => ({
     type: "response",
-    response: isPlainTextNotFound()
+    response: isMissingBuildAsset()
       ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders))
-      : mergeHeaders(
-          new Response("This page could not be found", {
-            status: 404,
-            headers: { "Content-Type": "text/html; charset=utf-8" },
-          }),
-          middlewareHeaders,
-        ),
+      : isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
+        : mergeHeaders(
+            new Response("This page could not be found", {
+              status: 404,
+              headers: { "Content-Type": "text/html; charset=utf-8" },
+            }),
+            middlewareHeaders,
+          ),
   });
 
   const handleResolvedApiRoute = async (): Promise<PagesPipelineResult | null> => {
@@ -1347,7 +1346,10 @@ export async function runPagesRequest(
     ) {
       const merged = mergeHeaders(response, middlewareHeaders);
       merged.body?.cancel().catch(() => {});
-      return { type: "response", response: notFoundStaticAssetResponse(merged.headers) };
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(merged.headers, request.method),
+      };
     }
 
     const matchedPathHeaders = { ...middlewareHeaders };

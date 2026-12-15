@@ -225,7 +225,7 @@ export function buildStaleNextDataNotFoundResponse(
   secFetchDest: string | string[] | null | undefined,
 ): Response {
   return isNonHtmlSubresourceRequest(method, secFetchDest)
-    ? notFoundStaticAssetResponse()
+    ? notFoundStaticAssetResponse(undefined, method)
     : buildNextDataNotFoundResponse();
 }
 

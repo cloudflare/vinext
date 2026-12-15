@@ -6678,6 +6678,34 @@ describe("createAppRscHandler", () => {
       },
     );
 
+    // A Worker returns the handler's Response as built, without a split
+    // stage's wrapper that drops HEAD bodies.
+    it.each(["GET", "HEAD"])(
+      "answers an unmatched subresource %s with the plain-text 404",
+      async (method) => {
+        const handler = createHandler({ configHeaders, matchRoute });
+
+        const response = await handler(
+          new Request("https://example.test/docs/missing.png", {
+            headers: { "sec-fetch-dest": "image" },
+            method,
+          }),
+          null,
+        );
+
+        expect(response.status).toBe(404);
+        expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        if (method === "HEAD") {
+          expect(response.body).toBeNull();
+        } else {
+          await expect(response.text()).resolves.toBe("Not Found");
+        }
+      },
+    );
+
     it("sends a staged RSC not-found without the rejected params", async () => {
       const handler = createHandler({
         configHeaders: [],

@@ -1515,7 +1515,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
         options.clearRequestContext();
         const headers = new Headers();
         mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
-        return markRouteMissResponse(notFoundStaticAssetResponse(headers));
+        return markRouteMissResponse(notFoundStaticAssetResponse(headers, options.request.method));
       }
       const renderedNotFound = await options.renderHttpAccessFallbackPage(
         404,
