@@ -114,7 +114,14 @@ async function fontCssReferences(baseUrl: string) {
     )
   ).find(({ css }) => /@font-face[^}]*font-root\./.test(css))?.href;
   const payload = await (await fetchRsc(baseUrl, "/b")).text();
+  // The root layout's `rootFont` and `(a)`'s `aFont` both set `--font-shared`.
+  // vinext also sets a font's variable on `:root`, once per render, from the
+  // first font to claim it: the root layout's. (A build minifies linked CSS.)
+  const sharedVariableOnRoot = [
+    ...document.css.matchAll(/:root\s*\{\s*--font-shared:\s*["']?([^"',;}]+)/g),
+  ].map(([, family]) => family);
   return {
+    sharedVariableOnRoot,
     fontFaceInDocument: html.split("@font-face").length - 1,
     fontFaceRulesLinked: document.css.match(/@font-face\s*\{[^}]*\}/g)?.length ?? 0,
     rootStylesheetLinked: rootHref !== undefined,
@@ -125,6 +132,7 @@ async function fontCssReferences(baseUrl: string) {
 }
 
 const EXPECTED_FONT_CSS_REFERENCES = {
+  sharedVariableOnRoot: ["rootFont"],
   fontFaceInDocument: 0,
   // The root layout's rule and `(a)`'s.
   fontFaceRulesLinked: 2,
