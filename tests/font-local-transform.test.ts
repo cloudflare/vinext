@@ -4,6 +4,8 @@ import vinext from "../packages/vinext/src/index.js";
 import { toSlash } from "pathslash";
 import localFont, { getSSRFontStyles } from "../packages/vinext/src/shims/font-local.js";
 import type { Plugin } from "vite-plus";
+import { createLocalFontsPlugin } from "../packages/vinext/src/plugins/fonts.js";
+import { createFontCssStore } from "../packages/vinext/src/plugins/font-css.js";
 
 // ── Helpers ───────────────────────────────────────────────────
 
@@ -770,6 +772,74 @@ describe("vinext:local-fonts plugin", () => {
     expect(result.code).toContain('display: "swap"');
     expect(result.code).toContain("className={inter.variable}");
     expect(result.code).toContain("export default function RootLayout");
+  });
+});
+
+// ── Local font CSS modules ───────────────────────────────────
+
+describe("local font CSS modules", () => {
+  const root = "/project";
+  const ownerFile = `${root}/app/layout.tsx`;
+  const owner = JSON.stringify("app/layout.tsx");
+
+  function transformServerModule(code: string) {
+    const store = createFontCssStore();
+    const plugin = createLocalFontsPlugin("/shims/", {
+      store,
+      fontUtilsPath: "/shims/font-utils.js",
+    });
+    const transform = unwrapHook(plugin.transform);
+    const result = transform.call(
+      { environment: { name: "rsc", config: { root } } },
+      code,
+      ownerFile,
+    );
+    return { code: result?.code as string, css: store.get(ownerFile)?.get("local") ?? "" };
+  }
+
+  function expectCssModuleCall(code: string, binding: string) {
+    expect(code).toMatch(
+      new RegExp(`_vinext: \\{ font: \\{ family: "${binding}", id: "[^"]+", cssModule: true`),
+    );
+  }
+
+  it("records the calls of every local loader binding in source order", () => {
+    // `vinext:font-owner` owns calls through each binding of the default
+    // import. A call left on the runtime path beside linked ones would still
+    // ship its rules in payloads, and could win the cascade out of order.
+    const { code, css } = transformServerModule(
+      [
+        `import first from 'next/font/local';`,
+        `import { default as second } from 'next/font/local';`,
+        `import * as loaders from 'next/font/local';`,
+        `const b = second({ src: './b.woff2', variable: '--font-shared', _vinextOwner: ${owner} });`,
+        `const a = first({ src: './a.woff2', variable: '--font-shared', _vinextOwner: ${owner} });`,
+        `const c = loaders.default({ src: './c.woff2', _vinextOwner: ${owner} });`,
+      ].join("\n"),
+    );
+
+    for (const binding of ["a", "b", "c"]) expectCssModuleCall(code, binding);
+    const b = css.indexOf("./b.woff2");
+    const a = css.indexOf("./a.woff2");
+    const c = css.indexOf("./c.woff2");
+    expect(b).toBeGreaterThan(-1);
+    expect(a).toBeGreaterThan(b);
+    expect(c).toBeGreaterThan(a);
+  });
+
+  it("reads the default and named default bindings of one import", () => {
+    const { code, css } = transformServerModule(
+      [
+        `import first, { default as second } from 'next/font/local';`,
+        `const b = second({ src: './b.woff2', _vinextOwner: ${owner} });`,
+        `const a = first({ src: './a.woff2', _vinextOwner: ${owner} });`,
+      ].join("\n"),
+    );
+
+    expectCssModuleCall(code, "a");
+    expectCssModuleCall(code, "b");
+    expect(css.indexOf("./a.woff2")).toBeGreaterThan(css.indexOf("./b.woff2"));
+    expect(css.indexOf("./b.woff2")).toBeGreaterThan(-1);
   });
 });
 

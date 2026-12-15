@@ -1354,13 +1354,28 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
         // `font-local` are still transformed. Mirrors `createGoogleFontsPlugin`.
         if (id.startsWith(shimsDir)) return null;
 
-        // Verify there's actually a default import from next/font/local and
-        // remember its local binding so family payloads only attach to real
-        // localFont calls.
-        const importMatch =
-          /\bimport\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s*(['"])next\/font\/local\2/.exec(code);
-        if (!importMatch) return null;
-        const localFontIdentifier = importMatch[1];
+        // Collect every binding of the default import from next/font/local
+        // (`localFont`, `{ default as x }`, `ns.default`), as `vinext:font-owner`
+        // does, so family payloads only attach to real localFont calls, and
+        // every owned call takes the same path: a call left on the runtime
+        // path beside CSS module ones would apply out of source order.
+        const localFontCallees: string[] = [];
+        const importRe =
+          /\bimport\s+((?:\{[^}]*?\}|[^;\n])+?)\s+from\s*(['"])next\/font\/local(?:\.js)?\2/g;
+        let importMatch;
+        while ((importMatch = importRe.exec(code)) !== null) {
+          const parsed = parseGoogleFontImportClause(importMatch[1]);
+          if (parsed.defaultLocal) localFontCallees.push(escapeRegExp(parsed.defaultLocal));
+          if (parsed.namespaceLocal) {
+            localFontCallees.push(`${escapeRegExp(parsed.namespaceLocal)}\\s*\\.\\s*default`);
+          }
+          for (const spec of parsed.named) {
+            if (!spec.isType && spec.imported === "default") {
+              localFontCallees.push(escapeRegExp(spec.local));
+            }
+          }
+        }
+        if (localFontCallees.length === 0) return null;
 
         const s = new MagicString(code);
         let hasChanges = false;
@@ -1394,8 +1409,10 @@ export function createLocalFontsPlugin(shimsDir: string, fontCss?: FontCssOption
         let cssModuleOwnerKey: string | null = null;
         const moduleKey = toSlash(path.relative(this.environment?.config?.root ?? "", ownerFile));
 
+        // One pass over every callee, so the CSS module keeps the calls'
+        // source order, as the runtime registered them.
         const localFontCallRe = new RegExp(
-          String.raw`(?:^|[;{}\n])\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*${escapeRegExp(localFontIdentifier)}\s*\(\s*(?=\{)`,
+          String.raw`(?:^|[;{}\n])\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:${localFontCallees.join("|")})\s*\(\s*(?=\{)`,
           "g",
         );
         const familyPayloadInsertions = new Set<number>();
