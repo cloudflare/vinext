@@ -1,7 +1,10 @@
 import "./server-globals.js";
 import type { NextI18nConfig } from "../config/next-config.js";
 import { normalizeHost } from "../config/request-context.js";
-import { normalizePathnameForRouteMatchStrict } from "../routing/utils.js";
+import {
+  canonicalizeLocalDestination,
+  normalizePathnameForRouteMatchStrict,
+} from "../routing/utils.js";
 import path from "pathslash";
 import {
   getRequestExecutionContext,
@@ -38,6 +41,7 @@ import { reportRequestError } from "./instrumentation.js";
 import { isValidNavigationSignalError } from "../utils/navigation-signal.js";
 import { frameworkTracer } from "./tracer.js";
 import { logRequestError } from "./request-error-log.js";
+import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 
 export type MiddlewareModule = Record<string, unknown>;
 
@@ -638,6 +642,8 @@ async function executeMiddlewareModule(
     });
   }
   const fetchEvent = new NextFetchEvent({ page: removeTrailingSlash(matchPathname) });
+  // On Node a TRACE request carries a stand-in method; trace the real one.
+  const tracedMethod = fromFetchRequestMethod(options.request.method);
 
   let response: Response | undefined | void;
   try {
@@ -646,10 +652,10 @@ async function executeMiddlewareModule(
         frameworkTracer.trace(
           {
             attributes: {
-              "http.method": options.request.method,
+              "http.method": tracedMethod,
               "http.target": nextRequest.nextUrl.pathname,
             },
-            name: `middleware ${options.request.method}`,
+            name: `middleware ${tracedMethod}`,
             type: "Middleware.execute",
           },
           () => middlewareFn(nextRequest, fetchEvent),
@@ -797,11 +803,15 @@ async function executeMiddlewareModule(
         // but callers (pages pipeline, App Router handler) always operate on
         // basePath-stripped paths. This mirrors the Next.js behavior where the
         // rewrite target is normalized via getNextPathnameInfo before routing.
-        rewriteHadBasePath =
-          !options.basePath || hasBasePath(rewriteParsed.pathname, options.basePath);
+        //
+        // Routed like a request to it, whose unreserved escapes are decoded
+        // at the request boundary, so a rewrite to `/%64ocs/%61bout` is
+        // `/docs/about`, basePath included.
+        const canonicalPathname = canonicalizeLocalDestination(rewriteParsed.pathname);
+        rewriteHadBasePath = !options.basePath || hasBasePath(canonicalPathname, options.basePath);
         const rewritePathname = options.basePath
-          ? stripBasePath(rewriteParsed.pathname, options.basePath)
-          : rewriteParsed.pathname;
+          ? stripBasePath(canonicalPathname, options.basePath)
+          : canonicalPathname;
         rewritePath = rewritePathname + rewriteParsed.search;
       } else {
         // External rewrites are proxied as-is; don't smuggle local query params

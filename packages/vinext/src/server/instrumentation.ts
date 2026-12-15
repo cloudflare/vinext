@@ -41,6 +41,7 @@ import path from "pathslash";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import { ValidFileMatcher } from "../routing/file-matcher.js";
 import { patternToNextFormat } from "../routing/route-validation.js";
+import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 import {
   ensureInstrumentationRegistered,
   traceInstrumentationModuleLoadError,
@@ -204,7 +205,11 @@ export function reportRequestError(
 
   const promise = (async () => {
     try {
-      await handler(error, request, {
+      // On Node a TRACE request's Fetch Request carries a stand-in method;
+      // report the method the client sent, as the Pages handler sees it.
+      const method = fromFetchRequestMethod(request.method);
+      const reportedRequest = method === request.method ? request : { ...request, method };
+      await handler(error, reportedRequest, {
         ...context,
         routePath: patternToNextFormat(context.routePath),
       });

@@ -110,6 +110,33 @@ describe("resolveHybridClientRouteOwner", () => {
     expect(resolveHybridClientRouteOwner("/a/foobar", "")).toBe("app");
   });
 
+  it("owns an unreserved escape as its canonical pathname", () => {
+    // `/%61bout` is a request to `/about`, so the static App route owns it
+    // rather than the dynamic Pages route.
+    installWindow({
+      app: [appRoute(["about"])],
+      pages: [pagesRoute([":slug"])],
+    });
+    expect(resolveHybridClientRouteOwner("/about", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/%61bout", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/%61bout?q=1", "")).toBe("app");
+  });
+
+  it("applies a client rewrite to an unreserved escape of its source", () => {
+    // The server matches config rewrites against the canonical pathname.
+    installWindow({
+      app: [appRoute(["app-destination"])],
+      pages: [pagesRoute([":slug"])],
+      rewrites: {
+        afterFiles: [],
+        beforeFiles: [{ source: "/source", destination: "/app-destination" }],
+        fallback: [],
+      },
+    });
+    expect(resolveHybridClientRouteOwner("/source", "")).toBe("app");
+    expect(resolveHybridClientRouteOwner("/%73ource", "")).toBe("app");
+  });
+
   it("returns 'pages' when only the Pages manifest matched", () => {
     installWindow({
       app: [appRoute(["a"])],

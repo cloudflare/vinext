@@ -344,6 +344,16 @@ describe("normalizeRscRequest — interception context sanitization", () => {
     expect(result.interceptionContextHeader).toBe("/feed/photos/42");
   });
 
+  it("decodes only unreserved escapes in the interception context, like the request pathname", () => {
+    const result = normalized(
+      normalizeRscRequest(
+        req("/page", { "X-Vinext-Interception-Context": "/%66eed/caf%C3%A9/a%2Fb" }),
+        "",
+      ),
+    );
+    expect(result.interceptionContextHeader).toBe("/feed/caf%C3%A9/a%2Fb");
+  });
+
   it("strips null bytes from interception context header to prevent header injection", () => {
     // new Request() rejects \0 in header values, so construct a structural fake.
     const request = {

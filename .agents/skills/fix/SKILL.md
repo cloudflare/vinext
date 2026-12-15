@@ -1,6 +1,6 @@
 ---
 name: fix
-description: Opt-in workflow for fixing one GitHub issue end to end. Invoked only via `/fix <github-issue-url>` (`$fix` in Codex). Reproduces the bug with our own fixtures, implements the root-cause fix, gets clean independent reviews, opens a draft pull request, makes CI green, runs the Big Bonk review loop and marks the PR ready.
+description: Opt-in workflow to fix one GitHub issue end to end via `/fix <github-issue-url>` - reproduce, fix the root cause, review, open a PR, get CI green and Big Bonk approval, mark it ready.
 argument-hint: <github-issue-url>
 disable-model-invocation: true
 metadata:

@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { benchmarkUserEnvironment } from "./benchmark-user.mts";
 import { reportPerformanceSample } from "./report-sample.mjs";
 
 const repositoryRoot = process.env.VINEXT_PERF_TARGET_ROOT ?? process.cwd();
@@ -60,7 +61,17 @@ function buildCommand() {
     };
   }
   return targetUser && !profiling
-    ? { command: "sudo", args: ["-u", targetUser, "--", command.command, ...command.args] }
+    ? {
+        command: "sudo",
+        args: [
+          "-u",
+          targetUser,
+          "--",
+          ...benchmarkUserEnvironment,
+          command.command,
+          ...command.args,
+        ],
+      }
     : command;
 }
 
