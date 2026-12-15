@@ -16,6 +16,7 @@ import {
 } from "../packages/vinext/src/shims/cache-handler.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 import {
   createRequestContext,
@@ -100,6 +101,30 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     expect(await cached("a")).toBe("row:a:1");
     expect(await cached("a")).toBe("row:a:1");
     expect(adapter.calls).toEqual([]);
+  });
+
+  // Other requests wait on a pending generation, so on workerd it must outlive a
+  // canceled request that started it, as other isolate-shared promises do.
+  it("keeps a pending generation running with the starting request's waitUntil", async () => {
+    const release = deferred();
+    let runs = 0;
+    const cached = registerCachedFunction(async () => {
+      const run = ++runs;
+      await release.promise;
+      return `value-${run}`;
+    }, "test:default-kind-pending-wait-until");
+    const kept: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (promise: Promise<unknown>) => void kept.push(promise) };
+
+    const first = runWithExecutionContext(ctx, () => inDynamicRender(() => cached()));
+    await settleMicrotasks();
+    expect(runs).toBe(1);
+    expect(kept).toHaveLength(1);
+
+    const second = inDynamicRender(() => cached());
+    release.resolve();
+    expect(await Promise.all([first, second])).toEqual(["value-1", "value-1"]);
+    await Promise.all(kept);
   });
 
   it('sends "use cache: remote" to the adapter', async () => {
@@ -853,6 +878,52 @@ describe('"use cache" handler routing without an adapter', () => {
       registerDataCacheHandler(() => new RemoteAdapter());
       expect(await inDynamicRender(() => cached())).toBe("value-2");
       expect(await inDynamicRender(() => cached())).toBe("value-3");
+    } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
+  // A module the entry imports (instrumentation, at top level) runs before the
+  // entry's body configures cacheMaxMemorySize.
+  it("resizes a fallback memory handler made before cacheMaxMemorySize is configured", async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+      "vinext.useCacheDefaultHandler",
+      "vinext.useCacheDefaultHandlerMaxSize",
+      "vinext.implicitFallbackCacheHandler",
+      "vinext.implicitFallbackCacheHandlerMaxSize",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      let keptRuns = 0;
+      const kept = registerCachedFunction(
+        async () => `kept-${++keptRuns}`,
+        "test:fallback-before-size-kept",
+      );
+      let resizedRuns = 0;
+      const resized = registerCachedFunction(
+        async () => `resized-${++resizedRuns}`,
+        "test:fallback-before-size-resized",
+      );
+
+      // The default size: the fallback and its entries are kept.
+      expect(await kept()).toBe("kept-1");
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      expect(await kept()).toBe("kept-1");
+
+      // Size zero: nothing is stored from then on.
+      expect(await resized()).toBe("resized-1");
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });
+      expect(await resized()).toBe("resized-2");
+      expect(await resized()).toBe("resized-3");
     } finally {
       keys.forEach((key, index) => {
         if (previous[index] === undefined) delete globals[key];

@@ -526,10 +526,23 @@ class LazyDataCacheHandler implements CacheHandler {
   }
 }
 
+// The fallback `getActiveHandler` created because nothing was registered, and
+// the size it was made at. A module an entry imports can run "use cache" before
+// the entry's body configures `cacheMaxMemorySize`; a different size then
+// replaces this fallback.
+const IMPLICIT_FALLBACK_HANDLER_KEY = Symbol.for("vinext.implicitFallbackCacheHandler");
+const IMPLICIT_FALLBACK_MAX_SIZE_KEY = Symbol.for("vinext.implicitFallbackCacheHandlerMaxSize");
+
 function getActiveHandler(): CacheHandler {
-  return (
-    globalHandlers[HANDLER_KEY] ?? (globalHandlers[HANDLER_KEY] = createFallbackMemoryHandler())
+  const active = globalHandlers[HANDLER_KEY];
+  if (active) return active;
+  const fallback = createFallbackMemoryHandler();
+  globalHandlers[HANDLER_KEY] = fallback;
+  globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY] = fallback;
+  globalSizes[IMPLICIT_FALLBACK_MAX_SIZE_KEY] = resolveMemoryCacheMaxSize(
+    globalSizes[DEFAULT_KIND_MAX_SIZE_KEY],
   );
+  return fallback;
 }
 
 // Plain "use cache" (Next's `cacheHandlers.default`) keeps its entries in this
@@ -606,9 +619,13 @@ export function claimPendingUseCacheGeneration(
   if (!pending) return undefined;
   const holder = pending.get(key);
   if (holder) return holder;
-  const done = settled.then(
-    () => undefined,
-    () => undefined,
+  // Other requests await it: on workerd, keep the generation running if its own
+  // request is canceled, and resume each waiter in its own request.
+  const done = shareIsolatePromise(
+    settled.then(
+      () => undefined,
+      () => undefined,
+    ),
   );
   pending.set(key, done);
   void done.then(() => {
@@ -688,6 +705,20 @@ export function configureUseCacheMemorySize(options?: MemoryCacheHandlerOptions)
   if (globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] !== maxSize) {
     globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] = maxSize;
     delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  }
+  // A fallback made before this ran, at another size, is made again at this one
+  // on next use. A registered handler is kept.
+  const implicit = globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY];
+  if (
+    implicit &&
+    globalHandlers[HANDLER_KEY] === implicit &&
+    globalSizes[IMPLICIT_FALLBACK_MAX_SIZE_KEY] !== maxSize
+  ) {
+    delete globalHandlers[HANDLER_KEY];
+    delete globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY];
+    if (globalHandlers[DEFAULT_KIND_HANDLER_KEY] === implicit) {
+      delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+    }
   }
 }
 
