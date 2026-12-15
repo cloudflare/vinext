@@ -607,8 +607,13 @@ async function handleRequestImpl(
                 options?.noFallbackRoutes?.length ? new Set(options.noFallbackRoutes) : undefined,
               )
             : null;
+        // A route miss (the speculative miss render, the error page that
+        // follows it, a data request's not-found) has no route to admit, so
+        // admission always sends it out with no-store, and a shared lookup
+        // could only miss.
+        const isRouteMiss = typeof matchPageRoute === "function" && matchedPage === null;
         const cache =
-          forceCacheBypass || probeMode
+          forceCacheBypass || probeMode || isRouteMiss
             ? "bypass"
             : getPagesResponseStageCacheDisposition({
                 authorizeOnDemandRevalidate:

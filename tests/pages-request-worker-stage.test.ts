@@ -508,6 +508,43 @@ describe("Pages Worker request stage", () => {
     expect(bodies).toEqual(["payload", "payload"]);
   });
 
+  it.each(["/does-not-exist", "/.env", "/.git/config", "/wp-admin/setup.php"])(
+    "renders a route miss at %s without a shared lookup",
+    async (pathname) => {
+      // A route miss has no route for admission to admit, so its 404 is sent
+      // out with no-store even under a matching next.config policy.
+      mocks.matchPageRoute.mockImplementation(() => null);
+      mocks.configHeaders.push({
+        source: "/:path*",
+        headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+      });
+      const dispatch = vi.fn<DispatchWorkerResponseStage>(
+        async (_request, props) =>
+          new Response(
+            props.kind === "pages-page" && props.renderOptions?.renderErrorPageOnMiss === false
+              ? "miss"
+              : "error page",
+            { status: 404 },
+          ),
+      );
+
+      const response = await handleRequestStage(
+        new Request(`https://example.com${pathname}`),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(response.status).toBe(404);
+      await expect(response.text()).resolves.toBe("error page");
+      // The speculative miss render, then the error page.
+      expect(dispatch.mock.calls.map((call) => call[2])).toEqual([
+        { cache: "bypass" },
+        { cache: "bypass" },
+      ]);
+    },
+  );
+
   it("dispatches authenticated readiness through the response stage", async () => {
     // No Next.js test port applies: independently hosted response stages are
     // a vinext deployment contract.
