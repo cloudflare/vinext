@@ -101,6 +101,51 @@ describe("prerender path manifest", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // A discovery server that exits on its own after the last response is only
+  // seen once close() has collected its exit, so the check has to come after.
+  it("fails path discovery when the server exited before close() collected it", async () => {
+    writeFile("package.json", JSON.stringify({ type: "module" }));
+    writeFile("dist/server/BUILD_ID", "build-a\n");
+    writeFile("dist/server/RSC_BUILD_ID", "rsc-build-a\n");
+    writeFile("dist/server/index.js", "export default {};\n");
+    writeFile(
+      "app/cached/[slug]/page.tsx",
+      [
+        "export function generateStaticParams() { return [{ slug: 'intro' }]; }",
+        "export default function Page() { return null; }",
+      ].join("\n"),
+    );
+
+    let closed = false;
+    vi.resetModules();
+    vi.doMock("../packages/vinext/src/build/prerender-server-pool.js", () => ({
+      startPrerenderProdServer: async () => ({
+        port: 43210,
+        recordRenderError() {},
+        assertHealthy() {
+          if (closed) throw new Error("render worker exited during close()");
+        },
+        async close() {
+          closed = true;
+        },
+      }),
+    }));
+    try {
+      const { emitPrerenderPathManifest } =
+        await import("../packages/vinext/src/build/prerender-paths.js");
+      await expect(
+        emitPrerenderPathManifest({
+          root: tmpDir,
+          buildIdentity: "response-header",
+          responseVary: "verbatim",
+        }),
+      ).rejects.toThrow("render worker exited during close()");
+    } finally {
+      vi.doUnmock("../packages/vinext/src/build/prerender-server-pool.js");
+      vi.resetModules();
+    }
+  });
+
   it("writes concrete warmup paths without rendering page artifacts", async () => {
     writeFile("package.json", JSON.stringify({ type: "module" }));
     writeFile("dist/server/BUILD_ID", "build-a\n");
@@ -1105,6 +1150,7 @@ describe("prerender path manifest", () => {
       "app/blog/[slug]/opengraph-image.tsx",
       "export function generateStaticParams() { return []; }\nexport default function Image() {}",
     );
+    let validateOnlyParams: unknown[] = [{ tag: "news" }];
     const fetchMock = vi.mocked(fetch);
     const defaultFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (input, init) => {
@@ -1137,6 +1183,12 @@ describe("prerender path manifest", () => {
           {
             routePattern: "/feed/(.):id/opengraph-image-abc",
             staticParams: [{ id: "7" }, { id: "a b" }],
+          },
+          // Dynamic config: its params are checked, but no path is warmed.
+          {
+            routePattern: "/tags/:tag/icon",
+            staticParams: validateOnlyParams,
+            validateOnly: true,
           },
         ]);
       }
@@ -1199,6 +1251,28 @@ describe("prerender path manifest", () => {
     expect(new Headers(metadataRequest?.[1]?.headers).get("x-vinext-prerender-secret")).toBe(
       "staged-discovery-secret",
     );
+
+    // Next.js' build (16.2.7, webpack and Turbopack) checks a force-dynamic
+    // route's params too: `A required parameter (tag) was not provided as a
+    // string received number in generateStaticParams for /[tag]/icon`.
+    validateOnlyParams = [{ tag: 1 }];
+    await expect(
+      discoverPrerenderPathManifest({
+        root: tmpDir,
+        pathDiscoveryTarget: { baseUrl: "https://staged.example.workers.dev" },
+      }),
+    ).rejects.toThrow(
+      "Failed to discover warmup path(s) for /tags/:tag/icon: A required parameter (tag) was not provided as a string received number",
+    );
+    // It also builds each path (encodeURIComponent in buildAppStaticPaths)
+    // before the config drops it, so a lone surrogate fails the build.
+    validateOnlyParams = [{ tag: "\uD800" }];
+    await expect(
+      discoverPrerenderPathManifest({
+        root: tmpDir,
+        pathDiscoveryTarget: { baseUrl: "https://staged.example.workers.dev" },
+      }),
+    ).rejects.toThrow("Failed to discover warmup path(s) for /tags/:tag/icon: URI malformed");
   });
 
   it("warms the metadata routes the deployed build serves after the source drops them", async () => {
@@ -2526,8 +2600,9 @@ describe("prerender path manifest", () => {
     expect(manifest?.paths).toEqual(["/news/foo"]);
     expect(manifest?.rscPaths).toEqual(["/news/foo"]);
     expect(manifest?.loadingShellPaths).toEqual(["/news/foo"]);
+    // The layout key carries the route being built, which its root param errors name.
     expect(fetch).toHaveBeenCalledWith(
-      "http://127.0.0.1:43210/__vinext/prerender/static-params?pattern=layouts%3A%5Bcategory%5D",
+      "http://127.0.0.1:43210/__vinext/prerender/static-params?pattern=layouts%3A%5Bcategory%5D&route=%2F%3Acategory%2Ffoo",
       expect.any(Object),
     );
   });

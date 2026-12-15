@@ -1,9 +1,14 @@
 import { describe, expect, it, vi } from "vite-plus/test";
+import {
+  routeStaticParamSets,
+  validateDiscoveredParams,
+} from "../packages/vinext/src/build/prerender.js";
 import { handleAppPrerenderEndpoint } from "../packages/vinext/src/server/app-prerender-endpoints.js";
 import { createAppPrerenderStaticParamsResolver } from "../packages/vinext/src/server/app-prerender-static-params.js";
 import {
   paramsToJson,
   staticParamsFromJson,
+  staticParamsToJson,
   staticPathsFromJson,
 } from "../packages/vinext/src/server/prerender-static-params-json.js";
 import { getRootParam } from "../packages/vinext/src/shims/root-params.js";
@@ -45,8 +50,11 @@ describe("App prerender endpoint helpers", () => {
     const layoutGenerateStaticParams = vi.fn(() => [{ lang: "en", locale: "us" }]);
     const pageGenerateStaticParams = vi.fn(async ({ params }) => {
       const rootLang = await getRootParam("lang");
-      const rootLocale = await getRootParam("locale");
-      return [{ rootLang, rootLocale, slug: `${params.lang}-post` }];
+      // `locale` is not a root param here, so it is not in the scope.
+      expect(() => getRootParam("locale")).toThrow(
+        "the `locale` parameter was not provided by a parent `generateStaticParams`",
+      );
+      return [{ rootLang, slug: `${params.lang}-post` }];
     });
     const resolveStaticParams = createAppPrerenderStaticParamsResolver(
       [layoutGenerateStaticParams, pageGenerateStaticParams],
@@ -54,7 +62,7 @@ describe("App prerender endpoint helpers", () => {
     );
 
     await expect(resolveStaticParams?.({ params: {} })).resolves.toEqual([
-      { lang: "en", locale: "us", rootLang: "en", rootLocale: undefined, slug: "en-post" },
+      { lang: "en", locale: "us", rootLang: "en", slug: "en-post" },
     ]);
     expect(pageGenerateStaticParams).toHaveBeenCalledWith({
       params: { lang: "en", locale: "us" },
@@ -65,7 +73,9 @@ describe("App prerender endpoint helpers", () => {
     const first = vi.fn(async ({ params }) => {
       expect(params).toEqual({ lang: "en", category: "docs" });
       expect(await getRootParam("lang")).toBe("en");
-      expect(await getRootParam("category")).toBeUndefined();
+      expect(() => getRootParam("category")).toThrow(
+        "the `category` parameter was not provided by a parent `generateStaticParams`",
+      );
       return [{ slug: `${params.category}-post` }];
     });
 
@@ -109,6 +119,43 @@ describe("App prerender endpoint helpers", () => {
     expect(response?.status).toBe(500);
     await expect(response?.json()).resolves.toEqual({
       error: "Error: generateStaticParams must return an array of objects",
+    });
+  });
+
+  // Next.js names its work store's route, the page being built, in a root
+  // param error (server/request/root-params.ts), not the layout's segment.
+  it("names the requested route in a shared layout's root param error", async () => {
+    const response = await handleAppPrerenderEndpoint(
+      new Request(
+        "http://localhost/__vinext/prerender/static-params?" +
+          new URLSearchParams({
+            pattern: "layouts:[lang]/[locale]",
+            route: "/:lang/:locale/other/:slug",
+          }),
+      ),
+      {
+        isPrerenderEnabled: () => true,
+        pathname: "/__vinext/prerender/static-params",
+        rootParamNamesByPattern: { "/:lang/:locale": ["lang", "locale"] },
+        staticParamsMap: {
+          "layouts:[lang]/[locale]": createAppPrerenderStaticParamsResolver(
+            [
+              async () => {
+                await getRootParam("lang");
+                return [{ lang: "en", locale: "us" }];
+              },
+            ],
+            ["lang", "locale"],
+          ),
+        },
+      },
+    );
+
+    expect(response?.status).toBe(500);
+    await expect(response?.json()).resolves.toEqual({
+      error: expect.stringContaining(
+        "Route /[lang]/[locale]/other/[slug] used `import('next/root-params').lang()` inside `generateStaticParams`",
+      ),
     });
   });
 
@@ -262,7 +309,10 @@ describe("App prerender endpoint helpers", () => {
       },
     );
 
-    expect(generateStaticParams).toHaveBeenCalledWith({ params: { category: "docs" } });
+    expect(generateStaticParams).toHaveBeenCalledWith({
+      params: { category: "docs" },
+      route: "/blog/:slug",
+    });
     expect(response?.status).toBe(200);
     expect(response?.headers.get("cache-control")).toBe("no-store");
     await expect(response?.json()).resolves.toEqual([{ category: "docs", slug: "hello" }]);
@@ -310,7 +360,7 @@ describe("App prerender endpoint helpers", () => {
       },
     );
 
-    expect(generateStaticParams).toHaveBeenCalledWith({ params: {} });
+    expect(generateStaticParams).toHaveBeenCalledWith({ params: {}, route: "/blog/:slug" });
     expect(response?.status).toBe(200);
   });
 
@@ -421,6 +471,65 @@ describe("App prerender endpoint helpers", () => {
     ]);
   });
 
+  // Next.js 16.2.7 build/static-paths/app.ts: `paramName in params` holds for
+  // a function, symbol or bigint value, so validateParams throws "A required
+  // parameter (slug) was not provided as a string received <type>". Through
+  // JSON the value must keep its type, not be dropped as a missing param.
+  for (const [type, value] of [
+    ["function", () => "a"],
+    ["symbol", Symbol("a")],
+    ["bigint", 1n],
+  ] as const) {
+    it(`reads a ${type} param value back so the build rejects it`, async () => {
+      const appResponse = await handleAppPrerenderEndpoint(
+        new Request("http://localhost/__vinext/prerender/static-params?pattern=/posts/:slug"),
+        {
+          isPrerenderEnabled: () => true,
+          pathname: "/__vinext/prerender/static-params",
+          staticParamsMap: { "/posts/:slug": () => [{ slug: value }] },
+        },
+      );
+      // The build reads the endpoint body as text (build/prerender-paths.ts).
+      const sets = staticParamsFromJson(JSON.parse(await appResponse!.text())) as object[];
+      expect(sets).toHaveLength(1);
+      expect(typeof (sets[0] as { slug: unknown }).slug).toBe(type);
+      expect(() => routeStaticParamSets({ pattern: "/posts/:slug" }, sets)).toThrow(
+        `A required parameter (slug) was not provided as a string received ${type} in generateStaticParams for /posts/[slug]`,
+      );
+
+      const pagesResponse = await handleAppPrerenderEndpoint(
+        new Request("http://localhost/__vinext/prerender/pages-static-paths?pattern=/posts/:slug"),
+        {
+          isPrerenderEnabled: () => true,
+          loadPagesRoutes: async () => [
+            {
+              module: {
+                getStaticPaths: () => ({ fallback: false, paths: [{ params: { slug: value } }] }),
+              },
+              pattern: "/posts/:slug",
+            },
+          ],
+          pathname: "/__vinext/prerender/pages-static-paths",
+          staticParamsMap: {},
+        },
+      );
+      const pagesResult = staticPathsFromJson(JSON.parse(await pagesResponse!.text())) as {
+        paths: [{ params: object }];
+      };
+      expect(() =>
+        validateDiscoveredParams(pagesResult.paths[0].params, "/posts/:slug", "getStaticPaths"),
+      ).toThrow(
+        `A required parameter (slug) was not provided as a string received ${type} in getStaticPaths for /posts/[slug]`,
+      );
+    });
+  }
+
+  it("keeps a bigint param's value", () => {
+    expect(
+      staticParamsFromJson(JSON.parse(JSON.stringify(staticParamsToJson([{ id: 0n }])))),
+    ).toEqual([{ id: 0n }]);
+  });
+
   it("reads each getStaticPaths result property once", async () => {
     let reads = 0;
     const result = {
@@ -464,9 +573,54 @@ describe("App prerender endpoint helpers", () => {
         staticParamsMap: { "/:locale/:slug": generateStaticParams },
       },
     );
-    expect(generateStaticParams).toHaveBeenCalledWith({ params: { locale: undefined } });
+    expect(generateStaticParams).toHaveBeenCalledWith({
+      params: { locale: undefined },
+      route: "/:locale/:slug",
+    });
     expect(generateStaticParams.mock.calls[0]?.[0]).toHaveProperty("params.locale");
   });
+
+  // Next.js passes a layout's params to the child generateStaticParams as
+  // they are, valid or not (build/static-paths/app.ts
+  // generateRouteStaticParams), and validateParams then rejects the composed
+  // set. A value JSON can't carry reaches the child as one of the same type.
+  for (const [type, value] of [
+    ["function", () => "en"],
+    ["symbol", Symbol("en")],
+    ["bigint", 1n],
+    ["object", { lang: "en" }],
+  ] as const) {
+    it(`passes a parent's ${type} param to generateStaticParams`, async () => {
+      const generateStaticParams = vi.fn((_input: { params: Record<string, unknown> }) => [
+        { slug: "a" },
+      ]);
+      const parentParams = staticParamsFromJson(
+        JSON.parse(JSON.stringify(staticParamsToJson([{ lang: value }]))),
+      ) as [Record<string, unknown>];
+      const search = new URLSearchParams({
+        pattern: "/:lang/:slug",
+        parentParams: JSON.stringify(paramsToJson(parentParams[0])),
+      });
+      const response = await handleAppPrerenderEndpoint(
+        new Request(`http://localhost/__vinext/prerender/static-params?${search}`),
+        {
+          isPrerenderEnabled: () => true,
+          pathname: "/__vinext/prerender/static-params",
+          staticParamsMap: { "/:lang/:slug": generateStaticParams },
+        },
+      );
+      expect(typeof generateStaticParams.mock.calls[0]?.[0].params.lang).toBe(type);
+      const childSets = staticParamsFromJson(JSON.parse(await response!.text())) as object[];
+      expect(() =>
+        routeStaticParamSets(
+          { pattern: "/:lang/:slug" },
+          childSets.map((childParams) => ({ ...parentParams[0], ...childParams })),
+        ),
+      ).toThrow(
+        `A required parameter (lang) was not provided as a string received ${type} in generateStaticParams for /[lang]/[slug]`,
+      );
+    });
+  }
 
   it("returns no content when the requested prerender function is absent", async () => {
     const staticParamsResponse = await handleAppPrerenderEndpoint(

@@ -234,6 +234,15 @@ describe("App Router generated manifest construction", () => {
     expect(reactBootstrapIndex).toBeLessThan(browserRuntimeIndex);
   });
 
+  it("canonicalizes the address bar before the App Router browser runtime reads it", () => {
+    const code = generateBrowserEntry();
+    const canonicalLocationIndex = code.indexOf("canonical-location");
+    const browserRuntimeIndex = code.indexOf("app-browser-entry");
+
+    expect(canonicalLocationIndex).toBeGreaterThan(code.indexOf("react-instance-bootstrap"));
+    expect(canonicalLocationIndex).toBeLessThan(browserRuntimeIndex);
+  });
+
   it("embeds only client-safe rewrite data in the App browser entry", () => {
     const code = generateBrowserEntry([], [], {
       afterFiles: [
@@ -2233,7 +2242,10 @@ describe("App Router entry templates", () => {
     expect(code).not.toContain("virtual:vinext-cacheability-manifest");
     expect(code).toContain('dispatchPagesResponseStage(stageRequest, "api")');
     expect(code).toContain(
-      'dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true)',
+      "const route = __pagesRequestEntry.matchPageRoute?.(pagesUrl, stageRequest, excluded)?.route;",
+    );
+    expect(code).toContain(
+      'dispatchPagesResponseStage(stageRequest, "page", route?.dataKind, __pagesRequestEntry.hasRequestAwareDocument, route?.runsInitialProps === true, renderOptions?.reportNoFallback ? { routes: renderOptions.noFallbackRoutes ?? [] } : undefined)',
     );
     expect(code).toContain("buildId: process.env.__VINEXT_BUILD_ID ?? null");
     expect(code).toContain("return __dispatchAppRequestStage(request, ctx, dispatchResponseStage");
@@ -2334,9 +2346,12 @@ describe("App Router entry templates", () => {
       ]);
       const serializedRoutes = code.match(/^const __routes = (.+);$/m)?.[1];
       expect(serializedRoutes).toBeDefined();
+      type Intercept = { forceDynamic: boolean; targetPattern: string };
       const routes = JSON.parse(serializedRoutes!) as Array<{
         forceDynamic: boolean;
         pattern: string;
+        siblingIntercepts?: Intercept[];
+        slots?: Record<string, { intercepts: Intercept[] }>;
       }>;
 
       expect(
@@ -2345,9 +2360,22 @@ describe("App Router entry templates", () => {
         "/api": true,
         "/layout": true,
         "/page": true,
-        "/sibling-intercept": true,
-        "/slot-intercept": true,
+        // An interceptor's config applies only to the render it intercepts.
+        "/sibling-intercept": false,
+        "/slot-intercept": false,
         "/static": false,
+      });
+      const interceptForceDynamic = Object.fromEntries(
+        routes.flatMap((route) =>
+          [
+            ...Object.values(route.slots ?? {}).flatMap((slot) => slot.intercepts),
+            ...(route.siblingIntercepts ?? []),
+          ].map((intercept) => [intercept.targetPattern, intercept.forceDynamic]),
+        ),
+      );
+      expect(interceptForceDynamic).toEqual({
+        "/sibling-intercept/photo": true,
+        "/slot-intercept/photo": true,
       });
     } finally {
       fs.rmSync(tmpDir, { force: true, recursive: true });
@@ -3460,7 +3488,9 @@ describe("Pages Router entry template", () => {
         ["/public.txt"],
       );
 
-      expect(code).toContain('export const buildId = "split-build"');
+      // The build ID comes from the server define, never a literal (#5140).
+      expect(code).toContain("export const buildId = process.env.__VINEXT_BUILD_ID ?? null");
+      expect(code).not.toContain('"split-build"');
       expect(code).toContain("export const hasRequestAwareDocument = true");
       expect(code).toContain('dataKind: "static"');
       expect(code).toContain('pattern: "/api/hello"');
@@ -3699,6 +3729,10 @@ describe("Pages Router entry template", () => {
       expect(hydrateRootIndex).toBeGreaterThanOrEqual(0);
       expect(reactBootstrapIndex).toBeLessThan(userImportIndex);
       expect(userImportIndex).toBeLessThan(hydrateRootIndex);
+      // The address bar is canonical before user instrumentation reads it.
+      const canonicalLocationIndex = code.indexOf("canonical-location");
+      expect(canonicalLocationIndex).toBeGreaterThan(reactBootstrapIndex);
+      expect(canonicalLocationIndex).toBeLessThan(userImportIndex);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -3722,6 +3756,9 @@ describe("Pages Router entry template", () => {
     expect(reactBootstrapIndex).toBeLessThan(instrumentationIndex);
     expect(reactBootstrapIndex).toBeLessThan(pageImportIndex);
     expect(reactBootstrapIndex).toBeLessThan(hydrateRootIndex);
+    const canonicalLocationIndex = code.indexOf("canonical-location");
+    expect(canonicalLocationIndex).toBeGreaterThan(reactBootstrapIndex);
+    expect(canonicalLocationIndex).toBeLessThan(instrumentationIndex);
   });
 
   it("omits the user instrumentation-client import when no file is present", async () => {

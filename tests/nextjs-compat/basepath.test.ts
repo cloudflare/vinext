@@ -14,6 +14,13 @@ import { describe, expect, it } from "vite-plus/test";
 import { applyFileBasedMetadata } from "../../packages/vinext/src/server/file-based-metadata.js";
 import type { MetadataFileRoute } from "../../packages/vinext/src/server/metadata-routes.js";
 
+// Like Next.js's resolveImages for static metadata route files, a file image
+// without a metadataBase resolves against the social-image fallback base, the
+// local server outside development and Vercel.
+function fallbackImageUrl(path: string): string {
+  return `http://localhost:${process.env.PORT || 3000}${path}`;
+}
+
 describe("basePath: file-based metadata", () => {
   it("prefixes opengraph-image URL with basePath", async () => {
     const routes: MetadataFileRoute[] = [
@@ -44,7 +51,7 @@ describe("basePath: file-based metadata", () => {
     const images = result?.openGraph?.images;
     const image = Array.isArray(images) ? images[0] : undefined;
     expect(image && typeof image === "object" && "url" in image ? image.url : undefined).toBe(
-      "/base/metadata/opengraph-image.png?abc123",
+      fallbackImageUrl("/base/metadata/opengraph-image.png?abc123"),
     );
   });
 
@@ -129,7 +136,7 @@ describe("basePath: file-based metadata", () => {
     const images = result?.openGraph?.images;
     const image = Array.isArray(images) ? images[0] : undefined;
     const url = image && typeof image === "object" && "url" in image ? image.url : undefined;
-    expect(url).toBe("/base/blog/opengraph-image?abcd");
+    expect(url).toBe(fallbackImageUrl("/base/blog/opengraph-image?abcd"));
   });
 
   it("does not double-prefix when href already starts with basePath", async () => {

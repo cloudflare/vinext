@@ -16,7 +16,11 @@ import {
   runOutsideWorkStoreScope,
 } from "vinext/shims/internal/work-store-scope";
 
-type GenerateStaticParams = (args: { params: RootParams; rejectEmptyResults?: boolean }) => unknown;
+type GenerateStaticParams = (args: {
+  params: RootParams;
+  rejectEmptyResults?: boolean;
+  route?: string;
+}) => unknown;
 
 export type AppPrerenderStaticParamsMap = Record<string, GenerateStaticParams | null | undefined>;
 export type AppPrerenderRootParamNamesMap = Record<string, readonly string[] | undefined>;
@@ -123,6 +127,7 @@ async function handleStaticParamsEndpoint(
         params,
         pattern,
         rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
+        route: url.searchParams.get("route") ?? undefined,
         rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
       }),
     );
@@ -183,13 +188,11 @@ function parseParentParams(raw: string | null): RootParams {
   const value = paramsFromJson(JSON.parse(raw));
   if (!isPlainObject(value)) return {};
 
-  const params: RootParams = {};
-  for (const [key, paramValue] of Object.entries(value)) {
-    if (typeof paramValue === "string" || paramValue === undefined || isStringArray(paramValue)) {
-      params[key] = paramValue;
-    }
-  }
-  return params;
+  // Next.js passes a layout's params to the child generateStaticParams as
+  // they are, valid or not (build/static-paths/app.ts
+  // generateRouteStaticParams), and validates only the composed set, so an
+  // invalid value reaches the child as one of the same type.
+  return { ...value } as RootParams;
 }
 
 function parseLocales(raw: string | null): string[] {
@@ -225,8 +228,4 @@ function isPageRoute(value: unknown): value is AppPrerenderPageRoute {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
 }

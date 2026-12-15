@@ -6,6 +6,7 @@ import { createBuilder, createServer, type Plugin, type ViteDevServer } from "vi
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { toSlash } from "pathslash";
 import vinext from "../packages/vinext/src/index.js";
+import { sourceVinextWorkerDeps } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 
 type BuiltHandler = (request: Request) => Promise<Response>;
@@ -212,6 +213,7 @@ export function Box({ children }) { return createElement("div", null, children);
       plugins: [
         ...createPlugins(root, transformed),
         cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+        sourceVinextWorkerDeps(),
       ],
       server: { port: 0 },
       logLevel: "silent",

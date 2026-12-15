@@ -17,6 +17,7 @@ import {
   createServer,
   build,
   type AliasOptions,
+  type Plugin,
   type PluginOption,
   type ViteDevServer,
 } from "vite";
@@ -49,6 +50,61 @@ export const RSC_ENTRIES = {
   ssr: "virtual:vinext-app-ssr-entry",
   client: "virtual:vinext-app-browser-entry",
 } as const;
+
+type DefineResult = { define?: Record<string, string> } | null | void;
+type ServerDefinePlugin = {
+  name: string;
+  configEnvironment?: (name: string, config: unknown, env: { command: string }) => DefineResult;
+};
+
+/**
+ * vinext's server-define plugin, with each define that a build points at the
+ * per-build values module (`__vinext_build_values.js`) resolved to the literal
+ * that module holds, the way dev inlines it.
+ */
+export function serverDefinesWithBuildValues(plugins: readonly unknown[]): ServerDefinePlugin {
+  const byName = (name: string) =>
+    plugins.find((plugin) => (plugin as { name?: string } | null)?.name === name) as
+      | Record<string, unknown>
+      | undefined;
+  const definePlugin = byName("vinext:compiler-define-server") as ServerDefinePlugin;
+  const valuesPlugin = byName("vinext:build-values-module") as {
+    renderChunk: (this: unknown, code: string, chunk: { fileName: string }) => unknown;
+    generateBundle: (this: unknown) => void;
+  };
+  const readValues = (): Record<string, string> => {
+    let source = "";
+    // The leaf module is emitted for an environment whose chunks read it.
+    const context = {
+      environment: { name: "rsc", config: { consumer: "server" } },
+      emitFile: (file: { source: string }) => {
+        source = file.source;
+      },
+    };
+    valuesPlugin.renderChunk.call(
+      context,
+      "export const id = import.meta.__vinextBuildValues.__VINEXT_BUILD_ID;",
+      { fileName: "index.js" },
+    );
+    valuesPlugin.generateBundle.call(context);
+    return JSON.parse(source.slice(source.indexOf("{"), source.lastIndexOf("}") + 1));
+  };
+  return {
+    name: definePlugin.name,
+    configEnvironment(name, config, env) {
+      const result = definePlugin.configEnvironment!(name, config, env);
+      if (!result?.define) return result;
+      const values = readValues();
+      const define = Object.fromEntries(
+        Object.entries(result.define).map(([key, value]) => {
+          const name = /^import\.meta\.__vinextBuildValues\.(\w+)$/.exec(value)?.[1];
+          return [key, name === undefined ? value : JSON.stringify(values[name])];
+        }),
+      );
+      return { ...result, define };
+    },
+  };
+}
 
 const testCacheDirs = new Map<string, string>();
 let testCacheRoot: string | undefined;
@@ -105,6 +161,8 @@ export async function startFixtureServer(
     /** The vinext() `cache` option (declarative cache adapters). */
     cache?: VinextCacheConfig;
     listen?: boolean;
+    /** The vinext() `nextConfig` option. */
+    nextConfig?: NextConfigInput;
     /** Plugins listed ahead of vinext() in the plugins array. */
     prependPlugins?: PluginOption[];
     publicDir?: string | false;
@@ -126,12 +184,16 @@ export async function startFixtureServer(
     const previousCwd = process.cwd();
     try {
       process.chdir(fixtureDir);
-      plugin = vinext({ cache: opts?.cache });
+      plugin = vinext({ cache: opts?.cache, nextConfig: opts?.nextConfig });
     } finally {
       process.chdir(previousCwd);
     }
   } else {
-    plugin = vinext({ appDir: opts?.appDir ?? fixtureDir, cache: opts?.cache });
+    plugin = vinext({
+      appDir: opts?.appDir ?? fixtureDir,
+      cache: opts?.cache,
+      nextConfig: opts?.nextConfig,
+    });
   }
   const plugins = [...(opts?.prependPlugins ?? []), plugin];
 
@@ -276,6 +338,45 @@ export async function createIsolatedFixture(
   return tmpDir;
 }
 
+/**
+ * The bare imports of vinext's Worker runtime that only exist when vinext runs
+ * from source, as every test here does. The published `dist` inlines these
+ * packages (`bundledDependencies` in packages/vinext/vite.config.ts), so an
+ * installed vinext never imports them.
+ */
+export const SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
+  "vinext > pathslash",
+  "vinext > ua-parser-js",
+  "vinext > iconv-lite",
+]);
+
+/**
+ * Pre-bundle {@link SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE} in every
+ * server environment of a Cloudflare dev server. The Worker's dependency scan
+ * never crawls vinext's own modules, so without this the optimizer discovers
+ * them while the Worker loads its entry and re-optimizes once per package.
+ * Each run swaps the deps directory under module loads already in flight,
+ * which then fail with "The file does not exist at .../deps_ssr/...".
+ */
+export function sourceVinextWorkerDeps(): Plugin {
+  return {
+    name: "test:source-vinext-worker-deps",
+    config() {
+      // These temporary apps link to vinext outside their root. Vite 8.4 checks
+      // file access separately when SSR loads client references from source.
+      return {
+        server: {
+          fs: { allow: [".", path.resolve(import.meta.dirname, "../packages/vinext/src")] },
+        },
+      };
+    },
+    configEnvironment(name, config) {
+      if ((config.consumer ?? name) === "client") return;
+      return { optimizeDeps: { include: [...SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE] } };
+    },
+  };
+}
+
 export type WorkerdWorker = {
   baseUrl: string;
   /** The worker's inspector, when started with `{ inspector: true }`. */
@@ -283,9 +384,12 @@ export type WorkerdWorker = {
   teardown(): Promise<void>;
 };
 
+type WorkerdStartupError = Error | { source: string; reason: string; cause?: unknown };
+
 /**
  * Runs a built Worker in workerd through the wrangler copy under `root`'s
- * node_modules (wrangler's unstable_startWorker).
+ * node_modules (wrangler's `unstable_DevEnv`, which `unstable_startWorker`
+ * wraps), and resolves once workerd serves the Worker.
  */
 export async function startWorkerdWorker(
   root: string,
@@ -294,58 +398,70 @@ export async function startWorkerdWorker(
 ): Promise<WorkerdWorker> {
   const wranglerPath = path.join(root, "node_modules/wrangler/wrangler-dist/cli.js");
   const wrangler = (await import(pathToFileURL(wranglerPath).href)) as {
-    unstable_startWorker(options: {
-      config: string;
-      dev: {
-        remote: false;
-        persist: false;
-        logLevel: "none";
-        watch: false;
-        server: { hostname: string; port: 0 };
-        inspector: false | { port: 0 };
-      };
-    }): Promise<{
-      url: Promise<URL>;
-      inspectorUrl: Promise<URL | undefined>;
-      raw: {
-        once(
-          event: "error",
-          listener: (error: Error | { source: string; reason: string; cause?: unknown }) => void,
-        ): void;
-        teardown(): Promise<void>;
-      };
-    }>;
+    unstable_DevEnv: new () => {
+      once(event: "error" | "buildFailed", listener: (error: WorkerdStartupError) => void): void;
+      once(event: "reloadComplete", listener: () => void): void;
+      teardown(): Promise<void>;
+      startWorker(options: {
+        config: string;
+        dev: {
+          remote: false;
+          persist: false;
+          logLevel: "none";
+          watch: false;
+          server: { hostname: string; port: 0 };
+          inspector: false | { port: 0 };
+        };
+      }): Promise<{ url: Promise<URL>; inspectorUrl: Promise<URL | undefined> }>;
+    };
   };
-  const started = await wrangler.unstable_startWorker({
-    config,
-    dev: {
-      remote: false,
-      persist: false,
-      logLevel: "none",
-      watch: false,
-      server: { hostname: "127.0.0.1", port: 0 },
-      // Most tests never use the inspector. Without an explicit port, wrangler
-      // probes for a free one near 9229, which parallel test processes can race
-      // for, so an opted-in inspector takes an OS-assigned port instead.
-      inspector: options.inspector ? { port: 0 } : false,
-    },
-  });
-  // `dispose()` waits for a startup that may never finish; tear down directly.
-  const teardown = () => started.raw.teardown();
-  // wrangler reports startup failures as `error` events and leaves `url` (and
-  // `inspectorUrl`) pending, so fail with the cause instead of waiting out the
-  // hook timeout.
+  const devEnv = new wrangler.unstable_DevEnv();
+  // wrangler reports startup failures as `error` events, and config parse and
+  // bundling failures as `buildFailed` (like its own `waitForReloadComplete`
+  // rejects on), and leaves `url`, `inspectorUrl` and `reloadComplete` pending.
+  // Fail with the cause instead of waiting out the hook timeout.
   const startupError = new Promise<never>((_, reject) => {
-    started.raw.once("error", (error) => {
+    const fail = (error: WorkerdStartupError) => {
       reject(
         error instanceof Error
           ? error
           : new Error(`${error.source}: ${error.reason}`, { cause: error.cause }),
       );
-    });
+    };
+    devEnv.once("error", fail);
+    devEnv.once("buildFailed", fail);
   });
+  // `url` resolves once wrangler's proxy listens, before workerd has started
+  // the Worker; the proxy holds requests until then. `reloadComplete` fires
+  // when workerd serves the Worker, so wait for it here: otherwise a test's
+  // first request pays for workerd's startup, which can outlast the default
+  // 5s test timeout on a busy runner. Listen before starting so the event
+  // can't be missed.
+  const runtimeReady = new Promise<void>((resolve) => {
+    devEnv.once("reloadComplete", () => resolve());
+  });
+  // `dispose()` waits for a startup that may never finish; tear down directly.
+  const teardown = () => devEnv.teardown();
   try {
+    const started = await Promise.race([
+      devEnv.startWorker({
+        config,
+        dev: {
+          remote: false,
+          persist: false,
+          logLevel: "none",
+          watch: false,
+          server: { hostname: "127.0.0.1", port: 0 },
+          // Most tests never use the inspector. Without an explicit port, wrangler
+          // probes for a free one near 9229, which parallel test processes can race
+          // for, so an opted-in inspector takes an OS-assigned port instead.
+          inspector: options.inspector ? { port: 0 } : false,
+        },
+      }),
+      startupError,
+    ]);
     const url = await Promise.race([started.url, startupError]);
+    await Promise.race([runtimeReady, startupError]);
     if (options.inspector) {
       const inspectorUrl = await Promise.race([started.inspectorUrl, startupError]);
       if (!inspectorUrl) throw new Error("The worker started without an inspector");
@@ -750,6 +866,43 @@ export async function startGzipUpstream(): Promise<{
 export const EXTERNAL_REWRITE_PATHS = ["before-files", "after-files", "fallback", "middleware"].map(
   (phase) => `/external-headers/${phase}/a`,
 );
+
+/**
+ * Send an /external-headers/* request with a raw method (fetch() refuses
+ * TRACE) and return its status and the methods the upstream received.
+ */
+export async function requestExternalRewriteWithMethod(
+  baseUrl: string,
+  requestPath: string,
+  method: string,
+): Promise<{ status: number; upstreamMethods: string[] }> {
+  const upstreamMethods: string[] = [];
+  const upstream = http.createServer((req, res) => {
+    upstreamMethods.push(req.method ?? "");
+    res.end("upstream");
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = upstream.address() as { port: number };
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(new URL(requestPath, baseUrl), {
+        agent: false,
+        method,
+        headers: { "x-test-upstream-port": String(port) },
+      });
+      req.on("response", (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    return { status, upstreamMethods };
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+}
 
 /**
  * Request an /external-headers/* path with middleware's `x-mw-request-header`

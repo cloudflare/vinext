@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { toSlash } from "pathslash";
 import { mergeConfig, type Plugin, type PluginOption } from "vite-plus";
 import vinext from "../packages/vinext/src/index.js";
 import { aliasEntriesToRecord } from "./helpers.js";
@@ -50,6 +51,27 @@ async function collectPlugins(plugins: PluginOption[]): Promise<Plugin[]> {
 async function findNamedPlugin(plugins: ReturnType<typeof vinext>, name: string) {
   const collected = await collectPlugins(plugins);
   return collected.find((plugin) => plugin.name === name);
+}
+
+function runScanTransform(scanPlugin: Plugin, root: string) {
+  if (!scanPlugin.transform || typeof scanPlugin.transform === "function") {
+    throw new Error("vinext:typeof-window-scan transform hook not found");
+  }
+  const id = path.join(root, "app.js");
+  return scanPlugin.transform.handler.call(
+    {
+      environment: {
+        config: {
+          build: { write: true },
+          cacheDir: path.join(root, ".vite"),
+          consumer: "server",
+        },
+      },
+    } as never,
+    `export const browser = typeof window !== "undefined"`,
+    id,
+    { moduleType: "js", rawId: id, attributes: {} },
+  );
 }
 
 function expectedServerConsumerDefines(nativeTypeofWindow: boolean) {
@@ -121,9 +143,7 @@ describe("Vite tsconfig paths support", () => {
     if (typeof definePlugin?.configEnvironment !== "function") {
       throw new Error("vinext:typeof-window configEnvironment hook not found");
     }
-    if (!scanPlugin?.transform || typeof scanPlugin.transform === "function") {
-      throw new Error("vinext:typeof-window-scan transform hook not found");
-    }
+    if (!scanPlugin) throw new Error("vinext:typeof-window-scan plugin not found");
 
     expect(typeof scanPlugin.apply).toBe("function");
     expect((scanPlugin.apply as Function)({}, { command: "serve" })).toBe(true);
@@ -135,21 +155,7 @@ describe("Vite tsconfig paths support", () => {
         {} as never,
       ),
     ).toEqual(expectedServerConsumerDefines(false));
-    expect(
-      await scanPlugin.transform.handler.call(
-        {
-          environment: {
-            config: {
-              build: { write: true },
-              cacheDir: path.join(root, ".vite"),
-              consumer: "server",
-            },
-          },
-        } as never,
-        `export const browser = typeof window !== "undefined"`,
-        path.join(root, "app.js"),
-      ),
-    ).not.toBeNull();
+    expect(await runScanTransform(scanPlugin, root)).not.toBeNull();
   });
 
   it("uses native typeof window folding from Vite 8.1.4", async () => {
@@ -162,9 +168,7 @@ describe("Vite tsconfig paths support", () => {
     if (typeof definePlugin?.configEnvironment !== "function") {
       throw new Error("vinext:typeof-window configEnvironment hook not found");
     }
-    if (!scanPlugin?.transform || typeof scanPlugin.transform === "function") {
-      throw new Error("vinext:typeof-window-scan transform hook not found");
-    }
+    if (!scanPlugin) throw new Error("vinext:typeof-window-scan plugin not found");
 
     expect(typeof scanPlugin.apply).toBe("function");
     expect((scanPlugin.apply as Function)({}, { command: "serve" })).toBe(false);
@@ -176,21 +180,7 @@ describe("Vite tsconfig paths support", () => {
         {} as never,
       ),
     ).toEqual(expectedServerConsumerDefines(true));
-    expect(
-      await scanPlugin.transform.handler.call(
-        {
-          environment: {
-            config: {
-              build: { write: true },
-              cacheDir: path.join(root, ".vite"),
-              consumer: "server",
-            },
-          },
-        } as never,
-        `export const browser = typeof window !== "undefined"`,
-        path.join(root, "app.js"),
-      ),
-    ).toBeNull();
+    expect(await runScanTransform(scanPlugin, root)).toBeNull();
   });
 
   it("uses bundled Rolldown capability from npm alias packages", async () => {
@@ -207,9 +197,7 @@ describe("Vite tsconfig paths support", () => {
     if (typeof definePlugin?.configEnvironment !== "function") {
       throw new Error("vinext:typeof-window configEnvironment hook not found");
     }
-    if (!scanPlugin?.transform || typeof scanPlugin.transform === "function") {
-      throw new Error("vinext:typeof-window-scan transform hook not found");
-    }
+    if (!scanPlugin) throw new Error("vinext:typeof-window-scan plugin not found");
 
     expect(
       definePlugin.configEnvironment.call(
@@ -219,21 +207,7 @@ describe("Vite tsconfig paths support", () => {
         {} as never,
       ),
     ).toEqual(expectedServerConsumerDefines(true));
-    expect(
-      await scanPlugin.transform.handler.call(
-        {
-          environment: {
-            config: {
-              build: { write: true },
-              cacheDir: path.join(root, ".vite"),
-              consumer: "server",
-            },
-          },
-        } as never,
-        `export const browser = typeof window !== "undefined"`,
-        path.join(root, "app.js"),
-      ),
-    ).toBeNull();
+    expect(await runScanTransform(scanPlugin, root)).toBeNull();
   });
 
   it("keeps custom folding for npm alias packages with older bundled Rolldown", async () => {
@@ -301,8 +275,10 @@ describe("Vite tsconfig paths support", () => {
     );
   });
 
-  it("uses custom aliases without auto-enabling native tsconfig discovery", async () => {
-    const root = setupProject({ name: "vite", version: "8.0.0" });
+  // Vite discovers only tsconfig.json, so vinext passes the config Next.js
+  // reads (build/load-jsconfig.ts) as Vite's top-level `tsconfig`.
+  it("points native tsconfig resolution at a custom tsconfig path", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
     process.chdir(root);
     fs.writeFileSync(
       path.join(root, "tsconfig.json"),
@@ -321,7 +297,62 @@ describe("Vite tsconfig paths support", () => {
       config?: (
         config: { root: string },
         env: { command: "serve"; mode: string },
-      ) => Promise<{ resolve?: Record<string, unknown> }>;
+      ) => Promise<{ resolve?: Record<string, unknown>; tsconfig?: string }>;
+    };
+    const resolvedConfig = await configPlugin.config?.(
+      { root },
+      { command: "serve", mode: "development" },
+    );
+
+    expect(aliasEntriesToRecord(resolvedConfig?.resolve?.alias)["@"]).toBe("/custom");
+    expect(resolvedConfig?.resolve?.tsconfigPaths).toBe(true);
+    expect(resolvedConfig?.tsconfig).toBe(
+      toSlash(path.join(fs.realpathSync(root), "tsconfig.app.json")),
+    );
+  });
+
+  it("leaves a user-set Vite tsconfig in place of a custom tsconfig path", async () => {
+    const root = setupProject({ name: "vite", version: "8.3.0" });
+    process.chdir(root);
+    fs.writeFileSync(path.join(root, "tsconfig.app.json"), JSON.stringify({ compilerOptions: {} }));
+
+    const plugins = vinext({
+      appDir: root,
+      nextConfig: { typescript: { tsconfigPath: "./tsconfig.app.json" } },
+    });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string; tsconfig?: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ tsconfig?: string }>;
+    };
+    const pluginConfig = await configPlugin.config?.(
+      { root, tsconfig: "tsconfig.vite.json" },
+      { command: "serve", mode: "development" },
+    );
+
+    expect(pluginConfig?.tsconfig).toBeUndefined();
+  });
+
+  // Vite before 8.3 ignores the top-level `tsconfig` option, so native
+  // discovery would read tsconfig.json in place of the custom path.
+  it("keeps native discovery off for a custom tsconfig path before Vite 8.3", async () => {
+    const root = setupProject({ name: "vite", version: "8.2.9" });
+    process.chdir(root);
+    fs.writeFileSync(
+      path.join(root, "tsconfig.app.json"),
+      JSON.stringify({ compilerOptions: { paths: { "@/*": ["./custom/*"] } } }),
+    );
+
+    const plugins = vinext({
+      appDir: root,
+      nextConfig: { typescript: { tsconfigPath: "./tsconfig.app.json" } },
+    });
+    const configPlugin = (await findNamedPlugin(plugins, "vinext:config")) as {
+      config?: (
+        config: { root: string },
+        env: { command: "serve"; mode: string },
+      ) => Promise<{ resolve?: Record<string, unknown>; tsconfig?: string }>;
     };
     const resolvedConfig = await configPlugin.config?.(
       { root },
@@ -330,6 +361,7 @@ describe("Vite tsconfig paths support", () => {
 
     expect(aliasEntriesToRecord(resolvedConfig?.resolve?.alias)["@"]).toBe("/custom");
     expect(resolvedConfig?.resolve?.tsconfigPaths).toBeUndefined();
+    expect(resolvedConfig?.tsconfig).toBeUndefined();
   });
 
   it("preserves explicitly enabled native discovery with a custom tsconfig path", async () => {

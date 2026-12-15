@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { waitForAppRouterHydration } from "../helpers";
+import { waitForAppRouterHydration, waitForResponseEnd } from "../helpers";
 
 const ROUTE = "/nextjs-compat/nav-async-metadata";
 const TARGET = `${ROUTE}/nested`;
@@ -29,7 +29,7 @@ test("renders the page before its metadata after a completed loading-shell prefe
   const prefetch = waitForPrefetch(page, "");
   await page.goto(ROUTE);
   await waitForAppRouterHydration(page);
-  await (await prefetch).finished();
+  await waitForResponseEnd(page, await prefetch);
 
   await page.click(`a[href="${TARGET}"]`);
   await expect(page.locator("#page-content")).toHaveText("Content", {
@@ -53,12 +53,12 @@ test("keeps the page until the metadata resolves on a search change within the r
   const prefetch = waitForPrefetch(page, "");
   await page.goto(ROUTE);
   await waitForAppRouterHydration(page);
-  await (await prefetch).finished();
+  await waitForResponseEnd(page, await prefetch);
 
   const secondPrefetch = waitForPrefetch(page, "2");
   await page.click(`a[href="${TARGET}"]`);
   await expect(page.locator("#version")).toHaveText("1", { timeout: BEFORE_METADATA_MS });
-  await (await secondPrefetch).finished();
+  await waitForResponseEnd(page, await secondPrefetch);
   // Let the first navigation's metadata reveal in its boundary.
   await expect(page.locator("title", { hasText: "Async Title" })).toHaveCount(1);
   await page.waitForTimeout(500);

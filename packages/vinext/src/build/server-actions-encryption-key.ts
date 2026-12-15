@@ -11,23 +11,13 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "pathslash";
+import { extendFsDeny } from "./fs-deny.js";
 
 const CONFIG_FILE = ".rscinfo";
 const ENCRYPTION_KEY = "encryption.key";
 const ENCRYPTION_EXPIRE_AT = "encryption.expire_at";
 const EXPIRATION = 1000 * 60 * 60 * 24 * 14; // 14 days
 
-// Vite's default `server.fs.deny` (`_serverConfigDefaults` in
-// vite/src/node/server/index.ts). A configured list replaces these defaults
-// instead of extending them, so they are restated when none is configured.
-const VITE_DEFAULT_FS_DENY = [
-  ".env",
-  ".env.*",
-  "*.{crt,pem,key,p12,pfx,cer,der}",
-  ".npmrc",
-  ".yarnrc.yml",
-  "**/.git/**",
-];
 const KEY_CACHE_FS_DENY = `**/.vinext/**/${CONFIG_FILE}`;
 
 type LoadEncryptionKeyOptions = {
@@ -143,5 +133,5 @@ function restrictKeyCacheMode(configPath: string): void {
  * when `server.fs.strict` is false, which turns off Vite's file restrictions.
  */
 export function getServerActionsKeyCacheFsDeny(configuredDeny: string[] | undefined): string[] {
-  return configuredDeny ? [KEY_CACHE_FS_DENY] : [...VITE_DEFAULT_FS_DENY, KEY_CACHE_FS_DENY];
+  return extendFsDeny(configuredDeny, [KEY_CACHE_FS_DENY]);
 }

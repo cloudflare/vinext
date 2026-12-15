@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { createBuilder, createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { createIsolatedFixture } from "./helpers.js";
+import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
@@ -153,6 +153,7 @@ describe("App Router dev SSR of a collection built from its children on the Work
       plugins: [
         vinext({ appDir: root }),
         cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+        sourceVinextWorkerDeps(),
       ],
       server: { host: "127.0.0.1", port: 0 },
       logLevel: "silent",

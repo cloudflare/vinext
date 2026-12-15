@@ -13,6 +13,13 @@ const ogHeadData = {
   height: 630,
 } as const;
 
+// Like Next.js's resolveImages for static metadata route files, a file image
+// without a metadataBase resolves against the social-image fallback base, the
+// local server outside development and Vercel.
+function fallbackImageUrl(path: string): string {
+  return `http://localhost:${process.env.PORT || 3000}${path}`;
+}
+
 describe("applyFileBasedMetadata", () => {
   it("preserves URL metadata values while injecting file metadata", async () => {
     const metadata: Metadata = {
@@ -270,7 +277,12 @@ describe("applyFileBasedMetadata", () => {
     });
 
     expect(result?.openGraph?.images).toEqual([
-      { url: "/blog/opengraph-image.png?hash", type: "image/png", width: 1200, height: 630 },
+      {
+        url: fallbackImageUrl("/blog/opengraph-image.png?hash"),
+        type: "image/png",
+        width: 1200,
+        height: 630,
+      },
     ]);
     expect(result?.openGraph?.description).toBe("Parent description");
     expect(result?.openGraph?.siteName).toBe("Parent site");
@@ -302,6 +314,194 @@ describe("applyFileBasedMetadata", () => {
     });
 
     expect(result?.openGraph?.images).toEqual(["/manual-og.png"]);
+  });
+
+  // Next.js's mergeStaticMetadata merges the root file with the root layout;
+  // the blog layout, merged after it, replaces it with its own images.
+  it("keeps a deeper layout's explicit Open Graph images over an ancestor's file", async () => {
+    const blogLayoutMetadata: Metadata = { openGraph: { images: ["/blog-layout-og.png"] } };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/opengraph-image.png",
+        routePrefix: "",
+        routeSegments: [],
+        servedUrl: "/opengraph-image.png",
+        contentType: "image/png",
+        headData: { ...ogHeadData, href: "/opengraph-image.png?hash" },
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(blogLayoutMetadata, "/blog", {}, routes, {
+      routeSegments: ["blog"],
+      metadataSources: [
+        { routeSegments: [], metadata: { title: "Root" } },
+        { routeSegments: ["blog"], metadata: blogLayoutMetadata },
+        { routeSegments: ["blog"], metadata: { title: "Blog" } },
+      ],
+    });
+
+    expect(result?.openGraph?.images).toEqual(["/blog-layout-og.png"]);
+  });
+
+  // A directory without a layout or page is still a loader-tree item,
+  // `[null, staticFiles]`, merged after the root layout: its file replaces the
+  // root's explicit images.
+  it("lets a file in a directory without a layout replace an ancestor's explicit images", async () => {
+    const rootMetadata: Metadata = { openGraph: { images: ["/root-og.png"] } };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/blog/opengraph-image.png",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/opengraph-image.png",
+        contentType: "image/png",
+        headData: ogHeadData,
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(
+      { ...rootMetadata, title: "Post" },
+      "/blog/post",
+      {},
+      routes,
+      {
+        routeSegments: ["blog", "post"],
+        metadataSources: [
+          { routeSegments: [], metadata: rootMetadata },
+          { routeSegments: ["blog", "post"], metadata: { title: "Post" } },
+        ],
+      },
+    );
+
+    expect(result?.openGraph?.images).toEqual([
+      {
+        url: fallbackImageUrl("/blog/opengraph-image.png?hash"),
+        type: "image/png",
+        width: 1200,
+        height: 630,
+      },
+    ]);
+  });
+
+  // Next.js's mergeMetadata replaces the whole openGraph with the blog page's
+  // own, merged after the root file: the file's images go with it.
+  it("drops an ancestor's file under a later openGraph without images", async () => {
+    const pageMetadata: Metadata = { openGraph: { title: "Blog" } };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/opengraph-image.png",
+        routePrefix: "",
+        routeSegments: [],
+        servedUrl: "/opengraph-image.png",
+        contentType: "image/png",
+        headData: ogHeadData,
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(pageMetadata, "/blog", {}, routes, {
+      routeSegments: ["blog"],
+      metadataSources: [
+        { routeSegments: [], metadata: { title: "Root" } },
+        { routeSegments: ["blog"], metadata: pageMetadata },
+      ],
+    });
+
+    expect(result?.openGraph).toEqual({ title: "Blog" });
+  });
+
+  // Next.js merges a directory's image files with that segment's layout and
+  // page, resolved against the segment's effective metadataBase, so a deeper
+  // segment's metadataBase never moves an ancestor's file image
+  // (mergeStaticMetadata in packages/next/src/lib/metadata/resolve-metadata.ts).
+  it("resolves file images against their own segment's metadataBase", async () => {
+    const rootMetadata: Metadata = { metadataBase: new URL("https://parent.example") };
+    const pageMetadata: Metadata = {
+      metadataBase: new URL("https://child.example"),
+      title: "Blog",
+    };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/opengraph-image.png",
+        routePrefix: "",
+        routeSegments: [],
+        servedUrl: "/opengraph-image.png",
+        contentType: "image/png",
+        headData: { ...ogHeadData, href: "/opengraph-image.png?hash" },
+      },
+      {
+        type: "twitter-image",
+        isDynamic: false,
+        filePath: "/tmp/app/blog/twitter-image.png",
+        routePrefix: "/blog",
+        routeSegments: ["blog"],
+        servedUrl: "/blog/twitter-image.png",
+        contentType: "image/png",
+        headData: { kind: "twitter", href: "/blog/twitter-image.png?hash" },
+      },
+    ];
+
+    const result = await applyFileBasedMetadata(
+      { ...rootMetadata, ...pageMetadata },
+      "/blog",
+      {},
+      routes,
+      {
+        routeSegments: ["blog"],
+        metadataSources: [
+          { routeSegments: [], metadata: rootMetadata },
+          { routeSegments: ["blog"], metadata: pageMetadata },
+        ],
+      },
+    );
+
+    expect(result?.openGraph?.images).toEqual([
+      {
+        url: "https://parent.example/opengraph-image.png?hash",
+        type: "image/png",
+        width: 1200,
+        height: 630,
+      },
+    ]);
+    expect(result?.twitter?.images).toEqual([
+      { url: "https://child.example/blog/twitter-image.png?hash" },
+    ]);
+  });
+
+  it("never takes a file image's metadataBase from a parallel slot beside it", async () => {
+    const layoutMetadata: Metadata = { metadataBase: new URL("https://dashboard.example") };
+    const modalMetadata: Metadata = { metadataBase: new URL("https://modal.example") };
+    const routes: MetadataFileRoute[] = [
+      {
+        type: "opengraph-image",
+        isDynamic: false,
+        filePath: "/tmp/app/dashboard/opengraph-image.png",
+        routePrefix: "/dashboard",
+        routeSegments: ["dashboard"],
+        servedUrl: "/dashboard/opengraph-image.png",
+        contentType: "image/png",
+        headData: { kind: "openGraph", href: "/dashboard/opengraph-image.png?hash" },
+      },
+    ];
+
+    const result = await applyFileBasedMetadata({}, "/dashboard", {}, routes, {
+      routeSegments: ["dashboard"],
+      metadataSources: [
+        { routeSegments: ["dashboard"], metadata: layoutMetadata },
+        { routeSegments: ["dashboard", "@modal"], metadata: modalMetadata },
+      ],
+    });
+
+    expect(result?.openGraph?.images).toEqual([
+      { url: "https://dashboard.example/dashboard/opengraph-image.png?hash" },
+    ]);
   });
 
   it("lets a leaf Twitter file image replace inherited parent Twitter images", async () => {
@@ -353,7 +553,7 @@ describe("applyFileBasedMetadata", () => {
         alt: "Twitter alt",
         height: 630,
         type: "image/png",
-        url: "/blog/twitter-image.png?hash",
+        url: fallbackImageUrl("/blog/twitter-image.png?hash"),
         width: 1200,
       },
     ]);
@@ -412,7 +612,12 @@ describe("applyFileBasedMetadata", () => {
     });
 
     expect(result?.openGraph?.images).toEqual([
-      { url: "/opengraph-image-marketing.png?hash", type: "image/png", width: 1200, height: 630 },
+      {
+        url: fallbackImageUrl("/opengraph-image-marketing.png?hash"),
+        type: "image/png",
+        width: 1200,
+        height: 630,
+      },
     ]);
   });
 
@@ -432,12 +637,16 @@ describe("applyFileBasedMetadata", () => {
 
     const result = await applyFileBasedMetadata(null, "/parallel", {}, routes, {
       routeSegments: ["parallel"],
-      metadataSources: [{ routeSegments: ["parallel"], metadata: null }],
+      // The slot page's own source, as resolveAppPageHead passes for a matched slot.
+      metadataSources: [
+        { routeSegments: ["parallel"], metadata: null },
+        { routeSegments: [], slotSegments: ["parallel", "@parallel"], metadata: null },
+      ],
     });
 
     expect(result?.openGraph?.images).toEqual([
       {
-        url: "/parallel/opengraph-image-slot.png?hash",
+        url: fallbackImageUrl("/parallel/opengraph-image-slot.png?hash"),
         type: "image/png",
         width: 1200,
         height: 630,
@@ -469,7 +678,8 @@ describe("applyFileBasedMetadata", () => {
         metadataSources: [{ routeSegments: [], metadata: null }],
       });
 
-      expect(result).toBeNull();
+      // Like Next.js, the selected route still creates openGraph, with no images.
+      expect(result).toEqual({ openGraph: { images: [] } });
       expect(warn).toHaveBeenCalledWith(
         '[vinext] Skipping metadata route /opengraph-image image id "a/b" because metadata image ids must match /^[a-zA-Z0-9-_.]+$/.',
       );
@@ -502,7 +712,8 @@ describe("applyFileBasedMetadata", () => {
         metadataSources: [{ routeSegments: [], metadata: null }],
       });
 
-      expect(result).toBeNull();
+      // Like Next.js, the selected route still creates openGraph, with no images.
+      expect(result).toEqual({ openGraph: { images: [] } });
       expect(warn).toHaveBeenCalledWith(
         "[vinext] Skipping metadata route /opengraph-image image metadata entry because generateImageMetadata entries must include an id.",
       );
@@ -540,7 +751,7 @@ describe("applyFileBasedMetadata", () => {
         alt: "Dynamic alt",
         height: 360,
         type: "image/jpeg",
-        url: "/blog/post/opengraph-image?hash",
+        url: fallbackImageUrl("/blog/post/opengraph-image?hash"),
         width: 640,
       },
     ]);
@@ -573,7 +784,7 @@ describe("applyFileBasedMetadata", () => {
     expect(result?.openGraph?.images).toEqual([
       {
         type: "image/png",
-        url: "/blog/post/opengraph-image/post?hash",
+        url: fallbackImageUrl("/blog/post/opengraph-image/post?hash"),
       },
     ]);
   });
@@ -618,14 +829,14 @@ describe("applyFileBasedMetadata", () => {
         alt: "Small image",
         height: 360,
         type: "image/jpeg",
-        url: "/opengraph-image/small?hash",
+        url: fallbackImageUrl("/opengraph-image/small?hash"),
         width: 640,
       },
       {
         alt: "Large image",
         height: 630,
         type: "image/png",
-        url: "/opengraph-image/large?hash",
+        url: fallbackImageUrl("/opengraph-image/large?hash"),
         width: 1200,
       },
     ]);

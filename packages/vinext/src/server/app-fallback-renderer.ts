@@ -478,6 +478,7 @@ export function createAppFallbackRenderer<TModule extends AppPageModule>(
         resolveChildSegments,
         rootLayouts,
         route,
+        routePathname: callContext?.routePathname,
         renderToReadableStream: rscRenderer,
         sanitizeErrorForClient: sanitizer,
         scriptNonce,

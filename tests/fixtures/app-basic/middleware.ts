@@ -133,14 +133,6 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     });
   }
 
-  // `nextUrl` keeps the basePath, which a rewrite destination needs to
-  // resolve when the fixture is built with one.
-  if (pathname === "/%61dmin") {
-    const target = request.nextUrl.clone();
-    target.pathname = "/admin";
-    return NextResponse.rewrite(target);
-  }
-
   // Without a basePath, these unprefixed destinations resolve. Behind one,
   // they resolve nothing, as in Next.js.
   if (pathname === "/middleware-rewrite-unprefixed/page") {
@@ -409,6 +401,27 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     return NextResponse.rewrite(new URL("/", request.url), {
       status: 403,
     });
+  }
+
+  // Issue #4946: middleware sets a status, then the route calls redirect() /
+  // permanentRedirect(). The redirect's own 307/308 must win.
+  if (pathname === "/middleware-rewrite-status-redirect") {
+    return NextResponse.rewrite(new URL("/middleware-status-redirect-target", request.url), {
+      status: 404,
+    });
+  }
+  if (pathname === "/middleware-rewrite-status-redirect-route") {
+    return NextResponse.rewrite(new URL("/api/middleware-status-redirect-route", request.url), {
+      status: 404,
+    });
+  }
+  if (pathname === "/middleware-rewrite-status-gssp-redirect") {
+    return NextResponse.rewrite(new URL("/middleware-status-gssp-redirect", request.url), {
+      status: 404,
+    });
+  }
+  if (pathname === "/middleware-status-permanent-redirect") {
+    return NextResponse.next({ status: 404 });
   }
 
   // Action forward loop test: rewrite POSTs from /nextjs-compat/action-forward-loop
@@ -727,6 +740,10 @@ export const config = {
     "/middleware-rewrite-query",
     "/middleware-rewrite-keep-original-query",
     "/middleware-rewrite-status",
+    "/middleware-rewrite-status-redirect",
+    "/middleware-status-permanent-redirect",
+    "/middleware-rewrite-status-redirect-route",
+    "/middleware-rewrite-status-gssp-redirect",
     "/middleware-rewrite-unprefixed/:path*",
     "/middleware-rewrite-prefetch-target",
     "/middleware-blocked",
@@ -737,7 +754,6 @@ export const config = {
     "/_vinext/image",
     "/middleware-image-rewrite",
     "/admin",
-    "/%61dmin",
     "/encoded-parity/middleware/:path*",
     "/encoded-parity/rewrite-any/:path*",
     "/mw-rewrite-slot-refresh/:path*",

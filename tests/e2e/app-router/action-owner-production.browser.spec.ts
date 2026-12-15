@@ -4,12 +4,13 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { createBuilder } from "vite";
+import { toSlash } from "pathslash";
 import {
   startChildProductionServer,
   stopChildProductionServer,
   type ChildProductionServer,
 } from "../production-server";
-import { waitForAppRouterHydration } from "../helpers";
+import { linkFixtureNodeModules, waitForAppRouterHydration } from "../helpers";
 
 const FIXTURE_DIR = path.resolve(process.cwd(), "tests/fixtures/app-action-ownership");
 
@@ -52,25 +53,6 @@ type ProductionApp = {
   offlineProtectedActionId: string;
   server: ChildProductionServer;
 };
-
-async function linkFixtureNodeModules(fixtureRoot: string): Promise<void> {
-  const sourceNodeModules = path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules");
-  const targetNodeModules = path.join(fixtureRoot, "node_modules");
-  await fs.mkdir(targetNodeModules, { recursive: true });
-  for (const entry of await fs.readdir(sourceNodeModules, { withFileTypes: true })) {
-    if (entry.name === ".vite" || entry.name === ".vite-temp") continue;
-    await fs.symlink(
-      path.join(sourceNodeModules, entry.name),
-      path.join(targetNodeModules, entry.name),
-      entry.isDirectory() ? "junction" : "file",
-    );
-  }
-  await fs.symlink(
-    path.join(fixtureRoot, "action-client-package"),
-    path.join(targetNodeModules, "action-client-package"),
-    "junction",
-  );
-}
 
 async function readBuiltJavaScript(directory: string): Promise<string> {
   let output = "";
@@ -122,6 +104,11 @@ async function buildAndServeFixture(): Promise<ProductionApp> {
   );
   await fs.cp(FIXTURE_DIR, fixtureRoot, { recursive: true });
   await linkFixtureNodeModules(fixtureRoot);
+  await fs.symlink(
+    path.join(fixtureRoot, "action-client-package"),
+    path.join(fixtureRoot, "node_modules/action-client-package"),
+    "junction",
+  );
 
   const vinext = (await import("../../../packages/vinext/src/index.js")).default;
   const builder = await createBuilder({
@@ -169,7 +156,7 @@ async function buildAndServeFixture(): Promise<ProductionApp> {
     deleteAccountIds: findActionIds(builtSource, "$$hoist_0_deleteAccount"),
     fixtureRoot,
     offlineProtectedActionId: `${createHash("sha256")
-      .update(path.relative(fixtureRoot, protectedActionPath))
+      .update(toSlash(path.relative(fixtureRoot, protectedActionPath)))
       .digest("hex")
       .slice(0, 12)}#protectedAction`,
     server,

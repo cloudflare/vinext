@@ -1644,13 +1644,20 @@ describe("app page dispatch", () => {
   });
 
   it("gives a route's generators their parent params as root params", async () => {
-    const seen: unknown[] = [];
+    // The request's root params never reach a generator. With no parent
+    // generator, reading `lang` throws as in Next.js's generate-static-params
+    // work unit (server/request/root-params.ts).
+    let rootParamError: unknown;
     const { options } = createDispatchOptions({
       async buildPageElement() {
         return "page";
       },
       async generateStaticParams() {
-        seen.push(await getRootParam("lang"));
+        try {
+          await getRootParam("lang");
+        } catch (error) {
+          rootParamError = error;
+        }
         return [{ lang: "fr" }];
       },
       params: { lang: "fr" },
@@ -1672,7 +1679,9 @@ describe("app page dispatch", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(seen).toEqual([undefined]);
+    expect(String(rootParamError)).toContain(
+      "Route /[lang] used `import('next/root-params').lang()` inside `generateStaticParams`, but the `lang` parameter was not provided by a parent `generateStaticParams`.",
+    );
   });
 
   it.each([
@@ -2119,6 +2128,74 @@ describe("app page dispatch", () => {
       const response = await runWithExecutionContext(context, () => dispatchAppPage(options));
       await response.text();
       expect(ssrOptions, JSON.stringify(admission)).toEqual([{ isCacheCandidate: expected }]);
+    }
+  });
+
+  // A Workers Cache path its manifest gives no state is never stored, so, like
+  // Next.js, a navigation to it renders only below the layouts the client
+  // already holds. A certified path, and every path without a manifest, keeps
+  // its payload whole.
+  it("skips mounted layouts for a path its Workers Cache manifest gives no state", async () => {
+    const manifest = createPostsCacheabilityManifest();
+    const MOUNTED = "0123456789abcdef,fedcba9876543210";
+    const cases: [RouteCacheabilityState["admission"], string, string[] | null][] = [
+      [
+        {
+          manifest,
+          policy: "manifest",
+          representation: "rsc-full",
+          routePathname: "/posts/hello",
+        },
+        "/posts/hello",
+        MOUNTED.split(","),
+      ],
+      [
+        {
+          manifest,
+          policy: "manifest",
+          representation: "rsc-full",
+          routePathname: "/posts/listed",
+        },
+        "/posts/listed",
+        null,
+      ],
+      [
+        { policy: "runtime", representation: "rsc-full", routePathname: "/posts/hello" },
+        "/posts/hello",
+        null,
+      ],
+    ];
+    for (const [admission, cleanPathname, expected] of cases) {
+      const buildPageElement = vi.fn<DispatchOptions["buildPageElement"]>(async () =>
+        React.createElement("main", null, "page"),
+      );
+      const isrSet = vi.fn<DispatchOptions["isrSet"]>(async () => {});
+      const context: ExecutionContextLike = { waitUntil() {} };
+      const state: RouteCacheabilityState = {
+        admission,
+        captureDeadlineAt: Date.now() + 10_000,
+        mode: "admit",
+      };
+      Reflect.set(context, CACHEABILITY_REQUEST_STATE, state);
+      const { options } = createDispatchOptions({
+        buildPageElement,
+        cleanPathname,
+        isProduction: true,
+        isRscRequest: true,
+        isrSet,
+        request: new Request(`https://example.com${cleanPathname}`, {
+          headers: { [VINEXT_MOUNTED_LAYOUTS_HEADER]: MOUNTED },
+        }),
+        revalidateSeconds: 60,
+      });
+
+      const response = await runWithExecutionContext(context, () => dispatchAppPage(options));
+      await response.text();
+
+      const mountedLayouts = buildPageElement.mock.calls[0]?.[4]?.mountedLayouts;
+      expect(mountedLayouts ? [...mountedLayouts] : null, JSON.stringify(admission)).toEqual(
+        expected,
+      );
     }
   });
 
@@ -5802,13 +5879,21 @@ describe("app page dispatch", () => {
           {
             default: () => null,
             async generateStaticParams() {
-              seen.push(await getRootParam("slug"));
+              // No parent generator provides `slug`, so reading it throws,
+              // naming the intercepting page's own route as Next.js does.
+              try {
+                seen.push(await getRootParam("slug"));
+              } catch (error) {
+                seen.push(String(error));
+              }
               return [{ slug: "acme" }];
             },
           } as Record<string, unknown>,
         ],
         rootParamNames: ["slug"],
       });
+      // The intercept carries no `sourcePageSegments`, as the matcher's older
+      // shape doesn't: the route comes from the interception's own segments.
       const { options } = createClubOptions(sourceRoute, {
         dynamicParams: false,
         async generateStaticParams() {
@@ -5823,7 +5908,12 @@ describe("app page dispatch", () => {
       );
 
       expect(response.status).toBe(200);
-      expect(seen).toEqual([undefined, "acme"]);
+      expect(seen).toEqual([
+        expect.stringContaining(
+          "Route /club/[slug]/(.)pics/[id] used `import('next/root-params').slug()` inside `generateStaticParams`, but the `slug` parameter was not provided by a parent `generateStaticParams`.",
+        ),
+        "acme",
+      ]);
     });
 
     it("checks an interception of the matched route against its own generators", async () => {
@@ -9578,7 +9668,9 @@ describe("query-free App page ISR entries", () => {
   // carry its own navigation context.
   it.each([
     { name: "a notFound() that rejects the shell with its status", status: 404, suspense: false },
-    { name: "a notFound() inside Suspense as a 200", status: 200, suspense: true },
+    // As in Next.js's static generation, one a Suspense boundary caught sets
+    // the status too.
+    { name: "a notFound() inside Suspense with its status", status: 404, suspense: true },
   ])("stores $name after the request context is cleared", async ({ status, suspense }) => {
     const { cache, isrGet, isrSet } = createCache();
     let navigation: NavigationContext | null = null;
@@ -9657,11 +9749,9 @@ describe("query-free App page ISR entries", () => {
     expect(shellRenders).toEqual(
       shellRenders.map(() => ({ cleared: true, pathname: "/posts/hello" })),
     );
-    // A special error that rejects the shell leaves its document to an HTML
-    // request; the Suspense case's 200 document is stored beside its payload.
-    expect([...cache.keys()]).toEqual(
-      suspense ? ["rsc:/posts/hello", "html:/posts/hello"] : ["rsc:/posts/hello"],
-    );
+    // A special error leaves its document to an HTML request, whether it
+    // rejected the shell or a Suspense boundary caught it.
+    expect([...cache.keys()]).toEqual(["rsc:/posts/hello"]);
     const stored = cache.get("rsc:/posts/hello")!.value.value as CachedAppPageValue;
     expect(stored.status).toBe(status);
     expect(new TextDecoder().decode(stored.rscData)).toBe(body);
