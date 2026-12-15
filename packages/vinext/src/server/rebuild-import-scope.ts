@@ -15,6 +15,11 @@ export const REBUILD_IMPORT_PARAM = "vinext-rebuild";
  * root that contains it.
  */
 const outputRootGroups = new Map<string, readonly string[]>();
+/**
+ * For each group an entry import added that no import of it has loaded
+ * successfully yet, how many such imports are still running.
+ */
+const unconfirmedGroups = new Map<string, number>();
 let inThreadHooksRegistered = false;
 /** The groups the latest off-thread hook was registered with. */
 let offThreadGroups: string | undefined;
@@ -49,7 +54,9 @@ function outputScopes(outputRoots: readonly string[]): string[] {
  * alone. Returns the group's scopes.
  */
 export function registerServerOutputRoots(...outputRoots: string[]): readonly string[] {
-  return recordScopes(outputScopes(outputRoots));
+  const scopes = outputScopes(outputRoots);
+  unconfirmedGroups.delete(JSON.stringify(scopes));
+  return recordScopes(scopes);
 }
 
 function recordScopes(scopes: readonly string[]): readonly string[] {
@@ -61,6 +68,53 @@ function recordScopes(scopes: readonly string[]): readonly string[] {
   // new group can take modules over from one it knows.
   if (offThreadGroups !== undefined) refreshOffThreadRebuildScope();
   return scopes;
+}
+
+/**
+ * Record the group of an entry import about to be loaded, and `load` it. A
+ * group the import added is dropped again if the import fails, and every
+ * other import of it that started meanwhile has failed too: otherwise a
+ * failed nested entry would stay the owner of its modules, and an outer
+ * entry's rebuild would neither scope nor evict them. A group already owned
+ * before the import stays.
+ */
+function loadUnderScopes<T>(
+  roots: readonly string[],
+  load: (group: readonly string[]) => Promise<T>,
+): Promise<T> {
+  const key = JSON.stringify(roots);
+  const claims = unconfirmedGroups.get(key);
+  const owned = outputRootGroups.has(key) && claims === undefined;
+  const group = recordScopes(roots);
+  if (owned) return load(group);
+  unconfirmedGroups.set(key, (claims ?? 0) + 1);
+  const settle = (loaded: boolean) => {
+    const left = unconfirmedGroups.get(key);
+    // Another import of the group has loaded it.
+    if (left === undefined) return;
+    if (loaded) {
+      unconfirmedGroups.delete(key);
+    } else if (left > 1) {
+      unconfirmedGroups.set(key, left - 1);
+    } else {
+      unconfirmedGroups.delete(key);
+      outputRootGroups.delete(key);
+      // A hook registered after the group was added still has it, and the
+      // latest hook decides the token again without it.
+      if (offThreadGroups !== undefined) refreshOffThreadRebuildScope();
+    }
+  };
+  // Run in this tick, with a synchronous throw turned into a rejection.
+  return new Promise<T>((resolve) => resolve(load(group))).then(
+    (value) => {
+      settle(true);
+      return value;
+    },
+    (error: unknown) => {
+      settle(false);
+      throw error;
+    },
+  );
 }
 
 /**
@@ -351,10 +405,7 @@ export function importFirstServerEntry<T>(
   outputRoots: readonly string[],
   load: () => Promise<T>,
 ): Promise<T> {
-  return trackImport(outputRoots, false, (roots) => {
-    recordScopes(roots);
-    return load();
-  });
+  return trackImport(outputRoots, false, (roots) => loadUnderScopes(roots, load));
 }
 
 /**
@@ -383,12 +434,13 @@ export function importRebuiltServerEntry<T>(
 ): Promise<T> {
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
-  const imported = trackImport(outputRoots, true, (roots) => {
-    const group = recordScopes(roots);
-    registerRebuildHook();
-    evictRebuiltCommonJs(cache, group);
-    return load();
-  });
+  const imported = trackImport(outputRoots, true, (roots) =>
+    loadUnderScopes(roots, (group) => {
+      registerRebuildHook();
+      evictRebuiltCommonJs(cache, group);
+      return load();
+    }),
+  );
   rebuiltEntryImports.set(entryUrl, imported);
   // A failed import is prepared again when it is retried.
   imported.catch(() => {

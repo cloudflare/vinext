@@ -365,6 +365,83 @@ describe("rebuild import scope", () => {
   });
 
   it.each([
+    ["first", false],
+    ["rebuilt", true],
+  ])("drops the ownership a failed %s import of a nested root added", async (name, rebuilt) => {
+    const outerDir = path.join(root, `failed-${name}`);
+    const innerDir = path.join(outerDir, "inner");
+    fs.mkdirSync(innerDir, { recursive: true });
+    const sharedPath = path.join(innerDir, "shared.cjs");
+    fs.writeFileSync(sharedPath, "module.exports = { build: 1 };\n");
+    const req = createRequire(sharedPath);
+    const fail = async () => {
+      throw new Error("failed import");
+    };
+
+    await expect(
+      rebuilt
+        ? importRebuiltServerEntry(
+            `${pathToFileURL(innerDir).href}/index.js?vinext-rebuild=1`,
+            [innerDir],
+            req.cache,
+            fail,
+          )
+        : importFirstServerEntry([innerDir], fail),
+    ).rejects.toThrow("failed import");
+    // The outer build loads build 1 of a module below the nested root.
+    await importFirstServerEntry([outerDir], async () => req(sharedPath));
+    fs.writeFileSync(sharedPath, "module.exports = { build: 2 };\n");
+
+    const build = await importRebuiltServerEntry(
+      `${pathToFileURL(outerDir).href}/index.js?vinext-rebuild=1`,
+      [outerDir],
+      req.cache,
+      async () => req(sharedPath).build,
+    );
+
+    expect(build).toBe(2);
+    expect(
+      propagateRebuildQuery(
+        pathToFileURL(sharedPath).href,
+        `${pathToFileURL(outerDir).href}/index.js?vinext-rebuild=2`,
+      ),
+    ).toBe(`${pathToFileURL(sharedPath).href}?vinext-rebuild=2`);
+  });
+
+  it("keeps the ownership of a nested root whose import failed after one succeeded", async () => {
+    const outerDir = path.join(root, "failed-after-owned");
+    const innerDir = path.join(outerDir, "inner");
+    fs.mkdirSync(innerDir, { recursive: true });
+    const sharedPath = path.join(innerDir, "shared.cjs");
+    fs.writeFileSync(sharedPath, "module.exports = {};\n");
+    const req = createRequire(sharedPath);
+
+    const held = await importFirstServerEntry([innerDir], async () => req(sharedPath));
+    await expect(
+      importRebuiltServerEntry(
+        `${pathToFileURL(innerDir).href}/index.js?vinext-rebuild=1`,
+        [innerDir],
+        req.cache,
+        async () => {
+          throw new Error("failed import");
+        },
+      ),
+    ).rejects.toThrow("failed import");
+    const kept = req(sharedPath);
+    await importRebuiltServerEntry(
+      `${pathToFileURL(outerDir).href}/index.js?vinext-rebuild=1`,
+      [outerDir],
+      req.cache,
+      async () => undefined,
+    );
+
+    // The failed rebuild evicted the inner root's own module, as it does.
+    expect(kept).not.toBe(held);
+    // The outer rebuild leaves the inner root's module alone.
+    expect(req(sharedPath)).toBe(kept);
+  });
+
+  it.each([
     ["rebuilt", true],
     ["imported once", false],
   ])("keeps the CommonJS of an entry nested in a rebuilt root (%s)", async (name, rebuilt) => {
