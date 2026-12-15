@@ -11,9 +11,10 @@ export default {
       "./assets/*",
     ],
   },
-  // Applied after the includes, and to the traced files too. The tests only
-  // build this app: dropping the package's dist shows that a directory glob
-  // drops the traced files below it, as in Next.js.
+  // Applied to the traced files, not the includes: Turbopack adds the includes
+  // after the excludes ran, so the included LICENSE still ships. The tests
+  // only build this app: dropping the package's dist shows that a directory
+  // glob drops the traced files below it, as in Next.js.
   outputFileTracingExcludes: {
     "*": [
       "./node_modules/pathslash/LICENSE",

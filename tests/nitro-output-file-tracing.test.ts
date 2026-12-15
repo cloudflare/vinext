@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
 import { emitStandaloneOutput } from "../packages/vinext/src/build/standalone.js";
 import {
+  copyOutputFileTracingIncludes,
   registerNitroOutputFileTracing,
   resolveOutputFileTracing,
 } from "../packages/vinext/src/build/output-file-tracing.js";
@@ -17,11 +18,16 @@ import { createIsolatedFixture } from "./helpers.js";
 // A server-external package whose non-JS files are only read with fs at
 // runtime ships without them unless the app lists them in
 // outputFileTracingIncludes. Next.js adds those files to the route's trace and
-// drops the outputFileTracingExcludes matches (build/collect-build-traces.ts),
-// and every server output that copies files from disk must do the same.
+// drops the traced modules outputFileTracingExcludes matches; Turbopack adds
+// the includes after the excludes ran (crates/next-api/src/nft.rs, nft_json.rs).
+// Every server output that copies files from disk must do the same.
 const FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/nitro-output-file-tracing/app-root",
+);
+const LINKED_ASSETS = path.resolve(
+  import.meta.dirname,
+  "fixtures/nitro-output-file-tracing/linked-assets",
 );
 // The workspace fixture that has Nitro installed.
 const NITRO_FIXTURE = path.resolve(import.meta.dirname, "fixtures/app-router-nitro-server");
@@ -120,10 +126,13 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
     );
   });
 
-  it("leaves out files matched by outputFileTracingExcludes, included or traced", () => {
+  it("leaves out traced files matched by outputFileTracingExcludes", () => {
     // Nitro traces dist/index.mjs; the excluded dist directory takes it out.
     expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/dist"))).toBe(false);
-    expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/LICENSE"))).toBe(false);
+  });
+
+  it("ships an included file an exclude also matches, as Turbopack does", () => {
+    expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/LICENSE"))).toBe(true);
   });
 
   it("leaves out an excluded package manifest", () => {
@@ -183,7 +192,10 @@ describe("standalone output honours outputFileTracingIncludes and outputFileTrac
       false,
     );
     expect(fs.existsSync(path.join(standaloneDir, "node_modules/pathslash/dist"))).toBe(false);
-    expect(fs.existsSync(path.join(standaloneDir, "node_modules/pathslash/LICENSE"))).toBe(false);
+  });
+
+  it("ships an included file an exclude also matches, as Turbopack does", () => {
+    expect(fs.existsSync(path.join(standaloneDir, "node_modules/pathslash/LICENSE"))).toBe(true);
   });
 
   it("applies the excludes to the vinext runtime it embeds", () => {
@@ -206,7 +218,7 @@ describe("outputFileTracingExcludes route keys", () => {
   });
 });
 
-describe("outputFileTracingIncludes through a workspace package link", () => {
+describe("outputFileTracingIncludes through links", () => {
   it("places the file at its node_modules path, not where the link resolves", () => {
     // node_modules/vinext links to packages/vinext, outside the fixture root.
     const { includes } = resolveOutputFileTracing(NITRO_FIXTURE, {
@@ -221,39 +233,63 @@ describe("outputFileTracingIncludes through a workspace package link", () => {
     ]);
   });
 
-  it("ships a directory's files both through a link to it and at its own path", () => {
-    // assets/a links to assets/z; Next.js keeps both paths in the trace.
-    const linkedAssets = path.resolve(
-      import.meta.dirname,
-      "fixtures/nitro-output-file-tracing/linked-assets",
-    );
-    const { includes } = resolveOutputFileTracing(linkedAssets, {
+  it("keeps a project link as a link, with what it points to at its real path", () => {
+    // assets/a links to assets/z and assets/z/loop to assets/z. Turbopack
+    // traces a matched link as the link plus the files at their real paths,
+    // not the files at the link's path (build-trace-extra-entries-turbo).
+    const { includes } = resolveOutputFileTracing(LINKED_ASSETS, {
       outputFileTracingIncludes: { "/": ["./assets"] },
       outputFileTracingExcludes: {},
     });
-    const source = fs.realpathSync(path.join(linkedAssets, "assets/z/file.txt"));
     expect(includes).toEqual([
-      { source, target: "assets/a/file.txt" },
-      { source, target: "assets/z/file.txt" },
+      { source: path.join(LINKED_ASSETS, "assets/a"), target: "assets/a", symlink: "z" },
+      {
+        source: fs.realpathSync(path.join(LINKED_ASSETS, "assets/z/file.txt")),
+        target: "assets/z/file.txt",
+      },
+      { source: path.join(LINKED_ASSETS, "assets/z/loop"), target: "assets/z/loop", symlink: "." },
     ]);
   });
 
-  it("ships a link a broad glob matches even when a walk stopped at it as a cycle", () => {
-    // assets/z/loop links to assets/z. Walking assets stops at the loop, but
-    // ./assets/** also matches assets/z/loop itself, which ships its files.
-    const linkedAssets = path.resolve(
-      import.meta.dirname,
-      "fixtures/nitro-output-file-tracing/linked-assets",
-    );
-    const { includes } = resolveOutputFileTracing(linkedAssets, {
+  it("keeps the links a glob reaches a match through", () => {
+    const { includes } = resolveOutputFileTracing(LINKED_ASSETS, {
+      outputFileTracingIncludes: { "/": ["./assets/a/file.txt"] },
+      outputFileTracingExcludes: {},
+    });
+    expect(includes.map(({ target, symlink }) => ({ target, symlink }))).toEqual([
+      { target: "assets/a", symlink: "z" },
+      { target: "assets/z/file.txt", symlink: undefined },
+    ]);
+  });
+
+  it("ships a cycle link a broad glob matches as a link", () => {
+    const { includes } = resolveOutputFileTracing(LINKED_ASSETS, {
       outputFileTracingIncludes: { "/": ["./assets/**"] },
       outputFileTracingExcludes: {},
     });
     expect(includes.map(({ target }) => target).sort()).toEqual([
-      "assets/a/file.txt",
+      "assets/a",
       "assets/z/file.txt",
-      "assets/z/loop/file.txt",
+      "assets/z/loop",
     ]);
+  });
+
+  it("recreates the links in the output, reaching the files through them", () => {
+    const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-tracing-links-"));
+    try {
+      const { includes } = resolveOutputFileTracing(LINKED_ASSETS, {
+        outputFileTracingIncludes: { "/": ["./assets"] },
+        outputFileTracingExcludes: {},
+      });
+      copyOutputFileTracingIncludes(outputDir, includes);
+      expect(fs.readlinkSync(path.join(outputDir, "assets/a"))).toBe("z");
+      expect(fs.readlinkSync(path.join(outputDir, "assets/z/loop"))).toBe(".");
+      expect(fs.readFileSync(path.join(outputDir, "assets/a/file.txt"), "utf8")).toBe(
+        fs.readFileSync(path.join(LINKED_ASSETS, "assets/z/file.txt"), "utf8"),
+      );
+    } finally {
+      fs.rmSync(outputDir, { recursive: true, force: true });
+    }
   });
 
   it("reads each file once when a broad glob also matches the directories above it", () => {

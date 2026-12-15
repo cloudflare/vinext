@@ -4,8 +4,10 @@
  * `output: "standalone"`.
  *
  * Next.js adds each include glob (relative to the project root) to the trace
- * of every route its key matches, and drops each exclude glob from it
- * (packages/next/src/build/collect-build-traces.ts). vinext builds one server
+ * of every route its key matches, and drops the traced modules each exclude
+ * glob matches. Turbopack, Next.js's default bundler, adds the includes after
+ * the excludes ran, so an included file ships even when an exclude matches it
+ * (crates/next-api/src/nft.rs, nft_json.rs). vinext builds one server
  * for every route, so the route keys can't narrow what that server ships:
  * every key's includes go into the whole output. An exclude keyed to some
  * routes would drop files the other routes still need, so only excludes every
@@ -20,16 +22,22 @@ type OutputFileTracingConfig = {
 };
 
 export type OutputFileTracingFile = {
-  /** The file on disk. */
+  /** The file on disk, or for a link, the link. */
   source: string;
   /** Its path in the server output, relative to the output's root. */
   target: string;
+  /** For a link: what it points to, relative to its directory in the output. */
+  symlink?: string;
 };
 
 export type OutputFileTracing = {
-  /** Included files, minus the excluded ones. */
+  /**
+   * Included files and links. Excludes don't apply to them: Turbopack adds the
+   * includes to a route's trace after it traced the modules, and applies the
+   * excludes only to the traced modules (crates/next-api/src/nft_json.rs).
+   */
   includes: OutputFileTracingFile[];
-  /** Whether the file at this output-relative path is excluded. */
+  /** Whether the traced file at this output-relative path is excluded. */
   isExcluded: (target: string) => boolean;
 };
 
@@ -65,6 +73,18 @@ function sharedExcludeGlobs(excludes: Record<string, string[]>): string[] {
   );
 }
 
+/** A path's relative path from the root, when it's below the root. */
+function relativeBelow(root: string, filePath: string): string | null {
+  const relative = path.relative(root, toSlash(filePath));
+  const below = !(
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith("../") ||
+    path.isAbsolute(relative)
+  );
+  return below ? relative : null;
+}
+
 /**
  * Where a file goes in a server output: a package file under
  * `node_modules/<name>/` (the output's packages are flat, as Nitro's and the
@@ -73,17 +93,10 @@ function sharedExcludeGlobs(excludes: Record<string, string[]>): string[] {
  * in the output.
  */
 function outputFileTracingTarget(root: string, filePath: string): string | null {
-  const file = toSlash(filePath);
-  const relative = path.relative(root, file);
-  const inRoot = !(
-    relative === "" ||
-    relative === ".." ||
-    relative.startsWith("../") ||
-    path.isAbsolute(relative)
-  );
+  const relative = relativeBelow(root, filePath);
   // Below the root, only its own path can place a package file: the root
   // itself may sit under a node_modules directory.
-  const placed = inRoot ? `/${relative}` : file;
+  const placed = relative !== null ? `/${relative}` : toSlash(filePath);
   const index = placed.lastIndexOf("/node_modules/");
   if (index !== -1) {
     const subpath = placed.slice(index + "/node_modules/".length);
@@ -91,10 +104,81 @@ function outputFileTracingTarget(root: string, filePath: string): string | null 
     const nameLength = segments[0]?.startsWith("@") ? 2 : 1;
     if (segments.length > nameLength) return `node_modules/${subpath}`;
   }
-  return inRoot ? relative : null;
+  return relative;
 }
 
 type MatchedFile = { matched: string; source: string };
+
+type IncludeWalk = {
+  /** The project root as given, and its real path. */
+  roots: readonly [string, string];
+  isInOutput: (file: string) => boolean;
+  /**
+   * Paths already visited, from any glob: a broad glob also matches every
+   * directory above a file, and each is walked only once.
+   */
+  visited: Set<string>;
+  /** Directories with the project links above them resolved, by matched path. */
+  resolvedDirs: Map<string, string>;
+  file: (file: MatchedFile) => void;
+  link: (link: OutputFileTracingFile) => void;
+};
+
+/**
+ * A path's place in the output when it's a project path that can hold a link:
+ * below the root, and not in a package. The output's packages are copied flat
+ * and dereferenced, so a link into or inside one has nothing to point at.
+ */
+function projectPath(walk: IncludeWalk, filePath: string): string | null {
+  for (const root of walk.roots) {
+    const relative = relativeBelow(root, filePath);
+    if (relative !== null) return relative.split("/").includes("node_modules") ? null : relative;
+  }
+  return null;
+}
+
+/**
+ * Keeps a project link as a link, as Turbopack does (a match is traced as the
+ * links that reach it plus its real path: `get_glob_includes` in
+ * crates/next-api/src/nft.rs), and returns its real path. Returns null for
+ * any other path.
+ */
+function keepLink(walk: IncludeWalk, linkPath: string): string | null {
+  let source: string;
+  try {
+    if (!fs.lstatSync(linkPath).isSymbolicLink()) return null;
+    source = fs.realpathSync(linkPath);
+  } catch {
+    return null;
+  }
+  const target = projectPath(walk, linkPath);
+  const real = projectPath(walk, source);
+  if (target === null || real === null) return null;
+  if (!walk.visited.has(linkPath)) {
+    walk.visited.add(linkPath);
+    walk.link({
+      source: linkPath,
+      target,
+      symlink: path.relative(path.dirname(target), real) || ".",
+    });
+  }
+  return source;
+}
+
+/** A matched path with each project link in the directories above it kept. */
+function resolveLinksAbove(walk: IncludeWalk, matched: string): string {
+  const resolveDir = (dir: string): string => {
+    if (relativeBelow(walk.roots[0], dir) === null) return dir;
+    let resolved = walk.resolvedDirs.get(dir);
+    if (resolved === undefined) {
+      const logical = path.join(resolveDir(path.dirname(dir)), path.basename(dir));
+      resolved = keepLink(walk, logical) ?? logical;
+      walk.resolvedDirs.set(dir, resolved);
+    }
+    return resolved;
+  };
+  return path.join(resolveDir(path.dirname(matched)), path.basename(matched));
+}
 
 /**
  * Visits the files at an include match: the file itself, or every file below
@@ -102,18 +186,12 @@ type MatchedFile = { matched: string; source: string };
  * `<glob>/**` (`include_glob_pattern` in crates/next-api/src/nft.rs).
  */
 function visitFilesAt(
+  walk: IncludeWalk,
   matched: string,
-  isInOutput: (file: string) => boolean,
-  /**
-   * Paths already visited, from any glob: a broad glob also matches every
-   * directory above a file, and each is walked only once.
-   */
-  visited: Set<string>,
-  visit: (file: MatchedFile) => void,
   /** Real paths of the directories above, to stop at a link cycle. */
   ancestors: ReadonlySet<string> = new Set(),
 ): void {
-  if (visited.has(matched)) return;
+  if (walk.visited.has(matched)) return;
   let source: string;
   let stats: fs.Stats;
   try {
@@ -122,19 +200,26 @@ function visitFilesAt(
   } catch {
     return;
   }
-  if (isInOutput(toSlash(matched)) || isInOutput(toSlash(source))) return;
+  if (walk.isInOutput(toSlash(matched)) || walk.isInOutput(toSlash(source))) return;
+  // A project link ships as a link, and what it points to at its real path.
+  const linked = keepLink(walk, matched);
+  if (linked !== null) {
+    visitFilesAt(walk, linked, ancestors);
+    return;
+  }
   if (stats.isFile()) {
-    visited.add(matched);
-    visit({ matched, source });
+    walk.visited.add(matched);
+    walk.file({ matched, source });
     return;
   }
   // A link this walk stops at as a cycle stays open to a glob matching it.
   if (!stats.isDirectory() || ancestors.has(source)) return;
-  visited.add(matched);
-  // A directory reached through a link and at its own path ships at both.
+  walk.visited.add(matched);
+  // A package directory reached through a link and at its own path ships at
+  // both, as the output's packages are copied dereferenced.
   const below = new Set(ancestors).add(source);
   for (const name of fs.readdirSync(source).sort()) {
-    visitFilesAt(path.join(matched, name), isInOutput, visited, visit, below);
+    visitFilesAt(walk, path.join(matched, name), below);
   }
 }
 
@@ -182,20 +267,27 @@ export function resolveOutputFileTracing(
     sharedExcludeGlobs(config.outputFileTracingExcludes),
   );
   const includes = new Map<string, OutputFileTracingFile>();
-  const include = ({ matched, source }: MatchedFile) => {
+  const resolvedRoot = path.resolve(root);
+  const walk: IncludeWalk = {
+    roots: [resolvedRoot, realRoot],
+    isInOutput,
+    visited: new Set(),
+    resolvedDirs: new Map(),
     // The matched path places the file, as Next.js keeps it in the trace: a
     // workspace package linked into node_modules resolves outside the root.
     // The real path covers a match through a link to elsewhere in the root.
-    const target =
-      outputFileTracingTarget(path.resolve(root), matched) ??
-      outputFileTracingTarget(realRoot, source);
-    if (target === null || isExcluded(target) || includes.has(target)) return;
-    includes.set(target, { source, target });
+    file: ({ matched, source }) => {
+      const target =
+        outputFileTracingTarget(resolvedRoot, matched) ?? outputFileTracingTarget(realRoot, source);
+      if (target !== null && !includes.has(target)) includes.set(target, { source, target });
+    },
+    link: (link) => {
+      if (!includes.has(link.target)) includes.set(link.target, link);
+    },
   };
-  const visited = new Set<string>();
   for (const glob of globsOf(config.outputFileTracingIncludes)) {
     for (const match of fs.globSync(toSlash(glob), { cwd: root })) {
-      visitFilesAt(path.resolve(root, match), isInOutput, visited, include);
+      visitFilesAt(walk, resolveLinksAbove(walk, path.resolve(root, match)));
     }
   }
   return { includes: [...includes.values()], isExcluded };
@@ -310,15 +402,40 @@ export function registerNitroOutputFileTracing(
   };
 }
 
-/** Copies the included files into the output, leaving files already there alone. */
+/**
+ * Creates a link in the output, as Next.js's standalone copy does
+ * (`createTracedSymlink` in packages/next/src/build/utils.ts): Windows needs
+ * the target's type, and without the privilege for links a junction.
+ */
+function createSymlink(target: string, linkPath: string, sourcePath: string): void {
+  let isDirectory = false;
+  if (process.platform === "win32") {
+    try {
+      isDirectory = fs.statSync(sourcePath).isDirectory();
+    } catch {}
+  }
+  try {
+    fs.symlinkSync(target, linkPath, isDirectory ? "dir" : "file");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform === "win32" && code === "EPERM" && isDirectory) {
+      fs.symlinkSync(path.resolve(path.dirname(linkPath), target), linkPath, "junction");
+    } else if (code !== "EEXIST") {
+      throw error;
+    }
+  }
+}
+
+/** Copies the included files and links into the output, leaving paths already there alone. */
 export function copyOutputFileTracingIncludes(
   outputDir: string,
   includes: OutputFileTracingFile[],
 ): void {
-  for (const { source, target } of includes) {
+  for (const { source, target, symlink } of includes) {
     const destination = path.join(outputDir, target);
-    if (fs.existsSync(destination)) continue;
+    if (fs.lstatSync(destination, { throwIfNoEntry: false })) continue;
     fs.mkdirSync(path.dirname(destination), { recursive: true });
-    fs.copyFileSync(source, destination);
+    if (symlink !== undefined) createSymlink(symlink, destination, source);
+    else fs.copyFileSync(source, destination);
   }
 }
