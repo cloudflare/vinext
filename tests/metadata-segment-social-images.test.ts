@@ -1977,6 +1977,72 @@ describe("file images in generateMetadata's parent outside the route branch", ()
     expect(imageUrls(seen[0])).toEqual(["https://site.example/feed/(.)photo/opengraph-image.png"]);
   });
 
+  it("does not count a merged folder on another path as above a later slot", async () => {
+    const params = { tab: "a" };
+    const seen: Record<string, any>[] = [];
+
+    await resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+      applyFileBasedMetadata,
+      boundaryModule: {},
+      boundaryParams: {},
+      boundaryRouteSegments: [],
+      errorConvention: "not-found",
+      layoutModules: [site, {}],
+      layoutTreePositions: [0, 1],
+      // app/dashboard/settings/ holds an image, above the @zeta slot.
+      metadataRoutes: [socialFile("opengraph-image", ["dashboard", "settings"])],
+      parallelBranches: [
+        // app/dashboard/settings/[tab]/@team is unmatched.
+        {
+          head: {
+            layoutModules: [],
+            params,
+            routeSegments: [],
+            slotSegments: ["dashboard", "settings", "[tab]", "@team"],
+          },
+          ownerTreePosition: 3,
+        },
+        // app/dashboard/settings/@zeta/layout.js reads its parent.
+        {
+          head: {
+            layoutDirectories: [["dashboard", "settings", "@zeta"]],
+            layoutModules: [readParent(seen)],
+            layoutTreePositions: [0],
+            pageDirectory: ["dashboard", "settings", "@zeta"],
+            pageModule: {},
+            params,
+            routeSegments: [],
+            slotSegments: ["dashboard", "settings", "@zeta"],
+            slotTreePositions: [0],
+          },
+          ownerTreePosition: 2,
+        },
+      ],
+      params,
+      pathname: "/dashboard/settings",
+      // A sibling intercept whose directories couldn't be named, with
+      // app/dashboard/(.)photo/not-found.js.
+      primaryParallelBranch: {
+        head: {
+          layoutModules: [],
+          pageModule: {},
+          params,
+          routeSegments: ["dashboard", "(.)photo"],
+          slotSegments: resolveSiblingInterceptSlotSegments(["dashboard", "(.)photo"]),
+        },
+        notFoundModule: {},
+        notFoundSegments: ["dashboard", "(.)photo"],
+        ownerTreePosition: 1,
+      },
+      routePath: "/dashboard/settings",
+      routeSegments: ["dashboard", "settings"],
+    });
+
+    expect(imageUrls(seen[0])).toEqual([
+      "https://site.example/dashboard/settings/opengraph-image.png",
+    ]);
+  });
+
   it("gives a slot's root page in a route group the group folder's files", async () => {
     const routeSegments = ["dashboard"];
     const layoutTreePositions = [0, 1];

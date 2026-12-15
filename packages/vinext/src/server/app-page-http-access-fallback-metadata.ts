@@ -11,9 +11,11 @@ import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
   getParallelRouteModules,
   placeAppPageSegmentFiles,
+  resolveSlotFileStartDepth,
   resolveOrderedAppPageMetadata,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
+  type AppPageMergedDirectories,
   type AppPageSegmentFileStep,
   type ApplyAppPageFileBasedMetadata,
   type OrderedAppPageMetadataSource,
@@ -83,10 +85,10 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   // Each source's directory in the app tree, where the opengraph-image and
   // twitter-image files Next.js merges into a later `parent` are, and each
   // branch's start: the route's at the app root, a slot's just above its
-  // `@name` folder (`slotDepth`), or higher when the branches before it didn't
-  // merge every folder above that one.
+  // `@name` folder (`slotSegments`), or higher when the branches before it
+  // didn't merge every folder above that one.
   const plan: (
-    | { kind: "branch"; params?: AppPageParams; slotDepth?: number }
+    | { kind: "branch"; params?: AppPageParams; slotSegments?: readonly string[] }
     | {
         directory: readonly string[] | null;
         kind: "source";
@@ -195,8 +197,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     // A slot's files fill their URLs with its own params, as its page's.
     plan.push({
       kind: "branch",
-      ...(slotSegments ? { params: parallelParams } : {}),
-      slotDepth: (slotSegments?.length ?? 0) - 1,
+      ...(slotSegments ? { params: parallelParams, slotSegments } : {}),
     });
 
     for (const [index, layoutModule] of layoutModules.entries()) {
@@ -265,17 +266,17 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     step: AppPageSegmentFileStep;
   }[] = [];
   let startDepth = -1;
-  // How deep along the route's path the runs so far merged their directories'
-  // files. A slot's run merges only the folders above its `@name` one there.
-  let mergedDepth = -1;
-  let runSlotDepth = Infinity;
+  // The directories the runs so far merged their files.
+  let mergedDirectories: AppPageMergedDirectories = new Set();
   let runParams: AppPageParams | undefined;
   const placeRun = () => {
-    const { depth, files } = placeAppPageSegmentFiles(
+    const placed = placeAppPageSegmentFiles(
       run.map((entry) => entry.step),
       startDepth,
+      mergedDirectories,
     );
-    mergedDepth = Math.max(mergedDepth, Math.min(depth, runSlotDepth));
+    const { files } = placed;
+    mergedDirectories = placed.merged;
     run.forEach(({ afterParams, source }, index) => {
       const sourceFiles = files[index];
       sources.push(
@@ -296,8 +297,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   for (const item of plan) {
     if (item.kind === "branch") {
       placeRun();
-      runSlotDepth = item.slotDepth ?? Infinity;
-      startDepth = Math.min(item.slotDepth ?? -1, mergedDepth);
+      startDepth = resolveSlotFileStartDepth(item.slotSegments, mergedDirectories);
       runParams = item.params;
     } else if (item.kind === "source") {
       run.push({ source: item.source, step: { directory: item.directory } });
