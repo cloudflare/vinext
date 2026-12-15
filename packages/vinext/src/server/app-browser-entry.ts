@@ -3522,8 +3522,6 @@ function bootstrapHydration(
     handlePopstate(event);
   };
   appRouterPopstateListener = registerAppRouterPopstateListener(window, onPopstate, {
-    // Event timeStamps and performance.now() share the document's time origin.
-    now: () => performance.now(),
     // A posted message is a task of its own, without the clamping and
     // background throttling of timers.
     queueTask: (callback) => {
@@ -3534,6 +3532,7 @@ function bootstrapHydration(
       };
       channel.port2.postMessage(null);
     },
+    readHistoryState: () => window.history.state,
   });
 
   if (import.meta.env.DEV && import.meta.hot) {

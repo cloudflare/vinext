@@ -9290,13 +9290,13 @@ describe("registerAppRouterPopstateListener", () => {
   // Dispatches as the DOM spec says (and Chromium does): the listener list is
   // cloned when the dispatch starts, so a listener added during it is not
   // invoked. Node's EventTarget invokes listeners added during a dispatch, so it
-  // cannot show the race. Each dispatch creates its event one clock tick later.
-  // A popstate dispatch is a task of its own: tasks queued before it run first,
-  // unless the test says otherwise.
+  // cannot show the race. A traversal moves history to its entry, then
+  // dispatches its popstate as a task of its own: tasks queued before it run
+  // first, unless the test says otherwise.
   function createWindowLike() {
     const listeners = new Map<string, Array<(event: Event) => void>>();
     const tasks: Array<() => void> = [];
-    let time = 0;
+    let historyState: unknown = { __vinext_historyIndex: 2 };
     let stopped = false;
     const target = {
       addEventListener(type: string, listener: (event: Event) => void) {
@@ -9306,9 +9306,8 @@ describe("registerAppRouterPopstateListener", () => {
         listeners.set(type, [...current, listener]);
       },
     };
-    const dispatch = (type: string, options: { sameTick?: boolean } = {}) => {
-      if (!options.sameTick) time += 1;
-      const event = Object.defineProperty(new Event(type), "timeStamp", { value: time });
+    const dispatch = (type: string, init: { state?: unknown } = {}) => {
+      const event = Object.assign(new Event(type), init);
       const clone = listeners.get(type) ?? [];
       const outerStopped = stopped;
       stopped = false;
@@ -9321,16 +9320,19 @@ describe("registerAppRouterPopstateListener", () => {
     };
     return {
       target,
-      now: () => time,
       queueTask: (task: () => void) => {
         tasks.push(task);
       },
+      readHistoryState: () => historyState,
       dispatch,
-      dispatchPopstate: (options: { sameTick?: boolean; beforeQueuedTasks?: boolean } = {}) => {
+      // Moves history to the entry with this traversal index, then dispatches
+      // its popstate.
+      traverse(historyIndex: number, options: { beforeQueuedTasks?: boolean } = {}) {
+        historyState = { __vinext_historyIndex: historyIndex };
         if (!options.beforeQueuedTasks) {
           for (const task of tasks.splice(0)) task();
         }
-        return dispatch("popstate", options);
+        return dispatch("popstate", { state: historyState });
       },
       stopImmediatePropagation() {
         stopped = true;
@@ -9346,7 +9348,7 @@ describe("registerAppRouterPopstateListener", () => {
         handled.push(event);
         onHandle?.();
       },
-      { now: win.now, queueTask: win.queueTask },
+      { queueTask: win.queueTask, readHistoryState: win.readHistoryState },
     );
     return { handled, registration };
   }
@@ -9358,7 +9360,7 @@ describe("registerAppRouterPopstateListener", () => {
     win.target.addEventListener("popstate", () => calls.push("guard"));
 
     router.registration.moveLast();
-    const event = win.dispatchPopstate();
+    const event = win.traverse(1);
 
     expect(calls).toEqual(["guard", "router"]);
     expect(router.handled).toEqual([event]);
@@ -9380,11 +9382,11 @@ describe("registerAppRouterPopstateListener", () => {
     });
     router = registerRouter(win, () => calls.push("router"));
 
-    const first = win.dispatchPopstate();
+    const first = win.traverse(1);
     expect(calls).toEqual(["earlier", "router"]);
 
     calls.length = 0;
-    const second = win.dispatchPopstate();
+    const second = win.traverse(2);
     expect(calls).toEqual(["earlier", "guard", "router"]);
     expect(router.handled).toEqual([first, second]);
   });
@@ -9404,15 +9406,15 @@ describe("registerAppRouterPopstateListener", () => {
     });
     win.target.addEventListener("popstate", () => {
       calls.push("earlier");
-      win.dispatch("click", { sameTick: true });
+      win.dispatch("click");
     });
     router = registerRouter(win, () => calls.push("router"));
 
-    const first = win.dispatchPopstate();
+    const first = win.traverse(1);
     expect(calls).toEqual(["earlier", "click", "router"]);
 
     calls.length = 0;
-    const second = win.dispatchPopstate();
+    const second = win.traverse(2);
     expect(calls).toEqual(["earlier", "click", "guard", "router"]);
     expect(router.handled).toEqual([first, second]);
   });
@@ -9430,38 +9432,28 @@ describe("registerAppRouterPopstateListener", () => {
       router?.registration.moveLast();
     });
 
-    win.dispatchPopstate();
+    win.traverse(1);
     expect(calls).toEqual(["router"]);
 
     calls.length = 0;
-    win.dispatchPopstate();
+    win.traverse(2);
     expect(calls).toEqual(["guard", "router"]);
     expect(router.handled).toHaveLength(2);
   });
 
-  it("runs the router last for a later popstate the clock cannot tell from the move", () => {
+  it("runs the router last for a traversal dispatched before the move's task runs", () => {
+    // A hydration effect adds the guard and calls history.back() before the
+    // root's effect moves the router listener; the popstate can still be
+    // dispatched before the task the move queued.
     const win = createWindowLike();
     const calls: string[] = [];
     const router = registerRouter(win, () => calls.push("router"));
     win.target.addEventListener("popstate", () => calls.push("guard"));
 
     router.registration.moveLast();
-    const event = win.dispatchPopstate({ sameTick: true });
+    const event = win.traverse(1, { beforeQueuedTasks: true });
 
     expect(calls).toEqual(["guard", "router"]);
-    expect(router.handled).toEqual([event]);
-  });
-
-  it("handles a popstate once when it runs before the move's task at the same time", () => {
-    const win = createWindowLike();
-    const calls: string[] = [];
-    const router = registerRouter(win, () => calls.push("router"));
-    win.target.addEventListener("popstate", () => calls.push("guard"));
-
-    router.registration.moveLast();
-    const event = win.dispatchPopstate({ sameTick: true, beforeQueuedTasks: true });
-
-    expect(calls).toEqual(["router", "guard"]);
     expect(router.handled).toEqual([event]);
   });
 
@@ -9471,7 +9463,8 @@ describe("registerAppRouterPopstateListener", () => {
     win.target.addEventListener("popstate", () => win.stopImmediatePropagation());
 
     router.registration.moveLast();
-    win.dispatchPopstate();
+    win.traverse(1, { beforeQueuedTasks: true });
+    win.traverse(2);
 
     expect(router.handled).toEqual([]);
   });

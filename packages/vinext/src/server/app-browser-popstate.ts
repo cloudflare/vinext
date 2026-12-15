@@ -143,23 +143,29 @@ type PopstateListenerTarget = {
 // that was being dispatched when the late one was added, the only kind the late
 // one can miss, and the late listener handles the rest.
 //
-// That popstate's dispatch finishes in the task moveLast() ran in, and it was
-// created before moveLast() ran, so the early listener handles a popstate only
-// until a task queued by moveLast() runs, and only when its timeStamp is not
-// after the move. A microtask can't mark the end of that task: the browser runs
-// microtasks after each listener of a popstate it dispatches, so one queued by
-// a move flushed in an earlier listener would run before the early listener.
+// That popstate's dispatch finishes in the task moveLast() ran in, and the
+// traversal behind it had already moved history to its entry. So the early
+// listener handles a popstate only until a task queued by moveLast() runs, and
+// only when it is for the entry that was current when moveLast() ran, told
+// apart by the traversal index every app entry carries (the bootstrap write
+// gives one to the initial entry). A traversal started before moveLast() but
+// dispatched later, such as a history.back() from a hydration effect, goes to
+// another entry and is left to the late listener. A microtask can't mark the
+// end of that task: the browser runs microtasks after each listener of a
+// popstate it dispatches, so one queued by a move flushed in an earlier
+// listener would run before the early listener.
 export function registerAppRouterPopstateListener(
   target: PopstateListenerTarget,
   listener: (event: PopStateEvent) => void,
   deps: {
-    now: () => number;
     queueTask: (callback: () => void) => void;
+    readHistoryState: () => unknown;
   },
 ): AppRouterPopstateListenerRegistration {
   const handledEvents = new WeakSet<Event>();
-  let lateListenerAddedAt: number | null = null;
+  let isMoved = false;
   let isMoveTaskRunning = false;
+  let historyIndexAtMove: number | null = null;
 
   const handle = (event: Event): void => {
     if (handledEvents.has(event)) return;
@@ -169,8 +175,9 @@ export function registerAppRouterPopstateListener(
 
   target.addEventListener("popstate", (event) => {
     if (
-      lateListenerAddedAt === null ||
-      (isMoveTaskRunning && event.timeStamp <= lateListenerAddedAt)
+      !isMoved ||
+      (isMoveTaskRunning &&
+        readHistoryStateTraversalIndex((event as PopStateEvent).state) === historyIndexAtMove)
     ) {
       handle(event);
     }
@@ -178,8 +185,9 @@ export function registerAppRouterPopstateListener(
 
   return {
     moveLast() {
-      if (lateListenerAddedAt !== null) return;
-      lateListenerAddedAt = deps.now();
+      if (isMoved) return;
+      isMoved = true;
+      historyIndexAtMove = readHistoryStateTraversalIndex(deps.readHistoryState());
       isMoveTaskRunning = true;
       deps.queueTask(() => {
         isMoveTaskRunning = false;
