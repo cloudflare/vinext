@@ -8108,7 +8108,9 @@ describe('"use cache" runtime', () => {
       vi.advanceTimersByTime(1_500);
       // The background regeneration's fetch tags stay out of the stale response.
       await expect(request()).resolves.toEqual({ tags: [], value: 1 });
-      expect(waitUntil).toHaveLength(1);
+      // The background regeneration, and its pending generation, which later
+      // reads of the key wait on.
+      expect(waitUntil).toHaveLength(2);
       expect(callCount).toBe(2);
       await expect(request()).resolves.toEqual({ tags: [], value: 2 });
     } finally {
