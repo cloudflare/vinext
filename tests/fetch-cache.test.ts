@@ -55,6 +55,7 @@ const {
   _resetPendingRefetches,
   consumeDynamicFetchObservations,
   peekDynamicFetchObservations,
+  peekUncachedFetchObservation,
 } = await import("../packages/vinext/src/shims/fetch-cache.js");
 const { getCacheHandler, revalidatePath, revalidateTag, MemoryCacheHandler, setCacheHandler } =
   await import("../packages/vinext/src/shims/cache.js");
@@ -2969,6 +2970,20 @@ describe("fetch cache shim", () => {
       // The safety bypass is automatic, not an explicit uncached-fetch
       // decision, so the page is not marked dynamic.
       expect(consumeDynamicUsage()).toBe(false);
+      // It has no explicit cache config either, which a cacheComponents
+      // prerender leaves hanging whatever the fetch's headers
+      // (`hasNoExplicitCacheConfig` in Next.js's patch-fetch.ts).
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config as uncached until the observations are consumed", async () => {
+      await fetch("https://api.example.com/no-cache-config");
+
+      expect(peekUncachedFetchObservation()).toBe(true);
+      expect(consumeDynamicFetchObservations()).toEqual([
+        "https://api.example.com/no-cache-config",
+      ]);
+      expect(peekUncachedFetchObservation()).toBe(false);
     });
 
     it("explicit no-store with auth headers marks the page dynamic instead of taking the auth bypass", async () => {
@@ -4398,6 +4413,8 @@ describe("fetch cache shim", () => {
       expect(peekDynamicFetchObservations()).toContain(
         "https://api.example.com/large-body-page-output",
       );
+      // An explicit cache opt-in isn't an uncached fetch for cacheComponents.
+      expect(peekUncachedFetchObservation()).toBe(false);
     });
 
     it("oversized Request body bypasses cache without cloning the body when content-length exceeds the limit", async () => {

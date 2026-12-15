@@ -34,6 +34,7 @@ import {
   type FetchCacheMode,
   getCollectedFetchTags,
   peekDynamicFetchObservations,
+  peekUncachedFetchObservation,
   runWithFetchDedupe,
   setCurrentFetchCacheMode,
   setCurrentFetchRevalidate,
@@ -1823,14 +1824,17 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // With cacheComponents, Next.js leaves a fetch with no cache config hanging
   // in a prerender, so a page that makes one outside "use cache" is dynamic
   // and never stored whole. The fetch shim records such fetches, so count
-  // them as the render's dynamic usage.
+  // them as the render's dynamic usage. A fallback shell's render is exempt,
+  // as from the render dynamic latch: its aborted dynamic branches don't make
+  // the shell dynamic.
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
-  const countsDynamicFetches = options.pprRuntime !== undefined;
-  const consumeRenderDynamicUsage = countsDynamicFetches
-    ? () => consumeDynamicUsage() || peekDynamicFetchObservations().length > 0
+  const countsUncachedFetches =
+    options.pprRuntime !== undefined && activeFallbackShellState === null;
+  const consumeRenderDynamicUsage = countsUncachedFetches
+    ? () => consumeDynamicUsage() || peekUncachedFetchObservation()
     : consumeDynamicUsage;
-  const peekRenderDynamicUsage = countsDynamicFetches
-    ? () => peekDynamicUsage() || peekDynamicFetchObservations().length > 0
+  const peekRenderDynamicUsage = countsUncachedFetches
+    ? () => peekDynamicUsage() || peekUncachedFetchObservation()
     : peekDynamicUsage;
 
   const lifecycleOptions: Parameters<typeof renderAppPageLifecycle>[0] = {

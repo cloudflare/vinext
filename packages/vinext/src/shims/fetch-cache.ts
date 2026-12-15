@@ -791,6 +791,12 @@ function recordDynamicFetchObservation(input: string | URL | Request): void {
   addDynamicFetchObservation(input);
 }
 
+function recordNoCacheConfigFetchObservation(input: string | URL | Request): void {
+  if (isInsideAnyCacheScope()) return;
+  addDynamicFetchObservation(input);
+  _getState().uncachedFetchUrls.add(getFetchObservationUrl(input));
+}
+
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {
   if (isInsideAnyCacheScope()) return;
   addDynamicFetchObservation(input);
@@ -903,10 +909,21 @@ export function peekDynamicFetchObservations(): string[] {
   return [..._getState().dynamicFetchUrls].sort();
 }
 
+/**
+ * Whether the render made a fetch with no explicit cache config outside a cache
+ * scope. With cacheComponents, Next.js leaves such a fetch hanging in a
+ * prerender (`hasNoExplicitCacheConfig` in server/lib/patch-fetch.ts), so the
+ * page is dynamic. Cleared with the dynamic fetch observations.
+ */
+export function peekUncachedFetchObservation(): boolean {
+  return _getState().uncachedFetchUrls.size > 0;
+}
+
 export function consumeDynamicFetchObservations(): string[] {
   const state = _getState();
   const observed = [...state.dynamicFetchUrls].sort();
   state.dynamicFetchUrls = new Set<string>();
+  state.uncachedFetchUrls = new Set<string>();
   return observed;
 }
 
@@ -1332,7 +1349,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     // If no caching options at all, just pass through to original fetch
     if (!nextOpts && !cacheDirective) {
-      recordDynamicFetchObservation(input);
+      recordNoCacheConfigFetchObservation(input);
       return recordFetchOutcome(await dedupeFetch(input, init), "skip", "auto no cache");
     }
 
@@ -1377,7 +1394,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       (typeof nextOpts?.revalidate === "number" && nextOpts.revalidate > 0);
     if (!hasExplicitCacheOpt && hasAuthHeaders(input, init)) {
       const cleanInit = stripNextFromInit(init, cacheDirective);
-      recordDynamicFetchObservation(input);
+      recordNoCacheConfigFetchObservation(input);
       return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "auto no cache");
     }
 
@@ -1414,7 +1431,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       } else {
         // next: {} with no revalidate or tags — pass through
         const cleanInit = stripNextFromInit(init, cacheDirective);
-        recordDynamicFetchObservation(input);
+        recordNoCacheConfigFetchObservation(input);
         return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "auto no cache");
       }
     }
@@ -1712,6 +1729,7 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       uCtx.currentRequestTags = [];
       uCtx.currentFetchSoftTags = [];
       uCtx.dynamicFetchUrls = new Set<string>();
+      uCtx.uncachedFetchUrls = new Set<string>();
       uCtx.refreshStaleFetchesInForeground = false;
       uCtx.isFetchDedupeActive = true;
       uCtx.currentFetchDedupeEntries = new Map();
@@ -1727,6 +1745,7 @@ export async function runWithFetchCache<T>(fn: () => Promise<T>): Promise<T> {
       currentForceDynamicFetchDefault: false,
       isDraftMode: false,
       dynamicFetchUrls: new Set<string>(),
+      uncachedFetchUrls: new Set<string>(),
       refreshStaleFetchesInForeground: false,
       isFetchDedupeActive: true,
       currentFetchDedupeEntries: new Map(),
