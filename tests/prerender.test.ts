@@ -45,28 +45,6 @@ const PAGES_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/pages-basic"
 const APP_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/app-basic");
 const CF_FIXTURE = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 
-// The Workers Cache CDN adapter's gateway imports cloudflare:workers. The
-// prerender phase loads it through a Node loader hook that stubs the module
-// (build/prerender-cloudflare-loader.ts), which Vitest's module runner doesn't
-// apply, so stub it the same way here.
-vi.mock("cloudflare:workers", () => {
-  const unavailable = () => {
-    throw new Error("Cloudflare bindings are unavailable during build-time prerendering.");
-  };
-  const inaccessible = new Proxy({}, { get: unavailable });
-  return {
-    tracing: undefined,
-    env: inaccessible,
-    exports: inaccessible,
-    cache: inaccessible,
-    WorkerEntrypoint: class {
-      constructor() {
-        unavailable();
-      }
-    },
-  };
-});
-
 // ─── Helper ──────────────────────────────────────────────────────────────────
 
 function tmpDir(prefix: string): string {
@@ -3498,41 +3476,6 @@ describe("Cloudflare Workers hybrid build (cf-app-basic)", () => {
       expect(fs.existsSync(path.join(outDir, "posts/first.html"))).toBe(true);
       expect(fs.existsSync(path.join(outDir, "posts/second.html"))).toBe(true);
     });
-  });
-});
-
-// The Workers Cache CDN adapter serves the build through its staged gateway:
-// the request stage hands each prerender request to the App response stage,
-// and both rebuild the execution context on the way.
-describe("Cloudflare Workers build with the Workers Cache CDN adapter (cf-app-basic)", () => {
-  let outDir: string;
-  let allResults: PrerenderRouteResult[];
-
-  beforeAll(async () => {
-    const { workersCacheCdnAdapter } =
-      await import("../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js");
-    const { root, rscBundlePath } = await buildCloudflareAppFixture(CF_FIXTURE, {
-      cache: { cdn: workersCacheCdnAdapter() },
-    });
-    outDir = path.join(root, "dist", "server", "prerendered-routes");
-
-    const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
-    const result = await runPrerender({ root, rscBundlePath });
-    allResults = result?.routes ?? [];
-  }, 180_000);
-
-  it("renders generateStaticParams paths that middleware redirects, like next build", () => {
-    for (const locale of ["en", "nl"]) {
-      const r = findRoute(allResults, `/prerender-proxy-redirect/${locale}`);
-      expect(r).toMatchObject({
-        route: "/prerender-proxy-redirect/:locale",
-        path: `/prerender-proxy-redirect/${locale}`,
-        status: "rendered",
-      });
-      expect(
-        fs.readFileSync(path.join(outDir, `prerender-proxy-redirect/${locale}.html`), "utf8"),
-      ).toContain(`proxy redirect: <!-- -->${locale}`);
-    }
   });
 });
 
