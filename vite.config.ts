@@ -91,6 +91,8 @@ export default defineConfig({
       {
         files: ["**.spec.ts", "**.test.ts"],
         rules: {
+          // Tests use `void` to mark Playwright fixtures and type assertions as used.
+          "typescript/no-meaningless-void-operator": "off",
           "@typescript-eslint/no-explicit-any": "off",
           "@typescript-eslint/no-unsafe-function-type": "off",
           "typescript/no-misused-promises": "error",
