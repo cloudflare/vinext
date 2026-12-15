@@ -4,7 +4,12 @@ import path from "node:path";
 import { createBuilder, preview, type Plugin, type PreviewServer } from "vite-plus";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import vinext from "../packages/vinext/src/index.js";
-import { resolveNextConfig, type NextConfig } from "../packages/vinext/src/config/next-config.js";
+import {
+  resolveNextConfig,
+  resolveNextConfigInput,
+  type NextConfigInput,
+} from "../packages/vinext/src/config/next-config.js";
+import { PHASE_PRODUCTION_BUILD } from "../packages/vinext/src/shims/constants.js";
 import type {
   CacheHandler,
   CacheHandlerValue,
@@ -31,7 +36,7 @@ type Setup = {
   name: string;
   fixture: string;
   hybrid: boolean;
-  nextConfig?: NextConfig;
+  nextConfig?: NextConfigInput;
   viaPreview?: boolean;
   rscOutDir?: string;
   ssrOutDir?: string;
@@ -105,6 +110,25 @@ describe.each<Setup>([
     domain: FR_DOMAIN,
     localePrefix: "/fr",
   })),
+  // `vite preview` resolves the plugin's config for the development phase; the
+  // server entry keys requests with the production build's.
+  {
+    name: "hybrid App and Pages Router on an i18n.domains host only the build config sets, under vite preview",
+    fixture: "pages-prerender-node-serve-hybrid",
+    hybrid: true,
+    viaPreview: true,
+    nextConfig: (phase: string) => ({
+      i18n: {
+        locales: ["en", "fr"],
+        defaultLocale: "en",
+        ...(phase === PHASE_PRODUCTION_BUILD
+          ? { domains: [{ domain: FR_DOMAIN, defaultLocale: "fr" }] }
+          : {}),
+      },
+    }),
+    domain: FR_DOMAIN,
+    localePrefix: "/fr",
+  },
   // A custom handler replaces the FileSystemCache that reads getStaticProps
   // output (server/lib/incremental-cache/index.ts), but `next start` still
   // serves an automatically static page's `.html` (server/require.ts
@@ -185,6 +209,9 @@ describe.each<Setup>([
         ],
       });
       await builder.buildApp();
+      const buildConfig = nextConfig
+        ? await resolveNextConfigInput(nextConfig, PHASE_PRODUCTION_BUILD)
+        : undefined;
       // The prerender step `vite build` runs for `vinext({ prerender: true })`.
       const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
       await runPrerender({
@@ -194,7 +221,7 @@ describe.each<Setup>([
           : { pagesBundlePath: path.join(root, ssrOutDir ?? "dist/server", "entry.js") }),
         ...(rscOutDir ? { routeRootConfig: { rscOutDir } } : {}),
         // The inline config, which the prerender would otherwise load from next.config.
-        ...(nextConfig ? { nextConfig: await resolveNextConfig(nextConfig, root) } : {}),
+        ...(buildConfig ? { nextConfig: await resolveNextConfig(buildConfig, root) } : {}),
         concurrency: 1,
       });
 
@@ -225,7 +252,7 @@ describe.each<Setup>([
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.cacheHandler")];
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("vinext.explicitCacheHandler")];
       if (customCacheHandler) setDataCacheHandler(new MapCacheHandler());
-      else configureMemoryCacheHandler({ cacheMaxMemorySize: nextConfig?.cacheMaxMemorySize });
+      else configureMemoryCacheHandler({ cacheMaxMemorySize: buildConfig?.cacheMaxMemorySize });
 
       let address: ReturnType<http.Server["address"]>;
       if (viaPreview) {
@@ -241,7 +268,7 @@ describe.each<Setup>([
             }),
             ssrOutDirPlugin,
           ],
-          preview: { host: "127.0.0.1", port: 0 },
+          preview: { host: "127.0.0.1", port: 0, allowedHosts: true },
         });
         address = previewServer.httpServer.address();
       } else {

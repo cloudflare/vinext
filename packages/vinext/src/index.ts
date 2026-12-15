@@ -9941,9 +9941,15 @@ export const loadServerActionClient = ${
           // The prerender writes its manifest and pages to <build.outDir>/server
           // whatever `rscOutDir` says (build/run-prerender.ts).
           const { installPrerenderedPagesReader } = await import("./server/prerendered-pages.js");
+          // The server entry keys requests with the config the build resolved
+          // (production build phase); this plugin resolved its own for the
+          // development phase, which a phase-aware config can answer differently.
+          const buildConfig = options.nextConfig
+            ? await resolveNextConfigInput(options.nextConfig, PHASE_PRODUCTION_BUILD)
+            : await loadNextConfig(root, PHASE_PRODUCTION_BUILD);
           installPrerenderedPagesReader(
             path.resolve(root, build.outDir, "server"),
-            nextConfig?.i18n,
+            buildConfig?.i18n,
           );
           return;
         }
