@@ -339,7 +339,7 @@ export async function importServerEntryModule(
   const entryRequire = createServerEntryRequire(entryPath);
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
-  const load = () => runWithServerEntryRequire(entryRequire, () => import(entryUrl));
+  const load = (url = entryUrl) => runWithServerEntryRequire(entryRequire, () => import(url));
   // The entry is imported under its real path, whose directory a symlinked
   // entry file does not share.
   const outputRoots = [outputRoot, path.dirname(entryPath), fileURLToPath(new URL(".", entryUrl))];

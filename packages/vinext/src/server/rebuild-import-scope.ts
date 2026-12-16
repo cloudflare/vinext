@@ -304,8 +304,23 @@ function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], group: readonly st
 
 /** The import of each rebuilt entry URL, so it is prepared and loaded once. */
 const rebuiltEntryImports = new Map<string, Promise<unknown>>();
-/** The rebuilt entry URLs whose last import failed, after dropping CommonJS. */
-const failedEntryImports = new Set<string>();
+/** How many imports of each rebuilt entry URL have failed. */
+const failedEntryImports = new Map<string, number>();
+
+/**
+ * The URL a rebuilt entry is loaded under: the entry's own, or, after an
+ * import of it failed, one with a rebuild token of its own, so a retry gets a
+ * fresh graph instead of modules the failed import cached.
+ */
+function rebuiltEntryAttemptUrl(entryUrl: string, failures: number): string {
+  if (failures === 0) return entryUrl;
+  const url = new URL(entryUrl);
+  url.searchParams.set(
+    REBUILD_IMPORT_PARAM,
+    `${url.searchParams.get(REBUILD_IMPORT_PARAM)}-retry${failures}`,
+  );
+  return url.href;
+}
 /** An entry import, first or rebuilt, that has not settled yet. */
 type PendingImport = {
   /**
@@ -415,13 +430,13 @@ export function importFirstServerEntry<T>(
  * `entryUrl`: enable the rebuild import scope of its output roots, drop their
  * CommonJS modules from `cache`, and `load` it.
  *
- * Prepared once per rebuilt entry URL: a later import of the same URL gets
- * the module already loaded, and leaves the CommonJS modules its graph loaded
- * in the cache, so the entry and a later `require()` share them. A failed
- * import is loaded again when it is retried, without dropping CommonJS
- * modules again: Node itself decides whether the same URL can load now (a
- * module that was missing has been written since) or fails again (an entry
- * whose evaluation threw keeps its error). It waits for
+ * Done once per rebuilt entry URL: a later import of the same URL gets the
+ * module already loaded, and leaves the CommonJS modules its graph loaded in
+ * the cache, so the entry and a later `require()` share them. A failed import
+ * is retried from scratch: Node keeps the modules it cached by their URLs, a
+ * rejection or a module of a partly written output, so the retry is loaded
+ * under a rebuild token of its own, after dropping the CommonJS modules
+ * again. `load` imports the URL it is given. It waits for
  * every pending entry import, first or rebuilt, whose output roots overlap
  * its own (the same root, or one nested in the other), and every import of
  * an overlapping root queued after it waits for it, so an eviction never
@@ -436,25 +451,25 @@ export function importRebuiltServerEntry<T>(
   entryUrl: string,
   outputRoots: readonly string[],
   cache: NodeJS.Require["cache"],
-  load: () => Promise<T>,
+  load: (url: string) => Promise<T>,
 ): Promise<T> {
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
-  const evicts = !failedEntryImports.has(entryUrl);
-  const imported = trackImport(outputRoots, evicts, (roots) =>
+  const failures = failedEntryImports.get(entryUrl) ?? 0;
+  const attemptUrl = rebuiltEntryAttemptUrl(entryUrl, failures);
+  const imported = trackImport(outputRoots, true, (roots) =>
     loadUnderScopes(roots, (group) => {
       registerRebuildHook();
-      if (evicts) evictRebuiltCommonJs(cache, group);
-      return load();
+      evictRebuiltCommonJs(cache, group);
+      return load(attemptUrl);
     }),
   );
   rebuiltEntryImports.set(entryUrl, imported);
   imported.then(
     () => failedEntryImports.delete(entryUrl),
     () => {
-      if (rebuiltEntryImports.get(entryUrl) !== imported) return;
       rebuiltEntryImports.delete(entryUrl);
-      failedEntryImports.add(entryUrl);
+      failedEntryImports.set(entryUrl, failures + 1);
     },
   );
   return imported;
