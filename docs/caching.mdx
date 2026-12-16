@@ -325,7 +325,7 @@ This is deliberately read-only. Cache writes, `revalidatePath()`, `revalidateTag
 
 Finite `revalidate` intervals do not refresh packaged responses either. Use a writable response cache if those routes need runtime ISR; Static Assets always serves the build-time snapshot until the next deployment.
 
-Pages Router locale-prefixed routes use their own prerendered snapshots. i18n domain routing currently renders at runtime. The prerenderer does not produce separate snapshots for each domain, and those domains can change `defaultLocale`, page props, and generated links even for the same locale. Static Assets keeps those cache identities separate rather than reusing the locale-only snapshot. Use a runtime cache adapter for those domain routes.
+Pages Router locale-prefixed routes use their own prerendered snapshots. On an `i18n.domains` host, a localized page is served from its locale's snapshot, as `next start` serves the one `<locale>/<path>.html` file on every domain. That snapshot was rendered with the build config's `defaultLocale`, not the domain's.
 
 The private cache directory must be routed through the Worker so clients cannot fetch raw cache files directly. `vinext init --platform=cloudflare --cdn-cache=static-assets` configures this automatically. For manual setup, add the following to your existing Worker in `cloudflare.config.ts`:
 
