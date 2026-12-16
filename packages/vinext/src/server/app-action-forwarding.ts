@@ -4,7 +4,9 @@ import { patternToNextFormat } from "../routing/route-validation.js";
 import { buildRequestHeadersFromMiddlewareResponse } from "../utils/middleware-request-headers.js";
 import type { AppMiddlewareContext } from "./app-middleware.js";
 import {
+  isAppRscResponseConfigHeadersApplied,
   isStreamedActionRedirectResponse,
+  markAppRscResponseConfigHeadersApplied,
   markStreamedActionRedirectResponse,
 } from "./app-rsc-response-finalizer.js";
 import { getSetCookieName } from "./cookie-utils.js";
@@ -133,8 +135,16 @@ function filterActionForwardResponse(
     status: preserveResponseStatus ? response.status : (sourceMiddlewareStatus ?? response.status),
     statusText: response.statusText,
   });
-  return isStreamedActionRedirectResponse(response)
-    ? markStreamedActionRedirectResponse(forwardedResponse)
+  if (isStreamedActionRedirectResponse(response)) {
+    return markStreamedActionRedirectResponse(forwardedResponse);
+  }
+  // The owner's bodyless action redirect already carries the config headers
+  // its action applied once, so the caller's finalization must not add them
+  // again.
+  return response.body === null &&
+    response.headers.has(ACTION_REDIRECT_HEADER) &&
+    isAppRscResponseConfigHeadersApplied(response)
+    ? markAppRscResponseConfigHeadersApplied(forwardedResponse)
     : forwardedResponse;
 }
 

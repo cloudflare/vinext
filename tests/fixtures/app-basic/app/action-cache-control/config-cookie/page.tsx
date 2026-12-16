@@ -1,4 +1,4 @@
-import { redirectExternally, redirectToRouteHandler } from "../actions";
+import { redirectExternally, redirectToRouteHandler } from "./actions";
 
 // next.config.ts adds a config Set-Cookie to this path. The redirects these
 // actions answer carry no Flight body, and must send that cookie once.
