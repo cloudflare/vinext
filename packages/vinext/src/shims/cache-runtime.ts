@@ -28,7 +28,6 @@
 import { cache as reactCache } from "react";
 import {
   getUseCacheHandler,
-  isFrameworkMemoryHandler,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
@@ -856,9 +855,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // store an `expire: 0` entry, even in a memory handler it shares with
       // `unstable_cache` and `fetch` (which keep stale-while-revalidate). So
       // does "use cache: remote" without an adapter, where it lands in vinext's
-      // own memory handler, as Next's `remote` falls back to that default handler.
-      const missPastRevalidate =
-        cacheVariant === "" || cacheVariant === "default" || isFrameworkMemoryHandler(handler);
+      // own memory handler, as Next's `remote` falls back to that default
+      // handler: the handler decides, as a lazy adapter proxy may resolve to it.
+      const missPastRevalidateCtx =
+        cacheVariant === "" || cacheVariant === "default"
+          ? { missPastRevalidate: true }
+          : { builtInMissPastRevalidate: true };
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
       const coarseCacheKey = cacheKey;
@@ -891,7 +893,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             kind: "FETCH",
             softTags,
             cacheRead,
-            ...(missPastRevalidate && { missPastRevalidate }),
+            ...missPastRevalidateCtx,
           });
         } catch (error) {
           console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
@@ -916,7 +918,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             kind: "FETCH",
             softTags,
             cacheRead,
-            ...(missPastRevalidate && { missPastRevalidate }),
+            ...missPastRevalidateCtx,
           });
         } catch (error) {
           console.error("[vinext] use cache: handler.get failed; treating as a cache miss:", error);
@@ -992,7 +994,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
               tags: ctx.tags,
               timestamp,
               cacheRead,
-              ...(missPastRevalidate && { missPastRevalidate }),
+              ...missPastRevalidateCtx,
               ...(cacheFunctionInvocation ? { cacheFunctionInvocation } : {}),
               cacheControl: {
                 revalidate: revalidateSeconds,

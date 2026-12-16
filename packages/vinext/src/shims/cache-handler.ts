@@ -256,6 +256,22 @@ export class MemoryCacheHandler implements CacheHandler {
     );
   }
 
+  /**
+   * Whether a "use cache" call gets Next.js's default handler semantics here:
+   * plain "use cache" passes `missPastRevalidate` to whichever memory store it
+   * uses; "use cache: remote" (and other named kinds) pass
+   * `builtInMissPastRevalidate`, which applies only in vinext's own memory
+   * handler, as Next's `remote` falls back to its default handler when no
+   * handler is configured. Deciding here rather than in cache-runtime covers a
+   * call that reaches this handler through a lazy adapter proxy that fell back.
+   */
+  private missesPastRevalidate(ctx: Record<string, unknown> | undefined): boolean {
+    return (
+      ctx?.missPastRevalidate === true ||
+      (ctx?.builtInMissPastRevalidate === true && isFrameworkMemoryHandler(this))
+    );
+  }
+
   private deleteEntry(key: string): void {
     const existing = this.store.get(key);
     if (!existing) return;
@@ -302,11 +318,11 @@ export class MemoryCacheHandler implements CacheHandler {
       (entry.revalidateAt !== null && now > entry.revalidateAt) ||
       (requestedRevalidateAt !== null && now > requestedRevalidateAt) ||
       (entry.expireAt !== null && now > entry.expireAt);
-    // Plain "use cache" reads pass `missPastRevalidate`: like Next.js's default
-    // "use cache" handler in production, an entry past its time-based revalidate
-    // (or expire) is a miss instead of a stale hit, while a tag-stale entry is
-    // still served stale. Other reads keep stale-while-revalidate.
-    if (ctx?.missPastRevalidate === true && isPastRevalidate) {
+    // Like Next.js's default "use cache" handler in production, an entry past its
+    // time-based revalidate (or expire) is a miss for "use cache" reads instead
+    // of a stale hit, while a tag-stale entry is still served stale. Other reads
+    // keep stale-while-revalidate.
+    if (this.missesPastRevalidate(ctx) && isPastRevalidate) {
       // Not worth serving stale and warming in a store likely to evict it.
       this.deleteEntry(key);
       return null;
@@ -369,9 +385,9 @@ export class MemoryCacheHandler implements CacheHandler {
       effectiveRevalidate ??= false;
     }
     if (effectiveRevalidate === 0) return;
-    // Like Next.js's default "use cache" handler in production, a plain "use
-    // cache" `expire: 0` entry is regenerated on every read, so it isn't stored.
-    if (ctx?.missPastRevalidate === true && effectiveExpire === 0) return;
+    // Like Next.js's default "use cache" handler in production, a "use cache"
+    // `expire: 0` entry is regenerated on every read, so it isn't stored.
+    if (this.missesPastRevalidate(ctx) && effectiveExpire === 0) return;
 
     const now = readCacheTimestamp(ctx, Date.now());
     const revalidateAt =
@@ -483,7 +499,7 @@ function markFrameworkMemoryHandler(handler: MemoryCacheHandler): MemoryCacheHan
   return handler;
 }
 
-export function isFrameworkMemoryHandler(handler: CacheHandler): boolean {
+function isFrameworkMemoryHandler(handler: CacheHandler): boolean {
   return (
     (handler as Partial<Record<typeof FRAMEWORK_MEMORY_HANDLER, unknown>>)[
       FRAMEWORK_MEMORY_HANDLER
@@ -588,7 +604,7 @@ function getDefaultKindMemoryHandler(): CacheHandler {
  * - `"use cache: remote"` and other named kinds use the configured data cache
  *   adapter, which without one is the same memory handler, as Next's `remote`
  *   falls back to `default`. There they miss past revalidate as plain "use
- *   cache" does (cache-runtime checks `isFrameworkMemoryHandler`).
+ *   cache" does (`builtInMissPastRevalidate`, passed by cache-runtime).
  */
 export function getUseCacheHandler(kind: string): CacheHandler {
   const dataHandler = getActiveHandler();

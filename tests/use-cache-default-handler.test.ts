@@ -433,6 +433,41 @@ describe('"use cache" handler routing without an adapter', () => {
     }
   });
 
+  // The first "use cache: remote" call goes through the unresolved proxy, which
+  // resolves to vinext's memory fallback: like Next's `remote` falling back to
+  // its default handler, that call doesn't store an expire 0 entry either.
+  it('doesn\'t store a "use cache: remote" expire 0 entry when a lazy adapter falls back to memory', async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      registerLazyDataCacheHandler(async () => {});
+      let runs = 0;
+      const remote = registerCachedFunction(
+        async () => {
+          cacheLife({ expire: 0 });
+          return `value-${++runs}`;
+        },
+        "test:remote-expire-zero-lazy-fallback",
+        "remote",
+      );
+      expect(await inDynamicRender(() => remote())).toBe("value-1");
+      expect(await inDynamicRender(() => remote())).toBe("value-2");
+    } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
   // Instrumentation (and middleware) can run plain "use cache" before a request
   // registers the configured adapter. Next.js sets its default handler up
   // before either runs, so their entries are still there for the render.
