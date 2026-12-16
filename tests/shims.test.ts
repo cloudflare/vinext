@@ -27860,6 +27860,83 @@ describe("Pages Router _next/data client navigation", () => {
     }
   });
 
+  it("does not rebuild cookies or headers per beforeFiles rewrite rule", async () => {
+    const previousWindow = (globalThis as any).window;
+    const previousDocument = (globalThis as any).document;
+    const originalFetch = globalThis.fetch;
+    const RealHeaders = globalThis.Headers;
+    let cookieReads = 0;
+    let headersConstructed = 0;
+
+    const destinationLoader = vi.fn(async () => makePageModule("destination"));
+    const { win } = createDataNavWindow({
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/target/[id]": destinationLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    // 400 rules no href below matches, then the two that do: `/plain/:id`
+    // takes the sync matcher, and `/query/:id` (a `has` rule) the exact one,
+    // which also checks every earlier rule.
+    (win as any).__VINEXT_CLIENT_REWRITES__ = {
+      beforeFiles: [
+        ...Array.from({ length: 400 }, (_, i) => ({
+          source: i % 5 === 0 ? `/unmatched-${i}/:slug` : `/unmatched-${i}`,
+          destination: `/internal/${i}`,
+        })),
+        { source: "/plain/:id", destination: "/target/:id" },
+        {
+          source: "/query/:id",
+          destination: "/target/:id",
+          has: [{ type: "query", key: "go" }],
+        },
+      ],
+      afterFiles: [],
+      fallback: [],
+    };
+    (globalThis as any).window = win;
+    (globalThis as any).document = {
+      get cookie() {
+        cookieReads++;
+        return "a=1; session=" + "x".repeat(2048);
+      },
+    };
+    (globalThis as any).Headers = class extends RealHeaders {
+      constructor(init?: HeadersInit) {
+        super(init);
+        headersConstructed++;
+      }
+    };
+    globalThis.fetch = vi.fn(async () => new Response("{}")) as typeof fetch;
+
+    try {
+      vi.resetModules();
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      cookieReads = 0;
+      headersConstructed = 0;
+
+      expect(await Router.push("/plain/1")).toBe(true);
+      expect(win.__NEXT_DATA__).toMatchObject({ page: "/target/[id]", query: { id: "1" } });
+      expect(await Router.push("/query/2?go=1")).toBe(true);
+      expect(win.__NEXT_DATA__).toMatchObject({ page: "/target/[id]", query: { id: "2" } });
+      expect(destinationLoader).toHaveBeenCalledTimes(2);
+      expect({ cookieReads, headersConstructed }).toEqual({
+        cookieReads: 0,
+        headersConstructed: 0,
+      });
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      if (previousDocument === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = previousDocument;
+      (globalThis as any).Headers = RealHeaders;
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("uses the rewrite destination instead of a retained dynamic route hint", async () => {
     const previousWindow = (globalThis as any).window;
     const originalFetch = globalThis.fetch;

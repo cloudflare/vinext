@@ -8,6 +8,7 @@ import { toSlash } from "pathslash";
 import {
   buildAppRouteGraph,
   findOwnerRouteForDir,
+  findSlotPageDirectorySegments,
   type AppRouteGraphRoute,
   type RouteManifest,
 } from "../packages/vinext/src/routing/app-route-graph.js";
@@ -643,6 +644,11 @@ describe("App Router route graph builder", () => {
       expect(dynamicTeam?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
       // File-based metadata names the folder as it is on disk.
       expect(dynamicTeam?.folderSegments).toEqual(["[id]", "@children"]);
+      // File-based metadata places the slot's sources by the folders on disk.
+      expect(dynamicTeam && findSlotPageDirectorySegments(dynamicTeam)).toEqual([
+        "[id]",
+        "@children",
+      ]);
       expect(dynamicTeam?.configLayoutTreePositions).toEqual([1]);
       expect(dynamic.routeSegments).toEqual(["children-slot-override", "[id]"]);
 

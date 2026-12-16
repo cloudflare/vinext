@@ -77,7 +77,7 @@ import {
   isNextDataPathname,
   parseNextDataPathname,
   shouldAddTrailingSlashToPagesDataPath,
-  buildNextDataNotFoundResponse,
+  buildStaleNextDataNotFoundResponse,
   encodeUrlParserIgnoredCharacters,
   urlParserCreatesPagesDataPath,
 } from "./pages-data-route.js";
@@ -2314,6 +2314,12 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         ctx.recordPrerenderSpecialError = (marker) => {
           recorded.marker = marker;
         };
+        // The build's own render requests carry the secret. Next.js's export
+        // worker renders their pages without running the proxy, so a proxy
+        // that redirects or blocks the concrete path can't fail them.
+        if (prerenderSecret && req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret) {
+          ctx.isBuildPrerender = true;
+        }
       }
       const response = await rscHandler(request, ctx);
       if (request.signal.aborted) {
@@ -2790,7 +2796,10 @@ async function createPagesRouterRequestHandler(
         if (!dataMatch) {
           // Wrong buildId (or malformed) — surface a JSON 404 so the client
           // hard-navigates instead of silently rendering an empty page.
-          const notFound = buildNextDataNotFoundResponse();
+          const notFound = buildStaleNextDataNotFoundResponse(
+            req.method,
+            req.headers["sec-fetch-dest"],
+          );
           if (!skipProxyUrlNormalize) {
             await sendWebResponse(notFound, req, res, compress);
             return;
@@ -2832,7 +2841,9 @@ async function createPagesRouterRequestHandler(
       // middleware sees them.
       const reqHeaders = filterInternalHeaders(rawReqHeaders);
       if (revalidationHostname) reqHeaders.set("host", revalidationHostname);
-      const method = req.method ?? "GET";
+      // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in
+      // that Pages code maps back to the real method.
+      const method = toFetchRequestMethod(req.method) ?? "GET";
       const signal = signalFromNodeResponse(res);
       // Match Next.js: an already-aborted request carries no body.
       const hasBody = method !== "GET" && method !== "HEAD" && !signal.aborted;
@@ -2956,6 +2967,12 @@ async function createPagesRouterRequestHandler(
         isDataReq,
         isDataRequest,
         hasMiddleware,
+        // The build's own render requests carry the secret. Next.js's export
+        // worker renders their pages without running middleware.
+        isBuildPrerender:
+          purpose === "prerender" &&
+          !!prerenderSecret &&
+          req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret,
         middlewareRequest,
         dataNotFoundResponse,
         ctx: undefined, // Node has no platform ExecutionContext; each handler below creates its own

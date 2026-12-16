@@ -505,10 +505,21 @@ const nextConfig: NextConfig = {
         source: "/image-source-cache-policy.png",
         headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
       },
+      // Used by Vitest: app-router-dev-server.test.ts, app-router-production-server.test.ts.
+      // An unmatched path's 404 keeps its never-cache policy over this rule.
+      {
+        source: "/subresource-404/:path*",
+        headers: [{ key: "Cache-Control", value: "public, max-age=86400" }],
+      },
       // Used by Vitest: app-router-production-server.test.ts
       {
         source: "/action-cache-control/config-policy",
         headers: [{ key: "Cache-Control", value: "public, s-maxage=300" }],
+      },
+      // Used by Vitest: app-router-production-server.test.ts
+      {
+        source: "/action-cache-control/config-cookie/:path*",
+        headers: [{ key: "Set-Cookie", value: "config-cookie=1; Path=/" }],
       },
       // Used by Vitest: app-router-dev-server.test.ts, app-router-production-server.test.ts
       {

@@ -114,6 +114,10 @@ import {
 } from "./headers.js";
 import { parseMountedLayoutsHeader } from "./app-mounted-layouts.js";
 import { markRouteMissResponse } from "./route-miss-response.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import { buildAppPageTags } from "./implicit-tags.js";
 import { resolveAppPageTraceOperation } from "./app-page-tracing.js";
 import {
@@ -1499,6 +1503,20 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
       setCurrentForceDynamicFetchDefault(false);
       // Routing discards this response, so it marks nothing for the request.
       if (options.resumeRoutingAfterMiss?.()) return new Response(null, { status: 404 });
+      // Next.js routes the rejection on to router-server.ts's 404 case, where a
+      // subresource (an image, a font...) gets the plain-text 404 instead of
+      // the not-found page (`isNonHtmlSecFetchDest()`).
+      if (
+        isNonHtmlSubresourceRequest(
+          options.request.method,
+          (requestHeadersContext?.headers ?? options.request.headers).get("sec-fetch-dest"),
+        )
+      ) {
+        options.clearRequestContext();
+        const headers = new Headers();
+        mergeMiddlewareResponseHeaders(headers, options.middlewareContext.headers);
+        return markRouteMissResponse(notFoundStaticAssetResponse(headers, options.request.method));
+      }
       const renderedNotFound = await options.renderHttpAccessFallbackPage(
         404,
         { matchedParams: {}, routeMiss: true },

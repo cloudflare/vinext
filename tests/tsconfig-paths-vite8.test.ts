@@ -307,7 +307,7 @@ describe("Vite tsconfig paths support", () => {
     expect(aliasEntriesToRecord(resolvedConfig?.resolve?.alias)["@"]).toBe("/custom");
     expect(resolvedConfig?.resolve?.tsconfigPaths).toBe(true);
     expect(resolvedConfig?.tsconfig).toBe(
-      toSlash(path.join(fs.realpathSync(root), "tsconfig.app.json")),
+      toSlash(path.join(fs.realpathSync.native(root), "tsconfig.app.json")),
     );
   });
 
