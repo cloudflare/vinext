@@ -2,7 +2,7 @@
  * With `cacheComponents: true`, a static App Router page that reads no dynamic
  * API and claims no cacheLife is stored like Next.js's prerender, which keeps
  * INFINITE_CACHE and stores it as `revalidate: false`. A second request is a
- * cache HIT, even when its middleware made an uncached fetch. A page that
+ * cache HIT, even when its middleware made uncached fetches. A page that
  * reads a request API or makes an uncached fetch itself is still never stored.
  */
 import fs from "node:fs";
@@ -68,12 +68,13 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(body).toContain('"initialCacheKind":"static"');
   });
 
-  it("stores a static page behind a middleware that makes an uncached fetch", async () => {
+  it("stores a static page behind a middleware that makes uncached fetches", async () => {
     const { first, second, body } = await twice("/middleware-fetch");
     expect(body).toContain("Behind middleware");
     expect(first.headers.get("x-vinext-cache")).toBe("MISS");
     expect(second.headers.get("x-vinext-cache")).toBe("HIT");
     expect(second.headers.get("cache-control")).toBe("s-maxage=31536000, stale-while-revalidate");
+    expect(body).toContain('"initialCacheKind":"static"');
   });
 
   it("never stores a page that reads cookies()", async () => {

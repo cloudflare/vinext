@@ -924,14 +924,6 @@ export function peekUncachedFetchObservation(): boolean {
   return _getState().uncachedFetchUrls.size > 0;
 }
 
-/**
- * Forget the fetches with no explicit cache config made so far, such as
- * middleware's, so only the page render's own fetches count.
- */
-export function discardUncachedFetchObservation(): void {
-  _getState().uncachedFetchUrls = new Set<string>();
-}
-
 export function consumeDynamicFetchObservations(): string[] {
   const state = _getState();
   const observed = [...state.dynamicFetchUrls].sort();

@@ -11,6 +11,7 @@ import {
   runWithExecutionContext,
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
+import { runWithDetachedFetchObservations } from "vinext/shims/fetch-cache-state";
 import { NextFetchEvent, NextRequest } from "vinext/shims/server";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import { normalizePath } from "./normalize-path.js";
@@ -658,7 +659,10 @@ async function executeMiddlewareModule(
             name: `middleware ${tracedMethod}`,
             type: "Middleware.execute",
           },
-          () => middlewareFn(nextRequest, fetchEvent),
+          // Next.js runs middleware with stores of its own, so the fetches it
+          // makes, its waitUntil work's included, never classify the page.
+          // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
+          () => runWithDetachedFetchObservations(async () => middlewareFn(nextRequest, fetchEvent)),
         ),
       ),
     );
