@@ -9,6 +9,7 @@
  */
 import { readFile } from "node:fs/promises";
 import { resolveEntryPath } from "./runtime-entry-module.js";
+import { VIRTUAL_USE_CACHE_MEMORY_SIZE } from "./use-cache-memory-size-module.js";
 import { pagesRouter, apiRouter, type Route } from "../routing/pages-router.js";
 import { createValidFileMatcher } from "../routing/file-matcher.js";
 import { type ResolvedNextConfig } from "../config/next-config.js";
@@ -213,13 +214,14 @@ export function __ensureInstrumentation(ctx) {
 
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
+// Sizes plain "use cache" memory before middleware or instrumentation evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import { runGeneratedMiddleware as __runGeneratedMiddleware } from ${JSON.stringify(_middlewareRuntimePath)};
 import { buildRouteTrie as _buildRouteTrie, buildRouteTrieExcluding as _buildRouteTrieExcluding, trieMatch as _trieMatch } from ${JSON.stringify(_routeTriePath)};
 import { resolvePagesI18nRequest } from ${JSON.stringify(_pagesI18nPath)};
 import { normalizePagesDataRequest as __normalizePagesDataRequest, shouldAddTrailingSlashToPagesDataPath as __shouldAddTrailingSlashToPagesDataPath } from ${JSON.stringify(_pagesDataRoutePath)};
 import { isOnDemandRevalidateRequest as __isOnDemandRevalidateRequest } from ${JSON.stringify(_revalidationRequestPath)};
 import __pagesClientAssets from "virtual:vinext-pages-client-assets";
-import { configureUseCacheMemorySize as __configureUseCacheMemorySize } from "vinext/shims/cache-handler";
 ${instrumentationImportCode}
 
 ${instrumentationInitCode}
@@ -234,8 +236,6 @@ export const hasRequestAwareDocument = ${JSON.stringify(hasRequestAwareDocument)
 export const vinextConfig = ${vinextConfigJson};
 export const publicFiles = new Set(${JSON.stringify(publicFiles)});
 export const clientBuildFiles = new Set(__pagesClientAssets.clientBuildFiles ?? []);
-// Middleware and instrumentation can run plain "use cache" in this stage.
-__configureUseCacheMemorySize({ cacheMaxMemorySize: vinextConfig.cacheMaxMemorySize });
 
 // The Worker request stage strips basePath before calling this, so the data
 // path must not lose it again: with basePath "/docs", "/docs/docs/_next/data/..."
@@ -557,6 +557,8 @@ export async function runMiddleware(request, ctx) {
   // (Request/Response, renderToReadableStream) so it runs on Cloudflare Workers.
   return `
 import ${JSON.stringify(_serverGlobalsPath)};
+// Sizes plain "use cache" memory before any user module evaluates.
+import ${JSON.stringify(VIRTUAL_USE_CACHE_MEMORY_SIZE)};
 import React from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head";

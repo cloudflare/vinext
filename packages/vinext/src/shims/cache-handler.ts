@@ -604,8 +604,9 @@ export function getUseCacheHandlers(): CacheHandler[] {
 
 /**
  * Size plain `"use cache"`'s memory store from `cacheMaxMemorySize`, leaving the
- * data cache handler alone. Every entry that can run a `"use cache"` function
- * calls it at load, the request-only stages (middleware, instrumentation) too.
+ * data cache handler alone. Every generated server entry runs it, through
+ * `virtual:vinext-use-cache-memory-size`, before its user modules evaluate, the
+ * request-only stages (middleware, instrumentation) too.
  */
 export function configureUseCacheMemorySize(options?: MemoryCacheHandlerOptions): void {
   const maxSize = resolveMemoryCacheMaxSize(options);

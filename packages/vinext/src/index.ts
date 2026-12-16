@@ -95,6 +95,10 @@ import {
 import { generateSsrEntry } from "./entries/app-ssr-entry.js";
 import { resolveRuntimeEntryModule } from "./entries/runtime-entry-module.js";
 import {
+  VIRTUAL_USE_CACHE_MEMORY_SIZE,
+  generateUseCacheMemorySizeModule,
+} from "./entries/use-cache-memory-size-module.js";
+import {
   VIRTUAL_CDN_CACHE_ADAPTER,
   VIRTUAL_CACHE_ADAPTERS,
   generateCdnCacheAdapterModule,
@@ -1841,6 +1845,8 @@ const WORKER_ROUTER_ENTRIES = new Set([
 const RESOLVED_CACHE_ADAPTERS = VIRTUAL_PREFIX + VIRTUAL_CACHE_ADAPTERS;
 /** CDN-only registrar kept out of the data-cache response graph. */
 const RESOLVED_CDN_CACHE_ADAPTER = VIRTUAL_PREFIX + VIRTUAL_CDN_CACHE_ADAPTER;
+/** Sizes plain "use cache" memory before an entry's user modules evaluate. */
+const RESOLVED_USE_CACHE_MEMORY_SIZE = VIRTUAL_PREFIX + VIRTUAL_USE_CACHE_MEMORY_SIZE;
 /** Virtual module that registers the config-driven image optimizer (see VinextOptions.images). */
 const RESOLVED_IMAGE_ADAPTERS = VIRTUAL_PREFIX + VIRTUAL_IMAGE_ADAPTERS;
 /** Virtual module for composed instrumentation-client bootstrap. */
@@ -6012,6 +6018,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             return RESOLVED_CDN_CACHE_ADAPTER;
           }
           if (
+            cleanId === VIRTUAL_USE_CACHE_MEMORY_SIZE ||
+            cleanId.endsWith("/" + VIRTUAL_USE_CACHE_MEMORY_SIZE)
+          ) {
+            return RESOLVED_USE_CACHE_MEMORY_SIZE;
+          }
+          if (
             cleanId === VIRTUAL_IMAGE_ADAPTERS ||
             cleanId.endsWith("/" + VIRTUAL_IMAGE_ADAPTERS)
           ) {
@@ -6327,6 +6339,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           }
           if (id === RESOLVED_CDN_CACHE_ADAPTER) {
             return generateCdnCacheAdapterModule(options.cache);
+          }
+          if (id === RESOLVED_USE_CACHE_MEMORY_SIZE) {
+            return generateUseCacheMemorySizeModule(nextConfig?.cacheMaxMemorySize);
           }
           if (id === RESOLVED_IMAGE_ADAPTERS) {
             return generateImageAdaptersModule(options.images);
