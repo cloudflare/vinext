@@ -1,6 +1,10 @@
 import { createElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { MemoryCacheHandler, setCacheHandler } from "../packages/vinext/src/shims/cache.js";
+import {
+  MemoryCacheHandler,
+  setCacheHandler as setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache.js";
+
 import {
   registerCachedFunction,
   replayCachedFunction,
@@ -23,6 +27,14 @@ import {
   createPprFallbackShellState,
   runWithPprFallbackShellState,
 } from "../packages/vinext/src/shims/ppr-fallback-shell.js";
+
+// These tests read plain "use cache" entries from the handler they set, as a
+// process that hasn't run plain "use cache" yet does. Once it has a store, a
+// later memory handler doesn't take it over, so each swap starts it afresh.
+function setCacheHandler(handler: Parameters<typeof setDataCacheHandler>[0]): void {
+  setDataCacheHandler(handler);
+  delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
+}
 
 beforeEach(() => setCacheHandler(new MemoryCacheHandler()));
 

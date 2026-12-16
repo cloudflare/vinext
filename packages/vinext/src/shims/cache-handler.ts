@@ -461,9 +461,6 @@ function createFallbackMemoryHandler(): MemoryCacheHandler {
   return new MemoryCacheHandler(globalSizes[DEFAULT_KIND_MAX_SIZE_KEY]);
 }
 
-// The memory handler a lazy proxy fell back to when its adapter registered none.
-const LAZY_FALLBACK_HANDLER_KEY = Symbol.for("vinext.lazyFallbackCacheHandler");
-
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
   private loadedHandler: CacheHandler | undefined;
@@ -482,7 +479,6 @@ class LazyDataCacheHandler implements CacheHandler {
         const fallback = createFallbackMemoryHandler();
         globalHandlers[HANDLER_KEY] = fallback;
         globalHandlers[CONFIGURED_HANDLER_KEY] = fallback;
-        globalHandlers[LAZY_FALLBACK_HANDLER_KEY] = fallback;
         delete globalHandlers[LAZY_HANDLER_KEY];
         this.loadedHandler = fallback;
         return fallback;
@@ -566,8 +562,9 @@ function getDefaultKindMemoryHandler(): CacheHandler {
  * - plain `"use cache"` (kind `""`) and `"use cache: default"` are in-memory
  *   per isolate. They share the data handler when that is itself isolate-local
  *   (the default memory handler, or the no-op handler prerendering installs),
- *   and otherwise use a memory handler of their own. A shared memory handler
- *   they used stays theirs when an adapter replaces it as the data handler.
+ *   and otherwise use a memory handler of their own. Once they have a memory
+ *   store, it stays theirs when another handler, an in-memory one included,
+ *   becomes the data handler; only the no-op handler turns them off.
  * - `"use cache: remote"` and other named kinds use the configured data cache
  *   adapter, which without one is the same memory handler, as Next's `remote`
  *   falls back to `default`.
@@ -576,18 +573,18 @@ export function getUseCacheHandler(kind: string): CacheHandler {
   const dataHandler = getActiveHandler();
   const isDefaultKind = kind === "" || kind === "default";
   if (!isDefaultKind) return dataHandler;
-  // Plain "use cache" ran on its own memory handler while the lazy proxy was
-  // unresolved; keep its entries there after the proxy falls back to memory.
-  const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
-  if (defaultKind && dataHandler === globalHandlers[LAZY_FALLBACK_HANDLER_KEY]) return defaultKind;
   const storage = isolateLocalStorage(dataHandler);
   if (storage === undefined) return getDefaultKindMemoryHandler();
-  // Pin a shared memory store as the default kind's, so an adapter registered
-  // later (instrumentation and middleware can run first) doesn't take its
-  // entries or tag markers.
-  if (storage === "memory" && defaultKind !== dataHandler) {
-    globalHandlers[DEFAULT_KIND_HANDLER_KEY] = dataHandler;
-  }
+  // The no-op handler (prerendering) turns the default kind off.
+  if (storage === "none") return dataHandler;
+  // A memory data handler registered later, like any adapter, doesn't take the
+  // store plain "use cache" already has (instrumentation and middleware can run
+  // first, or a lazy adapter can fall back to memory): its entries and tag
+  // markers stay.
+  const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  if (defaultKind) return defaultKind;
+  // Otherwise the shared memory store becomes the default kind's.
+  globalHandlers[DEFAULT_KIND_HANDLER_KEY] = dataHandler;
   return dataHandler;
 }
 

@@ -40,6 +40,12 @@ class RemoteAdapter implements CacheHandler {
   }
 }
 
+// A process that hasn't run plain "use cache" yet: its default kind has no
+// memory store, so it takes the shared memory data handler.
+const resetDefaultKindStore = () => {
+  delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
+};
+
 const inRequest = <T>(fn: () => Promise<T>) => runWithRequestContext(createRequestContext(), fn);
 
 // A dynamic App render, which would serve a stale entry and regenerate it in
@@ -169,6 +175,7 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     it("keeps stale-while-revalidate for other reads of a shared memory handler", async () => {
       const memory = new MemoryCacheHandler();
       setDataCacheHandler(memory);
+      resetDefaultKindStore();
       expect(getUseCacheHandler("")).toBe(memory);
       await memory.set("shared", entry(), { revalidate: 1, expire: 60 });
       vi.setSystemTime(Date.now() + 1_500);
@@ -265,6 +272,7 @@ describe('"use cache" handler routing without an adapter', () => {
   it("shares the one memory handler between the default and remote kinds", () => {
     const memory = new MemoryCacheHandler();
     setDataCacheHandler(memory);
+    resetDefaultKindStore();
     expect(getUseCacheHandler("")).toBe(memory);
     expect(getUseCacheHandler("remote")).toBe(memory);
     expect(getUseCacheHandlers()[0]).toBe(memory);
@@ -403,6 +411,75 @@ describe('"use cache" handler routing without an adapter', () => {
       expect(adapter.calls).toEqual([]);
     } finally {
       vi.useRealTimers();
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
+  // A configured in-memory data handler is a data cache adapter like any other:
+  // plain "use cache" keeps the store it already has.
+  it('keeps plain "use cache" entries when a memory data handler is registered later', async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+      "vinext.useCacheDefaultHandler",
+      "vinext.implicitFallbackCacheHandler",
+      "vinext.implicitFallbackCacheHandlerMaxSize",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheTag("before-memory-adapter-tag");
+        return `value-${++runs}`;
+      }, "test:plain-before-memory-adapter");
+
+      // Instrumentation fills the fallback store.
+      expect(await cached()).toBe("value-1");
+      const before = getUseCacheHandler("");
+
+      const registeredCalls: string[] = [];
+      class RecordingMemoryHandler extends MemoryCacheHandler {
+        override async get(key: string, ctx?: Record<string, unknown>) {
+          registeredCalls.push(`get ${key}`);
+          return super.get(key, ctx);
+        }
+        override async set(
+          key: string,
+          data: IncrementalCacheValue | null,
+          ctx?: Record<string, unknown>,
+        ) {
+          registeredCalls.push(`set ${key}`);
+          return super.set(key, data, ctx);
+        }
+      }
+      const registered = new RecordingMemoryHandler();
+      registerDataCacheHandler(() => registered);
+      expect(getDataCacheHandler()).toBe(registered);
+
+      expect(getUseCacheHandler("")).toBe(before);
+      expect(getUseCacheHandler("remote")).toBe(registered);
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(runs).toBe(1);
+      expect(registeredCalls).toEqual([]);
+
+      // Tag revalidation still reaches the kept store.
+      await inRequest(async () => revalidateTag("before-memory-adapter-tag", { expire: 0 }));
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(registeredCalls).toEqual([]);
+
+      // Prerendering's no-op handler still turns the default kind off.
+      setDataCacheHandler(new NoOpCacheHandler());
+      expect(await cached()).toBe("value-3");
+      expect(await cached()).toBe("value-4");
+    } finally {
       keys.forEach((key, index) => {
         if (previous[index] === undefined) delete globals[key];
         else globals[key] = previous[index];

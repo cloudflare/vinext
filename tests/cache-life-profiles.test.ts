@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
 import {
   BUILT_IN_CACHE_LIFE_PROFILES,
@@ -103,6 +103,13 @@ describe("resolveNextConfig cacheLife", () => {
 });
 
 describe("cacheLife() with configured profiles", () => {
+  // Each test reads plain "use cache" entries from the memory handler it sets,
+  // as a process that hasn't run plain "use cache" yet does.
+  beforeEach(() => {
+    delete (globalThis as Record<PropertyKey, unknown>)[
+      Symbol.for("vinext.useCacheDefaultHandler")
+    ];
+  });
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.resetModules();

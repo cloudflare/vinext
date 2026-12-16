@@ -6553,7 +6553,16 @@ describe("next/config shim", () => {
   });
 });
 
+// Each test sets its own memory data handler and reads plain "use cache"
+// entries from it, as a process that hasn't run plain "use cache" yet does: a
+// default-kind store left by an earlier test would keep them instead.
+function resetUseCacheDefaultKindStore(): void {
+  delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
+}
+
 describe("next/cache shim", () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("exports revalidateTag, revalidatePath, unstable_cache", async () => {
     const mod = await import("../packages/vinext/src/shims/cache.js");
     expect(typeof mod.revalidateTag).toBe("function");
@@ -7947,6 +7956,8 @@ async function zeroArgUseCacheKey(id: string): Promise<string> {
 }
 
 describe('"use cache" runtime', () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("runs cache misses in the matching work-unit scope", async () => {
     const { registerCachedFunction, clearPrivateCache } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
@@ -10821,6 +10832,8 @@ describe("buildUseCacheKey logical handler keys", () => {
 });
 
 describe('"use cache" runtime — handler resilience', () => {
+  beforeEach(resetUseCacheDefaultKindStore);
+
   it("falls through to fresh execution when handler.get throws, preserving the function's notFound digest", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
