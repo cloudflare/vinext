@@ -1121,6 +1121,16 @@ function isCacheableFetch(
   );
 }
 
+// The `next.revalidate` values Next.js's `validateRevalidate`
+// (server/lib/patch-fetch.ts) accepts: `false`, or a number that isn't NaN and
+// is greater than -1.
+function isValidRevalidateValue(revalidate: unknown): boolean {
+  return (
+    revalidate === false ||
+    (typeof revalidate === "number" && !Number.isNaN(revalidate) && revalidate > -1)
+  );
+}
+
 // Returns true when the fetch call carries any defined `next.revalidate` value.
 // Used by segment cache defaults (default-cache, default-no-store) where
 // `revalidate: 0` and `revalidate: false` are both explicit opt-outs that
@@ -1456,11 +1466,13 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // Next.js's `hasNoExplicitCacheConfig` (server/lib/patch-fetch.ts): no
     // route `fetchCache` (even "auto"), no call-level cache mode other than
     // "default", and no `next.revalidate`. Tags don't count. With
-    // cacheComponents, a prerender leaves such a fetch hanging.
+    // cacheComponents, a prerender leaves such a fetch hanging. A revalidate
+    // value Next.js rejects (`validateRevalidate` throws "Invalid revalidate
+    // value") isn't a cache config either, so it can't let the page be stored.
     const hasNoExplicitCacheConfig =
       fetchCacheMode === null &&
       (requestedCacheDirective === undefined || requestedCacheDirective === "default") &&
-      (nextOpts?.revalidate === undefined || nextOpts.revalidate === null);
+      !isValidRevalidateValue(nextOpts?.revalidate);
     const cacheDirective = resolveSegmentCacheDirective(
       requestedCacheDirective,
       nextOpts,

@@ -3072,6 +3072,25 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(true);
     });
 
+    it("records a fetch whose next.revalidate Next.js rejects as uncached", async () => {
+      // Next.js's `validateRevalidate` throws "Invalid revalidate value" for
+      // these, so none of them is a cache config that lets the page be stored.
+      for (const revalidate of [-1, Number.NaN, "60", null]) {
+        await fetch("https://api.example.com/invalid-revalidate", {
+          next: { revalidate: revalidate as number },
+        });
+        expect(peekUncachedFetchObservation()).toBe(true);
+        consumeDynamicFetchObservations();
+      }
+
+      // Values it accepts still count as a cache config.
+      await fetch("https://api.example.com/valid-revalidate-false", {
+        next: { revalidate: false },
+      });
+      await fetch("https://api.example.com/valid-revalidate-60", { next: { revalidate: 60 } });
+      expect(peekUncachedFetchObservation()).toBe(false);
+    });
+
     it("records an explicit cache: default fetch as uncached", async () => {
       await fetch("https://api.example.com/default-cache-mode", { cache: "default" });
 

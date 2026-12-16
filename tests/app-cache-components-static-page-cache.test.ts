@@ -113,6 +113,14 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(body).toContain('"initialCacheKind":"dynamic"');
   });
 
+  it("never stores a page whose fetch has a revalidate value Next.js rejects", async () => {
+    const { second, body } = await twice("/invalid-revalidate-fetch");
+    expect(body).toContain("invalid-revalidate-value");
+    expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
+    expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+    expect(body).toContain('"initialCacheKind":"dynamic"');
+  });
+
   it("never stores a page whose fetch has only tags", async () => {
     const { second, body } = await twice("/tagged-fetch");
     expect(body).toContain("tagged-value");
