@@ -29,6 +29,16 @@ export function viteConfigHasCloudflarePlugin(root: string, configFile?: string)
       .readFileSync(configPath, "utf-8")
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/(^|[^:])\/\/.*$/gm, "$1");
+    const namespaceBinding = content.match(
+      /(?:import\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*)["']@cloudflare\/vite-plugin["']/,
+    );
+    const namespace = namespaceBinding?.[1] ?? namespaceBinding?.[2];
+    if (
+      namespace &&
+      new RegExp(`\\b${escapeRegExp(namespace)}\\s*\\.\\s*cloudflare\\s*\\(`).test(content)
+    ) {
+      return true;
+    }
     const requireBinding = content.match(
       /(?:const|let|var)\s*{([^}]*)}\s*=\s*require\s*\(\s*["']@cloudflare\/vite-plugin["']\s*\)/,
     )?.[1];

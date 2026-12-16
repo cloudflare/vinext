@@ -3491,6 +3491,51 @@ module.exports = { plugins: [cloudflare()] };
     },
   );
 
+  it("returns true for a namespace import", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `
+import * as CloudflareVitePlugin from "@cloudflare/vite-plugin";
+import vinext from "vinext";
+import * as Vite from "vite";
+export default Vite.defineConfig({
+  plugins: [
+    vinext(),
+    CloudflareVitePlugin.cloudflare({
+      viteEnvironment: { childEnvironments: ["ssr"], name: "rsc" },
+    }),
+  ],
+});
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("returns true for a namespace require", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.cjs",
+      `
+const cf = require("@cloudflare/vite-plugin");
+module.exports = { plugins: [cf.cloudflare()] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(true);
+  });
+
+  it("returns false for a namespace import that never calls cloudflare()", () => {
+    writeFile(
+      tmpDir,
+      "vite.config.ts",
+      `
+import * as cf from "@cloudflare/vite-plugin";
+export default { plugins: [] };
+`,
+    );
+    expect(viteConfigHasCloudflarePlugin(tmpDir)).toBe(false);
+  });
+
   it("returns false when cloudflare() only appears in a comment", () => {
     writeFile(
       tmpDir,
