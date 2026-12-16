@@ -68,8 +68,8 @@ function createPlugin(root: () => string = () => appRoot) {
     );
     return result?.code ?? "<import left unchanged>";
   };
-  const watchChange = (file: string) =>
-    unwrapHook((plugin as any).watchChange)?.call(plugin, file, { event: "update" });
+  const watchChange = (file: string, event: "create" | "update" | "delete" = "update") =>
+    unwrapHook((plugin as any).watchChange)?.call(plugin, file, { event });
   /** Calls resolveId, returning the importer it resolved `source` from, if any. */
   const resolveFrom = async (envName: string, source: string) => {
     const resolve = vi.fn(async () => null);
@@ -281,6 +281,33 @@ describe("optimize-imports TypeScript barrel", () => {
         watchChange(VALUES);
         expect(await transform("rsc", importShade)).toContain(
           `import { Color, Shade } from ${JSON.stringify(VALUES)}`,
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("resolves `export *` again when a file is created at an earlier candidate path", async () => {
+      const { transform, watchChange } = createPlugin();
+      const VALUES_JS = path.posix.join(PACKAGE_SRC, "values.js");
+      const importFresh = `import { Fresh } from "ts-barrel-shapes";\nexport { Fresh };`;
+      expect(await transform("rsc", importFresh)).toBe("<import left unchanged>");
+
+      // `export * from "./values"` tries `values.js` before `values.ts`.
+      const readFile = fs.readFile;
+      const spy = vi.spyOn(fs, "readFile").mockImplementation((async (
+        target: any,
+        ...rest: any[]
+      ) => {
+        if (toSlash(String(target)) === VALUES_JS) return `export const Fresh = 1;\n`;
+        const content = await (readFile as any)(target, ...rest);
+        return toSlash(String(target)) === INDEX ? `${content}\n// edited\n` : content;
+      }) as any);
+      try {
+        watchChange(VALUES_JS, "create");
+        watchChange(INDEX);
+        expect(await transform("rsc", importFresh)).toContain(
+          `import { Fresh } from ${JSON.stringify(VALUES_JS)}`,
         );
       } finally {
         spy.mockRestore();

@@ -76,6 +76,23 @@ type BarrelExportMap = Map<string, BarrelExportEntry>;
  */
 const exportMapFiles = new WeakMap<BarrelExportMap, ReadonlySet<string>>();
 
+/**
+ * The file each `export * from "./sub"` path resolved to, or null when none of
+ * its candidate paths exists, per export map cache. A later walk that reaches
+ * the same path then skips the failed probes before it. Cleared when a file is
+ * created or deleted, which can change the first candidate that exists.
+ */
+const wildcardResolutions = new WeakMap<Map<string, BarrelExportMap>, Map<string, string | null>>();
+
+function getWildcardResolutions(cache: Map<string, BarrelExportMap>): Map<string, string | null> {
+  let resolutions = wildcardResolutions.get(cache);
+  if (!resolutions) {
+    resolutions = new Map();
+    wildcardResolutions.set(cache, resolutions);
+  }
+  return resolutions;
+}
+
 /** Caches used by the optimize-imports plugin, scoped to a plugin instance. */
 type BarrelCaches = {
   /** Barrel export maps keyed by resolved entry file path. */
@@ -591,26 +608,39 @@ async function buildExportMapFromFile(
               `${subPath}/index.mts`,
               `${subPath}/index.cts`,
             ];
-            for (const candidate of candidates) {
-              const candidateContent = await readFile(candidate);
-              if (candidateContent !== null) {
-                const subMap = await buildExportMapFromFile(
+            // An earlier walk may already have found which candidate exists.
+            const resolutions = getWildcardResolutions(cache);
+            const known = resolutions.get(subPath);
+            const toTry = known === undefined ? candidates : known === null ? [] : [known];
+            let resolved: string | null = null;
+            let subMap: BarrelExportMap | undefined;
+            for (const candidate of toTry) {
+              // A sub-module an earlier walk mapped exists and needs no read.
+              subMap = cache.get(candidate);
+              if (!subMap) {
+                const candidateContent = await readFile(candidate);
+                if (candidateContent === null) continue;
+                subMap = await buildExportMapFromFile(
                   candidate,
                   readFile,
                   cache,
                   visited,
                   candidateContent,
                 );
-                // Added directly too: a sub-module that fails to parse
-                // returns an uncached map with no files of its own.
-                files.add(candidate);
-                for (const file of exportMapFiles.get(subMap) ?? []) files.add(file);
-                for (const [name, entry] of subMap) {
-                  if (!exportMap.has(name)) {
-                    exportMap.set(name, entry);
-                  }
+              }
+              resolved = candidate;
+              break;
+            }
+            resolutions.set(subPath, resolved);
+            if (resolved !== null && subMap) {
+              // Added directly too: a sub-module that fails to parse
+              // returns an uncached map with no files of its own.
+              files.add(resolved);
+              for (const file of exportMapFiles.get(subMap) ?? []) files.add(file);
+              for (const [name, entry] of subMap) {
+                if (!exportMap.has(name)) {
+                  exportMap.set(name, entry);
                 }
-                break;
               }
             }
           }
@@ -850,11 +880,17 @@ export function createOptimizeImportsPlugin(
       // origin mappings which may change if a dependency is updated mid-dev.
       entryPathCache.clear();
       barrelCaches.exportMapCache.clear();
+      wildcardResolutions.get(barrelCaches.exportMapCache)?.clear();
       barrelCaches.subpkgOrigin.clear();
       registeredBarrels.clear();
     },
 
-    watchChange(id) {
+    watchChange(id, change) {
+      // A new or removed file can change which candidate path an
+      // `export * from "./sub"` resolves to, so find them again.
+      if (change.event !== "update") {
+        wildcardResolutions.get(barrelCaches.exportMapCache)?.clear();
+      }
       // A barrel file, or a file it reaches through `export *`, changed in dev:
       // drop every export map built from it, so the transforms that Vite
       // re-runs (the file is a watch dependency of each module whose imports

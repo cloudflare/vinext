@@ -1,0 +1,93 @@
+/**
+ * A sub-module already in the export-map cache must not be read from disk
+ * again, nor its failed candidate paths probed again, when a later walk
+ * reaches it through `export *`.
+ */
+import { describe, it, expect } from "vite-plus/test";
+import { buildBarrelExportMap } from "../packages/vinext/src/plugins/optimize-imports.js";
+
+function createFiles(files: Map<string, string>) {
+  const reads: string[] = [];
+  const readFile = async (p: string): Promise<string | null> => {
+    reads.push(p);
+    return files.get(p) ?? null;
+  };
+  return { reads, readFile };
+}
+
+describe("buildBarrelExportMap shared sub-modules", () => {
+  it("does not re-read a cached sub-module reached from a second barrel", async () => {
+    const root = "/fake/shared-submodules";
+    const submodules = 10;
+    const files = new Map<string, string>();
+    // Extensionless specifiers, so each one probes `./modN` before `./modN.js`.
+    const barrel = Array.from({ length: submodules }, (_, i) => `export * from "./mod${i}";`).join(
+      "\n",
+    );
+    files.set(`${root}/a.js`, barrel);
+    files.set(`${root}/b.js`, barrel);
+    for (let i = 0; i < submodules; i++) {
+      files.set(`${root}/mod${i}.js`, `export function fn${i}() {}`);
+    }
+    const { reads, readFile } = createFiles(files);
+    const cache = new Map();
+
+    const mapA = await buildBarrelExportMap(`${root}/a.js`, readFile, cache);
+    expect(mapA?.size).toBe(submodules);
+    for (let i = 0; i < submodules; i++) {
+      expect(cache.has(`${root}/mod${i}.js`)).toBe(true);
+    }
+
+    reads.length = 0;
+    const mapB = await buildBarrelExportMap(`${root}/b.js`, readFile, cache);
+    expect(mapB?.size).toBe(submodules);
+    expect(mapB?.get("fn3")).toEqual({
+      source: `${root}/mod3.js`,
+      isNamespace: false,
+      originalName: "fn3",
+    });
+
+    // Walking the second barrel only needs to read its own entry: every
+    // sub-module it re-exports is already in the cache.
+    expect(reads).toEqual([`${root}/b.js`]);
+  });
+
+  it("does not probe a missing sub-module again from a second barrel", async () => {
+    const root = "/fake/missing-submodule";
+    const barrel = `export * from "./missing";\nexport const own = 1;`;
+    const files = new Map([
+      [`${root}/a.js`, barrel],
+      [`${root}/b.js`, barrel],
+    ]);
+    const { reads, readFile } = createFiles(files);
+    const cache = new Map();
+
+    expect([...((await buildBarrelExportMap(`${root}/a.js`, readFile, cache)) ?? [])]).toEqual([
+      ["own", { source: `${root}/a.js`, isNamespace: false, originalName: "own" }],
+    ]);
+    // The first walk tried every candidate path.
+    expect(reads.length).toBeGreaterThan(10);
+
+    reads.length = 0;
+    expect((await buildBarrelExportMap(`${root}/b.js`, readFile, cache))?.has("own")).toBe(true);
+    expect(reads).toEqual([`${root}/b.js`]);
+  });
+
+  it("reads a sub-module reached twice in one walk once, and maps it for both", async () => {
+    const root = "/fake/diamond";
+    const files = new Map([
+      [`${root}/index.js`, `export * from "./a.js";\nexport * from "./b.js";`],
+      [`${root}/a.js`, `export * from "./shared.js";\nexport const a = 1;`],
+      [`${root}/b.js`, `export * from "./shared.js";\nexport const b = 1;`],
+      [`${root}/shared.js`, `export const shared = 1;`],
+    ]);
+    const { reads, readFile } = createFiles(files);
+    const cache = new Map();
+
+    const map = await buildBarrelExportMap(`${root}/index.js`, readFile, cache);
+    expect([...(map?.keys() ?? [])].sort()).toEqual(["a", "b", "shared"]);
+    expect(reads.filter((p) => p === `${root}/shared.js`)).toHaveLength(1);
+    // `b.js` re-exports `shared` too, so its own cached map holds it.
+    expect(new Set(cache.get(`${root}/b.js`).keys())).toEqual(new Set(["b", "shared"]));
+  });
+});
