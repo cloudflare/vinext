@@ -414,8 +414,9 @@ export function importFirstServerEntry<T>(
  * CommonJS modules from `cache`, and `load` it.
  *
  * Done once per rebuilt entry URL: a later import of the same URL gets the
- * module already loaded, and leaves the CommonJS modules its graph loaded in
- * the cache, so the entry and a later `require()` share them. It waits for
+ * module already loaded, or the error it failed with, and leaves the CommonJS
+ * modules its graph loaded in the cache, so the entry and a later `require()`
+ * share them. It waits for
  * every pending entry import, first or rebuilt, whose output roots overlap
  * its own (the same root, or one nested in the other), and every import of
  * an overlapping root queued after it waits for it, so an eviction never
@@ -441,10 +442,9 @@ export function importRebuiltServerEntry<T>(
       return load();
     }),
   );
+  // Kept when it fails too: Node keeps a failed module's rejection by its URL,
+  // so importing the same URL again would only evict CommonJS modules for
+  // nothing. Another rebuild is imported under a URL of its own.
   rebuiltEntryImports.set(entryUrl, imported);
-  // A failed import is prepared again when it is retried.
-  imported.catch(() => {
-    if (rebuiltEntryImports.get(entryUrl) === imported) rebuiltEntryImports.delete(entryUrl);
-  });
   return imported;
 }

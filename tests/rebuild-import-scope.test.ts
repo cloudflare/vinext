@@ -659,6 +659,48 @@ describe("rebuild import scope", () => {
     30_000,
   );
 
+  it("keeps a failed rebuilt import instead of evicting again on a retry in Node", async () => {
+    const dir = path.join(root, "failed-retry-node");
+    fs.mkdirSync(dir);
+    const sharedPath = path.join(dir, "shared.cjs");
+    const entryPath = path.join(dir, "index.mjs");
+    fs.writeFileSync(sharedPath, "module.exports = {};\n");
+    fs.writeFileSync(
+      entryPath,
+      [
+        'import { createRequire } from "node:module";',
+        'globalThis.held = createRequire(import.meta.url)("./shared.cjs");',
+        'throw new Error("broken build");',
+        "",
+      ].join("\n"),
+    );
+    const entryUrl = `${pathToFileURL(entryPath).href}?vinext-rebuild=2`;
+    const script = `
+      import fs from "node:fs";
+      import { createRequire } from "node:module";
+      const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+      const req = createRequire(${JSON.stringify(sharedPath)});
+      const entryUrl = ${JSON.stringify(entryUrl)};
+      const importEntry = () =>
+        scope.importRebuiltServerEntry(entryUrl, [${JSON.stringify(dir)}], req.cache, () => import(entryUrl));
+      const first = await importEntry().catch((error) => error);
+      // Node keeps the rejection by URL, whatever the file holds now.
+      fs.writeFileSync(${JSON.stringify(entryPath)}, "export const ok = true;\\n");
+      const retry = await importEntry().catch((error) => error);
+      console.log(JSON.stringify({
+        message: first.message,
+        sameError: retry === first,
+        keptCommonJs: req(${JSON.stringify(sharedPath)}) === globalThis.held,
+      }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script]);
+    expect(JSON.parse(stdout)).toEqual({
+      message: "broken build",
+      sameError: true,
+      keptCommonJs: true,
+    });
+  }, 30_000);
+
   it.each([
     ["in-thread", []],
     ["off-thread", ["--import", WITHOUT_REGISTER_HOOKS]],
