@@ -1044,6 +1044,9 @@ export function createTickBufferedTransform(
     }
 
     let complete = split.complete;
+    // Whether this batch's only edit to Fizz's text so far is dropping the
+    // anchor ahead of `</head>`, which the head splice below re-encodes anyway.
+    let strippedOnlyAnchorInHead = false;
     if (!precedenceAnchorStripped) {
       const anchorIndex = complete.indexOf(STYLESHEET_PRECEDENCE_ANCHOR_HTML);
       if (anchorIndex !== -1) {
@@ -1051,6 +1054,10 @@ export function createTickBufferedTransform(
         complete =
           complete.slice(0, anchorIndex) +
           complete.slice(anchorIndex + STYLESHEET_PRECEDENCE_ANCHOR_HTML.length);
+        strippedOnlyAnchorInHead =
+          !injected &&
+          split.complete === rawHtml &&
+          complete.indexOf("</head>", anchorIndex) !== -1;
       }
     }
 
@@ -1068,8 +1075,11 @@ export function createTickBufferedTransform(
 
     let working = inlineCssResult.html;
     // While `working` is still Fizz's text, its bytes are forwarded instead of
-    // re-encoding it; only HTML the transform splices in is encoded.
-    const unchangedBytes = working === rawHtml ? rawBytes : null;
+    // re-encoding it; only HTML the transform splices in is encoded. Dropping
+    // the anchor from the head leaves the bytes from `</head>` on as they are,
+    // and the head's offset arithmetic below accounts for its length.
+    const unchangedBytes =
+      working === rawHtml || (strippedOnlyAnchorInHead && working === complete) ? rawBytes : null;
     // Where Fizz's text resumes in `working` after a pre-head splice.
     let rawTextStart = 0;
     if (!preHeadInjected) {
