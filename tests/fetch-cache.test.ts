@@ -3026,6 +3026,23 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(true);
     });
 
+    it("does not record a fetch with no cache config whose catch or finally handler is detached", async () => {
+      // Attaching a handler doesn't make a render wait on Next.js's hanging
+      // promise; only consuming the chained promise does.
+      void fetch("https://api.example.com/no-cache-config-detached-catch").catch(() => {});
+      void fetch("https://api.example.com/no-cache-config-detached-finally").finally(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+
+      const chained = fetch("https://api.example.com/no-cache-config-chained-finally")
+        .catch(() => null)
+        .finally(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+      expect(await chained).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
     it("records an explicit cache: default fetch as uncached", async () => {
       await fetch("https://api.example.com/default-cache-mode", { cache: "default" });
 

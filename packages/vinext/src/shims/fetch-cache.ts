@@ -795,7 +795,7 @@ function recordDynamicFetchObservation(input: string | URL | Request): void {
  * The fetch call whose synchronous part is running, so a fetch with no cache
  * config is only recorded once the caller consumes its promise.
  */
-let pendingUncachedFetch: { record?: () => void } | undefined;
+let pendingUncachedFetch: PendingUncachedFetch | undefined;
 
 function markNoCacheConfigFetch(
   input: string | URL | Request,
@@ -811,37 +811,71 @@ function markNoCacheConfigFetch(
   urls.add(url);
 }
 
+type PendingUncachedFetch = { record?: () => void };
+
 /**
- * A fetch promise that runs `onConsume` the first time it's awaited or chained
- * (`then`, `catch`, `finally`). With cacheComponents, Next.js returns a hanging
- * promise for a fetch with no cache config in a prerender
- * (`makeDynamicHangingPromise` in server/lib/patch-fetch.ts): a page that
- * never awaits it still finishes its prerender and stays static.
+ * A fetch promise that records its fetch the first time it's awaited or
+ * chained with `then`. With cacheComponents, Next.js returns a hanging promise
+ * for a fetch with no cache config in a prerender (`makeDynamicHangingPromise`
+ * in server/lib/patch-fetch.ts): a page that never waits on it still finishes
+ * its prerender and stays static. A `catch` or `finally` handler alone doesn't
+ * make the render wait either, so those return a promise that carries the
+ * tracking on and records only once that promise is consumed. `await` itself
+ * goes through `then`, so a detached `then` handler still records.
  */
 class ConsumptionTrackedPromise<T> extends Promise<T> {
   static get [Symbol.species](): PromiseConstructor {
     return Promise;
   }
 
-  onConsume: (() => void) | undefined;
+  pending: PendingUncachedFetch | undefined;
+
+  static track<T>(source: PromiseLike<T>, pending: PendingUncachedFetch): Promise<T> {
+    const tracked = new ConsumptionTrackedPromise<T>((resolve, reject) => {
+      source.then(resolve, reject);
+    });
+    tracked.pending = pending;
+    return tracked;
+  }
 
   // oxlint-disable-next-line unicorn/no-thenable -- a Promise subclass; await must reach this then
   override then<TResult1 = T, TResult2 = never>(
     onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
   ): Promise<TResult1 | TResult2> {
-    const onConsume = this.onConsume;
-    if (onConsume) {
-      this.onConsume = undefined;
-      onConsume();
+    const record = this.pending?.record;
+    if (record && this.pending) {
+      this.pending.record = undefined;
+      record();
     }
     return super.then(onfulfilled, onrejected);
+  }
+
+  override catch<TResult = never>(
+    onrejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null,
+  ): Promise<T | TResult> {
+    const result = super.then(undefined, onrejected);
+    return this.pending ? ConsumptionTrackedPromise.track(result, this.pending) : result;
+  }
+
+  override finally(onfinally?: (() => void) | null): Promise<T> {
+    const result =
+      typeof onfinally === "function"
+        ? super.then(
+            (value) => Promise.resolve(onfinally()).then(() => value),
+            (reason: unknown) =>
+              Promise.resolve(onfinally()).then(() => {
+                throw reason;
+              }),
+          )
+        : super.then();
+    return this.pending ? ConsumptionTrackedPromise.track(result, this.pending) : result;
   }
 }
 
 function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<Response> {
   const previous = pendingUncachedFetch;
-  const pending: { record?: () => void } = {};
+  const pending: PendingUncachedFetch = {};
   pendingUncachedFetch = pending;
   let result: Promise<Response>;
   try {
@@ -849,13 +883,8 @@ function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<
   } finally {
     pendingUncachedFetch = previous;
   }
-  const record = pending.record;
-  if (!record) return result;
-  const tracked = new ConsumptionTrackedPromise<Response>((resolve, reject) => {
-    result.then(resolve, reject);
-  });
-  tracked.onConsume = record;
-  return tracked;
+  if (!pending.record) return result;
+  return ConsumptionTrackedPromise.track(result, pending);
 }
 
 function recordAutoNoCacheFetchObservation(
