@@ -65,6 +65,16 @@ import {
 } from "../packages/vinext/src/server/app-page-execution.js";
 import { APP_RSC_RENDER_MODE_PREFETCH_LOADING_SHELL } from "../packages/vinext/src/server/app-rsc-render-mode.js";
 
+// Like Next.js's resolveImages for static metadata route files, a file image
+// without a metadataBase resolves against the social-image fallback base, the
+// local server outside development and Vercel. The path is the file a route
+// selected.
+function fallbackImagePath(url: unknown): string {
+  const resolved = new URL(String(url));
+  expect(resolved.origin).toBe(`http://localhost:${process.env.PORT || 3000}`);
+  return `${resolved.pathname}${resolved.search}`;
+}
+
 // ---------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------
@@ -1172,6 +1182,65 @@ describe("buildPageElements", () => {
     const notFound = findElementOfType(forbidden.props.children, NotFoundBoundary);
     if (!notFound) throw new Error("Expected the not-found boundary inside forbidden");
     expect((notFound.props.fallback as React.ReactElement).type).toBe(InterceptNotFound);
+  });
+
+  // Next.js merges app/feed/(.)photo/opengraph-image.png with the (.)photo
+  // layout, after that layout's metadataBase, though the intercepting page is
+  // a segment below it.
+  it("resolves a sibling intercept's file images against the intercept layout's metadataBase", async () => {
+    const elements = await buildPageElements({
+      ...createBaseOptions({
+        route: createSyntheticRoute({
+          layouts: [
+            {
+              default: () => null,
+              metadata: { metadataBase: new URL("https://root.example") },
+            } as AppPageModule,
+          ],
+          layoutTreePositions: [0],
+          page: createSyntheticPageModule(() => null),
+          routeSegments: ["feed"],
+          pattern: "/feed",
+        }),
+        routePath: "/feed/photo/1",
+        opts: {
+          interceptBranchSegments: ["(.)photo", "[id]"],
+          interceptLayouts: [
+            {
+              default: () => null,
+              metadata: { metadataBase: new URL("https://photo.example") },
+            } as AppPageModule,
+          ],
+          interceptLayoutSegments: [["(.)photo"]],
+          interceptPage: {
+            default: () => null,
+            generateMetadata: () => ({ title: "Photo" }),
+          } as AppPageModule,
+          interceptParams: { id: "1" },
+          interceptSlotKey: SIBLING_PAGE_INTERCEPT_SLOT_KEY,
+          interceptSourcePageSegments: ["feed", "(.)photo", "[id]"],
+        },
+      }),
+      applyFileBasedMetadata,
+      metadataRoutes: [
+        {
+          contentType: "image/png",
+          filePath: "/app/feed/(.)photo/opengraph-image.png",
+          headData: { href: "/feed/photo/opengraph-image.png", kind: "openGraph" },
+          isDynamic: false,
+          routePrefix: "/feed/photo",
+          routeSegments: ["feed", "(.)photo"],
+          servedUrl: "/feed/photo/opengraph-image.png",
+          type: "opengraph-image",
+        },
+      ],
+    } as Parameters<typeof buildPageElements>[0]);
+    const metadata = (await resolveEntryHead(elements, "__vinext_streaming_metadata_body:")
+      .metadata) as { openGraph?: { images?: readonly { url: unknown }[] } } | null;
+
+    expect(metadata?.openGraph?.images).toEqual([
+      expect.objectContaining({ url: "https://photo.example/feed/photo/opengraph-image.png" }),
+    ]);
   });
 
   it("wraps a sibling intercepting page and its head's outlet in each of its own error boundaries", async () => {
@@ -5148,7 +5217,7 @@ describe("buildPageElements", () => {
       const metadata = (await resolveEntryHead(elements, "__vinext_streaming_metadata_body:")
         .metadata) as { openGraph?: { images?: readonly { url: unknown }[] } } | null;
 
-      expect(metadata?.openGraph?.images?.map((image) => String(image.url))).toEqual([
+      expect(metadata?.openGraph?.images?.map((image) => fallbackImagePath(image.url))).toEqual([
         "/modal-image.png",
       ]);
     });
@@ -5182,7 +5251,7 @@ describe("buildPageElements", () => {
       const imageUrls = (metadata: unknown, kind: "openGraph" | "twitter"): string[] | undefined =>
         (metadata as Record<string, { images?: readonly { url: unknown }[] }> | null)?.[
           kind
-        ]?.images?.map((image) => String(image.url));
+        ]?.images?.map((image) => fallbackImagePath(image.url));
       const interceptOpts = (
         options: ReturnType<typeof createSourceFixture>["options"],
         interceptSourcePageSegments: string[],

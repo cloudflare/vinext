@@ -1,5 +1,31 @@
 # @vinext/cloudflare
 
+## 1.5.1
+
+### Bug Fixes
+
+#### Cloudflare
+
+- expire a Response Store data entry a newer build can't replay (#5003)
+- send Workers Cache MISS bodies from the cached entrypoint without reading them in JS (#4995)
+- send cached response bodies without reading them in JS (#4976)
+
+## 1.5.0
+
+### Features
+
+- **Cloudflare:** support custom request headers during --warm-cache deploys (#4787)
+
+### Bug Fixes
+
+- **Build:** guard every output directory that vinext or Vite empties (#4778)
+- **Build:** write the build output under Vite's build.outDir (#4774)
+- **Cloudflare:** warm file-based metadata routes (#4788)
+
+### Contributors
+
+- @james-elicx
+
 ## 1.4.0
 
 ### Features

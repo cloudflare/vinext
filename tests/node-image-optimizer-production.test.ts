@@ -94,7 +94,7 @@ describe.each(["app", "pages"] as const)(
               const kind = new URL(request.url).searchParams.get("kind");
               return new Response(kind === "not-image" ? "not an image" : Buffer.from(${JSON.stringify(SOURCE_PNG.toString("base64"))}, "base64"), {
                 status: kind === "missing" ? 404 : 200,
-                headers: { "Content-Type": kind === "not-image" ? "text/html" : "image/png", "Set-Cookie": "source=private" },
+                headers: { ...(kind === "untyped" ? {} : { "Content-Type": kind === "generic" ? "application/octet-stream" : kind === "not-image" ? "text/html" : "image/png" }), "Set-Cookie": "source=private" },
               });
             }\n`
           : `export default function handler(req, res) {
@@ -104,7 +104,7 @@ describe.each(["app", "pages"] as const)(
               }
               const kind = req.query.kind;
               res.status(kind === "missing" ? 404 : 200);
-              res.setHeader("Content-Type", kind === "not-image" ? "text/html" : "image/png");
+              if (kind !== "untyped") res.setHeader("Content-Type", kind === "generic" ? "application/octet-stream" : kind === "not-image" ? "text/html" : "image/png");
               res.setHeader("Set-Cookie", "source=private");
               res.end(kind === "not-image" ? "not an image" : Buffer.from(${JSON.stringify(SOURCE_PNG.toString("base64"))}, "base64"));
             }\n`,
@@ -141,11 +141,13 @@ describe.each(["app", "pages"] as const)(
       await fs.writeFile(
         path.join(fixtureDir, "next.config.mjs"),
         `export default {
+        images: { localPatterns: [{ pathname: "**" }] },
         headers: async () => [{
           source: "/_next/image",
           has: [{ type: "query", key: "dpl", value: "staged-config" }],
           headers: [
             { key: "Content-Length", value: "3" },
+            { key: "Content-Type", value: "text/x-image-endpoint" },
             { key: "X-Image-Header", value: "config" },
           ],
         }],
@@ -368,6 +370,30 @@ describe.each(["app", "pages"] as const)(
       },
     );
 
+    it.each(["untyped", "generic"])("sniffs %s API image bytes", async (kind) => {
+      const response = await fetch(
+        `${baseUrl}/_next/image?url=${encodeURIComponent(`/api/image?kind=${kind}`)}&w=64&q=75`,
+      );
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(`transformed:${SOURCE_PNG.toString("base64")}`);
+      expect(response.headers.has("set-cookie")).toBe(false);
+    });
+
+    it.each(["config", "middleware"])("preserves %s endpoint error type", async (staging) => {
+      if (router === "app" && staging === "config") return;
+      for (const query of [
+        "url=%2Flocal.png&w=invalid&q=75",
+        "url=%2Fmissing.png&w=64&q=75",
+        "url=%2Fapi%2Fimage%3Fkind%3Dnot-image&w=64&q=75",
+      ]) {
+        const response = await fetch(`${baseUrl}/_next/image?${query}&dpl=staged-${staging}`);
+        expect(response.status).toBe(400);
+        expect(response.headers.get("content-type")).toBe("text/x-image-endpoint");
+        expect(response.headers.get("content-length")).not.toBe("3");
+        await response.text();
+      }
+    });
+
     it("rejects denied, unsuccessful and non-image API sources before transformation", async () => {
       const optimizer = fixtureOptimizer();
       expect(optimizer).not.toBeNull();
@@ -488,6 +514,8 @@ describe.each(["app", "pages"] as const)(
           "/media/banner",
           "/media/banner.bin",
           "/api/image",
+          "/api/image?kind=untyped",
+          "/api/image?kind=generic",
           "/generated-image",
         ]) {
           const response = await fetch(

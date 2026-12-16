@@ -8,7 +8,7 @@ Run Next.js applications on Vite, with Cloudflare Workers as the primary deploym
 
 > **Read the announcement:** [How we rebuilt Next.js with AI in one week](https://blog.cloudflare.com/vinext/)
 
-> **Under active development.** vinext supports substantial Next.js applications today, but it is not yet a drop-in replacement for every application or production workload. Expect compatibility gaps, especially in newer App Router features, and evaluate it against your own application before adopting it.
+> **Read the 1.0 release post:** [Vinext 1.0: stable APIs and cache warming](https://vinext.dev/blog/vinext-1-0)
 
 vinext reimplements the Next.js API surface on Vite rather than consuming `next build` output. It supports both the App Router and Pages Router, React Server Components, Server Actions, middleware, route handlers, ISR, static export, and the most commonly used `next/*` modules. Cloudflare Workers has the deepest integration; Node.js and other platforms are available with different levels of support.
 
@@ -1014,7 +1014,7 @@ tests/
   *.test.ts               # Vitest unit + integration tests
   nextjs-compat/          # Tests ported from Next.js test suite
   fixtures/               # Test apps (pages-basic, app-basic, ecosystem libs)
-  e2e/                    # Playwright E2E tests (5 projects)
+  e2e/                    # Playwright E2E tests
 
 examples/                 # Deployed demo apps (see Live Examples above)
 ```
@@ -1023,14 +1023,14 @@ examples/                 # Deployed demo apps (see Live Examples above)
 
 ```bash
 pnpm test             # Vitest unit + integration tests
-pnpm run test:e2e     # Playwright E2E tests (5 projects)
+pnpm run test:e2e     # Playwright E2E tests
 pnpm run check        # Format, lint, and type checks
 pnpm run lint         # Lint only (type-aware oxlint)
 pnpm run fmt          # Formatting (oxfmt)
 pnpm run fmt:check    # Check formatting without writing
 ```
 
-E2E tests cover Pages Router (dev + production), App Router (dev), and both routers on Cloudflare Workers via `wrangler dev`.
+E2E tests cover Pages Router, App Router, Cloudflare Workers, and additional deployment and ecosystem scenarios. See [`playwright.config.ts`](playwright.config.ts) for the current project list. To run one project locally, use `PLAYWRIGHT_PROJECT=pages-router pnpm run test:e2e`.
 
 The [Vercel App Router Playground](https://github.com/vercel/next-app-router-playground) runs on vinext as an integration test — see it live at [app-router-playground.vinext.workers.dev](https://app-router-playground.vinext.workers.dev).
 
@@ -1064,11 +1064,11 @@ Or add it to your `package.json` as a file dependency:
 }
 ```
 
-vinext has peer dependencies on `react ^19.3.1`, `react-dom ^19.3.1`, `react-server-dom-webpack ^19.3.1`, and `vite ^8.0.0`. Then replace `next` with `vinext` in your scripts and run as normal.
+The required peer dependencies are `react ^19.3.1`, `react-dom ^19.3.1`, `vite ^8.0.0`, and `@vitejs/plugin-react ^5.1.4 || ^6.0.0`. For App Router projects, also install `@vitejs/plugin-rsc ^0.5.37` and `react-server-dom-webpack ^19.3.1`; these are optional for Pages Router-only projects. If you use MDX, install `@mdx-js/rollup ^3.0.0`. See the [package manifest](packages/vinext/package.json) for current peer version ranges. Then replace `next` with `vinext` in your scripts and run as normal.
 
 ## Contributing
 
-This project is under active development. Issues and PRs are welcome.
+Issues and PRs are welcome.
 
 ### CI
 

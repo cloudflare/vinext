@@ -9,7 +9,7 @@ import {
   expect,
   test as it
 } from '@playwright/test';
-import {getPort} from './utils';
+import {getPort, waitForHydration} from './utils';
 
 function getAlternateLinks(response: Response) {
   return response
@@ -59,6 +59,7 @@ it.describe('never.example.com (localePrefix: never)', () => {
     const page = await createPage(browser, 'nl');
 
     await page.goto('http://never.example.com');
+    await waitForHydration(page);
     await expect(page).toHaveURL('http://never.example.com');
     await expect(page.getByRole('heading', {name: 'Home'})).toBeVisible();
 
@@ -181,6 +182,7 @@ it.describe('always.example.com (localePrefix: always)', () => {
     const page = await createPage(browser, 'de');
 
     await page.goto('http://always.example.com/de');
+    await waitForHydration(page);
     await page.getByRole('link', {name: 'Zu Englisch wechseln'}).click();
     await expect(page).toHaveURL('http://always.example.com/en');
     await expect(page.getByRole('heading', {name: 'Home'})).toBeVisible();
@@ -208,6 +210,7 @@ it.describe('always.example.com (localePrefix: always)', () => {
     const page = await createPage(browser, 'de');
 
     await page.goto('http://always.example.com');
+    await waitForHydration(page);
     await expect(page.getByRole('link', {name: 'Start'})).toHaveAttribute(
       'href',
       '/de'
@@ -327,6 +330,7 @@ it.describe('as-needed.example.com (localePrefix: as-needed)', () => {
     const page = await createPage(browser, 'ja');
 
     await page.goto('http://as-needed.example.com');
+    await waitForHydration(page);
     await page.getByRole('link', {name: 'Switch to Spanish'}).click();
     await expect(page).toHaveURL('http://as-needed.example.com/spain');
     await expect(page.getByRole('heading', {name: 'Inicio'})).toBeVisible();
@@ -352,6 +356,7 @@ it.describe('as-needed.example.com (localePrefix: as-needed)', () => {
     const page = await createPage(browser, 'ja');
 
     await page.goto('http://as-needed.example.com');
+    await waitForHydration(page);
 
     // Default locale links — no prefix
     await expect(
@@ -454,6 +459,7 @@ it.describe('as-needed.example.com (localePrefix: as-needed)', () => {
     const page = await createPage(browser, 'es');
 
     await page.goto('http://as-needed.example.com');
+    await waitForHydration(page);
     await expect(page).toHaveURL('http://as-needed.example.com/spain');
     await expect(page.getByRole('heading', {name: 'Inicio'})).toBeVisible();
 

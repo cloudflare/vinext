@@ -3,6 +3,7 @@
 // Runs against a Cloudflare production build of tests/fixtures/cf-next-intl with
 // NEXT_PUBLIC_USE_CASE=locale-cookie-false.
 import {expect, test as it} from '@playwright/test';
+import {waitForHydration} from './utils';
 
 it('never sets a cookie', async ({page}) => {
   async function expectNoCookie() {
@@ -12,6 +13,7 @@ it('never sets a cookie', async ({page}) => {
   }
 
   await page.goto('/');
+  await waitForHydration(page);
   await expectNoCookie();
 
   await page.getByRole('link', {name: 'Switch to German'}).click();

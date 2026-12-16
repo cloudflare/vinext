@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { test as base, expect } from "../../fixtures";
+import { linkFixtureNodeModules } from "../../helpers";
 
 // This is a production-build browser regression test. It intentionally builds
 // and serves an isolated temp app instead of using Playwright's shared
@@ -18,23 +19,6 @@ type ProductionApp = {
 const requireFromVinextPackage = createRequire(
   path.resolve(process.cwd(), "packages/vinext/package.json"),
 );
-
-async function linkFixtureNodeModules(fixtureRoot: string): Promise<void> {
-  const sourceNodeModules = path.resolve(process.cwd(), "tests/fixtures/app-basic/node_modules");
-  const targetNodeModules = path.join(fixtureRoot, "node_modules");
-
-  await fs.mkdir(targetNodeModules, { recursive: true });
-
-  for (const entry of await fs.readdir(sourceNodeModules, { withFileTypes: true })) {
-    if (entry.name === ".vite" || entry.name === ".vite-temp") continue;
-
-    await fs.symlink(
-      path.join(sourceNodeModules, entry.name),
-      path.join(targetNodeModules, entry.name),
-      entry.isDirectory() ? "junction" : "file",
-    );
-  }
-}
 
 async function writePackageClientReferenceFixture(fixtureRoot: string): Promise<void> {
   const packageDir = path.join(fixtureRoot, "node_modules", "@vinext-test", "client-package");

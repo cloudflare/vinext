@@ -95,6 +95,7 @@ import {
   type AppElementsInterception,
   type AppElementsSlotBinding,
 } from "../packages/vinext/src/server/app-elements.js";
+import { createMountedSlotToken } from "../packages/vinext/src/server/app-mounted-slots-header.js";
 import {
   createClientNavigationRenderSnapshot,
   type ClientNavigationRenderSnapshot,
@@ -9536,6 +9537,28 @@ describe("app browser RSC redirect lifecycle", () => {
     });
   });
 
+  it("follows and commits the canonical pathname of an RSC redirect", () => {
+    const decision = resolveRscRedirectLifecycleHop({
+      currentHref: "https://example.com/start",
+      historyUpdateMode: "push",
+      origin: "https://example.com",
+      redirectDepth: 0,
+      requestPreviousNextUrl: null,
+      responseUrl: "https://example.com/%61bout?q=%61&_rsc=abc",
+    });
+    expect(decision).toMatchObject({ href: "/about?q=%61", kind: "follow" });
+
+    const sameTarget = resolveStreamedRscRedirectLifecycleHop({
+      currentHref: "https://example.com/about",
+      historyUpdateMode: "push",
+      origin: "https://example.com",
+      redirectDepth: 0,
+      requestPreviousNextUrl: null,
+      streamedRedirectTarget: "/%61bout",
+    });
+    expect(sameTarget).toEqual({ href: "/about", kind: "no-redirect" });
+  });
+
   it("treats same-path search changes as RSC redirects", () => {
     const decision = resolveRscRedirectLifecycleHop({
       currentHref: "https://example.com/items?sort=old",
@@ -10980,7 +11003,15 @@ describe("mounted slot helpers", () => {
       "slot:a:/": React.createElement("div", null, "a"),
     });
 
-    expect(getMountedSlotIdsHeader(elements)).toBe("slot:a:/ slot:z:/");
+    // Each id carries the hash of its slot shell's identity.
+    const identities = AppElementsWire.readMetadata(elements).bfcacheSegmentIdentities;
+    expect(getMountedSlotIdsHeader(elements)).toBe(
+      [
+        createMountedSlotToken("slot:a:/", identities["slot:a:/"]),
+        createMountedSlotToken("slot:z:/", identities["slot:z:/"]),
+      ].join(" "),
+    );
+    expect(identities["slot:a:/"]).toBeDefined();
   });
 
   it("returns null when there are no mounted slots", () => {

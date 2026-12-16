@@ -34,6 +34,7 @@ import { resolveRequestProtocol, resolveRequestHost } from "./proxy-trust.js";
 import { performOnDemandRevalidate, type RevalidateOptions } from "./pages-revalidate.js";
 import { NextRequest } from "vinext/shims/server";
 import { signalFromNodeResponse } from "./node-response-signal.js";
+import { isFetchForbiddenMethod } from "./fetch-forbidden-method.js";
 import {
   attachPagesPreviewApi,
   attachPagesRequestCookies,
@@ -457,6 +458,13 @@ export async function handleApiRoute(
     // Load the API route module through the ModuleRunner
     const apiModule = await importModule(runner, route.filePath);
     if (isEdgeApiRouteModule(apiModule)) {
+      // An edge handler gets a Fetch Request, which can't carry TRACE, TRACK
+      // or CONNECT on Node. Answer 405, as production does.
+      if (isFetchForbiddenMethod(req.method)) {
+        res.statusCode = 405;
+        res.end();
+        return true;
+      }
       // Next.js wraps the incoming Request in a NextRequest before invoking
       // edge API handlers, so handlers can use `req.nextUrl.searchParams`,
       // `req.cookies`, etc. (Cf. NextRequestHint in next/src/server/web/adapter.ts.)

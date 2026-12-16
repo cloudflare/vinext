@@ -15815,14 +15815,14 @@ describe("checkHasConditions", () => {
     ).toBe(false);
   });
 
-  // Ported from Next.js matchHas, which uses `value.slice(-1)[0]` when the
-  // parsed query contains duplicate keys.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/router/utils/prepare-destination.ts
-  it("uses the last duplicate query value for has and missing", async () => {
-    const { checkHasConditions } = await import("../packages/vinext/src/config/config-matchers.js");
+  // Middleware and handlers read a duplicate query key's first value with
+  // `URLSearchParams.get()`, so has/missing value conditions test that value.
+  it("uses the first duplicate query value for has and missing", async () => {
+    const { checkHasConditions, matchHeaders, matchRedirect, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
     const ctx = {
       ...makeCtx(),
-      query: new URLSearchParams("role=guest&role=admin&blocked=1&blocked=0"),
+      query: new URLSearchParams("role=admin&role=guest&blocked=0&blocked=1"),
     };
 
     expect(
@@ -15837,6 +15837,30 @@ describe("checkHasConditions", () => {
     expect(
       checkHasConditions(undefined, [{ type: "query", key: "blocked", value: "0" }], ctx),
     ).toBe(false);
+    // An empty first value is still the value the request carries.
+    expect(
+      checkHasConditions([{ type: "query", key: "role", value: "admin" }], undefined, {
+        ...ctx,
+        query: new URLSearchParams("role=&role=admin"),
+      }),
+    ).toBe(false);
+
+    // Config rules capture named groups from the same value.
+    const has = [{ type: "query" as const, key: "role", value: "(?<role>.+)" }];
+    expect(matchRewrite("/a", [{ source: "/a", destination: "/b/:role", has }], ctx)).toBe(
+      "/b/admin",
+    );
+    expect(
+      matchRedirect("/a", [{ source: "/a", destination: "/b/:role", permanent: false, has }], ctx)
+        ?.destination,
+    ).toBe("/b/admin");
+    expect(
+      matchHeaders(
+        "/a",
+        [{ source: "/a", has, headers: [{ key: "x-role", value: ":role" }] }],
+        ctx,
+      ),
+    ).toEqual([{ key: "x-role", value: "admin" }]);
   });
 
   it('treats value: "" as presence-only for every condition type', async () => {
@@ -19738,13 +19762,117 @@ describe("app router scroll document-top fallback", () => {
   });
 });
 
+describe("default exports of next/* shims with CommonJS entries in Next.js", () => {
+  // Next.js' entries assign `module.exports` (packages/next/{cache,headers,
+  // navigation,server,...}.js), so a default import receives the entry's
+  // public API as ordinary data properties.
+  const publicApis: Array<[string, () => Promise<Record<string, unknown>>, string[]]> = [
+    [
+      "next/cache",
+      () => import("../packages/vinext/src/shims/cache.js"),
+      [
+        "unstable_cache",
+        "updateTag",
+        "revalidateTag",
+        "revalidatePath",
+        "refresh",
+        "unstable_noStore",
+        "io",
+        "cacheLife",
+        "cacheTag",
+        "unstable_cacheLife",
+        "unstable_cacheTag",
+      ],
+    ],
+    [
+      "next/compat/router",
+      () => import("../packages/vinext/src/shims/compat-router.js"),
+      ["useRouter"],
+    ],
+    [
+      "next/headers",
+      () => import("../packages/vinext/src/shims/headers.js"),
+      ["cookies", "headers", "draftMode"],
+    ],
+    [
+      "next/navigation",
+      () => import("../packages/vinext/src/shims/navigation.js"),
+      [
+        "useSearchParams",
+        "usePathname",
+        "ServerInsertedHTMLContext",
+        "useServerInsertedHTML",
+        "useRouter",
+        "useParams",
+        "useSelectedLayoutSegments",
+        "useSelectedLayoutSegment",
+        "unstable_isUnrecognizedActionError",
+        "ReadonlyURLSearchParams",
+        "notFound",
+        "forbidden",
+        "unauthorized",
+        "redirect",
+        "permanentRedirect",
+        "RedirectType",
+        "unstable_rethrow",
+      ],
+    ],
+    ["next/offline", () => import("../packages/vinext/src/shims/offline.js"), ["useOffline"]],
+    ["next/og", () => import("../packages/vinext/src/shims/og.js"), ["ImageResponse"]],
+    [
+      "next/server",
+      () => import("../packages/vinext/src/shims/server.js"),
+      [
+        "NextRequest",
+        "NextResponse",
+        "ImageResponse",
+        "userAgentFromString",
+        "userAgent",
+        "URLPattern",
+        "after",
+        "connection",
+      ],
+    ],
+    [
+      "next/web-vitals",
+      () => import("../packages/vinext/src/shims/web-vitals.js"),
+      ["useReportWebVitals"],
+    ],
+  ];
+
+  it.each(publicApis)("%s default holds exactly the entry's public API", async (_, load, keys) => {
+    const mod = await load();
+    const defaultExport = mod.default as Record<string, unknown>;
+    expect(Object.keys(defaultExport).sort()).toEqual([...keys].sort());
+    for (const key of keys) {
+      expect(defaultExport[key]).toBe(mod[key]);
+      expect(Object.getOwnPropertyDescriptor(defaultExport, key)).toMatchObject({
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    }
+  });
+
+  it("next/constants default holds every named constant", async () => {
+    const mod = await import("../packages/vinext/src/shims/constants.js");
+    const named = Object.keys(mod).filter((key) => key !== "default");
+    expect(Object.keys(mod.default).sort()).toEqual(named.sort());
+    for (const key of named) {
+      expect((mod.default as Record<string, unknown>)[key]).toBe(mod[key as keyof typeof mod]);
+    }
+  });
+});
+
 describe("next/compat/router shim", () => {
   it("exports useRouter as a function", async () => {
     const mod = await import("../packages/vinext/src/shims/compat-router.js");
-    // useRouter should be a named export, not a default export (unlike next/router).
-    // Returns null in App Router context instead of throwing.
+    // useRouter is a named export. Returns null in App Router context instead
+    // of throwing. Next.js' entry is CommonJS, so the default export is the
+    // module's API (module.exports), not a router like next/router's.
     expect(typeof mod.useRouter).toBe("function");
-    expect((mod as Record<string, unknown>).default).toBeUndefined();
+    expect(mod.default).toMatchObject({ useRouter: mod.useRouter });
+    expect(mod.default).not.toHaveProperty("default");
   });
 
   it("useRouter returns null when no RouterContext.Provider wraps the tree", async () => {

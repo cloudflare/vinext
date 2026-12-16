@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { toSlash } from "pathslash";
 import rsc from "@vitejs/plugin-rsc";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { createBuilder } from "vite";
@@ -300,9 +301,11 @@ export default function Page() {
   });
 
   it("keeps offline-computable action ids harmless by enforcing route ownership", async () => {
-    const normalizedActionPath = path.relative(
-      fixtureRoot,
-      await fs.realpath(path.join(fixtureRoot, "app/admin/actions.ts")),
+    const normalizedActionPath = toSlash(
+      path.relative(
+        await fs.realpath(fixtureRoot),
+        await fs.realpath(path.join(fixtureRoot, "app/admin/actions.ts")),
+      ),
     );
     const offlineActionId = `${createHash("sha256").update(normalizedActionPath).digest("hex").slice(0, 12)}#deleteEverything`;
 
@@ -368,7 +371,7 @@ export default function Page() {
     const response = await handler(actionRequest("/", actionIds.goTo, ["/admin/secret"]));
     const body = await response.text();
 
-    expect(response.status).toBe(303);
+    expect(response.status).toBe(200);
     expect(response.headers.get("x-action-redirect")).toBe("/admin/secret");
     expect(body).not.toContain("ADMIN_SECRET_MARKER_42");
     expect(body).toBe("");

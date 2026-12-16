@@ -133,19 +133,21 @@ async function expectInterceptionSourceAuthorization(baseUrl: string): Promise<v
     exposedGuardedContent: false,
   });
 
-  // Static segments match the raw path, as in Next.js, so a direct request to
-  // `/%66eed/secret` reaches no `/feed` route, and neither does the claimed
-  // source: the target renders without interception.
+  // Unreserved escapes are canonicalized like a direct request's, so `%66` is
+  // `f` and source middleware answers this source exactly as it answers the
+  // control above.
   const encodedAlias = await fetch(`${baseUrl}/photos/1`, {
     headers: interceptionHeaders("/%66eed/secret"),
   });
   const encodedAliasBody = await encodedAlias.text();
   expect({
     status: encodedAlias.status,
-    exposedGuardedContent: encodedAliasBody.includes(GUARDED_MARKER),
+    middlewareResult: encodedAlias.headers.get("x-auth-guard"),
+    rendersBlockedPage: encodedAliasBody.includes(GUARDED_MARKER),
   }).toEqual({
-    status: 200,
-    exposedGuardedContent: false,
+    status: 403,
+    middlewareResult: "blocked",
+    rendersBlockedPage: false,
   });
 
   // `/vault` owns an interception slot and middleware guards only its exact

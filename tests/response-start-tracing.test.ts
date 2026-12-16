@@ -154,6 +154,53 @@ describe("response start tracing", () => {
     },
   );
 
+  it("hands a cached body back unread, marked as having no producer", async () => {
+    recordedSpans.length = 0;
+    const original = new Response("cached");
+    const body = original.body;
+    const response = frameworkTracer.trace({ name: "GET", type: "BaseServer.handleRequest" }, () =>
+      traceCachedResponseStart(original, "HIT", { kind: "app-page", isRscRequest: false }, "GET"),
+    );
+
+    // The runtime sends the stored body itself; the span is recorded as the
+    // response is handed back to be sent.
+    expect(response).toBe(original);
+    expect(response.body).toBe(body);
+    expect(isFullyBufferedBody(response)).toBe(true);
+    expect(recordedSpans.map(({ type }) => type)).toEqual([
+      "BaseServer.handleRequest",
+      "NextNodeServer.startResponse",
+    ]);
+    await expect(response.text()).resolves.toBe("cached");
+  });
+
+  it("records no response start for a cached empty body", async () => {
+    recordedSpans.length = 0;
+    const response = traceCachedResponseStart(
+      new Response(new Uint8Array(), { headers: { "Content-Length": "0" } }),
+      "HIT",
+      { kind: "app-page", isRscRequest: false },
+      "GET",
+    );
+
+    expect(isFullyBufferedBody(response)).toBe(true);
+    await response.arrayBuffer();
+    expect(recordedSpans).toEqual([]);
+  });
+
+  it("records no response start for a cached HEAD response", () => {
+    recordedSpans.length = 0;
+    const response = traceCachedResponseStart(
+      new Response("cached"),
+      "HIT",
+      { kind: "app-page", isRscRequest: false },
+      "HEAD",
+    );
+
+    expect(isFullyBufferedBody(response)).toBe(true);
+    expect(recordedSpans).toEqual([]);
+  });
+
   it.each(["MISS", "BYPASS", "EXPIRED", null])(
     "leaves a newly rendered response-stage %s response alone",
     async (cacheStatus) => {
@@ -167,6 +214,7 @@ describe("response start tracing", () => {
       await response.text();
 
       expect(response).toBe(original);
+      expect(isFullyBufferedBody(response)).toBe(false);
       expect(recordedSpans).toEqual([]);
     },
   );

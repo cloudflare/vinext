@@ -2,6 +2,7 @@
 // https://github.com/amannn/next-intl/blob/v4.11.1/examples/example-app-router/tests/main.spec.ts
 // Runs against a Cloudflare production build of tests/fixtures/cf-next-intl-example.
 import {expect, test as it} from '@playwright/test';
+import {waitForAppRouterHydration as waitForHydration} from '../helpers';
 
 it('handles i18n routing', async ({page}) => {
   await page.goto('/');
@@ -10,6 +11,7 @@ it('handles i18n routing', async ({page}) => {
   // A cookie remembers the last locale
   await page.goto('/de');
   await page.goto('/');
+  await waitForHydration(page);
   await expect(page).toHaveURL('/de');
   await page
     .getByRole('combobox', {name: 'Sprache ändern'})
@@ -99,6 +101,7 @@ it('sets a cookie when necessary', async ({page}) => {
   }
 
   const response = await page.goto('/en');
+  await waitForHydration(page);
   expect(await response?.headerValue('set-cookie')).toBe(null);
 
   await page
