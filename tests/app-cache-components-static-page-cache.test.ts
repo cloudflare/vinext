@@ -76,6 +76,16 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(second.headers.get("cache-control")).toBe("s-maxage=31536000, stale-while-revalidate");
   });
 
+  it("stores a static page that calls fetch() without awaiting it", async () => {
+    // Next.js returns a hanging promise for a fetch with no cache config in a
+    // prerender; one the page never awaits leaves the page static.
+    const { first, second, body } = await twice("/unawaited-fetch");
+    expect(body).toContain("Unawaited fetch");
+    expect(first.headers.get("x-vinext-cache")).toBe("MISS");
+    expect(second.headers.get("x-vinext-cache")).toBe("HIT");
+    expect(second.headers.get("cache-control")).toBe("s-maxage=31536000, stale-while-revalidate");
+  });
+
   it("never stores a page that reads cookies()", async () => {
     const { second, body } = await twice("/dynamic", { headers: { cookie: "theme=dark" } });
     expect(body).toContain("dark");

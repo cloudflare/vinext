@@ -3006,6 +3006,26 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(false);
     });
 
+    it("records a fetch with no cache config as uncached only once its promise is consumed", async () => {
+      // With cacheComponents, Next.js returns a hanging promise for this fetch
+      // in a prerender (`makeDynamicHangingPromise` in patch-fetch.ts), so a
+      // page that never awaits it stays static.
+      const pending = fetch("https://api.example.com/no-cache-config-unawaited");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+      expect(pending).toBeInstanceOf(Promise);
+
+      const response = await pending;
+      expect(response).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config as uncached when only a catch handler is attached", async () => {
+      const value = await fetch("https://api.example.com/no-cache-config-catch").catch(() => null);
+      expect(value).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
     it("records an explicit cache: default fetch as uncached", async () => {
       await fetch("https://api.example.com/default-cache-mode", { cache: "default" });
 

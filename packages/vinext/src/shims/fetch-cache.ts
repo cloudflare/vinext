@@ -791,12 +791,71 @@ function recordDynamicFetchObservation(input: string | URL | Request): void {
   addDynamicFetchObservation(input);
 }
 
+/**
+ * The fetch call whose synchronous part is running, so a fetch with no cache
+ * config is only recorded once the caller consumes its promise.
+ */
+let pendingUncachedFetch: { record?: () => void } | undefined;
+
 function markNoCacheConfigFetch(
   input: string | URL | Request,
   hasNoExplicitCacheConfig: boolean,
 ): void {
   if (!hasNoExplicitCacheConfig || isInsideAnyCacheScope()) return;
-  _getState().uncachedFetchUrls.add(getFetchObservationUrl(input));
+  const urls = _getState().uncachedFetchUrls;
+  const url = getFetchObservationUrl(input);
+  if (pendingUncachedFetch) {
+    pendingUncachedFetch.record = () => urls.add(url);
+    return;
+  }
+  urls.add(url);
+}
+
+/**
+ * A fetch promise that runs `onConsume` the first time it's awaited or chained
+ * (`then`, `catch`, `finally`). With cacheComponents, Next.js returns a hanging
+ * promise for a fetch with no cache config in a prerender
+ * (`makeDynamicHangingPromise` in server/lib/patch-fetch.ts): a page that
+ * never awaits it still finishes its prerender and stays static.
+ */
+class ConsumptionTrackedPromise<T> extends Promise<T> {
+  static get [Symbol.species](): PromiseConstructor {
+    return Promise;
+  }
+
+  onConsume: (() => void) | undefined;
+
+  // oxlint-disable-next-line unicorn/no-thenable -- a Promise subclass; await must reach this then
+  override then<TResult1 = T, TResult2 = never>(
+    onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    const onConsume = this.onConsume;
+    if (onConsume) {
+      this.onConsume = undefined;
+      onConsume();
+    }
+    return super.then(onfulfilled, onrejected);
+  }
+}
+
+function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<Response> {
+  const previous = pendingUncachedFetch;
+  const pending: { record?: () => void } = {};
+  pendingUncachedFetch = pending;
+  let result: Promise<Response>;
+  try {
+    result = run();
+  } finally {
+    pendingUncachedFetch = previous;
+  }
+  const record = pending.record;
+  if (!record) return result;
+  const tracked = new ConsumptionTrackedPromise<Response>((resolve, reject) => {
+    result.then(resolve, reject);
+  });
+  tracked.onConsume = record;
+  return tracked;
 }
 
 function recordAutoNoCacheFetchObservation(
@@ -1677,7 +1736,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
       return originalFetch(input, init);
     }
-    return traceAppFetch(input, init, (span) => patchedFetch(input, init, span));
+    return recordUncachedFetchWhenConsumed(() =>
+      traceAppFetch(input, init, (span) => patchedFetch(input, init, span)),
+    );
   }) as typeof globalThis.fetch;
 }
 
