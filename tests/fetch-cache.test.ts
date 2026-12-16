@@ -2976,6 +2976,26 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(true);
     });
 
+    it("records a tags-only fetch as uncached without changing its fetch cache entry", async () => {
+      fetchMock.mockClear();
+      const first = await fetch("https://api.example.com/tags-only-uncached", {
+        next: { tags: ["tags-only-uncached"] },
+      });
+      const second = await fetch("https://api.example.com/tags-only-uncached", {
+        next: { tags: ["tags-only-uncached"] },
+      });
+
+      // Tags aren't a cache config (`hasNoExplicitCacheConfig` in Next.js's
+      // patch-fetch.ts ignores them), so a cacheComponents prerender leaves
+      // the fetch hanging. The fetch is still cached, and is no dynamic fetch
+      // observation, as before.
+      expect(peekUncachedFetchObservation()).toBe(true);
+      expect(peekDynamicFetchObservations()).toEqual([]);
+      expect(await second.json()).toEqual(await first.json());
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(consumeDynamicUsage()).toBe(false);
+    });
+
     it("records a fetch with no cache config as uncached until the observations are consumed", async () => {
       await fetch("https://api.example.com/no-cache-config");
 

@@ -80,4 +80,11 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
     expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
   });
+
+  it("never stores a page whose fetch has only tags", async () => {
+    const { second, body } = await twice("/tagged-fetch");
+    expect(body).toContain("tagged-value");
+    expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
+    expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+  });
 });

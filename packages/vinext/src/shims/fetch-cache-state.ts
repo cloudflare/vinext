@@ -38,8 +38,8 @@ export type FetchCacheState = {
   isDraftMode: boolean;
   dynamicFetchUrls: Set<string>;
   /**
-   * The subset of `dynamicFetchUrls` fetched with no explicit cache config,
-   * which a cacheComponents prerender leaves hanging in Next.js.
+   * URLs fetched with no explicit cache config (tags alone aren't one), which
+   * a cacheComponents prerender leaves hanging in Next.js.
    */
   uncachedFetchUrls: Set<string>;
   refreshStaleFetchesInForeground: boolean;

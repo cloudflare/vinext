@@ -791,10 +791,15 @@ function recordDynamicFetchObservation(input: string | URL | Request): void {
   addDynamicFetchObservation(input);
 }
 
+function markNoCacheConfigFetch(input: string | URL | Request): void {
+  if (isInsideAnyCacheScope()) return;
+  _getState().uncachedFetchUrls.add(getFetchObservationUrl(input));
+}
+
 function recordNoCacheConfigFetchObservation(input: string | URL | Request): void {
   if (isInsideAnyCacheScope()) return;
   addDynamicFetchObservation(input);
-  _getState().uncachedFetchUrls.add(getFetchObservationUrl(input));
+  markNoCacheConfigFetch(input);
 }
 
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {
@@ -1424,6 +1429,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
           markUncachedFetchForPageOutput(input);
           return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "revalidate: 0");
         }
+        // Tags aren't a cache config, so with cacheComponents Next.js leaves
+        // this fetch hanging in a prerender. Its fetch cache entry stays.
+        markNoCacheConfigFetch(input);
         revalidateSeconds =
           routeRevalidate === null || routeRevalidate === Infinity
             ? ONE_YEAR_SECONDS
