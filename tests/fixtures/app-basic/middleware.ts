@@ -533,6 +533,26 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     return res;
   }
 
+  // Used by Vitest: a 404's subresource check reads the request headers as
+  // middleware left them.
+  if (pathname === "/subresource-404/mw-add-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.set("sec-fetch-dest", "image");
+    return NextResponse.next({ request: { headers } });
+  }
+  if (pathname === "/subresource-404/mw-delete-dest.png") {
+    const headers = new Headers(request.headers);
+    headers.delete("sec-fetch-dest");
+    return NextResponse.next({ request: { headers } });
+  }
+  // The plain-text 404 keeps its status and content type over these.
+  if (pathname === "/subresource-404/mw-status.png") {
+    return NextResponse.next({
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+
   if (pathname === "/header-override-delete" || pathname === "/api/header-override-delete") {
     const headers = new Headers(request.headers);
     headers.delete("authorization");
@@ -766,6 +786,7 @@ export const config = {
     "/headers/override-from-middleware",
     "/header-override-delete",
     "/api/header-override-delete",
+    "/subresource-404/:path*",
     "/api/session-refresh",
     "/api/auth-challenge",
     "/api/pages-auth-challenge",

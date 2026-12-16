@@ -33,6 +33,7 @@ import { getRequestContext } from "../packages/vinext/src/shims/unified-request-
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
 import { captureFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
 import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-response.js";
+import { notFoundStaticAssetResponse } from "../packages/vinext/src/server/http-error-responses.js";
 import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
@@ -6592,6 +6593,118 @@ describe("createAppRscHandler", () => {
       expect(response.headers.getSetCookie()).toEqual(["config=1"]);
       expect(tracedRoute).toBe("/404");
     });
+
+    // Next.js's router-server.ts 404 case answers a subresource with the
+    // plain-text 404, setting its status and content type after middleware's.
+    it.each([
+      ["page", false, "GET"],
+      ["page", true, "GET"],
+      ["page", true, "HEAD"],
+      ["route handler", false, "GET"],
+      ["route handler", true, "GET"],
+      ["route handler", true, "HEAD"],
+    ])(
+      "keeps a %s rejection's plain-text 404 over a middleware status (staged: %s, %s)",
+      async (kind, staged, method) => {
+        const handlerRoute = createPageRoute({
+          __loadPage: undefined,
+          isDynamic: true,
+          page: undefined,
+          params: ["slug"],
+          pattern: "/products/:slug",
+          routeHandler: { GET: () => new Response("route") },
+          routeSegments: ["products", "[slug]"],
+        });
+        // What dispatch returns for a subresource whose params it rejects.
+        const plainTextMiss = async ({
+          middlewareContext,
+        }: {
+          middlewareContext: { headers: Headers | null };
+        }) => {
+          const headers = new Headers();
+          mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+          return markRouteMissResponse(notFoundStaticAssetResponse(headers));
+        };
+        const handler = createHandler({
+          configHeaders,
+          dispatchMatchedPage: plainTextMiss,
+          dispatchMatchedRouteHandler: plainTextMiss,
+          matchRoute:
+            kind === "page"
+              ? matchRoute
+              : (pathname: string) => {
+                  const match = matchRoute(pathname);
+                  return match ? { ...match, route: handlerRoute } : null;
+                },
+          middlewareModule: {
+            default() {
+              return new Response(null, {
+                headers: {
+                  "content-type": "image/png",
+                  "x-middleware-next": "1",
+                  "x-subresource-mw": "1",
+                },
+                status: 201,
+              });
+            },
+          },
+        });
+
+        const response = await handler(
+          new Request("https://example.test/docs/products/rejected", {
+            headers: { "sec-fetch-dest": "image" },
+            method,
+          }),
+          null,
+          false,
+          staged
+            ? (stageRequest: Request, props: AppWorkerResponseStageProps) =>
+                handler.handleResponseStage(stageRequest, null, props)
+            : undefined,
+        );
+
+        expect(response.status).toBe(404);
+        expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(response.headers.get("x-subresource-mw")).toBe("1");
+        expect(response.headers.has(VINEXT_ROUTE_MISS_HEADER)).toBe(false);
+        if (method === "HEAD") {
+          expect(response.body).toBeNull();
+        } else {
+          await expect(response.text()).resolves.toBe("Not Found");
+        }
+      },
+    );
+
+    // A Worker returns the handler's Response as built, without a split
+    // stage's wrapper that drops HEAD bodies.
+    it.each(["GET", "HEAD"])(
+      "answers an unmatched subresource %s with the plain-text 404",
+      async (method) => {
+        const handler = createHandler({ configHeaders, matchRoute });
+
+        const response = await handler(
+          new Request("https://example.test/docs/missing.png", {
+            headers: { "sec-fetch-dest": "image" },
+            method,
+          }),
+          null,
+        );
+
+        expect(response.status).toBe(404);
+        expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        if (method === "HEAD") {
+          expect(response.body).toBeNull();
+        } else {
+          await expect(response.text()).resolves.toBe("Not Found");
+        }
+      },
+    );
 
     it("sends a staged RSC not-found without the rejected params", async () => {
       const handler = createHandler({
@@ -13749,6 +13862,27 @@ describe("createAppRscHandler", () => {
     expect(response.headers.get("location")).toBe(
       `https://example.test/docs/about?from=old&_rsc=${expectedHash}`,
     );
+  });
+
+  it("preserves the original request query on config redirects for RSC navigations (#5186)", async () => {
+    // A client navigation (RSC request) to /old-about?x=1 must land on the
+    // same URL as a document request does: Next.js resolve-routes.ts keeps
+    // the request query on the redirect destination in both cases.
+    const headers = createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" });
+    const expectedHash = await computeRscCacheBustingSearchParam(headers);
+    const handler = createHandler({
+      configHeaders: [],
+      configRedirects: [{ source: "/old-about", destination: "/about", permanent: true }],
+    });
+    const rscUrl = await createRscRequestUrl("/docs/old-about?x=1", headers);
+
+    const response = await handler(new Request(`https://example.test${rscUrl}`, { headers }), null);
+
+    expect(response.status).toBe(308);
+    const location = new URL(response.headers.get("location") ?? "", "https://example.test");
+    expect(location.pathname).toBe("/docs/about");
+    expect(location.searchParams.get("_rsc")).toBe(expectedHash);
+    expect(location.searchParams.get("x")).toBe("1");
   });
 
   it("preserves the original request query on config redirects for document requests (#1529)", async () => {

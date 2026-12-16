@@ -51,6 +51,61 @@ export const RSC_ENTRIES = {
   client: "virtual:vinext-app-browser-entry",
 } as const;
 
+type DefineResult = { define?: Record<string, string> } | null | void;
+type ServerDefinePlugin = {
+  name: string;
+  configEnvironment?: (name: string, config: unknown, env: { command: string }) => DefineResult;
+};
+
+/**
+ * vinext's server-define plugin, with each define that a build points at the
+ * per-build values module (`__vinext_build_values.js`) resolved to the literal
+ * that module holds, the way dev inlines it.
+ */
+export function serverDefinesWithBuildValues(plugins: readonly unknown[]): ServerDefinePlugin {
+  const byName = (name: string) =>
+    plugins.find((plugin) => (plugin as { name?: string } | null)?.name === name) as
+      | Record<string, unknown>
+      | undefined;
+  const definePlugin = byName("vinext:compiler-define-server") as ServerDefinePlugin;
+  const valuesPlugin = byName("vinext:build-values-module") as {
+    renderChunk: (this: unknown, code: string, chunk: { fileName: string }) => unknown;
+    generateBundle: (this: unknown) => void;
+  };
+  const readValues = (): Record<string, string> => {
+    let source = "";
+    // The leaf module is emitted for an environment whose chunks read it.
+    const context = {
+      environment: { name: "rsc", config: { consumer: "server" } },
+      emitFile: (file: { source: string }) => {
+        source = file.source;
+      },
+    };
+    valuesPlugin.renderChunk.call(
+      context,
+      "export const id = import.meta.__vinextBuildValues.__VINEXT_BUILD_ID;",
+      { fileName: "index.js" },
+    );
+    valuesPlugin.generateBundle.call(context);
+    return JSON.parse(source.slice(source.indexOf("{"), source.lastIndexOf("}") + 1));
+  };
+  return {
+    name: definePlugin.name,
+    configEnvironment(name, config, env) {
+      const result = definePlugin.configEnvironment!(name, config, env);
+      if (!result?.define) return result;
+      const values = readValues();
+      const define = Object.fromEntries(
+        Object.entries(result.define).map(([key, value]) => {
+          const name = /^import\.meta\.__vinextBuildValues\.(\w+)$/.exec(value)?.[1];
+          return [key, name === undefined ? value : JSON.stringify(values[name])];
+        }),
+      );
+      return { ...result, define };
+    },
+  };
+}
+
 const testCacheDirs = new Map<string, string>();
 let testCacheRoot: string | undefined;
 
@@ -306,6 +361,15 @@ export const SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE = Object.freeze([
 export function sourceVinextWorkerDeps(): Plugin {
   return {
     name: "test:source-vinext-worker-deps",
+    config() {
+      // These temporary apps link to vinext outside their root. Vite 8.4 checks
+      // file access separately when SSR loads client references from source.
+      return {
+        server: {
+          fs: { allow: [".", path.resolve(import.meta.dirname, "../packages/vinext/src")] },
+        },
+      };
+    },
     configEnvironment(name, config) {
       if ((config.consumer ?? name) === "client") return;
       return { optimizeDeps: { include: [...SOURCE_VINEXT_WORKER_OPTIMIZE_DEPS_INCLUDE] } };
@@ -618,9 +682,15 @@ export async function buildAppFixture(
  * for both routers goes through a locally-spawned prod server over HTTP, the
  * same path used for plain Node builds.
  *
+ * Pass `cache` to build with an adapter config, such as the Workers Cache CDN
+ * adapter's staged gateway.
+ *
  * Returns `{ root, rscBundlePath }`.
  */
-export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
+export async function buildCloudflareAppFixture(
+  fixtureDir: string,
+  { cache }: { cache?: VinextCacheConfig } = {},
+): Promise<{
   root: string;
   rscBundlePath: string;
 }> {
@@ -643,7 +713,7 @@ export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
     cacheDir: testCacheDir(tmpDir),
     configFile: false,
     plugins: [
-      vinext({ appDir: tmpDir }),
+      vinext({ appDir: tmpDir, ...(cache ? { cache } : {}) }),
       cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
     ],
     logLevel: "silent",

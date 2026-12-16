@@ -1437,11 +1437,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
       recordFiniteFetchRevalidate(nextOpts.revalidate);
     }
     const reqTags = _getState().currentRequestTags;
-    if (tags.length > 0) {
-      for (const tag of tags) {
-        if (!reqTags.includes(tag)) {
-          reqTags.push(tag);
-        }
+    for (const tag of tags) {
+      if (!reqTags.includes(tag)) {
+        reqTags.push(tag);
       }
     }
 
