@@ -13751,6 +13751,27 @@ describe("createAppRscHandler", () => {
     );
   });
 
+  it("preserves the original request query on config redirects for RSC navigations (#5186)", async () => {
+    // A client navigation (RSC request) to /old-about?x=1 must land on the
+    // same URL as a document request does: Next.js resolve-routes.ts keeps
+    // the request query on the redirect destination in both cases.
+    const headers = createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" });
+    const expectedHash = await computeRscCacheBustingSearchParam(headers);
+    const handler = createHandler({
+      configHeaders: [],
+      configRedirects: [{ source: "/old-about", destination: "/about", permanent: true }],
+    });
+    const rscUrl = await createRscRequestUrl("/docs/old-about?x=1", headers);
+
+    const response = await handler(new Request(`https://example.test${rscUrl}`, { headers }), null);
+
+    expect(response.status).toBe(308);
+    const location = new URL(response.headers.get("location") ?? "", "https://example.test");
+    expect(location.pathname).toBe("/docs/about");
+    expect(location.searchParams.get("_rsc")).toBe(expectedHash);
+    expect(location.searchParams.get("x")).toBe("1");
+  });
+
   it("preserves the original request query on config redirects for document requests (#1529)", async () => {
     // A plain (non-RSC) document request that hits a config redirect must
     // carry its original query onto the Location, matching Next.js
