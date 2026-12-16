@@ -11,6 +11,7 @@ import {
   assertNoPublicPageConflicts,
 } from "../packages/vinext/src/build/public-dir-conflict.js";
 import { buildPagesFixture } from "./helpers.js";
+import { symlinkDir } from "./symlink-dir.js";
 
 // Regression for cloudflare/vinext#2778: Vite copies public files into the
 // client output, so public/_next would otherwise collide with vinext's internal
@@ -358,16 +359,42 @@ describe("Pages Router page and public file conflicts", () => {
     ).toThrow(/conflicting-public-file-page\n\/_app$/);
   });
 
-  it("fails on filesystem errors other than a missing file, like Next's fileExists", () => {
-    // public/hello is a file, so stat(public/hello/world) fails with ENOTDIR.
-    expect(() =>
-      assertNoPublicPageConflicts({
-        publicDir: path.join(fixtureDir, "public"),
-        pagesDir: path.join(fixtureDir, "pages"),
-        pageFiles: [path.join(fixtureDir, "pages/hello/world.js")],
-        stripExtension: (file) => file.replace(/\.js$/, ""),
-      }),
-    ).toThrow(/ENOTDIR/);
+  // Windows reports ENOENT for a path below a file, which fileExists also
+  // treats as missing, so only POSIX has an ENOTDIR to rethrow.
+  it.runIf(process.platform !== "win32")(
+    "fails on filesystem errors other than a missing file, like Next's fileExists",
+    () => {
+      // public/hello is a file, so stat(public/hello/world) fails with ENOTDIR.
+      expect(() =>
+        assertNoPublicPageConflicts({
+          publicDir: path.join(fixtureDir, "public"),
+          pagesDir: path.join(fixtureDir, "pages"),
+          pageFiles: [path.join(fixtureDir, "pages/hello/world.js")],
+          stripExtension: (file) => file.replace(/\.js$/, ""),
+        }),
+      ).toThrow(/ENOTDIR/);
+    },
+  );
+
+  it("fails on a public path that links to itself, like Next's fileExists", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-public-page-loop-"));
+    try {
+      // public/loop links to itself, so stat(public/loop) fails with ELOOP on
+      // every platform.
+      const loop = path.join(root, "public", "loop");
+      fs.mkdirSync(path.dirname(loop));
+      symlinkDir(loop, loop);
+      expect(() =>
+        assertNoPublicPageConflicts({
+          publicDir: path.join(root, "public"),
+          pagesDir: path.join(root, "pages"),
+          pageFiles: [path.join(root, "pages/loop.js")],
+          stripExtension: (file) => file.replace(/\.js$/, ""),
+        }),
+      ).toThrow(/ELOOP/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("names a single conflict in the singular", () => {
