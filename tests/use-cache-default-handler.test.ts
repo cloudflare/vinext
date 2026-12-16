@@ -16,8 +16,6 @@ import {
 } from "../packages/vinext/src/shims/cache-handler.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
-import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
-import { getRootParam, runWithRootParamsScope } from "../packages/vinext/src/shims/root-params.js";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -48,17 +46,6 @@ const inRequest = <T>(fn: () => Promise<T>) => runWithRequestContext(createReque
 // the background.
 const inDynamicRender = <T>(fn: () => Promise<T>) =>
   runWithRequestContext(createRequestContext({ unstableCacheRevalidation: "background" }), fn);
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-
-// Lets a call started concurrently get as far as it can without the one it waits for.
-const settleMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 20));
 
 // Next.js (server/use-cache/handlers.ts): `cacheHandlers.default` is the
 // in-memory handler sized by `cacheMaxMemorySize`; only `remote` (and other
@@ -103,30 +90,6 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     expect(adapter.calls).toEqual([]);
   });
 
-  // Other requests wait on a pending generation, so on workerd it must outlive a
-  // canceled request that started it, as other isolate-shared promises do.
-  it("keeps a pending generation running with the starting request's waitUntil", async () => {
-    const release = deferred();
-    let runs = 0;
-    const cached = registerCachedFunction(async () => {
-      const run = ++runs;
-      await release.promise;
-      return `value-${run}`;
-    }, "test:default-kind-pending-wait-until");
-    const kept: Promise<unknown>[] = [];
-    const ctx = { waitUntil: (promise: Promise<unknown>) => void kept.push(promise) };
-
-    const first = runWithExecutionContext(ctx, () => inDynamicRender(() => cached()));
-    await settleMicrotasks();
-    expect(runs).toBe(1);
-    expect(kept).toHaveLength(1);
-
-    const second = inDynamicRender(() => cached());
-    release.resolve();
-    expect(await Promise.all([first, second])).toEqual(["value-1", "value-1"]);
-    await Promise.all(kept);
-  });
-
   it('sends "use cache: remote" to the adapter', async () => {
     let runs = 0;
     const cached = registerCachedFunction(
@@ -138,27 +101,6 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     expect(await cached("a")).toBe("row:a:1");
     expect(adapter.calls.filter((call) => call.startsWith("set "))).toHaveLength(1);
     expect(adapter.calls.filter((call) => call.startsWith("get ")).length).toBeGreaterThan(1);
-  });
-
-  it('doesn\'t make concurrent "use cache: remote" misses wait on each other in an adapter', async () => {
-    // An adapter is shared by other isolates, which this isolate's pending
-    // generations can't account for.
-    const release = deferred();
-    let runs = 0;
-    const cached = registerCachedFunction(
-      async () => {
-        ++runs;
-        await release.promise;
-        return "value";
-      },
-      "test:remote-kind-adapter-concurrent",
-      "remote",
-    );
-    const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
-    await settleMicrotasks();
-    expect(runs).toBe(2);
-    release.resolve();
-    await Promise.all(calls);
   });
 
   it("revalidateTag invalidates both the adapter and the default kind's memory", async () => {
@@ -200,13 +142,16 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       revalidate: 1,
     });
 
-    it("is a miss in the default kind's handler", async () => {
+    // cache-runtime passes `missPastRevalidate` on plain "use cache" reads.
+    const plainRead = { missPastRevalidate: true };
+
+    it('is a miss for a plain "use cache" read', async () => {
       const handler = getUseCacheHandler("");
       await handler.set("past-revalidate", entry(), { revalidate: 1, expire: 60 });
-      expect((await handler.get("past-revalidate"))?.cacheState).toBeUndefined();
+      expect((await handler.get("past-revalidate", plainRead))?.cacheState).toBeUndefined();
 
       vi.setSystemTime(Date.now() + 1_500);
-      expect(await handler.get("past-revalidate")).toBeNull();
+      expect(await handler.get("past-revalidate", plainRead)).toBeNull();
     });
 
     it("is still served stale when only a tag is stale", async () => {
@@ -215,16 +160,20 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       vi.setSystemTime(Date.now() + 10);
       await handler.revalidateTag("stale-tag", { expire: 600 });
       vi.setSystemTime(Date.now() + 10);
-      expect((await handler.get("stale-tag"))?.cacheState).toBe("stale");
+      expect((await handler.get("stale-tag", plainRead))?.cacheState).toBe("stale");
     });
 
-    it("keeps stale-while-revalidate in the shared memory handler without an adapter", async () => {
+    // Without an adapter, plain "use cache" shares the memory handler with
+    // unstable_cache and fetch, which keep stale-while-revalidate as Next.js's
+    // incremental cache does.
+    it("keeps stale-while-revalidate for other reads of a shared memory handler", async () => {
       const memory = new MemoryCacheHandler();
       setDataCacheHandler(memory);
       expect(getUseCacheHandler("")).toBe(memory);
       await memory.set("shared", entry(), { revalidate: 1, expire: 60 });
       vi.setSystemTime(Date.now() + 1_500);
       expect((await memory.get("shared"))?.cacheState).toBe("stale");
+      expect(await memory.get("shared", plainRead)).toBeNull();
     });
 
     it('reruns a plain "use cache" function in a request that serves stale entries', async () => {
@@ -241,167 +190,6 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(adapter.calls).toEqual([]);
     });
 
-    // Next.js's default handler makes a `get()` wait for a pending `set()` of
-    // the same key (its `pendingSets`), so an expired entry is regenerated once.
-    it("regenerates once for concurrent misses, which wait for the pending write", async () => {
-      const regeneration = deferred();
-      const started = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(async () => {
-        cacheLife({ revalidate: 1, expire: 60 });
-        const run = ++runs;
-        if (run === 2) {
-          started.resolve();
-          await regeneration.promise;
-        }
-        return `value-${run}`;
-      }, "test:default-kind-concurrent-miss");
-
-      expect(await inDynamicRender(() => cached())).toBe("value-1");
-      vi.setSystemTime(Date.now() + 1_500);
-      const first = inDynamicRender(() => cached());
-      await started.promise;
-      const second = inDynamicRender(() => cached());
-      await settleMicrotasks();
-      expect(runs).toBe(2);
-
-      regeneration.resolve();
-      expect(await first).toBe("value-2");
-      expect(await second).toBe("value-2");
-      expect(runs).toBe(2);
-      expect(adapter.calls).toEqual([]);
-    });
-
-    it("generates once when two misses read the key at the same time", async () => {
-      const regeneration = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(async () => {
-        const run = ++runs;
-        await regeneration.promise;
-        return `value-${run}`;
-      }, "test:default-kind-simultaneous-miss");
-
-      // Both read before either claims the generation.
-      const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
-      await settleMicrotasks();
-      expect(runs).toBe(1);
-
-      regeneration.resolve();
-      expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
-      expect(runs).toBe(1);
-    });
-
-    it("releases every waiting miss at once when the holder stores nothing", async () => {
-      const holder = deferred();
-      const started = deferred();
-      const waiters = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(async () => {
-        // No-store: the memory handler keeps nothing at revalidate 0.
-        cacheLife({ revalidate: 0, expire: 600 });
-        const run = ++runs;
-        if (run === 1) {
-          started.resolve();
-          await holder.promise;
-        } else {
-          await waiters.promise;
-        }
-        return `value-${run}`;
-      }, "test:default-kind-no-store-waiters");
-
-      const first = inDynamicRender(() => cached());
-      await started.promise;
-      const rest = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
-      await settleMicrotasks();
-      expect(runs).toBe(1);
-
-      // Both waiters read a miss again and run together, not one after another.
-      holder.resolve();
-      await settleMicrotasks();
-      expect(runs).toBe(3);
-      waiters.resolve();
-      expect(await first).toBe("value-1");
-      expect((await Promise.all(rest)).sort()).toEqual(["value-2", "value-3"]);
-    });
-
-    it("generates different root params concurrently once the redirect is stored", async () => {
-      const coarse = deferred();
-      const started = deferred();
-      const specific = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(async () => {
-        const lang = await getRootParam("lang");
-        const run = ++runs;
-        if (run === 1) {
-          started.resolve();
-          await coarse.promise;
-        } else {
-          await specific.promise;
-        }
-        return `${String(lang)}-${run}`;
-      }, "test:default-kind-root-param-misses");
-      const withLang = (lang: string) =>
-        inDynamicRender(() => runWithRootParamsScope({ lang }, () => cached()));
-
-      // A cold isolate: every call reads the coarse key, and waits on "en".
-      const en = withLang("en");
-      await started.promise;
-      const others = [withLang("fr"), withLang("fr"), withLang("de")];
-      await settleMicrotasks();
-      expect(runs).toBe(1);
-
-      // Through the redirect, "fr" and "de" each claim their own entry: they run
-      // together, and the second "fr" waits for the first.
-      coarse.resolve();
-      expect(await en).toBe("en-1");
-      await settleMicrotasks();
-      expect(runs).toBe(3);
-      specific.resolve();
-      const [fr, frAgain, de] = await Promise.all(others);
-      expect(frAgain).toBe(fr);
-      expect(fr).toMatch(/^fr-[23]$/);
-      expect(de).toMatch(/^de-[23]$/);
-      expect(runs).toBe(3);
-    });
-
-    // Next.js publishes the root param names and starts the specific key's write,
-    // which records its pending set, in the same turn.
-    it("makes a call that reads the root param's key first wait for its cold generation", async () => {
-      const encoding = deferred();
-      const encodingStarted = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(
-        async () => {
-          const lang = await getRootParam("lang");
-          return `${String(lang)}-${++runs}`;
-        },
-        "test:default-kind-root-param-publish",
-        undefined,
-        {
-          serverReferenceId: "test:default-kind-root-param-publish",
-          encodeInvocation: async () => {
-            encodingStarted.resolve();
-            await encoding.promise;
-            return "encoded";
-          },
-        },
-      );
-      const withLang = (lang: string) =>
-        inDynamicRender(() => runWithRootParamsScope({ lang }, () => cached()));
-
-      // The cold call has published "lang" and is still writing its entries.
-      const first = withLang("en");
-      await encodingStarted.promise;
-      const second = withLang("en");
-      await settleMicrotasks();
-      expect(runs).toBe(1);
-
-      encoding.resolve();
-      expect(await first).toBe("en-1");
-      expect(await second).toBe("en-1");
-      expect(runs).toBe(1);
-    });
-
     // Next.js canary's default handler skips storing an `expire: 0` entry in
     // production, so the next read is a miss, even in the same millisecond.
     it("doesn't serve an entry stored with expire 0", async () => {
@@ -414,177 +202,6 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
       expect(await inDynamicRender(() => cached())).toBe("value-2");
       expect(runs).toBe(2);
       expect(adapter.calls).toEqual([]);
-    });
-
-    // Next.js canary recomputes the key from the known root param names after
-    // waiting on a pending invocation.
-    it("makes a waiting call read the key of a root param its holder discovered", async () => {
-      let readsCountry = false;
-      const country = deferred();
-      const countryRead = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(async () => {
-        const lang = await getRootParam("lang");
-        let suffix = "";
-        if (readsCountry) {
-          suffix = `-${String(await getRootParam("country"))}`;
-          countryRead.resolve();
-          await country.promise;
-        }
-        return `${String(lang)}${suffix}-${++runs}`;
-      }, "test:default-kind-root-param-expansion");
-      const withParams = (params: Record<string, string>) =>
-        inDynamicRender(() => runWithRootParamsScope(params, () => cached()));
-
-      // "lang" is known; the next generation reads "country" as well.
-      expect(await withParams({ lang: "de", country: "de" })).toBe("de-1");
-      readsCountry = true;
-      const first = withParams({ lang: "en", country: "us" });
-      await countryRead.promise;
-      const second = withParams({ lang: "en", country: "us" });
-      await settleMicrotasks();
-      expect(runs).toBe(1);
-
-      country.resolve();
-      expect(await first).toBe("en-us-2");
-      expect(await second).toBe("en-us-2");
-      expect(runs).toBe(2);
-    });
-
-    // Next.js computes a generation's specific key from the known root param
-    // names and starts its write, recording its pending set, in the same turn.
-    it("writes a generation's entry under the root param key it claimed", async () => {
-      const handler = getUseCacheHandler("");
-      const writes: string[] = [];
-      let redirectTags: string[] = [];
-      const set = handler.set.bind(handler);
-      const spy = vi.spyOn(handler, "set").mockImplementation(async (key, data, ctx) => {
-        if (data?.kind === "FETCH" && data.data.body !== "") writes.push(key);
-        else if (data?.kind === "FETCH") redirectTags = data.tags ?? [];
-        return set(key, data, ctx);
-      });
-      try {
-        let reads: "lang" | "country" | "region" = "lang";
-        let blockEncoding = false;
-        const encoding = deferred();
-        const encodingStarted = deferred();
-        let runs = 0;
-        const id = "test:default-kind-root-param-claimed-key";
-        const cached = registerCachedFunction(
-          async () => {
-            const lang = await getRootParam("lang");
-            const suffix = reads === "lang" ? "" : `-${String(await getRootParam(reads))}`;
-            return `${String(lang)}${suffix}-${++runs}`;
-          },
-          id,
-          undefined,
-          {
-            serverReferenceId: id,
-            encodeInvocation: async () => {
-              if (blockEncoding) {
-                blockEncoding = false;
-                encodingStarted.resolve();
-                await encoding.promise;
-              }
-              return "encoded";
-            },
-          },
-        );
-        const withParams = (params: Record<string, string>) =>
-          inDynamicRender(() => runWithRootParamsScope(params, () => cached()));
-
-        expect(await withParams({ lang: "de", country: "de", region: "eu" })).toBe("de-1");
-
-        // Claims the "lang" + "country" key, then waits before writing.
-        reads = "country";
-        blockEncoding = true;
-        const first = withParams({ lang: "en", country: "us", region: "eu" });
-        await encodingStarted.promise;
-
-        // Another generation discovers "region" meanwhile, and a call for the
-        // first one's params then reads (and generates) the "region" key.
-        reads = "region";
-        expect(await withParams({ lang: "fr", country: "fr", region: "eu" })).toBe("fr-eu-3");
-        expect(await withParams({ lang: "en", country: "us", region: "eu" })).toBe("en-eu-4");
-
-        encoding.resolve();
-        expect(await first).toBe("en-us-2");
-        // Each generation wrote a key of its own, rather than the first racing
-        // the last for the "region" key it never claimed.
-        expect(writes).toHaveLength(4);
-        expect(new Set(writes).size).toBe(4);
-        // The coarse redirect it wrote last still names every known root param,
-        // so a cold reader keys on "region" too.
-        const rootParamTags = redirectTags
-          .filter((tag) => tag.startsWith("__vinext_use_cache_root_param__:"))
-          .sort();
-        expect(rootParamTags).toEqual(
-          ["country", "lang", "region"].map((name) => `__vinext_use_cache_root_param__:${name}`),
-        );
-      } finally {
-        spy.mockRestore();
-      }
-    });
-
-    it("refreshes a tag-stale entry once, and later reads wait for the refresh", async () => {
-      const refresh = deferred();
-      const started = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(async () => {
-        cacheTag("default-kind-stale-refresh");
-        cacheLife({ revalidate: 60, expire: 600 });
-        const run = ++runs;
-        if (run === 2) {
-          started.resolve();
-          await refresh.promise;
-        }
-        return `value-${run}`;
-      }, "test:default-kind-stale-refresh");
-
-      expect(await inDynamicRender(() => cached())).toBe("value-1");
-      vi.setSystemTime(Date.now() + 10);
-      await inRequest(async () => revalidateTag("default-kind-stale-refresh", { expire: 600 }));
-      vi.setSystemTime(Date.now() + 10);
-
-      // Served stale, refreshing in the background.
-      expect(await inDynamicRender(() => cached())).toBe("value-1");
-      await started.promise;
-      // A later read waits for that refresh instead of starting another.
-      const later = inDynamicRender(() => cached());
-      await settleMicrotasks();
-      expect(runs).toBe(2);
-
-      refresh.resolve();
-      expect(await later).toBe("value-2");
-      expect(runs).toBe(2);
-    });
-
-    it("lets a waiting miss generate the entry when the pending generation fails", async () => {
-      const regeneration = deferred();
-      const started = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(async () => {
-        cacheLife({ revalidate: 1, expire: 60 });
-        const run = ++runs;
-        if (run === 1) {
-          started.resolve();
-          await regeneration.promise;
-          throw new Error("generation failed");
-        }
-        return `value-${run}`;
-      }, "test:default-kind-concurrent-miss-failure");
-
-      const first = inDynamicRender(() => cached());
-      await started.promise;
-      const second = inDynamicRender(() => cached());
-      await settleMicrotasks();
-      expect(runs).toBe(1);
-
-      regeneration.resolve();
-      await expect(first).rejects.toThrow("generation failed");
-      expect(await second).toBe("value-2");
-      expect(await inDynamicRender(() => cached())).toBe("value-2");
-      expect(runs).toBe(2);
     });
   });
 
@@ -637,25 +254,6 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
     expect(getDataCacheHandler()).toBe(adapter);
     expect(getUseCacheHandler("")).not.toBe(before);
-    configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });
-
-    // Nothing is stored at size zero, so a concurrent call doesn't wait on another.
-    const release = deferred();
-    const started = deferred();
-    let blockingRuns = 0;
-    const blocking = registerCachedFunction(async () => {
-      blockingRuns++;
-      started.resolve();
-      await release.promise;
-      return blockingRuns;
-    }, "test:default-kind-sized-zero-concurrent");
-    const first = blocking();
-    await started.promise;
-    const second = blocking();
-    await settleMicrotasks();
-    expect(blockingRuns).toBe(2);
-    release.resolve();
-    await Promise.all([first, second]);
   });
 });
 
@@ -683,80 +281,39 @@ describe('"use cache" handler routing without an adapter', () => {
     await cached();
     await cached();
     expect(runs).toBe(2);
-
-    // Nothing is stored for a concurrent miss to read, so it doesn't wait.
-    const release = deferred();
-    const blocking = registerCachedFunction(async () => {
-      await release.promise;
-      return ++runs;
-    }, "test:default-kind-noop-concurrent");
-    const calls = [blocking(), blocking()];
-    await settleMicrotasks();
-    release.resolve();
-    expect(new Set(await Promise.all(calls)).size).toBe(2);
   });
 
-  // Next.js maps `remote` to its default handler when none is configured, and
-  // that handler's pending sets apply whichever kind reached it.
-  it('shares one generation among concurrent "use cache: remote" misses in the fallback memory', async () => {
+  // Next.js's default "use cache" handler, which it uses when no handler is
+  // configured, misses past revalidate in production (default.ts).
+  it('reruns a plain "use cache" function past its revalidate time', async () => {
     setDataCacheHandler(new MemoryCacheHandler());
-    const release = deferred();
-    let runs = 0;
-    const cached = registerCachedFunction(
-      async () => {
-        const run = ++runs;
-        await release.promise;
-        return `value-${run}`;
-      },
-      "test:remote-kind-fallback-concurrent",
-      "remote",
-    );
-
-    const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
-    await settleMicrotasks();
-    expect(runs).toBe(1);
-    release.resolve();
-    expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    try {
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 60 });
+        return `value-${++runs}`;
+      }, "test:no-adapter-past-revalidate");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 1_500);
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(runs).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("shares one generation in the memory fallback of an adapter that fails to load", async () => {
-    // A declaratively configured adapter whose module registers nothing: the
-    // lazy handler falls back to memory, as the generated adapter module documents.
-    const keys = [
-      "vinext.cacheHandler",
-      "vinext.configuredCacheHandler",
-      "vinext.explicitCacheHandler",
-      "vinext.lazyCacheHandler",
-    ].map((name) => Symbol.for(name));
-    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
-    const previous = keys.map((key) => globals[key]);
-    for (const key of keys) delete globals[key];
-    try {
-      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
-      registerLazyDataCacheHandler(async () => {});
-      const release = deferred();
-      let runs = 0;
-      const cached = registerCachedFunction(
-        async () => {
-          const run = ++runs;
-          await release.promise;
-          return `value-${run}`;
-        },
-        "test:remote-kind-lazy-fallback-concurrent",
-        "remote",
-      );
-
-      const calls = [inDynamicRender(() => cached()), inDynamicRender(() => cached())];
-      await settleMicrotasks();
-      expect(runs).toBe(1);
-      release.resolve();
-      expect(await Promise.all(calls)).toEqual(["value-1", "value-1"]);
-    } finally {
-      keys.forEach((key, index) => {
-        if (previous[index] === undefined) delete globals[key];
-        else globals[key] = previous[index];
-      });
-    }
+  it('doesn\'t serve a plain "use cache" entry stored with expire 0', async () => {
+    setDataCacheHandler(new MemoryCacheHandler());
+    let runs = 0;
+    const cached = registerCachedFunction(async () => {
+      cacheLife({ expire: 0 });
+      return `value-${++runs}`;
+    }, "test:no-adapter-expire-zero");
+    expect(await inDynamicRender(() => cached())).toBe("value-1");
+    expect(await inDynamicRender(() => cached())).toBe("value-2");
   });
 
   it('keeps plain "use cache" entries made before a lazy adapter falls back to memory', async () => {

@@ -118,14 +118,6 @@ export type CacheHandler = {
 const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
 type IsolateLocalStorage = "memory" | "none";
 
-/**
- * Set on a `MemoryCacheHandler` that is plain `"use cache"`'s store alone: an
- * entry past its time-based revalidate (or expire) is a miss instead of a stale
- * hit, while a tag-stale entry is still served stale. `Symbol.for`, so another
- * copy of the module can set it on a store it pins.
- */
-const MISS_ON_TIME_REVALIDATE = Symbol.for("vinext.missOnTimeRevalidate");
-
 export class NoOpCacheHandler implements CacheHandler {
   readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "none";
 
@@ -237,7 +229,6 @@ export class MemoryCacheHandler implements CacheHandler {
   private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
   private currentMemoryCacheSize = 0;
-  [MISS_ON_TIME_REVALIDATE] = false;
 
   constructor(options?: number | MemoryCacheHandlerOptions) {
     this.maxMemoryCacheSize = resolveMemoryCacheMaxSize(options);
@@ -302,11 +293,12 @@ export class MemoryCacheHandler implements CacheHandler {
     const isPastRevalidate =
       (entry.revalidateAt !== null && now > entry.revalidateAt) ||
       (requestedRevalidateAt !== null && now > requestedRevalidateAt) ||
-      (entry.expireAt !== null && now > entry.expireAt) ||
-      // Stored by the shared handler before it became the default kind's alone,
-      // which no longer stores `expire: 0` entries (see `set`).
-      entry.cacheControl?.expire === 0;
-    if (this[MISS_ON_TIME_REVALIDATE] && isPastRevalidate) {
+      (entry.expireAt !== null && now > entry.expireAt);
+    // Plain "use cache" reads pass `missPastRevalidate`: like Next.js's default
+    // "use cache" handler in production, an entry past its time-based revalidate
+    // (or expire) is a miss instead of a stale hit, while a tag-stale entry is
+    // still served stale. Other reads keep stale-while-revalidate.
+    if (ctx?.missPastRevalidate === true && isPastRevalidate) {
       // Not worth serving stale and warming in a store likely to evict it.
       this.deleteEntry(key);
       return null;
@@ -369,9 +361,9 @@ export class MemoryCacheHandler implements CacheHandler {
       effectiveRevalidate ??= false;
     }
     if (effectiveRevalidate === 0) return;
-    // Like Next.js's default "use cache" handler in production, an `expire: 0`
-    // entry is regenerated on every read, so it isn't stored.
-    if (this[MISS_ON_TIME_REVALIDATE] && effectiveExpire === 0) return;
+    // Like Next.js's default "use cache" handler in production, a plain "use
+    // cache" `expire: 0` entry is regenerated on every read, so it isn't stored.
+    if (ctx?.missPastRevalidate === true && effectiveExpire === 0) return;
 
     const now = readCacheTimestamp(ctx, Date.now());
     const revalidateAt =
@@ -469,9 +461,6 @@ function createFallbackMemoryHandler(): MemoryCacheHandler {
   return new MemoryCacheHandler(globalSizes[DEFAULT_KIND_MAX_SIZE_KEY]);
 }
 
-// The handler a lazy proxy delegates to once loaded, read through a shared symbol
-// so another copy of the module sees it too.
-const RESOLVED_HANDLER = Symbol.for("vinext.resolvedCacheHandler");
 // The memory handler a lazy proxy fell back to when its adapter registered none.
 const LAZY_FALLBACK_HANDLER_KEY = Symbol.for("vinext.lazyFallbackCacheHandler");
 
@@ -480,10 +469,6 @@ class LazyDataCacheHandler implements CacheHandler {
   private loadedHandler: CacheHandler | undefined;
 
   constructor(private readonly load: () => Promise<void>) {}
-
-  get [RESOLVED_HANDLER](): CacheHandler | undefined {
-    return this.loadedHandler;
-  }
 
   private resolve(): Promise<CacheHandler> {
     return (this.resolved ??= shareIsolatePromise(
@@ -562,93 +547,16 @@ function isolateLocalStorage(handler: CacheHandler): IsolateLocalStorage | undef
   return storage === "memory" || storage === "none" ? storage : undefined;
 }
 
-// In-flight "use cache" generations per memory handler and key, like the `pendingSets`
-// of Next.js's default handler: a miss on a key being generated waits for that
-// write and reads again, instead of running the function a second time.
-const PENDING_GENERATIONS_KEY = Symbol.for("vinext.useCacheDefaultPendingGenerations");
-const globalPending = globalThis as unknown as Record<
-  PropertyKey,
-  WeakMap<CacheHandler, Map<string, Promise<void>>> | undefined
->;
-
-function getPendingGenerations(
-  handler: CacheHandler,
-  create: boolean,
-): Map<string, Promise<void>> | undefined {
-  // Only in an isolate-local memory store, whichever kind reaches it (without an
-  // adapter, "use cache: remote" too, as Next's `remote` falls back to its
-  // default handler): there a waiting miss reads the pending entry. A no-op
-  // store would only serialize the misses, and an adapter is shared by other
-  // isolates this map can't see. A lazy adapter that failed to load delegates to
-  // a memory fallback, which callers still reach through the proxy.
-  const store =
-    (handler as Partial<Record<typeof RESOLVED_HANDLER, CacheHandler | undefined>>)[
-      RESOLVED_HANDLER
-    ] ?? handler;
-  if (isolateLocalStorage(store) !== "memory") return undefined;
-  const byHandler = (globalPending[PENDING_GENERATIONS_KEY] ??= new WeakMap());
-  let pending = byHandler.get(store);
-  if (!pending && create) byHandler.set(store, (pending = new Map()));
-  return pending;
-}
-
 /**
- * The write of a `"use cache"` entry another call is generating for this key,
- * in an isolate-local memory store, to wait for before reading it.
- */
-export function getPendingUseCacheGeneration(
-  handler: CacheHandler,
-  key: string,
-): Promise<void> | undefined {
-  return getPendingGenerations(handler, false)?.get(key);
-}
-
-/**
- * Claim the generation of a `"use cache"` entry for this key until `settled`
- * settles, so concurrent misses wait for its write. Returns the pending write
- * of the call that already holds the claim, for a losing miss to wait for and
- * read again, or `undefined` when the caller may generate: it holds the claim,
- * or the handler isn't an isolate-local memory store.
- */
-export function claimPendingUseCacheGeneration(
-  handler: CacheHandler,
-  key: string,
-  settled: Promise<unknown>,
-): Promise<void> | undefined {
-  const pending = getPendingGenerations(handler, true);
-  if (!pending) return undefined;
-  const holder = pending.get(key);
-  if (holder) return holder;
-  // Other requests await it: on workerd, keep the generation running if its own
-  // request is canceled, and resume each waiter in its own request.
-  const done = shareIsolatePromise(
-    settled.then(
-      () => undefined,
-      () => undefined,
-    ),
-  );
-  pending.set(key, done);
-  void done.then(() => {
-    if (pending.get(key) === done) pending.delete(key);
-  });
-  return undefined;
-}
-
-/**
- * The default kind's own memory store, like Next.js's default "use cache"
- * handler (server/lib/cache-handlers/default.ts): an entry past its revalidate
- * time is a miss rather than served stale and regenerated in the background,
- * while an entry with a stale tag is still served stale.
+ * The default kind's own memory store, used when the data handler isn't
+ * isolate-local. Like Next.js's default "use cache" handler
+ * (server/lib/cache-handlers/default.ts), plain "use cache" reads miss past
+ * revalidate in it (`missPastRevalidate`, passed by cache-runtime).
  */
 function getDefaultKindMemoryHandler(): CacheHandler {
-  const handler = (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??= new MemoryCacheHandler(
+  return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??= new MemoryCacheHandler(
     globalSizes[DEFAULT_KIND_MAX_SIZE_KEY],
   ));
-  // A shared memory store pinned below is the default kind's alone once an
-  // adapter has replaced it as the data handler.
-  const flags = handler as Partial<Record<typeof MISS_ON_TIME_REVALIDATE, boolean>>;
-  if (flags[MISS_ON_TIME_REVALIDATE] === false) flags[MISS_ON_TIME_REVALIDATE] = true;
-  return handler;
 }
 
 /**
