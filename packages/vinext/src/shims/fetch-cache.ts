@@ -819,10 +819,10 @@ type PendingUncachedFetch = { url?: string };
 
 /**
  * A fetch promise that records its fetch, in the current request, whenever
- * it's awaited or chained with `then`. With cacheComponents, Next.js returns a hanging promise
- * for a fetch with no cache config in a prerender (`makeDynamicHangingPromise`
- * in server/lib/patch-fetch.ts): a page that never waits on it still finishes
- * its prerender and stays static. A `catch` or `finally` handler alone doesn't
+ * it's awaited or chained with `then`. With cacheComponents, Next.js returns a
+ * hanging promise for a fetch with no cache config in a prerender
+ * (`makeDynamicHangingPromise` in server/lib/patch-fetch.ts): a page that never
+ * waits on it still finishes its prerender and stays static. A `catch` or `finally` handler alone doesn't
  * make the render wait either, so those return a promise that carries the
  * tracking on and records once that promise is consumed, or once the handler
  * itself runs. `await` itself goes through `then`, so a detached `then`
