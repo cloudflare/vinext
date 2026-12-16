@@ -317,6 +317,41 @@ function writeStringModule(modulePath: string, value: string): void {
  * request stage can strip the query from those dispatches without loading the
  * full manifest.
  */
+function resolveCacheabilityManifestArtifact(
+  root: string,
+  configuredPath: string | undefined,
+  deploymentTool: CloudflareDeploymentTool,
+  outDir: string | undefined,
+): GeneratedWorkerArtifact {
+  const artifact =
+    deploymentTool === "cf"
+      ? resolveBuildOutputArtifact(root)
+      : resolveGeneratedWranglerArtifact(root, configuredPath, outDir);
+  assertModuleReachable(root, artifact, CACHEABILITY_MANIFEST_MODULE);
+  const manifestPath = path.join(artifact.serverDirectory, CACHEABILITY_MANIFEST_MODULE);
+  if (!fs.existsSync(manifestPath) || !fs.lstatSync(manifestPath).isFile()) {
+    throw new Error(
+      `Two-stage CDN warming requires ${CACHEABILITY_MANIFEST_MODULE} in the generated Worker artifact. Rebuild the app before deploying.`,
+    );
+  }
+  return artifact;
+}
+
+/**
+ * Check, before anything is uploaded, that the built Worker artifact can take
+ * the cacheability manifest: the checks `writeCacheabilityManifestArtifact`
+ * runs first, so a missing Worker Vite manifest fails before the probe upload.
+ */
+export function assertCacheabilityManifestArtifact(
+  root: string,
+  configuredPath: string | undefined,
+  deploymentTool: CloudflareDeploymentTool = "wrangler",
+  /** Vite's `build.outDir`, "dist" by default. */
+  outDir?: string,
+): void {
+  resolveCacheabilityManifestArtifact(root, configuredPath, deploymentTool, outDir);
+}
+
 export function writeCacheabilityManifestArtifact(
   root: string,
   configuredPath: string | undefined,
@@ -325,18 +360,14 @@ export function writeCacheabilityManifestArtifact(
   /** Vite's `build.outDir`, "dist" by default. */
   outDir?: string,
 ): string {
-  const artifact =
-    deploymentTool === "cf"
-      ? resolveBuildOutputArtifact(root)
-      : resolveGeneratedWranglerArtifact(root, configuredPath, outDir);
-  assertModuleReachable(root, artifact, CACHEABILITY_MANIFEST_MODULE);
+  const artifact = resolveCacheabilityManifestArtifact(
+    root,
+    configuredPath,
+    deploymentTool,
+    outDir,
+  );
   const { configPath, serverDirectory } = artifact;
   const manifestPath = path.join(serverDirectory, CACHEABILITY_MANIFEST_MODULE);
-  if (!fs.existsSync(manifestPath) || !fs.lstatSync(manifestPath).isFile()) {
-    throw new Error(
-      `Two-stage CDN warming requires ${CACHEABILITY_MANIFEST_MODULE} in the generated Worker artifact. Rebuild the app before deploying.`,
-    );
-  }
   const serializedManifest = JSON.stringify(manifest);
   const manifestBytes = Buffer.byteLength(serializedManifest);
   if (manifestBytes > MAX_CACHEABILITY_MANIFEST_BYTES) {

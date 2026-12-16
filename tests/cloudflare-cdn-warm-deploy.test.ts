@@ -589,6 +589,28 @@ describe("Cloudflare CDN warmup deploy flow", () => {
     );
   });
 
+  it("rejects a missing Worker Vite manifest before uploading the probe version", async () => {
+    writeTwoStageWorkerArtifact();
+    fs.rmSync(path.join(tmpDir, "dist/server/.vite/manifest.json"));
+    const wrangler = mockTwoStageWrangler();
+    const discoverWarmPlan = vi.fn();
+    const { deployWithCdnWarmup } = await import("../packages/cloudflare/src/deploy.js");
+
+    await expect(
+      deployWithCdnWarmup(tmpDir, [], {
+        cacheabilityProbe: true,
+        config: "dist/server/wrangler.json",
+        discoverWarmPlan,
+      }),
+    ).rejects.toThrow(
+      `Two-stage CDN warming requires the Worker's Vite manifest at ${path.normalize("dist/server/.vite/manifest.json")}, which the build did not emit.`,
+    );
+    expect(wrangler.uploads).toBe(0);
+    expect(execFileSyncMock).not.toHaveBeenCalled();
+    expect(discoverWarmPlan).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("writes a cacheability manifest into a custom build.outDir's generated config", () => {
     writeTwoStageWorkerArtifact();
     fs.renameSync(path.join(tmpDir, "dist"), path.join(tmpDir, "out"));
