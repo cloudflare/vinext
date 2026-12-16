@@ -65,6 +65,7 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(first.headers.get("x-vinext-cache")).toBe("MISS");
     expect(second.headers.get("x-vinext-cache")).toBe("HIT");
     expect(second.headers.get("cache-control")).toBe("s-maxage=31536000, stale-while-revalidate");
+    expect(body).toContain('"initialCacheKind":"static"');
   });
 
   it("never stores a page that reads cookies()", async () => {
@@ -79,6 +80,7 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(body).toContain("uncached-value");
     expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
     expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+    expect(body).toContain('"initialCacheKind":"dynamic"');
   });
 
   it("never stores a page whose fetch has only tags", async () => {
@@ -86,5 +88,7 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(body).toContain("tagged-value");
     expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
     expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+    // The client must not reuse the hydration-seeded response as static.
+    expect(body).toContain('"initialCacheKind":"dynamic"');
   });
 });
