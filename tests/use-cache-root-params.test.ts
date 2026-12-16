@@ -105,23 +105,33 @@ describe('"use cache" root-param entry generation', () => {
   it("retains the specific entry when the handler can hold only one entry", async () => {
     const { registerCachedFunction } =
       await import("../packages/vinext/src/shims/cache-runtime.js");
-    const { setCacheHandler, MemoryCacheHandler } =
+    const { configureUseCacheMemorySize, getUseCacheHandler } =
       await import("../packages/vinext/src/shims/cache.js");
     const { getRootParam, runWithRootParamsScope } =
       await import("../packages/vinext/src/shims/root-params.js");
-    // Room for the specific entry, keys included, but not for the redirect too.
-    setCacheHandler(new MemoryCacheHandler({ cacheMaxMemorySize: 500 }));
+    // Plain "use cache" keeps its entries in the default kind's memory store,
+    // sized by cacheMaxMemorySize. Room for the specific entry, keys included,
+    // but not for the redirect too.
+    configureUseCacheMemorySize({ cacheMaxMemorySize: 500 });
+    try {
+      const store = getUseCacheHandler("");
+      const set = vi.spyOn(store, "set");
 
-    let calls = 0;
-    const cached = registerCachedFunction(async () => {
-      calls++;
-      return getRootParam("lang");
-    }, "test:bounded-root-param-cache");
-    const invoke = () => runWithRootParamsScope({ lang: "en" }, () => cached());
+      let calls = 0;
+      const cached = registerCachedFunction(async () => {
+        calls++;
+        return getRootParam("lang");
+      }, "test:bounded-root-param-cache");
+      const invoke = () => runWithRootParamsScope({ lang: "en" }, () => cached());
 
-    await expect(invoke()).resolves.toBe("en");
-    await expect(invoke()).resolves.toBe("en");
-    expect(calls).toBe(1);
+      await expect(invoke()).resolves.toBe("en");
+      await expect(invoke()).resolves.toBe("en");
+      expect(calls).toBe(1);
+      // Both entries went to the bounded store.
+      expect(set).toHaveBeenCalledTimes(2);
+    } finally {
+      configureUseCacheMemorySize();
+    }
   });
 
   it("reads root params a generateStaticParams scope lacks inside a nested cache", async () => {

@@ -675,7 +675,10 @@ export function configureUseCacheMemorySize(options?: MemoryCacheHandlerOptions)
 export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions): void {
   configureUseCacheMemorySize(options);
   const current = globalHandlers[HANDLER_KEY];
-  if (current && !(current instanceof MemoryCacheHandler)) return;
+  // Only vinext's own memory handler is replaced. A handler an app registered or
+  // set, a memory one included, is its data cache adapter: instrumentation and
+  // page modules evaluate before the entry's body calls this.
+  if (current && !isFrameworkMemoryHandler(current)) return;
   // A fallback still active here was made at this size (another size was just
   // dropped): a user module ran "use cache" at top level after the entry's
   // prelude sized it. Keep it, with its entries and tag markers.

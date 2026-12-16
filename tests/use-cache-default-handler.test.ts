@@ -44,7 +44,9 @@ class RemoteAdapter implements CacheHandler {
 // data handler installed: its default kind has no memory store, so it takes
 // that handler.
 const installVinextMemoryHandler = (): CacheHandler => {
-  setDataCacheHandler(new MemoryCacheHandler());
+  for (const name of ["vinext.cacheHandler", "vinext.explicitCacheHandler"]) {
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for(name)];
+  }
   configureMemoryCacheHandler({ cacheMaxMemorySize: 50 * 1024 * 1024 });
   delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
   return getDataCacheHandler();
@@ -290,6 +292,17 @@ describe('"use cache" handler routing without an adapter', () => {
     expect(getUseCacheHandler("remote")).toBe(appHandler);
     expect(getUseCacheHandler("")).not.toBe(appHandler);
     expect(getUseCacheHandlers()).toContain(getUseCacheHandler(""));
+  });
+
+  // Instrumentation and page modules evaluate before the response entry's body
+  // configures the memory handler: a memory handler they set stays the adapter.
+  it("keeps a memory handler an app sets when the entry configures the memory handler", () => {
+    const appHandler = new MemoryCacheHandler({ cacheMaxMemorySize: 1024 });
+    setDataCacheHandler(appHandler);
+    configureMemoryCacheHandler({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+    expect(getDataCacheHandler()).toBe(appHandler);
+    expect(getUseCacheHandler("remote")).toBe(appHandler);
+    expect(getUseCacheHandler("")).not.toBe(appHandler);
   });
 
   it("disables every kind while the no-op handler is installed (prerendering)", async () => {
