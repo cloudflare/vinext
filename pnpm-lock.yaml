@@ -1546,6 +1546,8 @@ importers:
 
   tests/fixtures/app-dynamic-root-404-path: {}
 
+  tests/fixtures/app-explicit-parallel-children: {}
+
   tests/fixtures/app-layout-error: {}
 
   tests/fixtures/app-multiple-root-layouts:

@@ -202,6 +202,14 @@ export type AppRoute = {
      * its route segments don't describe them.
      */
     synthetic?: true;
+    /**
+     * Set on an unmatched synthetic children slot whose owner directory still
+     * declares ordinary route content (a page or default somewhere below a
+     * non-slot folder). Next.js keeps `children` in that layout's loader tree
+     * even with `experimental.explicitParallelRouteChildren`, and renders its
+     * built-in default, which calls notFound().
+     */
+    declared?: true;
   };
   /**
    * Interception markers not wrapped in an `@slot` directory.
@@ -1327,7 +1335,16 @@ function discoverSlotSubRoutes(
       }
     }
 
-    if (subPathMap.size === 0) continue;
+    // A layout-only route whose own slot page matches its URL is a slot route
+    // of the family too: its `children` is unmatched there, as on a slot
+    // sub-route, while its ordinary pages hold the same children slot.
+    const ownsSlotRootPage =
+      !parentRoute.pagePath &&
+      !ghostParents.includes(parentRoute) &&
+      parentRoute.parallelSlots.some(
+        (slot) => path.dirname(slot.ownerDir) === parentPageDir && slot.pagePath,
+      );
+    if (subPathMap.size === 0 && !ownsSlotRootPage) continue;
 
     const childrenOwnerTreePath = parentRoute.parallelSlots.find(
       (slot) => path.dirname(slot.ownerDir) === parentPageDir,
@@ -1397,6 +1414,17 @@ function discoverSlotSubRoutes(
     // matching threaded to the children prop; tracked as a follow-up.
     const childrenCatchAll = childrenDefault ? null : findCatchAllPage(parentPageDir, matcher);
     const childrenFallback = childrenDefault ?? childrenCatchAll;
+    const childrenDeclared =
+      childrenFallback === null && hasDeclaredChildrenSlot(parentPageDir, matcher);
+    if (ownsSlotRootPage) {
+      parentRoute.childrenSlot = {
+        id: childrenSlotId,
+        ownerTreePath: childrenOwnerTreePath,
+        state: "unmatched",
+        synthetic: true,
+        ...(hasDeclaredChildrenSlot(parentPageDir, matcher) ? { declared: true as const } : {}),
+      };
+    }
 
     for (const { rawSegments, converted: convertedSubRoute, slotPages } of subPathMap.values()) {
       const {
@@ -1495,6 +1523,7 @@ function discoverSlotSubRoutes(
           ownerTreePath: childrenOwnerTreePath,
           state: childrenDefault ? "default" : childrenCatchAll ? "active" : "unmatched",
           synthetic: true,
+          ...(childrenDeclared ? { declared: true as const } : {}),
         },
         // The parent loading convention becomes an ancestor boundary for the
         // synthetic sub-route; it is no longer the synthetic route's leaf.
@@ -1822,6 +1851,42 @@ function findCatchAllPage(dir: string, matcher: ValidFileMatcher): string | null
     if (page) return page;
   }
   return null;
+}
+
+function isPageOrDefaultFileName(name: string, matcher: ValidFileMatcher): boolean {
+  return matcher.extensions.some((ext) => name === `page.${ext}` || name === `default.${ext}`);
+}
+
+/** Whether `dir` or any folder below it, named slots included, holds a page or default. */
+function containsPageOrDefault(dir: string, matcher: ValidFileMatcher): boolean {
+  for (const entry of readDirEntriesCached(dir, matcher)) {
+    if (entry.isFile() && isPageOrDefaultFileName(entry.name, matcher)) return true;
+    if (
+      entry.isDirectory() &&
+      !entry.name.startsWith("_") &&
+      containsPageOrDefault(path.join(dir, entry.name), matcher)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a layout directory declares its `children` slot: it has a page or
+ * default, or an ordinary (non-slot, non-private) folder below it reaches one,
+ * through deeper named slots too. A layout alone is only structure. Ported
+ * from Next.js's `hasDeclaredChildrenSlot` (webpack next-app-loader) and
+ * `has_declared_children_slot` (Turbopack app_structure.rs).
+ * https://github.com/vercel/next.js/pull/97184
+ */
+function hasDeclaredChildrenSlot(dir: string, matcher: ValidFileMatcher): boolean {
+  for (const entry of readDirEntriesCached(dir, matcher)) {
+    if (entry.isFile() && isPageOrDefaultFileName(entry.name, matcher)) return true;
+    if (!entry.isDirectory() || entry.name.startsWith("_") || entry.name.startsWith("@")) continue;
+    if (containsPageOrDefault(path.join(dir, entry.name), matcher)) return true;
+  }
+  return false;
 }
 
 /**

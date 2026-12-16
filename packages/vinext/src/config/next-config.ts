@@ -629,6 +629,13 @@ export type ResolvedNextConfig = {
   nextScriptWorkers: boolean;
   /** Enable standalone route-miss 404 handling (from experimental.globalNotFound). */
   globalNotFound: boolean;
+  /**
+   * Only give a parallel route layout a `children` slot when ordinary route
+   * content declares it (from experimental.explicitParallelRouteChildren).
+   * On by default, as in Next.js 16.4; `false` restores the implicit
+   * `children` fallback that renders notFound().
+   */
+  explicitParallelRouteChildren: boolean;
   /** Parsed body size limit for server actions in bytes (from experimental.serverActions.bodySizeLimit). Defaults to 1MB. */
   serverActionsBodySizeLimit: number;
   /** Verbatim body size limit config value (e.g. "2mb") for the "Body exceeded {limit} limit" error. Defaults to "1 MB". */
@@ -2046,6 +2053,7 @@ export async function resolveNextConfig(
       inlineCss: false,
       nextScriptWorkers: false,
       globalNotFound: false,
+      explicitParallelRouteChildren: true,
       serverActionsBodySizeLimit: 1 * 1024 * 1024,
       serverActionsBodySizeLimitLabel: "1 MB",
       expireTime: DEFAULT_EXPIRE_TIME,
@@ -2264,6 +2272,9 @@ export async function resolveNextConfig(
   const inlineCss = experimental?.inlineCss === true;
   const nextScriptWorkers = Boolean(experimental?.nextScriptWorkers);
   const globalNotFound = experimental?.globalNotFound === true;
+  // Next.js 16.4 enables this by default (config-shared.ts); only an explicit
+  // `false` restores the legacy implicit children slot.
+  const explicitParallelRouteChildren = experimental?.explicitParallelRouteChildren !== false;
   const prefetchInlining = normalizePrefetchInliningConfig(experimental?.prefetchInlining);
 
   // Validate experimental.appShells co-flags. Next.js requires all of the
@@ -2498,6 +2509,7 @@ export async function resolveNextConfig(
     inlineCss,
     nextScriptWorkers,
     globalNotFound,
+    explicitParallelRouteChildren,
     serverActionsBodySizeLimit,
     serverActionsBodySizeLimitLabel,
     expireTime,

@@ -2220,6 +2220,29 @@ describe("matchAppRoute - URL matching", () => {
     });
   });
 
+  // A layout-only route whose own slot page matches its URL leaves the
+  // children slot its ordinary pages fill unmatched, as a slot sub-route does.
+  it("binds a layout-only slot route's ordinary pages to the children slot it leaves unmatched", async () => {
+    invalidateAppRouteCache();
+    const routes = await appRouter(APP_FIXTURE_DIR);
+    const layoutRoute = routes.find((r) => r.pattern === "/layout-declared-children");
+    const otherRoute = routes.find((r) => r.pattern === "/layout-declared-children/other");
+
+    expect(layoutRoute?.pagePath).toBeNull();
+    expect(layoutRoute?.childrenSlot).toEqual({
+      id: "slot:children:/layout-declared-children",
+      ownerTreePath: "/layout-declared-children",
+      state: "unmatched",
+      synthetic: true,
+      declared: true,
+    });
+    expect(otherRoute?.childrenSlot).toEqual({
+      id: "slot:children:/layout-declared-children",
+      ownerTreePath: "/layout-declared-children",
+      state: "active",
+    });
+  });
+
   it("discovers layout routes whose own content is parallel slot pages", async () => {
     await withTempDir("vinext-app-layout-parallel-slot-route-", async (tmpDir) => {
       const appDir = path.join(tmpDir, "app");
