@@ -659,47 +659,58 @@ describe("rebuild import scope", () => {
     30_000,
   );
 
-  it("keeps a failed rebuilt import instead of evicting again on a retry in Node", async () => {
-    const dir = path.join(root, "failed-retry-node");
-    fs.mkdirSync(dir);
-    const sharedPath = path.join(dir, "shared.cjs");
-    const entryPath = path.join(dir, "index.mjs");
-    fs.writeFileSync(sharedPath, "module.exports = {};\n");
-    fs.writeFileSync(
-      entryPath,
-      [
-        'import { createRequire } from "node:module";',
-        'globalThis.held = createRequire(import.meta.url)("./shared.cjs");',
-        'throw new Error("broken build");',
-        "",
-      ].join("\n"),
-    );
-    const entryUrl = `${pathToFileURL(entryPath).href}?vinext-rebuild=2`;
-    const script = `
-      import fs from "node:fs";
-      import { createRequire } from "node:module";
-      const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
-      const req = createRequire(${JSON.stringify(sharedPath)});
-      const entryUrl = ${JSON.stringify(entryUrl)};
-      const importEntry = () =>
-        scope.importRebuiltServerEntry(entryUrl, [${JSON.stringify(dir)}], req.cache, () => import(entryUrl));
-      const first = await importEntry().catch((error) => error);
-      // Node keeps the rejection by URL, whatever the file holds now.
-      fs.writeFileSync(${JSON.stringify(entryPath)}, "export const ok = true;\\n");
-      const retry = await importEntry().catch((error) => error);
-      console.log(JSON.stringify({
-        message: first.message,
-        sameError: retry === first,
-        keptCommonJs: req(${JSON.stringify(sharedPath)}) === globalThis.held,
-      }));
-    `;
-    const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script]);
-    expect(JSON.parse(stdout)).toEqual({
-      message: "broken build",
-      sameError: true,
-      keptCommonJs: true,
-    });
-  }, 30_000);
+  it.each([
+    {
+      name: "a missing module written since",
+      entry: 'export { value } from "./chunk.mjs";\n',
+      chunk: "export const value = 42;\n",
+      expected: { error: "ERR_MODULE_NOT_FOUND", retry: 42, sameError: false },
+    },
+    {
+      name: "a thrown evaluation",
+      entry: 'throw Object.assign(new Error("broken build"), { code: "BROKEN" });\n',
+      chunk: undefined,
+      expected: { error: "BROKEN", retry: "BROKEN", sameError: true },
+    },
+  ])(
+    "lets Node decide a failed rebuilt import's retry, without evicting again ($name)",
+    async ({ name, entry, chunk, expected }) => {
+      const dir = path.join(root, `failed-retry-${name.replaceAll(" ", "-")}`);
+      fs.mkdirSync(dir);
+      const sharedPath = path.join(dir, "shared.cjs");
+      fs.writeFileSync(sharedPath, "module.exports = {};\n");
+      fs.writeFileSync(path.join(dir, "index.mjs"), entry);
+      const entryUrl = `${pathToFileURL(path.join(dir, "index.mjs")).href}?vinext-rebuild=2`;
+      const script = `
+        import fs from "node:fs";
+        import { createRequire } from "node:module";
+        const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+        const req = createRequire(${JSON.stringify(sharedPath)});
+        const entryUrl = ${JSON.stringify(entryUrl)};
+        const importEntry = () =>
+          scope.importRebuiltServerEntry(entryUrl, [${JSON.stringify(dir)}], req.cache, () => import(entryUrl));
+        const first = await importEntry().catch((error) => error);
+        // Loaded after the failed import dropped the output's CommonJS.
+        const held = req(${JSON.stringify(sharedPath)});
+        const chunk = ${JSON.stringify(chunk ?? null)};
+        if (chunk !== null) fs.writeFileSync(${JSON.stringify(path.join(dir, "chunk.mjs"))}, chunk);
+        const retry = await importEntry().then((mod) => mod.value, (error) => error);
+        console.log(JSON.stringify({
+          error: first.code,
+          retry: retry instanceof Error ? retry.code : retry,
+          sameError: retry === first,
+          keptCommonJs: req(${JSON.stringify(sharedPath)}) === held,
+        }));
+      `;
+      const { stdout } = await execFileAsync(process.execPath, [
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      expect(JSON.parse(stdout)).toEqual({ ...expected, keptCommonJs: true });
+    },
+    30_000,
+  );
 
   it.each([
     ["in-thread", []],

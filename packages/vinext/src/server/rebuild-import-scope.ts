@@ -304,6 +304,8 @@ function evictRebuiltCommonJs(cache: NodeJS.Require["cache"], group: readonly st
 
 /** The import of each rebuilt entry URL, so it is prepared and loaded once. */
 const rebuiltEntryImports = new Map<string, Promise<unknown>>();
+/** The rebuilt entry URLs whose last import failed, after dropping CommonJS. */
+const failedEntryImports = new Set<string>();
 /** An entry import, first or rebuilt, that has not settled yet. */
 type PendingImport = {
   /**
@@ -413,10 +415,13 @@ export function importFirstServerEntry<T>(
  * `entryUrl`: enable the rebuild import scope of its output roots, drop their
  * CommonJS modules from `cache`, and `load` it.
  *
- * Done once per rebuilt entry URL: a later import of the same URL gets the
- * module already loaded, or the error it failed with, and leaves the CommonJS
- * modules its graph loaded in the cache, so the entry and a later `require()`
- * share them. It waits for
+ * Prepared once per rebuilt entry URL: a later import of the same URL gets
+ * the module already loaded, and leaves the CommonJS modules its graph loaded
+ * in the cache, so the entry and a later `require()` share them. A failed
+ * import is loaded again when it is retried, without dropping CommonJS
+ * modules again: Node itself decides whether the same URL can load now (a
+ * module that was missing has been written since) or fails again (an entry
+ * whose evaluation threw keeps its error). It waits for
  * every pending entry import, first or rebuilt, whose output roots overlap
  * its own (the same root, or one nested in the other), and every import of
  * an overlapping root queued after it waits for it, so an eviction never
@@ -435,16 +440,22 @@ export function importRebuiltServerEntry<T>(
 ): Promise<T> {
   const existing = rebuiltEntryImports.get(entryUrl);
   if (existing) return existing as Promise<T>;
-  const imported = trackImport(outputRoots, true, (roots) =>
+  const evicts = !failedEntryImports.has(entryUrl);
+  const imported = trackImport(outputRoots, evicts, (roots) =>
     loadUnderScopes(roots, (group) => {
       registerRebuildHook();
-      evictRebuiltCommonJs(cache, group);
+      if (evicts) evictRebuiltCommonJs(cache, group);
       return load();
     }),
   );
-  // Kept when it fails too: Node keeps a failed module's rejection by its URL,
-  // so importing the same URL again would only evict CommonJS modules for
-  // nothing. Another rebuild is imported under a URL of its own.
   rebuiltEntryImports.set(entryUrl, imported);
+  imported.then(
+    () => failedEntryImports.delete(entryUrl),
+    () => {
+      if (rebuiltEntryImports.get(entryUrl) !== imported) return;
+      rebuiltEntryImports.delete(entryUrl);
+      failedEntryImports.add(entryUrl);
+    },
+  );
   return imported;
 }
