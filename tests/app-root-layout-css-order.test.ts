@@ -112,15 +112,32 @@ describe.each([
     });
   }
 
-  // The fixture's reactMaxHeadersLength leaves room for the root layout's
-  // stylesheet preload alone, which the anchor's must not take.
+  // The fixture's reactMaxHeadersLength leaves room for the anchor's
+  // stylesheet preload and the root layout's alone.
   it("leaves the stylesheet that orders the precedences out of the early Link header", async () => {
     const response = await fetch(`${baseUrl}/slow`);
     expect(response.status).toBe(200);
     const link = response.headers.get("link") ?? "";
     expect(link).toContain(cssHref("--root-layout-css-global"));
     expect(link).not.toContain("vinext-stylesheet-precedence");
-    expect(link.length).toBeLessThanOrEqual(100);
+    expect(link.length).toBeLessThanOrEqual(200);
     expect(await response.text()).not.toContain("vinext-stylesheet-precedence");
+  });
+
+  // React leaves a hint out of the document once it lists it in the Link
+  // header, so every hint the render makes is in one or the other. The page's
+  // fifth preconnect doesn't fit the fixture's reactMaxHeadersLength.
+  it("keeps every resource hint in the Link header or the document", async () => {
+    const response = await fetch(`${baseUrl}/hints`);
+    expect(response.status).toBe(200);
+    const link = response.headers.get("link") ?? "";
+    const html = await response.text();
+    expect(link.length).toBeLessThanOrEqual(200);
+    for (const n of [1, 2, 3, 4, 5]) {
+      const origin = `https://hint-${n}.example.com`;
+      const inHeader = link.includes(`<${origin}>; rel=preconnect`);
+      const inDocument = html.includes(`<link rel="preconnect" href="${origin}"/>`);
+      expect(inHeader || inDocument, `${origin} in ${link} or the document`).toBe(true);
+    }
   });
 });

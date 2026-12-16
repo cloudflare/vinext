@@ -67,7 +67,6 @@ import {
   removeStylesheetPrecedenceAnchorLink,
   rewriteInlineCssStylesheetLinks,
   STYLESHEET_PRECEDENCE_ANCHOR,
-  STYLESHEET_PRECEDENCE_ANCHOR_LINK_LENGTH,
   waitAtLeastOneReactRenderTask,
   type InitialNavigationCacheMetadata,
 } from "./app-ssr-stream.js";
@@ -801,18 +800,13 @@ export async function handleSsr(
           nonce: options?.scriptNonce,
           onHeaders: captureHeaders
             ? (headers: Headers) => {
-                const link = removeStylesheetPrecedenceAnchorLink(
-                  headers.get("Link") ?? "",
-                  maxHeadersLength,
-                );
+                const link = removeStylesheetPrecedenceAnchorLink(headers.get("Link") ?? "");
                 if (link) {
                   reactLinkHeader = link;
                 }
               }
             : undefined,
-          maxHeadersLength: captureHeaders
-            ? maxHeadersLength + STYLESHEET_PRECEDENCE_ANCHOR_LINK_LENGTH
-            : undefined,
+          maxHeadersLength: captureHeaders ? maxHeadersLength : undefined,
           signal: options?.signal,
           onError(error: unknown) {
             if (pprFallbackShellSignal && isPprFallbackShellAbortError(error)) {
