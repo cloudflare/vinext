@@ -35,6 +35,10 @@ import {
   type CdnCacheAdapter,
 } from "../packages/vinext/src/shims/cdn-cache.js";
 import {
+  createPagesPageHandler,
+  type CreatePagesPageHandlerOptions,
+} from "../packages/vinext/src/server/pages-page-handler.js";
+import {
   getDataCacheHandler,
   registerDataCacheHandler,
   type CacheHandler,
@@ -56,6 +60,7 @@ const mocks = vi.hoisted(() => ({
     locales: string[];
   },
   ensureResponseInstrumentation: vi.fn(),
+  getRuntimePageDataKind: vi.fn((): string => "none"),
   matchApiRoute: vi.fn((url: string) =>
     url === "/api/hello"
       ? { route: { dataKind: "dynamic", isDynamic: false, pattern: "/api/hello" } }
@@ -80,6 +85,7 @@ const mocks = vi.hoisted(() => ({
   registerAllCacheAdapters: vi.fn(),
   registerImageOptimizer: vi.fn(),
   renderResponse: vi.fn(),
+  responseRenderPage: vi.fn(),
   normalizeDataRequest: vi.fn((request: Request) => ({
     isDataReq: false,
     normalizedPathname: null as string | null,
@@ -88,6 +94,66 @@ const mocks = vi.hoisted(() => ({
   })),
   runMiddleware: vi.fn<() => Promise<MiddlewareResult>>(async () => ({ continue: true })),
 }));
+
+/** The Pages page handler of an app whose only page is an optional custom 404. */
+function createRouteMissPageHandler(hasCustom404: boolean) {
+  type PageRoute = CreatePagesPageHandlerOptions["pageRoutes"][number];
+  const pageRoutes: PageRoute[] = hasCustom404
+    ? [
+        {
+          pattern: "/404",
+          patternParts: ["404"],
+          isDynamic: false,
+          params: [],
+          module: { default: () => null },
+          filePath: "/project/pages/404.tsx",
+        },
+      ]
+    : [];
+  return createPagesPageHandler({
+    pageRoutes,
+    errorPageRoute: null,
+    matchRoute: (url, routes) => {
+      const route = routes.find((candidate) => candidate.pattern === url.split("?")[0]);
+      return route ? { route, params: {} } : null;
+    },
+    i18nConfig: null,
+    vinextConfig: {
+      basePath: "",
+      assetPrefix: "",
+      trailingSlash: false,
+      disableOptimizedLoading: true,
+    },
+    buildId: "request-build",
+    hasMiddleware: false,
+    appAssetPath: null,
+    hasRewrites: false,
+    setSSRContext: null,
+    getPagesNavigationIsReadyFromSerializedState: null,
+    setI18nContext: null,
+    wrapWithRouterContext: null,
+    resetSSRHead: undefined,
+    getSSRHeadHTML: undefined,
+    setDocumentInitialHead: undefined,
+    flushPreloads: undefined,
+    getFontLinks: () => [],
+    getFontStyles: () => [],
+    getFontPreloads: () => [],
+    renderToReadableStream: async () =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("<html><body>custom 404</body></html>"));
+          controller.close();
+        },
+      }),
+    safeJsonStringify: (value) => JSON.stringify(value),
+    sanitizeDestination: (destination) => destination,
+    createPageElement: () => null,
+    enhancePageElement: () => null,
+    AppComponent: null,
+    DocumentComponent: null,
+  });
+}
 
 function cacheabilityContext(state: RouteCacheabilityState): ExecutionContextLike {
   const context: ExecutionContextLike = { waitUntil() {} };
@@ -138,6 +204,9 @@ vi.mock("virtual:vinext-pages-request-entry", () => ({
 
 vi.mock("virtual:vinext-pages-response-entry", () => ({
   __ensureInstrumentation: mocks.ensureResponseInstrumentation,
+  buildId: "request-build",
+  getRuntimePageDataKind: mocks.getRuntimePageDataKind,
+  renderPage: mocks.responseRenderPage,
 }));
 
 vi.mock("../packages/vinext/src/server/pages-response-stage-entry.js", () => ({
@@ -160,6 +229,9 @@ describe("Pages Worker request stage", () => {
     mocks.authorizeOnDemandRevalidate.mockReturnValue(false);
     mocks.ensureInstrumentation.mockReset();
     mocks.ensureResponseInstrumentation.mockReset();
+    mocks.getRuntimePageDataKind.mockReset();
+    mocks.getRuntimePageDataKind.mockReturnValue("none");
+    mocks.responseRenderPage.mockReset();
     mocks.matchApiRoute.mockReset();
     mocks.matchPageRoute.mockReset();
     mocks.matchPageRoute.mockImplementation((url: string) => ({
@@ -511,8 +583,8 @@ describe("Pages Worker request stage", () => {
   it.each(["/does-not-exist", "/.env", "/.git/config", "/wp-admin/setup.php"])(
     "renders a route miss at %s without a shared lookup",
     async (pathname) => {
-      // A route miss has no route for admission to admit, so its 404 is sent
-      // out with no-store even under a matching next.config policy.
+      // A route miss has no route for admission to admit, so a shared lookup
+      // could only miss, even under a matching next.config policy.
       mocks.matchPageRoute.mockImplementation(() => null);
       mocks.configHeaders.push({
         source: "/:path*",
@@ -542,6 +614,97 @@ describe("Pages Worker request stage", () => {
         { cache: "bypass" },
         { cache: "bypass" },
       ]);
+    },
+  );
+
+  // Ported from Next.js: router-server.ts sets this on every route miss's 404,
+  // over next.config headers(), and test/e2e/404-page/404-page.test.ts expects it.
+  it.each([
+    ["a custom 404 page", "custom-404", false],
+    ["a custom 404 page", "custom-404", true],
+    ["the default 404", "default-404", false],
+    ["the default 404", "default-404", true],
+    ["a data request", "data", false],
+    ["a data request", "data", true],
+  ] as const)(
+    "sends a route miss's 404 for %s (%s) out uncached past a shared stage, config policy: %s",
+    async (_label, scenario, withPolicy) => {
+      const { handleResponseStage } = await vi.importActual<
+        typeof import("../packages/vinext/src/server/pages-response-stage-entry.js")
+      >("../packages/vinext/src/server/pages-response-stage-entry.js");
+      setCdnCacheAdapter({
+        buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
+        ownsBackgroundRevalidation: false,
+        requiresCompletedResponseAdmission: true,
+        async get() {
+          return null;
+        },
+        async revalidateTag() {},
+        async set() {},
+      });
+      const handler = createRouteMissPageHandler(scenario === "custom-404");
+      mocks.responseRenderPage.mockImplementation(
+        (
+          request: Request,
+          url: string,
+          manifest: null,
+          ctx: ExecutionContextLike,
+          headers: Headers,
+          options: Parameters<typeof handler>[4],
+          initialResponseHeaders: Headers,
+        ) =>
+          runWithExecutionContext(ctx, () =>
+            handler(request, url, manifest, headers, options, initialResponseHeaders),
+          ),
+      );
+      mocks.matchPageRoute.mockImplementation(() => null);
+      if (scenario === "data") {
+        mocks.normalizeDataRequest.mockImplementation((request: Request) => {
+          const url = new URL(request.url);
+          url.pathname = "/.env";
+          return {
+            isDataReq: true,
+            normalizedPathname: "/.env",
+            notFoundResponse: null,
+            request: new Request(url, request),
+          };
+        });
+      }
+      if (withPolicy) {
+        mocks.configHeaders.push({
+          source: "/:path*",
+          headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+        });
+      }
+      const dispatch = vi.fn<DispatchWorkerResponseStage>((request, props, options) =>
+        handleResponseStage(
+          request,
+          undefined,
+          undefined,
+          props,
+          async () => new Response(null),
+          options,
+        ),
+      );
+
+      const response = await handleRequestStage(
+        new Request(
+          scenario === "data"
+            ? "https://example.com/_next/data/request-build/.env.json"
+            : "https://example.com/.env",
+        ),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(dispatch).toHaveBeenCalled();
+      for (const call of dispatch.mock.calls) expect(call[2]).toEqual({ cache: "bypass" });
+      await response.body?.cancel();
     },
   );
 
