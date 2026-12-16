@@ -1351,10 +1351,14 @@ export async function runPagesRequest(
 
     // The page handler answers a subresource that reaches Next.js's 404 case
     // with the plain-text 404. That case sets the status and content type
-    // after middleware's, so keep middleware's other headers only.
+    // after middleware's, so keep middleware's other headers only. Next.js's
+    // base-server.ts answers a /404 page render outside a data request the
+    // same way.
     if (
       response.status === 404 &&
-      (!renderPageMatch || rejectedWithoutResume) &&
+      (!renderPageMatch ||
+        rejectedWithoutResume ||
+        (renderPageMatch.route.pattern === "/404" && !isDataReq)) &&
       isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
     ) {
       const merged = mergeHeaders(response, middlewareHeaders);

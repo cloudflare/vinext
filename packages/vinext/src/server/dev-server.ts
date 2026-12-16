@@ -892,6 +892,17 @@ export function createSSRHandler(
     }
 
     const { route, params } = match;
+    // As in the prod handler and Next.js base-server.ts, a direct /404 request
+    // from a subresource (an image, a font...) gets the plain-text 404 without
+    // rendering the page.
+    if (
+      route.pattern === "/404" &&
+      !isDataReq &&
+      isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])
+    ) {
+      sendSubresourceNotFound(res);
+      return;
+    }
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
     // with that status. Next exempts only /404 data requests. As in the prod
     // handler, a middleware rewrite status wins.

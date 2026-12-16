@@ -420,6 +420,13 @@ export function middleware(request: NextRequest) {
       headers: { "content-type": "image/png", "x-subresource-mw": "1" },
     });
   }
+  // A rewrite to /404 renders the 404 page, as a direct /404 request does.
+  if (url.pathname === "/subresource-404/mw-rewrite-404.png") {
+    return NextResponse.rewrite(new URL("/404", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
 
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);

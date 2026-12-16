@@ -1608,6 +1608,50 @@ describe("Pages Router integration", () => {
     expect(await res.text()).toContain("404 - Page Not Found");
   });
 
+  // Next.js base-server.ts: a direct /404 render outside a data request
+  // answers a non-HTML `Sec-Fetch-Dest` GET/HEAD with the plain-text 404
+  // (`isNonHtmlSecFetchDest()`), without rendering pages/404.
+  it("returns a plain-text 404 for subresource requests to /404 in dev", async () => {
+    for (const dest of ["image", "font", "manifest"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}/404`, { method, headers: { "sec-fetch-dest": dest } });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type"), `${method} ${dest}`).toBe(
+          "text/plain; charset=utf-8",
+        );
+        expect(res.headers.get("cache-control"), `${method} ${dest}`).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/404`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // A data request for /404 is exempt, as in Next.js.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const data = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(data.headers.get("content-type")).toContain("application/json");
+
+    // A middleware rewrite to /404 gets it too, and its status and content
+    // type yield to the 404's, as in Next.js; its other headers stay.
+    const rewritten = await fetch(`${baseUrl}/subresource-404/mw-rewrite-404.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rewritten.status).toBe(404);
+    expect(rewritten.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(rewritten.headers.get("x-subresource-mw")).toBe("1");
+    expect(await rewritten.text()).toBe("Not Found");
+  });
+
   // Ported from Next.js: test/integration/500-page/test/index.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/integration/500-page/test/index.test.ts
   it("answers a direct /500 request with 500 in dev", async () => {
@@ -9472,6 +9516,50 @@ describe("Production server middleware (Pages Router)", () => {
     const matched = await fetch(`${prodUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
     expect(matched.status).toBe(200);
     expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
+  // Next.js base-server.ts: a direct /404 render outside a data request
+  // answers a non-HTML `Sec-Fetch-Dest` GET/HEAD with the plain-text 404
+  // (`isNonHtmlSecFetchDest()`), without rendering pages/404.
+  it("returns a plain-text 404 for subresource requests to /404 in production", async () => {
+    for (const dest of ["image", "font", "manifest"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${prodUrl}/404`, { method, headers: { "sec-fetch-dest": dest } });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type"), `${method} ${dest}`).toBe(
+          "text/plain; charset=utf-8",
+        );
+        expect(res.headers.get("cache-control"), `${method} ${dest}`).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the 404 page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${prodUrl}/404`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // A data request for /404 is exempt, as in Next.js.
+    const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
+    expect(buildId).toBeTruthy();
+    const data = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(data.headers.get("content-type")).toContain("application/json");
+
+    // A middleware rewrite to /404 gets it too, and its status and content
+    // type yield to the 404's, as in Next.js; its other headers stay.
+    const rewritten = await fetch(`${prodUrl}/subresource-404/mw-rewrite-404.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rewritten.status).toBe(404);
+    expect(rewritten.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(rewritten.headers.get("x-subresource-mw")).toBe("1");
+    expect(await rewritten.text()).toBe("Not Found");
   });
 
   // Next.js has no `.html` route aliases: `/about.html` is its own path.
