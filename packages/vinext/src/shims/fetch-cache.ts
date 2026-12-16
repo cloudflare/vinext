@@ -1430,6 +1430,10 @@ function dedupeFetch(
  * 5. Respects `next.tags` for tag-based invalidation via revalidateTag()
  */
 function createPatchedFetch(): typeof globalThis.fetch {
+  // Only cacheComponents renders read the uncached-fetch observations, so
+  // standard builds skip recording them and keep the plain fetch promise.
+  // Decided once, when the patch is installed.
+  const tracksUncachedFetches = String(process.env.__NEXT_CACHE_COMPONENTS) === "true";
   const patchedFetch = async function patchedFetch(
     input: string | URL | Request,
     init?: RequestInit,
@@ -1475,6 +1479,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // "default", and no `next.revalidate`. Tags don't count. With
     // cacheComponents, a prerender leaves such a fetch hanging.
     const hasNoExplicitCacheConfig =
+      tracksUncachedFetches &&
       fetchCacheMode === null &&
       (requestedCacheDirective === undefined || requestedCacheDirective === "default") &&
       (nextOpts?.revalidate === undefined || nextOpts.revalidate === null);
@@ -1482,7 +1487,11 @@ function createPatchedFetch(): typeof globalThis.fetch {
     // whatever the fetch's other cache settings (unless they force it to 0,
     // which makes the page dynamic anyway), so Next.js never stores its page.
     // Count it as uncached in every combination.
-    if (nextOpts?.revalidate !== undefined && !isValidRevalidateValue(nextOpts.revalidate)) {
+    if (
+      tracksUncachedFetches &&
+      nextOpts?.revalidate !== undefined &&
+      !isValidRevalidateValue(nextOpts.revalidate)
+    ) {
       markNoCacheConfigFetch(input, true);
     }
     const cacheDirective = resolveSegmentCacheDirective(
@@ -1812,9 +1821,8 @@ function createPatchedFetch(): typeof globalThis.fetch {
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
       return originalFetch(input, init);
     }
-    return recordUncachedFetchWhenConsumed(() =>
-      traceAppFetch(input, init, (span) => patchedFetch(input, init, span)),
-    );
+    const run = () => traceAppFetch(input, init, (span) => patchedFetch(input, init, span));
+    return tracksUncachedFetches ? recordUncachedFetchWhenConsumed(run) : run();
   }) as typeof globalThis.fetch;
 }
 

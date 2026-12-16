@@ -10,7 +10,7 @@
  * - Independent cache entries per URL
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vite-plus/test";
 
 // We need to mock fetch at the module level BEFORE fetch-cache.ts captures
 // `originalFetch`. Use vi.stubGlobal to intercept at import time.
@@ -56,7 +56,23 @@ const {
   consumeDynamicFetchObservations,
   peekDynamicFetchObservations,
   peekUncachedFetchObservation,
+  ensureFetchPatch,
 } = await import("../packages/vinext/src/shims/fetch-cache.js");
+// The uncached-fetch observations are only recorded in cacheComponents builds,
+// decided when the patch is installed. Install it as one, after the MSW setup
+// file's `beforeAll` wraps the global fetch, then restore the flag so nothing
+// else in this file reads it.
+// tests/fetch-cache-standard-build.test.ts covers a build without it.
+beforeAll(() => {
+  const previousCacheComponents = process.env.__NEXT_CACHE_COMPONENTS;
+  process.env.__NEXT_CACHE_COMPONENTS = "true";
+  try {
+    ensureFetchPatch();
+  } finally {
+    if (previousCacheComponents === undefined) delete process.env.__NEXT_CACHE_COMPONENTS;
+    else process.env.__NEXT_CACHE_COMPONENTS = previousCacheComponents;
+  }
+});
 const { getCacheHandler, revalidatePath, revalidateTag, MemoryCacheHandler, setCacheHandler } =
   await import("../packages/vinext/src/shims/cache.js");
 const { consumeDynamicUsage, setHeadersContext } =
