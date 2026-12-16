@@ -34,6 +34,7 @@ import {
   type FetchCacheMode,
   getCollectedFetchTags,
   peekDynamicFetchObservations,
+  discardUncachedFetchObservation,
   peekUncachedFetchObservation,
   runWithFetchDedupe,
   setCurrentFetchCacheMode,
@@ -1830,6 +1831,9 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/patch-fetch.ts
   const countsUncachedFetches =
     options.pprRuntime !== undefined && activeFallbackShellState === null;
+  // Next.js reads the page prerender's own fetches: middleware's, made earlier
+  // in this request, don't classify the page.
+  discardUncachedFetchObservation();
   const consumeRenderDynamicUsage = countsUncachedFetches
     ? () => consumeDynamicUsage() || peekUncachedFetchObservation()
     : consumeDynamicUsage;
