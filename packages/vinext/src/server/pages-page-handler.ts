@@ -207,9 +207,10 @@ function stripPagesNotFoundFramingHeaders(response: Response): Response {
 /**
  * Next.js sets this on a route miss's 404 before rendering it, over any
  * middleware or next.config `headers()` policy (router-server.ts, "404 case").
+ * The request stage reasserts it after merging those headers.
  */
 function withRouteMissCacheControl(response: Response): Response {
-  response.headers.set("Cache-Control", NEVER_CACHE_CONTROL);
+  applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
   return response;
 }
 

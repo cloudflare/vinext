@@ -36,6 +36,7 @@ import {
   normalizeTrailingSlash,
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
+import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -85,7 +86,27 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
+import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
+
+/** Apply a route miss's never-cache policy, rebuilding immutable headers. */
+function withRouteMissCacheControl(response: Response): Response {
+  try {
+    applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
+    return response;
+  } catch {
+    const headers = new Headers(response.headers);
+    applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
+    return preserveFullyBufferedBodyMetadata(
+      response,
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+    );
+  }
+}
 
 function ruleUsesUnkeyedRequestCondition(rule: NextRedirect | NextRewrite): boolean {
   return [...(rule.has ?? []), ...(rule.missing ?? [])].some(
@@ -1353,7 +1374,13 @@ export async function runPagesRequest(
       matchedPathHeaders[VINEXT_PRERENDER_REWRITTEN_HEADER] =
         resolvedUrl === originalResolvedUrl && !resumedResultForRuntime ? "0" : "1";
     }
-    const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus);
+    let merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus);
+    // Next.js sets this on a route miss's 404 after middleware and next.config
+    // headers (router-server.ts, "404 case"). Through the adapter, so it also
+    // clears a provider-owned policy those headers staged.
+    if (deps.matchPageRoute && !renderPageMatch && response.status === 404) {
+      merged = withRouteMissCacheControl(merged);
+    }
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.
     // mergeHeaders may create a new Response object (losing non-standard properties),
     // so we copy the marker from the original render response to the merged one.

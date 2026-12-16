@@ -31,6 +31,7 @@ import {
 } from "../packages/vinext/src/shims/cacheability-classification.js";
 import {
   DefaultCdnCacheAdapter,
+  isNonCacheableCacheControl,
   setCdnCacheAdapter,
   type CdnCacheAdapter,
 } from "../packages/vinext/src/shims/cdn-cache.js";
@@ -620,22 +621,39 @@ describe("Pages Worker request stage", () => {
   // Ported from Next.js: router-server.ts sets this on every route miss's 404,
   // over next.config headers(), and test/e2e/404-page/404-page.test.ts expects it.
   it.each([
-    ["a custom 404 page", "custom-404", false],
-    ["a custom 404 page", "custom-404", true],
-    ["the default 404", "default-404", false],
-    ["the default 404", "default-404", true],
-    ["a data request", "data", false],
-    ["a data request", "data", true],
+    ["a custom 404 page", "custom-404", "none"],
+    ["a custom 404 page", "custom-404", "cache-control"],
+    ["a custom 404 page", "custom-404", "provider"],
+    ["the default 404", "default-404", "none"],
+    ["the default 404", "default-404", "cache-control"],
+    ["the default 404", "default-404", "provider"],
+    ["a data request", "data", "none"],
+    ["a data request", "data", "cache-control"],
+    ["a data request", "data", "provider"],
   ] as const)(
     "sends a route miss's 404 for %s (%s) out uncached past a shared stage, config policy: %s",
-    async (_label, scenario, withPolicy) => {
+    async (_label, scenario, policy) => {
       const { handleResponseStage } = await vi.importActual<
         typeof import("../packages/vinext/src/server/pages-response-stage-entry.js")
       >("../packages/vinext/src/server/pages-response-stage-entry.js");
+      // Like the Cloudflare adapter: an edge-only policy header that wins over
+      // Cache-Control, which a never-cache policy clears.
+      const edgeHeader = "Edge-Cache-Control";
       setCdnCacheAdapter({
-        buildResponseHeaders: ({ cacheControl }) => ({ "Cache-Control": cacheControl }),
+        buildResponseHeaders: ({ cacheControl }) =>
+          isNonCacheableCacheControl(cacheControl)
+            ? { "Cache-Control": cacheControl, [edgeHeader]: null }
+            : { "Cache-Control": "private, max-age=0", [edgeHeader]: cacheControl },
         ownsBackgroundRevalidation: false,
         requiresCompletedResponseAdmission: true,
+        responsePolicy: {
+          isHeader: (name) => name.toLowerCase() === edgeHeader.toLowerCase(),
+          readCacheControl: (headers) => headers.get(edgeHeader) ?? headers.get("Cache-Control"),
+          hasExplicitNonCacheablePolicy: (headers) => {
+            const value = headers.get(edgeHeader) ?? headers.get("Cache-Control");
+            return value !== null && isNonCacheableCacheControl(value);
+          },
+        },
         async get() {
           return null;
         },
@@ -670,10 +688,14 @@ describe("Pages Worker request stage", () => {
           };
         });
       }
-      if (withPolicy) {
+      if (policy !== "none") {
         mocks.configHeaders.push({
           source: "/:path*",
-          headers: [{ key: "Cache-Control", value: "public, s-maxage=60" }],
+          headers: [
+            policy === "provider"
+              ? { key: edgeHeader, value: "public, max-age=60" }
+              : { key: "Cache-Control", value: "public, s-maxage=60" },
+          ],
         });
       }
       const dispatch = vi.fn<DispatchWorkerResponseStage>((request, props, options) =>
@@ -702,6 +724,7 @@ describe("Pages Worker request stage", () => {
       expect(response.headers.get("Cache-Control")).toBe(
         "private, no-cache, no-store, max-age=0, must-revalidate",
       );
+      expect(response.headers.get(edgeHeader)).toBeNull();
       expect(dispatch).toHaveBeenCalled();
       for (const call of dispatch.mock.calls) expect(call[2]).toEqual({ cache: "bypass" });
       await response.body?.cancel();
