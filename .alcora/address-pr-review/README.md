@@ -305,6 +305,10 @@ Implement change skill with Vinext's fix rules built in. It has to be turned
 on in the project before this workflow installs (**Repository packages**
 finds it), since a workflow's install never fetches a skill from a
 repository by itself. **Guidance** stays empty: the skill holds the rules.
+**Main skill** is a setting for every round (Address it, Answer the rest and
+Address the merge judge's concerns): set it to another of the project's own
+skills to run each round with that in its place, or to None, as for Implement
+triaged issues.
 
 ## When the merge judge sends it back
 
@@ -357,7 +361,7 @@ continued, where the judges read it next time.
   An empty reply goes to **Changed nothing and answered nothing?** instead,
   and stalls for a person, so the judges never read the change without an
   answer. A concern sent back once and answered is never sent back again,
-  and Merge ready fix sends a change back at most twice: if the judges still
+  and Merge ready fix sends a change back at most three times: if the judges still
   hold it, the change waits for a maintainer.
 
 - **It needs a person,** or anything else: **Stalled** marks the pull

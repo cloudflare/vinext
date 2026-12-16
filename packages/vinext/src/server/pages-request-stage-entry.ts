@@ -85,6 +85,7 @@ import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
   isWorkerPrerenderDiscoveryPath,
+  workerCapabilityMatches,
 } from "./worker-prerender-discovery.js";
 import {
   consumePagesResponseStagePolicyOwner,
@@ -94,7 +95,10 @@ import {
 } from "./response-stage-policy.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
-import { CACHEABILITY_REQUEST_STATE } from "vinext/shims/cacheability-classification";
+import {
+  CACHEABILITY_REQUEST_STATE,
+  type RouteCacheabilityState,
+} from "vinext/shims/cacheability-classification";
 import { getExplicitCdnCacheAdapter } from "vinext/shims/cdn-cache-state";
 
 // @ts-expect-error -- virtual module resolved by vinext at build time
@@ -418,6 +422,28 @@ async function handleRequestImpl(
     // rules, and routing see `/%61dmin` as `/admin`.
     request = canonicalizeRequestUrl(request);
 
+    // The build's own page renders carry its prerender secret, which this
+    // Worker checks before the header is stripped below. Next.js's export
+    // worker renders those pages without running middleware. The process flag
+    // alone is not authorization: next.config `env` entries and Worker vars
+    // can set it in a deployed Worker. A cacheability probe also carries the
+    // secret, and must still see middleware: the single-entry Worker turns its
+    // probe header into context state before it gets here.
+    const prerenderSecret = request.headers.get(VINEXT_PRERENDER_SECRET_HEADER);
+    const contextProbeMode = platformCtx
+      ? (Reflect.get(platformCtx, CACHEABILITY_REQUEST_STATE) as RouteCacheabilityState | undefined)
+          ?.mode
+      : undefined;
+    const isBuildPrerender =
+      prerenderSecret !== null &&
+      probeMode === null &&
+      contextProbeMode !== "probe" &&
+      contextProbeMode !== "identity" &&
+      !!pagesEntry.prerenderSecret &&
+      typeof process !== "undefined" &&
+      process.env?.VINEXT_PRERENDER === "1" &&
+      workerCapabilityMatches(prerenderSecret, pagesEntry.prerenderSecret);
+
     // Strip internal headers from inbound requests so callers cannot forge
     // framework state. Request.headers is immutable in Workers.
     const filteredHeaders = ctx.isInternalPagesRevalidation
@@ -552,6 +578,7 @@ async function handleRequestImpl(
       isDataReq,
       isDataRequest: isDataReq,
       hasMiddleware,
+      isBuildPrerender,
       ctx,
       recordCacheability: forceCacheBypass,
       restoreLocaleRootTrailingSlash,

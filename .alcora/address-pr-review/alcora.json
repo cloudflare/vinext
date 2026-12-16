@@ -3,8 +3,8 @@
   "type": "workflow",
   "name": "vinext/address-pr-review",
   "title": "Address PR review",
-  "version": "3.1.0",
-  "description": "Takes a draft pull request Implement triaged issues opened to the point where a maintainer only has to review it. Once its checks pass on a head BigBonk wasn't asked about, it asks BigBonk, and asks again when BigBonk says nothing for 15 minutes. Every review from BigBonk, Clanky or a maintainer, the checks finishing, and a conflict with the branch it goes into, is a round in the sandbox that wrote the change: findings are addressed and answered, reviewers are asked again, and once the head has the approvals it needs and the checks pass, the pull request is ready for review and the issue hears of it. A change its base already has is closed, and its issue as completed; one the maintainers decide against is closed, and its issue stays open. The issue's state is where the change stands: Change in review while rounds go on, Change ready once its whole stack is ready, and Change stalled when it needs a person.",
+  "version": "3.2.0",
+  "description": "Takes a draft pull request from Implement triaged issues to ready for review. Asks BigBonk once checks pass, then works each review, check result or conflict as a round in the sandbox that wrote the change, and tracks the issue as Change in review, Change ready or Change stalled.",
   "readme": "README.md",
   "license": "MIT",
   "workflow": {
@@ -516,7 +516,8 @@
           }
         },
         "vars": {
-          "guidance": "guidance"
+          "guidance": "guidance",
+          "mainSkill": "main_skill"
         }
       },
       {
@@ -570,7 +571,8 @@
           "prompt": "Your answer to {{trigger.review.author}}'s review left some of its inline comments without a reply. These inline comments still have no answer: {{steps.reply.outputs.unanswered_ids}}. Answer each of them in `threads`, by its id: what you did about it, or why nothing. Change and push nothing this round: answer `no_change`, or `needs_human` if one needs a person.\n\nInline comments, each with its id:\n{{trigger.review.comments}}"
         },
         "vars": {
-          "guidance": "guidance"
+          "guidance": "guidance",
+          "mainSkill": "main_skill"
         }
       },
       {
@@ -1425,7 +1427,8 @@
           }
         },
         "vars": {
-          "guidance": "guidance"
+          "guidance": "guidance",
+          "mainSkill": "main_skill"
         }
       },
       {
@@ -1699,6 +1702,11 @@
         "key": "guidance",
         "label": "Guidance",
         "help": "Extra guidance for a round, from the repository: a folder with a SKILL.md, or a single file. Leave it empty: each round's main skill, local/implement-change (.agents/skills/implement-change), already holds Vinext's rules."
+      },
+      {
+        "key": "main_skill",
+        "label": "Main skill",
+        "help": "The skill each round's agent works with: local/implement-change (.agents/skills/implement-change), Vinext's fork of Alcora's Implement change skill, another of the project's own in its place, or None. Give Implement triaged issues the same."
       },
       {
         "key": "approvers",

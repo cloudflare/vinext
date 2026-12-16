@@ -5,8 +5,8 @@ Takes a change that **Address PR review** made ready, so its issue reached
 person: a parity fix, a bug fix, or tests and docs, kept to its issue, proved
 by a test, with nothing a maintainer would want to see first. Concerns the
 change's own author could fix go back to **Address PR review** to fix.
-Anything else is left in Change ready for a maintainer. Where in the code a
-change is doesn't decide it. Its kind and scope do, along with a few facts no
+For anything else the judges leave to a maintainer, it asks a maintainer
+whether to merge it. Where in the code a change is doesn't decide it. Its kind and scope do, along with a few facts no
 judge can make safe.
 
 Every decision is a question (an If) on the canvas. Each asks about a fact
@@ -16,9 +16,11 @@ two lenses: one goes deepest on parity with Next.js canary, the other on
 scope and concerns. A question that asks the judges holds unless both answer
 the way that needs no person, so where they disagree, the change is held. It
 posts one thing: the comment that sends fixable concerns back (step 11),
-and it asks one: whether to merge a change over the size limit (step 12). A
-change it doesn't merge stops at the question that held it, and its run
-shows that question and both judges' reports. To see what it would merge without merging
+and it asks a maintainer two questions: whether to merge a change the judges left to
+a maintainer (step 11), and whether to merge one over the size limit (step
+12). A change it doesn't merge stops at the question that held it, or at
+the maintainer's answer, and its run shows that question and both judges'
+reports. To see what it would merge without merging
 anything, run it in **Simulate**.
 
 It works with one pull request, a stack, or several side by side: each
@@ -58,14 +60,9 @@ It needs:
    assignees), the branches the change ends up in (`into`) and the issue as
    it is now are what the rest asks about and merges.
 
-3. **Nobody assigned, in Change ready, no maintainer's call waiting?**
-   Assigning the issue or any of its pull requests hands the change to a
-   person, so nothing happens. Neither does it when the issue has left
-   Change ready, or has the `merge judge: maintainer's call` label, which a
-   send-back puts there (step 11). Such a change waits for a maintainer:
-   they merge it by hand, as any change this workflow holds, or take the
-   label off, and the change is judged again the next time Address PR
-   review moves it to Change ready (its next approved head).
+3. **Nobody assigned, in Change ready?** Assigning the issue or any of its
+   pull requests hands the change to a person, so nothing happens. Neither
+   does it when the issue has left Change ready.
 4. **Into main?** The change ends up in `main`: a stack's bottom goes into
    it, and separate pull requests each do. The rubric is `main`'s.
 5. **Confidential?** A confidential change is never judged and never merges
@@ -114,17 +111,25 @@ It needs:
     Both `report`s are on the run. The questions after them wait for both.
 
 11. **Their answers**, each a question, in turn:
+    - _Both judges read the same heads, each against Next.js canary?_ Yes:
+      their answers only count together when they judged the same pull
+      requests at the same heads, and each found a canary clone. Each sandbox
+      runs setup on its own, so the two may read different canary commits
+      when canary moved, or one judge's refresh failed and it kept the
+      snapshot's; that doesn't hold the change, and the maintainer's question
+      shows both.
     - _Adds a dependency?_ No: no package new to a `package.json`, and none
       moved to a new source (off its workspace, to an `npm:` alias, or to git
       or a URL). The judge's template finds this from each `package.json` without the
       model.
-    - _Both judges read the same heads and Next.js canary?_ Yes: their
-      answers only count together when they judged the same thing against
-      the same canary commit (each sandbox runs setup on its own).
+    - _A maintainer's call waiting?_ No: the issue has no `merge judge:
+      maintainer's call` label, which an earlier send-back put there for
+      concerns only a person decides. With it, the judges' answers go
+      straight to the maintainer (below), whatever they found.
     - _Concerns the change's author could fix?_ When either judge has one,
       even beside concerns only a person decides (those still hold the
-      change once these are addressed), and **Sent back fewer than twice?** (the issue has no `merge judge: sent
-      back twice` label) says yes, **Check merge state
+      change once these are addressed), and **Sent back fewer than three times?** (the issue has no `merge judge:
+      sent back three times` label) says yes, **Check merge state
       before sending it back** and **Still nobody assigned, in Change ready,
       not confidential, the same pull requests at the heads judged?** stop
       it if a person took the change, or someone pushed to it or changed its
@@ -132,22 +137,22 @@ It needs:
       (on the change's first pull request) with both judges' fixable
       concerns, and each judge's others under a "For a person" heading.
       When there are any of those, **Mark it for a maintainer's call** labels
-      the issue `merge judge: maintainer's call`, so the change waits for a
-      maintainer whatever the judges find next time and whichever of its
-      pull requests remain. **Sent back before?** then labels the issue
-      `merge judge: sent back` the first time (**Mark it sent back**) and
-      `merge judge: sent back twice` the second (**Mark it sent back
-      twice**): counted on the issue, the cap holds whichever pull requests
+      the issue `merge judge: maintainer's call`, so once the change comes
+      back the judges' answers go to a maintainer, whatever they find and
+      whichever of its pull requests remain. **Sent back twice before?** and **Sent back
+      before?** then label the issue `merge judge: sent back` the first time
+      (**Mark it sent back**), `merge judge: sent back twice` the second
+      (**Mark it sent back twice**) and `merge judge: sent back three times`
+      the third (**Mark it sent back three times**): counted on the issue, the cap holds whichever pull requests
       remain. Then **Back to Change in review** moves the issue there from
       Change ready, with a note that starts "Merge judge:" and links the
-      comment. A change sent back twice already goes on to the next
-      question, where its concerns hold it for a maintainer. Address PR
+      comment. A change sent back three times already goes on to the next
+      question, where its concerns ask a maintainer. Address PR
       review's **Merge judge sent it back** takes that move: the change's
       author fixes each concern or declines it in a reply, and once its
       reviews approve its head again, the issue comes back to Change ready
       and both judges judge it again. A concern sent back once and answered
-      is never sent back again: if it still holds, it holds the change for a
-      maintainer.
+      is never sent back again: if it still holds, it asks a maintainer.
     - _Either judge raised a concern?_ No.
     - _Both judges: a parity fix, a bug fix, tests and docs, or a measured
       speed-up?_ Yes (a speed-up needs its gain measured and nothing
@@ -160,8 +165,15 @@ It needs:
       parity fix needs it).
     - _Both judges sure?_ Yes: both confidences are high.
 
-    The first that isn't the answer needing no person leaves the change to
-    a maintainer.
+    The first that isn't the answer needing no person asks a maintainer:
+    **Merge it? A maintainer's call** (Ask a person) asks the project's
+    members in Alcora, showing what each judge answered (kind, scope, proof,
+    Next.js reference, concerns and confidence), the dependencies the change
+    adds, its source lines, its first pull request and both reports.
+    **Merge it** goes on to the merge (13), through the same takeover check
+    as any other, without the size question: the maintainer saw the count.
+    **Leave it with me**, or no answer within a week, leaves the change in
+    Change ready. A newer move to Change ready cancels a run still waiting.
 
 12. **Over 350 source lines, or not counted whole?** Tests, fixtures and
     docs have no limit. A count is whole when the forge listed every file.
@@ -175,7 +187,7 @@ It needs:
     change in Change ready. A newer move to Change ready cancels a run still
     waiting, and asks again if that run gets this far.
 13. **Check merge state again**, once the judges are done (and a maintainer
-    has answered, for a large change), and **Still nobody
+    has answered, when one was asked), and **Still nobody
     assigned, in Change ready, not confidential?** asks steps 3 and 5 of
     what it reads now. A person who took the change over, moved its issue
     or made it confidential while the judges ran stops the merge here. It ends the run too when the change
@@ -192,7 +204,8 @@ It needs:
       note.
 
 In every case but a merge or a send-back, the issue stays in Change ready,
-where the Inbox lists it for the maintainers.
+where the Inbox lists it for the maintainers. A change the judges left to a
+maintainer, or over the size limit, is asked about too.
 
 ## Variables
 
@@ -218,7 +231,11 @@ tests, docs or guarded, change Count changes by path's groups.
 - A takeover in the moment between step 13's question and the merge isn't
   seen.
 - A large change runs both judges before the size question, so it costs
-  their sandboxes even when a maintainer then leaves it.
+  their sandboxes even when a maintainer then leaves it. So does a change
+  that comes back with a maintainer's call waiting.
+- A change held only because the judges read different heads, which a push
+  while they ran does, isn't asked about: their answers are about different
+  code, so it waits for its next move to Change ready.
 
 ## Not done here
 
