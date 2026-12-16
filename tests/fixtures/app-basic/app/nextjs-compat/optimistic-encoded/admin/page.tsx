@@ -1,5 +1,5 @@
-// Renders per request, so there is no prerender of it for `[slug]` to answer
-// an encoded spelling like `%61dmin` from: the server renders `[slug]` for it.
+// Renders per request. An encoded spelling like `%61dmin` is canonicalized to
+// `admin` at the request boundary, so the server renders this page for it.
 export const dynamic = "force-dynamic";
 
 export default function OptimisticEncodedAdminPage() {

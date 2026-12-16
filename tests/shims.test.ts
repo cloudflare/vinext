@@ -15815,14 +15815,14 @@ describe("checkHasConditions", () => {
     ).toBe(false);
   });
 
-  // Ported from Next.js matchHas, which uses `value.slice(-1)[0]` when the
-  // parsed query contains duplicate keys.
-  // https://github.com/vercel/next.js/blob/canary/packages/next/src/shared/lib/router/utils/prepare-destination.ts
-  it("uses the last duplicate query value for has and missing", async () => {
-    const { checkHasConditions } = await import("../packages/vinext/src/config/config-matchers.js");
+  // Middleware and handlers read a duplicate query key's first value with
+  // `URLSearchParams.get()`, so has/missing value conditions test that value.
+  it("uses the first duplicate query value for has and missing", async () => {
+    const { checkHasConditions, matchHeaders, matchRedirect, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
     const ctx = {
       ...makeCtx(),
-      query: new URLSearchParams("role=guest&role=admin&blocked=1&blocked=0"),
+      query: new URLSearchParams("role=admin&role=guest&blocked=0&blocked=1"),
     };
 
     expect(
@@ -15837,6 +15837,30 @@ describe("checkHasConditions", () => {
     expect(
       checkHasConditions(undefined, [{ type: "query", key: "blocked", value: "0" }], ctx),
     ).toBe(false);
+    // An empty first value is still the value the request carries.
+    expect(
+      checkHasConditions([{ type: "query", key: "role", value: "admin" }], undefined, {
+        ...ctx,
+        query: new URLSearchParams("role=&role=admin"),
+      }),
+    ).toBe(false);
+
+    // Config rules capture named groups from the same value.
+    const has = [{ type: "query" as const, key: "role", value: "(?<role>.+)" }];
+    expect(matchRewrite("/a", [{ source: "/a", destination: "/b/:role", has }], ctx)).toBe(
+      "/b/admin",
+    );
+    expect(
+      matchRedirect("/a", [{ source: "/a", destination: "/b/:role", permanent: false, has }], ctx)
+        ?.destination,
+    ).toBe("/b/admin");
+    expect(
+      matchHeaders(
+        "/a",
+        [{ source: "/a", has, headers: [{ key: "x-role", value: ":role" }] }],
+        ctx,
+      ),
+    ).toEqual([{ key: "x-role", value: "admin" }]);
   });
 
   it('treats value: "" as presence-only for every condition type', async () => {
@@ -27833,6 +27857,83 @@ describe("Pages Router _next/data client navigation", () => {
       else (globalThis as any).window = previousWindow;
       globalThis.fetch = originalFetch;
       vi.resetModules();
+    }
+  });
+
+  it("does not rebuild cookies or headers per beforeFiles rewrite rule", async () => {
+    const previousWindow = (globalThis as any).window;
+    const previousDocument = (globalThis as any).document;
+    const originalFetch = globalThis.fetch;
+    const RealHeaders = globalThis.Headers;
+    let cookieReads = 0;
+    let headersConstructed = 0;
+
+    const destinationLoader = vi.fn(async () => makePageModule("destination"));
+    const { win } = createDataNavWindow({
+      loaders: {
+        "/": vi.fn(async () => makePageModule("home")),
+        "/target/[id]": destinationLoader,
+      },
+      ssgPatterns: [],
+      sspPatterns: [],
+    });
+    // 400 rules no href below matches, then the two that do: `/plain/:id`
+    // takes the sync matcher, and `/query/:id` (a `has` rule) the exact one,
+    // which also checks every earlier rule.
+    (win as any).__VINEXT_CLIENT_REWRITES__ = {
+      beforeFiles: [
+        ...Array.from({ length: 400 }, (_, i) => ({
+          source: i % 5 === 0 ? `/unmatched-${i}/:slug` : `/unmatched-${i}`,
+          destination: `/internal/${i}`,
+        })),
+        { source: "/plain/:id", destination: "/target/:id" },
+        {
+          source: "/query/:id",
+          destination: "/target/:id",
+          has: [{ type: "query", key: "go" }],
+        },
+      ],
+      afterFiles: [],
+      fallback: [],
+    };
+    (globalThis as any).window = win;
+    (globalThis as any).document = {
+      get cookie() {
+        cookieReads++;
+        return "a=1; session=" + "x".repeat(2048);
+      },
+    };
+    (globalThis as any).Headers = class extends RealHeaders {
+      constructor(init?: HeadersInit) {
+        super(init);
+        headersConstructed++;
+      }
+    };
+    globalThis.fetch = vi.fn(async () => new Response("{}")) as typeof fetch;
+
+    try {
+      vi.resetModules();
+      const Router = (await import("../packages/vinext/src/shims/router.js")).default;
+      cookieReads = 0;
+      headersConstructed = 0;
+
+      expect(await Router.push("/plain/1")).toBe(true);
+      expect(win.__NEXT_DATA__).toMatchObject({ page: "/target/[id]", query: { id: "1" } });
+      expect(await Router.push("/query/2?go=1")).toBe(true);
+      expect(win.__NEXT_DATA__).toMatchObject({ page: "/target/[id]", query: { id: "2" } });
+      expect(destinationLoader).toHaveBeenCalledTimes(2);
+      expect({ cookieReads, headersConstructed }).toEqual({
+        cookieReads: 0,
+        headersConstructed: 0,
+      });
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = previousWindow;
+      if (previousDocument === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = previousDocument;
+      (globalThis as any).Headers = RealHeaders;
+      globalThis.fetch = originalFetch;
     }
   });
 

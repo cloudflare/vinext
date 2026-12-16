@@ -3401,6 +3401,23 @@ describe("Cloudflare Workers hybrid build (cf-app-basic)", () => {
       expect(apiSkipped.length).toBeGreaterThan(0);
     });
 
+    it("renders generateStaticParams paths that middleware redirects, like next build", () => {
+      // The fixture's middleware redirects every /prerender-proxy-redirect/*
+      // path, as next-intl's `localePrefix: "never"` does for prefixed URLs.
+      // Next.js's export worker renders the params without running it.
+      for (const locale of ["en", "nl"]) {
+        const r = findRoute(allResults, `/prerender-proxy-redirect/${locale}`);
+        expect(r).toMatchObject({
+          route: "/prerender-proxy-redirect/:locale",
+          path: `/prerender-proxy-redirect/${locale}`,
+          status: "rendered",
+        });
+        expect(
+          fs.readFileSync(path.join(outDir, `prerender-proxy-redirect/${locale}.html`), "utf8"),
+        ).toContain(`proxy redirect: <!-- -->${locale}`);
+      }
+    });
+
     it("writes HTML and RSC files to outDir", () => {
       expect(fs.existsSync(path.join(outDir, "index.html"))).toBe(true);
       expect(fs.existsSync(path.join(outDir, "index.rsc"))).toBe(true);

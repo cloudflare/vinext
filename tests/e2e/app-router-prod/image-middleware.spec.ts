@@ -48,12 +48,15 @@ test.describe("image optimization endpoint behind middleware", () => {
     });
   }
 
-  // Next.js compares the raw pathname with `/_next/image`, so an encoded
-  // spelling is not the endpoint and is a 404.
-  test("does not serve the endpoint through an encoded pathname", async ({ request }) => {
+  // The unreserved `%69` is canonicalized at the request boundary, so an
+  // encoded spelling is the endpoint, and middleware's denial of it applies.
+  test("returns middleware's denial of the endpoint through an encoded pathname", async ({
+    request,
+  }) => {
     for (const endpoint of ["/_next/%69mage", "/_vinext/%69mage"]) {
       const image = await request.get(imagePath(endpoint, "/image-endpoint-guarded.png"));
-      expect(image.status(), endpoint).toBe(404);
+      expect(image.status(), endpoint).toBe(403);
+      expect(await image.text(), endpoint).toBe("image endpoint blocked by middleware");
       expect(image.headers()["content-type"] ?? "", endpoint).not.toContain("image/");
     }
   });

@@ -23,6 +23,7 @@ import {
   createIsolatedFixture,
   EXTERNAL_REWRITE_HEADER_CASES,
   EXTERNAL_REWRITE_PATHS,
+  requestExternalRewriteWithMethod,
   expectRepeatedSlashRedirects,
   fetchRsc,
   requestExternalRewriteHeaders,
@@ -2082,7 +2083,7 @@ describe("App Router Production server (startProdServer)", () => {
       "/action-cache-control",
       actionId("redirectToConfigPolicy"),
     );
-    expect(redirected.status).toBe(303);
+    expect(redirected.status).toBe(200);
     expect(redirected.headers.get("x-action-redirect")).toBe("/action-cache-control/config-policy");
     expect(redirected.headers.get("cache-control")).toBe("public, s-maxage=300");
     expect(await redirected.text()).toContain("action-cache-control-config-policy");
@@ -2095,6 +2096,50 @@ describe("App Router Production server (startProdServer)", () => {
     expect(forwarded.headers.get("x-action-redirect")).toBe("/action-cache-control/config-policy");
     expect(forwarded.headers.get("cache-control")).toBe("public, s-maxage=300");
     expect(await forwarded.text()).toContain("action-cache-control-config-policy");
+  });
+
+  it("sends a config cookie once on a fetch action redirect without a Flight body", async () => {
+    const ownerPathname = "/action-cache-control/config-cookie";
+    const html = await (await fetch(`${baseUrl}${ownerPathname}`)).text();
+    const actionIds = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)].map((match) => match[1]);
+    const targets: Array<[string, string]> = [
+      ["redirectExternally", "https://example.com/action-redirect"],
+      ["redirectToRouteHandler", "/api/hello"],
+    ];
+    // The no-actions child page forwards the action to its owner. One config
+    // rule matches both paths, so neither may add the cookie a second time.
+    for (const pathname of [ownerPathname, `${ownerPathname}/no-actions`]) {
+      for (const [name, target] of targets) {
+        const id = actionIds.find((candidate) => candidate.endsWith(`#${name}`));
+        expect(id, name).toBeDefined();
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          method: "POST",
+          headers: {
+            Accept: "text/x-component",
+            "Content-Type": "text/plain;charset=UTF-8",
+            "Next-Action": id!,
+            Origin: baseUrl,
+          },
+          body: "[]",
+          redirect: "manual",
+        });
+        expect({
+          pathname,
+          name,
+          status: res.status,
+          redirect: res.headers.get("x-action-redirect"),
+          cookies: res.headers.getSetCookie(),
+          body: await res.text(),
+        }).toEqual({
+          pathname,
+          name,
+          status: 200,
+          redirect: target,
+          cookies: ["config-cookie=1; Path=/"],
+          body: "",
+        });
+      }
+    }
   });
 
   it("redirects header-only RSC requests at canonical page URLs to cache-separated Flight URLs", async () => {
@@ -2248,6 +2293,78 @@ describe("App Router Production server (startProdServer)", () => {
   it("returns 404 for nonexistent routes", async () => {
     const res = await fetch(`${baseUrl}/no-such-page`);
     expect(res.status).toBe(404);
+  });
+
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path.
+        const res = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the not-found page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/does-not-exist`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    const overridden = await fetch(`${baseUrl}/subresource-404/mw-status.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(overridden.status).toBe(404);
+    expect(overridden.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(overridden.headers.get("x-subresource-mw")).toBe("1");
+    expect(await overridden.text()).toBe("Not Found");
+
+    // Next.js routes a dynamicParams = false rejection on to the same 404
+    // case (NoFallbackError). Here fallback rewrites remain, so routing
+    // resumes past the rejected page and route handler before the miss.
+    for (const pathname of [
+      "/encoded-parity/static/unlisted",
+      "/metadata-static-params/unlisted-draft/data",
+    ]) {
+      const rejected = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(rejected.status, pathname).toBe(404);
+      expect(rejected.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(await rejected.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/encoded-parity/static/unlisted`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
   });
 
   // Next.js skips the compression middleware entirely for `compress: false`
@@ -2722,6 +2839,21 @@ describe("App Router Production server (startProdServer)", () => {
     expect(location).toContain("_rsc");
   });
 
+  // Issue #5186: the RSC navigation keeps the original request query on the
+  // config-redirect Location, as a document request does, so `<Link>` and a
+  // full page load to the same URL land on the same destination.
+  it("preserves the original request query on config-redirect Location for RSC navigations (#5186)", async () => {
+    const res = await fetch(`${baseUrl}/old-about?x=1&_rsc=abc123`, {
+      redirect: "manual",
+      headers: { Accept: "text/x-component", RSC: "1" },
+    });
+    expect(res.status).toBe(308);
+    const location = new URL(res.headers.get("location") ?? "", baseUrl);
+    expect(location.pathname).toBe("/about");
+    expect(location.searchParams.get("x")).toBe("1");
+    expect(location.searchParams.has("_rsc")).toBe(true);
+  });
+
   it("serves static assets with cache headers", async () => {
     // Find an actual hashed JS asset from the build.
     const assetsDir = path.join(outDir, "client", "_next", "static", "chunks");
@@ -2743,6 +2875,69 @@ describe("App Router Production server (startProdServer)", () => {
     expect(res.headers.get("content-type")).toContain("image/svg+xml");
     expect(await res.text()).toContain("vinext");
   });
+
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/pull/102709
+  // fetch() forbids TRACE, so the request goes through node:http.
+  it("responds with 405 for TRACE to a route handler before constructing a Fetch request", async () => {
+    const res = await rawHttpRequest(new URL("/nextjs-compat/api/methods", baseUrl), {
+      method: "TRACE",
+    });
+    expect(res.status).toBe(405);
+    expect(res.body.toString()).toBe("");
+
+    // A method that isn't a valid HTTP method still gets its 400.
+    const invalid = await rawHttpRequest(new URL("/nextjs-compat/api/methods", baseUrl), {
+      method: "PROPFIND",
+    });
+    expect(invalid.status).toBe(400);
+
+    // Only route handlers answer the forbidden method with 405: other requests
+    // still go through middleware and routing.
+    const middleware = await rawHttpRequest(new URL("/middleware-redirect", baseUrl), {
+      method: "TRACE",
+    });
+    expect(middleware.status).toBe(307);
+
+    // A Pages API route sees the real method.
+    const pagesApi = await rawHttpRequest(new URL("/api/pages-method", baseUrl), {
+      method: "TRACE",
+    });
+    expect(pagesApi.status).toBe(200);
+    expect(JSON.parse(pagesApi.body.toString())).toEqual({ method: "TRACE" });
+
+    // onRequestError() is told the same method when that handler throws.
+    const thrown = await rawHttpRequest(new URL("/api/pages-method?throw", baseUrl), {
+      method: "TRACE",
+    });
+    expect(thrown.status).toBe(500);
+    await expect
+      .poll(async () => {
+        const state = await (await fetch(`${baseUrl}/api/instrumentation-test`)).json();
+        return state.errors
+          .filter((error: { message: string }) => error.message === "pages-method TRACE error")
+          .map((error: { method: string }) => error.method);
+      })
+      .toEqual(["TRACE"]);
+
+    // An edge API route gets a Fetch Request, which can't carry TRACE on Node.
+    const edgeApi = await rawHttpRequest(new URL("/api/pages-edge-method", baseUrl), {
+      method: "TRACE",
+    });
+    expect(edgeApi.status).toBe(405);
+    expect(edgeApi.body.toString()).toBe("");
+  });
+
+  // fetch() can't send TRACE on Node, so the stand-in method isn't forwarded.
+  it.each(EXTERNAL_REWRITE_PATHS)(
+    "answers TRACE to the external rewrite %s with 405",
+    async (requestPath) => {
+      expect(await requestExternalRewriteWithMethod(baseUrl, requestPath, "TRACE")).toEqual({
+        status: 405,
+        upstreamMethods: [],
+      });
+    },
+  );
 
   it("returns 405 for unsupported methods on existing public files", async () => {
     const res = await fetch(`${baseUrl}/logo/logo.svg`, { method: "POST" });
@@ -2860,6 +3055,21 @@ describe("App Router Production server (startProdServer)", () => {
 
       const withoutBasePathRes = await fetch(`${tmpBaseUrl}/logo/logo.svg`);
       expect(withoutBasePathRes.status).toBe(404);
+
+      // Next.js applies its `isNonHtmlSecFetchDest()` 404 outside the
+      // basePath too (router-server.ts).
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${tmpBaseUrl}/missing.png`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+        });
+        expect(res.status, method).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
 
       // Next.js serves the image endpoint only under basePath, and middleware
       // runs before it reads a source, which must carry the basePath itself.

@@ -15,6 +15,7 @@ import {
   getActiveDraftModeState,
   getAndClearPendingCookies,
   getDraftModeCookieHeader,
+  getHeadersContext,
   isDraftModeRequest,
   markDynamicUsage,
   restoreDraftModeCookieHeader,
@@ -29,7 +30,11 @@ import {
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import { coalesceOnDemandResponse, type ISRCacheEntry } from "./isr-cache.js";
-import { notFoundResponse } from "./http-error-responses.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundResponse,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import {
   getAppRouteHandlerRevalidateSeconds,
   hasAppRouteHandlerDefaultExport,
@@ -50,6 +55,7 @@ import {
   type RouteHandlerCacheSetter,
 } from "./app-route-handler-execution.js";
 import { isKnownDynamicAppRoute, isValidHTTPMethod } from "./app-route-handler-runtime.js";
+import { isFetchForbiddenMethod } from "./fetch-forbidden-method.js";
 import {
   beginRouteCacheability,
   getRouteCacheabilityDynamicReason,
@@ -330,6 +336,23 @@ async function dispatchAppRouteHandlerImpl(
       // Routing discards this response, so it marks nothing for the request.
       return new Response(null, { status: 404 });
     }
+    // Next.js routes the rejection on to router-server.ts's 404 case, where a
+    // subresource (an image, a font...) gets the plain-text 404 instead of
+    // the not-found page (`isNonHtmlSecFetchDest()`).
+    if (
+      isNonHtmlSubresourceRequest(
+        options.request.method,
+        (getHeadersContext()?.headers ?? options.request.headers).get("sec-fetch-dest"),
+      )
+    ) {
+      // Like Next.js, keep the staged cookies and middleware headers, but its
+      // 404 case sets the status and content type after middleware's.
+      const finalized = finalizeFrameworkResponse(notFoundStaticAssetResponse());
+      finalized.body?.cancel().catch(() => {});
+      return markRouteMissResponse(
+        notFoundStaticAssetResponse(finalized.headers, options.request.method),
+      );
+    }
     if (!options.renderNotFound) {
       return markRouteMissResponse(finalizeFrameworkResponse(notFoundResponse()));
     }
@@ -360,6 +383,18 @@ async function dispatchAppRouteHandlerImpl(
   setCurrentFetchCacheMode(fetchCacheMode);
   setCurrentFetchRevalidate(configuredRevalidateSeconds);
   setCurrentForceDynamicFetchDefault(handler.dynamic === "force-dynamic");
+
+  // Fetch forbids TRACE, TRACK and CONNECT, so Next.js answers them with 405
+  // before it constructs a NextRequest, but after its dynamicParams 404.
+  // Runtimes that can carry them in a Request (workerd delivers TRACE) get
+  // the same answer here.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/build/templates/app-route.ts
+  if (isFetchForbiddenMethod(method)) {
+    return (
+      (await rejectUnlistedParams()) ??
+      finalizeFrameworkResponse(new Response(null, { status: 405 }))
+    );
+  }
 
   // Reject non-standard HTTP methods before any auto-OPTIONS/405 logic.
   // Next.js returns 400 for invalid methods; vinext mirrors that behavior.

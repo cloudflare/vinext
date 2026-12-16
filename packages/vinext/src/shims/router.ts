@@ -58,8 +58,9 @@ import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-ro
 import { installWindowNext, type PagesRouterPublicInstance } from "../client/window-next.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isExternalUrl } from "../utils/external-url.js";
-import { sortRoutes, splitPathSegments } from "../routing/utils.js";
+import { decodePercentEncodedUnreserved, sortRoutes, splitPathSegments } from "../routing/utils.js";
 import {
+  canonicalizeHrefPathname,
   isAbsoluteUrl,
   isAbsoluteOrProtocolRelativeUrl,
   isHashOnlyBrowserUrlChange,
@@ -541,6 +542,32 @@ function resolvePagesUrlPath(formatted: string): string {
 
 function hasUrlObjectAuthority(url: UrlObject): boolean {
   return Boolean(url.host || url.hostname || url.slashes);
+}
+
+// Checks the brand tag rather than `instanceof`, so a URL from another realm
+// (an iframe) matches too.
+function isWhatwgUrl(url: UrlObject | URL): url is URL {
+  return Object.prototype.toString.call(url) === "[object URL]";
+}
+
+function canonicalizeNavigationUrl(url: Url): Url {
+  if (typeof url === "string") return canonicalizeHrefPathname(url);
+  if (!url.pathname) return url;
+  if (
+    (url.protocol || hasUrlObjectAuthority(url)) &&
+    toSameOriginPath(formatUrlObject(url)) === null
+  ) {
+    return url;
+  }
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
+  if (pathname === url.pathname) return url;
+  // A WHATWG URL keeps its fields on prototype accessors, which a spread drops.
+  if (isWhatwgUrl(url)) {
+    const canonical = new URL(url.href);
+    canonical.pathname = pathname;
+    return canonical;
+  }
+  return { ...url, pathname };
 }
 
 function resolveUrl(url: string | UrlObject, resolveQueryFromRoute = false): string {
@@ -1857,7 +1884,18 @@ type ClientConfigRouteContext = {
   search: string;
 };
 
-function getClientConfigRouteContext(href: string): ClientConfigRouteContext | null {
+/** Cookies and headers, which are the same for every href of a resolution. */
+type ClientConfigRequestInputs = { cookies?: Record<string, string>; headers?: Headers };
+
+/**
+ * Cookies and headers are getters, read only when a matched rule has a cookie
+ * or header condition, and shared through `inputs` across the rules of one
+ * resolution.
+ */
+function getClientConfigRouteContext(
+  href: string,
+  inputs: ClientConfigRequestInputs = {},
+): ClientConfigRouteContext | null {
   let parsed: URL;
   try {
     parsed = new URL(href, window.location.href);
@@ -1868,17 +1906,40 @@ function getClientConfigRouteContext(href: string): ClientConfigRouteContext | n
 
   const hadBasePath = __basePath ? hasBasePath(parsed.pathname, __basePath) : true;
   const pathname = hadBasePath ? stripBasePath(parsed.pathname, __basePath) : parsed.pathname;
-  const headers = new Headers({ "user-agent": globalThis.navigator?.userAgent ?? "" });
   return {
     basePathState: { basePath: __basePath, hadBasePath },
     context: {
-      cookies: parseCookieHeader(globalThis.document?.cookie ?? ""),
-      headers,
+      get cookies() {
+        return (inputs.cookies ??= parseCookieHeader(globalThis.document?.cookie ?? ""));
+      },
+      get headers() {
+        return (inputs.headers ??= new Headers({
+          "user-agent": globalThis.navigator?.userAgent ?? "",
+        }));
+      },
       host: parsed.hostname,
       query: parsed.searchParams,
     },
     pathname,
     search: parsed.search,
+  };
+}
+
+/**
+ * The route contexts of one rewrite resolution: built once per href instead
+ * of once per rule, and rebuilt only when a rewrite changes the href, so later
+ * rules still match against the rewritten URL.
+ */
+function createClientConfigRouteScope(): (href: string) => ClientConfigRouteContext | null {
+  const inputs: ClientConfigRequestInputs = {};
+  let cachedHref: string | undefined;
+  let cached: ClientConfigRouteContext | null = null;
+  return (href) => {
+    if (href !== cachedHref) {
+      cachedHref = href;
+      cached = getClientConfigRouteContext(href, inputs);
+    }
+    return cached;
   };
 }
 
@@ -1929,8 +1990,9 @@ function applyClientConfigRewrite(
   href: string,
   rewrite: ClientRewrite,
   matchClientRewrite: typeof import("../client/client-rewrite-matcher.js").matchClientRewrite,
+  scope: (href: string) => ClientConfigRouteContext | null,
 ): { href: string; kind: "rewrite" } | { kind: "document" } | null {
-  const routeContext = getClientConfigRouteContext(href);
+  const routeContext = scope(href);
   if (!routeContext) return null;
 
   const result = matchClientRewrite(
@@ -1998,10 +2060,11 @@ function resolveClientConfigRewriteSync(href: string): ClientConfigRewriteResolu
   const rewrites = window.__VINEXT_CLIENT_REWRITES__;
   if (!rewrites) return null;
 
+  const scope = createClientConfigRouteScope();
   let currentHref = href;
   let matched = false;
   for (const rewrite of rewrites.beforeFiles) {
-    const routeContext = getClientConfigRouteContext(currentHref);
+    const routeContext = scope(currentHref);
     if (!routeContext) return null;
     if (!shouldEvaluateClientConfigRule(rewrite.basePath, routeContext.basePathState)) {
       continue;
@@ -2078,10 +2141,11 @@ async function resolveClientConfigRewrite(
   if (!rewrites || rewrites.beforeFiles.length === 0) return null;
 
   const { matchClientRewrite } = await import("../client/client-rewrite-matcher.js");
+  const scope = createClientConfigRouteScope();
   let currentHref = href;
   let matched = false;
   for (const rewrite of rewrites.beforeFiles) {
-    const result = applyClientConfigRewrite(currentHref, rewrite, matchClientRewrite);
+    const result = applyClientConfigRewrite(currentHref, rewrite, matchClientRewrite, scope);
     if (result?.kind === "document") return result;
     if (result?.kind !== "rewrite") continue;
     currentHref = result.href;
@@ -3362,6 +3426,9 @@ async function performNavigation(
   // it follows keeps that href, since history moves before the target commits.
   const hydrationHref =
     options?._h === 1 ? (options._vinextHydrationHref ?? window.location.href) : undefined;
+  // Route and display the canonical pathname, as the server does.
+  url = canonicalizeNavigationUrl(url);
+  if (as) as = canonicalizeNavigationUrl(as);
   const inputHref = resolveUrl(url);
   const sameOriginPath = isAbsoluteUrl(inputHref) ? toSameOriginPath(inputHref) : null;
   const origin = getWindowOrigin();
@@ -3422,9 +3489,10 @@ async function performNavigation(
 
   const isHydrationQueryUpdate = options?._h === 1;
   const navigationLocale = resolveTransitionLocale(options?.locale);
-  const urlForResolution = isQueryOnlyString
-    ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
-    : url;
+  const urlForResolution =
+    isQueryOnlyString && typeof url === "string"
+      ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
+      : url;
   const unlocalizedRouteHref = resolveRelativeRoutePath(resolveUrl(urlForResolution));
   const localRouteHref = isExternalUrl(unlocalizedRouteHref)
     ? toSameOriginAppPath(unlocalizedRouteHref, __basePath)
@@ -3899,6 +3967,9 @@ async function performNavigation(
  */
 async function prefetchUrl(url: string, as?: string): Promise<void> {
   if (typeof document === "undefined") return;
+  // Prefetch the route a navigation to the canonical pathname loads.
+  url = canonicalizeHrefPathname(url);
+  if (as !== undefined) as = canonicalizeHrefPathname(as);
 
   const displayUrl = as ?? url;
   const dataTarget = resolvePagesDataNavigationTarget(url, __basePath);

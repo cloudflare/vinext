@@ -228,6 +228,28 @@ describe("icon files of several loader-tree items", () => {
     },
   );
 
+  // The same without explicit icons: the slot's files are neither run nor kept.
+  it.each(["icon", "apple-icon"] as const)(
+    "never runs or keeps an unmatched slot's %s files without explicit icons",
+    async (type) => {
+      const generateImageMetadata = vi.fn(() => [{ id: "alpha" }]);
+
+      const html = await resolveHead({
+        ...dashboard,
+        layoutModules: [{ metadata: {} }, { metadata: {} }],
+        metadataRoutes: [
+          generatedIcon(type, ["dashboard", "@alpha"], generateImageMetadata),
+          metadataFile(type, ["dashboard", "@alpha"], `/dashboard/alpha-${type}.png`),
+        ],
+        slots: ["alpha"],
+        unmatchedSlots: ["alpha"],
+      });
+
+      expect(html).not.toContain("alpha");
+      expect(generateImageMetadata).not.toHaveBeenCalled();
+    },
+  );
+
   it("runs replaced and kept icon generators once each, in loader-tree order", async () => {
     const calls: string[] = [];
     const icon = (slot: string) =>

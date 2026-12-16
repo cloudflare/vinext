@@ -9537,6 +9537,28 @@ describe("app browser RSC redirect lifecycle", () => {
     });
   });
 
+  it("follows and commits the canonical pathname of an RSC redirect", () => {
+    const decision = resolveRscRedirectLifecycleHop({
+      currentHref: "https://example.com/start",
+      historyUpdateMode: "push",
+      origin: "https://example.com",
+      redirectDepth: 0,
+      requestPreviousNextUrl: null,
+      responseUrl: "https://example.com/%61bout?q=%61&_rsc=abc",
+    });
+    expect(decision).toMatchObject({ href: "/about?q=%61", kind: "follow" });
+
+    const sameTarget = resolveStreamedRscRedirectLifecycleHop({
+      currentHref: "https://example.com/about",
+      historyUpdateMode: "push",
+      origin: "https://example.com",
+      redirectDepth: 0,
+      requestPreviousNextUrl: null,
+      streamedRedirectTarget: "/%61bout",
+    });
+    expect(sameTarget).toEqual({ href: "/about", kind: "no-redirect" });
+  });
+
   it("treats same-path search changes as RSC redirects", () => {
     const decision = resolveRscRedirectLifecycleHop({
       currentHref: "https://example.com/items?sort=old",

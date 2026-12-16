@@ -29,7 +29,10 @@ import {
   isExternalUrl,
   proxyExternalRequest,
 } from "../config/config-matchers.js";
-import { buildMiddlewarePrefetchSkipResponse } from "./pages-data-route.js";
+import {
+  buildMiddlewarePrefetchSkipResponse,
+  buildNextDataNotFoundResponse,
+} from "./pages-data-route.js";
 import {
   cloneRequestWithHeaders,
   cloneRequestWithUrl,
@@ -65,6 +68,7 @@ import {
   PRERENDER_REVALIDATE_HEADER,
 } from "./revalidation-request.js";
 import {
+  isNonHtmlSubresourceRequest,
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
   sanitizeMethodNotAllowedHeaders,
@@ -300,6 +304,13 @@ export type PagesPipelineDeps = {
   isDataReq: boolean; // true if this was a /_next/data/ request (already normalized by adapter)
   isDataRequest: boolean; // trusted data classification for middleware protocol handling
   hasMiddleware: boolean; // true only when the app defines middleware/proxy
+  /**
+   * The build's own prerender of a page, which the adapter authenticated
+   * against the build's prerender secret while prerendering. Like Next.js's
+   * export worker, the build renders the page itself, so middleware does not
+   * run for it.
+   */
+  isBuildPrerender?: boolean;
   ctx?: unknown; // Cloudflare ExecutionContext or undefined (for Node)
   /** False when routing and middleware run outside the shared response stage. */
   recordCacheability?: boolean;
@@ -357,7 +368,10 @@ export type PagesPipelineDeps = {
     | null;
   /** Original URL presented to middleware when URL normalization is disabled. */
   middlewareRequest?: Request;
-  /** Stale/malformed data response emitted only if middleware does not handle the request. */
+  /**
+   * Marks a stale or malformed data URL, answered only if middleware does not
+   * handle the request. Its 404 is chosen from the request middleware leaves.
+   */
   dataNotFoundResponse?: Response | null;
   renderPage?:
     | ((
@@ -684,8 +698,14 @@ export async function runPagesRequest(
 
   // Next.js skips middleware for authenticated on-demand revalidation. Besides
   // parity, this keeps the internal credential out of user middleware and any
-  // external destination it may choose.
-  if (!isOnDemandRevalidate && typeof deps.runMiddleware === "function") {
+  // external destination it may choose. Its export worker also renders the
+  // build's getStaticPaths paths directly, so middleware that redirects the
+  // concrete path (next-intl's `localePrefix: "never"`) can't skip them.
+  if (
+    !isOnDemandRevalidate &&
+    deps.isBuildPrerender !== true &&
+    typeof deps.runMiddleware === "function"
+  ) {
     const result = await deps.runMiddleware(deps.middlewareRequest ?? request, deps.ctx ?? null, {
       isDataRequest,
       isStaleDataRequest: isDataRequest && !!deps.dataNotFoundResponse,
@@ -783,19 +803,26 @@ export async function runPagesRequest(
     middlewareStatus = result.status ?? result.rewriteStatus;
   }
 
-  if (deps.dataNotFoundResponse && resolvedUrl === originalResolvedUrl) {
-    return {
-      type: "response",
-      response: mergeHeaders(deps.dataNotFoundResponse, middlewareHeaders, middlewareStatus),
-    };
-  }
-
   // Step 6: Unpack middleware request headers
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
     middlewareHeaders,
     request,
   );
   request = postMwReq;
+
+  if (deps.dataNotFoundResponse && resolvedUrl === originalResolvedUrl) {
+    // Next.js reaches router-server.ts's 404 case with the request headers
+    // middleware left, so they decide whether a subresource gets the
+    // plain-text 404. That case sets status 404 after middleware's, so both
+    // responses keep middleware's headers but not its status.
+    deps.dataNotFoundResponse.body?.cancel().catch(() => {});
+    return {
+      type: "response",
+      response: isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
+        : mergeHeaders(buildNextDataNotFoundResponse(), middlewareHeaders),
+    };
+  }
   if (isPrerenderNotFoundRequest(request) !== isPrerenderNotFoundPath) {
     // The page handler reads the marker from this request, against the
     // rewritten path. Keep it only on the 404 request itself, whatever a
@@ -943,17 +970,21 @@ export async function runPagesRequest(
   const isOutsideBasePathUnclaimed = () => basePath && !resolvedPathnameHasBasePath;
   // Like Next.js, keep the routing response headers (config headers and
   // middleware next() headers) on the outside-basePath 404.
+  // A subresource (an image, a font...) also gets the plain-text 404, as in
+  // Next.js's router-server.ts `isNonHtmlSecFetchDest()` check.
   const outOfBasePathNotFound = (): PagesPipelineResult => ({
     type: "response",
     response: isMissingBuildAsset()
       ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders))
-      : mergeHeaders(
-          new Response("This page could not be found", {
-            status: 404,
-            headers: { "Content-Type": "text/html; charset=utf-8" },
-          }),
-          middlewareHeaders,
-        ),
+      : isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ? notFoundStaticAssetResponse(headersFromRecord(middlewareHeaders), request.method)
+        : mergeHeaders(
+            new Response("This page could not be found", {
+              status: 404,
+              headers: { "Content-Type": "text/html; charset=utf-8" },
+            }),
+            middlewareHeaders,
+          ),
   });
 
   const handleResolvedApiRoute = async (): Promise<PagesPipelineResult | null> => {
@@ -1246,6 +1277,9 @@ export async function runPagesRequest(
     }
 
     let resumedPastNoFallback = false;
+    // A `fallback: false` rejection nothing else answered: the page handler's
+    // 404 is router-server.ts's 404 case, as for an unmatched path.
+    let rejectedWithoutResume = false;
     for (;;) {
       const marker = response.headers.get(VINEXT_PAGES_NO_FALLBACK_HEADER);
       if (marker === null) break;
@@ -1292,7 +1326,10 @@ export async function runPagesRequest(
             { ...rejectingRenderOptions, noFallbackRejected: rejected },
         stagedHeaders,
       );
-      if (!resumed) break;
+      if (!resumed) {
+        rejectedWithoutResume = true;
+        break;
+      }
     }
 
     // Only an unmatched resolved asset path gets the static-file response.
@@ -1310,6 +1347,22 @@ export async function runPagesRequest(
     // Deferred 404 re-render
     if (response.status === 404 && shouldDeferErrorPageOnMiss && !matchedFallbackRewrite) {
       response = await deps.renderPage(request, resolvedUrl, undefined, stagedHeaders);
+    }
+
+    // The page handler answers a subresource that reaches Next.js's 404 case
+    // with the plain-text 404. That case sets the status and content type
+    // after middleware's, so keep middleware's other headers only.
+    if (
+      response.status === 404 &&
+      (!renderPageMatch || rejectedWithoutResume) &&
+      isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+    ) {
+      const merged = mergeHeaders(response, middlewareHeaders);
+      merged.body?.cancel().catch(() => {});
+      return {
+        type: "response",
+        response: notFoundStaticAssetResponse(merged.headers, request.method),
+      };
     }
 
     const matchedPathHeaders = { ...middlewareHeaders };

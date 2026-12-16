@@ -355,6 +355,77 @@ describe("app route handler execution helpers", () => {
     expect(reportCalls).toEqual([]);
   });
 
+  it("stores the full GET body for an auto-implemented HEAD while sending none", async () => {
+    const dynamicUsage = createDynamicUsageState();
+    const waitUntilPromises: Promise<unknown>[] = [];
+    const cachedBodies: string[] = [];
+
+    const response = await executeAppRouteHandler({
+      buildPageCacheTags(pathname, extraTags) {
+        return [pathname, ...extraTags];
+      },
+      cleanPathname: "/api/static-stream",
+      clearRequestContext() {},
+      consumeDynamicUsage: dynamicUsage.consumeDynamicUsage,
+      executionContext: {
+        waitUntil(promise) {
+          waitUntilPromises.push(promise);
+        },
+      },
+      getAndClearPendingCookies() {
+        return [];
+      },
+      getCollectedFetchTags() {
+        return [];
+      },
+      getDraftModeCookieHeader() {
+        return null;
+      },
+      handler: { dynamic: "auto" },
+      handlerFn() {
+        const encoder = new TextEncoder();
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode("first "));
+            controller.enqueue(encoder.encode("second"));
+            controller.close();
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/plain" } });
+      },
+      isAutoHead: true,
+      isProduction: true,
+      isrDebug() {},
+      isrRouteKey(pathname) {
+        return "route:" + pathname;
+      },
+      async isrSet(_key, value) {
+        if (value.kind !== "APP_ROUTE") throw new Error("Expected an APP_ROUTE cache value");
+        cachedBodies.push(new TextDecoder().decode(value.body));
+      },
+      markDynamicUsage: dynamicUsage.markDynamicUsage,
+      method: "HEAD",
+      middlewareContext: { headers: null, status: null },
+      params: {},
+      reportRequestError(error) {
+        throw error;
+      },
+      request: new Request("https://example.com/api/static-stream", { method: "HEAD" }),
+      revalidateSeconds: 60,
+      routePattern: "/api/static-stream",
+      setHeadersAccessPhase() {
+        return "render";
+      },
+    });
+
+    await Promise.all(waitUntilPromises);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toBeNull();
+    expect(response.headers.get("x-vinext-cache")).toBe("MISS");
+    expect(cachedBodies).toEqual(["first second"]);
+  });
+
   it.each(["CDN-Cache-Control", "Cloudflare-CDN-Cache-Control"])(
     "preserves handler-owned %s instead of applying framework revalidation",
     async (policyHeader) => {

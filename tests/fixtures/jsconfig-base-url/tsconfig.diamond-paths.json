@@ -1,0 +1,3 @@
+{
+  "extends": ["./tsconfig.diamond-paths-b.json", "./tsconfig.diamond-paths-c.json"]
+}

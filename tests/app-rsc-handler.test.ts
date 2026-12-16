@@ -33,6 +33,7 @@ import { getRequestContext } from "../packages/vinext/src/shims/unified-request-
 import { cacheForRequest } from "../packages/vinext/src/shims/cache-for-request.js";
 import { captureFrameworkRequestRoute } from "../packages/vinext/src/server/request-tracing.js";
 import { markRouteMissResponse } from "../packages/vinext/src/server/route-miss-response.js";
+import { notFoundStaticAssetResponse } from "../packages/vinext/src/server/http-error-responses.js";
 import { traceCachedResponseStart } from "../packages/vinext/src/server/response-start-tracing.js";
 import {
   APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
@@ -4337,12 +4338,13 @@ describe("createAppRscHandler", () => {
     const handler = createHandler({
       configHeaders: [],
       matchRequestRoute: (pathname) =>
-        pathname === "/%61bout" ? { params: { slug: ["about"] }, route: catchAllRoute } : null,
-      matchRoute: (pathname) => (pathname === "/about" ? { params: {}, route: staticRoute } : null),
+        pathname === "/ab%21out" ? { params: { slug: ["ab!out"] }, route: catchAllRoute } : null,
+      matchRoute: (pathname) =>
+        pathname === "/ab!out" ? { params: {}, route: staticRoute } : null,
     });
 
     const response = await handler(
-      new Request("https://example.test/docs/%61bout"),
+      new Request("https://example.test/docs/ab%21out"),
       null,
       false,
       dispatchResponseStage,
@@ -4351,7 +4353,7 @@ describe("createAppRscHandler", () => {
     expect(dispatchResponseStage).toHaveBeenCalledOnce();
     expect(dispatchResponseStage.mock.calls[0]?.[1]).toMatchObject({
       bypassInterceptionContextCache: true,
-      cleanPathname: "/about",
+      cleanPathname: "/ab!out",
       routePattern: "/:slug+",
     });
     expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "bypass" });
@@ -4375,13 +4377,13 @@ describe("createAppRscHandler", () => {
     const handler = createHandler({
       configHeaders: [],
       matchRequestRoute: (pathname) =>
-        pathname === "/%61bout" ? { params: { slug: ["about"] }, route } : null,
+        pathname === "/ab%21out" ? { params: { slug: ["ab!out"] }, route } : null,
       matchRoute: (pathname) =>
-        pathname === "/about" ? { params: { slug: ["about"] }, route } : null,
+        pathname === "/ab!out" ? { params: { slug: ["ab!out"] }, route } : null,
     });
 
     const response = await handler(
-      new Request("https://example.test/docs/%61bout"),
+      new Request("https://example.test/docs/ab%21out"),
       null,
       false,
       dispatchResponseStage,
@@ -4390,7 +4392,7 @@ describe("createAppRscHandler", () => {
     expect(dispatchResponseStage).toHaveBeenCalledOnce();
     expect(dispatchResponseStage.mock.calls[0]?.[1]).toMatchObject({
       bypassInterceptionContextCache: true,
-      cleanPathname: "/about",
+      cleanPathname: "/ab!out",
       routePattern: "/:slug+",
     });
     expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "bypass" });
@@ -4414,13 +4416,13 @@ describe("createAppRscHandler", () => {
     const handler = createHandler({
       configHeaders: [],
       matchRequestRoute: (pathname) =>
-        pathname === "/%61bout" ? { params: { slug: ["about"] }, route } : null,
+        pathname === "/ab%21out" ? { params: { slug: ["ab!out"] }, route } : null,
       matchRoute: (pathname) =>
-        pathname === "/about" ? { params: { slug: ["about"] }, route } : null,
+        pathname === "/ab!out" ? { params: { slug: ["ab!out"] }, route } : null,
     });
 
     const response = await handler(
-      new Request("https://example.test/docs/%61bout"),
+      new Request("https://example.test/docs/ab%21out"),
       null,
       false,
       dispatchResponseStage,
@@ -4429,7 +4431,7 @@ describe("createAppRscHandler", () => {
     expect(dispatchResponseStage).toHaveBeenCalledOnce();
     expect(dispatchResponseStage.mock.calls[0]?.[1]).toMatchObject({
       bypassInterceptionContextCache: false,
-      cleanPathname: "/about",
+      cleanPathname: "/ab!out",
       routePattern: "/:slug+",
     });
     expect(dispatchResponseStage.mock.calls[0]?.[2]).toEqual({ cache: "shared" });
@@ -4745,9 +4747,9 @@ describe("createAppRscHandler", () => {
   });
 
   it("routes hybrid Pages by the raw request pathname until a rewrite replaces it", async () => {
-    // Next.js reads the Pages locale and static segments from the raw pathname
-    // and decodes dynamic captures once, so `/%66r/...` must not reach the
-    // Pages router as the decoded `fr` locale that middleware never matched.
+    // The Pages locale and static segments come from the request pathname, and
+    // dynamic captures decode once. `/%66r/...` is canonicalized to the `fr`
+    // locale before middleware, so middleware and the Pages router agree.
     const pathnames: Array<string | undefined> = [];
     const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(async () =>
       Promise.resolve(new Response("page")),
@@ -4775,9 +4777,9 @@ describe("createAppRscHandler", () => {
       );
     }
 
-    expect(pathnames).toEqual(["/%66r/a%2561?q=1", "/blog/a%2561?q=1"]);
+    expect(pathnames).toEqual(["/fr/a%2561?q=1", "/blog/a%2561?q=1"]);
     expect(dispatchResponseStage.mock.calls.map(([, props]) => props)).toMatchObject([
-      { kind: "hybrid-pages", resolvedUrl: "/%66r/a%2561?q=1" },
+      { kind: "hybrid-pages", resolvedUrl: "/fr/a%2561?q=1" },
       { kind: "hybrid-pages", resolvedUrl: "/blog/a%2561?q=1" },
     ]);
   });
@@ -5560,8 +5562,8 @@ describe("createAppRscHandler", () => {
   );
 
   describe("encoded request answered by a static page", () => {
-    // Next.js 16.2.7 serves `/%61bout` beside `/[slug]` from the prerendered
-    // `/about`, but draft mode and server actions skip that cache and render
+    // Next.js 16.2.7 serves `/caf%c3%a9` beside `/[slug]` from the prerendered
+    // `/café`, but draft mode and server actions skip that cache and render
     // the raw-matched `/[slug]`.
     const staticRoute = createPageRoute();
     const dynamicRoute = createPageRoute({
@@ -5572,11 +5574,11 @@ describe("createAppRscHandler", () => {
     });
     const encodedRouteOptions = (overrides: Partial<TestHandlerOptions> = {}) => ({
       matchRoute: (pathname: string) =>
-        pathname === "/about" ? { params: {}, route: staticRoute } : null,
+        pathname === "/café" ? { params: {}, route: staticRoute } : null,
       matchRequestRoute: (pathname: string) =>
-        pathname === "/%61bout" ? { params: {}, route: staticRoute } : null,
+        pathname === "/caf%c3%a9" ? { params: {}, route: staticRoute } : null,
       matchRawRequestRoute: (pathname: string) =>
-        pathname === "/%61bout" ? { params: { slug: "%61bout" }, route: dynamicRoute } : null,
+        pathname === "/caf%c3%a9" ? { params: { slug: "caf%c3%a9" }, route: dynamicRoute } : null,
       ...overrides,
     });
 
@@ -5584,7 +5586,7 @@ describe("createAppRscHandler", () => {
       const dispatchMatchedPage = vi.fn(async () => new Response("page"));
       const handler = createHandler(encodedRouteOptions({ dispatchMatchedPage }));
 
-      await handler(new Request("https://example.test/docs/%61bout"), null);
+      await handler(new Request("https://example.test/docs/caf%c3%a9"), null);
 
       expect(dispatchMatchedPage).toHaveBeenCalledWith(
         expect.objectContaining({ route: staticRoute }),
@@ -5596,14 +5598,14 @@ describe("createAppRscHandler", () => {
       const handler = createHandler(encodedRouteOptions({ dispatchMatchedPage }));
 
       await handler(
-        new Request("https://example.test/docs/%61bout", {
+        new Request("https://example.test/docs/caf%c3%a9", {
           headers: { Cookie: "__prerender_bypass=test-draft-secret" },
         }),
         null,
       );
 
       expect(dispatchMatchedPage).toHaveBeenCalledWith(
-        expect.objectContaining({ params: { slug: "%61bout" }, route: dynamicRoute }),
+        expect.objectContaining({ params: { slug: "caf%c3%a9" }, route: dynamicRoute }),
       );
     });
 
@@ -5613,7 +5615,7 @@ describe("createAppRscHandler", () => {
         Promise.resolve(new Response("stage")),
       );
       const handler = createHandler(encodedRouteOptions({ dispatchMatchedPage }));
-      const request = new Request("https://example.test/docs/%61bout", {
+      const request = new Request("https://example.test/docs/caf%c3%a9", {
         headers: { Cookie: "__prerender_bypass=test-draft-secret" },
       });
 
@@ -5624,7 +5626,7 @@ describe("createAppRscHandler", () => {
       const response = await handler.handleResponseStage(stageRequest, null, props);
       expect(response.status).toBe(200);
       expect(dispatchMatchedPage).toHaveBeenCalledWith(
-        expect.objectContaining({ params: { slug: "%61bout" }, route: dynamicRoute }),
+        expect.objectContaining({ params: { slug: "caf%c3%a9" }, route: dynamicRoute }),
       );
     });
 
@@ -5639,7 +5641,7 @@ describe("createAppRscHandler", () => {
       const handler = createHandler(encodedRouteOptions({ handleServerActionRequest }));
 
       await handler(
-        new Request("https://example.test/docs/%61bout", {
+        new Request("https://example.test/docs/caf%c3%a9", {
           method: "POST",
           headers: { "next-action": "action-id", "content-type": "text/plain" },
         }),
@@ -5648,10 +5650,10 @@ describe("createAppRscHandler", () => {
 
       expect(handleServerActionRequest).toHaveBeenCalledWith(
         expect.objectContaining({
-          routeMatch: { params: { slug: "%61bout" }, route: dynamicRoute },
+          routeMatch: { params: { slug: "caf%c3%a9" }, route: dynamicRoute },
         }),
       );
-      expect(observedRootParams).toEqual({ slug: "%61bout" });
+      expect(observedRootParams).toEqual({ slug: "caf%c3%a9" });
     });
   });
 
@@ -6401,11 +6403,11 @@ describe("createAppRscHandler", () => {
 
         // A route handler sees the raw spelling, so its match bypasses the cache.
         const response = await handler(
-          new Request("https://example.test/docs/api/rej%65cted"),
+          new Request("https://example.test/docs/api/rej%21cted"),
           null,
         );
 
-        expect(await response.text()).toBe("fallback rej%65cted");
+        expect(await response.text()).toBe("fallback rej%21cted");
         expect(dispatchMatchedRouteHandler).toHaveBeenCalledOnce();
         expect(dispatchMatchedPage).toHaveBeenCalledWith(
           expect.objectContaining({ bypassInterceptionContextCache: false }),
@@ -6591,6 +6593,118 @@ describe("createAppRscHandler", () => {
       expect(response.headers.getSetCookie()).toEqual(["config=1"]);
       expect(tracedRoute).toBe("/404");
     });
+
+    // Next.js's router-server.ts 404 case answers a subresource with the
+    // plain-text 404, setting its status and content type after middleware's.
+    it.each([
+      ["page", false, "GET"],
+      ["page", true, "GET"],
+      ["page", true, "HEAD"],
+      ["route handler", false, "GET"],
+      ["route handler", true, "GET"],
+      ["route handler", true, "HEAD"],
+    ])(
+      "keeps a %s rejection's plain-text 404 over a middleware status (staged: %s, %s)",
+      async (kind, staged, method) => {
+        const handlerRoute = createPageRoute({
+          __loadPage: undefined,
+          isDynamic: true,
+          page: undefined,
+          params: ["slug"],
+          pattern: "/products/:slug",
+          routeHandler: { GET: () => new Response("route") },
+          routeSegments: ["products", "[slug]"],
+        });
+        // What dispatch returns for a subresource whose params it rejects.
+        const plainTextMiss = async ({
+          middlewareContext,
+        }: {
+          middlewareContext: { headers: Headers | null };
+        }) => {
+          const headers = new Headers();
+          mergeMiddlewareResponseHeaders(headers, middlewareContext.headers);
+          return markRouteMissResponse(notFoundStaticAssetResponse(headers));
+        };
+        const handler = createHandler({
+          configHeaders,
+          dispatchMatchedPage: plainTextMiss,
+          dispatchMatchedRouteHandler: plainTextMiss,
+          matchRoute:
+            kind === "page"
+              ? matchRoute
+              : (pathname: string) => {
+                  const match = matchRoute(pathname);
+                  return match ? { ...match, route: handlerRoute } : null;
+                },
+          middlewareModule: {
+            default() {
+              return new Response(null, {
+                headers: {
+                  "content-type": "image/png",
+                  "x-middleware-next": "1",
+                  "x-subresource-mw": "1",
+                },
+                status: 201,
+              });
+            },
+          },
+        });
+
+        const response = await handler(
+          new Request("https://example.test/docs/products/rejected", {
+            headers: { "sec-fetch-dest": "image" },
+            method,
+          }),
+          null,
+          false,
+          staged
+            ? (stageRequest: Request, props: AppWorkerResponseStageProps) =>
+                handler.handleResponseStage(stageRequest, null, props)
+            : undefined,
+        );
+
+        expect(response.status).toBe(404);
+        expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(response.headers.get("x-subresource-mw")).toBe("1");
+        expect(response.headers.has(VINEXT_ROUTE_MISS_HEADER)).toBe(false);
+        if (method === "HEAD") {
+          expect(response.body).toBeNull();
+        } else {
+          await expect(response.text()).resolves.toBe("Not Found");
+        }
+      },
+    );
+
+    // A Worker returns the handler's Response as built, without a split
+    // stage's wrapper that drops HEAD bodies.
+    it.each(["GET", "HEAD"])(
+      "answers an unmatched subresource %s with the plain-text 404",
+      async (method) => {
+        const handler = createHandler({ configHeaders, matchRoute });
+
+        const response = await handler(
+          new Request("https://example.test/docs/missing.png", {
+            headers: { "sec-fetch-dest": "image" },
+            method,
+          }),
+          null,
+        );
+
+        expect(response.status).toBe(404);
+        expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        if (method === "HEAD") {
+          expect(response.body).toBeNull();
+        } else {
+          await expect(response.text()).resolves.toBe("Not Found");
+        }
+      },
+    );
 
     it("sends a staged RSC not-found without the rejected params", async () => {
       const handler = createHandler({
@@ -7425,12 +7539,15 @@ describe("createAppRscHandler", () => {
       null,
     );
 
+    // Both the direct request and the interception context canonicalize the
+    // unreserved `%66` to `f`, so both reach the static source and middleware
+    // sees the pathname an equality check compares with.
     expect(matchInterceptRoute).toHaveReturnedWith(
-      expect.objectContaining({ route: handlerRoutes.get("/:section/secret") }),
+      expect.objectContaining({ route: handlerRoutes.get("/feed/secret") }),
     );
     expect(direct.status).toBe(401);
     expect(intercepted.status).toBe(401);
-    expect(middlewarePaths).toEqual(["/%66eed/secret", "/%66eed/secret"]);
+    expect(middlewarePaths).toEqual(["/feed/secret", "/feed/secret"]);
     expect(dispatchMatchedPage).not.toHaveBeenCalled();
   });
 
@@ -8898,7 +9015,7 @@ describe("createAppRscHandler", () => {
       expectedBypass: true,
       expectedCacheControl: "no-store",
       label: "normalized target alias",
-      targetPathname: "/%70hotos/1",
+      targetPathname: "/photo%21s/1",
     },
   ])(
     "applies the expected cache policy to a verified interception-only $label",
@@ -11415,7 +11532,7 @@ describe("createAppRscHandler", () => {
     });
     const dispatchMatchedPage = vi.fn(async () => new Response("intercepted", { status: 200 }));
     const matchInterceptRoute = vi.fn((pathname: string, sourcePathname: string) => {
-      if (pathname !== "/photos/%5Fhidden" || sourcePathname !== "/feed/a%252Fb") return null;
+      if (pathname !== "/photos/%21hidden" || sourcePathname !== "/feed/a%252Fb") return null;
       return {
         interceptionSourceIsConcrete: true,
         route: sourceRoute,
@@ -11430,14 +11547,14 @@ describe("createAppRscHandler", () => {
     });
 
     const headers = createRscRequestHeaders({ interceptionContext: "/feed/a%252Fb" });
-    const rscUrl = await createRscRequestUrl("/docs/photos/%5Fhidden", headers);
+    const rscUrl = await createRscRequestUrl("/docs/photos/%21hidden", headers);
     const response = await handler(new Request(`https://example.test${rscUrl}`, { headers }), null);
 
     expect(response.status).toBe(200);
-    expect(matchInterceptRoute).toHaveBeenCalledWith("/photos/%5Fhidden", "/feed/a%252Fb", null);
+    expect(matchInterceptRoute).toHaveBeenCalledWith("/photos/%21hidden", "/feed/a%252Fb", null);
     expect(dispatchMatchedPage).toHaveBeenCalledWith(
       expect.objectContaining({
-        interceptionPathname: "/photos/%5Fhidden",
+        interceptionPathname: "/photos/%21hidden",
         params: { slug: "a%252Fb" },
         route: sourceRoute,
       }),
@@ -13155,15 +13272,29 @@ describe("createAppRscHandler", () => {
     expect(dispatchMatchedPage).not.toHaveBeenCalled();
   });
 
-  it("does not match config redirects through percent-encoded literal aliases", async () => {
-    const dispatchMatchedPage = vi.fn(async () => new Response("page", { status: 200 }));
+  it("matches config redirects through percent-encoded unreserved aliases", async () => {
+    // `%6F` is an unreserved `o`, canonicalized at the request boundary, so the
+    // alias cannot skip a redirect that its decoded spelling would take.
     const handler = createHandler({
       configHeaders: [],
       configRedirects: [{ source: "/old-about", destination: "/about", permanent: false }],
-      dispatchMatchedPage,
     });
 
     const response = await handler(new Request("https://example.test/docs/%6Fld-about"), null);
+
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe("/docs/about");
+  });
+
+  it("does not match config redirects through percent-encoded reserved aliases", async () => {
+    const dispatchMatchedPage = vi.fn(async () => new Response("page", { status: 200 }));
+    const handler = createHandler({
+      configHeaders: [],
+      configRedirects: [{ source: "/q&a", destination: "/about", permanent: false }],
+      dispatchMatchedPage,
+    });
+
+    const response = await handler(new Request("https://example.test/docs/q%26a"), null);
 
     expect(response.status).toBe(404);
     expect(response.headers.get("location")).toBeNull();
@@ -13250,10 +13381,11 @@ describe("createAppRscHandler", () => {
   it("preserves raw encoded spelling when normalizing trailing slashes", async () => {
     const handler = createHandler({ configHeaders: [], trailingSlash: true });
 
-    const response = await handler(new Request("https://example.test/docs/%61bout"), null);
+    // Only the unreserved `%61` is canonicalized; `%21` keeps its spelling.
+    const response = await handler(new Request("https://example.test/docs/%61bout%21"), null);
 
     expect(response.status).toBe(308);
-    expect(response.headers.get("location")).toBe("/docs/%61bout/");
+    expect(response.headers.get("location")).toBe("/docs/about%21/");
   });
 
   it("keeps the real status for config redirects on Pages data requests", async () => {
@@ -13730,6 +13862,27 @@ describe("createAppRscHandler", () => {
     expect(response.headers.get("location")).toBe(
       `https://example.test/docs/about?from=old&_rsc=${expectedHash}`,
     );
+  });
+
+  it("preserves the original request query on config redirects for RSC navigations (#5186)", async () => {
+    // A client navigation (RSC request) to /old-about?x=1 must land on the
+    // same URL as a document request does: Next.js resolve-routes.ts keeps
+    // the request query on the redirect destination in both cases.
+    const headers = createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" });
+    const expectedHash = await computeRscCacheBustingSearchParam(headers);
+    const handler = createHandler({
+      configHeaders: [],
+      configRedirects: [{ source: "/old-about", destination: "/about", permanent: true }],
+    });
+    const rscUrl = await createRscRequestUrl("/docs/old-about?x=1", headers);
+
+    const response = await handler(new Request(`https://example.test${rscUrl}`, { headers }), null);
+
+    expect(response.status).toBe(308);
+    const location = new URL(response.headers.get("location") ?? "", "https://example.test");
+    expect(location.pathname).toBe("/docs/about");
+    expect(location.searchParams.get("_rsc")).toBe(expectedHash);
+    expect(location.searchParams.get("x")).toBe("1");
   });
 
   it("preserves the original request query on config redirects for document requests (#1529)", async () => {
@@ -14634,7 +14787,7 @@ describe("createAppRscHandler", () => {
     );
   });
 
-  it("does not match config rewrites through percent-encoded literal aliases", async () => {
+  it("matches config rewrites through percent-encoded unreserved aliases", async () => {
     const dispatchMatchedPage = vi.fn(async () => new Response("page", { status: 200 }));
     const handler = createHandler({
       configHeaders: [],
@@ -14647,6 +14800,26 @@ describe("createAppRscHandler", () => {
     });
 
     const response = await handler(new Request("https://example.test/docs/%61lias"), null);
+
+    expect(response.status).toBe(200);
+    expect(dispatchMatchedPage).toHaveBeenCalledWith(
+      expect.objectContaining({ cleanPathname: "/about" }),
+    );
+  });
+
+  it("does not match config rewrites through percent-encoded reserved aliases", async () => {
+    const dispatchMatchedPage = vi.fn(async () => new Response("page", { status: 200 }));
+    const handler = createHandler({
+      configHeaders: [],
+      configRewrites: {
+        beforeFiles: [{ source: "/q&a", destination: "/about" }],
+        afterFiles: [],
+        fallback: [],
+      },
+      dispatchMatchedPage,
+    });
+
+    const response = await handler(new Request("https://example.test/docs/q%26a"), null);
 
     expect(response.status).toBe(404);
     expect(dispatchMatchedPage).not.toHaveBeenCalled();

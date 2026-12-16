@@ -30,6 +30,17 @@ vi.mock("../packages/vinext/src/utils/vite-version.js", async (importOriginal) =
 
 const temporaryDirectories: string[] = [];
 
+function getScanTransform(plugins: readonly Plugin[]) {
+  const plugin = plugins.find((candidate) => candidate.name === "vinext:typeof-window-scan");
+  if (!plugin?.transform || typeof plugin.transform === "function") {
+    throw new Error("vinext:typeof-window-scan transform hook not found");
+  }
+  const { handler } = plugin.transform;
+  return function (this: ThisParameterType<typeof handler>, code: string, id: string) {
+    return handler.call(this, code, id, { moduleType: "js", rawId: id, attributes: {} });
+  };
+}
+
 // Models plugin-rsc's scan-strip, which reduces a module to its static imports,
 // dynamic imports with a static specifier, and import.meta.glob calls.
 function scannedImports(code: string): string[] {
@@ -173,14 +184,7 @@ describe("typeof window compilation", () => {
       logLevel: "silent",
       plugins: [vinext({ react: false, rsc: false })],
     });
-    const plugin = builder.config.plugins.find(
-      (candidate) => candidate.name === "vinext:typeof-window-scan",
-    );
-    if (!plugin?.transform || typeof plugin.transform === "function") {
-      throw new Error("vinext:typeof-window-scan transform hook not found");
-    }
-
-    const transform = plugin.transform.handler;
+    const transform = getScanTransform(builder.config.plugins);
     const context = {
       environment: {
         config: {
@@ -222,6 +226,7 @@ describe("typeof window compilation", () => {
     async (nativeFolding) => {
       vi.mocked(assertSupportedViteVersion).mockReturnValueOnce({
         supportsNativeTypeofWindowFolding: nativeFolding,
+        supportsTopLevelTsconfig: true,
       });
       const root = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-typeof-window-scan-gate-"));
       temporaryDirectories.push(root);
@@ -231,14 +236,7 @@ describe("typeof window compilation", () => {
         logLevel: "silent",
         plugins: [vinext({ react: false, rsc: false })],
       });
-      const plugin = builder.config.plugins.find(
-        (candidate) => candidate.name === "vinext:typeof-window-scan",
-      );
-      if (!plugin?.transform || typeof plugin.transform === "function") {
-        throw new Error("vinext:typeof-window-scan transform hook not found");
-      }
-
-      const transform = plugin.transform.handler;
+      const transform = getScanTransform(builder.config.plugins);
       const environmentConfig = {
         build: { write: false },
         cacheDir: path.join(root, ".vite"),

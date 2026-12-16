@@ -159,6 +159,7 @@ export type CacheMetadataStub = DurableObjectStub & {
     tombstoneSequence?: number,
   ): Promise<TombstoneDrainResult>;
   retryPendingTombstones(): Promise<boolean>;
+  scheduleTombstoneFlush(): Promise<void>;
   listPendingEdgePurges(limit: number, tombstoneSequence?: number): Promise<PurgedEntry[]>;
   markTombstonesEdgePurged(entries: PurgedEntry[]): Promise<void>;
   markTombstonesEdgePurgedThrough(tombstoneSequence: number): Promise<void>;
@@ -581,22 +582,23 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
    */
   private async scheduleEdgeFlush(edgeFlushAt?: number): Promise<boolean> {
     try {
-      if (edgeFlushAt !== undefined) {
-        // A backlog's reruns replace the alarm, so its last run restores this flush.
-        const backlog = await this.ctx.storage.get<EdgeFlushBacklog>(EDGE_FLUSH_BACKLOG_KEY);
-        if (backlog && (backlog.flushAt ?? Infinity) > edgeFlushAt) {
-          await this.ctx.storage.put<EdgeFlushBacklog>(EDGE_FLUSH_BACKLOG_KEY, {
-            ...backlog,
-            flushAt: edgeFlushAt,
-          });
-        }
-      }
-      await this.scheduleCleanupAlarm(edgeFlushAt ?? Date.now() + ORPHAN_CLEANUP_RETRY_MS);
+      if (edgeFlushAt !== undefined) await this.scheduleFlush(edgeFlushAt);
+      else await this.scheduleCleanupAlarm(Date.now() + ORPHAN_CLEANUP_RETRY_MS);
       return edgeFlushAt !== undefined;
     } catch (error) {
       this.logCleanupFailure(error);
       return false;
     }
+  }
+
+  /** Schedule the alarm to send the edge work queued so far at `flushAt`. */
+  private async scheduleFlush(flushAt: number): Promise<void> {
+    // A backlog's reruns replace the alarm, so its last run restores this flush.
+    const backlog = await this.ctx.storage.get<EdgeFlushBacklog>(EDGE_FLUSH_BACKLOG_KEY);
+    if (backlog && (backlog.flushAt ?? Infinity) > flushAt) {
+      await this.ctx.storage.put<EdgeFlushBacklog>(EDGE_FLUSH_BACKLOG_KEY, { ...backlog, flushAt });
+    }
+    await this.scheduleCleanupAlarm(flushAt);
   }
 
   private logCleanupFailure(error: unknown): void {
@@ -851,16 +853,23 @@ export class CacheMetadata extends DurableObject<CacheMetadataEnv> {
         }),
       );
       // Work queued since this started keeps an earlier flush it scheduled, and work queued during
-      // a backlog the flush it recorded.
+      // a backlog the flush it recorded. A flush already due is retried like the failed run, so a
+      // failure doesn't rerun at once.
       const backlog = await this.ctx.storage.get<EdgeFlushBacklog>(EDGE_FLUSH_BACKLOG_KEY);
-      await this.scheduleCleanupAlarm(
-        Math.min(backlog?.flushAt ?? Infinity, Date.now() + ORPHAN_CLEANUP_RETRY_MS),
-      );
+      const now = Date.now();
+      const flushAt =
+        backlog?.flushAt !== undefined && backlog.flushAt > now ? backlog.flushAt : Infinity;
+      await this.scheduleCleanupAlarm(Math.min(flushAt, now + ORPHAN_CLEANUP_RETRY_MS));
     }
   }
 
   async retryPendingTombstones(): Promise<boolean> {
     return (await this.flushPendingTombstones()).state !== "none";
+  }
+
+  /** Run the alarm now, to write the R2 updates and send the edge work a caller left queued. */
+  async scheduleTombstoneFlush(): Promise<void> {
+    await this.scheduleFlush(Date.now());
   }
 
   /** Whether R2 or edge work is left once this run's batch is flushed, and why. */

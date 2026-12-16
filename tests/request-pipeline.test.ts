@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vite-plus/test";
 import {
   canonicalizeRequestPathname,
+  canonicalizeRequestUrl,
   canonicalizeRequestUrlPathname,
   cloneRequestWithHeaders,
   cloneRequestWithUrl,
@@ -64,9 +65,39 @@ describe("canonicalizeRequestPathname", () => {
     expect(canonicalizeRequestPathname("/docs/.%2e/about")).toBe("/about");
   });
 
-  it("preserves every unrelated percent escape byte-for-byte", () => {
-    for (const pathname of ["/%61bout/", "/dynamic/a%2561/b%2Fc", "/%2f", "/%5c", "/%252f"]) {
+  it("decodes percent-encoded unreserved characters (RFC 3986 section 6.2.2.2)", () => {
+    expect(canonicalizeRequestPathname("/%61bout/")).toBe("/about/");
+    expect(canonicalizeRequestPathname("/%61%64%6D%69%6E")).toBe("/admin");
+    expect(canonicalizeRequestPathname("/a%2Db%2ec%5Fd%7e/%30%39%5A")).toBe("/a-b.c_d~/09Z");
+    // A decoded dot segment resolves like a literal one.
+    expect(canonicalizeRequestPathname("/x/%2E%2E/%61bout")).toBe("/about");
+  });
+
+  it("preserves every reserved, non-ASCII, and double-encoded escape byte-for-byte", () => {
+    for (const pathname of [
+      "/dynamic/a%2561/b%2Fc",
+      "/%2f",
+      "/%5c",
+      "/%252f",
+      "/caf%C3%A9",
+      "/caf%c3%a9",
+      "/a%3Ab%40c%20d%21%2B",
+      "/%2561dmin",
+      "/admin%2F..",
+    ]) {
       expect(canonicalizeRequestPathname(pathname)).toBe(pathname);
+    }
+  });
+
+  it("never forms a new escape from a decoded hex digit, so a second pass is a no-op", () => {
+    for (const pathname of ["/%%361dmin", "/%6%31dmin", "/x/%2%46"]) {
+      expect(canonicalizeRequestPathname(pathname)).toBe(pathname);
+    }
+    // An escape after a complete one still decodes.
+    expect(canonicalizeRequestPathname("/%41%36")).toBe("/A6");
+    for (const pathname of ["/%61dmin", "/%%361dmin", "/x/%%32%46", "/%41%36%31", "/%25%36%31"]) {
+      const once = canonicalizeRequestPathname(pathname);
+      expect(canonicalizeRequestPathname(once)).toBe(once);
     }
   });
 
@@ -1892,6 +1923,41 @@ describe("cloneRequestWithHeaders", () => {
     expect(cloned.method).toBe("GET");
     expect(cloned.body).toBeNull();
     expect(cloned.headers.get("accept")).toBe("text/html");
+  });
+});
+
+// ── canonicalizeRequestUrl ───────────────────────────────────────────────
+
+describe("canonicalizeRequestUrl", () => {
+  it("returns an already canonical request as is", () => {
+    const request = new Request("https://example.com/caf%C3%A9/a%2Fb?x=%61");
+    expect(canonicalizeRequestUrl(request)).toBe(request);
+  });
+
+  it("decodes unreserved pathname escapes and keeps the query, method, and body", async () => {
+    const canonical = canonicalizeRequestUrl(
+      new Request("https://example.com/%61dmin/caf%C3%A9?x=%61#section", {
+        method: "POST",
+        body: "payload",
+      }),
+    );
+    expect(canonical.url).toBe("https://example.com/admin/caf%C3%A9?x=%61");
+    expect(canonical.method).toBe("POST");
+    expect(await canonical.text()).toBe("payload");
+  });
+
+  it("follows the request's abort signal", () => {
+    for (const url of ["https://example.com/%61dmin", "https://example.com/%61dmin#section"]) {
+      const controller = new AbortController();
+      const canonical = canonicalizeRequestUrl(new Request(url, { signal: controller.signal }));
+      controller.abort();
+      expect(canonical.signal.aborted).toBe(true);
+    }
+  });
+
+  it("only drops the fragment when the pathname is already canonical", () => {
+    const canonical = canonicalizeRequestUrl(new Request("https://example.com/a%2Fb#section"));
+    expect(canonical.url).toBe("https://example.com/a%2Fb");
   });
 });
 

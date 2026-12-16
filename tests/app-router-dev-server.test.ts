@@ -24,6 +24,10 @@ const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/root-layout-not-found-redirect",
 );
+const MULTIPLE_ROOT_LAYOUTS_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-multiple-root-layouts",
+);
 
 function decodeHtmlText(text: string): string {
   return text
@@ -1265,6 +1269,93 @@ describe("App Router integration", () => {
     expect(html).toContain('<html lang="en">');
   });
 
+  // Ported from Next.js: test/e2e/app-dir/not-found-non-document-dynamic
+  // (router-server.ts answers with `isNonHtmlSecFetchDest()`, Next.js 16.5).
+  it("returns a plain-text 404 for subresource requests to unmatched routes", async () => {
+    for (const dest of ["image", "font", "manifest", "script", "style"]) {
+      for (const method of ["GET", "HEAD"]) {
+        // A next.config rule sets a public Cache-Control on this path. In dev,
+        // Vite's asset plugin answers a script request for an asset extension
+        // (below), so the script request asks for a path without one.
+        const pathname = dest === "script" ? "missing" : "missing.png";
+        const res = await fetch(`${baseUrl}/subresource-404/${pathname}`, {
+          method,
+          headers: { "sec-fetch-dest": dest },
+        });
+        expect(res.status, `${method} ${dest}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+    }
+
+    // Documents, frames and fetch() requests still get the not-found page.
+    for (const dest of ["document", "iframe", "empty"]) {
+      const res = await fetch(`${baseUrl}/does-not-exist`, { headers: { "sec-fetch-dest": dest } });
+      expect(res.status, dest).toBe(404);
+      expect(await res.text()).toContain("404 - Page Not Found");
+    }
+
+    // As in Next.js, the request headers middleware leaves decide.
+    const added = await fetch(`${baseUrl}/subresource-404/mw-add-dest.png`);
+    expect(added.status).toBe(404);
+    expect(added.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await added.text()).toBe("Not Found");
+    const deleted = await fetch(`${baseUrl}/subresource-404/mw-delete-dest.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(deleted.status).toBe(404);
+    expect(await deleted.text()).toContain("404 - Page Not Found");
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    const overridden = await fetch(`${baseUrl}/subresource-404/mw-status.png`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(overridden.status).toBe(404);
+    expect(overridden.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(overridden.headers.get("x-subresource-mw")).toBe("1");
+    expect(await overridden.text()).toBe("Not Found");
+
+    // Next.js routes a dynamicParams = false rejection on to the same 404
+    // case (NoFallbackError). Here fallback rewrites remain, so routing
+    // resumes past the rejected page and route handler before the miss.
+    for (const pathname of [
+      "/encoded-parity/static/unlisted",
+      "/metadata-static-params/unlisted-draft/data",
+    ]) {
+      const rejected = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(rejected.status, pathname).toBe(404);
+      expect(rejected.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(await rejected.text()).toBe("Not Found");
+    }
+    const rejectedDocument = await fetch(`${baseUrl}/encoded-parity/static/unlisted`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(rejectedDocument.status).toBe(404);
+    expect(await rejectedDocument.text()).toContain("404 - Page Not Found");
+
+    // Vite dev only: its asset plugin answers a script request for an asset
+    // extension with the asset's URL module before vinext sees it. It renders
+    // no page; production sends the plain-text 404 (production server test).
+    const viteAsset = await fetch(`${baseUrl}/subresource-404/missing.png`, {
+      headers: { "sec-fetch-dest": "script" },
+    });
+    expect(viteAsset.status).toBe(200);
+    expect(viteAsset.headers.get("content-type")).toBe("text/javascript");
+    expect(await viteAsset.text()).toMatch(
+      /^export default "\/@fs\/subresource-404\/missing\.png"/,
+    );
+
+    // A matched route is not affected.
+    const matched = await fetch(`${baseUrl}/about`, { headers: { "sec-fetch-dest": "image" } });
+    expect(matched.status).toBe(200);
+    expect(matched.headers.get("content-type")).toContain("text/html");
+  });
+
   it("notFound() from Server Component returns 404", async () => {
     const res = await fetch(`${baseUrl}/notfound-test`);
     expect(res.status).toBe(404);
@@ -1445,6 +1536,21 @@ describe("App Router integration", () => {
     expect(location).toBeTruthy();
     expect(location).toContain("/about");
     expect(location).toContain("_rsc=abc123");
+  });
+
+  // Issue #5186: the RSC navigation keeps the original request query on the
+  // config-redirect Location, as a document request does, so `<Link>` and a
+  // full page load to the same URL land on the same destination.
+  it("preserves the original request query on config-redirect Location for RSC navigations (#5186)", async () => {
+    const res = await fetch(`${baseUrl}/old-about?x=1&_rsc=abc123`, {
+      redirect: "manual",
+      headers: { Accept: "text/x-component", RSC: "1" },
+    });
+    expect(res.status).toBe(308);
+    const location = new URL(res.headers.get("location") ?? "", baseUrl);
+    expect(location.pathname).toBe("/about");
+    expect(location.searchParams.get("x")).toBe("1");
+    expect(location.searchParams.has("_rsc")).toBe(true);
   });
 
   // Ported from Next.js: test/e2e/app-dir/rsc-redirect/rsc-redirect.test.ts
@@ -2838,6 +2944,67 @@ describe("App Router integration", () => {
   });
 });
 
+// Ported from Next.js: router-server.ts handles the NoFallbackError a
+// dynamicParams = false rejection throws (app-page-runtime.ts, app-route.ts)
+// by routing on, and a subresource request reaching its 404 case gets the
+// plain-text 404 (`isNonHtmlSecFetchDest()`).
+describe("App Router dynamicParams = false rejections of subresource requests", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    // No fallback rewrites, so the rejecting route answers the miss itself.
+    ({ server, baseUrl } = await startFixtureServer(MULTIPLE_ROOT_LAYOUTS_FIXTURE_DIR, {
+      appRouter: true,
+    }));
+  }, 30000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("returns a plain-text 404 without rendering the not-found page", async () => {
+    for (const pathname of ["/closed/unlisted", "/closed-data/unlisted"]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          method,
+          headers: { "sec-fetch-dest": "image" },
+        });
+        expect(res.status, `${method} ${pathname}`).toBe(404);
+        expect(res.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        expect(await res.text()).toBe(method === "GET" ? "Not Found" : "");
+      }
+
+      // A document still gets the not-found page.
+      const document = await fetch(`${baseUrl}${pathname}`, {
+        headers: { "sec-fetch-dest": "document" },
+      });
+      expect(document.status, pathname).toBe(404);
+      expect(await document.text()).toContain("app not found");
+    }
+
+    // As in Next.js's 404 case, the status and content type win over a
+    // middleware next() status and headers; its other headers stay.
+    for (const pathname of ["/closed/mw-status", "/closed-data/mw-status"]) {
+      const res = await fetch(`${baseUrl}${pathname}`, { headers: { "sec-fetch-dest": "image" } });
+      expect(res.status, pathname).toBe(404);
+      expect(res.headers.get("content-type"), pathname).toBe("text/plain; charset=utf-8");
+      expect(res.headers.get("x-subresource-mw"), pathname).toBe("1");
+      expect(await res.text()).toBe("Not Found");
+    }
+
+    // A listed param is not affected.
+    const listed = await fetch(`${baseUrl}/closed-data/listed`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toBe("closed data listed");
+  });
+});
+
 describe("App Router route-miss root layout redirects", () => {
   let server: ViteDevServer;
   let baseUrl: string;
@@ -3100,7 +3267,7 @@ describe("App Router public files whose route starts with basePath in dev", () =
   });
 
   // Next.js routes `_next/data` by the raw page path, like the page request:
-  // an encoded locale names no locale and dynamic params decode once.
+  // a reserved-escaped spelling stays raw and dynamic params decode once.
   it("routes Pages data requests by the raw page path behind basePath and i18n", async () => {
     const html = await (await fetch(`${baseUrl}/docs/pages-to-app/x`)).text();
     const buildId = html.match(/"buildId":"([^"]+)"/)?.[1];
@@ -3113,18 +3280,20 @@ describe("App Router public files whose route starts with basePath in dev", () =
       expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a%61" } });
     }
 
+    // Unreserved escapes are canonicalized at the request boundary, so
+    // `%66r` is the `fr` locale, `%70ages` the `pages` segment, and
+    // `_next/%64ata` the `_next/data` prefix, for middleware and routing alike.
     for (const page of ["%66r/pages-to-app/a", "%70ages-to-app/a"]) {
       const res = await fetch(dataUrl(page));
-      expect(res.status, page).toBeLessThan(500);
-      expect(await res.text(), page).not.toContain("pageProps");
+      expect(res.status, page).toBe(200);
+      expect((await res.json()).pageProps, page).toEqual({ params: { slug: "a" } });
     }
 
-    // An encoded `_next/data` prefix is an ordinary page path, as in production.
     const encodedPrefix = await fetch(
       `${baseUrl}/docs/_next/%64ata/${buildId}/pages-to-app/a.json`,
     );
-    expect(encodedPrefix.status).toBe(404);
-    expect(await encodedPrefix.text()).not.toContain("pageProps");
+    expect(encodedPrefix.status).toBe(200);
+    expect((await encodedPrefix.json()).pageProps).toEqual({ params: { slug: "a" } });
   });
 
   // Next.js parses every rewrite destination as a URL, so the static
