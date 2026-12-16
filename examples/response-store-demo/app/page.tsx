@@ -8,8 +8,9 @@ export default function HomePage() {
     <main>
       <h1>vinext cache adapters</h1>
       <p className="tagline">
-        vinext persists ISR and <code>&quot;use cache&quot;</code> values through the configured Cloudflare
-        cache adapters. This demo is deployed with both Workers Response Store and Workers Cache +
+        vinext persists ISR and <code>&quot;use cache: remote&quot;</code> values through the configured
+        Cloudflare cache adapters; plain <code>&quot;use cache&quot;</code> stays in each isolate&apos;s
+        memory, as in Next.js. This demo is deployed with both Workers Response Store and Workers Cache +
         KV.
       </p>
 
@@ -56,8 +57,9 @@ export default function HomePage() {
             <span className="badge">Data</span> Use cache
           </h3>
           <p>
-            A dynamic page runs for every request while a <code>&quot;use cache&quot;</code> function keeps
-            the same UUID in the configured data cache.
+            A dynamic page runs for every request while a{" "}
+            <code>&quot;use cache: remote&quot;</code> function keeps the same UUID in the configured
+            data cache.
           </p>
           <Link prefetch={false} href="/use-cache">Open /use-cache &rarr;</Link>
         </div>

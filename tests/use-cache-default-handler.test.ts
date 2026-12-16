@@ -489,6 +489,50 @@ describe('"use cache" handler routing without an adapter', () => {
     }
   });
 
+  // A response entry sizes plain "use cache" before its user modules evaluate,
+  // then configures the data handler in its body. A page or instrumentation that
+  // ran "use cache" at top level in between keeps its entry.
+  it("keeps a top-level entry when the response entry configures the memory handler", async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+      "vinext.useCacheDefaultHandler",
+      "vinext.useCacheDefaultHandlerMaxSize",
+      "vinext.implicitFallbackCacheHandler",
+      "vinext.implicitFallbackCacheHandlerMaxSize",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      const size = { cacheMaxMemorySize: 50 * 1024 * 1024 };
+      configureUseCacheMemorySize(size);
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheTag("top-level-tag");
+        return `value-${++runs}`;
+      }, "test:top-level-before-response-entry-body");
+
+      expect(await cached()).toBe("value-1");
+      const before = getUseCacheHandler("");
+      configureMemoryCacheHandler(size);
+      expect(getUseCacheHandler("")).toBe(before);
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(runs).toBe(1);
+
+      // Its tag markers are still reached by revalidateTag.
+      await inRequest(async () => revalidateTag("top-level-tag", { expire: 0 }));
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+    } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
   it("sizes the fallback memory handler in a stage that never configures it", async () => {
     // A request-only stage (middleware, instrumentation) with no adapter: only
     // configureUseCacheMemorySize ran, and no data handler is registered yet.

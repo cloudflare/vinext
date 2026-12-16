@@ -635,6 +635,10 @@ export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions)
   configureUseCacheMemorySize(options);
   const current = globalHandlers[HANDLER_KEY];
   if (current && !(current instanceof MemoryCacheHandler)) return;
+  // A fallback still active here was made at this size (another size was just
+  // dropped): a user module ran "use cache" at top level after the entry's
+  // prelude sized it. Keep it, with its entries and tag markers.
+  if (current && current === globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY]) return;
   globalHandlers[HANDLER_KEY] = new MemoryCacheHandler(options);
 }
 
