@@ -197,7 +197,8 @@ function normalizeRoutePattern(pattern: string): string {
   return removeTrailingSlash(pattern);
 }
 
-export function validateRoutePatterns(patterns: readonly string[]): void {
+/** Validate internal patterns and return their Next.js paths in matching order. */
+export function validateRoutePatterns(patterns: readonly string[]): string[] {
   const root = new UrlNode();
   const seenPatterns = new Set<string>();
   for (const pattern of patterns) {
@@ -210,5 +211,5 @@ export function validateRoutePatterns(patterns: readonly string[]): void {
     seenPatterns.add(normalizedPattern);
     root.insert(patternToNextFormat(normalizedPattern));
   }
-  root.smoosh();
+  return root.smoosh();
 }

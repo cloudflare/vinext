@@ -29,6 +29,7 @@ import {
   getSortedRoutes,
   validateRoutePatterns,
 } from "../packages/vinext/src/routing/route-validation.js";
+import { matchPagesPattern } from "../packages/vinext/src/shims/internal/pages-data-url.js";
 import { sortRoutes } from "../packages/vinext/src/routing/utils.js";
 import { toSlash } from "pathslash";
 
@@ -59,6 +60,45 @@ describe("Pages Router route sorting", () => {
 
     if (dynamicIdx !== -1 && catchAllIdx !== -1) {
       expect(dynamicIdx).toBeLessThan(catchAllIdx);
+    }
+  });
+
+  it("matches a prefixed optional catch-all before a root catch-all on client and server", async () => {
+    const pagesDir = await makeTempDir("vinext-pages-catch-all-");
+    try {
+      await fs.mkdir(path.join(pagesDir, "docs"));
+      await fs.writeFile(path.join(pagesDir, "[...slug].tsx"), "");
+      await fs.writeFile(path.join(pagesDir, "docs", "[[...path]].tsx"), "");
+
+      const routes = await pagesRouter(pagesDir);
+      const patterns = routes.map((route) => patternToNextFormat(route.pattern));
+      for (const [url, expected] of [
+        ["/docs", "/docs/[[...path]]"],
+        ["/docs/start", "/docs/[[...path]]"],
+        ["/other", "/[...slug]"],
+      ]) {
+        const server = matchRoute(url, routes);
+        expect(server && patternToNextFormat(server.route.pattern)).toBe(expected);
+        expect(matchPagesPattern(url, patterns)?.pattern).toBe(expected);
+      }
+    } finally {
+      invalidateRouteCache(pagesDir);
+      await fs.rm(pagesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps literal and dynamic pages with the same bracket path", async () => {
+    const pagesDir = await makeTempDir("vinext-pages-literal-brackets-");
+    try {
+      await fs.writeFile(path.join(pagesDir, "%5Bid%5D.tsx"), "");
+      await fs.writeFile(path.join(pagesDir, "[id].tsx"), "");
+
+      const routes = await pagesRouter(pagesDir);
+      expect(matchRoute("/[id]", routes)?.route.filePath).toBe(canonical(pagesDir, "%5Bid%5D.tsx"));
+      expect(matchRoute("/42", routes)?.route.filePath).toBe(canonical(pagesDir, "[id].tsx"));
+    } finally {
+      invalidateRouteCache(pagesDir);
+      await fs.rm(pagesDir, { recursive: true, force: true });
     }
   });
 
