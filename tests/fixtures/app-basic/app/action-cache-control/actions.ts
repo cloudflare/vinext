@@ -14,3 +14,11 @@ export async function failAction(): Promise<void> {
 export async function redirectToConfigPolicy(): Promise<void> {
   redirect("/action-cache-control/config-policy");
 }
+
+export async function redirectExternally(): Promise<void> {
+  redirect("https://example.com/action-redirect");
+}
+
+export async function redirectToRouteHandler(): Promise<void> {
+  redirect("/api/hello");
+}

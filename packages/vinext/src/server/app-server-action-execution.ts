@@ -1756,13 +1756,16 @@ export async function handleServerActionRscRequest<
       // As in Next.js, a fetch action's redirect is not an HTTP redirect: the
       // client reads x-action-redirect, so the response stays 200 whether or
       // not it streams the target's render. Only the progressive form POST
-      // answers 303 with a Location header.
+      // answers 303 with a Location header. redirectHeaders already holds the
+      // source path's config headers, so every branch is marked as applied.
       if (!redirectTarget) {
         options.clearRequestContext();
-        return new Response(null, {
-          status: 200,
-          headers: withoutRscBodyHeaders(redirectHeaders),
-        });
+        return markAppRscResponseConfigHeadersApplied(
+          new Response(null, {
+            status: 200,
+            headers: withoutRscBodyHeaders(redirectHeaders),
+          }),
+        );
       }
 
       let targetResponse: Response | null = null;
@@ -1799,10 +1802,12 @@ export async function handleServerActionRscRequest<
       ) {
         targetResponse?.body?.cancel().catch(() => {});
         options.clearRequestContext();
-        return new Response(null, {
-          status: 200,
-          headers: withoutRscBodyHeaders(redirectHeaders),
-        });
+        return markAppRscResponseConfigHeadersApplied(
+          new Response(null, {
+            status: 200,
+            headers: withoutRscBodyHeaders(redirectHeaders),
+          }),
+        );
       }
 
       mergeActionRedirectTargetHeaders(redirectHeaders, targetResponse.headers);

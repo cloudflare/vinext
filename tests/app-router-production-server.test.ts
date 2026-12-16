@@ -2098,6 +2098,44 @@ describe("App Router Production server (startProdServer)", () => {
     expect(await forwarded.text()).toContain("action-cache-control-config-policy");
   });
 
+  it("sends a config cookie once on a fetch action redirect without a Flight body", async () => {
+    const pathname = "/action-cache-control/config-cookie";
+    const html = await (await fetch(`${baseUrl}${pathname}`)).text();
+    const actionIds = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)].map((match) => match[1]);
+    const cases: Array<[string, string]> = [
+      ["redirectExternally", "https://example.com/action-redirect"],
+      ["redirectToRouteHandler", "/api/hello"],
+    ];
+    for (const [name, target] of cases) {
+      const id = actionIds.find((candidate) => candidate.endsWith(`#${name}`));
+      expect(id, name).toBeDefined();
+      const res = await fetch(`${baseUrl}${pathname}`, {
+        method: "POST",
+        headers: {
+          Accept: "text/x-component",
+          "Content-Type": "text/plain;charset=UTF-8",
+          "Next-Action": id!,
+          Origin: baseUrl,
+        },
+        body: "[]",
+        redirect: "manual",
+      });
+      expect({
+        name,
+        status: res.status,
+        redirect: res.headers.get("x-action-redirect"),
+        cookies: res.headers.getSetCookie(),
+        body: await res.text(),
+      }).toEqual({
+        name,
+        status: 200,
+        redirect: target,
+        cookies: ["config-cookie=1; Path=/"],
+        body: "",
+      });
+    }
+  });
+
   it("redirects header-only RSC requests at canonical page URLs to cache-separated Flight URLs", async () => {
     const res = await fetch(`${baseUrl}/about`, {
       headers: { Accept: "text/x-component", RSC: "1" },
