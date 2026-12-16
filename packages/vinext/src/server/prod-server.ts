@@ -77,7 +77,7 @@ import {
   isNextDataPathname,
   parseNextDataPathname,
   shouldAddTrailingSlashToPagesDataPath,
-  buildNextDataNotFoundResponse,
+  buildStaleNextDataNotFoundResponse,
   encodeUrlParserIgnoredCharacters,
   urlParserCreatesPagesDataPath,
 } from "./pages-data-route.js";
@@ -2796,7 +2796,10 @@ async function createPagesRouterRequestHandler(
         if (!dataMatch) {
           // Wrong buildId (or malformed) — surface a JSON 404 so the client
           // hard-navigates instead of silently rendering an empty page.
-          const notFound = buildNextDataNotFoundResponse();
+          const notFound = buildStaleNextDataNotFoundResponse(
+            req.method,
+            req.headers["sec-fetch-dest"],
+          );
           if (!skipProxyUrlNormalize) {
             await sendWebResponse(notFound, req, res, compress);
             return;

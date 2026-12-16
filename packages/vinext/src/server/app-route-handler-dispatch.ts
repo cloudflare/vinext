@@ -15,6 +15,7 @@ import {
   getActiveDraftModeState,
   getAndClearPendingCookies,
   getDraftModeCookieHeader,
+  getHeadersContext,
   isDraftModeRequest,
   markDynamicUsage,
   restoreDraftModeCookieHeader,
@@ -29,7 +30,11 @@ import {
   runWithRequestContext,
 } from "vinext/shims/unified-request-context";
 import { coalesceOnDemandResponse, type ISRCacheEntry } from "./isr-cache.js";
-import { notFoundResponse } from "./http-error-responses.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundResponse,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import {
   getAppRouteHandlerRevalidateSeconds,
   hasAppRouteHandlerDefaultExport,
@@ -330,6 +335,23 @@ async function dispatchAppRouteHandlerImpl(
       if (initialDraftModeCookie) restoreDraftModeCookieHeader(initialDraftModeCookie);
       // Routing discards this response, so it marks nothing for the request.
       return new Response(null, { status: 404 });
+    }
+    // Next.js routes the rejection on to router-server.ts's 404 case, where a
+    // subresource (an image, a font...) gets the plain-text 404 instead of
+    // the not-found page (`isNonHtmlSecFetchDest()`).
+    if (
+      isNonHtmlSubresourceRequest(
+        options.request.method,
+        (getHeadersContext()?.headers ?? options.request.headers).get("sec-fetch-dest"),
+      )
+    ) {
+      // Like Next.js, keep the staged cookies and middleware headers, but its
+      // 404 case sets the status and content type after middleware's.
+      const finalized = finalizeFrameworkResponse(notFoundStaticAssetResponse());
+      finalized.body?.cancel().catch(() => {});
+      return markRouteMissResponse(
+        notFoundStaticAssetResponse(finalized.headers, options.request.method),
+      );
     }
     if (!options.renderNotFound) {
       return markRouteMissResponse(finalizeFrameworkResponse(notFoundResponse()));
