@@ -118,8 +118,16 @@ export type CacheHandler = {
 const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
 type IsolateLocalStorage = "memory" | "none";
 
+/**
+ * Marks the no-op handler prerendering installs, which turns plain "use cache"
+ * off. A `Symbol.for` brand for the same reason as the one above; a memory
+ * handler sized zero keeps nothing either, but an app's is an adapter.
+ */
+const NO_OP_HANDLER = Symbol.for("vinext.noOpCacheHandler");
+
 export class NoOpCacheHandler implements CacheHandler {
   readonly [ISOLATE_LOCAL_HANDLER]: IsolateLocalStorage = "none";
+  readonly [NO_OP_HANDLER] = true;
 
   async get(_key: string, _ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     return null;
@@ -483,6 +491,10 @@ function isFrameworkMemoryHandler(handler: CacheHandler): boolean {
   );
 }
 
+function isNoOpHandler(handler: CacheHandler): boolean {
+  return (handler as Partial<Record<typeof NO_OP_HANDLER, unknown>>)[NO_OP_HANDLER] === true;
+}
+
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
   private loadedHandler: CacheHandler | undefined;
@@ -597,8 +609,13 @@ export function getUseCacheHandler(kind: string): CacheHandler {
   const isDefaultKind = kind === "" || kind === "default";
   if (!isDefaultKind) return dataHandler;
   const storage = isolateLocalStorage(dataHandler);
-  // The no-op handler (prerendering) turns the default kind off.
-  if (storage === "none") return dataHandler;
+  // The no-op handler (prerendering) turns the default kind off, and vinext's own
+  // memory handler sized zero keeps nothing, like Next's
+  // `createDefaultCacheHandler(0)`. A zero-sized memory handler an app registers
+  // or sets is an adapter: plain "use cache" gets a store of its own below.
+  if (isNoOpHandler(dataHandler) || (storage === "none" && isFrameworkMemoryHandler(dataHandler))) {
+    return dataHandler;
+  }
   // A data handler registered later, an in-memory one included, doesn't take the
   // store plain "use cache" already has (instrumentation and middleware can run
   // first, or a lazy adapter can fall back to memory): its entries and tag

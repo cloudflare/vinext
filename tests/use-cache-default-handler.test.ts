@@ -550,6 +550,47 @@ describe('"use cache" handler routing without an adapter', () => {
     }
   });
 
+  // Only prerendering's no-op handler turns plain "use cache" off: an app's
+  // zero-sized memory handler is an adapter like any other.
+  it('gives plain "use cache" its own store beside a zero-sized memory handler an app registers', async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+      "vinext.useCacheDefaultHandler",
+      "vinext.implicitFallbackCacheHandler",
+      "vinext.implicitFallbackCacheHandlerMaxSize",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      const registered = new MemoryCacheHandler(0);
+      registerDataCacheHandler(() => registered);
+      expect(getDataCacheHandler()).toBe(registered);
+
+      let runs = 0;
+      const plain = registerCachedFunction(
+        async () => `plain-${++runs}`,
+        "test:plain-after-zero-memory-adapter",
+      );
+
+      expect(getUseCacheHandler("")).not.toBe(registered);
+      expect(getUseCacheHandler("remote")).toBe(registered);
+      expect(await inDynamicRender(() => plain())).toBe("plain-1");
+      expect(await inDynamicRender(() => plain())).toBe("plain-1");
+      expect(runs).toBe(1);
+      expect(getUseCacheHandlers()).toContain(getUseCacheHandler(""));
+    } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
   it("doesn't serve an expire 0 entry made before an adapter is registered", async () => {
     const keys = [
       "vinext.cacheHandler",
@@ -709,7 +750,10 @@ describe('"use cache" handler routing without an adapter', () => {
         set: async () => {},
         revalidateTag: async () => {},
       },
-      { [Symbol.for("vinext.isolateLocalCacheHandler")]: "none" },
+      {
+        [Symbol.for("vinext.isolateLocalCacheHandler")]: "none",
+        [Symbol.for("vinext.noOpCacheHandler")]: true,
+      },
     );
     expect(foreign instanceof NoOpCacheHandler).toBe(false);
     setDataCacheHandler(foreign);
