@@ -95,16 +95,11 @@ function withRouteMissCacheControl(response: Response): Response {
     applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
     return response;
   } catch {
-    const headers = new Headers(response.headers);
-    applyCdnResponseHeaders(headers, { cacheControl: NEVER_CACHE_CONTROL });
-    return preserveFullyBufferedBodyMetadata(
-      response,
-      new Response(response.body, {
-        headers,
-        status: response.status,
-        statusText: response.statusText,
-      }),
-    );
+    // Workerd accepts a Response as ResponseInit and keeps its cf and
+    // encodeBody, so an already encoded body isn't encoded again.
+    const rebuilt = new Response(response.body, response as ResponseInit);
+    applyCdnResponseHeaders(rebuilt.headers, { cacheControl: NEVER_CACHE_CONTROL });
+    return preserveFullyBufferedBodyMetadata(response, rebuilt);
   }
 }
 
@@ -1345,9 +1340,13 @@ export async function runPagesRequest(
       headers.set("content-type", "application/json");
       headers.set("x-nextjs-matched-path", matchResolvedPathname(pathname));
       const notFoundResponse = new Response("{}", { status: 200, headers });
+      const mergedNotFound = mergeHeaders(notFoundResponse, matchedPathHeaders, undefined);
       return {
         type: "response",
-        response: mergeHeaders(notFoundResponse, matchedPathHeaders, undefined),
+        // Next.js sets the route miss's never-cache policy before answering
+        // this `{}` (router-server.ts, "404 case", then invokeRender), over
+        // middleware and next.config headers.
+        response: deps.matchPageRoute ? withRouteMissCacheControl(mergedNotFound) : mergedNotFound,
         defaultContentType: "application/json",
       };
     }
