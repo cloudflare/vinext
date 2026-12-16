@@ -177,7 +177,7 @@ import {
   normalizeTrailingSlash,
   normalizeTrailingSlashPathname,
   resolvePublicFileRoute,
-  stripRequestUrlFragment,
+  canonicalizeRequestUrl,
 } from "./request-pipeline.js";
 import {
   matchPrerenderRouteParamsPayload,
@@ -1457,11 +1457,15 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     return resolveInvalidRscCacheBustingRequest({ isRscRequest, request });
   };
 
-  const runMiddleware = isOnDemandRevalidateRequest(
-    request.headers.get(PRERENDER_REVALIDATE_HEADER),
-  )
-    ? undefined
-    : options.runMiddleware;
+  // Like Next.js, middleware doesn't run for an authenticated on-demand
+  // revalidation, or for the build's own prerender of a page: the export
+  // worker renders the route directly, so a proxy that redirects the concrete
+  // path (next-intl's `localePrefix: "never"`) can't fail the build.
+  const runMiddleware =
+    isOnDemandRevalidateRequest(request.headers.get(PRERENDER_REVALIDATE_HEADER)) ||
+    getRequestExecutionContext()?.isBuildPrerender === true
+      ? undefined
+      : options.runMiddleware;
   // Branch the exact downstream body owner before creating URL aliases. URL
   // reconstruction shares a stream; cloning an alias would lock the body still
   // referenced by `request` and break the subsequent action/route-handler read.
@@ -3732,8 +3736,9 @@ export function createAppRscRequestHandler<TRoute extends AppRscHandlerRoute>(
     // connection signal only until a clone materializes its native Request,
     // whose signal merely follows it.
     const rawRequestSignal = hostRequest.signal;
-    // srvx (Nitro, `vite preview`) keeps a `#fragment` sent on the request line.
-    const rawRequest = stripRequestUrlFragment(hostRequest);
+    // srvx (Nitro, `vite preview`) keeps a `#fragment` sent on the request line,
+    // and `/%61dmin` must reach middleware and config rules as `/admin`.
+    const rawRequest = canonicalizeRequestUrl(hostRequest);
     // Strip forged internal headers at the App Router request boundary.
     // Must happen BEFORE headersContextFromRequest() and
     // requestContextFromRequest() so the captured context never contains

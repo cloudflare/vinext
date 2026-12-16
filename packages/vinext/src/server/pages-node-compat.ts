@@ -9,6 +9,7 @@ import {
   isJsonMediaType,
   type PagesBodyDecoder,
 } from "./pages-media-type.js";
+import { fromFetchRequestMethod } from "./fetch-forbidden-method.js";
 import { performOnDemandRevalidate, type RevalidateOptions } from "./pages-revalidate.js";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
 import {
@@ -688,7 +689,7 @@ export function createPagesReqRes(options: CreatePagesReqResOptions): CreatePage
   // real Readable here instead of a plain object. That keeps both documented
   // raw-body iteration and legacy stream proxying (`req.pipe(...)`) working.
   const req = Object.assign(createRequestReadable(options.request), {
-    method: options.request.method,
+    method: fromFetchRequestMethod(options.request.method),
     url: options.url,
     headers: headersObj,
     query: options.query,

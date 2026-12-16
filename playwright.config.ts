@@ -1,6 +1,7 @@
 import { defineConfig, type Project } from "@playwright/test";
 
 const appRouterBrowserSpecificTests = "**/app-router/**/*.browser.spec.ts";
+const sentryFixture = "./tests/e2e/sentry-nextjs-16-static/fixture";
 const appRouterServer = {
   command: "npx vp dev --port 4174",
   cwd: "./tests/fixtures/app-basic",
@@ -26,12 +27,18 @@ const appRouterBfcacheServer = {
 // and runs only its own spec file. Preview binds IPv4 because the domain specs
 // map their hostnames to 127.0.0.1.
 function cloudflareNextIntlProject(useCase: string, port: number) {
+  // Vite previews share a project lock and a single Wrangler deployment file.
+  // Serve each build from its own Worker config and keep its local state separate.
+  const outputRoot = useCase === "main" ? "dist" : `.vinext/${useCase}`;
   return {
     testDir: "./tests/e2e",
     testMatch: [`**/cloudflare-next-intl/${useCase}.spec.ts`],
     use: { baseURL: `http://localhost:${port}` },
     server: {
-      command: `npx vp build && npx vp preview --host 127.0.0.1 --port ${port}`,
+      command: [
+        "npx vp build",
+        `npx wrangler dev --config ${outputRoot}/server/wrangler.json --persist-to .wrangler/state/${useCase} --ip 127.0.0.1 --port ${port} --inspector-port 0`,
+      ].join(" && "),
       cwd: "./tests/fixtures/cf-next-intl",
       port,
       reuseExistingServer: !process.env.CI,
@@ -49,8 +56,9 @@ function cloudflareNextIntlProject(useCase: string, port: number) {
  * When PLAYWRIGHT_PROJECT is set
  * (e.g. in CI matrix jobs), only that project and its server are configured,
  * so each CI runner only starts the one server it needs.
- * Specs matched by isolatedTestMatch run in a separate `<name>-isolated`
- * project after the rest of the project finishes, whether it passed or not.
+ * Specs matched by isolatedTestMatch run one at a time in a separate
+ * `<name>-isolated` project after the rest of the project finishes, whether it
+ * passed or not.
  */
 const projectServers = {
   "pages-router": {
@@ -67,13 +75,30 @@ const projectServers = {
       reuseExistingServer: !process.env.CI,
       timeout: 30_000,
     },
+    // The i18n specs share this server, as vinext refuses a second dev server in one directory.
+    additionalServers: [
+      {
+        command:
+          "node --no-warnings ../../e2e/link-node-modules.mts ../pages-basic/node_modules && npx vp dev --port 4224",
+        cwd: "./tests/fixtures/pages-i18n-public-rewrite",
+        port: 4224,
+        reuseExistingServer: !process.env.CI,
+        timeout: 30_000,
+      },
+    ],
   },
   "app-router": {
     testDir: "./tests/e2e",
     testMatch: ["**/app-router/**/*.spec.ts", "**/og-image.spec.ts"],
     // Each write to a server component broadcasts rsc:update, and every open
     // page refetches its route, so this spec must not run alongside others.
-    isolatedTestMatch: ["**/app-router/hmr-suspense-scroll.spec.ts"],
+    // The view transition types spec records every view transition its page
+    // starts, so a refetch triggered by another spec's write adds an untyped
+    // one and fails it.
+    isolatedTestMatch: [
+      "**/app-router/hmr-suspense-scroll.spec.ts",
+      "**/app-router/view-transition-types.spec.ts",
+    ],
     testIgnore: [
       appRouterBrowserSpecificTests,
       "**/app-router/nextjs-compat/client-cache.spec.ts",
@@ -267,19 +292,24 @@ const projectServers = {
           env: { VINEXT_RESPONSE_STORE_E2E: "1" },
         },
   },
+  // The Worker posts Sentry envelopes to its own server through the DSN, and
+  // @sentry/nextjs stops waiting for them after 2s. On Windows, `localhost` is
+  // both ::1 and 127.0.0.1, the server listens on only one of them, and workerd
+  // takes 2s to fail on the other. So the Sentry projects listen on 127.0.0.1
+  // and use it in the DSN, and in baseURL so browser envelopes stay same-origin.
   "cloudflare-sentry-app": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-app/**/*.spec.ts"],
-    use: { baseURL: "http://localhost:4193" },
+    use: { baseURL: "http://127.0.0.1:4193" },
     server: {
       // Exercise the built Worker through Miniflare without Wrangler's extra
       // development proxy, which can exit when a browser connection resets.
-      command: "npx vp build && npx vp preview --port 4193",
+      command: "npx vp build && npx vp preview --host 127.0.0.1 --port 4193",
       cwd: "./tests/fixtures/cf-sentry-app",
       port: 4193,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
-      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@localhost:4193/1" },
+      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4193/1" },
     },
   },
   "cloudflare-next-intl": cloudflareNextIntlProject("main", 4223),
@@ -311,44 +341,53 @@ const projectServers = {
       timeout: 120_000,
     },
   },
+  // 127.0.0.1 throughout, see cloudflare-sentry-app.
   "cloudflare-sentry-app-workers-cache": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-app/**/*.spec.ts"],
     grep: /cached RSC payload|response start for an App Page cache hit|trace metadata from static HTML/,
-    use: { baseURL: "http://localhost:4210" },
+    use: { baseURL: "http://127.0.0.1:4210" },
     server: {
       command:
-        "npx vp build && npx wrangler dev --config .vinext/workers-cache/server/wrangler.json --port 4210",
+        "npx vp build && npx wrangler dev --config .vinext/workers-cache/server/wrangler.json --ip 127.0.0.1 --port 4210",
       cwd: "./tests/fixtures/cf-sentry-app",
       port: 4210,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
       env: {
         VINEXT_SENTRY_CACHE: "workers",
-        NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@localhost:4210/1",
+        NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4210/1",
       },
     },
   },
+  // 127.0.0.1 throughout, see cloudflare-sentry-app.
   "cloudflare-sentry-pages": {
     testDir: "./tests/e2e",
     testMatch: ["**/cloudflare-sentry-pages/**/*.spec.ts"],
-    use: { baseURL: "http://localhost:4194" },
+    use: { baseURL: "http://127.0.0.1:4194" },
     server: {
-      command: "npx vp build && npx wrangler dev --port 4194",
+      command: "npx vp build && npx wrangler dev --ip 127.0.0.1 --port 4194",
       cwd: "./tests/fixtures/cf-sentry-pages",
       port: 4194,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
-      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@localhost:4194/1" },
+      env: { NEXT_PUBLIC_VINEXT_TEST_SENTRY_DSN: "http://public@127.0.0.1:4194/1" },
     },
   },
   "sentry-nextjs-16-static": {
-    testDir: "./tests/e2e/sentry-nextjs-16-static/fixture/tests",
+    testDir: `${sentryFixture}/tests`,
     use: { baseURL: "http://localhost:3030" },
     server: {
-      command:
-        "node -e \"fs.accessSync('node_modules')\" && npx vp run vinext#build && node ../../../../packages/vinext/dist/cli.js build && node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
-      cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+      // The fixture pins TypeScript 5. Run npx at the workspace root so vp pack
+      // resolves the TypeScript 7 compiler it needs for declaration files.
+      command: [
+        `node -e "fs.accessSync('${sentryFixture}/node_modules')"`,
+        "npx vp run vinext#build",
+        `cd ${sentryFixture}`,
+        "node ../../../../packages/vinext/dist/cli.js build",
+        "node ../../../../packages/vinext/dist/cli.js start --port 3030 --hostname ::",
+      ].join(" && "),
+      cwd: ".",
       port: 3030,
       reuseExistingServer: false,
       timeout: 120_000,
@@ -361,7 +400,7 @@ const projectServers = {
     additionalServers: [
       {
         command: "node event-proxy.mjs",
-        cwd: "./tests/e2e/sentry-nextjs-16-static/fixture",
+        cwd: sentryFixture,
         port: 3031,
         reuseExistingServer: false,
         timeout: 30_000,
@@ -875,6 +914,8 @@ export default defineConfig({
         name: isolatedName,
         testDir: p.testDir,
         testMatch: isolatedTestMatch,
+        // An isolated spec may write files that the others would see.
+        workers: 1,
         ...("use" in p ? { use: p.use } : {}),
       },
     ];

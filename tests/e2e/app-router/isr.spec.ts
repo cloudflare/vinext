@@ -249,15 +249,16 @@ test.describe("App Router ISR", () => {
     expect(cc).toContain("stale-while-revalidate");
   });
 
-  // Next.js answers an encoded spelling of a static sibling from the entry its
-  // prerender cached under the decoded path. Without a recorded prerender the
-  // raw match renders, and never under the static sibling's entry.
-  test("answers an encoded static route spelling with the raw match", async ({ request }) => {
+  // An unreserved escape is canonicalized at the request boundary, so an
+  // encoded spelling of a static sibling is that static sibling.
+  test("answers an encoded static route spelling with the static route", async ({ request }) => {
     await resetIsrPath(request, "/route-cache-identity/about");
 
     const encoded = await request.get(`${baseUrl()}/route-cache-identity/%61bout`);
     expect(encoded.status()).toBe(200);
-    expect(await encoded.text()).toMatch(/CACHE_IDENTITY_CATCH_ALL:(?:<!-- -->)?about/);
+    const encodedHtml = await encoded.text();
+    expect(encodedHtml).toContain("CACHE_IDENTITY_STATIC_PAGE");
+    expect(encodedHtml).not.toContain("CACHE_IDENTITY_CATCH_ALL:");
 
     const literal = await waitForCacheHit(request, "/route-cache-identity/about");
     expect(await literal.text()).toContain("CACHE_IDENTITY_STATIC_PAGE");
@@ -320,29 +321,26 @@ test.describe("App Router ISR", () => {
     const staticPath = "/route-handler-cache-identity/about";
     await resetIsrPath(request, staticPath);
 
-    const attacker = await request.get(`${baseUrl()}/route-handler-cache-identity/%61bout`);
-    expect(attacker.status()).toBe(200);
-    expect(await attacker.text()).toBe(
-      "CACHE_IDENTITY_ROUTE_CATCH_ALL:about:/route-handler-cache-identity/%61bout",
-    );
-    expect(attacker.headers()["cache-control"]).toContain("no-store");
+    // `%61` is canonicalized to `a`, so the request is the static handler's.
+    const encoded = await request.get(`${baseUrl()}/route-handler-cache-identity/%61bout`);
+    expect(encoded.status()).toBe(200);
+    expect(await encoded.text()).toBe("CACHE_IDENTITY_STATIC_ROUTE_HANDLER");
 
     const victim = await waitForCacheHit(request, staticPath);
     expect(await victim.text()).toBe("CACHE_IDENTITY_STATIC_ROUTE_HANDLER");
   });
 
-  test("does not share differently spelled paths for one dynamic route handler", async ({
-    request,
-  }) => {
+  // The unreserved `%61` is canonicalized at the request boundary, so the
+  // handler observes one spelling and both requests share one entry.
+  test("canonicalizes an unreserved escape before a dynamic route handler", async ({ request }) => {
     const decodedPath = "/route-handler-cache-identity/dynamic/alpha";
     await resetIsrPath(request, decodedPath);
 
     const encoded = await request.get(`${baseUrl()}/route-handler-cache-identity/dynamic/%61lpha`);
     expect(encoded.status()).toBe(200);
     expect(await encoded.text()).toBe(
-      "CACHE_IDENTITY_ROUTE_CATCH_ALL:dynamic:alpha:/route-handler-cache-identity/dynamic/%61lpha",
+      "CACHE_IDENTITY_ROUTE_CATCH_ALL:dynamic:alpha:/route-handler-cache-identity/dynamic/alpha",
     );
-    expect(encoded.headers()["cache-control"]).toContain("no-store");
 
     const decoded = await waitForCacheHit(request, decodedPath);
     expect(await decoded.text()).toBe(

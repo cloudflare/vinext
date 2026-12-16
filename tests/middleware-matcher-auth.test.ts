@@ -77,30 +77,33 @@ async function assertAuthGuard(baseUrl: string): Promise<void> {
     "x-present": "yes",
     cookie: "session=active",
   };
+  // Duplicate query keys match on their first value, the one
+  // `URLSearchParams.get()` returns, so the matcher and the page agree on the
+  // request's `role` and `blocked` values.
   const conditioned = await fetch(
-    `${baseUrl}/conditioned?role=guest&role=admin&present=yes&present=&blocked=1&blocked=0`,
+    `${baseUrl}/conditioned?role=admin&role=guest&present=yes&present=&blocked=0&blocked=1`,
     { headers: conditionedHeaders },
   );
   expect(conditioned.status, await conditioned.text()).toBe(403);
   expect(conditioned.headers.get("x-auth-guard")).toBe("blocked");
 
-  const wrongLastHas = await fetch(
-    `${baseUrl}/conditioned?role=admin&role=guest&present=yes&present=&blocked=1&blocked=0`,
-    { headers: conditionedHeaders },
-  );
-  const wrongLastHasBody = await wrongLastHas.text();
-  expect(wrongLastHas.status, wrongLastHasBody).toBe(200);
-  expect(wrongLastHas.headers.get("x-auth-guard")).toBeNull();
-  expect(wrongLastHasBody).toContain("conditioned page");
-
-  const wrongLastMissing = await fetch(
+  const wrongFirstHas = await fetch(
     `${baseUrl}/conditioned?role=guest&role=admin&present=yes&present=&blocked=0&blocked=1`,
     { headers: conditionedHeaders },
   );
-  const wrongLastMissingBody = await wrongLastMissing.text();
-  expect(wrongLastMissing.status, wrongLastMissingBody).toBe(200);
-  expect(wrongLastMissing.headers.get("x-auth-guard")).toBeNull();
-  expect(wrongLastMissingBody).toContain("conditioned page");
+  const wrongFirstHasBody = await wrongFirstHas.text();
+  expect(wrongFirstHas.status, wrongFirstHasBody).toBe(200);
+  expect(wrongFirstHas.headers.get("x-auth-guard")).toBeNull();
+  expect(wrongFirstHasBody).toContain("conditioned page");
+
+  const wrongFirstMissing = await fetch(
+    `${baseUrl}/conditioned?role=admin&role=guest&present=yes&present=&blocked=1&blocked=0`,
+    { headers: conditionedHeaders },
+  );
+  const wrongFirstMissingBody = await wrongFirstMissing.text();
+  expect(wrongFirstMissing.status, wrongFirstMissingBody).toBe(200);
+  expect(wrongFirstMissing.headers.get("x-auth-guard")).toBeNull();
+  expect(wrongFirstMissingBody).toContain("conditioned page");
 }
 
 async function assertEncodedPathAuthGuard(baseUrl: string): Promise<void> {

@@ -21,6 +21,7 @@ export type PagesDevHydrationOptions = {
 export function createPagesDevHydrationScript(options: PagesDevHydrationOptions): string {
   const nonceAttr = createNonceAttribute(options.scriptNonce);
   const reactInstanceBootstrapPath = resolveClientRuntimeModule("react-instance-bootstrap");
+  const canonicalLocationPath = resolveClientRuntimeModule("canonical-location");
   const initializeRouter = options.forceRouterReady
     ? "_initializePagesRouterReadyFromNextData(nextData, true);"
     : "_initializePagesRouterReadyFromNextData(nextData);";
@@ -81,6 +82,7 @@ export function createPagesDevHydrationScript(options: PagesDevHydrationOptions)
   return `
 <script type="module"${nonceAttr}>
 import ${safeJsonStringify(reactInstanceBootstrapPath)};
+import ${safeJsonStringify(canonicalLocationPath)};
 import "vinext/instrumentation-client";
 import React from "react";
 import { hydrateRoot } from "react-dom/client";

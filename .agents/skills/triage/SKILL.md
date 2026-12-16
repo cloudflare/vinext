@@ -1,6 +1,6 @@
 ---
 name: triage
-description: Opt-in workflow for triaging one GitHub issue without fixing it. Invoked only via `/triage <github-issue-url>` (`$triage` in Codex). Establishes live state, reproduces with our own fixtures, probes real Next.js for parity, classifies the issue, and drafts the issue reply and next action. Hands valid bugs off to the fix step.
+description: Opt-in workflow to triage one GitHub issue without fixing it via `/triage <github-issue-url>` - reproduce, probe real Next.js, classify, and draft the reply and next action.
 argument-hint: <github-issue-url>
 disable-model-invocation: true
 metadata:

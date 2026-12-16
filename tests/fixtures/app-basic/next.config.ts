@@ -510,6 +510,11 @@ const nextConfig: NextConfig = {
         source: "/action-cache-control/config-policy",
         headers: [{ key: "Cache-Control", value: "public, s-maxage=300" }],
       },
+      // Used by Vitest: app-router-production-server.test.ts
+      {
+        source: "/action-cache-control/config-cookie/:path*",
+        headers: [{ key: "Set-Cookie", value: "config-cookie=1; Path=/" }],
+      },
       // Used by Vitest: app-router-dev-server.test.ts, app-router-production-server.test.ts
       {
         source: "/external-headers/:path*",
