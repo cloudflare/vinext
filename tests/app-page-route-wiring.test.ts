@@ -1681,6 +1681,136 @@ describe("app page route wiring helpers", () => {
     expect(spine).toEqual(["OwnerError", "entry"]);
   });
 
+  it("renders no access fallbacks under a layout without a children slot", () => {
+    // With experimental.explicitParallelRouteChildren, Next.js leaves
+    // `children` out of a named-only layout's loader tree, and a segment's
+    // not-found, forbidden and unauthorized files go to its `children` alone
+    // (create-component-tree.tsx), so none of them renders.
+    function RootNotFound() {
+      return createElement("p", null, "root not found");
+    }
+    function RootForbidden() {
+      return createElement("p", null, "root forbidden");
+    }
+    const buildFallbackIds = (omitted: boolean) =>
+      Object.keys(
+        buildAppPageElements({
+          element: null,
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: { case: "missing" },
+          route: {
+            childrenSlot: {
+              id: "graph-slot:children",
+              ownerTreePath: "/",
+              state: "unmatched",
+              synthetic: true,
+              ...(omitted ? { omitted: true } : {}),
+            },
+            error: null,
+            errors: [null],
+            layoutTreePositions: [0],
+            layouts: [{ default: RootLayout }],
+            loading: null,
+            notFound: null,
+            notFounds: [null],
+            routeSegments: ["[case]"],
+            slots: {
+              slot: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 0,
+                loading: null,
+                name: "slot",
+                ownerTreePosition: 0,
+                page: { default: SlotPage },
+                routeSegments: ["[case]"],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/[case]",
+          rootForbiddenModule: { default: RootForbidden },
+          rootNotFoundModule: { default: RootNotFound },
+        }),
+      ).filter((id) => id.startsWith("__vinext_route_fallback:"));
+
+    expect(buildFallbackIds(false)).not.toEqual([]);
+    expect(buildFallbackIds(true)).toEqual([]);
+  });
+
+  it("gives a layout without a children slot no children prop", async () => {
+    // Next.js builds a layout's props from the parallel route keys left in
+    // its loader tree, and explicitParallelRouteChildren leaves `children`
+    // out (create-component-tree.tsx).
+    function ChildrenProbeLayout(props: Record<string, unknown>) {
+      // getSelectedLayoutSegmentPath finds no `children` branch either.
+      const childrenSegments = useSelectedLayoutSegments();
+      return createElement(
+        "div",
+        {
+          "data-children-segments": childrenSegments.join("/"),
+          "data-has-children": String("children" in props),
+        },
+        readNode(props.slot),
+      );
+    }
+    const renderOwner = (omitted: boolean) =>
+      renderRouteDocument(
+        buildAppPageElements({
+          element: null,
+          makeThenableParams(params) {
+            return Promise.resolve(params);
+          },
+          matchedParams: {},
+          route: {
+            childrenSlot: {
+              id: "graph-slot:children",
+              ownerTreePath: "/",
+              state: "unmatched",
+              synthetic: true,
+              ...(omitted ? { omitted: true } : {}),
+            },
+            error: null,
+            errors: [null],
+            layoutTreePositions: [0],
+            layouts: [{ default: ChildrenProbeLayout }],
+            loading: null,
+            notFound: null,
+            notFounds: [null],
+            routeSegments: ["panel"],
+            slots: {
+              slot: {
+                default: null,
+                error: null,
+                layout: null,
+                layoutIndex: 0,
+                loading: null,
+                name: "slot",
+                ownerTreePosition: 0,
+                page: { default: SlotPage },
+                routeSegments: ["panel"],
+              },
+            },
+            templateTreePositions: [],
+            templates: [],
+          },
+          routePath: "/panel",
+        }),
+        "route:/panel",
+      );
+
+    const withChildren = await renderOwner(false);
+    expect(withChildren).toContain('data-has-children="true"');
+    expect(withChildren).toContain('data-children-segments="panel"');
+    const withoutChildren = await renderOwner(true);
+    expect(withoutChildren).toContain('data-has-children="false"');
+    expect(withoutChildren).toContain('data-children-segments=""');
+  });
+
   it("applies the nearest loading boundary above a named-slot owner", () => {
     const elements = buildAppPageElements({
       element: createElement(PageProbe),

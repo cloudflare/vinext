@@ -210,6 +210,12 @@ export type AppRoute = {
      * built-in default, which calls notFound().
      */
     declared?: true;
+    /**
+     * Set by the RSC manifest on an unmatched synthetic children slot that
+     * `experimental.explicitParallelRouteChildren` leaves out of the owner
+     * layout's loader tree: the layout has no `children` slot to render.
+     */
+    omitted?: true;
   };
   /**
    * Interception markers not wrapped in an `@slot` directory.

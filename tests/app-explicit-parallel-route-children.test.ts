@@ -18,6 +18,8 @@ import { startFixtureServer } from "./helpers.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/app-explicit-parallel-children");
 
+const RSC_HEADERS = { Accept: "text/x-component", RSC: "1" };
+
 describe("explicitParallelRouteChildren (default)", () => {
   let server: ViteDevServer;
   let baseUrl: string;
@@ -38,6 +40,103 @@ describe("explicitParallelRouteChildren (default)", () => {
     expect(html).toContain('id="left"');
     expect(html).toContain('id="right"');
     expect(html).not.toContain('id="children-not-found"');
+  });
+
+  // Next.js gives a segment's not-found, forbidden and unauthorized files to
+  // its `children` alone, so a layout without `children` renders none of them.
+  // Ported from Next.js:
+  // test/e2e/app-dir/explicit-parallel-route-children-known-limitations/explicit-parallel-route-children-known-limitations.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/app-dir/explicit-parallel-route-children-known-limitations/explicit-parallel-route-children-known-limitations.test.ts
+  it("leaves a named-only segment's access files out of its document and payload", async () => {
+    const html = await (await fetch(`${baseUrl}/named-access/anything`)).text();
+    const rsc = await (
+      await fetch(`${baseUrl}/named-access/anything`, { headers: RSC_HEADERS })
+    ).text();
+
+    expect(html).toContain('id="panel"');
+    expect(rsc).toContain("panel");
+    for (const text of ["named-access not found", "named-access forbidden"]) {
+      expect(html).not.toContain(text);
+      expect(rsc).not.toContain(text);
+    }
+  });
+
+  // A slot's signal escapes the layout without `children` and is caught by
+  // the boundary above it: the root not-found, and the built-in forbidden page.
+  it.each([
+    { signal: "missing", status: 404, caught: 'id="children-not-found"' },
+    { signal: "denied", status: 403, caught: "403" },
+  ])(
+    "catches a named-only segment's $signal slot signal above its layout",
+    async ({ caught, signal, status }) => {
+      const res = await fetch(`${baseUrl}/named-access/${signal}`);
+      const html = await res.text();
+
+      expect(res.status).toBe(status);
+      expect(html).toContain(caught);
+      expect(html).not.toContain("named-access not found");
+      expect(html).not.toContain("named-access forbidden");
+    },
+  );
+
+  // A layout with no page beside its slot has no `children` either, so its
+  // access files are left out the same way.
+  it("leaves a layout-only segment's access files out of its document and payload", async () => {
+    const html = await (await fetch(`${baseUrl}/layout-access`)).text();
+    const rsc = await (await fetch(`${baseUrl}/layout-access`, { headers: RSC_HEADERS })).text();
+
+    expect(html).toContain('id="layout-access-panel"');
+    expect(rsc).toContain("layout-access panel");
+    for (const text of ["layout-access not found", "layout-access forbidden"]) {
+      expect(html).not.toContain(text);
+      expect(rsc).not.toContain(text);
+    }
+  });
+
+  // A client component's signal is thrown during SSR, with no slot tag.
+  it.each([
+    { signal: "missing", status: 404, caught: 'id="children-not-found"' },
+    { signal: "denied", status: 403, caught: "403" },
+    { signal: "client-missing", status: 404, caught: 'id="children-not-found"' },
+    { signal: "client-denied", status: 403, caught: "403" },
+  ])(
+    "catches a layout-only segment's $signal slot signal above its layout",
+    async ({ caught, signal, status }) => {
+      const res = await fetch(`${baseUrl}/layout-access?signal=${signal}`);
+      const html = await res.text();
+
+      expect(res.status).toBe(status);
+      expect(html).toContain(caught);
+      expect(html).not.toContain("layout-access not found");
+      expect(html).not.toContain("layout-access forbidden");
+    },
+  );
+
+  // The layout renders `children`, but Next.js gives it none, so the metadata
+  // outlet that only `children` carries never renders.
+  it.each(["metadata-missing", "metadata-redirect"])(
+    "keeps a layout-only segment's slot when its metadata signals %s",
+    async (signal) => {
+      const res = await fetch(`${baseUrl}/layout-access?signal=${signal}`, { redirect: "manual" });
+      const html = await res.text();
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("location")).toBeNull();
+      expect(html).toContain('id="layout-access-panel"');
+      expect(html).not.toContain("layout-access not found");
+    },
+  );
+
+  // Next.js hands the metadata outlet to `children` alone, so a full render of
+  // a route below a layout without `children` never throws its metadata's
+  // signal (explicit-parallel-route-children-known-limitations).
+  it("keeps a named-only segment's slot when its metadata calls notFound()", async () => {
+    const res = await fetch(`${baseUrl}/named-access/metadata-missing`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain('id="panel"');
+    expect(html).not.toContain("named-access not found");
   });
 
   it("renders not-found for a declared children slot that nothing matches", async () => {

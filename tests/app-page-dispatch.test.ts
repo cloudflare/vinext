@@ -1238,6 +1238,78 @@ describe("app page dispatch", () => {
   );
 
   it.each([
+    { statusCode: 404, kind: "notFound", layout: "server" },
+    { statusCode: 404, kind: "notFound", layout: "client" },
+    { statusCode: 403, kind: "forbidden", layout: "client" },
+  ] as const)(
+    "lets a root layout without a children slot leave its slot's $kind() to the built-in page ($layout layout)",
+    async ({ kind, layout, statusCode }) => {
+      // With experimental.explicitParallelRouteChildren a root layout that
+      // only renders named slots has no `children`, and Next.js re-renders a
+      // root layout around its segment's boundaries only when it has one
+      // (isRootLayoutWithChildrenSlotAndAtLeastOneMoreSlot), so the root
+      // segment's file never catches the slot's signal.
+      // Ported from Next.js: test/e2e/app-dir/explicit-parallel-route-children-known-limitations
+      const digest = `NEXT_HTTP_ERROR_FALLBACK;${statusCode}`;
+      const boundaries = [{ default: () => null }];
+      const layouts = [
+        {
+          default:
+            layout === "client"
+              ? Object.assign(() => null, { $$typeof: Symbol.for("react.client.reference") })
+              : () => null,
+        },
+      ];
+      const route = {
+        ...createRoute({
+          layouts,
+          layoutTreePositions: [0],
+          routeSegments: ["dashboard"],
+          ...(kind === "forbidden"
+            ? { segmentForbiddens: boundaries, segmentForbiddenTreePositions: [0] }
+            : { segmentNotFounds: boundaries, segmentNotFoundTreePositions: [0] }),
+        }),
+        childrenSlot: { omitted: true, ownerTreePath: "/", state: "unmatched" },
+      };
+      const renderHttpAccessFallbackPage = vi.fn(
+        async () => new Response("<html>fallback</html>", { status: statusCode }),
+      );
+      const { options } = createDispatchOptions({
+        cleanPathname: "/dashboard",
+        renderToReadableStream(_element, { onError }) {
+          onError(
+            tagAppPageSlotError(Object.assign(new Error(digest), { digest }), 0),
+            undefined,
+            undefined,
+          );
+          return createStream(["flight"]);
+        },
+        loadSsrHandler: async () => ({
+          async handleSsr() {
+            throw Object.assign(new Error(digest), { digest });
+          },
+        }),
+        params: {},
+        route,
+      });
+      options.renderHttpAccessFallbackPage = renderHttpAccessFallbackPage;
+
+      const response = await dispatchAppPage(options);
+
+      expect(response.status).toBe(statusCode);
+      expect(renderHttpAccessFallbackPage).toHaveBeenCalledWith(
+        statusCode,
+        expect.objectContaining({
+          boundaryModule:
+            kind === "forbidden" ? DEFAULT_FORBIDDEN_MODULE : DEFAULT_NOT_FOUND_MODULE,
+          layouts: [],
+        }),
+        null,
+      );
+    },
+  );
+
+  it.each([
     { statusCode: 403, kind: "forbidden", layout: "server" },
     { statusCode: 401, kind: "unauthorized", layout: "server" },
     { statusCode: 403, kind: "forbidden", layout: "client" },
