@@ -10,6 +10,7 @@ import type { AddressInfo } from "node:net";
 import React from "react";
 import { renderToReadableStream } from "react-dom/server.edge";
 import { afterEach, describe, it, expect, vi } from "vite-plus/test";
+import type { PagesReqResResponse } from "../packages/vinext/src/server/pages-node-compat.js";
 import {
   createPagesPageHandler,
   finalizePagesPreviewResponse,
@@ -1126,6 +1127,32 @@ describe("createPagesPageHandler — preview responses", () => {
     );
   });
 
+  it("does not render the page when getServerSideProps destroys the response", async () => {
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/",
+            makePageModule({
+              getServerSideProps: async ({ res }: { res: PagesReqResResponse }) => {
+                res.setHeader("Cache-Control", "public, s-maxage=600");
+                res.destroy();
+                return { props: {} };
+              },
+            }),
+          ),
+        ],
+      }),
+    );
+
+    const response = await handler(new Request("http://localhost/"), "/", null, null, null);
+
+    // Node drops the connection here; a rendered 200 would be cacheable.
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.text()).rejects.toThrow("The response was destroyed before it ended");
+  });
+
   it("bypasses the fetch cache in preview renders", async () => {
     let upstreamCalls = 0;
     const upstream = http.createServer((_req, res) => {
@@ -1876,6 +1903,58 @@ describe("createPagesPageHandler — stale ISR regeneration", () => {
     expect(entry.html).toContain('<div id="__next"><p>fresh</p></div>');
     expect(entry.html).not.toContain("ended by document");
   });
+
+  it.each(["_app", "_document"] as const)(
+    "does not report a regeneration whose %s destroyed the response as failed",
+    async (sender) => {
+      const pageWrites = serveStaleEntry();
+      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+      type DestroyingContext = { res: { destroy: () => void } };
+      const AppComponent = Object.assign(() => null, {
+        async getInitialProps({ ctx }: { ctx: DestroyingContext }) {
+          if (sender === "_app") ctx.res.destroy();
+          return { pageProps: {} };
+        },
+      });
+      const DocumentComponent = Object.assign(
+        () =>
+          React.createElement(
+            "html",
+            null,
+            React.createElement("body", null, React.createElement(Main)),
+          ),
+        {
+          async getInitialProps(
+            ctx: DestroyingContext & {
+              defaultGetInitialProps: (ctx: unknown) => Promise<Record<string, unknown>>;
+            },
+          ) {
+            const props = await ctx.defaultGetInitialProps(ctx);
+            if (sender === "_document") ctx.res.destroy();
+            return props;
+          },
+        },
+      );
+      const handler = createPagesPageHandler({
+        ...makeStaticPage(() => React.createElement("p", null, "fresh")),
+        AppComponent: AppComponent as unknown as CreatePagesPageHandlerOptions["AppComponent"],
+        DocumentComponent:
+          DocumentComponent as unknown as CreatePagesPageHandlerOptions["DocumentComponent"],
+      });
+
+      try {
+        const response = await handler(makeRequest(), "/", null, null, null);
+        expect(response.headers.get("x-vinext-cache")).toBe("STALE");
+        await response.text();
+        await vi.waitFor(() => expect(pageWrites()).toHaveLength(1));
+        // The discarded response settles after the write.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(consoleError).not.toHaveBeenCalled();
+      } finally {
+        consoleError.mockRestore();
+      }
+    },
+  );
 
   it("reports a failed regeneration without writing the entry", async () => {
     const pageWrites = serveStaleEntry();
