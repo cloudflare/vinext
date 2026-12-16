@@ -122,31 +122,42 @@ export function finalizeStaticAssetsPrerenderOutput(
       if (!fs.existsSync(sourcePath)) continue;
       const prerendered = readPrerenderedPagesValue(route, fs.readFileSync(sourcePath, "utf8"));
       if (prerendered === undefined) continue;
-      const key = prerenderedPagesCacheKey(pathname, prerendered.locale, manifest.buildId);
+      // A localized page is also served on each `i18n.domains` host the
+      // build's config listed, as `next start` reads `<locale>/<path>.html`
+      // whatever the domain.
+      const domains = prerendered.locale ? (manifest.i18nDomains ?? []) : [];
       const { value } = prerendered;
-      count += Number(
-        value === null
-          ? writeCacheAsset(outputDir, index, key, "not-found", sourcePath, route, "null")
-          : value.kind === "REDIRECT"
-            ? writeCacheAsset(
-                outputDir,
-                index,
-                key,
-                "redirect",
-                sourcePath,
-                route,
-                JSON.stringify(value.props),
-              )
-            : writeCacheAsset(
-                outputDir,
-                index,
-                key,
-                "pages",
-                sourcePath,
-                { ...route, responseStatus: value.status },
-                JSON.stringify({ html: value.html, pageData: value.pageData }),
-              ),
-      );
+      for (const domain of [undefined, ...domains]) {
+        const key = prerenderedPagesCacheKey(
+          pathname,
+          prerendered.locale,
+          manifest.buildId,
+          domain,
+        );
+        count += Number(
+          value === null
+            ? writeCacheAsset(outputDir, index, key, "not-found", sourcePath, route, "null")
+            : value.kind === "REDIRECT"
+              ? writeCacheAsset(
+                  outputDir,
+                  index,
+                  key,
+                  "redirect",
+                  sourcePath,
+                  route,
+                  JSON.stringify(value.props),
+                )
+              : writeCacheAsset(
+                  outputDir,
+                  index,
+                  key,
+                  "pages",
+                  sourcePath,
+                  { ...route, responseStatus: value.status },
+                  JSON.stringify({ html: value.html, pageData: value.pageData }),
+                ),
+        );
+      }
     } else if (route.router === "metadata") {
       count += Number(
         writeCacheAsset(
