@@ -121,6 +121,19 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(body).toContain('"initialCacheKind":"dynamic"');
   });
 
+  it("never stores a page awaiting a fetch promise an earlier request memoized", async () => {
+    // The first request creates the promise; the later ones await the same
+    // one and must record it in their own request.
+    for (let i = 0; i < 3; i++) {
+      const response = await fetch(`${baseUrl}/shared-fetch`);
+      const body = await response.text();
+      expect(body).toContain("shared-value");
+      expect(response.headers.get("x-vinext-cache")).not.toBe("HIT");
+      expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  });
+
   it("never stores a page whose fetch has only tags", async () => {
     const { second, body } = await twice("/tagged-fetch");
     expect(body).toContain("tagged-value");

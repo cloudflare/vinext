@@ -3072,6 +3072,50 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(true);
     });
 
+    it("records a fetch promise reused across requests in each request that consumes it", async () => {
+      // runWithFetchCache manages its own ALS scope.
+      cleanup?.();
+      cleanup = null;
+      try {
+        // A promise memoized in module scope by the first request.
+        let shared!: Promise<Response>;
+        const first = await runWithFetchCache(async () => {
+          shared = fetch("https://api.example.com/no-cache-config-shared");
+          await shared;
+          return peekUncachedFetchObservation();
+        });
+        const later = await Promise.all(
+          [0, 1].map(() =>
+            runWithFetchCache(async () => {
+              expect(peekUncachedFetchObservation()).toBe(false);
+              await shared;
+              return peekUncachedFetchObservation();
+            }),
+          ),
+        );
+        expect(first).toBe(true);
+        expect(later).toEqual([true, true]);
+      } finally {
+        cleanup = withFetchCache();
+      }
+    });
+
+    it("keeps the native chaining-cycle rejection for a catch handler returning its own chain", async () => {
+      fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("network down")));
+      const chained: Promise<unknown> = fetch(
+        "https://api.example.com/no-cache-config-catch-cycle",
+      ).catch(() => chained);
+      const outcome = await Promise.race([
+        chained.then(
+          () => "fulfilled",
+          (error: unknown) => error,
+        ),
+        new Promise((resolve) => setTimeout(() => resolve("pending"), 100)),
+      ]);
+      expect(outcome).toBeInstanceOf(TypeError);
+      expect((outcome as TypeError).message).toMatch(/cycle/i);
+    });
+
     it("records a fetch whose next.revalidate Next.js rejects as uncached", async () => {
       // Next.js's `validateRevalidate` throws "Invalid revalidate value" for
       // these, so none of them is a cache config that lets the page be stored.

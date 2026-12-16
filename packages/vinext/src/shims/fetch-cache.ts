@@ -802,33 +802,35 @@ function markNoCacheConfigFetch(
   hasNoExplicitCacheConfig: boolean,
 ): void {
   if (!hasNoExplicitCacheConfig || isInsideAnyCacheScope()) return;
-  const urls = _getState().uncachedFetchUrls;
   const url = getFetchObservationUrl(input);
   if (pendingUncachedFetch) {
-    pendingUncachedFetch.record = () => urls.add(url);
+    pendingUncachedFetch.url = url;
     return;
   }
-  urls.add(url);
+  _getState().uncachedFetchUrls.add(url);
 }
 
-type PendingUncachedFetch = { record?: () => void };
+/**
+ * A fetch with no cache config whose promise hasn't been consumed yet. Each
+ * consumer records the URL into its own request's state, so a promise kept in
+ * module scope and awaited by a later request counts in that request.
+ */
+type PendingUncachedFetch = { url?: string };
 
 /**
- * A fetch promise that records its fetch the first time it's awaited or
- * chained with `then`. With cacheComponents, Next.js returns a hanging promise
+ * A fetch promise that records its fetch, in the current request, whenever
+ * it's awaited or chained with `then`. With cacheComponents, Next.js returns a hanging promise
  * for a fetch with no cache config in a prerender (`makeDynamicHangingPromise`
  * in server/lib/patch-fetch.ts): a page that never waits on it still finishes
  * its prerender and stays static. A `catch` or `finally` handler alone doesn't
  * make the render wait either, so those return a promise that carries the
  * tracking on and records once that promise is consumed, or once the handler
  * itself runs. `await` itself goes through `then`, so a detached `then`
- * handler still records.
+ * handler still records. Derived promises are built by the native `then`
+ * (the species is this class), so a handler that returns its own derived
+ * promise still rejects with the native chaining-cycle TypeError.
  */
 class ConsumptionTrackedPromise<T> extends Promise<T> {
-  static get [Symbol.species](): PromiseConstructor {
-    return Promise;
-  }
-
   pending: PendingUncachedFetch | undefined;
 
   static track<T>(source: PromiseLike<T>, pending: PendingUncachedFetch): Promise<T> {
@@ -845,7 +847,9 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
   ): Promise<TResult1 | TResult2> {
     recordPendingFetch(this.pending);
-    return super.then(onfulfilled, onrejected);
+    // A derived promise, such as a memoized `fetch(url).then(r => r.json())`,
+    // records again in whichever request awaits it later.
+    return carryPendingFetch(super.then(onfulfilled, onrejected), this.pending);
   }
 
   // A detached handler still runs once the fetch settles, where Next.js's
@@ -864,7 +868,7 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
           }
         : onrejected,
     );
-    return pending ? ConsumptionTrackedPromise.track(result, pending) : result;
+    return carryPendingFetch(result, pending);
   }
 
   override finally(onfinally?: (() => void) | null): Promise<T> {
@@ -885,15 +889,18 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
             }),
         )
       : super.then();
-    return pending ? ConsumptionTrackedPromise.track(result, pending) : result;
+    return carryPendingFetch(result, pending);
   }
 }
 
+function carryPendingFetch<T>(promise: Promise<T>, pending: PendingUncachedFetch | undefined) {
+  if (pending && promise instanceof ConsumptionTrackedPromise) promise.pending = pending;
+  return promise;
+}
+
 function recordPendingFetch(pending: PendingUncachedFetch | undefined): void {
-  const record = pending?.record;
-  if (!record || !pending) return;
-  pending.record = undefined;
-  record();
+  if (pending?.url === undefined) return;
+  _getState().uncachedFetchUrls.add(pending.url);
 }
 
 function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<Response> {
@@ -906,7 +913,7 @@ function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<
   } finally {
     pendingUncachedFetch = previous;
   }
-  if (!pending.record) return result;
+  if (pending.url === undefined) return result;
   return ConsumptionTrackedPromise.track(result, pending);
 }
 
