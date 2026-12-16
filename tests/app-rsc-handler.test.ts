@@ -13770,6 +13770,28 @@ describe("createAppRscHandler", () => {
     expect(response.headers.get("location")).toBe("/docs/about?foo=bar&from=old");
   });
 
+  it("preserves the original request query on config redirects for RSC navigations", async () => {
+    // A client navigation (RSC request) that hits a config redirect must keep
+    // the visible query too, like the document request above and like Next.js
+    // resolve-routes.ts; only the internal `_rsc` param is recomputed.
+    const headers = createRscRequestHeaders({ mountedSlotsHeader: "slot:modal:/" });
+    const expectedHash = await computeRscCacheBustingSearchParam(headers);
+    const handler = createHandler({
+      configHeaders: [],
+      configRedirects: [{ source: "/old-about", destination: "/about?from=old", permanent: true }],
+    });
+
+    const response = await handler(
+      new Request("https://example.test/docs/old-about?foo=bar&from=req", { headers }),
+      null,
+    );
+
+    expect(response.status).toBe(308);
+    expect(response.headers.get("location")).toBe(
+      `https://example.test/docs/about?foo=bar&from=old&_rsc=${expectedHash}`,
+    );
+  });
+
   it("redirects invalid RSC cache-busting requests before middleware", async () => {
     const middleware = vi.fn(() => new Response("middleware"));
     const dispatchMatchedPage = vi.fn(async () => new Response("page", { status: 200 }));

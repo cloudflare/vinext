@@ -1415,25 +1415,25 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
   if (configMatchers && redirect) {
     // matchRedirect has already prefixed a local destination with basePath.
     const destination = redirect.destination;
-    // For RSC navigations `createRscRedirectLocation` recomputes the
-    // cache-busting `_rsc` param onto the Location. For plain (document)
-    // requests, carry the original request query onto the Location so it
-    // survives the redirect, mirroring Next.js resolve-routes.ts (issue #1529).
+    // Carry the original request query onto the Location so it survives the
+    // redirect, for document requests and RSC navigations alike, mirroring
+    // Next.js resolve-routes.ts (issue #1529). `url` has already had the
+    // internal `_rsc` param stripped, so only the visible query is carried.
+    const encodedLocation = configMatchers.encodeRedirectLocation(
+      configMatchers.preserveRedirectDestinationQuery(
+        destination,
+        url.search,
+        redirect.destinationQuery,
+      ),
+    );
+    // For RSC navigations `createRscRedirectLocation` then recomputes the
+    // cache-busting `_rsc` param onto it. Encoded first, so the URL parser
+    // cannot strip captured control characters and send an RSC navigation
+    // somewhere else.
     const location =
       isRscRequest && request.headers.get(RSC_HEADER) === "1"
-        ? // Encoded first, so the URL parser cannot strip captured control
-          // characters and send an RSC navigation somewhere else.
-          await createRscRedirectLocation(
-            configMatchers.encodeRedirectLocation(destination),
-            request,
-          )
-        : configMatchers.encodeRedirectLocation(
-            configMatchers.preserveRedirectDestinationQuery(
-              destination,
-              url.search,
-              redirect.destinationQuery,
-            ),
-          );
+        ? await createRscRedirectLocation(encodedLocation, request)
+        : encodedLocation;
     const response = new Response(null, {
       status: redirect.statusCode,
       headers: { Location: location },
