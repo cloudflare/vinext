@@ -3135,6 +3135,27 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(false);
     });
 
+    it("records a fetch with an invalid next.revalidate as uncached alongside another cache config", async () => {
+      // Next.js validates `next.revalidate` on its own, so it throws for these
+      // too, whatever the call's cache mode or the route's fetchCache.
+      await fetch("https://api.example.com/invalid-revalidate-force-cache", {
+        cache: "force-cache",
+        next: { revalidate: -1 },
+      });
+      expect(peekUncachedFetchObservation()).toBe(true);
+      consumeDynamicFetchObservations();
+
+      setCurrentFetchCacheMode("auto");
+      try {
+        await fetch("https://api.example.com/invalid-revalidate-route-auto", {
+          next: { revalidate: Number.NaN },
+        });
+        expect(peekUncachedFetchObservation()).toBe(true);
+      } finally {
+        setCurrentFetchCacheMode(null);
+      }
+    });
+
     it("records an explicit cache: default fetch as uncached", async () => {
       await fetch("https://api.example.com/default-cache-mode", { cache: "default" });
 

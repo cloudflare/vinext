@@ -121,6 +121,14 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(body).toContain('"initialCacheKind":"dynamic"');
   });
 
+  it("never stores a page whose force-cache fetch has a revalidate value Next.js rejects", async () => {
+    const { second, body } = await twice("/invalid-revalidate-force-cache");
+    expect(body).toContain("invalid-revalidate-force-cache-value");
+    expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
+    expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+    expect(body).toContain('"initialCacheKind":"dynamic"');
+  });
+
   it("never stores a page awaiting a fetch promise an earlier request memoized", async () => {
     // The first request creates the promise; the later ones await the same
     // one and must record it in their own request.
