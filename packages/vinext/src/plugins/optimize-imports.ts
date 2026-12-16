@@ -79,7 +79,7 @@ const exportMapFiles = new WeakMap<BarrelExportMap, ReadonlySet<string>>();
 /**
  * The file each `export * from "./sub"` path resolved to, or null when none of
  * its candidate paths exists, per export map cache. A later walk that reaches
- * the same path then skips the failed probes before it. Cleared when a file is
+ * the same path then skips the failed probes before it. Dropped when a file is
  * created or deleted, which can change the first candidate that exists.
  */
 const wildcardResolutions = new WeakMap<Map<string, BarrelExportMap>, Map<string, string | null>>();
@@ -91,6 +91,15 @@ function getWildcardResolutions(cache: Map<string, BarrelExportMap>): Map<string
     wildcardResolutions.set(cache, resolutions);
   }
   return resolutions;
+}
+
+/**
+ * Forget every resolution remembered for `cache`. The map is replaced, not
+ * cleared: a walk that started before holds the old map, so the probes it
+ * resumes, which may predate the change, land there and are never used again.
+ */
+export function forgetWildcardResolutions(cache: Map<string, BarrelExportMap>): void {
+  wildcardResolutions.delete(cache);
 }
 
 /** Caches used by the optimize-imports plugin, scoped to a plugin instance. */
@@ -609,6 +618,8 @@ async function buildExportMapFromFile(
               `${subPath}/index.cts`,
             ];
             // An earlier walk may already have found which candidate exists.
+            // Taken before probing, so a result found across an invalidation
+            // goes into the map it replaced.
             const resolutions = getWildcardResolutions(cache);
             const known = resolutions.get(subPath);
             const toTry = known === undefined ? candidates : known === null ? [] : [known];
@@ -880,7 +891,7 @@ export function createOptimizeImportsPlugin(
       // origin mappings which may change if a dependency is updated mid-dev.
       entryPathCache.clear();
       barrelCaches.exportMapCache.clear();
-      wildcardResolutions.get(barrelCaches.exportMapCache)?.clear();
+      forgetWildcardResolutions(barrelCaches.exportMapCache);
       barrelCaches.subpkgOrigin.clear();
       registeredBarrels.clear();
     },
@@ -889,7 +900,7 @@ export function createOptimizeImportsPlugin(
       // A new or removed file can change which candidate path an
       // `export * from "./sub"` resolves to, so find them again.
       if (change.event !== "update") {
-        wildcardResolutions.get(barrelCaches.exportMapCache)?.clear();
+        forgetWildcardResolutions(barrelCaches.exportMapCache);
       }
       // A barrel file, or a file it reaches through `export *`, changed in dev:
       // drop every export map built from it, so the transforms that Vite

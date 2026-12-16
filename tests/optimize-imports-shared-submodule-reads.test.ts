@@ -4,7 +4,10 @@
  * reaches it through `export *`.
  */
 import { describe, it, expect } from "vite-plus/test";
-import { buildBarrelExportMap } from "../packages/vinext/src/plugins/optimize-imports.js";
+import {
+  buildBarrelExportMap,
+  forgetWildcardResolutions,
+} from "../packages/vinext/src/plugins/optimize-imports.js";
 
 function createFiles(files: Map<string, string>) {
   const reads: string[] = [];
@@ -89,5 +92,44 @@ describe("buildBarrelExportMap shared sub-modules", () => {
     expect(reads.filter((p) => p === `${root}/shared.js`)).toHaveLength(1);
     // `b.js` re-exports `shared` too, so its own cached map holds it.
     expect(new Set(cache.get(`${root}/b.js`).keys())).toEqual(new Set(["b", "shared"]));
+  });
+
+  it("does not keep a resolution probed before the resolutions were forgotten", async () => {
+    const root = "/fake/invalidated-probe";
+    const files = new Map([
+      [`${root}/index.js`, `export * from "./value";`],
+      [`${root}/value.ts`, `export const fromTs = 1;`],
+    ]);
+    // Hold the first probe of `value.js` until the test lets it go, and answer
+    // it as the disk was when it started: no such file.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    let probing!: () => void;
+    const probed = new Promise<void>((resolve) => (probing = resolve));
+    let held = false;
+    const readFile = async (p: string): Promise<string | null> => {
+      if (p === `${root}/value.js` && !held) {
+        held = true;
+        probing();
+        await released;
+        return null;
+      }
+      return files.get(p) ?? null;
+    };
+    const cache = new Map();
+
+    const walk = buildBarrelExportMap(`${root}/index.js`, readFile, cache);
+    await probed;
+    // `value.js` is created while the probe is in flight, and the plugin's
+    // `watchChange` forgets the resolutions for the create event.
+    files.set(`${root}/value.js`, `export const fromJs = 1;`);
+    forgetWildcardResolutions(cache);
+    release();
+    await walk;
+
+    // An update to the barrel drops its map, but keeps the resolutions.
+    cache.delete(`${root}/index.js`);
+    const map = await buildBarrelExportMap(`${root}/index.js`, readFile, cache);
+    expect([...(map?.keys() ?? [])]).toEqual(["fromJs"]);
   });
 });
