@@ -706,7 +706,7 @@ describe("rebuild import scope", () => {
             ${JSON.stringify(entryUrl)},
             [${JSON.stringify(dir)}],
             req.cache,
-            (url) => import(url),
+            (url = ${JSON.stringify(entryUrl)}) => import(url),
           );
         const first = await importEntry().catch((error) => error);
         // The previous build loads the output's CommonJS meanwhile.
