@@ -1,6 +1,7 @@
 import nodeModule from "node:module";
 import { pathToFileURL } from "node:url";
 import fs from "node:fs";
+import { MessageChannel, type MessagePort } from "node:worker_threads";
 
 /**
  * Query parameter the production server adds to a server entry's URL when it
@@ -21,8 +22,10 @@ const outputRootGroups = new Map<string, readonly string[]>();
  */
 const unconfirmedGroups = new Map<string, number>();
 let inThreadHooksRegistered = false;
-/** The groups the latest off-thread hook was registered with. */
+/** The groups last given to the off-thread hook, once it is registered. */
 let offThreadGroups: string | undefined;
+/** The port the off-thread hook reads the groups from. */
+let offThreadPort: MessagePort | undefined;
 
 function withTrailingSlash(href: string): string {
   return href.endsWith("/") ? href : `${href}/`;
@@ -64,8 +67,8 @@ function recordScopes(scopes: readonly string[]): readonly string[] {
   const existing = outputRootGroups.get(key);
   if (existing) return existing;
   outputRootGroups.set(key, scopes);
-  // An off-thread hook only knows the groups it was registered with, and a
-  // new group can take modules over from one it knows.
+  // The off-thread hook only knows the groups it was given, and a new group
+  // can take modules over from one it knows.
   if (offThreadGroups !== undefined) refreshOffThreadRebuildScope();
   return scopes;
 }
@@ -99,8 +102,7 @@ function loadUnderScopes<T>(
     } else {
       unconfirmedGroups.delete(key);
       outputRootGroups.delete(key);
-      // A hook registered after the group was added still has it, and the
-      // latest hook decides the token again without it.
+      // The off-thread hook was given the group too.
       if (offThreadGroups !== undefined) refreshOffThreadRebuildScope();
     }
   };
@@ -131,9 +133,8 @@ function loadUnderScopes<T>(
  * dependency the output does not bundle is shared by every build, as it is in
  * production.
  *
- * A token the parent's own token already gave the URL is decided again, with
- * the groups given: an off-thread hook registered earlier, which knew fewer
- * groups, may have added it.
+ * A token equal to the parent's that the URL already has is decided again,
+ * with the groups given.
  *
  * Self-contained, without references to this module's bindings: the
  * off-thread hook embeds its source.
@@ -203,30 +204,46 @@ export function propagateRebuildQuery(url: string, parentURL: string | undefined
 /**
  * The resolve hook for Node releases without `module.registerHooks` (22.0 to
  * 22.14): an off-thread `module.register` hook, which `register` has
- * initialized by the time it returns. It runs in another thread, so the
- * groups are part of its source. Once one is registered, each group recorded
- * after it, by a rebuild or by a first import, registers another one. Node
- * runs the latest hook last on each result, and it decides the token again
- * with every group.
- *
- * The groups also give each hook a URL of its own: the loader thread caches a
- * hook module by URL.
+ * initialized by the time it returns. It runs in another thread, so it is
+ * registered once and sent each new snapshot of the groups through a port. It
+ * reads the port synchronously before each resolution, and `postMessage` has
+ * queued a snapshot by the time it returns, so an import started after a
+ * group is recorded is resolved with it.
  */
 function refreshOffThreadRebuildScope(): void {
-  const groups = JSON.stringify([...outputRootGroups.values()]);
-  if (groups === offThreadGroups) return;
+  const groups = [...outputRootGroups.values()];
+  const serialized = JSON.stringify(groups);
+  if (serialized === offThreadGroups) return;
+  if (offThreadPort) {
+    offThreadPort.postMessage(groups);
+    offThreadGroups = serialized;
+    return;
+  }
   const source = `
+    import { receiveMessageOnPort } from "node:worker_threads";
     const propagate = ${propagateRebuildQueryWithin.toString()};
-    const groups = ${groups};
     const param = ${JSON.stringify(REBUILD_IMPORT_PARAM)};
+    let port;
+    let groups;
+    export function initialize(data) {
+      ({ port, groups } = data);
+    }
     export async function resolve(specifier, context, nextResolve) {
+      for (let received; (received = receiveMessageOnPort(port)); ) groups = received.message;
       const result = await nextResolve(specifier, context);
       const url = propagate(result.url, context.parentURL, groups, param);
       return url === result.url ? result : { ...result, url };
     }
   `;
-  nodeModule.register(`data:text/javascript,${encodeURIComponent(source)}`);
-  offThreadGroups = groups;
+  const { port1, port2 } = new MessageChannel();
+  nodeModule.register(`data:text/javascript,${encodeURIComponent(source)}`, {
+    data: { port: port2, groups },
+    transferList: [port2],
+  });
+  // Read synchronously by the hook, never listened to here.
+  port1.unref();
+  offThreadPort = port1;
+  offThreadGroups = serialized;
 }
 
 /**

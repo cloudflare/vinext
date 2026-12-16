@@ -877,4 +877,40 @@ describe("rebuild import scope", () => {
     },
     30_000,
   );
+
+  it("registers one off-thread hook however many output roots are enabled", async () => {
+    const roots = Array.from({ length: 10 }, (_, id) => path.join(root, "many-roots", `${id}`));
+    for (const dir of roots) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "shared.mjs"), "export const instance = {};\n");
+      fs.writeFileSync(path.join(dir, "index.mjs"), 'export * from "./shared.mjs";\n');
+    }
+    const script = `
+      import nodeModule from "node:module";
+      import { pathToFileURL } from "node:url";
+      const register = nodeModule.register;
+      let registered = 0;
+      nodeModule.register = (...args) => {
+        registered++;
+        return register.apply(nodeModule, args);
+      };
+      const scope = await import(${JSON.stringify(pathToFileURL(scopeModule).href)});
+      const fresh = [];
+      for (const dir of ${JSON.stringify(roots)}) {
+        const entry = pathToFileURL(dir + "/index.mjs").href;
+        const first = await import(entry);
+        scope.enableRebuildImportScope(dir);
+        fresh.push((await import(entry + "?vinext-rebuild=2")).instance !== first.instance);
+      }
+      console.log(JSON.stringify({ registered, fresh: fresh.every(Boolean) }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, [
+      "--import",
+      WITHOUT_REGISTER_HOOKS,
+      "--input-type=module",
+      "-e",
+      script,
+    ]);
+    expect(JSON.parse(stdout)).toEqual({ registered: 1, fresh: true });
+  }, 30_000);
 });
