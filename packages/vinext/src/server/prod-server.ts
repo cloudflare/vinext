@@ -1510,7 +1510,7 @@ async function sendWebResponse(
 
   // Convert Web ReadableStream to Node.js Readable and pipe to response.
   // Readable.fromWeb() is available since Node.js 17.
-  const nodeStream = Readable.fromWeb(webResponse.body as import("stream/web").ReadableStream);
+  const nodeStream = Readable.fromWeb(webResponse.body as import("node:stream/web").ReadableStream);
 
   if (shouldCompress) {
     // Use streaming flush modes so progressive HTML remains decodable before the

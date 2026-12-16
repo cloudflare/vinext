@@ -2083,7 +2083,7 @@ describe("App Router Production server (startProdServer)", () => {
       "/action-cache-control",
       actionId("redirectToConfigPolicy"),
     );
-    expect(redirected.status).toBe(303);
+    expect(redirected.status).toBe(200);
     expect(redirected.headers.get("x-action-redirect")).toBe("/action-cache-control/config-policy");
     expect(redirected.headers.get("cache-control")).toBe("public, s-maxage=300");
     expect(await redirected.text()).toContain("action-cache-control-config-policy");
@@ -2096,6 +2096,50 @@ describe("App Router Production server (startProdServer)", () => {
     expect(forwarded.headers.get("x-action-redirect")).toBe("/action-cache-control/config-policy");
     expect(forwarded.headers.get("cache-control")).toBe("public, s-maxage=300");
     expect(await forwarded.text()).toContain("action-cache-control-config-policy");
+  });
+
+  it("sends a config cookie once on a fetch action redirect without a Flight body", async () => {
+    const ownerPathname = "/action-cache-control/config-cookie";
+    const html = await (await fetch(`${baseUrl}${ownerPathname}`)).text();
+    const actionIds = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)].map((match) => match[1]);
+    const targets: Array<[string, string]> = [
+      ["redirectExternally", "https://example.com/action-redirect"],
+      ["redirectToRouteHandler", "/api/hello"],
+    ];
+    // The no-actions child page forwards the action to its owner. One config
+    // rule matches both paths, so neither may add the cookie a second time.
+    for (const pathname of [ownerPathname, `${ownerPathname}/no-actions`]) {
+      for (const [name, target] of targets) {
+        const id = actionIds.find((candidate) => candidate.endsWith(`#${name}`));
+        expect(id, name).toBeDefined();
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          method: "POST",
+          headers: {
+            Accept: "text/x-component",
+            "Content-Type": "text/plain;charset=UTF-8",
+            "Next-Action": id!,
+            Origin: baseUrl,
+          },
+          body: "[]",
+          redirect: "manual",
+        });
+        expect({
+          pathname,
+          name,
+          status: res.status,
+          redirect: res.headers.get("x-action-redirect"),
+          cookies: res.headers.getSetCookie(),
+          body: await res.text(),
+        }).toEqual({
+          pathname,
+          name,
+          status: 200,
+          redirect: target,
+          cookies: ["config-cookie=1; Path=/"],
+          body: "",
+        });
+      }
+    }
   });
 
   it("redirects header-only RSC requests at canonical page URLs to cache-separated Flight URLs", async () => {

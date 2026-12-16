@@ -551,7 +551,7 @@ __registerCdnPurgeRoutes(${JSON.stringify(purgeRoutes)});`;
 
 /** Generate the module-free App request stage used by multi-stage Worker outputs. */
 export function generateAppRequestRscEntry(
-  appDir: string,
+  _appDir: string,
   routes: AppRoute[],
   middlewarePath?: string | null,
   metadataRoutes?: MetadataFileRoute[],
@@ -561,7 +561,6 @@ export function generateAppRequestRscEntry(
   config?: AppRouterConfig,
   instrumentationPath?: string | null,
 ): string {
-  void appDir;
   const bp = basePath ?? "";
   const ts = trailingSlash ?? false;
   const hasPagesDir = config?.hasPagesDir ?? false;
@@ -2146,11 +2145,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           __actionMatch?.route.pattern ?? null,
         );
       },
-      // Redirect targets are rendered as if the client had navigated to them,
-      // so they must route on the raw pathname a real request would use.
-      matchRoute(pathnameToMatch) {
-        return matchRequestRoute(pathnameToMatch);
-      },
       maxActionBodySize: __MAX_ACTION_BODY_SIZE,
       maxActionBodySizeLabel: __MAX_ACTION_BODY_SIZE_LABEL,
       middlewareHeaders: middlewareContext.headers,
@@ -2170,7 +2164,6 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
       resolveRouteDynamicConfig(targetRoute) {
         return __resolveRouteDynamicConfig(targetRoute);
       },
-      resolveRouteRuntime: __resolveRouteRuntime,
       request,
       dispatchRedirectTargetRequest,
       sourceConfigHeaders,
