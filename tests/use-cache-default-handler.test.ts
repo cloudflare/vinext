@@ -340,6 +340,46 @@ describe('"use cache" handler routing without an adapter', () => {
     }
   });
 
+  // Without a configured handler, Next.js gives `remote` the same default handler
+  // (handlers.ts `initializeCacheHandlers`), which misses past revalidate.
+  it('reruns a "use cache: remote" function past its revalidate time', async () => {
+    const memory = installVinextMemoryHandler();
+    expect(getUseCacheHandler("remote")).toBe(memory);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    try {
+      let runs = 0;
+      const cached = registerCachedFunction(
+        async () => {
+          cacheLife({ revalidate: 1, expire: 60 });
+          return `value-${++runs}`;
+        },
+        "test:no-adapter-remote-past-revalidate",
+        "remote",
+      );
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      vi.setSystemTime(Date.now() + 1_500);
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(runs).toBe(2);
+
+      // Its expire 0 entries aren't stored either.
+      let expireZeroRuns = 0;
+      const expireZero = registerCachedFunction(
+        async () => {
+          cacheLife({ expire: 0 });
+          return `value-${++expireZeroRuns}`;
+        },
+        "test:no-adapter-remote-expire-zero",
+        "remote",
+      );
+      expect(await inDynamicRender(() => expireZero())).toBe("value-1");
+      expect(await inDynamicRender(() => expireZero())).toBe("value-2");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('doesn\'t serve a plain "use cache" entry stored with expire 0', async () => {
     setDataCacheHandler(new MemoryCacheHandler());
     let runs = 0;
@@ -454,8 +494,6 @@ describe('"use cache" handler routing without an adapter', () => {
       "vinext.explicitCacheHandler",
       "vinext.lazyCacheHandler",
       "vinext.useCacheDefaultHandler",
-      "vinext.implicitFallbackCacheHandler",
-      "vinext.implicitFallbackCacheHandlerMaxSize",
     ].map((name) => Symbol.for(name));
     const globals = globalThis as unknown as Record<PropertyKey, unknown>;
     const previous = keys.map((key) => globals[key]);
@@ -521,8 +559,6 @@ describe('"use cache" handler routing without an adapter', () => {
       "vinext.explicitCacheHandler",
       "vinext.lazyCacheHandler",
       "vinext.useCacheDefaultHandler",
-      "vinext.implicitFallbackCacheHandler",
-      "vinext.implicitFallbackCacheHandlerMaxSize",
     ].map((name) => Symbol.for(name));
     const globals = globalThis as unknown as Record<PropertyKey, unknown>;
     const previous = keys.map((key) => globals[key]);
@@ -572,8 +608,6 @@ describe('"use cache" handler routing without an adapter', () => {
       "vinext.explicitCacheHandler",
       "vinext.lazyCacheHandler",
       "vinext.useCacheDefaultHandler",
-      "vinext.implicitFallbackCacheHandler",
-      "vinext.implicitFallbackCacheHandlerMaxSize",
     ].map((name) => Symbol.for(name));
     const globals = globalThis as unknown as Record<PropertyKey, unknown>;
     const previous = keys.map((key) => globals[key]);
@@ -637,52 +671,6 @@ describe('"use cache" handler routing without an adapter', () => {
     }
   });
 
-  // A module the entry imports (instrumentation, at top level) runs before the
-  // entry's body configures cacheMaxMemorySize.
-  it("resizes a fallback memory handler made before cacheMaxMemorySize is configured", async () => {
-    const keys = [
-      "vinext.cacheHandler",
-      "vinext.configuredCacheHandler",
-      "vinext.explicitCacheHandler",
-      "vinext.lazyCacheHandler",
-      "vinext.useCacheDefaultHandler",
-      "vinext.useCacheDefaultHandlerMaxSize",
-      "vinext.implicitFallbackCacheHandler",
-      "vinext.implicitFallbackCacheHandlerMaxSize",
-    ].map((name) => Symbol.for(name));
-    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
-    const previous = keys.map((key) => globals[key]);
-    for (const key of keys) delete globals[key];
-    try {
-      let keptRuns = 0;
-      const kept = registerCachedFunction(
-        async () => `kept-${++keptRuns}`,
-        "test:fallback-before-size-kept",
-      );
-      let resizedRuns = 0;
-      const resized = registerCachedFunction(
-        async () => `resized-${++resizedRuns}`,
-        "test:fallback-before-size-resized",
-      );
-
-      // The default size: the fallback and its entries are kept.
-      expect(await kept()).toBe("kept-1");
-      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
-      expect(await kept()).toBe("kept-1");
-
-      // Size zero: nothing is stored from then on.
-      expect(await resized()).toBe("resized-1");
-      configureUseCacheMemorySize({ cacheMaxMemorySize: 0 });
-      expect(await resized()).toBe("resized-2");
-      expect(await resized()).toBe("resized-3");
-    } finally {
-      keys.forEach((key, index) => {
-        if (previous[index] === undefined) delete globals[key];
-        else globals[key] = previous[index];
-      });
-    }
-  });
-
   // A response entry sizes plain "use cache" before its user modules evaluate,
   // then configures the data handler in its body. A page or instrumentation that
   // ran "use cache" at top level in between keeps its entry.
@@ -694,8 +682,6 @@ describe('"use cache" handler routing without an adapter', () => {
       "vinext.lazyCacheHandler",
       "vinext.useCacheDefaultHandler",
       "vinext.useCacheDefaultHandlerMaxSize",
-      "vinext.implicitFallbackCacheHandler",
-      "vinext.implicitFallbackCacheHandlerMaxSize",
     ].map((name) => Symbol.for(name));
     const globals = globalThis as unknown as Record<PropertyKey, unknown>;
     const previous = keys.map((key) => globals[key]);

@@ -483,7 +483,7 @@ function markFrameworkMemoryHandler(handler: MemoryCacheHandler): MemoryCacheHan
   return handler;
 }
 
-function isFrameworkMemoryHandler(handler: CacheHandler): boolean {
+export function isFrameworkMemoryHandler(handler: CacheHandler): boolean {
   return (
     (handler as Partial<Record<typeof FRAMEWORK_MEMORY_HANDLER, unknown>>)[
       FRAMEWORK_MEMORY_HANDLER
@@ -541,23 +541,8 @@ class LazyDataCacheHandler implements CacheHandler {
   }
 }
 
-// The fallback `getActiveHandler` created because nothing was registered, and
-// the size it was made at. A module an entry imports can run "use cache" before
-// the entry's body configures `cacheMaxMemorySize`; a different size then
-// replaces this fallback.
-const IMPLICIT_FALLBACK_HANDLER_KEY = Symbol.for("vinext.implicitFallbackCacheHandler");
-const IMPLICIT_FALLBACK_MAX_SIZE_KEY = Symbol.for("vinext.implicitFallbackCacheHandlerMaxSize");
-
 function getActiveHandler(): CacheHandler {
-  const active = globalHandlers[HANDLER_KEY];
-  if (active) return active;
-  const fallback = createFallbackMemoryHandler();
-  globalHandlers[HANDLER_KEY] = fallback;
-  globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY] = fallback;
-  globalSizes[IMPLICIT_FALLBACK_MAX_SIZE_KEY] = resolveMemoryCacheMaxSize(
-    globalSizes[DEFAULT_KIND_MAX_SIZE_KEY],
-  );
-  return fallback;
+  return (globalHandlers[HANDLER_KEY] ??= createFallbackMemoryHandler());
 }
 
 // Plain "use cache" (Next's `cacheHandlers.default`) keeps its entries in this
@@ -602,7 +587,8 @@ function getDefaultKindMemoryHandler(): CacheHandler {
  *   becomes the data handler; only the no-op handler turns them off.
  * - `"use cache: remote"` and other named kinds use the configured data cache
  *   adapter, which without one is the same memory handler, as Next's `remote`
- *   falls back to `default`.
+ *   falls back to `default`. There they miss past revalidate as plain "use
+ *   cache" does (cache-runtime checks `isFrameworkMemoryHandler`).
  */
 export function getUseCacheHandler(kind: string): CacheHandler {
   const dataHandler = getActiveHandler();
@@ -647,42 +633,29 @@ export function getUseCacheHandlers(): CacheHandler[] {
  * Size plain `"use cache"`'s memory store from `cacheMaxMemorySize`, leaving the
  * data cache handler alone. Every generated server entry runs it, through
  * `virtual:vinext-use-cache-memory-size`, before its user modules evaluate, the
- * request-only stages (middleware, instrumentation) too.
+ * request-only stages (middleware, instrumentation) too. Returns whether the
+ * size changed.
  */
-export function configureUseCacheMemorySize(options?: MemoryCacheHandlerOptions): void {
+export function configureUseCacheMemorySize(options?: MemoryCacheHandlerOptions): boolean {
   const maxSize = resolveMemoryCacheMaxSize(options);
   // Keep the default kind's entries unless the size changes.
-  if (globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] !== maxSize) {
-    globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] = maxSize;
-    delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
-  }
-  // A fallback made before this ran, at another size, is made again at this one
-  // on next use. A registered handler is kept.
-  const implicit = globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY];
-  if (
-    implicit &&
-    globalHandlers[HANDLER_KEY] === implicit &&
-    globalSizes[IMPLICIT_FALLBACK_MAX_SIZE_KEY] !== maxSize
-  ) {
-    delete globalHandlers[HANDLER_KEY];
-    delete globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY];
-    if (globalHandlers[DEFAULT_KIND_HANDLER_KEY] === implicit) {
-      delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
-    }
-  }
+  if (globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] === maxSize) return false;
+  globalSizes[DEFAULT_KIND_MAX_SIZE_KEY] = maxSize;
+  delete globalHandlers[DEFAULT_KIND_HANDLER_KEY];
+  return true;
 }
 
 export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions): void {
-  configureUseCacheMemorySize(options);
+  const resized = configureUseCacheMemorySize(options);
   const current = globalHandlers[HANDLER_KEY];
   // Only vinext's own memory handler is replaced. A handler an app registered or
   // set, a memory one included, is its data cache adapter: instrumentation and
   // page modules evaluate before the entry's body calls this.
   if (current && !isFrameworkMemoryHandler(current)) return;
-  // A fallback still active here was made at this size (another size was just
-  // dropped): a user module ran "use cache" at top level after the entry's
-  // prelude sized it. Keep it, with its entries and tag markers.
-  if (current && current === globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY]) return;
+  // The entry's prelude sized memory before any user module evaluated, so a
+  // fallback a top-level "use cache" call made since is already at this size:
+  // keep it, with its entries and tag markers.
+  if (current && !resized) return;
   globalHandlers[HANDLER_KEY] = markFrameworkMemoryHandler(new MemoryCacheHandler(options));
 }
 

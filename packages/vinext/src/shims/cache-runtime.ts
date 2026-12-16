@@ -28,6 +28,7 @@
 import { cache as reactCache } from "react";
 import {
   getUseCacheHandler,
+  isFrameworkMemoryHandler,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
@@ -853,8 +854,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Like Next.js's default "use cache" handler in production, plain "use
       // cache" treats an entry past its revalidate time as a miss, and doesn't
       // store an `expire: 0` entry, even in a memory handler it shares with
-      // `unstable_cache` and `fetch` (which keep stale-while-revalidate).
-      const missPastRevalidate = cacheVariant === "" || cacheVariant === "default";
+      // `unstable_cache` and `fetch` (which keep stale-while-revalidate). So
+      // does "use cache: remote" without an adapter, where it lands in vinext's
+      // own memory handler, as Next's `remote` falls back to that default handler.
+      const missPastRevalidate =
+        cacheVariant === "" || cacheVariant === "default" || isFrameworkMemoryHandler(handler);
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
       const coarseCacheKey = cacheKey;
