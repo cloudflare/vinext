@@ -87,6 +87,17 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(second.headers.get("cache-control")).toBe("s-maxage=31536000, stale-while-revalidate");
   });
 
+  it("never stores a page whose detached finally handler changed its output", async () => {
+    // Next.js's prerender never runs the handler, so it would store "before".
+    // The handler ran here, so storing this render would cache output Next.js
+    // never produces.
+    const { second, body } = await twice("/detached-finally");
+    expect(body).toContain("after");
+    expect(second.headers.get("x-vinext-cache")).not.toBe("HIT");
+    expect(second.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+    expect(body).toContain('"initialCacheKind":"dynamic"');
+  });
+
   it("never stores a page that reads cookies()", async () => {
     const { second, body } = await twice("/dynamic", { headers: { cookie: "theme=dark" } });
     expect(body).toContain("dark");

@@ -3026,20 +3026,49 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(true);
     });
 
-    it("does not record a fetch with no cache config whose catch or finally handler is detached", async () => {
+    it("does not record a fetch with no cache config whose detached catch handler never runs", async () => {
       // Attaching a handler doesn't make a render wait on Next.js's hanging
       // promise; only consuming the chained promise does.
       void fetch("https://api.example.com/no-cache-config-detached-catch").catch(() => {});
-      void fetch("https://api.example.com/no-cache-config-detached-finally").finally(() => {});
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(peekUncachedFetchObservation()).toBe(false);
 
-      const chained = fetch("https://api.example.com/no-cache-config-chained-finally")
-        .catch(() => null)
-        .finally(() => {});
+      const chained = fetch("https://api.example.com/no-cache-config-chained-catch").catch(
+        () => null,
+      );
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(peekUncachedFetchObservation()).toBe(false);
       expect(await chained).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config once its detached finally handler runs", async () => {
+      // Next.js's hanging promise never runs the handler in a prerender, so
+      // anything it changes would be output Next.js never stores.
+      let ran = false;
+      let settled!: () => void;
+      const done = new Promise<void>((resolve) => {
+        settled = resolve;
+      });
+      void fetch("https://api.example.com/no-cache-config-detached-finally").finally(() => {
+        ran = true;
+        settled();
+      });
+      await done;
+      expect(ran).toBe(true);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config once its detached catch handler runs", async () => {
+      fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("network down")));
+      let settled!: () => void;
+      const done = new Promise<void>((resolve) => {
+        settled = resolve;
+      });
+      void fetch("https://api.example.com/no-cache-config-detached-catch-rejected").catch(() => {
+        settled();
+      });
+      await done;
       expect(peekUncachedFetchObservation()).toBe(true);
     });
 

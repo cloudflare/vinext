@@ -820,8 +820,9 @@ type PendingUncachedFetch = { record?: () => void };
  * in server/lib/patch-fetch.ts): a page that never waits on it still finishes
  * its prerender and stays static. A `catch` or `finally` handler alone doesn't
  * make the render wait either, so those return a promise that carries the
- * tracking on and records only once that promise is consumed. `await` itself
- * goes through `then`, so a detached `then` handler still records.
+ * tracking on and records once that promise is consumed, or once the handler
+ * itself runs. `await` itself goes through `then`, so a detached `then`
+ * handler still records.
  */
 class ConsumptionTrackedPromise<T> extends Promise<T> {
   static get [Symbol.species](): PromiseConstructor {
@@ -843,34 +844,56 @@ class ConsumptionTrackedPromise<T> extends Promise<T> {
     onfulfilled?: ((value: T) => TResult1 | PromiseLike<TResult1>) | null,
     onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
   ): Promise<TResult1 | TResult2> {
-    const record = this.pending?.record;
-    if (record && this.pending) {
-      this.pending.record = undefined;
-      record();
-    }
+    recordPendingFetch(this.pending);
     return super.then(onfulfilled, onrejected);
   }
 
+  // A detached handler still runs once the fetch settles, where Next.js's
+  // hanging promise never runs it during a prerender. Whatever it changes can
+  // reach the output, so the fetch counts as soon as the handler runs.
   override catch<TResult = never>(
     onrejected?: ((reason: unknown) => TResult | PromiseLike<TResult>) | null,
   ): Promise<T | TResult> {
-    const result = super.then(undefined, onrejected);
-    return this.pending ? ConsumptionTrackedPromise.track(result, this.pending) : result;
+    const pending = this.pending;
+    const result = super.then(
+      undefined,
+      typeof onrejected === "function"
+        ? (reason: unknown) => {
+            recordPendingFetch(pending);
+            return onrejected(reason);
+          }
+        : onrejected,
+    );
+    return pending ? ConsumptionTrackedPromise.track(result, pending) : result;
   }
 
   override finally(onfinally?: (() => void) | null): Promise<T> {
-    const result =
+    const pending = this.pending;
+    const run =
       typeof onfinally === "function"
-        ? super.then(
-            (value) => Promise.resolve(onfinally()).then(() => value),
-            (reason: unknown) =>
-              Promise.resolve(onfinally()).then(() => {
-                throw reason;
-              }),
-          )
-        : super.then();
-    return this.pending ? ConsumptionTrackedPromise.track(result, this.pending) : result;
+        ? () => {
+            recordPendingFetch(pending);
+            return Promise.resolve(onfinally());
+          }
+        : undefined;
+    const result = run
+      ? super.then(
+          (value) => run().then(() => value),
+          (reason: unknown) =>
+            run().then(() => {
+              throw reason;
+            }),
+        )
+      : super.then();
+    return pending ? ConsumptionTrackedPromise.track(result, pending) : result;
   }
+}
+
+function recordPendingFetch(pending: PendingUncachedFetch | undefined): void {
+  const record = pending?.record;
+  if (!record || !pending) return;
+  pending.record = undefined;
+  record();
 }
 
 function recordUncachedFetchWhenConsumed(run: () => Promise<Response>): Promise<Response> {
