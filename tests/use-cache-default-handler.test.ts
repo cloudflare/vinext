@@ -40,10 +40,14 @@ class RemoteAdapter implements CacheHandler {
   }
 }
 
-// A process that hasn't run plain "use cache" yet: its default kind has no
-// memory store, so it takes the shared memory data handler.
-const resetDefaultKindStore = () => {
+// A process that hasn't run plain "use cache" yet, with vinext's own memory
+// data handler installed: its default kind has no memory store, so it takes
+// that handler.
+const installVinextMemoryHandler = (): CacheHandler => {
+  setDataCacheHandler(new MemoryCacheHandler());
+  configureMemoryCacheHandler({ cacheMaxMemorySize: 50 * 1024 * 1024 });
   delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
+  return getDataCacheHandler();
 };
 
 const inRequest = <T>(fn: () => Promise<T>) => runWithRequestContext(createRequestContext(), fn);
@@ -173,9 +177,7 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     // unstable_cache and fetch, which keep stale-while-revalidate as Next.js's
     // incremental cache does.
     it("keeps stale-while-revalidate for other reads of a shared memory handler", async () => {
-      const memory = new MemoryCacheHandler();
-      setDataCacheHandler(memory);
-      resetDefaultKindStore();
+      const memory = installVinextMemoryHandler();
       expect(getUseCacheHandler("")).toBe(memory);
       await memory.set("shared", entry(), { revalidate: 1, expire: 60 });
       vi.setSystemTime(Date.now() + 1_500);
@@ -269,13 +271,25 @@ describe('"use cache" handler routing without an adapter', () => {
     setDataCacheHandler(new MemoryCacheHandler());
   });
 
-  it("shares the one memory handler between the default and remote kinds", () => {
-    const memory = new MemoryCacheHandler();
-    setDataCacheHandler(memory);
-    resetDefaultKindStore();
+  it("shares vinext's memory handler between the default and remote kinds", () => {
+    const memory = installVinextMemoryHandler();
     expect(getUseCacheHandler("")).toBe(memory);
     expect(getUseCacheHandler("remote")).toBe(memory);
     expect(getUseCacheHandlers()[0]).toBe(memory);
+  });
+
+  // Next.js tells its built-in handlers apart by identity: a memory handler an
+  // app sets is a data cache adapter, which plain "use cache" doesn't use.
+  it('gives plain "use cache" its own store beside a memory handler an app sets', () => {
+    installVinextMemoryHandler();
+    const appHandler = new MemoryCacheHandler();
+    setDataCacheHandler(appHandler);
+    delete (globalThis as Record<PropertyKey, unknown>)[
+      Symbol.for("vinext.useCacheDefaultHandler")
+    ];
+    expect(getUseCacheHandler("remote")).toBe(appHandler);
+    expect(getUseCacheHandler("")).not.toBe(appHandler);
+    expect(getUseCacheHandlers()).toContain(getUseCacheHandler(""));
   });
 
   it("disables every kind while the no-op handler is installed (prerendering)", async () => {
@@ -479,6 +493,55 @@ describe('"use cache" handler routing without an adapter', () => {
       setDataCacheHandler(new NoOpCacheHandler());
       expect(await cached()).toBe("value-3");
       expect(await cached()).toBe("value-4");
+    } finally {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete globals[key];
+        else globals[key] = previous[index];
+      });
+    }
+  });
+
+  it('keeps plain "use cache" off a memory data handler registered before its first lookup', async () => {
+    const keys = [
+      "vinext.cacheHandler",
+      "vinext.configuredCacheHandler",
+      "vinext.explicitCacheHandler",
+      "vinext.lazyCacheHandler",
+      "vinext.useCacheDefaultHandler",
+      "vinext.implicitFallbackCacheHandler",
+      "vinext.implicitFallbackCacheHandlerMaxSize",
+    ].map((name) => Symbol.for(name));
+    const globals = globalThis as unknown as Record<PropertyKey, unknown>;
+    const previous = keys.map((key) => globals[key]);
+    for (const key of keys) delete globals[key];
+    try {
+      configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
+      const registered = new MemoryCacheHandler();
+      const registeredSet = vi.spyOn(registered, "set");
+      const registeredGet = vi.spyOn(registered, "get");
+      registerDataCacheHandler(() => registered);
+
+      let runs = 0;
+      const plain = registerCachedFunction(
+        async () => `plain-${++runs}`,
+        "test:plain-after-memory-adapter",
+      );
+      const remote = registerCachedFunction(
+        async () => "remote",
+        "test:remote-after-memory-adapter",
+        "remote",
+      );
+
+      expect(getUseCacheHandler("")).not.toBe(registered);
+      expect(getUseCacheHandler("remote")).toBe(registered);
+      expect(await inDynamicRender(() => plain())).toBe("plain-1");
+      expect(await inDynamicRender(() => plain())).toBe("plain-1");
+      expect(registeredGet).not.toHaveBeenCalled();
+      expect(registeredSet).not.toHaveBeenCalled();
+
+      // "use cache: remote" still goes to the registered handler.
+      expect(await inDynamicRender(() => remote())).toBe("remote");
+      expect(registeredSet).toHaveBeenCalledTimes(1);
     } finally {
       keys.forEach((key, index) => {
         if (previous[index] === undefined) delete globals[key];

@@ -458,7 +458,29 @@ const globalSizes = globalThis as unknown as Record<PropertyKey, number | undefi
  * `configureMemoryCacheHandler` (the request-only stages).
  */
 function createFallbackMemoryHandler(): MemoryCacheHandler {
-  return new MemoryCacheHandler(globalSizes[DEFAULT_KIND_MAX_SIZE_KEY]);
+  return markFrameworkMemoryHandler(new MemoryCacheHandler(globalSizes[DEFAULT_KIND_MAX_SIZE_KEY]));
+}
+
+/**
+ * Marks a memory handler vinext made itself (the fallback, or the one
+ * `configureMemoryCacheHandler` installs), as Next.js tells its built-in
+ * handlers apart by identity. Plain "use cache" shares only these; a memory
+ * handler an app registers or sets is a data cache adapter like any other. A
+ * `Symbol.for` brand, so duplicated stage modules recognise each other's.
+ */
+const FRAMEWORK_MEMORY_HANDLER = Symbol.for("vinext.frameworkMemoryCacheHandler");
+
+function markFrameworkMemoryHandler(handler: MemoryCacheHandler): MemoryCacheHandler {
+  Object.defineProperty(handler, FRAMEWORK_MEMORY_HANDLER, { value: true });
+  return handler;
+}
+
+function isFrameworkMemoryHandler(handler: CacheHandler): boolean {
+  return (
+    (handler as Partial<Record<typeof FRAMEWORK_MEMORY_HANDLER, unknown>>)[
+      FRAMEWORK_MEMORY_HANDLER
+    ] === true
+  );
 }
 
 class LazyDataCacheHandler implements CacheHandler {
@@ -560,9 +582,10 @@ function getDefaultKindMemoryHandler(): CacheHandler {
  * (server/use-cache/handlers.ts) picks it:
  *
  * - plain `"use cache"` (kind `""`) and `"use cache: default"` are in-memory
- *   per isolate. They share the data handler when that is itself isolate-local
- *   (the default memory handler, or the no-op handler prerendering installs),
- *   and otherwise use a memory handler of their own. Once they have a memory
+ *   per isolate. They share the data handler when it is vinext's own memory
+ *   handler, are off while prerendering's no-op handler is installed, and
+ *   otherwise (an adapter, a memory handler an app registered or set included)
+ *   use a memory handler of their own. Once they have a memory
  *   store, it stays theirs when another handler, an in-memory one included,
  *   becomes the data handler; only the no-op handler turns them off.
  * - `"use cache: remote"` and other named kinds use the configured data cache
@@ -574,18 +597,22 @@ export function getUseCacheHandler(kind: string): CacheHandler {
   const isDefaultKind = kind === "" || kind === "default";
   if (!isDefaultKind) return dataHandler;
   const storage = isolateLocalStorage(dataHandler);
-  if (storage === undefined) return getDefaultKindMemoryHandler();
   // The no-op handler (prerendering) turns the default kind off.
   if (storage === "none") return dataHandler;
-  // A memory data handler registered later, like any adapter, doesn't take the
+  // A data handler registered later, an in-memory one included, doesn't take the
   // store plain "use cache" already has (instrumentation and middleware can run
   // first, or a lazy adapter can fall back to memory): its entries and tag
   // markers stay.
   const defaultKind = globalHandlers[DEFAULT_KIND_HANDLER_KEY];
   if (defaultKind) return defaultKind;
-  // Otherwise the shared memory store becomes the default kind's.
-  globalHandlers[DEFAULT_KIND_HANDLER_KEY] = dataHandler;
-  return dataHandler;
+  // Vinext's own memory data handler becomes the default kind's store. Any other
+  // handler, a memory one an app registered or set included, is an adapter: the
+  // default kind gets a memory store of its own.
+  if (storage === "memory" && isFrameworkMemoryHandler(dataHandler)) {
+    globalHandlers[DEFAULT_KIND_HANDLER_KEY] = dataHandler;
+    return dataHandler;
+  }
+  return getDefaultKindMemoryHandler();
 }
 
 /**
@@ -636,7 +663,7 @@ export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions)
   // dropped): a user module ran "use cache" at top level after the entry's
   // prelude sized it. Keep it, with its entries and tag markers.
   if (current && current === globalHandlers[IMPLICIT_FALLBACK_HANDLER_KEY]) return;
-  globalHandlers[HANDLER_KEY] = new MemoryCacheHandler(options);
+  globalHandlers[HANDLER_KEY] = markFrameworkMemoryHandler(new MemoryCacheHandler(options));
 }
 
 export function setDataCacheHandler(handler: CacheHandler): void {

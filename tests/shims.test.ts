@@ -6553,11 +6553,19 @@ describe("next/config shim", () => {
   });
 });
 
-// Each test sets its own memory data handler and reads plain "use cache"
-// entries from it, as a process that hasn't run plain "use cache" yet does: a
-// default-kind store left by an earlier test would keep them instead.
+// Each test starts with no plain "use cache" store, as a process that hasn't
+// run plain "use cache" yet does: one left by an earlier test would keep its
+// entries.
 function resetUseCacheDefaultKindStore(): void {
   delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
+}
+
+// Tests that read plain "use cache" entries from the memory handler they set
+// make it plain "use cache"'s store too: a handler set from outside vinext is
+// otherwise a data cache adapter, which plain "use cache" doesn't use.
+function useAsPlainUseCacheStore(handler: object): void {
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")] =
+    handler;
 }
 
 describe("next/cache shim", () => {
@@ -6998,6 +7006,7 @@ describe("next/cache shim", () => {
 
       const handler = new MemoryCacheHandler();
       setCacheHandler(handler);
+      useAsPlainUseCacheStore(handler);
       const set = vi.spyOn(handler, "set");
       const id = `generation-start-${profile ?? "expire"}`;
       const waitUntil: Promise<unknown>[] = [];
@@ -8660,6 +8669,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
     try {
       const get = vi.spyOn(handler, "get");
       const set = vi.spyOn(handler, "set");
@@ -8860,6 +8870,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const fn = async () => {
       cacheTag("my-tag", "another-tag");
@@ -8925,6 +8936,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const inner = registerCachedFunction(async () => {
       cacheTag("inner-tag");
@@ -9135,6 +9147,7 @@ describe('"use cache" runtime', () => {
       await import("../packages/vinext/src/shims/cache.js");
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
 
     const fn = async () => {
       cacheLife("hours"); // revalidate: 3600

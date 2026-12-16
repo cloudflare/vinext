@@ -11,12 +11,13 @@ import {
   snapshotFlightReply,
   flightArgumentsKey,
 } from "../packages/vinext/src/shims/cache-flight-arguments.js";
-// These tests read plain "use cache" entries from the handler they set, as a
-// process that hasn't run plain "use cache" yet does. Once it has a store, a
-// later memory handler doesn't take it over, so each swap starts it afresh.
+// These tests read plain "use cache" entries from the handler they set, so it
+// is plain "use cache"'s store too: a handler set from outside vinext is
+// otherwise a data cache adapter, which plain "use cache" doesn't use.
 function setCacheHandler(handler: Parameters<typeof setDataCacheHandler>[0]): void {
   setDataCacheHandler(handler);
-  delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")];
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")] =
+    handler;
 }
 
 const replyToCacheKey = async (reply: string | FormData) =>
