@@ -45,6 +45,23 @@ type LoadDotenvResult = {
   loadedEnv: Record<string, string>;
 };
 
+// The values loadDotenv() wrote into process.env, so a reload can tell them
+// from variables set before vinext loaded.
+const processEnvLoaded = new Map<string, string>();
+
+/**
+ * Remove every value loadDotenv() wrote into process.env, so loading again
+ * reads the files' current values instead of keeping the old ones, as
+ * @next/env does when it restores its snapshot and reloads. A value changed
+ * since it was loaded stays.
+ */
+export function unloadDotenv(): void {
+  for (const [key, value] of processEnvLoaded) {
+    if (process.env[key] === value) Reflect.deleteProperty(process.env, key);
+  }
+  processEnvLoaded.clear();
+}
+
 /**
  * Next.js-compatible dotenv lookup order (highest priority first).
  */
@@ -95,6 +112,7 @@ export function loadDotenv({
       if (processEnv[key] !== undefined) continue;
       processEnv[key] = value;
       loadedEnv[key] = value;
+      if (processEnv === process.env) processEnvLoaded.set(key, value);
     }
 
     loadedFiles.push(relativeFile);

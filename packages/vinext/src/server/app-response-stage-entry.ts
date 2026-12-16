@@ -14,6 +14,7 @@ import { registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
 // @ts-expect-error -- virtual module resolved by vinext
 import { registerConfiguredImageOptimizer } from "virtual:vinext-image-adapters";
 import {
+  APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION,
   isAppWorkerResponseStageProps,
   type AppWorkerResponseStageProps,
 } from "./app-worker-stages.js";
@@ -28,6 +29,7 @@ import type {
   VinextResponseStageDispatchOptions,
 } from "./multi-stage.js";
 import { withResponseStageCacheability } from "./response-stage-cacheability.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "./headers.js";
 import { attachRequestCfMetadata } from "./request-pipeline.js";
 import { serializeResponseStageLinkProvenance } from "./app-response-header-provenance.js";
 import {
@@ -79,6 +81,19 @@ export async function handleResponseStage(
   dispatchRequestStage: VinextRequestStageTransport,
   options: VinextResponseStageDispatchOptions = { cache: "bypass" },
 ): Promise<Response> {
+  // Props from another build or protocol, such as a stored replay that
+  // outlived its deploy, are incompatible rather than invalid: check them
+  // before this protocol's shape.
+  const stage: unknown = props;
+  if (
+    stage &&
+    typeof stage === "object" &&
+    typeof Reflect.get(stage, "protocolVersion") === "number" &&
+    (Reflect.get(stage, "protocolVersion") !== APP_WORKER_RESPONSE_STAGE_PROTOCOL_VERSION ||
+      Reflect.get(stage, "buildId") !== (process.env.__VINEXT_BUILD_ID ?? null))
+  ) {
+    return new Response("Incompatible vinext App response stage", { status: 409 });
+  }
   if (!isAppWorkerResponseStageProps(props)) {
     return new Response("Invalid vinext App response stage", { status: 400 });
   }
@@ -87,10 +102,6 @@ export async function handleResponseStage(
   }
   if (props.requestOrigin !== new URL(request.url).origin) {
     return new Response("Invalid vinext App response stage", { status: 400 });
-  }
-  const currentBuildId = process.env.__VINEXT_BUILD_ID ?? null;
-  if (props.buildId !== currentBuildId) {
-    return new Response("Incompatible vinext App response stage", { status: 409 });
   }
   await __ensureInstrumentation(platformCtx);
   if (props.kind === "app-full-request" && props.prerenderDiscovery) {
@@ -107,6 +118,19 @@ export async function handleResponseStage(
   } else if (props.kind === "hybrid-pages" && options.regeneratesStoredEntry === true) {
     ctx = { ...ctx, isStoredEntryRegeneration: true };
   }
+  // The request stage authenticated this state against the build's prerender
+  // secret. The platform context was rebuilt on the way here (the CDN
+  // adapter's gateway and this stage both derive their own), so restore the
+  // server-owned build-prerender mark from it, as for discovery above. A
+  // cacheability probe carries the same secret, but must still see middleware
+  // to classify the route.
+  if (
+    props.kind === "app-full-request" &&
+    props.trustedPrerenderState !== null &&
+    props.cacheability.probeMode === null
+  ) {
+    ctx = { ...ctx, isBuildPrerender: true };
+  }
   return withResponseStageCacheability(
     {
       buildId: process.env.__VINEXT_BUILD_ID,
@@ -120,6 +144,13 @@ export async function handleResponseStage(
       rawManifest: __cacheabilityManifest,
       recomposesRequestScopedHeaders: props.kind === "app-page" && props.isRscRequest,
       keepsParamsHeader: props.kind === "app-page" && props.interceptionContext !== null,
+      // A Pages `fallback: false` rejection goes back to the request stage,
+      // which routes on; only the route that answers is admitted or probed.
+      isInternalTransport:
+        props.kind === "hybrid-pages" && props.noFallbackRoutes
+          ? (rendered) =>
+              rendered.status === 404 && rendered.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+          : undefined,
       registerCacheAdapters: () => registerConfiguredCacheAdapters(env),
       request,
       representation: props.cacheability.representation,

@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { Route } from "../routing/pages-router.js";
 import { matchRoute, patternToNextFormat } from "../routing/pages-router.js";
+import { matchRouteWithTrieRawPathnameExcluding } from "../routing/route-matching.js";
 import type { ModuleImporter } from "./instrumentation.js";
 import { importModule, reportRequestError } from "./instrumentation.js";
 import type { NextI18nConfig } from "../config/next-config.js";
@@ -50,7 +51,7 @@ import { renderToReadableStream } from "react-dom/server";
 import { logRequest, now } from "./request-log.js";
 import {
   createValidFileMatcher,
-  findFileWithExts,
+  findRouteFileWithExts,
   type ValidFileMatcher,
 } from "../routing/file-matcher.js";
 import {
@@ -108,6 +109,7 @@ import {
   traceFindPageComponents,
 } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
+import type { FontOwners } from "vinext/shims/font-utils";
 
 /**
  * Render a React element to a string using renderToReadableStream.
@@ -678,6 +680,11 @@ export function createSSRHandler(
   buildId = process.env.__VINEXT_BUILD_ID ?? "development",
   clientMiddlewareMatcher?: unknown,
   classifyPageRoute?: (route: Route) => "static" | "server" | "none",
+  /**
+   * The owner keys of the fonts a page's document carries, from the modules
+   * `_app` and the page reach. null carries every font.
+   */
+  getFontOwners?: (files: readonly (string | null)[]) => Promise<FontOwners>,
 ) {
   const matcher = fileMatcher ?? createValidFileMatcher();
 
@@ -694,7 +701,7 @@ export function createSSRHandler(
     moduleSource: createPagesDevModuleUrl(server.config.root, route.filePath, "/"),
     dataKind: classifyPageRoute?.(route) ?? "none",
   }));
-  const errorFile = findFileWithExts(pagesDir, "_error", matcher);
+  const errorFile = findRouteFileWithExts(pagesDir, "_error", matcher);
   pageLoaders.push({
     pattern: "/_error",
     moduleSource: errorFile
@@ -729,30 +736,45 @@ export function createSSRHandler(
      */
     isDataReq: boolean = false,
     originalUrl: string = url,
+    noFallback?: {
+      /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
+      excludedPatterns?: readonly string[];
+      /**
+       * Called when a `fallback: false` page rejects the path, before anything
+       * is written. Resolves true once routing went on to answer the request.
+       */
+      resume?: (pattern: string) => Promise<boolean>;
+    },
   ): Promise<void> => {
+    const noFallbackRoutes = noFallback?.excludedPatterns?.length
+      ? new Set(noFallback.excludedPatterns)
+      : null;
     const _reqStart = now();
     let _compileEnd: number | undefined;
     let _renderEnd: number | undefined;
-    attachPagesRequestCookies(req);
-
-    res.on("finish", () => {
-      const totalMs = now() - _reqStart;
-      const compileMs = _compileEnd !== undefined ? Math.round(_compileEnd - _reqStart) : undefined;
-      // renderMs = time from end of compile to end of stream.
-      // _renderEnd is set just after streamPageToResponse resolves.
-      const renderMs =
-        _renderEnd !== undefined && _compileEnd !== undefined
-          ? Math.round(_renderEnd - _compileEnd)
-          : undefined;
-      logRequest({
-        method: req.method ?? "GET",
-        url,
-        status: res.statusCode,
-        totalMs,
-        compileMs,
-        renderMs,
+    // A `fallback: false` retry continues the request its first pass set up.
+    if (!noFallbackRoutes) {
+      attachPagesRequestCookies(req);
+      res.on("finish", () => {
+        const totalMs = now() - _reqStart;
+        const compileMs =
+          _compileEnd !== undefined ? Math.round(_compileEnd - _reqStart) : undefined;
+        // renderMs = time from end of compile to end of stream.
+        // _renderEnd is set just after streamPageToResponse resolves.
+        const renderMs =
+          _renderEnd !== undefined && _compileEnd !== undefined
+            ? Math.round(_renderEnd - _compileEnd)
+            : undefined;
+        logRequest({
+          method: req.method ?? "GET",
+          url,
+          status: res.statusCode,
+          totalMs,
+          compileMs,
+          renderMs,
+        });
       });
-    });
+    }
 
     // --- i18n: extract locale from URL prefix ---
     let locale: string | undefined;
@@ -795,7 +817,9 @@ export function createSSRHandler(
       requestPathname: new URL(originalUrl, "http://vinext.local").pathname,
     };
 
-    const match = matchRoute(localeStrippedUrl, routes);
+    const match = noFallbackRoutes
+      ? matchRouteWithTrieRawPathnameExcluding(localeStrippedUrl, routes, noFallbackRoutes)
+      : matchRoute(localeStrippedUrl, routes);
 
     if (!match) {
       if (isDataReq) {
@@ -919,9 +943,9 @@ export function createSSRHandler(
         const { pageModule, AppComponent, appFilePath, DocumentComponent } =
           await traceFindPageComponents(route.pattern, async () => {
             const pageModule = await importModule(runner, route.filePath);
-            const appFilePath = findFileWithExts(pagesDir, "_app", matcher);
+            const appFilePath = findRouteFileWithExts(pagesDir, "_app", matcher);
             const appModule = appFilePath ? await importModule(runner, appFilePath) : null;
-            const docFilePath = findFileWithExts(pagesDir, "_document", matcher);
+            const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
             const docModule = docFilePath
               ? ((await runner.import(docFilePath)) as Record<string, unknown>)
               : null;
@@ -1074,6 +1098,10 @@ export function createSSRHandler(
           );
 
           if (fallback === false && !isValidPath && requestPreviewData === false) {
+            // Next.js throws `NoFallbackError` here and routes the request on
+            // to the next matching route (router-server.ts). This page's 404
+            // answers only when the request pipeline finds none.
+            if (await noFallback?.resume?.(route.pattern)) return;
             if (isDataReq) {
               // Data requests get Next.js's canonical notFound JSON so the
               // client router can render the 404 route without parsing HTML.
@@ -1612,21 +1640,25 @@ export function createSSRHandler(
         );
         const allFontStyles: string[] = [];
         const allFontPreloads: Array<{ href: string; type: string }> = [];
+        // The page's own and _app's fonts, whatever the server served before.
+        const fontOwners = getFontOwners
+          ? await getFontOwners([appFilePath, route.filePath])
+          : null;
         try {
           const fontGoogle = await importModule(runner, "next/font/google");
           if (typeof fontGoogle.getSSRFontLinks === "function") {
-            const fontUrls = fontGoogle.getSSRFontLinks();
+            const fontUrls = fontGoogle.getSSRFontLinks(fontOwners);
             for (const fontUrl of fontUrls) {
               const safeFontUrl = fontUrl.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
               fontHeadHTML += `<link rel="stylesheet"${nonceAttr} href="${safeFontUrl}" />\n  `;
             }
           }
           if (typeof fontGoogle.getSSRFontStyles === "function") {
-            allFontStyles.push(...fontGoogle.getSSRFontStyles());
+            allFontStyles.push(...fontGoogle.getSSRFontStyles(fontOwners));
           }
           // Collect preloads from self-hosted Google fonts
           if (typeof fontGoogle.getSSRFontPreloads === "function") {
-            allFontPreloads.push(...fontGoogle.getSSRFontPreloads());
+            allFontPreloads.push(...fontGoogle.getSSRFontPreloads(fontOwners));
           }
         } catch {
           // next/font/google not used — skip
@@ -1634,11 +1666,11 @@ export function createSSRHandler(
         try {
           const fontLocal = await importModule(runner, "next/font/local");
           if (typeof fontLocal.getSSRFontStyles === "function") {
-            allFontStyles.push(...fontLocal.getSSRFontStyles());
+            allFontStyles.push(...fontLocal.getSSRFontStyles(fontOwners));
           }
           // Collect preloads from local font files
           if (typeof fontLocal.getSSRFontPreloads === "function") {
-            allFontPreloads.push(...fontLocal.getSSRFontPreloads());
+            allFontPreloads.push(...fontLocal.getSSRFontPreloads(fontOwners));
           }
         } catch {
           // next/font/local not used — skip
@@ -1675,7 +1707,8 @@ export function createSSRHandler(
             pageModuleUrl,
             appModuleUrl,
             hasMiddleware,
-            routeUrl: requestAsPath,
+            // Render path only; see the matching note in pages-page-handler.
+            routeUrl: requestAsPath.split("?")[0],
             clientMiddlewareMatcher,
           },
         };
@@ -1935,16 +1968,16 @@ async function renderErrorPage(
     let candidateLoaded = false;
     let errorAssetPath: string | null = null;
     try {
-      errorAssetPath = findFileWithExts(pagesDir, candidate, matcher);
+      errorAssetPath = findRouteFileWithExts(pagesDir, candidate, matcher);
       if (!errorAssetPath && candidate !== "_error") continue;
 
       const errorPage = candidate === "_error" ? "/_error" : `/${candidate}`;
       const { errorModule, AppComponent, appAssetPath, DocumentComponent } =
         await traceFindPageComponents(errorPage, async () => {
           const errorModule = await importModule(runner, errorAssetPath ?? "next/error");
-          const appAssetPath = findFileWithExts(pagesDir, "_app", matcher);
+          const appAssetPath = findRouteFileWithExts(pagesDir, "_app", matcher);
           const appModule = appAssetPath ? await importModule(runner, appAssetPath) : null;
-          const docFilePath = findFileWithExts(pagesDir, "_document", matcher);
+          const docFilePath = findRouteFileWithExts(pagesDir, "_document", matcher);
           const docModule = docFilePath ? await importModule(runner, docFilePath) : null;
           return {
             errorModule,

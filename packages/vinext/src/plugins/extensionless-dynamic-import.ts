@@ -14,7 +14,12 @@ import { createTransformCache } from "./transform-cache.js";
 import { magicStringTransformResult } from "./transform-result.js";
 import { NODE_MODULES_PATH_RE } from "../utils/path.js";
 import { isUnknownRecord } from "../utils/record.js";
-import { escapeRegExp, exactRegExpLiteral } from "../utils/regex.js";
+import {
+  escapeRegExp,
+  exactRegExpLiteral,
+  prefixRegExpLiteral,
+  queryAwareExactRegExpLiteral,
+} from "../utils/regex.js";
 
 const MODULE_EXTENSIONS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"];
 type ExtensionlessImport = {
@@ -240,6 +245,7 @@ function resolvePackageImport(
   if (matchedExport === null) return null;
 
   const { keyMatch, exportValue } = matchedExport;
+  const packageRoot = resolveRealDirectory(packageInfo.packageRoot);
   for (const target of resolveExportTargets(exportValue, exportConditions)) {
     if (!target.startsWith("./")) continue;
     const targetParts = decodePackageTarget(target);
@@ -249,13 +255,13 @@ function resolvePackageImport(
     const decodedCapture = decodeRequestCapturePattern(keyMatch.capture);
     if (decodedCapture === null) continue;
     const absoluteGlob = path.resolve(
-      packageInfo.packageRoot,
+      packageRoot,
       `${targetPrefix.slice(2)}${decodedCapture}${targetSuffix}`,
     );
-    const absolutePrefix = path.resolve(packageInfo.packageRoot, targetPrefix.slice(2));
+    const absolutePrefix = path.resolve(packageRoot, targetPrefix.slice(2));
     if (
-      !isWithinPackage(packageInfo.packageRoot, absoluteGlob) ||
-      !isWithinPackage(packageInfo.packageRoot, absolutePrefix)
+      !isWithinPackage(packageRoot, absoluteGlob) ||
+      !isWithinPackage(packageRoot, absolutePrefix)
     ) {
       continue;
     }
@@ -374,6 +380,21 @@ function aliasesMayMatch(aliases: readonly Alias[], requestPattern: string): boo
       // Exact tsconfig `paths` keys are anchored literals: `^key$`.
       const literal = exactRegExpLiteral(find);
       if (literal !== null) return matchesTemplatePattern(requestPattern, literal);
+      // Exact tsconfig `paths` keys: `^key(?=[?#]|$)` matches `key`, `key?*`
+      // and `key#*`, and the dynamic part can supply the `?` or `#`.
+      const queryAwareLiteral = queryAwareExactRegExpLiteral(find);
+      if (queryAwareLiteral !== null) {
+        return (
+          matchesTemplatePattern(requestPattern, queryAwareLiteral) ||
+          wildcardPatternsMayIntersect(requestPattern, `${queryAwareLiteral}?*`) ||
+          wildcardPatternsMayIntersect(requestPattern, `${queryAwareLiteral}#*`)
+        );
+      }
+      // Declaration-only wildcard keys match below a literal prefix: `^key/`.
+      const prefix = prefixRegExpLiteral(find);
+      if (prefix !== null) {
+        return requestPrefix.startsWith(prefix) || prefix.startsWith(requestPrefix);
+      }
       // Arbitrary regular-expression/template intersection is not decidable.
       return !isViteInternalAlias(alias);
     }
@@ -626,7 +647,10 @@ function buildPackageGlobPatterns(
 }
 
 function resolveImporterDirectory(id: string): string {
-  const directory = path.dirname(id.split(/[?#]/, 1)[0]);
+  return resolveRealDirectory(path.dirname(id.split(/[?#]/, 1)[0]));
+}
+
+function resolveRealDirectory(directory: string): string {
   try {
     return toSlash(fs.realpathSync.native(directory));
   } catch {

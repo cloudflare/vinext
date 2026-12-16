@@ -342,6 +342,14 @@ const nextConfig: NextConfig = {
           has: [{ type: "cookie", key: "client-page-hmr-q" }],
           destination: "/client-page-search-params/hmr?q=from-cookie",
         },
+        // Used by E2E: app-router/interception-rewritten-source.spec.ts — a
+        // member page that beforeFiles rewrites to an unmatched path, which an
+        // afterFiles rule routes back to the member page.
+        {
+          source: "/gated-members/:id",
+          has: [{ type: "cookie", key: "gated-detour" }],
+          destination: "/gated-detour/:id",
+        },
       ],
       afterFiles: [
         externalHeadersRewrite("after-files"),
@@ -412,6 +420,18 @@ const nextConfig: NextConfig = {
         {
           source: "/nextjs-compat/rsc-query-routing/rewrite/source",
           destination: "/nextjs-compat/rsc-query-routing/rewrite/dest",
+        },
+        // Used by E2E: app-router/interception-rewritten-source.spec.ts — a
+        // member page intercepts /photos/[id], but clients without the pass
+        // cookie are served the login page instead.
+        {
+          source: "/gated-members/:id",
+          missing: [{ type: "cookie", key: "gated-pass" }],
+          destination: "/gated-login",
+        },
+        {
+          source: "/gated-detour/:id",
+          destination: "/gated-members/:id",
         },
       ],
       fallback: [
@@ -489,6 +509,11 @@ const nextConfig: NextConfig = {
       {
         source: "/action-cache-control/config-policy",
         headers: [{ key: "Cache-Control", value: "public, s-maxage=300" }],
+      },
+      // Used by Vitest: app-router-production-server.test.ts
+      {
+        source: "/action-cache-control/config-cookie/:path*",
+        headers: [{ key: "Set-Cookie", value: "config-cookie=1; Path=/" }],
       },
       // Used by Vitest: app-router-dev-server.test.ts, app-router-production-server.test.ts
       {

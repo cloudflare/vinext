@@ -17,6 +17,8 @@ import {
 } from "./app-page-render-observation.js";
 import {
   buildAppPageFontLinkHeader,
+  resolveAppPageSpecialError,
+  resolveAppPageSpecialErrorStoredHeaders,
   teeAppPageRscStreamForCapture,
   type AppPageFontPreload,
 } from "./app-page-execution.js";
@@ -26,6 +28,7 @@ import {
   isAppSsrRenderResult,
   type AppPageSsrHandler,
 } from "./app-page-stream.js";
+import { createAppPageStaticGenerationStatusCapture } from "./app-page-static-generation-status.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 import { buildAppPageTags } from "./implicit-tags.js";
 import { recordAppPageRenderError, traceAppPageRender } from "./app-page-tracing.js";
@@ -53,6 +56,8 @@ export type RenderAppPageCacheArtifactsOptions = {
   mirrorNextFlight?: () => boolean;
   navigationParams: Record<string, unknown>;
   isCapturedRscError?: (error: unknown) => boolean;
+  /** Whether the RSC render threw the error as a `dynamic = "error"` access. */
+  isStaticGenerationRscError?: (error: unknown) => boolean;
   onError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown;
   onSsrError?: (error: unknown) => unknown;
   reactMaxHeadersLength?: number;
@@ -65,8 +70,11 @@ export type RenderAppPageCacheArtifactsOptions = {
     /** The page's own document, in which parallel slot boundaries caught it. */
     caughtDocument?: { html: string; linkHeader?: string },
   ) => Promise<AppPageCacheSpecialErrorDocument | null>;
-  /** The parallel slot not-found boundaries that catch a shell error. See handleSsr. */
-  resolveCaughtNotFoundBoundaries?: (error: unknown) => readonly string[] | null;
+  /** The slot or route boundaries that catch a shell error. See handleSsr. */
+  resolveCaughtNotFoundBoundaries?: (
+    error: unknown,
+    countPageRejections: (rendered: unknown) => number,
+  ) => readonly string[] | null;
   renderToReadableStream: (
     element: AppPageRenderableElement,
     options: { onError: (error: unknown, requestInfo: unknown, errorContext: unknown) => unknown },
@@ -131,6 +139,34 @@ async function renderAppPageCacheArtifactsImpl(
   const ssrHandler = await options.loadSsrHandler();
   let htmlResult: Awaited<ReturnType<AppPageSsrHandler["handleSsr"]>> | null = null;
   let specialErrorDocument: AppPageCacheSpecialErrorDocument | null = null;
+  // The special error whose document rejected the shell, if one did.
+  let renderedShellError: unknown;
+  // A regeneration that stays static sets its status from the HTTP errors its
+  // document's Suspense boundaries catch, as Next.js's static generation does.
+  const staticGenerationStatus = createAppPageStaticGenerationStatusCapture(options.basePath);
+  const reportSsrError = (error: unknown): unknown => {
+    staticGenerationStatus.capture(error);
+    if (!options.onSsrError) return undefined;
+    recordAppPageRenderError(renderSpan, error);
+    return options.onSsrError(error);
+  };
+  // A static regeneration sends the shell error's own document with the status
+  // and `location` of the HTTP error that wins, which an earlier one can be.
+  const withShellStatus = (
+    error: unknown,
+    document: AppPageCacheSpecialErrorDocument,
+  ): AppPageCacheSpecialErrorDocument => {
+    const shellError = resolveAppPageSpecialError(error);
+    if (!shellError || document.status !== shellError.statusCode) return document;
+    const statusError = staticGenerationStatus.resolveShellSpecialError(shellError);
+    const headers = resolveAppPageSpecialErrorStoredHeaders(statusError, options.basePath);
+    return {
+      html: document.html,
+      ...(document.linkHeader !== undefined ? { linkHeader: document.linkHeader } : {}),
+      ...(headers ? { headers } : {}),
+      status: statusError.statusCode,
+    };
+  };
   try {
     htmlResult = await ssrHandler.handleSsr(
       rscCapture.ssrStream,
@@ -149,20 +185,14 @@ async function renderAppPageCacheArtifactsImpl(
         mirrorNextFlight: options.mirrorNextFlight,
         isStaticGeneration: true,
         isForceStatic: options.isForceStatic,
+        fallbackToErrorDocumentOnCaughtShellError: true,
+        isStaticGenerationError: options.isStaticGenerationRscError,
         preloadRoutePattern: options.route.pattern,
         resolveCaughtNotFoundBoundaries: options.resolveCaughtNotFoundBoundaries,
         onSsrError:
           options.onSsrError && options.isCapturedRscError
-            ? createAppPageSsrErrorHandler((error) => {
-                recordAppPageRenderError(renderSpan, error);
-                return options.onSsrError?.(error);
-              }, options.isCapturedRscError)
-            : options.onSsrError
-              ? (error) => {
-                  recordAppPageRenderError(renderSpan, error);
-                  return options.onSsrError?.(error);
-                }
-              : undefined,
+            ? createAppPageSsrErrorHandler(reportSsrError, options.isCapturedRscError)
+            : reportSsrError,
         ...(rscCapture.sideStream
           ? {
               sideStream: rscCapture.sideStream,
@@ -181,6 +211,7 @@ async function renderAppPageCacheArtifactsImpl(
     // outcome, stored with its status beside the page's RSC payload.
     specialErrorDocument = await options.renderShellSpecialError(error);
     if (!specialErrorDocument) throw error;
+    renderedShellError = error;
   }
   let html = specialErrorDocument?.html ?? "";
   let linkHeader = specialErrorDocument?.linkHeader;
@@ -201,6 +232,7 @@ async function renderAppPageCacheArtifactsImpl(
       specialErrorDocument =
         (await options.renderShellSpecialError?.(caughtShellError, { html, linkHeader })) ?? null;
       if (!specialErrorDocument) throw caughtShellError;
+      renderedShellError = caughtShellError;
       html = specialErrorDocument.html;
       linkHeader = specialErrorDocument.linkHeader;
     }
@@ -228,6 +260,13 @@ async function renderAppPageCacheArtifactsImpl(
   // SSR runs in a child scope, so a client page's searchParams read there
   // reaches only the render's dynamic latch.
   const usedDynamicApi = consumeDynamicUsage() || isRenderDynamicLatched();
+  if (specialErrorDocument && renderedShellError !== undefined && !usedDynamicApi) {
+    specialErrorDocument = withShellStatus(renderedShellError, specialErrorDocument);
+  }
+  // A render that turned dynamic isn't a static one, so it keeps its 200.
+  const caughtStatus =
+    htmlResult && !specialErrorDocument && !usedDynamicApi ? staticGenerationStatus.get() : null;
+  if (caughtStatus) specialErrorDocument = { ...caughtStatus, html, linkHeader };
 
   const htmlRenderObservation = createAppPageRenderObservation({
     boundaryOutcome: { kind: "success" },

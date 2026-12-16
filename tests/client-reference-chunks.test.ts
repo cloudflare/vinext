@@ -19,11 +19,12 @@ import {
 
 function chunk(
   fileName: string,
-  options: { imports?: string[]; moduleIds?: string[]; css?: string[] } = {},
+  options: { imports?: string[]; moduleIds?: string[]; css?: string[]; facade?: string } = {},
 ): Rollup.OutputChunk {
   return {
     type: "chunk",
     fileName,
+    facadeModuleId: options.facade ?? null,
     imports: options.imports ?? [],
     moduleIds: options.moduleIds ?? [],
     viteMetadata: { importedCss: new Set(options.css ?? []), importedAssets: new Set() },
@@ -88,11 +89,12 @@ describe("collectClientReferenceChunks", () => {
         moduleIds: ["\0single-module"],
         imports: ["framework.js", "a.js", "b.js"],
         css: ["own.css"],
+        facade: "\0single-module",
       }),
       chunk("framework.js"),
       chunk("a.js"),
       chunk("b.js"),
-      chunk("leaf.js", { moduleIds: ["\0leaf-module"] }),
+      chunk("leaf.js", { moduleIds: ["\0leaf-module"], facade: "\0leaf-module" }),
     );
     const modules = new Map([
       ["\0single-module", ["ccc"]],
@@ -134,6 +136,68 @@ describe("collectClientReferenceChunks", () => {
       ],
       ["leaf.js", [], { hostId: "host.js", hostType: "js" }],
     ]);
+  });
+
+  // With Rolldown's strictExecutionOrder, a chunk other chunks import from
+  // holds the registering module in an init function that importing the chunk
+  // doesn't call. Only the host's rewritten import of the module runs it.
+  it("loads a module that isn't its chunk's facade through the host", () => {
+    const entry = chunk("entry.js", { imports: ["framework.js"] });
+    const bundle = bundleOf(
+      entry,
+      chunk("framework.js"),
+      chunk("host.js", {
+        imports: ["framework.js", "helper.js"],
+        facade: "\0virtual:vinext-client-reference-chunks",
+      }),
+      chunk("helper.js"),
+      // A facade chunk that also holds another registering module.
+      chunk("facade.js", {
+        moduleIds: ["/app/a.tsx", "\0a-module", "\0b-module"],
+        imports: ["framework.js"],
+        facade: "\0a-module",
+      }),
+      // A common chunk another chunk imports from.
+      chunk("common.js", {
+        moduleIds: ["/app/c.tsx", "\0c-module"],
+        imports: ["framework.js", "dep.js"],
+        css: ["c.css"],
+      }),
+      chunk("dep.js"),
+      chunk("lazy.js", { imports: ["common.js"] }),
+    );
+    const modules = new Map([
+      ["\0c-module", ["ccc"]],
+      ["\0b-module", ["bbb"]],
+      ["\0a-module", ["aaa"]],
+    ]);
+
+    expect(collectClientReferenceChunks(bundle, modules, entry)).toEqual({
+      references: { aaa: 0, bbb: 1, ccc: 2 },
+      modules: [
+        { file: "facade.js", imports: [], css: [] },
+        // The host imports the modules in sorted id order. The host's imports
+        // and the module's chunk preload, as the chunk loads only once the
+        // host has; the host itself only while stylesheets load.
+        {
+          file: "facade.js",
+          imports: ["helper.js", "facade.js"],
+          css: [],
+          host: { file: "host.js", index: 1 },
+        },
+        {
+          file: "common.js",
+          imports: ["host.js", "helper.js", "common.js", "dep.js"],
+          css: ["c.css"],
+          host: { file: "host.js", index: 2 },
+        },
+      ],
+    });
+    expect(
+      collectClientReferenceChunks(bundle, modules, entry, false)?.modules.map(
+        (module) => module.imports,
+      ),
+    ).toEqual([[], [], []]);
   });
 
   it("returns undefined without client reference modules", () => {
@@ -200,6 +264,17 @@ describe("toFlightChunks", () => {
     expect(
       toFlightChunks({ file: "/m.js", imports: ["/a.js", "/b.js"], css: ["/a.css", "/b.css"] }),
     ).toEqual(["m/m.js\n/a.css\n/b.css", "", "p/a.js", "", "p/b.js", ""]);
+  });
+
+  it("names the host and the index of its import for a hosted module", () => {
+    expect(
+      toFlightChunks({
+        file: "/m.js",
+        imports: ["/h.js", "/m.js"],
+        css: ["/a.css"],
+        host: { file: "/h.js", index: 3 },
+      }),
+    ).toEqual(["h3\n/h.js\n/a.css", "", "p/h.js", "", "p/m.js", ""]);
   });
 });
 

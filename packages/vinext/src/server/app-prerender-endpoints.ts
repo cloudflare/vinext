@@ -5,13 +5,22 @@ import {
   VINEXT_PRERENDER_STATIC_PARAMS_PATH,
 } from "./headers.js";
 import { notFoundResponse } from "./http-error-responses.js";
+import {
+  paramsFromJson,
+  staticParamsToJson,
+  staticPathsToJson,
+} from "./prerender-static-params-json.js";
 import type { RootParams } from "vinext/shims/root-params";
 import {
   runInWorkStoreScope,
   runOutsideWorkStoreScope,
 } from "vinext/shims/internal/work-store-scope";
 
-type GenerateStaticParams = (args: { params: RootParams; rejectEmptyResults?: boolean }) => unknown;
+type GenerateStaticParams = (args: {
+  params: RootParams;
+  rejectEmptyResults?: boolean;
+  route?: string;
+}) => unknown;
 
 export type AppPrerenderStaticParamsMap = Record<string, GenerateStaticParams | null | undefined>;
 export type AppPrerenderRootParamNamesMap = Record<string, readonly string[] | undefined>;
@@ -23,9 +32,15 @@ type AppPrerenderPageRoute = {
   };
 };
 
+/** `warm` asks for CDN warm-up's metadata routes instead of prerender's. */
+export type AppPrerenderMetadataRoutePathsRequest = {
+  enumerateDynamicPaths: boolean;
+  warm: boolean;
+};
+
 type HandleAppPrerenderEndpointOptions = {
   isPrerenderEnabled?: () => boolean;
-  getMetadataRoutePaths?: () => Promise<unknown>;
+  getMetadataRoutePaths?: (request: AppPrerenderMetadataRoutePathsRequest) => Promise<unknown>;
   loadPagesRoutes?: () => Promise<unknown>;
   pathname: string;
   rootParamNamesByPattern?: AppPrerenderRootParamNamesMap;
@@ -52,22 +67,35 @@ export async function handleAppPrerenderEndpoint(
   }
 
   if (options.pathname === VINEXT_PRERENDER_METADATA_ROUTES_PATH) {
-    if (!options.getMetadataRoutePaths) return null;
-    return handleMetadataRoutesEndpoint(options);
+    return handleMetadataRoutesEndpoint(request, options);
   }
 
   return null;
 }
 
 async function handleMetadataRoutesEndpoint(
+  request: Request,
   options: HandleAppPrerenderEndpointOptions,
 ): Promise<Response> {
   if (!isEnabled(options)) {
     return notFoundResponse({ headers: NO_STORE_HEADERS });
   }
 
+  const url = new URL(request.url);
+  const pathsRequest = {
+    enumerateDynamicPaths: url.searchParams.get("dynamicPaths") !== "0",
+    warm: url.searchParams.get("warm") === "1",
+  };
   try {
-    return jsonResponse(await options.getMetadataRoutePaths?.());
+    // Listing runs the routes' generators, which Next.js calls with a work
+    // store.
+    // A build without metadata routes lists none, rather than leaving the
+    // request to page routing.
+    const getMetadataRoutePaths = options.getMetadataRoutePaths;
+    const paths = getMetadataRoutePaths
+      ? await runInWorkStoreScope(() => getMetadataRoutePaths(pathsRequest))
+      : [];
+    return jsonResponse(paths);
   } catch (error) {
     return jsonResponse({ error: String(error) }, 500);
   }
@@ -99,11 +127,12 @@ async function handleStaticParamsEndpoint(
         params,
         pattern,
         rejectEmptyResults: url.searchParams.get("rejectEmptyResults") === "1",
+        route: url.searchParams.get("route") ?? undefined,
         rootParamNamesByPattern: options.rootParamNamesByPattern ?? {},
       }),
     );
     if (result === null) return jsonNullResponse();
-    return jsonResponse(result);
+    return jsonResponse(staticParamsToJson(result));
   } catch (error) {
     return jsonResponse({ error: String(error) }, 500);
   }
@@ -132,7 +161,7 @@ async function handlePagesStaticPathsEndpoint(
     const locales = parseLocales(url.searchParams.get("locales"));
     const defaultLocale = url.searchParams.get("defaultLocale") ?? "";
     const result = await runOutsideWorkStoreScope(() => getStaticPaths({ locales, defaultLocale }));
-    return jsonResponse(result);
+    return jsonResponse(staticPathsToJson(result));
   } catch (error) {
     return jsonResponse({ error: String(error) }, 500);
   }
@@ -156,16 +185,14 @@ function jsonNullResponse(): Response {
 function parseParentParams(raw: string | null): RootParams {
   if (!raw) return {};
 
-  const value = JSON.parse(raw);
+  const value = paramsFromJson(JSON.parse(raw));
   if (!isPlainObject(value)) return {};
 
-  const params: RootParams = {};
-  for (const [key, paramValue] of Object.entries(value)) {
-    if (typeof paramValue === "string" || paramValue === undefined || isStringArray(paramValue)) {
-      params[key] = paramValue;
-    }
-  }
-  return params;
+  // Next.js passes a layout's params to the child generateStaticParams as
+  // they are, valid or not (build/static-paths/app.ts
+  // generateRouteStaticParams), and validates only the composed set, so an
+  // invalid value reaches the child as one of the same type.
+  return { ...value } as RootParams;
 }
 
 function parseLocales(raw: string | null): string[] {
@@ -201,8 +228,4 @@ function isPageRoute(value: unknown): value is AppPrerenderPageRoute {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
 }

@@ -33,7 +33,10 @@ import {
   hasAppPageDynamicMetadata,
   prepareAppPageHead,
   resolveActiveParallelRouteHeadInputs,
+  resolveInterceptHeadFileMetadata,
   resolveInterceptLayoutsBesidePage,
+  resolveSiblingInterceptNotFoundSegments,
+  resolveSiblingInterceptSlotSegments,
   slotInterceptKeepsSourceHead,
   resolveAppPageHead,
   type ActiveParallelRouteHeadInput,
@@ -47,7 +50,10 @@ import {
   resolveHttpAccessFallbackMetadata,
   resolveHttpAccessFallbackViewport,
 } from "./app-page-http-access-fallback-metadata.js";
-import type { AppPageInterceptOptions } from "./app-page-element-builder.js";
+import {
+  resolveInterceptionSourceHead,
+  type AppPageInterceptOptions,
+} from "./app-page-element-builder.js";
 import { resolveSlotParamOverrides } from "./app-page-navigation-params.js";
 import { resolveAppPageBranchParams, resolveAppPageSegmentParams } from "./app-page-params.js";
 import { SIBLING_PAGE_INTERCEPT_SLOT_KEY } from "./app-rsc-route-matching.js";
@@ -87,13 +93,11 @@ async function AppPageBoundaryStreamedMetadata(props: {
   metadata: Promise<Metadata | null>;
   pathname: string;
   scriptNonce?: string;
-  trailingSlash?: boolean;
 }): Promise<ReactNode> {
   return createAppPageRouteBodyMetadata(
     await props.metadata,
     props.pathname,
     "body",
-    props.trailingSlash,
     props.scriptNonce,
   );
 }
@@ -235,7 +239,7 @@ type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageM
   serveStreamingMetadata?: boolean;
   /** Configured next.config `basePath`, threaded into file-based metadata href emission. */
   basePath?: string;
-  /** Configured next.config `trailingSlash`, threaded into canonical URL rendering. */
+  /** Configured next.config `trailingSlash`, threaded into metadata URL resolution. */
   trailingSlash?: boolean;
   renderToReadableStream: (
     element: ReactNode | AppElements,
@@ -292,6 +296,8 @@ type RenderAppPageErrorBoundaryOptions<TModule extends AppPageModule = AppPageMo
   errorOrigin?: "rsc" | "ssr";
   matchedParams?: AppPageParams | null;
   route?: AppPageBoundaryRoute<TModule> | null;
+  /** Normalized, basePath-free application pathname used for route matching. */
+  routePathname?: string;
   sanitizeErrorForClient: (error: Error) => Error;
 } & AppPageBoundaryRenderCommonOptions<TModule>;
 
@@ -691,6 +697,10 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
   const layoutModules = options.layoutModules ?? options.route?.layouts ?? options.rootLayouts;
   const pathname = new URL(options.requestUrl).pathname;
   const routePathname = options.routePathname ?? stripBasePath(pathname, options.basePath ?? "");
+  // As for the route's own render: relative canonical and alternate URLs
+  // resolve against the normalized route pathname, never the pre-rewrite
+  // request path.
+  const metadataUrlOptions = { pathname: routePathname, trailingSlash: options.trailingSlash };
   const headBoundaryModule = options.headBoundaryModule ?? boundaryModule;
   const headLayoutModules = options.headLayoutModules ?? layoutModules;
   const routeSegments = resolveHttpAccessFallbackHeadRouteSegments(
@@ -736,6 +746,43 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
         { slots: options.route?.slots ?? null },
         routePathname,
       );
+      // Like the intercepted render's own head, a head the intercepting tree
+      // heads reads that tree's metadata files. A slot intercept that keeps the
+      // source route's head keeps its files too; a whole intercepting route is
+      // headed by the intercepting tree, as its render is.
+      const rendersWholeInterceptingRoute =
+        intercept?.rendersInterceptionSource === true &&
+        intercept.rendersWholeInterceptingRoute === true;
+      const slotInterceptKey =
+        intercept?.interceptPage != null && !isSiblingIntercept
+          ? (intercept.interceptSlotKey ?? null)
+          : null;
+      const headFileMetadata = resolveInterceptHeadFileMetadata({
+        interceptParams: intercept?.interceptParams ?? null,
+        interceptSourceMatchedUrl: intercept?.interceptSourceMatchedUrl ?? null,
+        interceptSourcePageSegments: intercept?.interceptSourcePageSegments ?? null,
+        interceptSlotKey:
+          slotInterceptKey !== null &&
+          options.route &&
+          (rendersWholeInterceptingRoute ||
+            !slotInterceptKeepsSourceHead({
+              interceptSlotKey: slotInterceptKey,
+              route: options.route,
+              sourceParallelRoutes: resolveActiveParallelRouteHeadInputs({
+                layoutTreePositions: options.route.layoutTreePositions,
+                params: options.matchedParams,
+                routeSegments: options.route.routeSegments ?? [],
+                slotParams,
+                slots: options.route.slots ?? null,
+              }),
+            }))
+            ? slotInterceptKey
+            : null,
+        isSiblingIntercept,
+        metadataRoutes: options.metadataRoutes,
+        params: options.matchedParams,
+        route: options.route ?? {},
+      });
       const parallelBranches = resolveActiveParallelRouteHeadInputs({
         interceptBranchSegments: intercept?.interceptBranchSegments ?? null,
         interceptLayouts: intercept?.interceptLayouts ?? null,
@@ -776,6 +823,9 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
                 pageModule: intercept?.interceptPage ?? null,
                 params: effectiveParams,
                 routeSegments: intercept?.interceptSourcePageSegments ?? segments,
+                slotSegments: resolveSiblingInterceptSlotSegments(
+                  intercept?.interceptSourcePageSegments,
+                ),
               },
               ...(intercept?.interceptNotFound
                 ? {
@@ -785,6 +835,10 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
                       intercept.interceptSourcePageSegments ??
                       segments
                     ).slice(0, intercept.interceptNotFoundTreePosition ?? 0),
+                    notFoundSegments: resolveSiblingInterceptNotFoundSegments(
+                      intercept.interceptSourcePageSegments,
+                      intercept.interceptNotFoundTreePosition,
+                    ),
                     notFoundParams: resolveAppPageBranchParams(
                       intercept.interceptNotFoundBranchSegments ??
                         intercept.interceptBranchSegments ??
@@ -839,7 +893,8 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
             applyFileBasedMetadata: options.applyFileBasedMetadata,
             basePath: options.basePath ?? "",
             ...fallbackHeadOptions,
-            metadataRoutes: options.metadataRoutes,
+            ...headFileMetadata,
+            ...metadataUrlOptions,
             routePath: options.route?.pattern ?? pathname,
           }),
         );
@@ -881,56 +936,76 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
           // intercept's page heads the route.
           const fullRouteSegments = route.routeSegments ?? [];
           const routePrimaryParallelBranch = resolvePrimaryParallelBranch(fullRouteSegments);
-          const sourceParallelBranches = resolveActiveParallelRouteHeadInputs({
-            layoutTreePositions: route.layoutTreePositions,
-            params: options.matchedParams,
-            routeSegments: fullRouteSegments,
-            slotParams,
-            slots: route.slots ?? null,
-          });
           const interceptSlotKey =
             intercept?.interceptPage != null && !isSiblingIntercept
               ? (intercept.interceptSlotKey ?? null)
               : null;
-          const routeParallelBranches =
-            interceptSlotKey === null ||
-            slotInterceptKeepsSourceHead({
-              interceptSlotKey,
-              route,
-              sourceParallelRoutes: sourceParallelBranches,
-            })
-              ? sourceParallelBranches
-              : resolveActiveParallelRouteHeadInputs({
-                  interceptBranchSegments: intercept?.interceptBranchSegments ?? null,
-                  interceptLayouts: intercept?.interceptLayouts ?? null,
-                  interceptLayoutSegments: intercept?.interceptLayoutSegments ?? null,
-                  interceptNotFoundBranchSegments:
-                    intercept?.interceptNotFoundBranchSegments ?? null,
-                  interceptNotFound: intercept?.interceptNotFound ?? null,
-                  interceptNotFoundTreePosition: intercept?.interceptNotFoundTreePosition ?? null,
-                  interceptPage: intercept?.interceptPage ?? null,
-                  interceptParams: intercept?.interceptParams ?? null,
-                  interceptSlotKey,
-                  interceptSourcePageSegments: intercept?.interceptSourcePageSegments ?? null,
-                  layoutTreePositions: route.layoutTreePositions,
-                  params: options.matchedParams,
-                  routeSegments: fullRouteSegments,
-                  slotParams,
-                  slots: route.slots ?? null,
-                });
+          const resolveInterceptParallelBranches = (slotKey: string) =>
+            resolveActiveParallelRouteHeadInputs({
+              interceptBranchSegments: intercept?.interceptBranchSegments ?? null,
+              interceptLayouts: intercept?.interceptLayouts ?? null,
+              interceptLayoutSegments: intercept?.interceptLayoutSegments ?? null,
+              interceptNotFoundBranchSegments: intercept?.interceptNotFoundBranchSegments ?? null,
+              interceptNotFound: intercept?.interceptNotFound ?? null,
+              interceptNotFoundTreePosition: intercept?.interceptNotFoundTreePosition ?? null,
+              interceptPage: intercept?.interceptPage ?? null,
+              interceptParams: intercept?.interceptParams ?? null,
+              interceptSlotKey: slotKey,
+              interceptSourcePageSegments: intercept?.interceptSourcePageSegments ?? null,
+              layoutTreePositions: route.layoutTreePositions,
+              params: options.matchedParams,
+              routeSegments: fullRouteSegments,
+              slotParams,
+              slots: route.slots ?? null,
+            });
           const routeLayoutModules = route.layouts ?? options.rootLayouts;
+          // A whole intercepting route heads as its render does: the layouts
+          // down to the slot's owner, the owner's `default` as its page and the
+          // intercepted slot's branch, which heads it after the default, and
+          // none of the other slots' defaults.
+          const wholeRouteHead =
+            interceptSlotKey !== null &&
+            intercept?.rendersInterceptionSource === true &&
+            intercept.rendersWholeInterceptingRoute === true
+              ? resolveInterceptionSourceHead({
+                  interceptSlotKey,
+                  parallelRouteHeadInputs: resolveInterceptParallelBranches(interceptSlotKey),
+                  route: { ...route, layouts: routeLayoutModules },
+                })
+              : null;
+          const routeParallelBranches = (() => {
+            if (wholeRouteHead) return [wholeRouteHead.interceptInput];
+            const sourceParallelBranches = resolveActiveParallelRouteHeadInputs({
+              layoutTreePositions: route.layoutTreePositions,
+              params: options.matchedParams,
+              routeSegments: fullRouteSegments,
+              slotParams,
+              slots: route.slots ?? null,
+            });
+            return interceptSlotKey === null ||
+              slotInterceptKeepsSourceHead({
+                interceptSlotKey,
+                route,
+                sourceParallelRoutes: sourceParallelBranches,
+              })
+              ? sourceParallelBranches
+              : resolveInterceptParallelBranches(interceptSlotKey);
+          })();
           const headOptions = {
             applyFileBasedMetadata: options.applyFileBasedMetadata,
             basePath: options.basePath ?? "",
-            layoutModules: routeLayoutModules,
-            layoutTreePositions: route.layoutTreePositions,
-            metadataRoutes: options.metadataRoutes,
+            layoutModules: wholeRouteHead?.layoutModules ?? routeLayoutModules,
+            layoutTreePositions: wholeRouteHead
+              ? wholeRouteHead.layoutTreePositions
+              : route.layoutTreePositions,
+            ...headFileMetadata,
             pageModule: isSiblingIntercept ? null : (route.page ?? null),
             parallelRoutes: [
               ...(routePrimaryParallelBranch ? [routePrimaryParallelBranch.head] : []),
               ...routeParallelBranches.map((branch) => branch.head),
             ],
             params: effectiveParams,
+            ...metadataUrlOptions,
             routePath: route.pattern ?? pathname,
             routeSegments: route.routeSegments ?? null,
             // The query the route's own head resolution read: a cache
@@ -946,15 +1021,16 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
           const recoveredHead = recoverAppPageRouteHead(prepareAppPageHead(headOptions), {
             applyFileBasedMetadata: options.applyFileBasedMetadata,
             basePath: options.basePath ?? "",
-            metadataRoutes: options.metadataRoutes,
+            ...headFileMetadata,
             resolvePlanOptions: () =>
               createRouteNotFoundHeadPlanOptions({
                 parallelBranches: routeParallelBranches,
                 params: effectiveParams,
                 primaryParallelBranch: routePrimaryParallelBranch,
                 rootNotFoundModule: options.rootNotFoundModule,
-                route: { ...route, layouts: routeLayoutModules },
+                route: wholeRouteHead?.notFoundRoute ?? { ...route, layouts: routeLayoutModules },
               }),
+            ...metadataUrlOptions,
             routePath: route.pattern ?? pathname,
           });
           return {
@@ -1053,6 +1129,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
         metadataRoutes: options.metadataRoutes,
         pageModule: headBoundaryModule,
         params: options.matchedParams,
+        ...metadataUrlOptions,
         routePath: options.route?.pattern ?? pathname,
         routeSegments,
       });
@@ -1071,17 +1148,7 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
     createElement("meta", { key: "robots", name: "robots", content: "noindex" }),
   ];
   if (metadata) {
-    headElements.push(
-      createElement(MetadataHead, {
-        key: "metadata",
-        metadata,
-        // As for the route's own render: relative canonical and alternate URLs
-        // resolve against the normalized route pathname, never the pre-rewrite
-        // request path.
-        pathname: routePathname,
-        trailingSlash: options.trailingSlash,
-      }),
-    );
+    headElements.push(createElement(MetadataHead, { key: "metadata", metadata }));
   }
   if (viewport) headElements.push(createElement(ViewportHead, { key: "viewport", viewport }));
   const bodyElements: ReactNode[] = [];
@@ -1099,7 +1166,6 @@ export async function renderAppPageHttpAccessFallback<TModule extends AppPageMod
             metadata: streamedRouteMetadata,
             pathname: routePathname,
             scriptNonce: options.scriptNonce,
-            trailingSlash: options.trailingSlash,
           }),
         ),
       ),
@@ -1179,6 +1245,9 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
   const matchedParams = options.matchedParams ?? options.route?.params ?? {};
   const layoutModules = options.route?.layouts ?? options.rootLayouts;
   const pathname = new URL(options.requestUrl).pathname;
+  // As in the HTTP-access fallback: relative metadata URLs resolve against the
+  // normalized route pathname, never the pre-rewrite or basePath-prefixed one.
+  const routePathname = options.routePathname ?? stripBasePath(pathname, options.basePath ?? "");
 
   const headElements: ReactNode[] = [createElement("meta", { charSet: "utf-8", key: "charset" })];
   if (!errorBoundary.isGlobalError) {
@@ -1191,18 +1260,13 @@ export async function renderAppPageErrorBoundary<TModule extends AppPageModule>(
         layoutTreePositions: options.route?.layoutTreePositions,
         metadataRoutes: options.metadataRoutes,
         params: matchedParams,
+        pathname: routePathname,
         routePath: options.route?.pattern ?? pathname,
         routeSegments: options.route?.routeSegments,
+        trailingSlash: options.trailingSlash,
       });
       if (metadata) {
-        headElements.push(
-          createElement(MetadataHead, {
-            key: "metadata",
-            metadata,
-            pathname,
-            trailingSlash: options.trailingSlash,
-          }),
-        );
+        headElements.push(createElement(MetadataHead, { key: "metadata", metadata }));
       }
       headElements.push(createElement(ViewportHead, { key: "viewport", viewport }));
     } catch (error) {

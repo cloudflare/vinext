@@ -257,16 +257,20 @@ function createFetchActionRequest(headers?: HeadersInit): Request {
   });
 }
 
-function createRscOptions(
-  overrides: Partial<
-    HandleServerActionRscRequestOptions<
-      string,
-      TestRoute,
-      TestInterceptOptions,
-      TestTemporaryReferences
-    >
-  > = {},
-): HandleServerActionRscRequestOptions<
+type TestRscOptions = HandleServerActionRscRequestOptions<
+  string,
+  TestRoute,
+  TestInterceptOptions,
+  TestTemporaryReferences
+>;
+
+function createRscOptions({
+  matchRoute: matchRouteOverride,
+  ...overrides
+}: Partial<TestRscOptions> & {
+  /** Resolves the current route and the redirect targets the test dispatches. */
+  matchRoute?: (pathname: string) => TestRscOptions["currentRouteMatch"];
+} = {}): HandleServerActionRscRequestOptions<
   string,
   TestRoute,
   TestInterceptOptions,
@@ -276,7 +280,7 @@ function createRscOptions(
 
   const cleanPathname = overrides.cleanPathname ?? "/dashboard";
   const matchRoute =
-    overrides.matchRoute ??
+    matchRouteOverride ??
     (() => ({
       params: {},
       route,
@@ -400,7 +404,6 @@ function createRscOptions(
         ? overrides.currentRouteMatch
         : matchRoute(cleanPathname),
     currentRoutePathname: overrides.currentRoutePathname ?? cleanPathname,
-    matchRoute,
   };
   const loadServerAction = options.loadServerAction;
   options.loadServerAction = async (actionId) =>
@@ -983,7 +986,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.getSetCookie()).toEqual([
       "session=new; Path=/; HttpOnly",
       "lang=en; Path=/",
@@ -1744,7 +1747,7 @@ describe("app server action execution helpers", () => {
     expect(response?.headers.get("x-action-revalidated")).toBe("1");
     expect(buildPageElement).toHaveBeenCalledWith(
       expect.objectContaining({
-        interceptOpts: { slot: "modal" },
+        interceptOpts: { rendersInterceptionSource: true, slot: "modal" },
         params: sourceParams,
         route: sourceRoute,
       }),
@@ -1997,7 +2000,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(JSON.parse(await response!.text())).toEqual({
       root: "redirect-target:{}:none",
@@ -2172,7 +2175,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target?from=action");
     expect(response?.headers.get("x-target-pipeline")).toBe("1");
     expect(await response?.text()).toBe("target-flight");
@@ -2246,7 +2249,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2271,7 +2274,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2304,7 +2307,7 @@ describe("app server action execution helpers", () => {
         }),
       );
 
-      expect(response?.status).toBe(303);
+      expect(response?.status).toBe(200);
       expect(response?.headers.get("x-action-redirect")).toBe(target);
       expect(await response?.text()).toBe("");
       expect(dispatchRedirectTargetRequest).not.toHaveBeenCalled();
@@ -2356,7 +2359,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/pages-target");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2393,7 +2396,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/api/logout");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2425,7 +2428,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/layout-only");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(response?.headers.get("vary")).toBeNull();
@@ -2450,7 +2453,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/protected");
     expect(response?.headers.get("content-type")).toBeNull();
     expect(await response?.text()).toBe("");
@@ -2634,13 +2637,13 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    // The wrapper's protocol headers steer the action client: a Location on the
-    // 303 would make fetch follow it before the client reads x-action-redirect,
-    // a foreign Content-Type flips the client to a hard navigation, a stale
+    // The wrapper's protocol headers steer the action client: a stray Location
+    // would turn it into an HTTP redirect, which a fetch action's isn't, a
+    // foreign Content-Type flips the client to a hard navigation, a stale
     // Content-Length misframes the generated Flight stream, and
     // x-action-redirect is the destination itself. Ordinary middleware headers
     // must still come through.
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/redirect-target");
     expect(response?.headers.get("location")).toBeNull();
     expect(response?.headers.get("content-type")).toContain("text/x-component");
@@ -3337,7 +3340,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-redirect")).toBe("/target?ok=1");
     expect(response?.headers.get("x-action-redirect-type")).toBe("push");
     expect(response?.headers.get("x-action-redirect-status")).toBe("308");
@@ -3363,7 +3366,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-action-revalidated")).toBe("1");
     expect(response?.headers.get("x-action-redirect")).toBe("/target");
   });
@@ -3529,8 +3532,8 @@ describe("app server action execution helpers", () => {
   });
 
   it("returns cross-runtime action redirects with a 200 wrapper response", async () => {
-    // Ported from Next.js: test/e2e/app-dir/actions/app-action.test.ts
-    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action.test.ts
+    // Ported from Next.js: test/e2e/app-dir/actions/app-action-runtime.test.ts
+    // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/actions/app-action-runtime.test.ts
     const response = await handleServerActionRscRequest(
       createRscOptions({
         cleanPathname: "/delayed-action/edge/other",
@@ -3562,9 +3565,6 @@ describe("app server action execution helpers", () => {
             };
           }
           return null;
-        },
-        resolveRouteRuntime(route) {
-          return route.runtime ?? null;
         },
         request: createFetchActionRequest({
           "next-action": "action-id",
@@ -3613,9 +3613,6 @@ describe("app server action execution helpers", () => {
             };
           }
           return null;
-        },
-        resolveRouteRuntime(route) {
-          return route.runtime ?? null;
         },
         request: createFetchActionRequest({
           "next-action": "action-id",
@@ -3784,7 +3781,7 @@ describe("app server action execution helpers", () => {
       }),
     );
 
-    expect(response?.status).toBe(303);
+    expect(response?.status).toBe(200);
     expect(response?.headers.get("x-edge-runtime")).toBe("1");
   });
 
@@ -3919,6 +3916,142 @@ describe("app server action execution helpers", () => {
     modeSpy.mockRestore();
     revalidateSpy.mockRestore();
     forceDynamicSpy.mockRestore();
+  });
+
+  // Like an intercepted navigation, the whole intercepting route re-renders
+  // under its source's params, root params included.
+  it("re-renders a whole intercepting route under its source's root params", async () => {
+    const ownerRoute: TestRoute = {
+      id: "[lang]/club/[slug]",
+      page: {},
+      params: ["lang", "slug"],
+      pattern: "/:lang/club/:slug",
+      rootParamNames: ["lang"],
+      routeSegments: ["[lang]", "club", "[slug]"],
+    };
+    const targetRoute: TestRoute = {
+      id: "[lang]/club/[slug]/pics/[id]",
+      page: {},
+      params: ["lang", "slug", "id"],
+      pattern: "/:lang/club/:slug/pics/:id",
+      rootParamNames: ["lang"],
+      routeSegments: ["[lang]", "club", "[slug]", "pics", "[id]"],
+    };
+    let rendered!: { lang: Promise<string | string[] | undefined>; route: TestRoute };
+    const buildPageElement = vi.fn((options: { route: TestRoute }) => {
+      rendered = { lang: getRootParam("lang"), route: options.route };
+      return "intercepted-page";
+    });
+
+    const response = await runWithRootParamsScope({ lang: "fr" }, () =>
+      handleServerActionRscRequest(
+        createRscOptions({
+          buildPageElement,
+          cleanPathname: "/fr/club/static/pics/1",
+          currentRouteMatch: {
+            params: { id: "1", lang: "fr", slug: "static" },
+            route: targetRoute,
+          },
+          currentRoutePathname: "/fr/club/static/pics/1",
+          findIntercept() {
+            return {
+              matchedParams: { id: "1", lang: "en", slug: "static" },
+              page: { default: "modal-pic" },
+              rendersWholeInterceptingRoute: true,
+              slotKey: "modal",
+              sourceMatchedParams: { lang: "en", slug: "static" },
+              sourceRouteIndex: 1,
+            };
+          },
+          getSourceRoute(sourceRouteIndex) {
+            return sourceRouteIndex === 1 ? ownerRoute : undefined;
+          },
+          loadServerAction() {
+            return Promise.resolve(async () => {
+              await Promise.resolve(revalidatePath("/fr/club/static/pics/1"));
+              return "revalidated";
+            });
+          },
+          toInterceptOpts(intercept) {
+            return {
+              interceptBranchSegments: ["(.)pics", "[id]"],
+              interceptPage: intercept.page,
+              interceptSlotKey: intercept.slotKey,
+              slot: intercept.slotKey,
+            };
+          },
+        }),
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(rendered.route).toBe(ownerRoute);
+    await expect(rendered.lang).resolves.toBe("en");
+  });
+
+  it("re-renders a slot interception's source under the source's root params", async () => {
+    const sourceRoute: TestRoute = {
+      id: "[lang]/feed",
+      page: {},
+      params: ["lang"],
+      pattern: "/:lang/feed",
+      rootParamNames: ["lang"],
+      routeSegments: ["[lang]", "feed"],
+    };
+    const targetRoute: TestRoute = {
+      id: "[lang]/photos/[id]",
+      page: {},
+      params: ["lang", "id"],
+      pattern: "/:lang/photos/:id",
+      rootParamNames: ["lang"],
+      routeSegments: ["[lang]", "photos", "[id]"],
+    };
+    let rendered!: { lang: Promise<string | string[] | undefined>; route: TestRoute };
+    const buildPageElement = vi.fn((options: { route: TestRoute }) => {
+      rendered = { lang: getRootParam("lang"), route: options.route };
+      return "intercepted-page";
+    });
+
+    const response = await runWithRootParamsScope({ lang: "fr" }, () =>
+      handleServerActionRscRequest(
+        createRscOptions({
+          buildPageElement,
+          cleanPathname: "/fr/photos/1",
+          currentRouteMatch: { params: { id: "1", lang: "fr" }, route: targetRoute },
+          currentRoutePathname: "/fr/photos/1",
+          findIntercept() {
+            return {
+              matchedParams: { id: "1", lang: "fr" },
+              page: { default: "modal-photo" },
+              slotKey: "modal",
+              sourceMatchedParams: { lang: "en" },
+              sourceRouteIndex: 1,
+            };
+          },
+          getSourceRoute(sourceRouteIndex) {
+            return sourceRouteIndex === 1 ? sourceRoute : undefined;
+          },
+          loadServerAction() {
+            return Promise.resolve(async () => {
+              await Promise.resolve(revalidatePath("/fr/photos/1"));
+              return "revalidated";
+            });
+          },
+          toInterceptOpts(intercept) {
+            return {
+              interceptBranchSegments: ["photos", "[id]"],
+              interceptPage: intercept.page,
+              interceptSlotKey: intercept.slotKey,
+              slot: intercept.slotKey,
+            };
+          },
+        }),
+      ),
+    );
+
+    expect(response?.status).toBe(200);
+    expect(rendered.route).toBe(sourceRoute);
+    await expect(rendered.lang).resolves.toBe("en");
   });
 
   it("takes a same-route intercepted re-render's fetch defaults from the interception", async () => {

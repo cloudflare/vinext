@@ -7,7 +7,9 @@
  * React calls `__webpack_chunk_load__` for each chunk a reference's row names
  * (see server/app-client-reference-manifest.ts), and requires the reference
  * once they load. Its module chunk registers the reference as it evaluates
- * (see plugins/rsc-client-reference-loaders.ts). The other chunks load the way
+ * (see plugins/rsc-client-reference-loaders.ts), or, when the registering
+ * module isn't the chunk's facade, the host chunk's import of that module
+ * does (see build/client-reference-chunks.ts). The other chunks load the way
  * Vite's preload helper loads a dynamic import's dependencies: JS chunks are
  * modulepreloaded, the module chunk evaluates once its stylesheets load, and
  * a failure dispatches `vite:preloadError`.
@@ -127,6 +129,20 @@ function loadChunk(chunkId: string): Promise<unknown> {
       // load. Vite wraps this import in that helper, which dispatches
       // vite:preloadError when it fails.
       return Promise.all(css.map(loadStylesheet)).then(() => import(/* @vite-ignore */ file!));
+    }
+    case CLIENT_REFERENCE_CHUNK_KIND.hosted: {
+      // The chunk holds the registering module without running it as it
+      // loads, as with Rolldown's strictExecutionOrder. The host's import of
+      // that module is the call site the bundler rewrote to run it.
+      const [index, host, ...css] = url.split(CLIENT_REFERENCE_CHUNK_URL_SEPARATOR);
+      return Promise.all(css.map(loadStylesheet))
+        .then(
+          () =>
+            import(/* @vite-ignore */ host!) as Promise<{
+              default: readonly (() => Promise<unknown>)[];
+            }>,
+        )
+        .then((hostModule) => hostModule.default[Number(index)]!());
     }
     case CLIENT_REFERENCE_CHUNK_KIND.preload:
       appendLink(url, false);

@@ -1,0 +1,4 @@
+// A route handler when `txt` is a page extension, as in Next.js.
+export default function robots() {
+  return { rules: { userAgent: "*", disallow: "/from-robots-txt-module" } };
+}
