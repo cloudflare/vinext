@@ -20,6 +20,7 @@ import {
   type AppRouterScrollIntent,
 } from "vinext/shims/app-router-scroll-state";
 import { withBasePath } from "vinext/shims/url-utils";
+import { addNavigationTransitionTypes } from "vinext/shims/internal/navigation-transition-types";
 import type { BrowserRouteManifest } from "../routing/browser-route-manifest.js";
 import { stripBasePath } from "../utils/base-path.js";
 import {
@@ -42,10 +43,12 @@ import {
 } from "./app-browser-visible-commit.js";
 import {
   resolveServerActionOperationLane,
+  resolveServerActionReturnValue,
   shouldScheduleRefreshForDiscardedServerAction,
   type ServerActionRevalidationKind,
 } from "./app-browser-action-result.js";
 import type { AppElements } from "./app-elements.js";
+import type { InterceptionSourceIdentity } from "./navigation-planner.js";
 import type { NavigationRuntimeVisibleCommitMode } from "../client/navigation-runtime.js";
 import {
   clearAppNavigationFailureTarget,
@@ -142,8 +145,18 @@ type BrowserNavigationPayloadOptions = {
   restoredBfcacheIds?: Readonly<Record<string, string>> | null;
   reuseCurrentBfcacheIds?: boolean;
   scrollIntent?: AppRouterScrollIntent | null;
+  suppliedInterceptionSource?: InterceptionSourceIdentity | null;
   targetHistoryIndex?: number | null;
   targetHref: string;
+  /**
+   * Takes the view transition types of the navigation (`<Link
+   * transitionTypes>`, `router.push(href, { transitionTypes })`), which a
+   * navigation hands to React once (see `takeTransitionTypes` in
+   * `navigateRsc`). Its visible commit runs in a later Transition than the one
+   * that started it, so the dispatch takes them when it runs and tags that
+   * Transition with them.
+   */
+  takeTransitionTypes?: () => readonly string[] | undefined;
   visibleCommitMode?: NavigationRuntimeVisibleCommitMode;
 };
 
@@ -812,8 +825,16 @@ export function createAppBrowserNavigationController(
     pendingRouterState: PendingBrowserRouterState | null,
     visibleCommitMode: NavigationRuntimeVisibleCommitMode,
     republishPendingRouterState: boolean,
+    takeTransitionTypes: (() => readonly string[] | undefined) | undefined,
   ): void {
     const setter = getBrowserRouterStateSetter();
+    // Every dispatch takes the types, whichever branch it runs. React claims
+    // the queued types when it starts the next Transition commit, so adding
+    // them again later (for instance from the response-completion recovery
+    // below, while the first commit's view transition is still starting) would
+    // tag another commit. A pending router state was published in the
+    // Transition that started the navigation, which already added them.
+    const transitionTypes = takeTransitionTypes?.();
     const pendingCommit = pendingNavigationCommits.get(renderId);
 
     const captureCandidateState = (state: AppRouterState): AppRouterState => {
@@ -846,6 +867,7 @@ export function createAppBrowserNavigationController(
       }
       if (republishPendingRouterState) {
         startTransition(() => {
+          addNavigationTransitionTypes(transitionTypes);
           setter(committedState);
         });
       }
@@ -869,6 +891,7 @@ export function createAppBrowserNavigationController(
     }
 
     startTransition(() => {
+      addNavigationTransitionTypes(transitionTypes);
       const committedState = captureCandidateState(
         applyApprovedVisibleCommit(getBrowserRouterState(), commit),
       );
@@ -1054,6 +1077,7 @@ export function createAppBrowserNavigationController(
         renderId,
         restoredBfcacheIds: options.restoredBfcacheIds,
         reuseCurrentBfcacheIds: options.reuseCurrentBfcacheIds,
+        suppliedInterceptionSource: options.suppliedInterceptionSource,
         type: options.actionType,
       };
       const pending =
@@ -1084,7 +1108,11 @@ export function createAppBrowserNavigationController(
         }
         pendingNavigationCommits.delete(renderId);
         resolveCommitted?.(false);
-        consumeAppRouterScrollIntent(options.scrollIntent ?? null);
+        // A detached shell shares its navigation's scroll intent, which the
+        // navigation's own payload commits or consumes.
+        if (options.navigationCommitKind !== "detached") {
+          consumeAppRouterScrollIntent(options.scrollIntent ?? null);
+        }
         return "no-commit";
       }
 
@@ -1156,6 +1184,7 @@ export function createAppBrowserNavigationController(
         options.pendingRouterState,
         options.visibleCommitMode ?? "transition",
         shouldRepublishPendingRouterState(options),
+        options.takeTransitionTypes,
       );
       if (options.navigationResponseCompletion) {
         // Keep the live Flight branch streaming. If React commits it normally,
@@ -1166,7 +1195,8 @@ export function createAppBrowserNavigationController(
         // transition: the cache tee can end while the payload is still
         // resolving (a client module still loading, or a busy main thread),
         // and a sync render that suspends replaces the visible page with the
-        // nearest Suspense fallback.
+        // nearest Suspense fallback. It adds no view transition types: the
+        // dispatch above already handed them to React.
         void options.navigationResponseCompletion.then(
           () => {
             if (!isCurrentNavigation(options.navId) || !hasBrowserRouterState()) return;
@@ -1210,12 +1240,13 @@ export function createAppBrowserNavigationController(
       // The commit cannot be classified without the RouteManifest. An action
       // that still owns the router reloads, like a hard-navigate decision
       // below; a superseded one is discarded like a no-commit decision.
+      // Either way the action ran, so its caller gets its result.
       if (isCurrentNavigation(startedNavigationId)) {
         performHardNavigation(targetHref);
-        return undefined;
+      } else {
+        notifyDiscardedServerActionRevalidation(lifecycleOptions);
       }
-      notifyDiscardedServerActionRevalidation(lifecycleOptions);
-      return resolveSameUrlActionReturnValue(returnValue);
+      return resolveServerActionReturnValue(returnValue);
     }
     const {
       approvedCommit,
@@ -1243,10 +1274,10 @@ export function createAppBrowserNavigationController(
 
     if (decision.disposition === "hard-navigate") {
       // Same-URL action hard navigations do not expose a navigation outcome to
-      // callers. If the loop guard blocks, the degraded state is still the
-      // existing return contract: no visible commit and no action value.
+      // callers. Like Next.js, the action still settles with its own result:
+      // the loop guard can block the navigation, so the document may stay.
       performHardNavigation(targetHref);
-      return undefined;
+      return resolveServerActionReturnValue(returnValue);
     }
 
     if (approvedCommit) {
@@ -1265,7 +1296,7 @@ export function createAppBrowserNavigationController(
         // See the same-URL hard-navigation note above. The guard result is
         // deliberately not surfaced through the server-action return channel.
         performHardNavigation(targetHref);
-        return undefined;
+        return resolveServerActionReturnValue(returnValue);
       }
 
       if (latestApproval.approvedCommit) {
@@ -1288,21 +1319,7 @@ export function createAppBrowserNavigationController(
     // update was skipped due to a superseding navigation. That preserves the
     // existing caller contract; a future Phase 2 router state model could make
     // skipped UI updates observable to the caller without conflating them here.
-    return resolveSameUrlActionReturnValue(returnValue);
-  }
-
-  async function resolveSameUrlActionReturnValue(
-    returnValue: { ok: boolean; data: unknown } | undefined,
-  ): Promise<unknown> {
-    if (returnValue) {
-      if (!returnValue.ok) {
-        // A failed action's thrown value may still be settling.
-        throw await returnValue.data;
-      }
-      return returnValue.data;
-    }
-
-    return undefined;
+    return resolveServerActionReturnValue(returnValue);
   }
 
   function attachBrowserRouterState(

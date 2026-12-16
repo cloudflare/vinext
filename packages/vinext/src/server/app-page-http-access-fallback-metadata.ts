@@ -9,6 +9,7 @@ import { isStaticGenerationAccessError } from "vinext/shims/internal/headers-sta
 import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./app-page-boundary.js";
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
+  getParallelRouteModules,
   resolveOrderedAppPageMetadata,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
@@ -41,9 +42,24 @@ type ResolveHttpAccessFallbackMetadataOptions<
   applyFileBasedMetadata?: ApplyAppPageFileBasedMetadata;
   basePath?: string;
   fallbackOnFileMetadataError?: boolean;
+  fileMetadataParams?: AppPageParams;
+  fileMetadataRouteSegments?: readonly string[] | null;
   metadataRoutes: readonly MetadataFileRoute[];
+  /** The route's pathname, which `./` metadata URLs and URL-object alternates resolve against. */
+  pathname?: string;
   routePath: string;
+  /** Configured next.config `trailingSlash`. */
+  trailingSlash?: boolean;
 };
+
+/**
+ * The branch a fallback leaf closes: `children`, with its page's directory,
+ * a slot, with its slotSegments, or a slot showing its default, whose
+ * branch has no files.
+ */
+type FallbackLeafBranch =
+  | { kind: "children" | "slot"; segments: readonly string[] }
+  | { kind: "default" };
 
 function isPresent<T>(value: T | null | undefined): value is T {
   return value !== null && value !== undefined;
@@ -64,7 +80,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   const routeSegments = options.routeSegments ?? [];
   const plan: (
     | { kind: "source"; source: OrderedAppPageMetadataSource<TModule> }
-    | { kind: "fallback-leaf" }
+    | { kind: "fallback-leaf"; branch: FallbackLeafBranch }
   )[] = [];
 
   for (const [index, layoutModule] of options.layoutModules.entries()) {
@@ -89,29 +105,43 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
   let activeBoundaryModule = options.boundaryModule;
   let activeBoundaryParams = options.boundaryParams;
   let activeBoundaryRouteSegments = options.boundaryRouteSegments ?? [];
-  const appendFallbackLeaf = () => {
+  // The boundary's own directory in the app tree, whose image files every
+  // leaf carries. A slot's not-found sits in the slot's branch, below its
+  // `@name` folder, so its routeSegments alone don't place it.
+  let activeBoundarySegments: readonly string[] = activeBoundaryRouteSegments;
+  // A leaf stays in the branch it closes whichever convention fills it, so a
+  // file image of the children branch never ranks after the slot's. The head
+  // has no page items, so the leaf stands in for its branch's: that branch's
+  // images merge just before it, and their metadataBase never comes from it.
+  // Every leaf also carries the image files of the boundary's own directory,
+  // as Next.js's errorMetadataItem does (see file-based-metadata).
+  const createBoundarySource = (
+    module: TModule,
+    branch: FallbackLeafBranch,
+  ): OrderedAppPageMetadataSource<TModule> => ({
+    fallbackLeaf: branch.kind,
+    includeWhenEmpty: true,
+    module,
+    moduleRoute: createAppMetadataModuleRoute(activeBoundaryRouteSegments, options.errorConvention),
+    params: activeBoundaryParams,
+    routeSegments: activeBoundaryRouteSegments,
+    boundarySegments: activeBoundarySegments,
+    ...(branch.kind === "default" ? {} : { leafBranchSegments: branch.segments }),
+  });
+  const appendFallbackLeaf = (branch: FallbackLeafBranch) => {
     if (fallbackLeafMode === "final") {
-      plan.push({ kind: "fallback-leaf" });
+      plan.push({ kind: "fallback-leaf", branch });
       return;
     }
     if (!activeBoundaryModule) return;
     plan.push({
       kind: "source",
-      source: {
-        includeWhenEmpty: true,
-        module: activeBoundaryModule,
-        moduleRoute: createAppMetadataModuleRoute(
-          activeBoundaryRouteSegments,
-          options.errorConvention,
-        ),
-        params: activeBoundaryParams,
-        routeSegments: activeBoundaryRouteSegments,
-      },
+      source: createBoundarySource(activeBoundaryModule, branch),
     });
   };
 
   if (!options.primaryParallelBranch) {
-    appendFallbackLeaf();
+    appendFallbackLeaf({ kind: "children", segments: routeSegments });
   }
 
   const parallelBranches = [
@@ -127,10 +157,9 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     const parallelRouteSegments = parallelRoute.routeSegments ?? routeSegments;
     const parallelModuleRoutePrefix = parallelRoute.moduleRoutePrefixSegments ?? [];
     const parallelModuleRouteSegments = parallelRoute.moduleRouteSegments ?? parallelRouteSegments;
-    const layoutModules = [
-      ...(parallelRoute.layoutModules ?? []),
-      parallelRoute.layoutModule,
-    ].filter(isPresent);
+    // An unmatched slot is Next.js's `__DEFAULT__` node, without the slot's
+    // layouts, so they take no part in the fallback's head.
+    const layoutModules = getParallelRouteModules(parallelRoute);
     const layoutTreePositions = parallelRoute.layoutTreePositions ?? [];
     const layoutParams = parallelRoute.layoutParams ?? [];
 
@@ -155,6 +184,12 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
               parallelParams,
             ),
           routeSegments: parallelRouteSegments,
+          // A slot's routeSegments are relative to it, so file-based metadata
+          // places its sources by the slot's own place in the tree.
+          ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+          ...(parallelRoute.slotTreePositions?.[index] === undefined
+            ? {}
+            : { slotTreePosition: parallelRoute.slotTreePositions[index] }),
         },
       });
     }
@@ -165,25 +200,27 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
         ...parallelModuleRoutePrefix,
         ...parallelModuleRouteSegments,
       ];
+      activeBoundarySegments =
+        branch.notFoundSegments ?? parallelRoute.slotSegments ?? activeBoundaryRouteSegments;
     }
-    appendFallbackLeaf();
+    // An unmatched slot renders its default.tsx as Next.js's `__DEFAULT__`
+    // segment, without the slot directory's files, so its leaf ranks none.
+    // A sibling intercept stands in for `children`.
+    appendFallbackLeaf(
+      !parallelRoute.pageModule
+        ? { kind: "default" }
+        : parallelRoute.slotSegments
+          ? { kind: "slot", segments: parallelRoute.slotSegments }
+          : branch === options.primaryParallelBranch
+            ? { kind: "children", segments: routeSegments }
+            : { kind: "default" },
+    );
   }
 
   return plan.flatMap((item) => {
     if (item.kind === "source") return [item.source];
     if (!activeBoundaryModule) return [];
-    return [
-      {
-        includeWhenEmpty: true,
-        module: activeBoundaryModule,
-        moduleRoute: createAppMetadataModuleRoute(
-          activeBoundaryRouteSegments,
-          options.errorConvention,
-        ),
-        params: activeBoundaryParams,
-        routeSegments: activeBoundaryRouteSegments,
-      },
-    ];
+    return [createBoundarySource(activeBoundaryModule, item.branch)];
   });
 }
 
@@ -200,11 +237,15 @@ export function resolveHttpAccessFallbackMetadata<TModule extends AppPageHeadMod
     applyFileBasedMetadata: options.applyFileBasedMetadata,
     basePath: options.basePath,
     fallbackOnFileMetadataError: options.fallbackOnFileMetadataError,
+    fileMetadataParams: options.fileMetadataParams,
+    fileMetadataRouteSegments: options.fileMetadataRouteSegments,
     metadataRoutes: options.metadataRoutes,
     params: options.params,
+    pathname: options.pathname,
     routePath: options.routePath,
     routeSegments: options.routeSegments,
     sources: createHttpAccessFallbackMetadataPlan(options),
+    trailingSlash: options.trailingSlash,
   });
 }
 

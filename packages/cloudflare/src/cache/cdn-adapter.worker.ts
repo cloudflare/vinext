@@ -12,7 +12,10 @@ import type {
 } from "vinext/server/multi-stage";
 import { loadVinextRequestStage } from "vinext/server/request-stage";
 import { loadVinextResponseStage } from "vinext/server/response-stage";
-import { traceCachedResponseStart } from "vinext/internal/server/response-start-tracing";
+import {
+  markFullyBufferedBody,
+  traceCachedResponseStart,
+} from "vinext/internal/server/response-start-tracing";
 import { isNonCacheableCacheControl, splitCacheControlDirectives } from "vinext/shims/cdn-cache";
 import {
   createCanonicalRscRequestHeaders,
@@ -540,12 +543,19 @@ function preventResponseCaching(response: Response): Response {
  * entrypoint response. Strip it here as well for uncached/local fallbacks so
  * the outer gateway never forwards an inner shared-cache policy after adding
  * request-specific middleware or routing headers.
+ *
+ * The cached entrypoint renders a MISS in its own invocation, which records
+ * its "start response" and settles admission there, so nothing in the request
+ * stage produces this body whatever the cache status. It is marked as fully
+ * buffered for the runtime to send unread, as a replay is; a request-stage
+ * `after()` callback still waits for the body to close.
  */
 function markSharedResponseStage(
   response: Response,
   provenanceToken: string,
   responseStageProps: unknown,
   exposeEntrypointCacheStatus = false,
+  requestMethod?: string,
 ): Response {
   const headers = new Headers(response.headers);
   const cacheStatus = exposeEntrypointCacheStatus ? headers.get("CF-Cache-Status") : null;
@@ -553,14 +563,17 @@ function markSharedResponseStage(
     SHARED_RESPONSE_STAGE_HEADER,
     cacheStatus ? `${provenanceToken}:${encodeURIComponent(cacheStatus)}` : provenanceToken,
   );
-  return traceCachedResponseStart(
-    new Response(response.body, {
-      headers,
-      status: response.status,
-      statusText: response.statusText,
-    }),
-    cacheStatus,
-    responseStageProps,
+  return markFullyBufferedBody(
+    traceCachedResponseStart(
+      new Response(response.body, {
+        headers,
+        status: response.status,
+        statusText: response.statusText,
+      }),
+      cacheStatus,
+      responseStageProps,
+      requestMethod,
+    ),
   );
 }
 
@@ -1067,7 +1080,13 @@ export default {
         const response = await fetchResponseStageEntrypoint(stageRequest, props, options);
         if (!usesSharedCache) return response;
         storeOtherPagePart(stageRequest, props, options, response.headers.get("CF-Cache-Status"));
-        const shared = markSharedResponseStage(response, crypto.randomUUID(), props, true);
+        const shared = markSharedResponseStage(
+          response,
+          crypto.randomUUID(),
+          props,
+          true,
+          request.method,
+        );
         sharedResponses.set(shared.headers.get(SHARED_RESPONSE_STAGE_HEADER)!, {
           headers: new Headers(shared.headers),
         });

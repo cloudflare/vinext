@@ -205,6 +205,16 @@ describe("client `global` define (config)", () => {
       expect(process.env.NEXT_PUBLIC_EARLY_ENV_SHARED).toBe("from-env-dir");
       expect(process.env.NEXT_PUBLIC_EARLY_ENV_ROOT_ONLY).toBeUndefined();
       expect(process.env.NEXT_PUBLIC_EARLY_ENV_CALLER).toBe("from-caller");
+
+      // A value app code sets after the early one was dropped is its own, so a
+      // dev server restart keeps it.
+      process.env.NEXT_PUBLIC_EARLY_ENV_ROOT_ONLY = "from-root";
+      await mainPlugin!.config!(
+        { root: tmpDir, envDir: "env", build: {}, plugins: [], optimizeDeps: {} },
+        { command: "serve", mode: "development" },
+      );
+      expect(process.env.NEXT_PUBLIC_EARLY_ENV_ROOT_ONLY).toBe("from-root");
+      expect(process.env.NEXT_PUBLIC_EARLY_ENV_SHARED).toBe("from-env-dir");
     } finally {
       process.argv = originalArgv;
       for (const key of keys) {

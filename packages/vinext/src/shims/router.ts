@@ -58,8 +58,9 @@ import { resolveDirectHybridClientRouteOwner } from "./internal/hybrid-client-ro
 import { installWindowNext, type PagesRouterPublicInstance } from "../client/window-next.js";
 import { isUnknownRecord } from "../utils/record.js";
 import { isExternalUrl } from "../utils/external-url.js";
-import { sortRoutes, splitPathSegments } from "../routing/utils.js";
+import { decodePercentEncodedUnreserved, sortRoutes, splitPathSegments } from "../routing/utils.js";
 import {
+  canonicalizeHrefPathname,
   isAbsoluteUrl,
   isAbsoluteOrProtocolRelativeUrl,
   isHashOnlyBrowserUrlChange,
@@ -169,6 +170,7 @@ function renderPagesRouterElement(
   }
 
   cancelPreviousRenderCommit();
+  commitRouterSnapshot();
 
   return new Promise<void>((resolve, reject) => {
     const cancel = () => {
@@ -443,7 +445,15 @@ type PagesRouterRuntimeState = {
   routerDidNavigate: boolean;
   deprecatedEventBridgeInstalled: boolean;
   pagesRouterReady: boolean;
+  /**
+   * The router snapshot of the last committed router state change (see
+   * `commitRouterSnapshot`). `token` grows by one per commit, so the provider
+   * can tell a newer commit from the state it already holds.
+   */
+  committedRouterSnapshot: CommittedRouterSnapshot | null;
   publicRouter?: Record<string, unknown>;
+  /** Registered by the Pages client entry; see `_registerPagesRouteAnnouncer`. */
+  routeAnnouncer?: ComponentType<{ asPath: string }>;
 };
 
 type PagesRouterRuntimeComponents = {
@@ -473,6 +483,7 @@ function createPagesRouterRuntimeState(): PagesRouterRuntimeState {
     routerDidNavigate: false,
     deprecatedEventBridgeInstalled: false,
     pagesRouterReady: typeof window === "undefined" || !shouldDeferInitialPagesRouterReady(),
+    committedRouterSnapshot: null,
   };
 }
 
@@ -531,6 +542,32 @@ function resolvePagesUrlPath(formatted: string): string {
 
 function hasUrlObjectAuthority(url: UrlObject): boolean {
   return Boolean(url.host || url.hostname || url.slashes);
+}
+
+// Checks the brand tag rather than `instanceof`, so a URL from another realm
+// (an iframe) matches too.
+function isWhatwgUrl(url: UrlObject | URL): url is URL {
+  return Object.prototype.toString.call(url) === "[object URL]";
+}
+
+function canonicalizeNavigationUrl(url: Url): Url {
+  if (typeof url === "string") return canonicalizeHrefPathname(url);
+  if (!url.pathname) return url;
+  if (
+    (url.protocol || hasUrlObjectAuthority(url)) &&
+    toSameOriginPath(formatUrlObject(url)) === null
+  ) {
+    return url;
+  }
+  const pathname = decodePercentEncodedUnreserved(url.pathname);
+  if (pathname === url.pathname) return url;
+  // A WHATWG URL keeps its fields on prototype accessors, which a spread drops.
+  if (isWhatwgUrl(url)) {
+    const canonical = new URL(url.href);
+    canonical.pathname = pathname;
+    return canonical;
+  }
+  return { ...url, pathname };
 }
 
 function resolveUrl(url: string | UrlObject, resolveQueryFromRoute = false): string {
@@ -3218,10 +3255,21 @@ function stripHash(url: string): string {
   return i === -1 ? url : url.slice(0, i);
 }
 
+/**
+ * `detail` of the `vinext:navigate` events the router dispatches. Every such
+ * navigation has already committed its router snapshot (`commitRouterSnapshot`).
+ * A string, not an object: the client entry and page chunks can each evaluate
+ * their own `next/router` instance, and the provider must recognise an event
+ * dispatched by any of them.
+ */
+const ROUTER_NAVIGATE_EVENT_DETAIL = "vinext.routerStateCommitted";
+
 /** Notify in-page listeners (e.g. useRouter hooks) that navigation occurred. */
 function dispatchNavigateEvent(): void {
   notifyNextNavigationPagesContext();
-  window.dispatchEvent(new CustomEvent("vinext:navigate"));
+  window.dispatchEvent(
+    new CustomEvent("vinext:navigate", { detail: ROUTER_NAVIGATE_EVENT_DETAIL }),
+  );
 }
 
 /**
@@ -3341,6 +3389,9 @@ async function performNavigation(
   // it follows keeps that href, since history moves before the target commits.
   const hydrationHref =
     options?._h === 1 ? (options._vinextHydrationHref ?? window.location.href) : undefined;
+  // Route and display the canonical pathname, as the server does.
+  url = canonicalizeNavigationUrl(url);
+  if (as) as = canonicalizeNavigationUrl(as);
   const inputHref = resolveUrl(url);
   const sameOriginPath = isAbsoluteUrl(inputHref) ? toSameOriginPath(inputHref) : null;
   const origin = getWindowOrigin();
@@ -3401,9 +3452,10 @@ async function performNavigation(
 
   const isHydrationQueryUpdate = options?._h === 1;
   const navigationLocale = resolveTransitionLocale(options?.locale);
-  const urlForResolution = isQueryOnlyString
-    ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
-    : url;
+  const urlForResolution =
+    isQueryOnlyString && typeof url === "string"
+      ? `${stripBasePath(window.location.pathname, __basePath)}${url}`
+      : url;
   const unlocalizedRouteHref = resolveRelativeRoutePath(resolveUrl(urlForResolution));
   const localRouteHref = isExternalUrl(unlocalizedRouteHref)
     ? toSameOriginAppPath(unlocalizedRouteHref, __basePath)
@@ -3701,6 +3753,7 @@ async function performNavigation(
         : (redirectBrowserHref ?? credentialedDisplayHref ?? full),
       navState,
     );
+    commitRouterSnapshot();
     if (doScroll) scrollToHashTarget(extractHash(resolved));
     onStateUpdate?.();
     routerEvents.emit("hashChangeComplete", eventUrl, { shallow });
@@ -3831,6 +3884,7 @@ async function performNavigation(
     if (result === "failed") return false;
   } else {
     emitBeforeHistoryChange();
+    commitRouterSnapshot();
     // Shallow navigations skip the render-commit path, so apply the scroll
     // reset synchronously here — before routeChangeComplete. This matches the
     // non-shallow path, where the x/y reset runs inside the render-commit
@@ -3876,6 +3930,9 @@ async function performNavigation(
  */
 async function prefetchUrl(url: string, as?: string): Promise<void> {
   if (typeof document === "undefined") return;
+  // Prefetch the route a navigation to the canonical pathname loads.
+  url = canonicalizeHrefPathname(url);
+  if (as !== undefined) as = canonicalizeHrefPathname(as);
 
   const displayUrl = as ?? url;
   const dataTarget = resolvePagesDataNavigationTarget(url, __basePath);
@@ -3935,8 +3992,72 @@ export function useRouter(): NextRouter {
   );
 }
 
+type RouterSnapshot = ReturnType<typeof getRouterSnapshot>;
+
+type CommittedRouterSnapshot = {
+  token: number;
+  snapshot: RouterSnapshot;
+};
+
+type RouterSnapshotState = {
+  snapshot: RouterSnapshot;
+  // The `committedRouterSnapshot` token this state already accounts for.
+  commitToken: number;
+};
+
+function getCommittedRouterSnapshotToken(): number {
+  return routerRuntimeState.committedRouterSnapshot?.token ?? 0;
+}
+
+/**
+ * Record the router state at the moment a change commits, like Next.js's
+ * `Router#set()` assigning `this.state` (packages/next/src/shared/lib/router/router.ts).
+ * A render-backed navigation calls this once its history entry and
+ * `__NEXT_DATA__` are committed, right before `root.render()`; shallow and
+ * hash-only changes call it after their history update, and the ready
+ * transition when it flips the ready bit. The provider only ever shows a
+ * committed snapshot, never the live location: on popstate the browser moves
+ * `location` before the route is resolved, a traversal rejected by
+ * `beforePopState` never commits, and the location may move again before a
+ * completed navigation dispatches `vinext:navigate`.
+ */
+function commitRouterSnapshot(): void {
+  routerRuntimeState.committedRouterSnapshot = {
+    token: getCommittedRouterSnapshotToken() + 1,
+    snapshot: getRouterSnapshot(),
+  };
+}
+
+function takeRouterSnapshot(): RouterSnapshotState {
+  return { snapshot: getRouterSnapshot(), commitToken: getCommittedRouterSnapshotToken() };
+}
+
+/** Adopt a router state commit newer than the provider's state, if there is one. */
+function adoptCommittedRouterSnapshot(prev: RouterSnapshotState): RouterSnapshotState {
+  const committed = routerRuntimeState.committedRouterSnapshot;
+  if (committed === null || committed.token === prev.commitToken) return prev;
+  return { snapshot: committed.snapshot, commitToken: committed.token };
+}
+
+/**
+ * Mount the route announcer in every Pages Router render. Called by the Pages
+ * client entry before hydration, like Next.js's client/index.tsx mounting
+ * `<RouteAnnouncer />`, so server bundles never import it.
+ * @internal
+ */
+export function _registerPagesRouteAnnouncer(component: ComponentType<{ asPath: string }>): void {
+  routerRuntimeState.routeAnnouncer = component;
+}
+
 function PagesRouterProvider({ children }: { children: ReactNode }): ReactElement {
-  const [{ pathname, query, asPath, isReady }, setState] = useState(getRouterSnapshot);
+  const [routerState, setState] = useState(takeRouterSnapshot);
+  // A client navigation records its route snapshot and then calls
+  // root.render(), which re-renders this provider with its old state. Adopt the
+  // committed snapshot during render, before any child reads the context, so
+  // the new page's first render already sees its route, as in Next.js.
+  const currentRouterState = adoptCommittedRouterSnapshot(routerState);
+  if (currentRouterState !== routerState) setState(currentRouterState);
+  const { pathname, query, asPath, isReady } = currentRouterState.snapshot;
 
   // Popstate is handled by the Pages Router client entry via
   // installPagesRouterRuntime() so beforePopState() is consistently enforced
@@ -3944,8 +4065,14 @@ function PagesRouterProvider({ children }: { children: ReactNode }): ReactElemen
   // provider boundary so many useRouter() calls share one router state and one
   // vinext:navigate listener.
   useEffect(() => {
-    const onNavigate = ((_e: CustomEvent) => {
-      setState(getRouterSnapshot());
+    // The router's own navigations committed their snapshot already (a
+    // render-backed one was adopted during render, so this only picks up
+    // shallow and hash-only changes). Never re-read the live location for
+    // them: it may have moved since. An event dispatched outside the router
+    // has no commit, so it records the live state, as before.
+    const onNavigate = ((e: CustomEvent) => {
+      if (e.detail !== ROUTER_NAVIGATE_EVENT_DETAIL) commitRouterSnapshot();
+      setState(adoptCommittedRouterSnapshot);
     }) as EventListener;
     window.addEventListener("vinext:navigate", onNavigate);
     let cancelled = false;
@@ -3954,7 +4081,8 @@ function PagesRouterProvider({ children }: { children: ReactNode }): ReactElemen
 
       const becameReady = markPagesRouterReady();
       if (becameReady) {
-        setState(getRouterSnapshot());
+        commitRouterSnapshot();
+        setState(adoptCommittedRouterSnapshot);
         notifyNextNavigationPagesContext();
       }
     }, 0);
@@ -4008,7 +4136,20 @@ function PagesRouterProvider({ children }: { children: ReactNode }): ReactElemen
   const content = createElement(
     RouterContext.Provider,
     { value: router },
-    createElement(Fragment, null, children, createElement(PagesRouterHydrationMarker)),
+    createElement(
+      Fragment,
+      null,
+      children,
+      // Next.js mounts its announcer after the app, inside the router context
+      // (packages/next/src/client/index.tsx). Only the client entry registers
+      // it, so the server renders null in its place: the same child count, so
+      // useId values match on hydration, and the announcer renders nothing
+      // until it has mounted.
+      routerRuntimeState.routeAnnouncer
+        ? createElement(routerRuntimeState.routeAnnouncer, { asPath })
+        : null,
+      createElement(PagesRouterHydrationMarker),
+    ),
   );
   return AppRouterContext
     ? createElement(AppRouterContext.Provider, { value: appRouter }, content)
@@ -4192,6 +4333,7 @@ function handlePagesRouterPopState(e: PopStateEvent): void {
     // L1381-1403 and L1780). The snapshot stays in sessionStorage, so a later
     // non-hash popstate to this entry still restores the saved position.
     const hashUrl = browserUrl + window.location.hash;
+    commitRouterSnapshot();
     routerEvents.emit("hashChangeStart", hashUrl, { shallow: false });
     scrollToHashTarget(window.location.hash);
     routerEvents.emit("hashChangeComplete", hashUrl, { shallow: false });

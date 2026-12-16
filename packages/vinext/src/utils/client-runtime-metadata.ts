@@ -211,6 +211,9 @@ export function computeClientRuntimeMetadata(opts: {
         file: appAssetUrl(module.file),
         imports: module.imports.map(appAssetUrl),
         css: module.css.map(appAssetUrl),
+        ...(module.host
+          ? { host: { file: appAssetUrl(module.host.file), index: module.host.index } }
+          : {}),
       })),
     };
   }

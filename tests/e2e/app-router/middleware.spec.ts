@@ -115,9 +115,10 @@ test.describe("Middleware Block (OpenNext compat)", () => {
     expect(response.status()).toBe(404);
     expect(await response.text()).not.toContain("Protected admin content");
 
+    // A single unreserved escape is canonicalized at the request boundary.
     const encodedStatic = await getRawPath("/%61bout");
-    expect(encodedStatic.status).toBe(404);
-    expect(encodedStatic.body).not.toContain("About");
+    expect(encodedStatic.status).toBe(200);
+    expect(encodedStatic.body).toContain("About");
   });
 
   test("server action rerenders preserve encoded request route identity", async ({ page }) => {
@@ -192,22 +193,61 @@ test.describe("Middleware-guarded interception slot owner", () => {
       });
     }
   });
+
+  // Next.js never rejects a request over its `Next-Url`, so a context that
+  // names no canonical source is treated as absent and the target renders on
+  // its own.
+  test("renders the target directly for an unusable interception context", async ({ request }) => {
+    for (const source of ["/admin?x=1", "/admin#x", "//admin", "/admin/%zz", "/admin/.."]) {
+      const response = await request.get(`${BASE}/photos/1`, {
+        headers: interceptionHeaders(source),
+      });
+      const body = await response.text();
+      expect({
+        source,
+        status: response.status(),
+        cacheControl: response.headers()["cache-control"],
+        rendersPhotoPage: body.includes(`"data-testid":"photo-page"`),
+        rendersAdminModal: body.includes(`"data-testid":"admin-photo-modal"`),
+        rendersAdminLayout: body.includes(`"data-testid":"admin-layout"`),
+        exposesOwner: body.includes("Protected admin content"),
+      }).toEqual({
+        source,
+        status: 200,
+        cacheControl: expect.stringContaining("no-store"),
+        rendersPhotoPage: true,
+        rendersAdminModal: false,
+        rendersAdminLayout: false,
+        exposesOwner: false,
+      });
+    }
+
+    const feed = await request.get(`${BASE}/photos/1`, {
+      headers: interceptionHeaders("/feed?x=1"),
+    });
+    const feedBody = await feed.text();
+    expect(feed.status()).toBe(200);
+    expect(feedBody).toContain(`"data-testid":"photo-page"`);
+    expect(feedBody).not.toContain(`"data-testid":"photo-modal"`);
+    expect(feedBody).not.toContain(`"data-testid":"feed-layout"`);
+  });
 });
 
 test.describe("encoded App route parity", () => {
-  test("keeps encoded aliases out of slash and config-header identity in dev", async () => {
+  test("canonicalizes unreserved escapes for slash and config-header identity in dev", async () => {
     const literal = await getRawPath("/about");
     expect(literal.status).toBe(200);
     expect(literal.headers["x-page-header"]).toBe("about-page");
 
     const alias = await getRawPath("/%61bout");
-    expect(alias.status).toBe(404);
-    expect(alias.body).not.toContain("About");
-    expect(alias.headers["x-page-header"]).toBeUndefined();
+    expect(alias.status).toBe(200);
+    expect(alias.headers["x-mw-pathname"]).toBe("/about");
+    expect(alias.headers["x-page-header"]).toBe("about-page");
+    expect(alias.body).toContain("About");
 
     const slash = await getRawPath("/%61bout/");
     expect(slash.status).toBe(308);
-    expect(slash.location).toBe("/%61bout");
+    expect(slash.location).toBe("/about");
   });
 
   test("canonicalizes WHATWG dot segments before App dev routing and config", async () => {
@@ -257,9 +297,10 @@ test.describe("encoded App route parity", () => {
     }
   });
 
-  // Next.js 16.2.7 routes a rewrite destination exactly like a direct request
-  // to it, so an encoded static segment does not name the literal one.
-  test("routes middleware rewrite destinations on their raw static segments", async () => {
+  // A rewrite destination is routed exactly like a direct request to it. The
+  // request's unreserved escapes are canonicalized before middleware builds
+  // the destination, so an encoded static segment names the literal one.
+  test("routes middleware rewrite destinations on canonicalized static segments", async () => {
     const literal = await getRawPath("/encoded-parity/rewrite-any/member/bob/settings");
     expect(literal.status).toBe(200);
     expect(literal.body).toContain("settings for bob");
@@ -267,16 +308,17 @@ test.describe("encoded App route parity", () => {
 
     const encoded = await getRawPath("/encoded-parity/rewrite-any/member/bob/%73ettings");
     expect(encoded.status).toBe(200);
-    expect(encoded.body).toContain("tab settings for bob");
+    expect(encoded.body).toContain("settings for bob");
+    expect(encoded.body).not.toContain("tab settings");
 
     const forceDynamic = await getRawPath("/encoded-parity/rewrite-any/sibling/%6Cive");
     expect(forceDynamic.status).toBe(200);
-    expect(forceDynamic.body).toContain("dynamic sibling live");
-    expect(forceDynamic.body).not.toContain("forced dynamic page");
+    expect(forceDynamic.body).toContain("forced dynamic page");
+    expect(forceDynamic.body).not.toContain("dynamic sibling live");
 
-    const unmatched = await getRawPath("/encoded-parity/rewrite-any/%6Dember/bob/settings");
-    expect(unmatched.status).toBe(404);
-    expect(unmatched.body).not.toContain("settings for bob");
+    const encodedPrefix = await getRawPath("/encoded-parity/rewrite-any/%6Dember/bob/settings");
+    expect(encodedPrefix.status).toBe(200);
+    expect(encodedPrefix.body).toContain("settings for bob");
   });
 
   test("dynamicParams=false only accepts the encoded literal static value", async () => {
@@ -288,28 +330,29 @@ test.describe("encoded App route parity", () => {
     expect(alias.status).toBe(404);
   });
 
-  test("routes an explicit middleware rewrite whose normalized target is unchanged", async () => {
+  // Middleware sees `/%61dmin` as `/admin`, so its pathname guard blocks it.
+  test("runs the middleware pathname guard for an unreserved alias", async () => {
     const response = await getRawPath("/%61dmin");
-    expect(response.status).toBe(200);
-    expect(response.body).toContain("Protected admin content");
+    expect(response.status).toBe(403);
+    expect(response.body).not.toContain("Protected admin content");
   });
 
-  test("keeps config source literals distinct from percent-encoded aliases", async () => {
+  test("matches config sources through percent-encoded unreserved aliases", async () => {
     const literalRewrite = await getRawPath("/rewrite-about");
     expect(literalRewrite.status).toBe(200);
     expect(literalRewrite.body).toContain("About");
 
     const encodedRewrite = await getRawPath("/%72ewrite-about");
-    expect(encodedRewrite.status).toBe(404);
-    expect(encodedRewrite.body).not.toContain("About");
+    expect(encodedRewrite.status).toBe(200);
+    expect(encodedRewrite.body).toContain("About");
 
     const literalRedirect = await getRawPath("/old-about");
     expect(literalRedirect.status).toBe(308);
     expect(literalRedirect.location).toBe("/about");
 
     const encodedRedirect = await getRawPath("/%6Fld-about");
-    expect(encodedRedirect.status).toBe(404);
-    expect(encodedRedirect.location).toBeUndefined();
+    expect(encodedRedirect.status).toBe(308);
+    expect(encodedRedirect.location).toBe("/about");
   });
 
   test("preserves every encoding layer in repeated config redirect captures", async () => {

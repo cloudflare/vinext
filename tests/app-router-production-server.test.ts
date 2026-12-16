@@ -23,6 +23,7 @@ import {
   createIsolatedFixture,
   EXTERNAL_REWRITE_HEADER_CASES,
   EXTERNAL_REWRITE_PATHS,
+  requestExternalRewriteWithMethod,
   expectRepeatedSlashRedirects,
   fetchRsc,
   requestExternalRewriteHeaders,
@@ -39,6 +40,10 @@ const ROOT_LAYOUT_NOT_FOUND_REDIRECT_FIXTURE_DIR = path.resolve(
 const APP_LAYOUT_ERROR_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "./fixtures/app-layout-error",
+);
+const APP_PUBLIC_BASEPATH_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "./fixtures/app-public-basepath",
 );
 
 function getStylesheetHrefs(html: string): string[] {
@@ -1753,6 +1758,14 @@ describe("App Router Production server (startProdServer)", () => {
     });
   });
 
+  it("keeps a hybrid Pages getServerSideProps redirect's 307 over middleware's status", async () => {
+    const res = await fetch(`${baseUrl}/middleware-rewrite-status-gssp-redirect`, {
+      redirect: "manual",
+    });
+    expect(res.status).toBe(307);
+    expect(res.headers.get("location")).toContain("/about");
+  });
+
   it("applies middleware request header overrides before App->Pages fallback rendering in production", async () => {
     const res = await fetch(`${baseUrl}/pages-header-override-delete`, {
       headers: {
@@ -2070,7 +2083,7 @@ describe("App Router Production server (startProdServer)", () => {
       "/action-cache-control",
       actionId("redirectToConfigPolicy"),
     );
-    expect(redirected.status).toBe(303);
+    expect(redirected.status).toBe(200);
     expect(redirected.headers.get("x-action-redirect")).toBe("/action-cache-control/config-policy");
     expect(redirected.headers.get("cache-control")).toBe("public, s-maxage=300");
     expect(await redirected.text()).toContain("action-cache-control-config-policy");
@@ -2083,6 +2096,50 @@ describe("App Router Production server (startProdServer)", () => {
     expect(forwarded.headers.get("x-action-redirect")).toBe("/action-cache-control/config-policy");
     expect(forwarded.headers.get("cache-control")).toBe("public, s-maxage=300");
     expect(await forwarded.text()).toContain("action-cache-control-config-policy");
+  });
+
+  it("sends a config cookie once on a fetch action redirect without a Flight body", async () => {
+    const ownerPathname = "/action-cache-control/config-cookie";
+    const html = await (await fetch(`${baseUrl}${ownerPathname}`)).text();
+    const actionIds = [...html.matchAll(/name="\$ACTION_ID_([^"]+)"/g)].map((match) => match[1]);
+    const targets: Array<[string, string]> = [
+      ["redirectExternally", "https://example.com/action-redirect"],
+      ["redirectToRouteHandler", "/api/hello"],
+    ];
+    // The no-actions child page forwards the action to its owner. One config
+    // rule matches both paths, so neither may add the cookie a second time.
+    for (const pathname of [ownerPathname, `${ownerPathname}/no-actions`]) {
+      for (const [name, target] of targets) {
+        const id = actionIds.find((candidate) => candidate.endsWith(`#${name}`));
+        expect(id, name).toBeDefined();
+        const res = await fetch(`${baseUrl}${pathname}`, {
+          method: "POST",
+          headers: {
+            Accept: "text/x-component",
+            "Content-Type": "text/plain;charset=UTF-8",
+            "Next-Action": id!,
+            Origin: baseUrl,
+          },
+          body: "[]",
+          redirect: "manual",
+        });
+        expect({
+          pathname,
+          name,
+          status: res.status,
+          redirect: res.headers.get("x-action-redirect"),
+          cookies: res.headers.getSetCookie(),
+          body: await res.text(),
+        }).toEqual({
+          pathname,
+          name,
+          status: 200,
+          redirect: target,
+          cookies: ["config-cookie=1; Path=/"],
+          body: "",
+        });
+      }
+    }
   });
 
   it("redirects header-only RSC requests at canonical page URLs to cache-separated Flight URLs", async () => {
@@ -2732,6 +2789,69 @@ describe("App Router Production server (startProdServer)", () => {
     expect(await res.text()).toContain("vinext");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-routes/app-custom-routes.test.ts
+  // https://github.com/vercel/next.js/pull/102709
+  // fetch() forbids TRACE, so the request goes through node:http.
+  it("responds with 405 for TRACE to a route handler before constructing a Fetch request", async () => {
+    const res = await rawHttpRequest(new URL("/nextjs-compat/api/methods", baseUrl), {
+      method: "TRACE",
+    });
+    expect(res.status).toBe(405);
+    expect(res.body.toString()).toBe("");
+
+    // A method that isn't a valid HTTP method still gets its 400.
+    const invalid = await rawHttpRequest(new URL("/nextjs-compat/api/methods", baseUrl), {
+      method: "PROPFIND",
+    });
+    expect(invalid.status).toBe(400);
+
+    // Only route handlers answer the forbidden method with 405: other requests
+    // still go through middleware and routing.
+    const middleware = await rawHttpRequest(new URL("/middleware-redirect", baseUrl), {
+      method: "TRACE",
+    });
+    expect(middleware.status).toBe(307);
+
+    // A Pages API route sees the real method.
+    const pagesApi = await rawHttpRequest(new URL("/api/pages-method", baseUrl), {
+      method: "TRACE",
+    });
+    expect(pagesApi.status).toBe(200);
+    expect(JSON.parse(pagesApi.body.toString())).toEqual({ method: "TRACE" });
+
+    // onRequestError() is told the same method when that handler throws.
+    const thrown = await rawHttpRequest(new URL("/api/pages-method?throw", baseUrl), {
+      method: "TRACE",
+    });
+    expect(thrown.status).toBe(500);
+    await expect
+      .poll(async () => {
+        const state = await (await fetch(`${baseUrl}/api/instrumentation-test`)).json();
+        return state.errors
+          .filter((error: { message: string }) => error.message === "pages-method TRACE error")
+          .map((error: { method: string }) => error.method);
+      })
+      .toEqual(["TRACE"]);
+
+    // An edge API route gets a Fetch Request, which can't carry TRACE on Node.
+    const edgeApi = await rawHttpRequest(new URL("/api/pages-edge-method", baseUrl), {
+      method: "TRACE",
+    });
+    expect(edgeApi.status).toBe(405);
+    expect(edgeApi.body.toString()).toBe("");
+  });
+
+  // fetch() can't send TRACE on Node, so the stand-in method isn't forwarded.
+  it.each(EXTERNAL_REWRITE_PATHS)(
+    "answers TRACE to the external rewrite %s with 405",
+    async (requestPath) => {
+      expect(await requestExternalRewriteWithMethod(baseUrl, requestPath, "TRACE")).toEqual({
+        status: 405,
+        upstreamMethods: [],
+      });
+    },
+  );
+
   it("returns 405 for unsupported methods on existing public files", async () => {
     const res = await fetch(`${baseUrl}/logo/logo.svg`, { method: "POST" });
 
@@ -2817,31 +2937,13 @@ describe("App Router Production server (startProdServer)", () => {
   it("serves public files under basePath, 404s without it, and gates its image endpoint", async () => {
     // Ported from Next.js: test/e2e/basepath/basepath.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/basepath/basepath.test.ts
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-app-public-basepath-"));
-    const fixtureRoot = path.join(tmpDir, "fixture");
+    const fixtureRoot = await createIsolatedFixture(
+      APP_PUBLIC_BASEPATH_FIXTURE_DIR,
+      "vinext-app-public-basepath-",
+    );
     let basePathServer: import("node:http").Server | undefined;
 
     try {
-      fs.cpSync(APP_FIXTURE_DIR, fixtureRoot, { recursive: true });
-      const fixtureNodeModules = path.join(fixtureRoot, "node_modules");
-      if (!fs.existsSync(fixtureNodeModules)) {
-        fs.symlinkSync(
-          path.resolve(__dirname, "..", "node_modules"),
-          fixtureNodeModules,
-          "junction",
-        );
-      }
-
-      const nextConfigPath = path.join(fixtureRoot, "next.config.ts");
-      const nextConfig = fs.readFileSync(nextConfigPath, "utf-8");
-      fs.writeFileSync(
-        nextConfigPath,
-        nextConfig.replace(
-          "const nextConfig: NextConfig = {",
-          'const nextConfig: NextConfig = {\n  basePath: "/app",',
-        ),
-      );
-
       const builder = await createBuilder({
         root: fixtureRoot,
         configFile: false,
@@ -2892,7 +2994,7 @@ describe("App Router Production server (startProdServer)", () => {
       expect(await protectedImageRes.text()).toBe("The requested resource isn't a valid image.");
     } finally {
       basePathServer?.close();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(fixtureRoot, { recursive: true, force: true });
     }
   });
 

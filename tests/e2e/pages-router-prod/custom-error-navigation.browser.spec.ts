@@ -5,6 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { test as base, expect } from "../fixtures";
 import { waitForHydration } from "../helpers";
+import { symlinkDir } from "../../symlink-dir";
 
 type ProductionApp = {
   baseUrl: string;
@@ -25,10 +26,9 @@ async function buildAndServeProductionFixture(): Promise<{
   const fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "vinext-pages-custom-error-"));
   const pagesDir = path.join(fixtureRoot, "pages");
 
-  await fs.symlink(
+  symlinkDir(
     path.resolve(process.cwd(), "tests/fixtures/pages-basic/node_modules"),
     path.join(fixtureRoot, "node_modules"),
-    "junction",
   );
   await fs.mkdir(pagesDir, { recursive: true });
   await fs.writeFile(path.join(fixtureRoot, "package.json"), '{"type":"module"}\n');

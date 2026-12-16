@@ -3,8 +3,10 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { toSlash } from "pathslash";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { createIsolatedFixture } from "./helpers.js";
+import { symlinkDir } from "./symlink-dir.js";
 
 // vinext inlines some dependencies (for example ua-parser-js behind the
 // next/server userAgent shim) into dist/deps, already converted to ESM. Source
@@ -19,10 +21,9 @@ function createAppProject(): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-dep-scan-"));
   roots.push(root);
   // The workspace fixture's node_modules links vinext to this checkout.
-  fs.symlinkSync(
+  symlinkDir(
     path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules"),
     path.join(root, "node_modules"),
-    "junction",
   );
   fs.mkdirSync(path.join(root, "app"));
   fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
@@ -69,10 +70,9 @@ function createLinkedVinextProject(): string {
   roots.push(root);
   // The workspace fixture's node_modules links vinext to this checkout, so its
   // files live outside node_modules.
-  fs.symlinkSync(
+  symlinkDir(
     path.resolve(import.meta.dirname, "fixtures/app-basic/node_modules"),
     path.join(root, "node_modules"),
-    "junction",
   );
   fs.mkdirSync(path.join(root, "app"));
   fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
@@ -90,7 +90,7 @@ function createLinkedVinextProject(): string {
 import path from "node:path";
 import { createLogger, createServer } from "vite";
 import vinext from ${JSON.stringify(VINEXT_ENTRY_URL)};
-const vinextDist = ${JSON.stringify(path.resolve(import.meta.dirname, "../packages/vinext/dist"))};
+const vinextDist = ${JSON.stringify(toSlash(path.resolve(import.meta.dirname, "../packages/vinext/dist")))};
 const server = await createServer({
   root: ${JSON.stringify(root)},
   cacheDir: ${JSON.stringify(path.join(root, ".vite"))},
@@ -114,7 +114,7 @@ try {
   for (const specifier of ${JSON.stringify(LINKED_CLIENT_SHIM_SPECIFIERS)}) {
     const resolved = await environment.pluginContainer.resolveId(specifier, importer);
     // vinext's shim aliases point at extensionless paths.
-    if (resolved) queue.push("/@fs" + (fs.existsSync(resolved.id) ? resolved.id : resolved.id + ".js"));
+    if (resolved) queue.push(path.posix.join("/@fs/", fs.existsSync(resolved.id) ? resolved.id : resolved.id + ".js"));
   }
   const seen = new Set(queue);
   while (queue.length > 0) {
@@ -122,7 +122,7 @@ try {
     await environment.transformRequest(url);
     const node = await environment.moduleGraph.getModuleByUrl(url);
     for (const imported of node?.importedModules ?? []) {
-      if (!imported.file?.startsWith(vinextDist + path.sep) || seen.has(imported.url)) continue;
+      if (!imported.file?.startsWith(vinextDist + "/") || seen.has(imported.url)) continue;
       seen.add(imported.url);
       queue.push(imported.url);
     }
@@ -190,16 +190,11 @@ function createInstalledVinextProject(): string {
   for (const name of ["dist", "package.json"]) {
     fs.cpSync(path.join(vinextPackage, name), path.join(vinextDir, name), { recursive: true });
   }
-  fs.symlinkSync(
-    path.join(vinextPackage, "node_modules"),
-    path.join(vinextDir, "node_modules"),
-    "junction",
-  );
+  symlinkDir(path.join(vinextPackage, "node_modules"), path.join(vinextDir, "node_modules"));
   for (const name of ["react", "react-dom", "vite"]) {
-    fs.symlinkSync(
+    symlinkDir(
       path.resolve(import.meta.dirname, "../node_modules", name),
       path.join(nodeModules, name),
-      "junction",
     );
   }
   // Libraries that import next/* themselves, as ESM and as CommonJS.

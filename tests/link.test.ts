@@ -38,6 +38,7 @@ import { setI18nContext } from "../packages/vinext/src/shims/i18n-context.js";
 import { addLocalePrefix } from "../packages/vinext/src/utils/domain-locale.js";
 
 import {
+  canonicalizeHrefPathname,
   isAbsoluteOrProtocolRelativeUrl,
   isAbsoluteUrl,
   normalizePathTrailingSlash,
@@ -668,13 +669,13 @@ describe("Link App Router prefetch mode", () => {
         false,
       );
       // Without a matching context the target page renders.
-      // The server matches the still-encoded source, so `/%66eed` isn't `/feed`.
-      for (const context of [null, "/feedback", "/elsewhere", "/%66eed"]) {
+      for (const context of [null, "/feedback", "/elsewhere"]) {
         expect(resolveAutoAppRoutePrefetch("/photos/1", context).cacheForNavigation).toBe(true);
       }
-      // The server matches the still-encoded target, so `/%70hotos/1` renders
-      // the target page, not the modal.
-      expect(resolveAutoAppRoutePrefetch("/%70hotos/1", "/feed").cacheForNavigation).toBe(true);
+      // The server matches the canonical target and context, so the escaped
+      // spellings `/%70hotos/1` and `/%66eed` render the modal too.
+      expect(resolveAutoAppRoutePrefetch("/%70hotos/1", "/feed").cacheForNavigation).toBe(false);
+      expect(resolveAutoAppRoutePrefetch("/photos/1", "/%66eed").cacheForNavigation).toBe(false);
       // Only intercepts whose target matches the URL apply.
       expect(resolveAutoAppRoutePrefetch("/photos/featured", "/feed").cacheForNavigation).toBe(
         false,
@@ -796,13 +797,18 @@ describe("Link App Router prefetch mode", () => {
         prefetchShellFirst: false,
         shouldPrefetch: true,
       });
+      // A middleware or proxy rewrite can still serve an href the manifest
+      // doesn't match, so it is prefetched as a learning-only shell. Next.js's
+      // createPrefetchURL() (client/components/app-router-utils.ts) only skips
+      // bots, development and external URLs.
       expect(resolveAutoAppRoutePrefetch("/missing")).toEqual({
         cacheForNavigation: false,
-        dynamicStaleTime: "verbatim",
+        dynamicStaleTime: "ignore",
         fallbackTtl: "static",
         prefetchShellFirst: false,
-        shouldPrefetch: false,
+        shouldPrefetch: true,
       });
+      expect(resolveAutoAppRoutePrefetch("https://example.com/about").shouldPrefetch).toBe(false);
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as any).window;
@@ -1412,6 +1418,14 @@ describe("Link locale handling", () => {
     expect(html).toContain('href="/fr/about"');
   });
 
+  it("locale string recognizes an escaped locale prefix", () => {
+    // `%66` is an unreserved `f`, so the href is already under `fr`.
+    const html = ReactDOMServer.renderToString(
+      React.createElement(Link, { href: "/%66r/about", locale: "fr" } as any, "x"),
+    );
+    expect(html).toContain('href="/fr/about"');
+  });
+
   it("locale does not mangle absolute same-origin URLs", () => {
     // An absolute URL like https://example.com/about should not become
     // /fr/https://example.com/about — locale prefix only applies to paths
@@ -1869,6 +1883,25 @@ describe("toSameOriginPath", () => {
       expect(toSameOriginPath("//localhost:3000//evil.com/x")).toBe("/evil.com/x");
       // Repeated slashes after the first segment are not a host reference.
       expect(toSameOriginPath("http://localhost:3000/a//b")).toBe("/a//b");
+    });
+
+    it("decodes unreserved escapes in a same-origin pathname, as a request to it would", () => {
+      expect(toSameOriginPath("http://localhost:3000/%61bout?q=%61#%61")).toBe("/about?q=%61#%61");
+      expect(toSameOriginPath("http://localhost:3000/a%2Fb/caf%C3%A9")).toBe("/a%2Fb/caf%C3%A9");
+      expect(toSameOriginPath("http://localhost:3000/%2F%2Fevil.com/x")).toBe("/%2F%2Fevil.com/x");
+      expect(toSameOriginAppPath("http://localhost:3000/%64ocs/%61bout", "/docs")).toBe("/about");
+    });
+
+    it("canonicalizes only local and same-origin href pathnames", () => {
+      expect(canonicalizeHrefPathname("/%61bout?q=%61#%61")).toBe("/about?q=%61#%61");
+      expect(canonicalizeHrefPathname("%61bout")).toBe("about");
+      expect(canonicalizeHrefPathname("http://localhost:3000/%61bout?q=%61")).toBe(
+        "http://localhost:3000/about?q=%61",
+      );
+      expect(canonicalizeHrefPathname("//localhost:3000/%61bout")).toBe("//localhost:3000/about");
+      for (const href of ["https://example.com/%61bout", "//example.com/%61bout", "?q=%61"]) {
+        expect(canonicalizeHrefPathname(href)).toBe(href);
+      }
     });
   });
 });

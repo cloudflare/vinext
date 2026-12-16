@@ -15,7 +15,7 @@ const FONT = Buffer.from("linked-package-font-bytes");
 // symlink to a package outside the app root, so Vite resolves it to that
 // realpath and the OG plugin has to learn the package root from the import.
 function createWorkspace(): { workspaceRoot: string; root: string } {
-  const workspaceRoot = fs.realpathSync(
+  const workspaceRoot = fs.realpathSync.native(
     fs.mkdtempSync(path.join(os.tmpdir(), "vinext-og-resolve-")),
   );
   const root = path.join(workspaceRoot, "app");

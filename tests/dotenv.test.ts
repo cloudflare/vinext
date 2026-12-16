@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { loadDotenv, getDotenvFiles } from "../packages/vinext/src/config/dotenv.js";
+import { loadDotenv, getDotenvFiles, unloadDotenv } from "../packages/vinext/src/config/dotenv.js";
 
 let tmpDir: string;
 
@@ -353,5 +353,33 @@ describe("loadDotenv", () => {
 
     expect(result.loadedFiles).toEqual([]);
     expect(result.loadedEnv).toEqual({});
+  });
+});
+
+describe("unloadDotenv", () => {
+  const keys = ["VINEXT_UNLOAD_LOADED", "VINEXT_UNLOAD_PRESET", "VINEXT_UNLOAD_CHANGED"];
+
+  afterEach(() => {
+    for (const key of keys) delete process.env[key];
+  });
+
+  it("lets a reload replace values an earlier load wrote, keeping the caller's", () => {
+    for (const key of keys) delete process.env[key];
+    process.env.VINEXT_UNLOAD_PRESET = "from-caller";
+    writeFile(
+      ".env",
+      "VINEXT_UNLOAD_LOADED=first\nVINEXT_UNLOAD_PRESET=first\nVINEXT_UNLOAD_CHANGED=first\n",
+    );
+    loadDotenv({ root: tmpDir, mode: "development" });
+    process.env.VINEXT_UNLOAD_CHANGED = "set-at-runtime";
+
+    writeFile(".env", "VINEXT_UNLOAD_PRESET=second\nVINEXT_UNLOAD_CHANGED=second\n");
+    unloadDotenv();
+    expect(process.env.VINEXT_UNLOAD_LOADED).toBeUndefined();
+    loadDotenv({ root: tmpDir, mode: "development" });
+
+    expect(process.env.VINEXT_UNLOAD_LOADED).toBeUndefined();
+    expect(process.env.VINEXT_UNLOAD_PRESET).toBe("from-caller");
+    expect(process.env.VINEXT_UNLOAD_CHANGED).toBe("set-at-runtime");
   });
 });

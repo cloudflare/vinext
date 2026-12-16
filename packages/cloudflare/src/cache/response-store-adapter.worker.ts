@@ -23,7 +23,10 @@ import {
 import { isPageNotModified } from "vinext/internal/server/http-conditional";
 import { loadVinextRequestStage } from "vinext/server/request-stage";
 import { loadVinextResponseStage } from "vinext/server/response-stage";
-import { traceCachedResponseStart } from "vinext/internal/server/response-start-tracing";
+import {
+  preserveFullyBufferedBodyMetadata,
+  traceCachedResponseStart,
+} from "vinext/internal/server/response-start-tracing";
 import { isWebSocketUpgradeResponse } from "vinext/internal/server/websocket-upgrade-response";
 import { isCanonicalAppPage } from "./app-page-parts.js";
 import {
@@ -345,6 +348,9 @@ export function createVinextResponseStoreOptions<Env extends VinextResponseStore
             { cache: "bypass" },
           );
           await response.body?.pipeTo(new WritableStream());
+          // The App and Pages response stages refuse another build's invocation
+          // with a 409. The entry outlives deploys; its page replay doesn't.
+          if (response.status === 409) return "incompatible";
         });
       }
       throw new Error(`Unknown vinext response-store revalidator ${input.id}`);
@@ -672,6 +678,7 @@ function publicResponse(
   cacheStatus: string,
   responseStageProps: unknown,
   pendingAdmission = false,
+  requestMethod?: string,
 ): Response {
   // Rebuilding an upgrade drops its `webSocket`, and workerd then rejects the
   // status 101. The stage bypasses the store for it, so return it as is.
@@ -717,6 +724,7 @@ function publicResponse(
     }),
     publicCacheStatus ?? null,
     responseStageProps,
+    requestMethod,
   );
 }
 
@@ -777,13 +785,25 @@ const handler = {
       const stored = await readStoredResponse(key);
       if (stored) {
         if (!rscKey) {
-          return publicResponse(storedForRequest(stored, stageRequest, props), "HIT", props);
+          return publicResponse(
+            storedForRequest(stored, stageRequest, props),
+            "HIT",
+            props,
+            false,
+            request.method,
+          );
         }
 
         const storedRsc = await readStoredResponse(rscKey);
         if (storedRsc) {
           void storedRsc.body?.cancel().catch(() => {});
-          return publicResponse(storedForRequest(stored, stageRequest, props), "HIT", props);
+          return publicResponse(
+            storedForRequest(stored, stageRequest, props),
+            "HIT",
+            props,
+            false,
+            request.method,
+          );
         }
         void stored.body?.cancel().catch(() => {});
       }
@@ -916,11 +936,14 @@ const handler = {
       sharedResponses.set(token, {
         headers: new Headers(headers),
       });
-      return new Response(response.body, {
-        headers,
-        status: response.status,
-        statusText: response.statusText,
-      });
+      return preserveFullyBufferedBodyMetadata(
+        response,
+        new Response(response.body, {
+          headers,
+          status: response.status,
+          statusText: response.statusText,
+        }),
+      );
     };
     return finalizeGatewayResponse(
       await handleRequestStage(request, env, context, dispatch),

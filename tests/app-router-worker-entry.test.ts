@@ -11,9 +11,11 @@ import {
 import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
 } from "../packages/vinext/src/server/headers.js";
 import { serializeWorkerCacheabilityProbeRoute } from "../packages/vinext/src/server/cacheability-request.js";
+import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import { registerDataCacheHandler } from "../packages/vinext/src/shims/cache-handler.js";
 import { setImageOptimizer } from "../packages/vinext/src/server/image-optimization.js";
 
@@ -89,6 +91,17 @@ export default async function rscHandler(request, _ctx, dispatchResponseStage, _
   globalThis.${CAPTURE_PRERENDER_STATE}?.(trustedPrerenderState);
   if (new URL(request.url).pathname === "/__vinext/prerender/readiness") {
     return dispatchResponseStage(request, { kind: "readiness-test" }, { cache: "bypass" });
+  }
+  if (new URL(request.url).pathname === "/rejected-terminal") {
+    // A Pages \`fallback: false\` page rejects the path, then a fallback
+    // rewrite to an external URL answers in request routing.
+    const rejected = await dispatchResponseStage(
+      request,
+      { kind: "hybrid-pages", isDataRequest: false, noFallbackRoutes: [] },
+      { cache: "bypass" },
+    );
+    await rejected.body?.cancel();
+    return Response.redirect("https://example.com/elsewhere", 307);
   }
   if (new URL(request.url).pathname === "/middleware-terminal") {
     globalThis.${CAPTURE_RSC_REQUEST}(request);
@@ -365,6 +378,75 @@ describe("App Router Production server worker entry compatibility", () => {
     } finally {
       await server?.close();
       Reflect.deleteProperty(globalThis, CAPTURE_RSC_REQUEST);
+    }
+  });
+
+  it("classifies a probe that request routing answers past a Pages rejection", async () => {
+    const dispatch = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 404,
+          headers: {
+            [VINEXT_PAGES_NO_FALLBACK_HEADER]: pagesNoFallbackHeaderValue("/closed/:id"),
+          },
+        }),
+    );
+
+    let server: Awaited<ReturnType<typeof createServer>> | undefined;
+    try {
+      server = await createServer({
+        appType: "custom",
+        configFile: false,
+        logLevel: "silent",
+        plugins: [workerEntryVirtualModules()],
+        resolve: {
+          alias: {
+            "vinext/shims": path.resolve(import.meta.dirname, "../packages/vinext/src/shims"),
+          },
+        },
+        server: { middlewareMode: true },
+      });
+      const entry = (await server.ssrLoadModule(
+        path.resolve(
+          import.meta.dirname,
+          "../packages/vinext/src/server/app-request-stage-independent-entry.ts",
+        ),
+      )) as {
+        handleRequestStage(
+          request: Request,
+          env: unknown,
+          ctx: undefined,
+          dispatchResponseStage: typeof dispatch,
+        ): Promise<Response>;
+      };
+      const response = await entry.handleRequestStage(
+        new Request("https://example.com/rejected-terminal?__vinext_cacheability_probe=one", {
+          headers: {
+            [VINEXT_CACHEABILITY_PROBE_HEADER]: "1",
+            [VINEXT_CACHEABILITY_PROBE_ROUTE_HEADER]: serializeWorkerCacheabilityProbeRoute({
+              kind: "pages-page",
+              pattern: "/closed/:id",
+            }),
+            [VINEXT_PRERENDER_SECRET_HEADER]: "worker-prerender-secret",
+          },
+        }),
+        undefined,
+        undefined,
+        dispatch,
+      );
+
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({
+        kind: "pages-page",
+        pattern: "/closed/:id",
+        scope: "identity",
+        state: "dynamic",
+        status: 307,
+        version: 1,
+      });
+    } finally {
+      await server?.close();
     }
   });
 

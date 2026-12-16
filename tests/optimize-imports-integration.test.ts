@@ -6,6 +6,8 @@ import { createBuilder, createServer, type Plugin, type ViteDevServer } from "vi
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { toSlash } from "pathslash";
 import vinext from "../packages/vinext/src/index.js";
+import { sourceVinextWorkerDeps } from "./helpers.js";
+import { symlinkDir } from "./symlink-dir.js";
 
 type BuiltHandler = (request: Request) => Promise<Response>;
 
@@ -23,16 +25,16 @@ function linkWorkspaceDependencies(
   for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
     if (entry.name === ".vite") continue;
     const sourceEntry = path.join(source, entry.name);
-    fs.symlinkSync(
-      sourceEntry,
-      path.join(target, entry.name),
-      fs.statSync(sourceEntry).isDirectory() ? "junction" : "file",
-    );
+    const targetEntry = path.join(target, entry.name);
+    if (fs.statSync(sourceEntry).isDirectory()) symlinkDir(sourceEntry, targetEntry);
+    else fs.symlinkSync(sourceEntry, targetEntry, "file");
   }
 }
 
 function createFixture(dependenciesRoot?: string): string {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-imports-")));
+  const root = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), "vinext-optimize-imports-")),
+  );
   linkWorkspaceDependencies(root, dependenciesRoot);
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
   fs.mkdirSync(path.join(root, "app"), { recursive: true });
@@ -213,6 +215,7 @@ export function Box({ children }) { return createElement("div", null, children);
       plugins: [
         ...createPlugins(root, transformed),
         cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
+        sourceVinextWorkerDeps(),
       ],
       server: { port: 0 },
       logLevel: "silent",
