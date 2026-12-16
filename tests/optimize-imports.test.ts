@@ -367,6 +367,67 @@ export { Mo as Listbox };`;
     expect(map!.size).toBe(0);
   });
 
+  it("walks a barrel once when many transforms request it concurrently", async () => {
+    // Modules importing the same barrel are transformed at the same time; each
+    // one used to miss the cache and walk the whole barrel again.
+    const root = "/fake/concurrent-barrel";
+    const submodules = 20;
+    const files = new Map<string, string>([
+      [
+        `${root}/index.js`,
+        Array.from({ length: submodules }, (_, i) => `export * from "./mod${i}.js";`).join("\n"),
+      ],
+    ]);
+    for (let i = 0; i < submodules; i++) {
+      files.set(`${root}/mod${i}.js`, `export function fn${i}() {}`);
+    }
+    const reads = new Map<string, number>();
+    const readFile = async (p: string): Promise<string | null> => {
+      reads.set(p, (reads.get(p) ?? 0) + 1);
+      await new Promise((r) => setTimeout(r, 0));
+      return files.get(p) ?? null;
+    };
+    const cache = new Map();
+
+    const maps = await Promise.all(
+      Array.from({ length: 50 }, () => buildBarrelExportMap(`${root}/index.js`, readFile, cache)),
+    );
+
+    for (const map of maps) {
+      expect(map).toBe(maps[0]);
+      expect(map?.size).toBe(submodules);
+    }
+    const entryReads = reads.get(`${root}/index.js`) ?? 0;
+    const totalReads = [...reads.values()].reduce((a, b) => a + b, 0);
+    // One walk reads the entry once and each sub-module once.
+    expect({ entryReads, totalReads }).toEqual({ entryReads: 1, totalReads: 1 + submodules });
+  });
+
+  it("retries an unreadable barrel after its concurrent walk ends", async () => {
+    const entryPath = "/fake/concurrent-unreadable/index.js";
+    let content: string | null = null;
+    let reads = 0;
+    const readFile = async (): Promise<string | null> => {
+      reads++;
+      await new Promise((r) => setTimeout(r, 0));
+      return content;
+    };
+    const cache = new Map();
+
+    const first = await Promise.all([
+      buildBarrelExportMap(entryPath, readFile, cache),
+      buildBarrelExportMap(entryPath, readFile, cache),
+    ]);
+    expect(first).toEqual([null, null]);
+    expect(reads).toBe(1);
+
+    // A failed walk is not cached or left pending, so a later call reads again.
+    content = `export { Button } from "./button";`;
+    const map = await buildBarrelExportMap(entryPath, readFile, cache);
+    expect(reads).toBe(2);
+    expect(map?.get("Button")).toMatchObject({ originalName: "Button" });
+  });
+
   it("resolves wildcard export * from './sub' by merging sub-module exports", async () => {
     // Barrel: export * from "./utils" + export { Button } from "./button"
     // Sub-module ./utils exports: { format, parse }
