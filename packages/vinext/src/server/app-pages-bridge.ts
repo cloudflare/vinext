@@ -11,7 +11,11 @@ import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
 import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
-import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
+import {
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_HEADER,
+} from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
@@ -56,6 +60,11 @@ type PagesFallbackRenderOptions = {
   noFallbackRoutes?: readonly string[];
   /** Answer a `fallback: false` rejection with the marked 404, so routing can go on. */
   reportNoFallback?: boolean;
+  /**
+   * Mark a document notFound 404 so the App Router can render its not-found in
+   * its place (see VINEXT_PAGES_NOT_FOUND_HEADER).
+   */
+  markNotFound?: boolean;
 };
 
 type PagesRouteMatch = {
@@ -147,9 +156,12 @@ function applyPagesMiddlewareContext(
   const middlewareHeaders: Record<string, string | string[]> = {};
   if (middlewareContext.headers) {
     for (const [key, value] of middlewareContext.headers) {
-      // Only the page handler's own `fallback: false` rejection carries this
-      // internal marker; a copy middleware staged must not turn an ordinary
-      // 404 into one, as the Pages request pipeline also ensures.
+      const lowerKey = key.toLowerCase();
+      // Only the Pages renderer may mark its notFound 404 for the App Router,
+      // and only the page handler's own `fallback: false` rejection carries
+      // the no-fallback marker; a copy middleware staged must not turn an
+      // ordinary 404 into one, as the Pages request pipeline also ensures.
+      if (lowerKey === VINEXT_PAGES_NOT_FOUND_HEADER) continue;
       if (key !== "set-cookie" && key !== VINEXT_PAGES_NO_FALLBACK_HEADER) {
         middlewareHeaders[key] = value;
       }
@@ -362,10 +374,13 @@ export async function renderPagesFallback(
       getRequestExecutionContext() ?? undefined,
       middlewareContext.requestHeaders,
     ] as const;
+    // A document request is marked; a data request keeps its JSON notFound.
+    const marksNotFound = !isDataRequest && !pagesDataRequest;
     const renderOptions: PagesFallbackRenderOptions | undefined =
-      isDataRequest || reportsNoFallback
+      isDataRequest || reportsNoFallback || marksNotFound
         ? {
             ...(isDataRequest ? { isDataReq: true } : {}),
+            ...(marksNotFound ? { markNotFound: true } : {}),
             ...(reportsNoFallback
               ? {
                   reportNoFallback: true,
