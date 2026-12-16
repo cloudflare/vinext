@@ -396,6 +396,8 @@ export type DispatchAppPageOptions<TRoute extends AppPageDispatchRoute> = {
       routeTreeOnlyPrefetchShell?: boolean;
       /** Layouts the navigating client holds, which the render may leave out. */
       mountedLayouts?: ReadonlySet<string> | null;
+      /** Next.js renders the navigation's whole tree, as Cache Components dev does. */
+      usesFullTreeForNavigation?: boolean;
       observeMetadataSearchParamsAccess?: boolean;
       observePageSearchParamsAccess?: boolean;
       serveStreamingMetadata?: boolean;
@@ -1079,6 +1081,15 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
   const routeTreeOnlyPrefetchShell =
     options.pprFallbackShell === undefined &&
     (options.pprRuntime === undefined || !options.isProduction);
+  // Next.js renders a navigation's whole tree under Cache Components in
+  // development, for its instant validation, unless the request bypasses its
+  // caches (isBypassingCachesInDev: draft mode, or `Cache-Control: no-cache`).
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
+  const usesFullTreeForNavigation =
+    options.pprRuntime !== undefined &&
+    !options.isProduction &&
+    !isDraftMode &&
+    options.request.headers.get("cache-control") !== "no-cache";
   const resolveRenderCacheability = (isRenderStaticEligible: boolean) => {
     // A render that may be stored, and so must not let the request's query
     // reach its output unless it turns out dynamic. The Workers Cache deploy
@@ -1100,9 +1111,14 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
     // A navigation names the layouts it holds, so a render that's never
     // stored can leave them out, as Next.js renders only below where a
     // navigation diverges. A stored payload stays whole for every client that
-    // reads it.
+    // reads it. Below a held layout without `children`, a slot also gets the
+    // metadata outlet Next.js hands to the render's first segments, which
+    // only surfaces a head error, so such a route reads them in either case.
+    // Its render then leaves out the layouts the client holds, so that
+    // payload is never stored either.
     const mountedLayouts =
-      isUncacheableRender &&
+      (isUncacheableRender ||
+        (route.childrenSlot?.omitted === true && !usesFullTreeForNavigation)) &&
       options.isRscRequest &&
       (options.renderMode ?? APP_RSC_RENDER_MODE_NAVIGATION) === APP_RSC_RENDER_MODE_NAVIGATION &&
       options.interceptionContext === null &&
@@ -1760,6 +1776,7 @@ async function dispatchAppPageInner<TRoute extends AppPageDispatchRoute>(
             routeTreeOnlyPrefetchShell,
             // An intercepted render keeps every layout its interception wraps.
             mountedLayouts: interceptResult.interceptOpts ? null : mountedLayouts,
+            usesFullTreeForNavigation,
             serveStreamingMetadata: placeGeneratedMetadataInBody,
             placeStreamedMetadataInHead: options.renderWholeDocument === true,
             onHeadPrepared,

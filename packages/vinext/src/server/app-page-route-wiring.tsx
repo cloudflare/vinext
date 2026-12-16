@@ -440,6 +440,12 @@ type BuildAppPageElementsOptions<
    * navigation diverges from the client's router state.
    */
   mountedLayouts?: ReadonlySet<string> | null;
+  /**
+   * Next.js renders this navigation's whole tree, as it does under Cache
+   * Components in development, so no slot below a held layout without
+   * `children` gets the metadata outlet.
+   */
+  usesFullTreeForNavigation?: boolean;
   /** The slots the navigating client holds (see app-mounted-slots-header.ts). */
   mountedSlots?: MountedSlots | null;
   renderIdentity?: AppPageRenderIdentity;
@@ -1340,11 +1346,32 @@ export function buildAppPageElements<
     templateEntries,
   });
   const routeResetKey = segmentPlan.routeResetKey;
+  // Whether a navigation's client holds the layout without `children`, so
+  // that Next.js would render from below it.
+  // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/app-render.tsx
+  const omittedChildrenOwnerId =
+    omittedChildrenTreePosition === null
+      ? undefined
+      : layoutEntries.find((entry) => entry.treePosition === omittedChildrenTreePosition)?.id;
+  const omittedChildrenOwnerIdentity =
+    omittedChildrenOwnerId === undefined
+      ? undefined
+      : segmentPlan.bfcacheSegmentIdentities[omittedChildrenOwnerId];
+  const holdsOmittedChildrenOwner =
+    omittedChildrenOwnerIdentity !== undefined &&
+    options.usesFullTreeForNavigation !== true &&
+    options.isRscRequest === true &&
+    renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
+    interception === null &&
+    options.mountedLayouts?.has(hashMountedLayoutIdentity(omittedChildrenOwnerIdentity)) === true;
   const skippedLayoutIds = new Set<string>();
   if (
     options.mountedLayouts &&
     options.isRscRequest === true &&
-    options.isUncacheableRender === true &&
+    // Below a held layout without `children`, a render that may be stored
+    // renders from below the held layouts too, as Next.js does, so its slot's
+    // metadata outlet reaches only the client it was rendered for.
+    (options.isUncacheableRender === true || holdsOmittedChildrenOwner) &&
     renderMode === APP_RSC_RENDER_MODE_NAVIGATION &&
     interception === null
   ) {
@@ -1357,6 +1384,12 @@ export function buildAppPageElements<
       skippedLayoutIds.add(layoutEntry.id);
     }
   }
+  // Only a render from below that layout hands its slots the outlet, so the
+  // payload that holds it is always partial.
+  const rendersBelowOmittedChildrenOwner =
+    holdsOmittedChildrenOwner &&
+    omittedChildrenOwnerId !== undefined &&
+    skippedLayoutIds.has(omittedChildrenOwnerId);
   const routeHeadId = `${APP_ROUTE_HEAD_ID_PREFIX}${routeId}`;
   const retainedElementIds = new Set<string>();
   const interceptionSourceRetention = options.interceptionSourceRetention ?? null;
@@ -1912,6 +1945,16 @@ export function buildAppPageElements<
             return <SlotComponent {...slotProps} />;
           })();
       if (overrideOrPageComponent) {
+        // Next.js hands its MetadataOutlet to `children` alone, so a layout
+        // without `children` loses the route's metadata errors and redirects
+        // on a full render. A navigation that keeps that layout renders from
+        // below it instead, where each slot it renders gets the outlet.
+        // https://github.com/vercel/next.js/blob/v16.4.6/packages/next/src/server/app-render/walk-tree-with-flight-router-state.tsx
+        const slotMetadataOutlet =
+          rendersBelowOmittedChildrenOwner &&
+          layoutEntries[targetIndex]?.treePosition === omittedChildrenTreePosition
+            ? streamingMetadataOutlet
+            : null;
         // Named parallel-slot entries flatten the slot page and its layout
         // chain into one wire element. Key only the page leaf so dynamic
         // siblings reset page-local client state while the surrounding slot
@@ -1920,6 +1963,7 @@ export function buildAppPageElements<
           <Fragment key={slotResetKey}>
             {slotElement}
             {slotOverride?.metadataOutlet}
+            {slotMetadataOutlet}
           </Fragment>
         );
       }
@@ -2192,7 +2236,7 @@ export function buildAppPageElements<
       >
         <Slot id={pageElementId} page />
       </LayoutSegmentProvider>
-      {renderElementWithMetadataOutlet ? null : streamingMetadataOutlet}
+      {renderElementWithMetadataOutlet || omittedChildrenSlot ? null : streamingMetadataOutlet}
     </>
   );
 

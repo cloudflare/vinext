@@ -1725,6 +1725,7 @@ ${responseStageOnly ? "const __responseStageOptions = {" : "const __appRscHandle
           isUncacheableRender: buildOptions?.isUncacheableRender === true,
           routeTreeOnlyPrefetchShell: buildOptions?.routeTreeOnlyPrefetchShell === true,
           mountedLayouts: buildOptions?.mountedLayouts ?? null,
+          usesFullTreeForNavigation: buildOptions?.usesFullTreeForNavigation === true,
           serveStreamingMetadata: buildOptions?.serveStreamingMetadata,
           placeStreamedMetadataInHead: buildOptions?.placeStreamedMetadataInHead === true,
           isProduction: process.env.NODE_ENV === "production",
