@@ -791,15 +791,21 @@ function recordDynamicFetchObservation(input: string | URL | Request): void {
   addDynamicFetchObservation(input);
 }
 
-function markNoCacheConfigFetch(input: string | URL | Request): void {
-  if (isInsideAnyCacheScope()) return;
+function markNoCacheConfigFetch(
+  input: string | URL | Request,
+  hasNoExplicitCacheConfig: boolean,
+): void {
+  if (!hasNoExplicitCacheConfig || isInsideAnyCacheScope()) return;
   _getState().uncachedFetchUrls.add(getFetchObservationUrl(input));
 }
 
-function recordNoCacheConfigFetchObservation(input: string | URL | Request): void {
+function recordAutoNoCacheFetchObservation(
+  input: string | URL | Request,
+  hasNoExplicitCacheConfig: boolean,
+): void {
   if (isInsideAnyCacheScope()) return;
   addDynamicFetchObservation(input);
-  markNoCacheConfigFetch(input);
+  markNoCacheConfigFetch(input, hasNoExplicitCacheConfig);
 }
 
 function markUncachedFetchForPageOutput(input: string | URL | Request): void {
@@ -1335,8 +1341,17 @@ function createPatchedFetch(): typeof globalThis.fetch {
       return response;
     };
     const fetchCacheMode = state.currentFetchCacheMode;
+    const requestedCacheDirective = getFetchCacheDirective(input, init);
+    // Next.js's `hasNoExplicitCacheConfig` (server/lib/patch-fetch.ts): no
+    // route `fetchCache` (even "auto"), no call-level cache mode other than
+    // "default", and no `next.revalidate`. Tags don't count. With
+    // cacheComponents, a prerender leaves such a fetch hanging.
+    const hasNoExplicitCacheConfig =
+      fetchCacheMode === null &&
+      (requestedCacheDirective === undefined || requestedCacheDirective === "default") &&
+      (nextOpts?.revalidate === undefined || nextOpts.revalidate === null);
     const cacheDirective = resolveSegmentCacheDirective(
-      getFetchCacheDirective(input, init),
+      requestedCacheDirective,
       nextOpts,
       fetchCacheMode,
       state.currentForceDynamicFetchDefault,
@@ -1362,7 +1377,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     // If no caching options at all, just pass through to original fetch
     if (!nextOpts && !cacheDirective) {
-      recordNoCacheConfigFetchObservation(input);
+      recordAutoNoCacheFetchObservation(input, hasNoExplicitCacheConfig);
       return recordFetchOutcome(await dedupeFetch(input, init), "skip", "auto no cache");
     }
 
@@ -1407,7 +1422,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       (typeof nextOpts?.revalidate === "number" && nextOpts.revalidate > 0);
     if (!hasExplicitCacheOpt && hasAuthHeaders(input, init)) {
       const cleanInit = stripNextFromInit(init, cacheDirective);
-      recordNoCacheConfigFetchObservation(input);
+      recordAutoNoCacheFetchObservation(input, hasNoExplicitCacheConfig);
       return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "auto no cache");
     }
 
@@ -1438,8 +1453,9 @@ function createPatchedFetch(): typeof globalThis.fetch {
           return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "revalidate: 0");
         }
         // Tags aren't a cache config, so with cacheComponents Next.js leaves
-        // this fetch hanging in a prerender. Its fetch cache entry stays.
-        markNoCacheConfigFetch(input);
+        // this fetch hanging in a prerender unless the route or call sets one.
+        // Its fetch cache entry stays.
+        markNoCacheConfigFetch(input, hasNoExplicitCacheConfig);
         revalidateSeconds =
           routeRevalidate === null || routeRevalidate === Infinity
             ? ONE_YEAR_SECONDS
@@ -1447,7 +1463,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       } else {
         // next: {} with no revalidate or tags — pass through
         const cleanInit = stripNextFromInit(init, cacheDirective);
-        recordNoCacheConfigFetchObservation(input);
+        recordAutoNoCacheFetchObservation(input, hasNoExplicitCacheConfig);
         return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "auto no cache");
       }
     }

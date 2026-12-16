@@ -3006,6 +3006,55 @@ describe("fetch cache shim", () => {
       expect(peekUncachedFetchObservation()).toBe(false);
     });
 
+    it("records an explicit cache: default fetch as uncached", async () => {
+      await fetch("https://api.example.com/default-cache-mode", { cache: "default" });
+
+      // Next.js's `hasNoExplicitCacheConfig` treats "default" as no config.
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("does not record a fetch with another explicit cache mode as uncached", async () => {
+      await fetch("https://api.example.com/reload-cache-mode", { cache: "reload" });
+      await fetch("https://api.example.com/reload-cache-mode-tags", {
+        cache: "reload",
+        next: { tags: ["reload-tags"] },
+      });
+      await fetch("https://api.example.com/reload-cache-mode-auth", {
+        cache: "reload",
+        headers: { Authorization: "Bearer alice" },
+      });
+
+      // Any call-level cache mode other than "default" is an explicit cache
+      // config in Next.js, so a cacheComponents prerender doesn't hang on it.
+      expect(peekUncachedFetchObservation()).toBe(false);
+    });
+
+    it("does not record fetches as uncached under an explicit fetchCache = auto", async () => {
+      setCurrentFetchCacheMode("auto");
+      try {
+        await fetch("https://api.example.com/route-auto-no-config");
+        await fetch("https://api.example.com/route-auto-tags", {
+          next: { tags: ["route-auto-tags"] },
+        });
+        await fetch("https://api.example.com/route-auto-auth", {
+          headers: { Authorization: "Bearer alice" },
+        });
+        await fetch("https://api.example.com/route-auto-empty-next", { next: {} });
+
+        // Next.js requires `pageFetchCacheMode == undefined`, so an explicit
+        // route `fetchCache = "auto"` counts as cache config.
+        expect(peekUncachedFetchObservation()).toBe(false);
+        // They stay dynamic fetch observations, as before.
+        expect(peekDynamicFetchObservations()).toEqual([
+          "https://api.example.com/route-auto-auth",
+          "https://api.example.com/route-auto-empty-next",
+          "https://api.example.com/route-auto-no-config",
+        ]);
+      } finally {
+        setCurrentFetchCacheMode(null);
+      }
+    });
+
     it("explicit no-store with auth headers marks the page dynamic instead of taking the auth bypass", async () => {
       await fetch("https://api.example.com/nostore-auth-dynamic", {
         cache: "no-store",
