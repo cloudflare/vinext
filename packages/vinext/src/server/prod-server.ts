@@ -339,14 +339,14 @@ export async function importServerEntryModule(
   const entryRequire = createServerEntryRequire(entryPath);
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
-  const load = (url = entryUrl) => runWithServerEntryRequire(entryRequire, () => import(url));
+  const load = (url: string) => runWithServerEntryRequire(entryRequire, () => import(url));
   // The entry is imported under its real path, whose directory a symlinked
   // entry file does not share.
   const outputRoots = [outputRoot, path.dirname(entryPath), fileURLToPath(new URL(".", entryUrl))];
   if (entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
     return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
   }
-  return importFirstServerEntry(outputRoots, load);
+  return importFirstServerEntry(outputRoots, () => load(entryUrl));
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */

@@ -422,7 +422,7 @@ export function importFirstServerEntry<T>(
   outputRoots: readonly string[],
   load: () => Promise<T>,
 ): Promise<T> {
-  return trackImport(outputRoots, false, (roots) => loadUnderScopes(roots, load));
+  return trackImport(outputRoots, false, (roots) => loadUnderScopes(roots, () => load()));
 }
 
 /**
