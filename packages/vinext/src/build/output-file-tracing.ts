@@ -406,7 +406,6 @@ export function registerNitroOutputFileTracing(
       ].flatMap((dir) => (dir === undefined ? [] : [path.resolve(root, dir)])),
     ));
 
-  const tracedVersions = new Map<string, string[]>();
   if (Object.keys(config.outputFileTracingExcludes).length > 0) {
     const traceHooks = ((nitro.options.traceOpts ??= {}).hooks ??= {});
     const appHook = traceHooks.tracedPackages;
@@ -415,8 +414,7 @@ export function registerNitroOutputFileTracing(
       await appHook?.(packages);
       const { isExcluded } = resolveTracing();
       const realRoot = toSlash(fs.realpathSync(root));
-      for (const [name, pkg] of Object.entries(packages)) {
-        tracedVersions.set(name, Object.keys(pkg.versions));
+      for (const pkg of Object.values(packages)) {
         for (const version of Object.values(pkg.versions)) {
           version.files = version.files.filter((file) => {
             const target = outputFileTracingTarget(realRoot, file);
@@ -430,30 +428,7 @@ export function registerNitroOutputFileTracing(
   return () => {
     const serverDir = options.output?.serverDir;
     if (!serverDir) return;
-    const { includes, isExcluded } = resolveTracing();
-    // nf3 writes each package's package.json whatever its file list says: at
-    // node_modules/<name>, or for a package traced at several versions, at
-    // node_modules/.nf3/<name>@<version>, which node_modules/<name> links to.
-    for (const [name, versions] of tracedVersions) {
-      if (!isExcluded(`node_modules/${name}/package.json`)) continue;
-      if (versions.length > 1) {
-        for (const version of versions) {
-          fs.rmSync(
-            path.join(serverDir, "node_modules/.nf3", `${name}@${version}`, "package.json"),
-            {
-              force: true,
-            },
-          );
-        }
-        continue;
-      }
-      const packageDir = path.join(serverDir, "node_modules", name);
-      fs.rmSync(path.join(packageDir, "package.json"), { force: true });
-      if (fs.existsSync(packageDir) && fs.readdirSync(packageDir).length === 0) {
-        fs.rmSync(packageDir, { recursive: true, force: true });
-      }
-    }
-    copyOutputFileTracingIncludes(serverDir, includes);
+    copyOutputFileTracingIncludes(serverDir, resolveTracing().includes);
   };
 }
 

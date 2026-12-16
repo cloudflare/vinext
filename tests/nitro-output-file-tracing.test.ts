@@ -142,11 +142,6 @@ describe("Nitro build honours outputFileTracingIncludes and outputFileTracingExc
   it("ships an included file an exclude also matches, as Turbopack does", () => {
     expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/LICENSE"))).toBe(true);
   });
-
-  it("leaves out an excluded package manifest", () => {
-    // nf3 writes a package's manifest whatever its file list says.
-    expect(fs.existsSync(path.join(serverDir, "node_modules/pathslash/package.json"))).toBe(false);
-  });
 });
 
 describe("standalone output honours outputFileTracingIncludes and outputFileTracingExcludes", () => {
@@ -382,7 +377,7 @@ describe("outputFileTracingIncludes through links", () => {
 describe("registerNitroOutputFileTracing", () => {
   const config = {
     outputFileTracingIncludes: {},
-    outputFileTracingExcludes: { "*": ["node_modules/multi/package.json"] },
+    outputFileTracingExcludes: { "*": ["node_modules/pkg/dist"] },
   };
 
   it("leaves Nitro builds that don't produce a Node server alone", () => {
@@ -461,35 +456,6 @@ describe("registerNitroOutputFileTracing", () => {
       expect(fs.readdirSync(serverDir)).toEqual([]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("removes an excluded manifest of every version nf3 traced", async () => {
-    // nf3 writes a package traced at several versions under node_modules/.nf3.
-    const serverDir = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-nf3-output-"));
-    try {
-      for (const version of ["1.0.0", "2.0.0"]) {
-        const dir = path.join(serverDir, "node_modules/.nf3", `multi@${version}`);
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, "package.json"), "{}");
-        fs.writeFileSync(path.join(dir, "index.js"), "");
-      }
-      const options: Parameters<typeof registerNitroOutputFileTracing>[0]["options"] = {
-        node: true,
-        output: { serverDir },
-      };
-      const finish = registerNitroOutputFileTracing({ options }, FIXTURE_DIR, config);
-      await options.traceOpts?.hooks?.tracedPackages?.({
-        multi: { versions: { "1.0.0": { files: [] }, "2.0.0": { files: [] } } },
-      });
-      finish?.();
-      for (const version of ["1.0.0", "2.0.0"]) {
-        const dir = path.join(serverDir, "node_modules/.nf3", `multi@${version}`);
-        expect(fs.existsSync(path.join(dir, "package.json"))).toBe(false);
-        expect(fs.existsSync(path.join(dir, "index.js"))).toBe(true);
-      }
-    } finally {
-      fs.rmSync(serverDir, { recursive: true, force: true });
     }
   });
 });

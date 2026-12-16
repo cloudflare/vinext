@@ -19,6 +19,8 @@ export default {
     "*": [
       "./node_modules/pathslash/LICENSE",
       "node_modules/pathslash/dist",
+      // Dropped from standalone output. Under Nitro, nf3 writes each traced
+      // package's manifest whatever its file list says, so it still ships.
       "node_modules/pathslash/package.json",
       // The server's own runtime files are excludable too, as Next.js's are.
       "node_modules/vinext/dist/cli.js",
