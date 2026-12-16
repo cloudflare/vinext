@@ -163,10 +163,9 @@ function mergeMiddlewareSetCookies(ctx: HeadersContext, rawHeader: string | null
 }
 
 /**
- * Run a layout probe or middleware without letting its dynamic API usage,
- * fetch tags or cacheLife reach the request. Next.js has no probe, and runs
- * middleware with stores of its own: only the render decides whether a page is
- * dynamic and how long it is cached.
+ * Run a layout probe without letting its dynamic API usage, fetch tags or
+ * cacheLife reach the request. Next.js has no probe: only the render decides
+ * whether a page is dynamic and how long it is cached.
  */
 export async function runWithDetachedDynamicUsage<T>(fn: () => T | Promise<T>): Promise<T> {
   if (isInsideUnifiedScope()) {

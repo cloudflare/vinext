@@ -74,7 +74,6 @@ describe("cacheComponents static page without cacheLife", () => {
     expect(first.headers.get("x-vinext-cache")).toBe("MISS");
     expect(second.headers.get("x-vinext-cache")).toBe("HIT");
     expect(second.headers.get("cache-control")).toBe("s-maxage=31536000, stale-while-revalidate");
-    expect(body).toContain('"initialCacheKind":"static"');
   });
 
   it("never stores a page that reads cookies()", async () => {

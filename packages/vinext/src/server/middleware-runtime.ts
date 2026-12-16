@@ -11,8 +11,6 @@ import {
   runWithExecutionContext,
   type ExecutionContextLike,
 } from "vinext/shims/request-context";
-import { runWithDetachedFetchObservations } from "vinext/shims/fetch-cache-state";
-import { runWithDetachedDynamicUsage } from "vinext/shims/headers";
 import { NextFetchEvent, NextRequest } from "vinext/shims/server";
 import { runInWorkStoreScope } from "vinext/shims/internal/work-store-scope";
 import { normalizePath } from "./normalize-path.js";
@@ -660,15 +658,7 @@ async function executeMiddlewareModule(
             name: `middleware ${tracedMethod}`,
             type: "Middleware.execute",
           },
-          // Next.js runs middleware with stores of its own, so its dynamic
-          // usage and the fetches it makes, its waitUntil work's included,
-          // never classify the page: not even a no-store fetch, which latches
-          // the request's render dynamic.
-          // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/web/adapter.ts
-          () =>
-            runWithDetachedDynamicUsage(() =>
-              runWithDetachedFetchObservations(async () => middlewareFn(nextRequest, fetchEvent)),
-            ),
+          () => middlewareFn(nextRequest, fetchEvent),
         ),
       ),
     );
