@@ -1,0 +1,10 @@
+// Used only by the Cloudflare Workers build in
+// tests/pages-prerender-middleware-redirect.test.ts; its Node build leaves this
+// file out.
+{
+  "name": "vinext-pages-prerender-middleware-redirect",
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "main": "vinext/server/fetch-handler",
+  "assets": { "not_found_handling": "none", "binding": "ASSETS" },
+}
