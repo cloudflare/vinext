@@ -331,8 +331,14 @@ async function _handlePagesApiRoute(options: HandlePagesApiRouteOptions): Promis
     // the handler to finish first.
     const firstSettled = await Promise.race([responseReady, handlerCompletion]);
     if (firstSettled.type === "response") {
-      const handlerLifecycle = handlerCompletion.then(completeHandler, (error) =>
-        options.reportRequestError?.(error, route.pattern),
+      const handlerLifecycle = handlerCompletion.then(
+        (settled) =>
+          // A client disconnect resolves the response before anything is
+          // written, so a later handler error arrives here unreported.
+          settled.type === "error"
+            ? options.reportRequestError?.(settled.error, route.pattern)
+            : completeHandler(),
+        (error) => options.reportRequestError?.(error, route.pattern),
       );
       // The body may already be complete (for example, res.end() followed by
       // awaited cleanup), so keeping only a floating promise is not enough on
