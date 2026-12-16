@@ -300,6 +300,13 @@ export type PagesPipelineDeps = {
   isDataReq: boolean; // true if this was a /_next/data/ request (already normalized by adapter)
   isDataRequest: boolean; // trusted data classification for middleware protocol handling
   hasMiddleware: boolean; // true only when the app defines middleware/proxy
+  /**
+   * The build's own prerender of a page, which the adapter authenticated
+   * against the build's prerender secret while prerendering. Like Next.js's
+   * export worker, the build renders the page itself, so middleware does not
+   * run for it.
+   */
+  isBuildPrerender?: boolean;
   ctx?: unknown; // Cloudflare ExecutionContext or undefined (for Node)
   /** False when routing and middleware run outside the shared response stage. */
   recordCacheability?: boolean;
@@ -684,8 +691,14 @@ export async function runPagesRequest(
 
   // Next.js skips middleware for authenticated on-demand revalidation. Besides
   // parity, this keeps the internal credential out of user middleware and any
-  // external destination it may choose.
-  if (!isOnDemandRevalidate && typeof deps.runMiddleware === "function") {
+  // external destination it may choose. Its export worker also renders the
+  // build's getStaticPaths paths directly, so middleware that redirects the
+  // concrete path (next-intl's `localePrefix: "never"`) can't skip them.
+  if (
+    !isOnDemandRevalidate &&
+    deps.isBuildPrerender !== true &&
+    typeof deps.runMiddleware === "function"
+  ) {
     const result = await deps.runMiddleware(deps.middlewareRequest ?? request, deps.ctx ?? null, {
       isDataRequest,
       isStaleDataRequest: isDataRequest && !!deps.dataNotFoundResponse,

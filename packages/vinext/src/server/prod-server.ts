@@ -2329,6 +2329,12 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         ctx.recordPrerenderSpecialError = (marker) => {
           recorded.marker = marker;
         };
+        // The build's own render requests carry the secret. Next.js's export
+        // worker renders their pages without running the proxy, so a proxy
+        // that redirects or blocks the concrete path can't fail them.
+        if (prerenderSecret && req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret) {
+          ctx.isBuildPrerender = true;
+        }
       }
       const response = await rscHandler(request, ctx);
       if (request.signal.aborted) {
@@ -2981,6 +2987,12 @@ async function createPagesRouterRequestHandler(
         isDataReq,
         isDataRequest,
         hasMiddleware,
+        // The build's own render requests carry the secret. Next.js's export
+        // worker renders their pages without running middleware.
+        isBuildPrerender:
+          purpose === "prerender" &&
+          !!prerenderSecret &&
+          req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret,
         middlewareRequest,
         dataNotFoundResponse,
         ctx: undefined, // Node has no platform ExecutionContext; each handler below creates its own

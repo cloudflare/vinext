@@ -682,9 +682,15 @@ export async function buildAppFixture(
  * for both routers goes through a locally-spawned prod server over HTTP, the
  * same path used for plain Node builds.
  *
+ * Pass `cache` to build with an adapter config, such as the Workers Cache CDN
+ * adapter's staged gateway.
+ *
  * Returns `{ root, rscBundlePath }`.
  */
-export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
+export async function buildCloudflareAppFixture(
+  fixtureDir: string,
+  { cache }: { cache?: VinextCacheConfig } = {},
+): Promise<{
   root: string;
   rscBundlePath: string;
 }> {
@@ -707,7 +713,7 @@ export async function buildCloudflareAppFixture(fixtureDir: string): Promise<{
     cacheDir: testCacheDir(tmpDir),
     configFile: false,
     plugins: [
-      vinext({ appDir: tmpDir }),
+      vinext({ appDir: tmpDir, ...(cache ? { cache } : {}) }),
       cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } }),
     ],
     logLevel: "silent",
