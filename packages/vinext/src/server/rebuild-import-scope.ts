@@ -1,6 +1,7 @@
 import nodeModule from "node:module";
 import { pathToFileURL } from "node:url";
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import { MessageChannel, type MessagePort } from "node:worker_threads";
 
 /**
@@ -133,8 +134,9 @@ function loadUnderScopes<T>(
  * dependency the output does not bundle is shared by every build, as it is in
  * production.
  *
- * A token equal to the parent's that the URL already has is decided again,
- * with the groups given.
+ * A URL that already has a rebuild token is left as it is: the hook of
+ * another loaded copy of this module, which knows other groups, may have
+ * given it.
  *
  * Self-contained, without references to this module's bindings: the
  * off-thread hook embeds its source.
@@ -160,13 +162,7 @@ function propagateRebuildQueryWithin(
   const token = new URLSearchParams(parent.query).get(param);
   if (token === null) return url;
   const child = split(url);
-  const rebuild = `${param}=${encodeURIComponent(token)}`;
-  const parts = child.query === "" ? [] : child.query.split("&");
-  const kept = parts.filter((part) => part !== rebuild);
-  const query = kept.join("&");
-  const base =
-    kept.length === parts.length ? url : `${child.path}${query ? `?${query}` : ""}${child.hash}`;
-  if (new URLSearchParams(query).has(param)) return base;
+  if (new URLSearchParams(child.query).has(param)) return url;
   const all = [...groups];
   const owner = (path: string) => {
     let best = "";
@@ -179,13 +175,14 @@ function propagateRebuildQueryWithin(
   };
   const parentScope = owner(parent.path);
   const childScope = owner(child.path);
-  if (parentScope === "" || childScope === "") return base;
-  if (`/${child.path.slice(childScope.length)}`.includes("/node_modules/")) return base;
+  if (parentScope === "" || childScope === "") return url;
+  if (`/${child.path.slice(childScope.length)}`.includes("/node_modules/")) return url;
   const sameEntry = all.some(
     (scopes) => scopes.includes(parentScope) && scopes.includes(childScope),
   );
-  if (!sameEntry) return base;
-  return `${child.path}?${query ? `${query}&` : ""}${rebuild}${child.hash}`;
+  if (!sameEntry) return url;
+  const query = child.query ? `${child.query}&` : "";
+  return `${child.path}?${query}${param}=${encodeURIComponent(token)}${child.hash}`;
 }
 
 /**
@@ -209,6 +206,10 @@ export function propagateRebuildQuery(url: string, parentURL: string | undefined
  * reads the port synchronously before each resolution, and `postMessage` has
  * queued a snapshot by the time it returns, so an import started after a
  * group is recorded is resolved with it.
+ *
+ * Each copy of this module registers a hook of its own: the loader thread
+ * caches a hook module by URL, so the source carries an id, and another
+ * copy's registration never initializes this one's hook with its port.
  */
 function refreshOffThreadRebuildScope(): void {
   const groups = [...outputRootGroups.values()];
@@ -220,6 +221,7 @@ function refreshOffThreadRebuildScope(): void {
     return;
   }
   const source = `
+    // ${randomUUID()}
     import { receiveMessageOnPort } from "node:worker_threads";
     const propagate = ${propagateRebuildQueryWithin.toString()};
     const param = ${JSON.stringify(REBUILD_IMPORT_PARAM)};

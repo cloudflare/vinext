@@ -151,13 +151,13 @@ describe("rebuild import scope", () => {
     expect(propagateRebuildQuery(`${inner}/chunk.js`, `${outer}/index.js?vinext-rebuild=8`)).toBe(
       `${inner}/chunk.js`,
     );
-    // A token an earlier off-thread hook gave across the entries is taken back.
+    // A token another loaded copy's hook gave is left as it is.
     expect(
       propagateRebuildQuery(
         `${outer}/private.js?mode=x&vinext-rebuild=9`,
         `${inner}/index.js?vinext-rebuild=9`,
       ),
-    ).toBe(`${outer}/private.js?mode=x`);
+    ).toBe(`${outer}/private.js?mode=x&vinext-rebuild=9`);
   });
 
   it("leaves other imports alone", () => {
@@ -874,6 +874,45 @@ describe("rebuild import scope", () => {
         script,
       ]);
       expect(JSON.parse(stdout)).toEqual({ freshA: true, freshB: true, freshAgainA: true });
+    },
+    30_000,
+  );
+
+  it.each([
+    ["in-thread", []],
+    ["off-thread", ["--import", WITHOUT_REGISTER_HOOKS]],
+  ])(
+    "keeps the hooks of two loaded copies apart (%s hook)",
+    async (name, preload) => {
+      const roots = ["a", "b"].map((id) => path.join(root, `two-copies-${name}`, id));
+      for (const dir of roots) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "shared.mjs"), "export const instance = {};\n");
+        fs.writeFileSync(path.join(dir, "index.mjs"), 'export * from "./shared.mjs";\n');
+      }
+      const script = `
+      import { pathToFileURL } from "node:url";
+      const scopeUrl = ${JSON.stringify(pathToFileURL(scopeModule).href)};
+      const copies = [await import(scopeUrl + "?copy=1"), await import(scopeUrl + "?copy=2")];
+      const entries = ${JSON.stringify(roots)}.map((dir) => pathToFileURL(dir + "/index.mjs").href);
+      const first = [];
+      for (const [i, dir] of ${JSON.stringify(roots)}.entries()) {
+        first.push(await import(entries[i]));
+        copies[i].enableRebuildImportScope(dir);
+      }
+      const fresh = [];
+      for (const [i, entry] of entries.entries()) {
+        fresh.push((await import(entry + "?vinext-rebuild=2")).instance !== first[i].instance);
+      }
+      console.log(JSON.stringify(fresh));
+    `;
+      const { stdout } = await execFileAsync(process.execPath, [
+        ...preload,
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      expect(JSON.parse(stdout)).toEqual([true, true]);
     },
     30_000,
   );
