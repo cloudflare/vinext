@@ -513,6 +513,73 @@ describe("generateRouteTypes", () => {
     });
   });
 
+  it("merges @vinext/types augmentations cleanly with Next.js 16.4+ mutable AppRouterInstance.bfcacheId", async () => {
+    await withTempProject(async (root) => {
+      // Copy the augmentation declarations rather than symlinking packages/types,
+      // so TypeScript resolves `next/...` from this temp project's node_modules
+      // instead of walking up to the workspace's pinned Next.js version.
+      const typesPkgDir = path.resolve(import.meta.dirname, "../packages/types");
+      for (const relPath of [
+        "package.json",
+        "next/augmentations.d.ts",
+        "next/next-shims-missing-modules-vinext.d.ts",
+        "next/next-shims-next-augmentations-vinext.d.ts",
+      ]) {
+        await writeProjectFile(
+          root,
+          `node_modules/@vinext/types/${relPath}`,
+          await readFile(path.join(typesPkgDir, relPath), "utf-8"),
+        );
+      }
+      await writeProjectFile(
+        root,
+        "node_modules/next/package.json",
+        JSON.stringify({ name: "next", version: "16.4.6" }),
+      );
+      // Matches Next.js 16.4+ packages/next/src/shared/lib/app-router-context.shared-runtime.ts
+      await writeProjectFile(
+        root,
+        "node_modules/next/dist/shared/lib/app-router-context.shared-runtime.d.ts",
+        "export interface AppRouterInstance {\n  bfcacheId: string;\n}\n",
+      );
+      await writeProjectFile(
+        root,
+        "app/check-bfcache-id.ts",
+        `import "@vinext/types/next/augmentations";
+import type { AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
+declare const router: AppRouterInstance;
+router.bfcacheId satisfies string;
+`,
+      );
+
+      const tscPath = fileURLToPath(
+        new URL("bin/tsc", import.meta.resolve("typescript/package.json")),
+      );
+      const result = spawnSync(
+        process.execPath,
+        [
+          tscPath,
+          "--ignoreConfig",
+          "--strict",
+          "--noEmit",
+          "--skipLibCheck",
+          "false",
+          "--module",
+          "esnext",
+          "--moduleResolution",
+          "bundler",
+          "--target",
+          "es2022",
+          path.join(root, "app/check-bfcache-id.ts"),
+        ],
+        { cwd: root, encoding: "utf-8" },
+      );
+      expect(result.error).toBeUndefined();
+      expect(`${result.stdout ?? ""}${result.stderr ?? ""}`).toBe("");
+      expect(result.status).toBe(0);
+    });
+  });
+
   it("switches generated next-env.d.ts between vinext and Next.js types", async () => {
     await withTempProject(async (root) => {
       await writeProjectFile(root, "app/page.tsx", EMPTY_PAGE);
