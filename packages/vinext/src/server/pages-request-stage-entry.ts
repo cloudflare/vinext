@@ -85,6 +85,7 @@ import {
   createWorkerPrerenderDiscoveryContext,
   createWorkerPrerenderReadinessResponse,
   isWorkerPrerenderDiscoveryPath,
+  workerCapabilityMatches,
 } from "./worker-prerender-discovery.js";
 import {
   consumePagesResponseStagePolicyOwner,
@@ -418,6 +419,21 @@ async function handleRequestImpl(
     // rules, and routing see `/%61dmin` as `/admin`.
     request = canonicalizeRequestUrl(request);
 
+    // The build's own page renders carry its prerender secret, which this
+    // Worker checks before the header is stripped below. Next.js's export
+    // worker renders those pages without running middleware. The process flag
+    // alone is not authorization: next.config `env` entries and Worker vars
+    // can set it in a deployed Worker. A cacheability probe also carries the
+    // secret, and must still see middleware.
+    const prerenderSecret = request.headers.get(VINEXT_PRERENDER_SECRET_HEADER);
+    const isBuildPrerender =
+      prerenderSecret !== null &&
+      probeMode === null &&
+      !!pagesEntry.prerenderSecret &&
+      typeof process !== "undefined" &&
+      process.env?.VINEXT_PRERENDER === "1" &&
+      workerCapabilityMatches(prerenderSecret, pagesEntry.prerenderSecret);
+
     // Strip internal headers from inbound requests so callers cannot forge
     // framework state. Request.headers is immutable in Workers.
     const filteredHeaders = ctx.isInternalPagesRevalidation
@@ -552,15 +568,7 @@ async function handleRequestImpl(
       isDataReq,
       isDataRequest: isDataReq,
       hasMiddleware,
-      // Only the build's prerender process sets VINEXT_PRERENDER, and its
-      // loopback server takes the build's own page renders, which Next.js's
-      // export worker renders without running middleware. The pipeline already
-      // reads the same flag as a build render (VINEXT_PRERENDER_REWRITTEN_HEADER).
-      // The prerender secret can't be checked here: the Node prerender server
-      // strips it before this Worker sees the request, and a CDN adapter's
-      // gateway rebuilds the platform context. A deployed Worker, including
-      // one a cacheability probe calls, never has the flag.
-      isBuildPrerender: typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1",
+      isBuildPrerender,
       ctx,
       recordCacheability: forceCacheBypass,
       restoreLocaleRootTrailingSlash,

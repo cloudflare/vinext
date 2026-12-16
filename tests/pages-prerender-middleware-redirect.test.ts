@@ -27,7 +27,7 @@ const LOCALE_PATHS = ["/en", "/en/about", "/nl", "/nl/about"];
 async function buildAndPrerender(
   root: string,
   plugins: Plugin[],
-): Promise<{ routes: PrerenderRouteResult[]; prerenderDir: string }> {
+): Promise<{ routes: PrerenderRouteResult[]; prerenderDir: string; ssrOutDir: string }> {
   const builder = await createBuilder({
     root,
     configFile: false,
@@ -35,17 +35,22 @@ async function buildAndPrerender(
     logLevel: "silent",
   });
   await builder.buildApp();
+  const ssrOutDir = path.resolve(
+    root,
+    builder.environments.ssr?.config.build.outDir ?? path.join("dist", "server"),
+  );
   const { runPrerender } = await import("../packages/vinext/src/build/run-prerender.js");
   const result = await runPrerender({
     root,
     routeRootConfig: {
-      ssrOutDir: builder.environments.ssr?.config.build.outDir,
+      ssrOutDir,
       clientOutDir: builder.environments.client?.config.build.outDir,
     },
   });
   return {
     routes: result?.routes ?? [],
     prerenderDir: path.join(root, "dist", "server", "prerendered-routes"),
+    ssrOutDir,
   };
 }
 
@@ -121,6 +126,7 @@ describe("prerenderPages with middleware that redirects the concrete paths (Clou
   let root: string;
   let routes: PrerenderRouteResult[];
   let prerenderDir: string;
+  let ssrOutDir: string;
 
   beforeAll(async () => {
     root = await createIsolatedFixture(
@@ -137,7 +143,7 @@ describe("prerenderPages with middleware that redirects the concrete paths (Clou
         viteEnvironment?: { name: string };
       }) => Plugin;
     };
-    ({ routes, prerenderDir } = await buildAndPrerender(root, [
+    ({ routes, prerenderDir, ssrOutDir } = await buildAndPrerender(root, [
       cloudflare({ inspectorPort: false, viteEnvironment: { name: "ssr" } }),
     ]));
   }, 180_000);
@@ -148,5 +154,43 @@ describe("prerenderPages with middleware that redirects the concrete paths (Clou
 
   it("prerenders every getStaticPaths path without running middleware", () => {
     expectEveryLocalePathRendered(routes, prerenderDir);
+  });
+
+  it("runs middleware for a request without the build's prerender secret", async () => {
+    // VINEXT_PRERENDER isn't authorization on its own: a next.config `env`
+    // entry or a Worker var can set it in a deployed Worker. Only the build's
+    // own renders, which carry its prerender secret, skip middleware.
+    const previousFlag = process.env.VINEXT_PRERENDER;
+    process.env.VINEXT_PRERENDER = "1";
+    const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
+    const { resolveBuiltPagesEntryPath } =
+      await import("../packages/vinext/src/build/server-entry.js");
+    // The Worker as the build's prerender server runs it.
+    const serverEntryPath = resolveBuiltPagesEntryPath(ssrOutDir);
+    const { server } = await startProdServer({
+      port: 0,
+      host: "127.0.0.1",
+      outDir: path.dirname(ssrOutDir),
+      serverDir: ssrOutDir,
+      serverEntryPath,
+      noCompression: true,
+      purpose: "prerender",
+      silent: true,
+    });
+    try {
+      const address = server.address();
+      if (typeof address !== "object" || address === null) {
+        throw new Error("production server did not expose a TCP port");
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const redirected = await fetch(`${baseUrl}/nl/about`, { redirect: "manual" });
+      expect(redirected.status).toBe(307);
+      expect(new URL(redirected.headers.get("location") ?? "", baseUrl).pathname).toBe("/about");
+      await redirected.body?.cancel();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (previousFlag === undefined) delete process.env.VINEXT_PRERENDER;
+      else process.env.VINEXT_PRERENDER = previousFlag;
+    }
   });
 });
