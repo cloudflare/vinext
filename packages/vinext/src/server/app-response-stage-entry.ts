@@ -121,8 +121,14 @@ export async function handleResponseStage(
   // The request stage authenticated this state against the build's prerender
   // secret. The platform context was rebuilt on the way here (the CDN
   // adapter's gateway and this stage both derive their own), so restore the
-  // server-owned build-prerender mark from it, as for discovery above.
-  if (props.kind === "app-full-request" && props.trustedPrerenderState !== null) {
+  // server-owned build-prerender mark from it, as for discovery above. A
+  // cacheability probe carries the same secret, but must still see middleware
+  // to classify the route.
+  if (
+    props.kind === "app-full-request" &&
+    props.trustedPrerenderState !== null &&
+    props.cacheability.probeMode === null
+  ) {
     ctx = { ...ctx, isBuildPrerender: true };
   }
   return withResponseStageCacheability(
