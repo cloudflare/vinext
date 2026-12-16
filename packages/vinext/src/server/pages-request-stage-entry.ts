@@ -95,7 +95,10 @@ import {
 } from "./response-stage-policy.js";
 import type { WorkerCacheabilityProbeRoute } from "./cacheability-request.js";
 import { traceFrameworkRequest } from "./request-tracing.js";
-import { CACHEABILITY_REQUEST_STATE } from "vinext/shims/cacheability-classification";
+import {
+  CACHEABILITY_REQUEST_STATE,
+  type RouteCacheabilityState,
+} from "vinext/shims/cacheability-classification";
 import { getExplicitCdnCacheAdapter } from "vinext/shims/cdn-cache-state";
 
 // @ts-expect-error -- virtual module resolved by vinext at build time
@@ -424,11 +427,18 @@ async function handleRequestImpl(
     // worker renders those pages without running middleware. The process flag
     // alone is not authorization: next.config `env` entries and Worker vars
     // can set it in a deployed Worker. A cacheability probe also carries the
-    // secret, and must still see middleware.
+    // secret, and must still see middleware: the single-entry Worker turns its
+    // probe header into context state before it gets here.
     const prerenderSecret = request.headers.get(VINEXT_PRERENDER_SECRET_HEADER);
+    const contextProbeMode = platformCtx
+      ? (Reflect.get(platformCtx, CACHEABILITY_REQUEST_STATE) as RouteCacheabilityState | undefined)
+          ?.mode
+      : undefined;
     const isBuildPrerender =
       prerenderSecret !== null &&
       probeMode === null &&
+      contextProbeMode !== "probe" &&
+      contextProbeMode !== "identity" &&
       !!pagesEntry.prerenderSecret &&
       typeof process !== "undefined" &&
       process.env?.VINEXT_PRERENDER === "1" &&

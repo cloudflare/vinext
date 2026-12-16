@@ -14,6 +14,10 @@ import { pathToFileURL } from "node:url";
 import { createBuilder, type Plugin } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import type { PrerenderRouteResult } from "../packages/vinext/src/build/prerender.js";
+import {
+  VINEXT_CACHEABILITY_PROBE_HEADER,
+  VINEXT_PRERENDER_SECRET_HEADER,
+} from "../packages/vinext/src/server/headers.js";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture } from "./helpers.js";
 
@@ -189,6 +193,44 @@ describe("prerenderPages with middleware that redirects the concrete paths (Clou
       await redirected.body?.cancel();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (previousFlag === undefined) delete process.env.VINEXT_PRERENDER;
+      else process.env.VINEXT_PRERENDER = previousFlag;
+    }
+  });
+
+  it("runs middleware for a cacheability probe that carries the build's secret", async () => {
+    // The single-entry Worker turns an authenticated probe's header into
+    // context state before the request stage sees the request, which still
+    // carries the build's secret. A probe classifies the route as requests see
+    // it, so middleware must run even under VINEXT_PRERENDER=1.
+    const previousFlag = process.env.VINEXT_PRERENDER;
+    process.env.VINEXT_PRERENDER = "1";
+    try {
+      const { readPrerenderSecret } = await import("../packages/vinext/src/build/prerender.js");
+      const { resolveBuiltPagesEntryPath } =
+        await import("../packages/vinext/src/build/server-entry.js");
+      const secret = readPrerenderSecret(ssrOutDir);
+      expect(secret).toBeTruthy();
+      const worker = (await import(pathToFileURL(resolveBuiltPagesEntryPath(ssrOutDir)).href)) as {
+        default: { fetch(request: Request, env: unknown, ctx: unknown): Promise<Response> };
+      };
+      const response = await worker.default.fetch(
+        new Request("http://localhost/nl/about", {
+          headers: {
+            [VINEXT_CACHEABILITY_PROBE_HEADER]: "1",
+            [VINEXT_PRERENDER_SECRET_HEADER]: secret!,
+          },
+          redirect: "manual",
+        }),
+        {},
+        { waitUntil() {}, passThroughOnException() {} },
+      );
+      // The probe answers with its classification of the response it saw:
+      // middleware's redirect, not the rendered page.
+      expect(response.headers.get("content-type")).toBe("application/json");
+      const payload = (await response.json()) as { status?: number; state?: string };
+      expect(payload).toMatchObject({ status: 307, state: "probe-failed" });
+    } finally {
       if (previousFlag === undefined) delete process.env.VINEXT_PRERENDER;
       else process.env.VINEXT_PRERENDER = previousFlag;
     }
