@@ -181,11 +181,12 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       target.pathname = `/nextjs-compat/optimistic-rewrite/en/datasets/${alias[1]}`;
       return NextResponse.rewrite(target);
     }
-    // A home alias serves the guides index: the optional catch-all loses its
-    // value. Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
-    if (/^\/en\/guides\/home-[^/]+$/.test(rest)) {
+    // The guides index serves the home guide: the optional catch-all the URL
+    // leaves empty gets a value.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    if (rest === "/en/guides") {
       const target = request.nextUrl.clone();
-      target.pathname = "/nextjs-compat/optimistic-rewrite/en/guides";
+      target.pathname = "/nextjs-compat/optimistic-rewrite/en/guides/home";
       return NextResponse.rewrite(target);
     }
     if (!rest.startsWith("/en/") && !rest.startsWith("/ja/")) {

@@ -155,12 +155,11 @@ test("stops predicting a template after a rewrite answers it with other params",
   );
 });
 
-// The same comparison covers an optional catch-all the server renders empty:
-// Next.js keeps its segment, with an empty param value, in the tree it compares.
-// A prefetch of `${ROOT}/en/guides/intro` learns `[locale]/guides/[[...slug]]`,
-// and middleware rewrites `${ROOT}/en/guides/home-<id>` to `${ROOT}/en/guides`,
-// whose response carries no params header.
-test("stops predicting a template after a rewrite empties its optional catch-all", async ({
+// The comparison covers an optional catch-all the URL leaves empty: Next.js
+// keeps its segment, with an empty param value, in the tree it compares. A
+// prefetch of `${ROOT}/en/guides/intro` learns `[locale]/guides/[[...slug]]`,
+// and middleware rewrites `${ROOT}/en/guides` to `${ROOT}/en/guides/home`.
+test("stops predicting a template after a rewrite fills its empty optional catch-all", async ({
   page,
 }) => {
   await learnDatasetTemplate(page, `${ROOT}/en/guides/intro`);
@@ -168,17 +167,18 @@ test("stops predicting a template after a rewrite empties its optional catch-all
 
   const firstSeen = await navigateWatchingForDatasetShell(
     page,
-    `${ROOT}/en/guides/home-a`,
-    { selector: "#guide-index-page", href: `${ROOT}/en/guides/home-a` },
+    `${ROOT}/en/guides`,
+    { selector: "#guide-home-page", href: `${ROOT}/en/guides` },
     shell,
   );
   expect(firstSeen, "setup: first navigation shows the optimistic guide shell").toBe(true);
 
+  // The route is retired for every URL, as Next.js flags the whole pattern.
   const secondSeen = await navigateWatchingForDatasetShell(
     page,
-    `${ROOT}/en/guides/home-b`,
-    { selector: "#guide-index-page", href: `${ROOT}/en/guides/home-b` },
+    `${ROOT}/en/guides/other`,
+    { selector: "#guide-other-page", href: `${ROOT}/en/guides/other` },
     shell,
   );
-  expect(secondSeen, "the guide shell shows again after a rewrite emptied its params").toBe(false);
+  expect(secondSeen, "the guide shell shows again after a rewrite filled its params").toBe(false);
 });
