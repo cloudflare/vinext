@@ -61,7 +61,11 @@ import {
   parseNextDataPathname,
 } from "./pages-data-route.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
-import { markPagesNotFoundRender } from "./pages-not-found-render.js";
+import {
+  createPagesNotFoundRenderToken,
+  markPagesNotFoundRender,
+  settlePagesNotFoundRenderMarker,
+} from "./pages-not-found-render.js";
 import {
   isNonHtmlSubresourceRequest,
   isPages404SubresourceRequest,
@@ -536,6 +540,11 @@ export function createPagesPageHandler(
 
   // The handler's own `fallback: false` rejections (see the returned wrapper).
   const noFallbackRejections = new WeakSet<Response>();
+  // The value the handler marks its own `notFound` 404s with (see the
+  // returned wrapper). Made on first use, inside a request.
+  let notFoundRenderToken: string | undefined;
+  const getNotFoundRenderToken = (): string =>
+    (notFoundRenderToken ??= createPagesNotFoundRenderToken());
 
   // The recursive render function — defined inside so it can self-call for
   // fallback/error renders without leaking the `opts` closure to callers.
@@ -1399,7 +1408,7 @@ export function createPagesPageHandler(
             } else if (pageDataResult.cacheState) {
               setCacheStateHeaders(headers, pageDataResult.cacheState);
             }
-            headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, "1");
+            headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, getNotFoundRenderToken());
             return notFoundStaticAssetResponse(
               finalizePagesPreviewResponse(new Response(null, { headers }), preview).headers,
               request.method,
@@ -1442,7 +1451,7 @@ export function createPagesPageHandler(
           } else if (pageDataResult.cacheState) {
             notFoundResponse = withPagesCacheState(notFoundResponse, pageDataResult.cacheState);
           }
-          notFoundResponse = markPagesNotFoundRender(notFoundResponse);
+          notFoundResponse = markPagesNotFoundRender(notFoundResponse, getNotFoundRenderToken());
           // Whichever 404 rendered, the build records the source route's lifetime.
           if (pageDataResult.revalidateSeconds !== undefined) {
             applyPagesPrerenderRevalidateHeader(
@@ -1694,11 +1703,15 @@ export function createPagesPageHandler(
     return closeAfterResponseWithBody(settled.response, uCtx);
   }
 
-  // The request pipeline resumes routing on this marker, so only the
-  // handler's own rejection may carry it. A copy that user code set (through
-  // getServerSideProps or getInitialProps response headers) is dropped.
+  // The request pipeline resumes routing on the `fallback: false` marker, and
+  // answers a subresource with the plain-text 404 on the `notFound` marker, so
+  // only the handler's own responses may carry them. A copy that user code set
+  // (through getServerSideProps or getInitialProps response headers) is dropped.
   return async (...args: Parameters<typeof renderPage>): Promise<Response> => {
-    const response = await renderPage(...args);
+    const response = settlePagesNotFoundRenderMarker(
+      await renderPage(...args),
+      notFoundRenderToken,
+    );
     if (
       noFallbackRejections.has(response) ||
       !response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)

@@ -618,58 +618,77 @@ describe("middleware", () => {
   // marks that 404, so a 404 page a response-stage cache stored from a
   // document request still becomes the plain-text 404 for a subresource.
   it.each([
-    ["an image request", { "Sec-Fetch-Dest": "image" }, true, 404, "Not Found"],
-    ["a document request", { "Sec-Fetch-Dest": "document" }, true, 201, "<html>404</html>"],
+    ["an image request", { "Sec-Fetch-Dest": "image" }, true, 404, 404, "Not Found"],
+    ["a document request", { "Sec-Fetch-Dest": "document" }, true, 404, 201, "<html>404</html>"],
     [
       "an RSC image request",
       { "Sec-Fetch-Dest": "image", RSC: "1" },
       true,
+      404,
       201,
       "<html>404</html>",
     ],
-    ["an unmarked 404", { "Sec-Fetch-Dest": "image" }, false, 201, "<html>404</html>"],
-  ])("answers a marked notFound 404 page for %s", async (_name, headers, marked, status, body) => {
-    const result = await runPagesRequest(
-      makeRequest("/gsp-not-found", headers),
-      baseDeps({
-        hasMiddleware: true,
-        runMiddleware: makeMiddleware({
-          continue: true,
-          status: 201,
-          responseHeaders: [
-            ["content-type", "image/png"],
-            ["x-mw-seen", "1"],
-          ],
+    ["an unmarked 404", { "Sec-Fetch-Dest": "image" }, false, 404, 201, "<html>404</html>"],
+    // A response-stage cache answers If-None-Match for a stored 404 page with
+    // a 304 that keeps its headers, before the pipeline sees it.
+    [
+      "an image request a stored 404 page's 304 answers",
+      { "Sec-Fetch-Dest": "image", "If-None-Match": '"html-404"' },
+      true,
+      304,
+      404,
+      "Not Found",
+    ],
+  ])(
+    "answers a marked notFound 404 page for %s",
+    async (_name, headers, marked, renderStatus, status, body) => {
+      const result = await runPagesRequest(
+        makeRequest("/gsp-not-found", headers),
+        baseDeps({
+          hasMiddleware: true,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            status: 201,
+            responseHeaders: [
+              ["content-type", "image/png"],
+              ["x-mw-seen", "1"],
+            ],
+          }),
+          matchPageRoute: vi.fn().mockReturnValue({
+            route: { dataKind: "static", isDynamic: false, pattern: "/gsp-not-found" },
+          }),
+          renderPage: vi.fn(
+            async () =>
+              new Response(renderStatus === 304 ? null : "<html>404</html>", {
+                status: renderStatus,
+                headers: {
+                  ...(renderStatus === 304 ? {} : { "content-type": "text/html; charset=utf-8" }),
+                  etag: '"html-404"',
+                  "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
+                  "x-nextjs-cache": "HIT",
+                  ...(marked ? { "x-vinext-pages-not-found-render": "1" } : {}),
+                },
+              }),
+          ),
         }),
-        matchPageRoute: vi.fn().mockReturnValue({
-          route: { dataKind: "static", isDynamic: false, pattern: "/gsp-not-found" },
-        }),
-        renderPage: vi.fn(
-          async () =>
-            new Response("<html>404</html>", {
-              status: 404,
-              headers: {
-                "content-type": "text/html; charset=utf-8",
-                "x-nextjs-cache": "HIT",
-                ...(marked ? { "x-vinext-pages-not-found-render": "1" } : {}),
-              },
-            }),
-        ),
-      }),
-    );
-    if (result.type !== "response") throw new Error("expected response");
-    expect(result.response.status).toBe(status);
-    expect(result.response.headers.get("x-mw-seen")).toBe("1");
-    expect(result.response.headers.get("x-nextjs-cache")).toBe("HIT");
-    expect(result.response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
-    if (status === 404) {
-      expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-      expect(result.response.headers.get("cache-control")).toBe(
-        "private, no-cache, no-store, max-age=0, must-revalidate",
       );
-    }
-    await expect(result.response.text()).resolves.toBe(body);
-  });
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(status);
+      expect(result.response.headers.get("x-mw-seen")).toBe("1");
+      expect(result.response.headers.get("x-nextjs-cache")).toBe("HIT");
+      expect(result.response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      if (status === 404) {
+        expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(result.response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        // The 404 page's validators don't describe the plain-text body.
+        expect(result.response.headers.has("etag")).toBe(false);
+        expect(result.response.headers.has("last-modified")).toBe(false);
+      }
+      await expect(result.response.text()).resolves.toBe(body);
+    },
+  );
 
   it("adds the final matched path to rewritten data responses", async () => {
     const result = await runPagesRequest(

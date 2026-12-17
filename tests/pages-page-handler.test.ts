@@ -529,6 +529,36 @@ describe("createPagesPageHandler — route miss", () => {
     },
   );
 
+  it("strips a notFound marker that page code sets on an ordinary 404 render", async () => {
+    // getServerSideProps returns props, so no `notFound` 404 occurred: the
+    // request pipeline must not answer an image request with the plain-text 404.
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/",
+            makePageModule({
+              getServerSideProps: async ({
+                res,
+              }: {
+                res: { statusCode: number; setHeader(name: string, value: string): void };
+              }) => {
+                res.statusCode = 404;
+                res.setHeader("x-vinext-pages-not-found-render", "1");
+                return { props: {} };
+              },
+            }),
+          ),
+        ],
+      }),
+    );
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+  });
+
   it("preserves an explicit no-store policy from a dynamic error page", async () => {
     const sourceRoute = makeRoute(
       "/source",

@@ -21,6 +21,7 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
+import { withoutPagesPageValidators } from "./pages-not-found-render.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -437,9 +438,12 @@ export async function renderPagesFallback(
     // request pipeline does. A `notFound` 404 a response-stage cache stored
     // from a document request still carries the page handler's marker, which
     // stays on the response until the App request handler strips it, past
-    // any response stage this bridge runs in.
+    // any response stage this bridge runs in. Next.js makes that check before
+    // it answers a conditional request, so a response-stage cache's 304 for a
+    // stored 404 page gets the plain-text 404 too, without the page's
+    // validators, which don't describe its body.
     if (
-      pagesRes.status === 404 &&
+      (pagesRes.status === 404 || pagesRes.status === 304) &&
       (pageMatch?.route.pattern === "/404" ||
         pagesRes.headers.has(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER)) &&
       isPages404SubresourceRequest(
@@ -450,7 +454,10 @@ export async function renderPagesFallback(
           (pageMatch?.route.dataKind === "static" || pageMatch?.route.dataKind === "server"),
       )
     ) {
-      const merged = applyPagesMiddlewareContext(pagesRes, { ...middlewareContext, status: null });
+      const merged = applyPagesMiddlewareContext(withoutPagesPageValidators(pagesRes), {
+        ...middlewareContext,
+        status: null,
+      });
       merged.body?.cancel().catch(() => {});
       return applyDraftModeCookie(
         notFoundStaticAssetResponse(merged.headers, renderRequest.method),

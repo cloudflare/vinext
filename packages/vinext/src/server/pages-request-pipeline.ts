@@ -89,7 +89,10 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
-import { takePagesNotFoundRenderMarker } from "./pages-not-found-render.js";
+import {
+  takePagesNotFoundRenderMarker,
+  withoutPagesPageValidators,
+} from "./pages-not-found-render.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 
@@ -1388,13 +1391,16 @@ export async function runPagesRequest(
     // with the plain-text 404. That case sets the status and content type
     // after middleware's, so keep middleware's other headers only. Next.js's
     // base-server.ts answers a /404 page render the same way, as the page
-    // handler does (`isPages404SubresourceRequest`).
+    // handler does (`isPages404SubresourceRequest`). Next.js makes that
+    // check before it answers a conditional request, so a response-stage
+    // cache's 304 for a stored 404 page gets the plain-text 404 too, without
+    // the page's validators, which don't describe its body.
     const secFetchDest = request.headers.get("sec-fetch-dest");
     if (
-      response.status === 404 &&
-      (!renderPageMatch || rejectedWithoutResume
-        ? isNonHtmlSubresourceRequest(request.method, secFetchDest)
-        : (renderPageMatch.route.pattern === "/404" || notFoundRender.isNotFoundRender) &&
+      !renderPageMatch || rejectedWithoutResume
+        ? response.status === 404 && isNonHtmlSubresourceRequest(request.method, secFetchDest)
+        : (response.status === 404 || response.status === 304) &&
+          (renderPageMatch.route.pattern === "/404" || notFoundRender.isNotFoundRender) &&
           isPages404SubresourceRequest(
             request.method,
             secFetchDest,
@@ -1402,9 +1408,9 @@ export async function runPagesRequest(
             isDataReq &&
               (renderPageMatch.route.dataKind === "static" ||
                 renderPageMatch.route.dataKind === "server"),
-          ))
+          )
     ) {
-      const merged = mergeHeaders(response, middlewareHeaders);
+      const merged = mergeHeaders(withoutPagesPageValidators(response), middlewareHeaders);
       merged.body?.cancel().catch(() => {});
       return {
         type: "response",

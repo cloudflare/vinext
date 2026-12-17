@@ -452,11 +452,14 @@ describe("renderPagesFallback", () => {
   // middleware's. The page handler's marker names that 404, a stored one too;
   // the App request handler strips it later.
   it.each([
-    [true, 404, "Not Found"],
-    [false, 201, "<html>404</html>"],
+    [true, 404, 404, "Not Found"],
+    [false, 404, 201, "<html>404</html>"],
+    // A response-stage cache answers If-None-Match for a stored 404 page with
+    // a 304 that keeps its headers.
+    [true, 304, 404, "Not Found"],
   ])(
-    "answers a subresource request for a notFound 404 page (marked: %s)",
-    async (marked, status, body) => {
+    "answers a subresource request for a notFound 404 page (marked: %s, rendered %s)",
+    async (marked, renderStatus, status, body) => {
       const response = await renderPagesFallback(
         {
           isRscRequest: false,
@@ -478,10 +481,11 @@ describe("renderPagesFallback", () => {
               route: { dataKind: "static" as const, isDynamic: false, pattern: "/gsp-not-found" },
             }),
             renderPage: () =>
-              new Response("<html>404</html>", {
-                status: 404,
+              new Response(renderStatus === 304 ? null : "<html>404</html>", {
+                status: renderStatus,
                 headers: {
-                  "content-type": "text/html; charset=utf-8",
+                  ...(renderStatus === 304 ? {} : { "content-type": "text/html; charset=utf-8" }),
+                  etag: '"html-404"',
                   ...(marked ? { "x-vinext-pages-not-found-render": "1" } : {}),
                 },
               }),
@@ -493,6 +497,8 @@ describe("renderPagesFallback", () => {
       expect(response?.headers.get("x-mw-seen")).toBe("1");
       if (marked) {
         expect(response?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        // The 404 page's validator doesn't describe the plain-text body.
+        expect(response?.headers.has("etag")).toBe(false);
       }
       expect(await response!.text()).toBe(body);
     },
