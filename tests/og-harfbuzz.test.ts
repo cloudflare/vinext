@@ -46,6 +46,7 @@ function createTransform(command: "build" | "serve", root: string): TransformHan
       moduleType: "js",
       rawId: id,
       attributes: {},
+      phase: "evaluation",
     }) as ReturnType<TransformHandler>;
 }
 
