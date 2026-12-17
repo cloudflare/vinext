@@ -447,6 +447,57 @@ describe("renderPagesFallback", () => {
     },
   );
 
+  // Next.js answers a getStaticProps or getServerSideProps `notFound` with
+  // render404(), whose base-server.ts `is404Page` check sets the status after
+  // middleware's. The page handler's marker names that 404, a stored one too;
+  // the App request handler strips it later.
+  it.each([
+    [true, 404, "Not Found"],
+    [false, 201, "<html>404</html>"],
+  ])(
+    "answers a subresource request for a notFound 404 page (marked: %s)",
+    async (marked, status, body) => {
+      const response = await renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers({ "content-type": "image/png", "x-mw-seen": "1" }),
+            requestHeaders: null,
+            status: 201,
+          },
+          pathname: "/gsp-not-found",
+          request: new Request("http://localhost/gsp-not-found", {
+            headers: { "sec-fetch-dest": "image" },
+          }),
+          url: new URL("http://localhost/gsp-not-found"),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({
+              route: { dataKind: "static" as const, isDynamic: false, pattern: "/gsp-not-found" },
+            }),
+            renderPage: () =>
+              new Response("<html>404</html>", {
+                status: 404,
+                headers: {
+                  "content-type": "text/html; charset=utf-8",
+                  ...(marked ? { "x-vinext-pages-not-found-render": "1" } : {}),
+                },
+              }),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(status);
+      expect(response?.headers.get("x-mw-seen")).toBe("1");
+      if (marked) {
+        expect(response?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      }
+      expect(await response!.text()).toBe(body);
+    },
+  );
+
   it("renders a Pages route with the request's basePath removed once", async () => {
     let renderedRequestUrl: string | null = null;
     const renderPage = vi.fn((renderedRequest: Request) => {

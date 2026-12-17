@@ -118,6 +118,7 @@ import {
 } from "./app-rsc-response-finalizer.js";
 import type { RouteHandlerRuntime } from "./config-headers.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
+import { takePagesNotFoundRenderMarker } from "./pages-not-found-render.js";
 import { normalizeRscRequest } from "./app-rsc-request-normalization.js";
 import { isAppRouteHandlerRoute } from "./app-rsc-route-matching.js";
 import {
@@ -2887,7 +2888,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           return response;
         }
       : undefined;
-    const response =
+    const pagesFallbackResponse =
       !isFinalRouteMatch && (match === null || match.route.isDynamic)
         ? ((await runOutsideWorkStoreScope(() =>
             options.renderPagesFallback?.({
@@ -2908,8 +2909,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             }),
           )) ?? null)
         : null;
-    if (response) preserveRouteCacheabilityResponsePolicy();
-    if (!response) return null;
+    if (pagesFallbackResponse) preserveRouteCacheabilityResponsePolicy();
+    if (!pagesFallbackResponse) return null;
+    // The bridge has made the /404 check on a page handler `notFound` 404,
+    // here or in the response stage that rendered it; drop the marker.
+    const response = takePagesNotFoundRenderMarker(pagesFallbackResponse).response;
     if (sharedOuterPolicyNeedsReconciliation) {
       reconcileCdnResponseHeadersAfterOuterPolicy(
         response.headers,

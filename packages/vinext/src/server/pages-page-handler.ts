@@ -61,6 +61,7 @@ import {
   parseNextDataPathname,
 } from "./pages-data-route.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
+import { markPagesNotFoundRender } from "./pages-not-found-render.js";
 import {
   isNonHtmlSubresourceRequest,
   isPages404SubresourceRequest,
@@ -103,6 +104,7 @@ import {
   NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_CACHE_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_REVALIDATED_CACHE_TAG_HEADER,
 } from "./headers.js";
 import { buildMissIsrCacheControl, ISR_NEVER_CACHE_CONTROL } from "./isr-decision.js";
@@ -1373,7 +1375,10 @@ export function createPagesPageHandler(
           // subresource gets the plain-text 404, with the headers already set
           // (getServerSideProps's own, the cache state) and the check's
           // Cache-Control and Content-Type over them. Data requests never get
-          // here: they answered with the notFound JSON.
+          // here: they answered with the notFound JSON. Either 404 carries
+          // VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, so the request pipeline,
+          // past any response-stage cache, makes the same check on a stored
+          // 404 page and keeps the status over middleware's.
           if (
             isPages404SubresourceRequest(
               request.method,
@@ -1394,6 +1399,7 @@ export function createPagesPageHandler(
             } else if (pageDataResult.cacheState) {
               setCacheStateHeaders(headers, pageDataResult.cacheState);
             }
+            headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, "1");
             return notFoundStaticAssetResponse(
               finalizePagesPreviewResponse(new Response(null, { headers }), preview).headers,
               request.method,
@@ -1436,6 +1442,7 @@ export function createPagesPageHandler(
           } else if (pageDataResult.cacheState) {
             notFoundResponse = withPagesCacheState(notFoundResponse, pageDataResult.cacheState);
           }
+          notFoundResponse = markPagesNotFoundRender(notFoundResponse);
           // Whichever 404 rendered, the build records the source route's lifetime.
           if (pageDataResult.revalidateSeconds !== undefined) {
             applyPagesPrerenderRevalidateHeader(

@@ -502,6 +502,33 @@ describe("createPagesPageHandler — route miss", () => {
     }
   });
 
+  // The request pipeline makes Next.js's `is404Page` check on a notFound 404
+  // past any response-stage cache, by the page handler's marker.
+  it.each(["document", "image"])(
+    "marks a getStaticProps notFound 404 for a %s request",
+    async (dest) => {
+      const sourceRoute = makeRoute(
+        "/source",
+        makePageModule({ getStaticProps: async () => ({ notFound: true, revalidate: 7 }) }),
+      );
+      const handler = createPagesPageHandler(
+        makeOpts({ pageRoutes: [sourceRoute, makeRoute("/404")] }),
+      );
+      const request = new Request("http://localhost/source", {
+        headers: { "Sec-Fetch-Dest": dest },
+      });
+
+      const response = await handler(request, "/source", null, null, null);
+      expect(response.status).toBe(404);
+      expect(response.headers.get("x-vinext-pages-not-found-render")).toBe("1");
+      expect(response.headers.get("content-type")).toContain(
+        dest === "image" ? "text/plain" : "text/html",
+      );
+      const notFoundPage = await handler(makeRequest("/404"), "/404", null, null, null);
+      expect(notFoundPage.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    },
+  );
+
   it("preserves an explicit no-store policy from a dynamic error page", async () => {
     const sourceRoute = makeRoute(
       "/source",

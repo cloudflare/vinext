@@ -15,7 +15,11 @@ import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
 import type { PagesRouteDataKind, RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
-import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
+import {
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_HEADER,
+} from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
@@ -425,19 +429,25 @@ export async function renderPagesFallback(
       void request.body?.cancel().catch(() => {});
       if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
     }
-    // The page handler answers a subresource request for the /404 page with
-    // the plain-text 404. Next.js's base-server.ts sets that status and
-    // content type after middleware's, so keep middleware's other headers
-    // only, as the Pages request pipeline does.
+    // The page handler answers a subresource request for the /404 page, or
+    // for a page whose getStaticProps or getServerSideProps returned
+    // `notFound` (Next.js renders /404 for it), with the plain-text 404.
+    // Next.js's base-server.ts sets that status and content type after
+    // middleware's, so keep middleware's other headers only, as the Pages
+    // request pipeline does. A `notFound` 404 a response-stage cache stored
+    // from a document request still carries the page handler's marker, which
+    // stays on the response until the App request handler strips it, past
+    // any response stage this bridge runs in.
     if (
       pagesRes.status === 404 &&
-      pageMatch?.route.pattern === "/404" &&
+      (pageMatch?.route.pattern === "/404" ||
+        pagesRes.headers.has(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER)) &&
       isPages404SubresourceRequest(
         renderRequest.method,
         renderRequest.headers.get("sec-fetch-dest"),
         pages404IsRscRequest,
         isDataRequest &&
-          (pageMatch.route.dataKind === "static" || pageMatch.route.dataKind === "server"),
+          (pageMatch?.route.dataKind === "static" || pageMatch?.route.dataKind === "server"),
       )
     ) {
       const merged = applyPagesMiddlewareContext(pagesRes, { ...middlewareContext, status: null });

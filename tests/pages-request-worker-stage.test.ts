@@ -252,6 +252,53 @@ describe("Pages Worker request stage", () => {
     expect(mocks.renderResponse).not.toHaveBeenCalled();
   });
 
+  // The shared response-stage key doesn't include Sec-Fetch-Dest, so the
+  // getStaticProps `notFound` 404 page a document request stores answers an
+  // image request too. Next.js's base-server.ts `is404Page` check runs after
+  // its response cache, so the request stage makes it on the stored 404.
+  it("answers an image request with the plain-text 404 from a stored notFound 404 page", async () => {
+    const stored = new Map<string, { body: string; headers: [string, string][] }>();
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props, options) => {
+      expect(options.cache).toBe("shared");
+      const key = `${request.method} ${request.url} ${JSON.stringify(props)}`;
+      let entry = stored.get(key);
+      if (!entry) {
+        entry = {
+          body: "<html>404</html>",
+          headers: [
+            ["content-type", "text/html; charset=utf-8"],
+            ["x-vinext-pages-not-found-render", "1"],
+          ],
+        };
+        stored.set(key, entry);
+      }
+      return new Response(entry.body, { status: 404, headers: entry.headers });
+    });
+
+    const document = await handleRequestStage(
+      new Request("https://example.com/page", { headers: { "sec-fetch-dest": "document" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(document.status).toBe(404);
+    expect(document.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    await expect(document.text()).resolves.toBe("<html>404</html>");
+
+    const image = await handleRequestStage(
+      new Request("https://example.com/page", { headers: { "sec-fetch-dest": "image" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(stored.size).toBe(1);
+    expect(image.status).toBe(404);
+    expect(image.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(image.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    await expect(image.text()).resolves.toBe("Not Found");
+  });
+
   it("returns a cache replay's body without reading it", async () => {
     const stored = new ReadableStream<Uint8Array>({
       start(controller) {

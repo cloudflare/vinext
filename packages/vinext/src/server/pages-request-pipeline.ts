@@ -89,6 +89,7 @@ import {
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
+import { takePagesNotFoundRenderMarker } from "./pages-not-found-render.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 
@@ -1376,6 +1377,13 @@ export async function runPagesRequest(
       response = await renderPage(request, resolvedUrl, undefined, stagedHeaders);
     }
 
+    // A getStaticProps or getServerSideProps `notFound` renders the /404 page
+    // in Next.js (render404()), so it reaches the same `is404Page` check. The
+    // page handler marks that 404, which a response-stage cache may have
+    // stored from a document request.
+    const notFoundRender = takePagesNotFoundRenderMarker(response);
+    response = notFoundRender.response;
+
     // The page handler answers a subresource that reaches Next.js's 404 case
     // with the plain-text 404. That case sets the status and content type
     // after middleware's, so keep middleware's other headers only. Next.js's
@@ -1386,7 +1394,7 @@ export async function runPagesRequest(
       response.status === 404 &&
       (!renderPageMatch || rejectedWithoutResume
         ? isNonHtmlSubresourceRequest(request.method, secFetchDest)
-        : renderPageMatch.route.pattern === "/404" &&
+        : (renderPageMatch.route.pattern === "/404" || notFoundRender.isNotFoundRender) &&
           isPages404SubresourceRequest(
             request.method,
             secFetchDest,
