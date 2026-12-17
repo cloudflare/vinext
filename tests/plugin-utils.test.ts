@@ -117,6 +117,14 @@ describe("plugin module utilities", () => {
   });
 
   it("finds the Cloudflare entry Worker environment beside auxiliary Workers", () => {
+    // The Cloudflare plugin gives each Worker's own environment the Worker
+    // entry as its build input; child environments get none.
+    const worker = (manifest?: boolean) => ({
+      build: {
+        ...(manifest === undefined ? {} : { manifest }),
+        rolldownOptions: { input: { index: "virtual:cloudflare/worker-entry" } },
+      },
+    });
     // A single Worker, or none.
     expect(findCloudflareEntryWorkerEnvironment({ client: {}, my_app: {} })).toBe("my_app");
     expect(findCloudflareEntryWorkerEnvironment({ client: {} })).toBeUndefined();
@@ -124,36 +132,51 @@ describe("plugin module utilities", () => {
     expect(findCloudflareEntryWorkerEnvironment({ client: {}, ssr: {}, aux_worker: {} })).toBe(
       "ssr",
     );
+    expect(
+      findCloudflareEntryWorkerEnvironment({ client: {}, ssr: worker(), aux_worker: worker() }),
+    ).toBe("ssr");
     // 1.x: environments are named after Workers; only the entry Worker
     // builds a manifest.
     expect(
       findCloudflareEntryWorkerEnvironment({
         client: { build: { manifest: true } },
-        my_app: { build: { manifest: true } },
-        aux_worker: { build: { manifest: false } },
+        my_app: worker(true),
+        aux_worker: worker(false),
       }),
     ).toBe("my_app");
+    // An `ssr` environment the Cloudflare plugin didn't create has no Worker
+    // input.
     expect(
       findCloudflareEntryWorkerEnvironment({
-        my_app: { build: { manifest: true } },
+        my_app: worker(true),
         ssr: {},
-        aux_worker: { build: { manifest: false } },
+        aux_worker: worker(false),
       }),
     ).toBe("my_app");
-    // 2.x sets no manifest, so a user's `manifest: true` on an auxiliary
-    // Worker, with no 1.x `false` beside it, doesn't make it the entry Worker.
+    // 2.x sets no manifest, so a user's manifest settings on auxiliary
+    // Workers don't make one of them the entry Worker.
     expect(
       findCloudflareEntryWorkerEnvironment({
         client: { build: { manifest: true } },
-        ssr: {},
-        aux_worker: { build: { manifest: true } },
+        ssr: worker(),
+        aux_worker: worker(true),
       }),
     ).toBe("ssr");
     expect(
       findCloudflareEntryWorkerEnvironment({
-        worker: {},
-        aux_worker: { build: { manifest: true } },
+        ssr: worker(),
+        aux_one: worker(true),
+        aux_two: worker(false),
       }),
+    ).toBe("ssr");
+    expect(
+      findCloudflareEntryWorkerEnvironment({ worker: worker(), aux_worker: worker(true) }),
+    ).toBeUndefined();
+    // 2.x `viteEnvironment: { name: "worker", childEnvironments: ["ssr"] }`:
+    // the child `ssr` environment has no Worker input.
+    expect(findCloudflareEntryWorkerEnvironment({ worker: worker(), ssr: {} })).toBe("worker");
+    expect(
+      findCloudflareEntryWorkerEnvironment({ worker: worker(), ssr: {}, aux_worker: worker() }),
     ).toBeUndefined();
     // A custom 2.x entry name can't be told apart from auxiliary Workers.
     expect(

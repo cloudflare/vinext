@@ -10,10 +10,22 @@ export function isServerEnvironment(environment: PluginEnvironment): boolean {
   return environment.name !== "client" && environment.config.consumer !== "client";
 }
 
+type BundlerOptionsLike = { input?: unknown } | null;
+
 type EnvironmentOptionsLike = {
   consumer?: string;
-  build?: { manifest?: unknown } | null;
+  build?: {
+    manifest?: unknown;
+    rolldownOptions?: BundlerOptionsLike;
+    rollupOptions?: BundlerOptionsLike;
+  } | null;
 };
+
+function hasBuildInput(environment: EnvironmentOptionsLike | undefined): boolean {
+  const build = environment?.build;
+  const input = build?.rolldownOptions?.input ?? build?.rollupOptions?.input;
+  return input !== undefined && input !== null;
+}
 
 /** The configured environments that build server-consumed output. */
 export function serverEnvironmentNames(
@@ -36,10 +48,13 @@ export function serverEnvironmentNames(
  *   `viteEnvironment.name` says otherwise, and names auxiliary Workers'
  *   environments after their Workers.
  *
- * A lone `build.manifest: true` only identifies the entry Worker beside an
- * explicit `false`, the 1.x signature: with 2.x, a user can set
- * `environments.<aux>.build.manifest = true` on an auxiliary Worker while the
- * `ssr` entry Worker leaves it unset.
+ * Both versions give each Worker's own environment the Worker entry as its
+ * build input; `childEnvironments` and environments the plugin didn't create
+ * have none, so only environments with an input are candidates. The manifest
+ * flags are trusted only in the full 1.x pattern (every candidate has a
+ * boolean, exactly one `true`): with 2.x, a user can set
+ * `environments.<aux>.build.manifest` on auxiliary Workers while the `ssr`
+ * entry Worker leaves it unset.
  *
  * Returns `undefined` when there is no server environment, or when several
  * match neither rule (a custom `viteEnvironment.name` with 2.x).
@@ -49,9 +64,15 @@ export function findCloudflareEntryWorkerEnvironment(
 ): string | undefined {
   const serverNames = serverEnvironmentNames(environments);
   if (serverNames.length <= 1) return serverNames[0];
-  const manifestOf = (name: string) => environments[name]?.build?.manifest;
-  const withManifest = serverNames.filter((name) => manifestOf(name) === true);
-  const hasV1Signature = serverNames.some((name) => manifestOf(name) === false);
-  if (withManifest.length === 1 && hasV1Signature) return withManifest[0];
-  return serverNames.includes("ssr") ? "ssr" : undefined;
+  const workerNames = serverNames.filter((name) => hasBuildInput(environments[name]));
+  const candidates = workerNames.length > 0 ? workerNames : serverNames;
+  if (candidates.length === 1) return candidates[0];
+  const manifests = candidates.map((name) => environments[name]?.build?.manifest);
+  if (
+    manifests.every((manifest) => typeof manifest === "boolean") &&
+    manifests.filter((manifest) => manifest === true).length === 1
+  ) {
+    return candidates[manifests.indexOf(true)];
+  }
+  return candidates.includes("ssr") ? "ssr" : undefined;
 }
