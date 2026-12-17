@@ -3067,4 +3067,113 @@ describe("app page head resolution", () => {
     await expect(prepared.metadata).rejects.toThrow("root failed");
     expect(groupImageMetadata).not.toHaveBeenCalled();
   });
+
+  // resolveMetadataItemsImpl awaits collectMetadata for every parallelRoutes
+  // key, depth first, before accumulateMetadata calls any generateMetadata,
+  // and next-app-loader gives an active slot's nodes their folders' files
+  // (resolve-metadata.ts, next-app-loader/index.ts, canary 988c816).
+  describe("an active parallel slot's image files", () => {
+    const imageFile = (routeSegments: string[], generateImageMetadata: () => unknown) => ({
+      type: "opengraph-image" as const,
+      isDynamic: true,
+      filePath: `/tmp/app/${routeSegments.map((segment) => `${segment}/`).join("")}opengraph-image.tsx`,
+      routePrefix: `/${routeSegments.join("/")}`,
+      routeSegments,
+      servedUrl: `/${routeSegments.join("/")}/opengraph-image`,
+      contentType: "image/png",
+      module: { generateImageMetadata },
+    });
+    const rejectAfter = (ms: number, message: string) => () =>
+      new Promise((_, reject) => setTimeout(() => reject(new Error(message)), ms));
+    const prepare = (
+      metadataRoutes: ReturnType<typeof imageFile>[],
+      generateMetadata: () => Promise<unknown>,
+    ) =>
+      prepareAppPageHead<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        layoutModules: [{ metadata: { title: "root" } }],
+        layoutTreePositions: [0],
+        metadataRoutes,
+        pageModule: { generateMetadata },
+        // app/@modal/dashboard/page.tsx renders in the root layout's slot.
+        parallelRoutes: [
+          {
+            pageModule: { metadata: { title: "modal" } },
+            routeSegments: ["dashboard"],
+            slotSegments: ["@modal"],
+            slotTreePositions: [1],
+          },
+        ],
+        params: {},
+        routePath: "/dashboard",
+        routeSegments: ["dashboard"],
+      });
+
+    it("fails the head with a slot file's error before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("page generateMetadata failed");
+      });
+      // app/@sidebar isn't rendered here, so its files never run.
+      const inactiveSlotImageMetadata = vi.fn(() => [{ id: "sidebar" }]);
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "dashboard"], rejectAfter(10, "slot file failed")),
+          imageFile(["@sidebar", "dashboard"], inactiveSlotImageMetadata),
+        ],
+        generateMetadata,
+      );
+
+      await expect(prepared.metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+      expect(inactiveSlotImageMetadata).not.toHaveBeenCalled();
+    });
+
+    it("never runs a slot file after a children branch file rejects", async () => {
+      const generateMetadata = vi.fn(async () => ({ title: "page" }));
+      const slotImageMetadata = vi.fn(rejectAfter(0, "slot file failed"));
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "dashboard"], slotImageMetadata),
+          imageFile(["dashboard"], rejectAfter(10, "page file failed")),
+        ],
+        generateMetadata,
+      );
+
+      await expect(prepared.metadata).rejects.toThrow("page file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+      expect(slotImageMetadata).not.toHaveBeenCalled();
+    });
+
+    it("fails an HTTP-access fallback head with a slot file's error before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("layout generateMetadata failed");
+      });
+      const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: { metadata: { title: "Not found" } },
+        boundaryParams: {},
+        errorConvention: "not-found",
+        layoutModules: [{ generateMetadata }],
+        layoutTreePositions: [0],
+        metadataRoutes: [imageFile(["@modal", "missing"], rejectAfter(10, "slot file failed"))],
+        parallelBranches: [
+          {
+            head: {
+              pageModule: { metadata: { title: "modal" } },
+              routeSegments: ["missing"],
+              slotSegments: ["@modal"],
+              slotTreePositions: [1],
+            },
+            ownerTreePosition: 0,
+          },
+        ],
+        params: {},
+        routePath: "/missing",
+        routeSegments: ["missing"],
+      });
+
+      await expect(metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
+  });
 });

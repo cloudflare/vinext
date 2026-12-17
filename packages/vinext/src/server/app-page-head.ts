@@ -915,33 +915,47 @@ function createMetadataSources(
  * file that rejects fails the head first, and no generateMetadata() runs.
  * Only a dynamic file can reject. Error-boundary heads, which fall back on a
  * file's failure, don't wait.
+ *
+ * `sources` are the head's items in loader-tree order, as the final step gets
+ * them but without their metadata, which isn't known yet: they place each
+ * active slot's files, which Next.js collects after the `children` branch's.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 function startBranchImageFiles(
   options: AppPageMetadataOutputOptions,
   headDataCache: FileMetadataHeadDataCache,
+  sources: readonly AppPageHeadSource[],
 ): Promise<unknown> | null {
   const { applyFileBasedMetadata } = options;
   if (!applyFileBasedMetadata || options.fallbackOnFileMetadataError) return null;
   const fileSegments = options.fileMetadataRouteSegments ?? options.routeSegments ?? [];
-  const hasDynamicImageFile = options.metadataRoutes.some(
-    (file) =>
-      file.isDynamic &&
-      DYNAMIC_IMAGE_FILE_TYPES.has(file.type) &&
-      (!file.routeSegments ||
-        routeSegmentsApplyThroughChildren(
-          fileSegments,
-          file.routeSegments,
-          file.childrenFolderHasPage,
-        )),
-  );
+  // The directories of the slots that render here, as isInactiveSlotRoute
+  // (file-based-metadata) reads them; it picks which of their files apply.
+  const slotDirectories = sources.flatMap((source) => {
+    const directory =
+      source.fallbackLeaf === "slot"
+        ? source.leafBranchSegments
+        : source.fallbackLeaf
+          ? undefined
+          : source.slotSegments;
+    return directory ? [directory] : [];
+  });
+  const hasDynamicImageFile = options.metadataRoutes.some((file) => {
+    if (!file.isDynamic || !DYNAMIC_IMAGE_FILE_TYPES.has(file.type)) return false;
+    const segments = file.routeSegments;
+    return (
+      !segments ||
+      routeSegmentsApplyThroughChildren(fileSegments, segments, file.childrenFolderHasPage) ||
+      slotDirectories.some((directory) => routeSegmentsApply(segments, directory))
+    );
+  });
   if (!hasDynamicImageFile) return null;
   const branchFiles = applyFileBasedMetadata(
     null,
     options.routePath,
     options.fileMetadataParams ?? options.params,
     options.metadataRoutes,
-    { branchFiles: true, headDataCache, routeSegments: fileSegments },
+    { branchFiles: true, headDataCache, metadataSources: sources, routeSegments: fileSegments },
   );
   void branchFiles.catch(() => null);
   return branchFiles;
@@ -980,6 +994,30 @@ async function finalizeAppPageMetadata(
   }
 
   return resolvedMetadata ? postProcessMetadata(resolvedMetadata) : null;
+}
+
+/**
+ * The slot branches' sources, in loader-tree order, each with its result
+ * (`results[slot][segment]`): scoped to its own branch, because the route
+ * tree input does not carry per-layout segment positions inside it, with the
+ * slot's own place in the tree.
+ */
+function createSlotMetadataSources(
+  slots: readonly AppPageHeadBranch<AppPageHeadModule>[],
+  results: readonly (readonly (Metadata | null)[])[],
+): AppPageHeadSource[] {
+  return results.flatMap((slotResults, index) => {
+    const { routeSegments, segments, slotSegments } = slots[index];
+    return slotResults.map((metadata, segmentIndex) => {
+      const slotTreePosition = segments[segmentIndex]?.slotTreePosition;
+      return {
+        metadata,
+        routeSegments,
+        ...(slotSegments ? { slotSegments } : {}),
+        ...(slotTreePosition === undefined ? {} : { slotTreePosition }),
+      };
+    });
+  });
 }
 
 function createLayoutInputs<TModule extends AppPageHeadModule>(
@@ -1391,6 +1429,22 @@ function walkAppPageHead<TModule extends AppPageHeadModule, TResolved, TValue>(
   };
 }
 
+/** An ordered source's place in the loader tree, with its resolved metadata. */
+function toOrderedHeadSource(
+  source: OrderedAppPageMetadataSource,
+  metadata: Metadata | null,
+): AppPageHeadSource {
+  return {
+    metadata,
+    routeSegments: source.routeSegments,
+    ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
+    ...(source.slotTreePosition === undefined ? {} : { slotTreePosition: source.slotTreePosition }),
+    ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
+    ...(source.leafBranchSegments ? { leafBranchSegments: source.leafBranchSegments } : {}),
+    ...(source.boundarySegments ? { boundarySegments: source.boundarySegments } : {}),
+  };
+}
+
 /**
  * Resolve an explicit metadata-source sequence.
  *
@@ -1406,7 +1460,11 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
     const metadataPromises: Promise<Metadata | null>[] = [];
     let accumulatedEntriesPromise = Promise.resolve<MetadataMergeEntry[]>([]);
     const headDataCache: FileMetadataHeadDataCache = new Map();
-    const branchFiles = startBranchImageFiles(options, headDataCache);
+    const branchFiles = startBranchImageFiles(
+      options,
+      headDataCache,
+      options.sources.map((source) => toOrderedHeadSource(source, null)),
+    );
 
     for (const source of options.sources) {
       const parentPromise = accumulatedEntriesPromise.then((entries) =>
@@ -1446,23 +1504,7 @@ export function resolveOrderedAppPageMetadata<TModule extends AppPageHeadModule>
     await branchFiles;
     const metadataSources = options.sources.flatMap((source, index) => {
       const metadata = metadataResults[index] ?? null;
-      return metadata || source.includeWhenEmpty
-        ? [
-            {
-              metadata,
-              routeSegments: source.routeSegments,
-              ...(source.slotSegments ? { slotSegments: source.slotSegments } : {}),
-              ...(source.slotTreePosition === undefined
-                ? {}
-                : { slotTreePosition: source.slotTreePosition }),
-              ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
-              ...(source.leafBranchSegments
-                ? { leafBranchSegments: source.leafBranchSegments }
-                : {}),
-              ...(source.boundarySegments ? { boundarySegments: source.boundarySegments } : {}),
-            },
-          ]
-        : [];
+      return metadata || source.includeWhenEmpty ? [toOrderedHeadSource(source, metadata)] : [];
     });
 
     // Each segment's metadata merges once here, so its warnings are
@@ -1549,7 +1591,6 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   // is applied once, at the end (finalizeAppPageMetadata), from the same
   // resolved files.
   const headDataCache: FileMetadataHeadDataCache = new Map();
-  const branchFiles = startBranchImageFiles(options, headDataCache);
   if (hasDynamicMetadata && applyFileBasedMetadata) {
     placeRouteSegmentFiles(
       route,
@@ -1565,6 +1606,21 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
   const hiddenBranches = (options.hiddenParallelRoutes ?? []).map((hidden) =>
     createHiddenHeadBranch(hidden, slots[hidden.parallelRouteIndex], options.params, routeSegments),
   );
+  // The shown items' places, as the final step gets them (below), before any
+  // of their metadata is known.
+  const branchFiles = startBranchImageFiles(options, headDataCache, [
+    ...createMetadataSources(
+      layoutInputs.map(() => null),
+      routeSegments,
+      layoutSourcePositions,
+      null,
+      Boolean(options.pageModule),
+    ),
+    ...createSlotMetadataSources(
+      slots,
+      slots.map((slot) => slot.segments.map(() => null)),
+    ),
+  ]);
   const outletIndex =
     options.outletParallelRouteIndex != null && options.outletParallelRouteIndex in slots
       ? options.outletParallelRouteIndex
@@ -1697,23 +1753,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       pageMetadata,
       Boolean(options.pageModule),
     );
-    // Each slot's sources are scoped to its own branch, because the route tree
-    // input does not carry per-layout segment positions inside it. The slot's
-    // own place in the tree comes with them.
-    metadataSources.push(
-      ...slotResults.flatMap((results, index) => {
-        const { routeSegments: slotRouteSegments, slotSegments } = slots[index];
-        return results.map((entry, segmentIndex) => {
-          const slotTreePosition = slots[index].segments[segmentIndex]?.slotTreePosition;
-          return {
-            metadata: entry,
-            routeSegments: slotRouteSegments,
-            ...(slotSegments ? { slotSegments } : {}),
-            ...(slotTreePosition === undefined ? {} : { slotTreePosition }),
-          };
-        });
-      }),
-    );
+    metadataSources.push(...createSlotMetadataSources(slots, slotResults));
     const finalized = await finalizeAppPageMetadata(
       hasMetadata ? toShownMetadata(accumulated) : null,
       metadataSources,

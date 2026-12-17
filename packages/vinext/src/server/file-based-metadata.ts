@@ -108,9 +108,10 @@ type FileBasedMetadataOptions = {
     metadata: Metadata | null;
   };
   /**
-   * Only resolve the image files of the route's own branch into
-   * `headDataCache`, in loader-tree order, and return `metadata` unchanged.
-   * Rejects with the first file's rejection in that order.
+   * Only resolve the image files of the route's own branch, and of the active
+   * slots `metadataSources` places, into `headDataCache`, in loader-tree
+   * order, and return `metadata` unchanged. Rejects with the first file's
+   * rejection in that order. The sources' metadata isn't read.
    */
   branchFiles?: boolean;
 };
@@ -183,65 +184,96 @@ function metadataRouteApplies(
   return resolvedRoutePrefix ? routeApplies(routePath, resolvedRoutePrefix) : false;
 }
 
+/** Whether a file sits in a named parallel slot's directory. `@children` isn't one. */
+function isInNamedSlot(route: MetadataFileRoute): boolean {
+  return Boolean(
+    route.routeSegments?.some((segment) => segment.startsWith("@") && segment !== "@children"),
+  );
+}
+
 /**
  * The icon, apple-icon, opengraph-image and twitter-image files of the
- * directories on the route's own branch, which Next.js's collectMetadata
- * resolves (resolveStaticMetadata) whether or not they reach the head.
- * Parallel slot files stay out: an unmatched slot renders its default as a
- * `__DEFAULT__` segment, which carries none of its directory's files. An
- * `@children` folder isn't a slot but the `children` branch, so its files
- * are in.
+ * directories on the head's loader tree, which Next.js's collectMetadata
+ * resolves (resolveStaticMetadata) whether or not they reach the head: those
+ * of the route's own branch, and, with `sources`, those of each active
+ * parallel slot's, as the final step selects them. An unmatched slot renders
+ * its default as a `__DEFAULT__` segment, which carries none of its
+ * directory's files, so they stay out. An `@children` folder isn't a slot but
+ * the `children` branch, so its files are in.
  */
 function selectBranchImageRoutes(
   metadataRoutes: readonly MetadataFileRoute[],
   routePath: string,
   params: AppPageParams,
   routeSegments: readonly string[] | null | undefined,
+  sources: readonly FileBasedMetadataSource[] | null | undefined,
 ): MetadataFileRoute[] {
   return metadataRoutes.filter((route) => {
     if (!BRANCH_IMAGE_KINDS.includes(routeKindOf(route))) return false;
-    if (routeSegments && route.routeSegments) {
-      return routeSegmentsApplyThroughChildren(
+    if (!routeSegments || !route.routeSegments) {
+      return metadataRouteApplies(route, routePath, params, routeSegments);
+    }
+    if (
+      routeSegmentsApplyThroughChildren(
         routeSegments,
         route.routeSegments,
         route.childrenFolderHasPage,
-      );
+      )
+    ) {
+      return true;
     }
-    return metadataRouteApplies(route, routePath, params, routeSegments);
+    return (
+      sources != null &&
+      isInNamedSlot(route) &&
+      metadataRouteApplies(route, routePath, params, routeSegments) &&
+      !isInactiveSlotRoute(route, sources, routeSegments)
+    );
   });
 }
 
 /**
- * Resolve branch files one directory at a time, from the root down, as
- * Next.js's resolveMetadataItems awaits each loader-tree segment's static
- * metadata before the next one's. So an ancestor's rejection wins, and a
- * deeper directory's files never run after it. Within a directory, the files
- * start by kind, in BRANCH_IMAGE_KINDS order, as its Promise.all does.
+ * Resolve branch files one loader-tree item at a time, as Next.js's
+ * resolveMetadataItems awaits each segment's static metadata before the next
+ * one's, depth first, `children` before the named slots. So an earlier item's
+ * rejection wins, and a later item's files never run after it. With `sources`,
+ * the items are placed as the final step places them (groupImageRoutesByItem);
+ * without, they are the directories, from the root down. Within an item, the
+ * files start by kind, in BRANCH_IMAGE_KINDS order, as its Promise.all does.
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 async function resolveBranchImageRoutes(
   routes: readonly MetadataFileRoute[],
   params: AppPageParams,
   cache: FileMetadataHeadDataCache,
+  sources: readonly FileBasedMetadataSource[] | null | undefined,
 ): Promise<void> {
   const kindOrder = (route: MetadataFileRoute) => BRANCH_IMAGE_KINDS.indexOf(routeKindOf(route));
   // Within a kind, by name: createStaticMetadataFromRoute sorts each kind's
   // file paths with localeCompare, whatever order the scanner found them in.
   // The runtime manifest has no filePath, but in one directory each file's
   // servedUrl is the same prefix and its name, so it sorts the same way.
-  const byKind = [...routes].sort(
-    (left, right) =>
-      kindOrder(left) - kindOrder(right) || left.servedUrl.localeCompare(right.servedUrl),
-  );
-  const directories = new Map<number, MetadataFileRoute[]>();
-  for (const route of byKind) {
-    const depth = routeSpecificity(route);
-    const directory = directories.get(depth);
-    if (directory) directory.push(route);
-    else directories.set(depth, [route]);
+  const byKind = (item: readonly MetadataFileRoute[]) =>
+    [...item].sort(
+      (left, right) =>
+        kindOrder(left) - kindOrder(right) || left.servedUrl.localeCompare(right.servedUrl),
+    );
+  let items: MetadataFileRoute[][];
+  if (sources) {
+    items = groupImageRoutesByItem(routes, sources);
+  } else {
+    const directories = new Map<number, MetadataFileRoute[]>();
+    for (const route of routes) {
+      const depth = routeSpecificity(route);
+      const directory = directories.get(depth);
+      if (directory) directory.push(route);
+      else directories.set(depth, [route]);
+    }
+    items = [...directories.keys()]
+      .sort((left, right) => left - right)
+      .map((depth) => directories.get(depth) ?? []);
   }
-  for (const depth of [...directories.keys()].sort((left, right) => left - right)) {
-    await resolveHeadDataList(directories.get(depth) ?? [], params, cache);
+  for (const item of items) {
+    await resolveHeadDataList(byKind(item), params, cache);
   }
 }
 
@@ -1172,10 +1204,12 @@ export async function applyFileBasedMetadata(
 
   const routeSegments = options?.routeSegments ?? null;
   if (options?.branchFiles) {
+    const sources = options.metadataSources;
     await resolveBranchImageRoutes(
-      selectBranchImageRoutes(metadataRoutes, routePath, params, routeSegments),
+      selectBranchImageRoutes(metadataRoutes, routePath, params, routeSegments, sources),
       params,
       options.headDataCache ?? new Map(),
+      sources,
     );
     return metadata;
   }
