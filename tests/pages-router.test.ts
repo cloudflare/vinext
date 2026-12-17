@@ -6348,37 +6348,22 @@ export const marker = "mdx-evaluated";
 });
 
 describe("Production build", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let outDir: string;
 
-  beforeAll(() => {
-    // The tests below build into the shared <fixture>/dist and some only build
-    // when it is missing: never let them reuse a bundle from an earlier run.
-    fs.rmSync(outDir, { recursive: true, force: true });
+  beforeAll(async () => {
+    // Build the server and client bundles once, from the current source, into
+    // a fresh directory: every test below reads them, so each one can run on
+    // its own (`-t`) and none can pick up a bundle from an earlier run.
+    outDir = await buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-build-");
   });
 
   afterAll(() => {
-    // Clean up build output
-    fs.rmSync(outDir, { recursive: true, force: true });
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
   });
 
-  it("produces SSR server entry via vite build --ssr", async () => {
-    // Build the SSR bundle using the virtual server entry
-    await build({
-      root: FIXTURE_DIR,
-      configFile: false,
-      plugins: [vinext()],
-      logLevel: "silent",
-      build: {
-        outDir: path.join(outDir, "server"),
-        ssr: "virtual:vinext-server-entry",
-        rolldownOptions: {
-          output: {
-            entryFileNames: "entry.js",
-          },
-        },
-      },
-    });
-
+  it("produces SSR server entry via vite build --ssr", () => {
     // Verify the server entry was produced
     const entryPath = path.join(outDir, "server", "entry.js");
     expect(fs.existsSync(entryPath)).toBe(true);
@@ -6620,23 +6605,7 @@ export const config = { matcher: ["/protected"] };
     }
   });
 
-  it("produces client bundle with page chunks and SSR manifest", async () => {
-    // Build the client bundle
-    await build({
-      root: FIXTURE_DIR,
-      configFile: false,
-      plugins: [vinext()],
-      logLevel: "silent",
-      build: {
-        outDir: path.join(outDir, "client"),
-        manifest: true,
-        ssrManifest: true,
-        rolldownOptions: {
-          input: "virtual:vinext-client-entry",
-        },
-      },
-    });
-
+  it("produces client bundle with page chunks and SSR manifest", () => {
     // Verify client JS output exists under Next.js's canonical
     // `_next/static/chunks/` directory.
     const assetsDir = path.join(outDir, "client", "_next", "static", "chunks");
@@ -7809,34 +7778,6 @@ export default function CounterPage() {
     const serverEntryPath = path.join(outDir, "server", "entry.js");
     const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
 
-    // Both should exist from prior tests
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      // Build if needed (tests may run in isolation)
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
-
     // Import the server entry
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
@@ -8182,23 +8123,6 @@ export default function CounterPage() {
   // https://github.com/vercel/next.js/blob/canary/test/e2e/middleware-rewrites/test/index.test.ts
   it("runMiddleware preserves external middleware rewrite destinations", async () => {
     const serverEntryPath = path.join(outDir, "server", "entry.js");
-    if (!fs.existsSync(serverEntryPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: {
-            output: {
-              entryFileNames: "entry.js",
-            },
-          },
-        },
-      });
-    }
     const serverEntry = await import(pathToFileURL(serverEntryPath).href);
     const request = new Request("http://localhost/external-middleware-rewrite");
     const result = await serverEntry.runMiddleware(request);
