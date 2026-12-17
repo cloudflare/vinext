@@ -218,10 +218,9 @@ function getActiveSlotBranches(
       source.slotPageSegments ??
       (source.fallbackLeaf === "slot"
         ? []
-        : (routeSegmentsApply(source.routeSegments, slotSegments)
-            ? source.routeSegments.slice(slotSegments.length)
-            : source.routeSegments
-          ).map((segment) => (segment === "(__SLOT__)" ? "@children" : segment)));
+        : routeSegmentsApply(source.routeSegments, slotSegments)
+          ? source.routeSegments.slice(slotSegments.length)
+          : source.routeSegments);
     const key = slotSegments.join("/");
     const known = branches.get(key);
     if (!known || folders.length > known.folders.length) {

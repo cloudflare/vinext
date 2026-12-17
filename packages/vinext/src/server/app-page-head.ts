@@ -1199,8 +1199,9 @@ function placeRouteSegmentFiles<TModule extends AppPageHeadModule>(
 /**
  * A slot branch's folders from the slot root to its page, whose metadata
  * files Next.js collects (next-app-loader reads only the folders that lead to
- * the page it renders). An intercept's come from its filesystem path, with an
- * `@children` folder stored as its `(__SLOT__)` segment.
+ * the page it renders). An intercept's come from its `routeSegments`, its
+ * source page's folders as named on disk, so a `(__SLOT__)` segment there is
+ * a route group really named so.
  */
 export function getSlotPageSegments(
   parallelRoute: Pick<
@@ -1213,11 +1214,9 @@ export function getSlotPageSegments(
   if (!slotSegments) return undefined;
   if (parallelRoute.slotPageSegments) return parallelRoute.slotPageSegments;
   const routeSegments = parallelRoute.routeSegments ?? fallbackRouteSegments;
-  return (
-    routeSegmentsApply(routeSegments, slotSegments)
-      ? routeSegments.slice(slotSegments.length)
-      : routeSegments
-  ).map((segment) => (segment === "(__SLOT__)" ? "@children" : segment));
+  return routeSegmentsApply(routeSegments, slotSegments)
+    ? routeSegments.slice(slotSegments.length)
+    : routeSegments;
 }
 
 function slotTreePositionAt(

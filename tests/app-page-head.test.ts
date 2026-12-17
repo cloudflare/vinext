@@ -3289,6 +3289,44 @@ describe("app page head resolution", () => {
       expect(generateMetadata).not.toHaveBeenCalled();
     });
 
+    // An intercept's segments are its folders as named on disk, so a route
+    // group really named (__SLOT__) is that folder, not an @children one:
+    // app/@modal/(__SLOT__)/(.)photo/[id]/page.tsx.
+    it("resolves an intercept's (__SLOT__) route group folder before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("page generateMetadata failed");
+      });
+      // app/@modal/@children isn't on the intercept's branch.
+      const childrenImageMetadata = vi.fn(() => [{ id: "children" }]);
+      const parallelRoutes = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+        interceptPage: { metadata: { title: "intercept" } },
+        interceptSlotKey: "modal@@modal",
+        interceptSourcePageSegments: ["@modal", "(__SLOT__)", "(.)photo", "[id]"],
+        layoutTreePositions: [0],
+        params: { id: "1" },
+        routeSegments: ["photo", "[id]"],
+        slots: { "modal@@modal": { layoutIndex: 0, name: "modal" } },
+      }).map((input) => input.head);
+      const prepared = prepareAppPageHead<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        layoutModules: [{ metadata: { title: "root" } }],
+        layoutTreePositions: [0],
+        metadataRoutes: [
+          imageFile(["@modal", "(__SLOT__)"], rejectAfter(10, "intercept file failed")),
+          imageFile(["@modal", "@children"], childrenImageMetadata),
+        ],
+        pageModule: { generateMetadata },
+        parallelRoutes,
+        params: { id: "1" },
+        routePath: "/photo/1",
+        routeSegments: ["photo", "[id]"],
+      });
+
+      await expect(prepared.metadata).rejects.toThrow("intercept file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+      expect(childrenImageMetadata).not.toHaveBeenCalled();
+    });
+
     // The fallback leaf closing the slot keeps its page's folders, so the
     // route group above app/@modal/(g)/page.tsx stays on its branch.
     it("fails an HTTP-access fallback head with a slot root page's group file before any generateMetadata runs", async () => {
