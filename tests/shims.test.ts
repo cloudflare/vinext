@@ -15863,6 +15863,139 @@ describe("checkHasConditions", () => {
     ).toEqual([{ key: "x-role", value: "admin" }]);
   });
 
+  it("evaluates every repeated query value in every-value mode without changing config rules", async () => {
+    const { checkHasConditions, matchRewrite } =
+      await import("../packages/vinext/src/config/config-matchers.js");
+    const ctx = {
+      ...makeCtx(),
+      query: new URLSearchParams("role=admin&role=guest&blocked=0&blocked=1"),
+    };
+
+    expect(
+      checkHasConditions(
+        [{ type: "query", key: "role", value: "admin" }],
+        undefined,
+        ctx,
+        "every-value",
+      ),
+    ).toBe(true);
+    expect(
+      checkHasConditions(
+        [{ type: "query", key: "role", value: "guest" }],
+        undefined,
+        ctx,
+        "every-value",
+      ),
+    ).toBe(true);
+    expect(
+      checkHasConditions(
+        [{ type: "query", key: "role", value: "other" }],
+        undefined,
+        ctx,
+        "every-value",
+      ),
+    ).toBe(false);
+    expect(
+      checkHasConditions(
+        undefined,
+        [{ type: "query", key: "blocked", value: "1" }],
+        ctx,
+        "every-value",
+      ),
+    ).toBe(true);
+    expect(
+      checkHasConditions(
+        undefined,
+        [{ type: "query", key: "blocked", value: "0" }],
+        ctx,
+        "every-value",
+      ),
+    ).toBe(true);
+    expect(
+      checkHasConditions(
+        undefined,
+        [{ type: "query", key: "blocked", value: "1" }],
+        {
+          ...ctx,
+          query: new URLSearchParams("blocked=1&blocked=1"),
+        },
+        "every-value",
+      ),
+    ).toBe(false);
+
+    // Empty values never match in every-value mode: for `skip=&skip=1`,
+    // `has` matches (via "1") while `missing` does not block (because "" does not match).
+    const emptyAndOne = {
+      ...ctx,
+      query: new URLSearchParams("skip=&skip=1"),
+    };
+    expect(
+      checkHasConditions([{ type: "query", key: "skip" }], undefined, emptyAndOne, "every-value"),
+    ).toBe(true);
+    expect(
+      checkHasConditions(
+        [{ type: "query", key: "skip", value: "1" }],
+        undefined,
+        emptyAndOne,
+        "every-value",
+      ),
+    ).toBe(true);
+    expect(
+      checkHasConditions(undefined, [{ type: "query", key: "skip" }], emptyAndOne, "every-value"),
+    ).toBe(true);
+    expect(
+      checkHasConditions(
+        undefined,
+        [{ type: "query", key: "skip", value: "1" }],
+        emptyAndOne,
+        "every-value",
+      ),
+    ).toBe(true);
+    expect(
+      checkHasConditions(
+        [{ type: "query", key: "role" }],
+        undefined,
+        { ...ctx, query: new URLSearchParams("role=&role=") },
+        "every-value",
+      ),
+    ).toBe(false);
+    expect(
+      checkHasConditions(
+        undefined,
+        [{ type: "query", key: "role" }],
+        { ...ctx, query: new URLSearchParams("role=&role=") },
+        "every-value",
+      ),
+    ).toBe(true);
+    expect(
+      checkHasConditions(
+        undefined,
+        [{ type: "query", key: "role", value: "public" }],
+        { ...ctx, query: new URLSearchParams("role=public&role=") },
+        "every-value",
+      ),
+    ).toBe(true);
+
+    // Config rules keep first-value behavior: ?role=guest&role=admin does not match value: "admin".
+    const guestFirst = {
+      ...ctx,
+      query: new URLSearchParams("role=guest&role=admin"),
+    };
+    expect(
+      matchRewrite(
+        "/a",
+        [
+          {
+            source: "/a",
+            destination: "/b",
+            has: [{ type: "query", key: "role", value: "admin" }],
+          },
+        ],
+        guestFirst,
+      ),
+    ).toBeNull();
+  });
+
   it('treats value: "" as presence-only for every condition type', async () => {
     const { checkHasConditions } = await import("../packages/vinext/src/config/config-matchers.js");
     const ctx = makeCtx({
