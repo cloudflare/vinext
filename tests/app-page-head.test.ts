@@ -3085,13 +3085,36 @@ describe("app page head resolution", () => {
     });
     const rejectAfter = (ms: number, message: string) => () =>
       new Promise((_, reject) => setTimeout(() => reject(new Error(message)), ms));
+    // The root layout's @modal slot as the route manifest gives it:
+    // `pageSegments` are its page's folders on disk, which a root page's
+    // `routeSegments` leave route groups out of.
+    const modalSlotInputs = (
+      routeSegments: string[],
+      pageSegments: string[],
+      slotRouteSegments: string[] = pageSegments,
+    ) =>
+      resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+        layoutTreePositions: [0],
+        params: {},
+        routeSegments,
+        slots: {
+          "modal@@modal": {
+            layoutIndex: 0,
+            name: "modal",
+            page: { metadata: { title: "modal" } },
+            pageSegments,
+            pageTreePosition: pageSegments.length,
+            routeSegments: slotRouteSegments,
+          },
+        },
+      });
     const prepare = (
       metadataRoutes: ReturnType<typeof imageFile>[],
       generateMetadata: () => Promise<unknown>,
       // app/@modal/dashboard/page.tsx renders in the root layout's slot.
-      slotRouteSegments: string[] = ["dashboard"],
+      slotPageSegments: string[] = ["dashboard"],
+      slotRouteSegments: string[] = slotPageSegments,
       routeSegments: string[] = ["dashboard"],
-      slotPageDepth = slotRouteSegments.length,
     ) =>
       prepareAppPageHead<Record<string, unknown>>({
         applyFileBasedMetadata,
@@ -3099,14 +3122,9 @@ describe("app page head resolution", () => {
         layoutTreePositions: [0],
         metadataRoutes,
         pageModule: { generateMetadata },
-        parallelRoutes: [
-          {
-            pageModule: { metadata: { title: "modal" } },
-            routeSegments: slotRouteSegments,
-            slotSegments: ["@modal"],
-            slotTreePositions: [slotPageDepth],
-          },
-        ],
+        parallelRoutes: modalSlotInputs(routeSegments, slotPageSegments, slotRouteSegments).map(
+          (input) => input.head,
+        ),
         params: {},
         routePath: `/${routeSegments.join("/")}`,
         routeSegments,
@@ -3170,7 +3188,7 @@ describe("app page head resolution", () => {
     });
 
     // A slot's root page, app/@modal/(g)/page.tsx, has no folders in its
-    // segments, but its tree position counts the route group above it.
+    // `routeSegments`, but its page's folders keep the route group above it.
     it("resolves the route group folder above a slot's root page first", async () => {
       const generateMetadata = vi.fn(async () => {
         throw new Error("page generateMetadata failed");
@@ -3178,13 +3196,38 @@ describe("app page head resolution", () => {
       const prepared = prepare(
         [imageFile(["@modal", "(g)"], rejectAfter(10, "slot file failed"))],
         generateMetadata,
+        ["(g)"],
         [],
         [],
-        1,
       );
 
       await expect(prepared.metadata).rejects.toThrow("slot file failed");
       expect(generateMetadata).not.toHaveBeenCalled();
+    });
+
+    // With app/@modal/(a)/page.tsx and app/@modal/(b)/page.tsx at the slot's
+    // root, the route manifest selects (a), and next-app-loader never reads (b).
+    it("doesn't resolve a sibling route group's files at a slot's root first", async () => {
+      const calls: string[] = [];
+      const generateMetadata = vi.fn(async () => {
+        calls.push("generateMetadata");
+        return { title: "page" };
+      });
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "(b)"], () => {
+            calls.push("(b) file");
+            return [{ id: "b" }];
+          }),
+        ],
+        generateMetadata,
+        ["(a)"],
+        [],
+        [],
+      );
+
+      await prepared.metadata;
+      expect(calls[0]).toBe("generateMetadata");
     });
 
     // With app/@modal/page.tsx, the slot's page fills its `children`, and
@@ -3203,6 +3246,7 @@ describe("app page head resolution", () => {
           }),
         ],
         generateMetadata,
+        [],
         [],
         [],
       );
@@ -3236,6 +3280,30 @@ describe("app page head resolution", () => {
             ownerTreePosition: 0,
           },
         ],
+        params: {},
+        routePath: "/missing",
+        routeSegments: ["missing"],
+      });
+
+      await expect(metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
+
+    // The fallback leaf closing the slot keeps its page's folders, so the
+    // route group above app/@modal/(g)/page.tsx stays on its branch.
+    it("fails an HTTP-access fallback head with a slot root page's group file before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("layout generateMetadata failed");
+      });
+      const metadata = resolveHttpAccessFallbackMetadata<Record<string, unknown>>({
+        applyFileBasedMetadata,
+        boundaryModule: { metadata: { title: "Not found" } },
+        boundaryParams: {},
+        errorConvention: "not-found",
+        layoutModules: [{ generateMetadata }],
+        layoutTreePositions: [0],
+        metadataRoutes: [imageFile(["@modal", "(g)"], rejectAfter(10, "slot file failed"))],
+        parallelBranches: modalSlotInputs(["missing"], ["(g)"], []),
         params: {},
         routePath: "/missing",
         routeSegments: ["missing"],

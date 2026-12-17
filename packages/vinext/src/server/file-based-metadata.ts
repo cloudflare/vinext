@@ -75,8 +75,11 @@ type FileBasedMetadataSource = {
   fallbackLeaf?: "children" | "default" | "slot";
   /** The page's directory for a `children` leaf, the slot's for a slot's. */
   leafBranchSegments?: readonly string[];
-  /** A slot leaf's slot branch `routeSegments`: its page's folders below the slot. */
-  slotRouteSegments?: readonly string[];
+  /**
+   * A slot branch's folders from the slot root to its page, as on disk, on a
+   * slot source or a leaf closing a slot.
+   */
+  slotPageSegments?: readonly string[];
   /** A fallback leaf's boundary directory in the app tree, `@name` included. */
   boundarySegments?: readonly string[];
 };
@@ -190,21 +193,14 @@ function metadataRouteApplies(
 type ActiveSlotBranch = {
   /** The slot directory's segments, its owner's and its `@name`. */
   slotSegments: readonly string[];
-  /** The folders below it down to its page, as the scanner names them. */
+  /** The folders below it down to its page, as on disk. */
   folders: readonly string[];
-  /** The page's depth below the slot root, route groups included. */
-  pageDepth: number;
 };
 
-function isRouteGroupSegment(segment: string): boolean {
-  return segment.startsWith("(") && segment.endsWith(")");
-}
-
 /**
- * The slots the head renders a page in, from its sources: a slot source's
- * `routeSegments` are its page's folders below the slot (an intercept's are
- * its whole path), with an `@children` folder as Next.js's `(__SLOT__)`
- * segment. A fallback leaf closing a slot carries them as `slotRouteSegments`.
+ * The slots the head renders a page in, from its sources: a slot source, or a
+ * fallback leaf closing a slot, carries its page's folders below the slot as
+ * `slotPageSegments`. Without them, a slot source's `routeSegments` stand in.
  */
 function getActiveSlotBranches(
   sources: readonly FileBasedMetadataSource[],
@@ -218,32 +214,29 @@ function getActiveSlotBranches(
           ? undefined
           : source.slotSegments;
     if (!slotSegments) continue;
-    const routeSegments =
-      source.fallbackLeaf === "slot" ? (source.slotRouteSegments ?? []) : source.routeSegments;
-    const folders = (
-      routeSegmentsApply(routeSegments, slotSegments)
-        ? routeSegments.slice(slotSegments.length)
-        : routeSegments
-    ).map((segment) => (segment === "(__SLOT__)" ? "@children" : segment));
-    const pageDepth = Math.max(folders.length, source.slotTreePosition ?? 0);
+    const folders =
+      source.slotPageSegments ??
+      (source.fallbackLeaf === "slot"
+        ? []
+        : (routeSegmentsApply(source.routeSegments, slotSegments)
+            ? source.routeSegments.slice(slotSegments.length)
+            : source.routeSegments
+          ).map((segment) => (segment === "(__SLOT__)" ? "@children" : segment)));
     const key = slotSegments.join("/");
     const known = branches.get(key);
-    branches.set(key, {
-      slotSegments,
-      folders: known && known.folders.length > folders.length ? known.folders : folders,
-      pageDepth: Math.max(pageDepth, known?.pageDepth ?? 0),
-    });
+    if (!known || folders.length > known.folders.length) {
+      branches.set(key, { slotSegments, folders });
+    }
   }
   return branches;
 }
 
 /**
  * Whether a file's directory is on an active slot's branch: its slot folder
- * or one of the folders down to the slot's page. A slot's root page drops a
- * route group folder above it from its segments, so a route group folder
- * past the known ones counts while it stays above the page's depth. A
- * page-less `@children` folder, or a sibling folder, isn't on the branch:
- * next-app-loader only reads the folders that lead to the page it renders.
+ * or one of the folders down to the slot's page. A sibling folder, such as
+ * another route group at the slot root or a page-less `@children` folder,
+ * isn't: next-app-loader only reads the folders that lead to the page it
+ * renders.
  */
 function isOnActiveSlotBranch(
   routeSegments: readonly string[],
@@ -251,14 +244,9 @@ function isOnActiveSlotBranch(
 ): boolean {
   for (const branch of branches.values()) {
     if (!routeSegmentsApply(routeSegments, branch.slotSegments)) continue;
-    const folders = routeSegments.slice(branch.slotSegments.length);
-    if (folders.length > branch.pageDepth) continue;
-    const onBranch = folders.every((folder, index) =>
-      index < branch.folders.length
-        ? folder === branch.folders[index]
-        : isRouteGroupSegment(folder),
-    );
-    if (onBranch) return true;
+    if (routeSegmentsApply(branch.folders, routeSegments.slice(branch.slotSegments.length))) {
+      return true;
+    }
   }
   return false;
 }

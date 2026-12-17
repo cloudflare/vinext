@@ -69,7 +69,7 @@ type AppPageHeadSource = {
   slotTreePosition?: number;
   fallbackLeaf?: "children" | "default" | "slot";
   leafBranchSegments?: readonly string[];
-  slotRouteSegments?: readonly string[];
+  slotPageSegments?: readonly string[];
   boundarySegments?: readonly string[];
 };
 
@@ -96,10 +96,10 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
   fallbackLeaf?: "children" | "default" | "slot";
   leafBranchSegments?: readonly string[];
   /**
-   * A slot leaf's slot branch `routeSegments` (see AppPageHeadParallelRoute),
-   * whose folders down to the slot's page Next.js collects metadata files for.
+   * A slot branch's folders from the slot root to its page, on a slot source
+   * or a leaf closing a slot (see getSlotPageSegments).
    */
-  slotRouteSegments?: readonly string[];
+  slotPageSegments?: readonly string[];
   boundarySegments?: readonly string[];
 };
 
@@ -137,6 +137,12 @@ export type AppPageHeadParallelRoute<TModule extends AppPageHeadModule = AppPage
    * intercept's.
    */
   slotTreePositions?: readonly number[] | null;
+  /**
+   * The folders from the slot root to its page, as on disk: route groups and
+   * `@children` included, which a root page's `routeSegments` leave out.
+   * Unset for an intercept, whose `routeSegments` are its filesystem path.
+   */
+  slotPageSegments?: readonly string[] | null;
 };
 
 export type ActiveParallelRouteHeadInput<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -182,6 +188,8 @@ type AppPageHeadSlot<TModule extends AppPageHeadModule = AppPageHeadModule> = {
    * included, in the coordinates of `configLayoutTreePositions`.
    */
   pageTreePosition?: number | null;
+  /** The active page's folders below the slot root, as on disk. */
+  pageSegments?: readonly string[] | null;
   routeSegments?: readonly string[] | null;
 };
 
@@ -360,6 +368,8 @@ type AppPageHeadBranch<TModule extends AppPageHeadModule> = {
   segments: AppPageHeadSegment<TModule>[];
   /** A slot branch's place in the app tree (see AppPageHeadParallelRoute). */
   slotSegments?: readonly string[];
+  /** A slot branch's folders down to its page (see getSlotPageSegments). */
+  slotPageSegments?: readonly string[];
 };
 
 /**
@@ -634,6 +644,7 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
         ...(slot.routeSegments ? {} : { moduleRouteSegments }),
         routeSegments: slotRouteSegments,
         slotSegments,
+        ...(slot.page && slot.pageSegments ? { slotPageSegments: slot.pageSegments } : {}),
         slotTreePositions: [
           ...layoutTreePositions,
           ...(slot.page ? [pageTreePosition ?? moduleRouteSegments.length] : []),
@@ -1013,13 +1024,14 @@ function createSlotMetadataSources(
   results: readonly (readonly (Metadata | null)[])[],
 ): AppPageHeadSource[] {
   return results.flatMap((slotResults, index) => {
-    const { routeSegments, segments, slotSegments } = slots[index];
+    const { routeSegments, segments, slotPageSegments, slotSegments } = slots[index];
     return slotResults.map((metadata, segmentIndex) => {
       const slotTreePosition = segments[segmentIndex]?.slotTreePosition;
       return {
         metadata,
         routeSegments,
         ...(slotSegments ? { slotSegments } : {}),
+        ...(slotPageSegments ? { slotPageSegments } : {}),
         ...(slotTreePosition === undefined ? {} : { slotTreePosition }),
       };
     });
@@ -1154,6 +1166,30 @@ function placeRouteSegmentFiles<TModule extends AppPageHeadModule>(
   });
 }
 
+/**
+ * A slot branch's folders from the slot root to its page, whose metadata
+ * files Next.js collects (next-app-loader reads only the folders that lead to
+ * the page it renders). An intercept's come from its filesystem path, with an
+ * `@children` folder stored as its `(__SLOT__)` segment.
+ */
+export function getSlotPageSegments(
+  parallelRoute: Pick<
+    AppPageHeadParallelRoute<AppPageHeadModule>,
+    "routeSegments" | "slotPageSegments" | "slotSegments"
+  >,
+  fallbackRouteSegments: readonly string[],
+): readonly string[] | undefined {
+  const { slotSegments } = parallelRoute;
+  if (!slotSegments) return undefined;
+  if (parallelRoute.slotPageSegments) return parallelRoute.slotPageSegments;
+  const routeSegments = parallelRoute.routeSegments ?? fallbackRouteSegments;
+  return (
+    routeSegmentsApply(routeSegments, slotSegments)
+      ? routeSegments.slice(slotSegments.length)
+      : routeSegments
+  ).map((segment) => (segment === "(__SLOT__)" ? "@children" : segment));
+}
+
 function slotTreePositionAt(
   parallelRoute: AppPageHeadParallelRoute<AppPageHeadModule>,
   index: number,
@@ -1203,10 +1239,12 @@ function createParallelRouteHeadBranch<TModule extends AppPageHeadModule>(
       ...slotTreePositionAt(parallelRoute, segments.length),
     });
   }
+  const slotPageSegments = getSlotPageSegments(parallelRoute, fallbackRouteSegments);
   return {
     routeSegments,
     segments,
     ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+    ...(slotPageSegments ? { slotPageSegments } : {}),
   };
 }
 
@@ -1447,7 +1485,7 @@ function toOrderedHeadSource(
     ...(source.slotTreePosition === undefined ? {} : { slotTreePosition: source.slotTreePosition }),
     ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
     ...(source.leafBranchSegments ? { leafBranchSegments: source.leafBranchSegments } : {}),
-    ...(source.slotRouteSegments ? { slotRouteSegments: source.slotRouteSegments } : {}),
+    ...(source.slotPageSegments ? { slotPageSegments: source.slotPageSegments } : {}),
     ...(source.boundarySegments ? { boundarySegments: source.boundarySegments } : {}),
   };
 }

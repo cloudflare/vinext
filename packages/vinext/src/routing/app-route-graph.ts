@@ -1703,6 +1703,19 @@ export function findSlotPageTreePosition(
     : null;
 }
 
+/**
+ * The folders from a slot's root to its active page, as on disk: route groups
+ * and `@children` included, unlike a root page's `routeSegments`. They are the
+ * loader-tree segments whose metadata files Next.js collects for the slot.
+ */
+export function findSlotPageSegments(
+  slot: Pick<ParallelSlot, "ownerDir" | "pagePath">,
+): string[] | null {
+  if (!slot.pagePath) return null;
+  const relativeDir = path.relative(slot.ownerDir, path.dirname(slot.pagePath));
+  return relativeDir ? relativeDir.split(path.sep).filter(Boolean) : [];
+}
+
 function findSlotLoadingEntries(
   slotDir: string,
   pagePath: string | null,
