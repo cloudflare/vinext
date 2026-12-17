@@ -159,6 +159,7 @@ export function isPagesResponseStageProps(value: unknown): value is WorkerRespon
       (Array.isArray(options.noFallbackRoutes) &&
         options.noFallbackRoutes.every((pattern) => typeof pattern === "string"))) &&
     (options.reportNoFallback === undefined || typeof options.reportNoFallback === "boolean") &&
-    (options.noFallbackRejected === undefined || typeof options.noFallbackRejected === "string")
+    (options.noFallbackRejected === undefined || typeof options.noFallbackRejected === "string") &&
+    (options.isRscRequest === undefined || typeof options.isRscRequest === "boolean")
   );
 }

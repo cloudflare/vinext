@@ -160,17 +160,17 @@ export function isNonHtmlSubresourceRequest(
  * !isRSCRequest`, then `isNonHtmlSecFetchDest()`. A `_next/data` request is a
  * data request there only for a page with getStaticProps or
  * getServerSideProps (`isSSG || hasServerProps`), so `isPageDataRequest` is
- * that. A request with `RSC: 1` is an RSC request.
+ * that. `isRscRequest` is whether the request had `RSC: 1` before middleware.
  *
  * @see packages/next/src/server/base-server.ts in `.nextjs-ref`
  */
 export function isPages404SubresourceRequest(
   method: string | undefined,
   secFetchDest: string | string[] | null | undefined,
-  rsc: string | string[] | null | undefined,
+  isRscRequest: boolean,
   isPageDataRequest: boolean,
 ): boolean {
-  return !isPageDataRequest && rsc !== "1" && isNonHtmlSubresourceRequest(method, secFetchDest);
+  return !isPageDataRequest && !isRscRequest && isNonHtmlSubresourceRequest(method, secFetchDest);
 }
 
 /**

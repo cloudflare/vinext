@@ -425,7 +425,7 @@ export async function renderPagesFallback(
       isPages404SubresourceRequest(
         renderRequest.method,
         renderRequest.headers.get("sec-fetch-dest"),
-        renderRequest.headers.get("rsc"),
+        renderRequest.headers.get("rsc") === "1",
         isDataRequest &&
           (pageMatch.route.dataKind === "static" || pageMatch.route.dataKind === "server"),
       )

@@ -756,7 +756,7 @@ export function createSSRHandler(
      */
     isDataReq: boolean = false,
     originalUrl: string = url,
-    noFallback?: {
+    renderOptions?: {
       /** Patterns of `fallback: false` routes that rejected this path; matching skips them. */
       excludedPatterns?: readonly string[];
       /**
@@ -764,10 +764,15 @@ export function createSSRHandler(
        * is written. Resolves true once routing went on to answer the request.
        */
       resume?: (pattern: string) => Promise<boolean>;
+      /**
+       * Whether the request had `RSC: 1` before middleware, when a
+       * `skipProxyUrlNormalize` request-header override changed it.
+       */
+      isRscRequest?: boolean;
     },
   ): Promise<void> => {
-    const noFallbackRoutes = noFallback?.excludedPatterns?.length
-      ? new Set(noFallback.excludedPatterns)
+    const noFallbackRoutes = renderOptions?.excludedPatterns?.length
+      ? new Set(renderOptions.excludedPatterns)
       : null;
     const _reqStart = now();
     let _compileEnd: number | undefined;
@@ -994,7 +999,7 @@ export function createSSRHandler(
           isPages404SubresourceRequest(
             req.method,
             req.headers["sec-fetch-dest"],
-            req.headers.rsc,
+            renderOptions?.isRscRequest ?? req.headers.rsc === "1",
             isDataReq &&
               (typeof pageModule.getStaticProps === "function" ||
                 typeof pageModule.getServerSideProps === "function"),
@@ -1146,7 +1151,7 @@ export function createSSRHandler(
             // Next.js throws `NoFallbackError` here and routes the request on
             // to the next matching route (router-server.ts). This page's 404
             // answers only when the request pipeline finds none.
-            if (await noFallback?.resume?.(route.pattern)) return;
+            if (await renderOptions?.resume?.(route.pattern)) return;
             // Nothing else answers, so Next.js reaches router-server.ts's 404
             // case, where a subresource gets the plain-text 404.
             if (isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])) {

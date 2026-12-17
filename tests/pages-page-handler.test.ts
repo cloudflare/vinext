@@ -755,6 +755,25 @@ describe("createPagesPageHandler — status pages", () => {
     expect(res.status).toBe(status);
   });
 
+  // The request pipeline passes the RSC classification made before middleware
+  // when a `skipProxyUrlNormalize` override removed `RSC`, as Next.js's /404
+  // check reads the `isRSCRequest` metadata stored before middleware.
+  it.each([
+    [undefined, "text/plain; charset=utf-8"],
+    [true, "text/html"],
+  ])(
+    "classifies a /404 subresource request with isRscRequest %s",
+    async (isRscRequest, contentType) => {
+      const handler = createPagesPageHandler(makeOpts({ pageRoutes: [makeRoute("/404")] }));
+      const request = new Request("http://localhost/404", {
+        headers: { "Sec-Fetch-Dest": "image" },
+      });
+      const res = await handler(request, "/404", null, null, { isRscRequest });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("content-type")).toContain(contentType);
+    },
+  );
+
   // Next.js only seeds the status page's res, so a status `_app` sets wins.
   it.each(["/404", "/500"])("keeps a status _app sets on a direct %s request", async (pattern) => {
     const AppComponent = Object.assign(() => null, {

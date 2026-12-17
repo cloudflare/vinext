@@ -437,6 +437,8 @@ type RenderPageOptions = {
   reportNoFallback?: boolean;
   /** Pattern of a `fallback: false` route already known to reject this path. */
   noFallbackRejected?: string;
+  /** The request's RSC classification before middleware, when its override changed `RSC`. */
+  isRscRequest?: boolean;
   err?: unknown;
 };
 
@@ -760,7 +762,7 @@ export function createPagesPageHandler(
       isPages404SubresourceRequest(
         request.method,
         request.headers.get("sec-fetch-dest"),
-        request.headers.get("rsc"),
+        options?.isRscRequest ?? request.headers.get("rsc") === "1",
         isDataReq && (isStaticPropsRoute || typeof pageModule.getServerSideProps === "function"),
       )
     ) {

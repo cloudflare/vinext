@@ -137,6 +137,12 @@ export type PagesRenderOptions = {
    * `getStaticPaths()` again.
    */
   noFallbackRejected?: string;
+  /**
+   * Whether the request was an RSC request (`RSC: 1`) before middleware, set
+   * only when a `skipProxyUrlNormalize` request-header override changed `RSC`.
+   * Next.js's /404 page check reads the classification made before middleware.
+   */
+  isRscRequest?: boolean;
 };
 
 export type FilesystemRoutePhase = "direct" | "beforeFiles" | "afterFiles" | "fallback";
@@ -811,12 +817,23 @@ export async function runPagesRequest(
   }
 
   // Step 6: Unpack middleware request headers
+  // Next.js classifies an RSC request before middleware runs (base-server.ts
+  // `handleRSCRequest` stores `isRSCRequest`), and its /404 page check reads
+  // that, so a `skipProxyUrlNormalize` override that changes `RSC` downstream
+  // doesn't reclassify the request.
+  const isRscRequest = request.headers.get("rsc") === "1";
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
     middlewareHeaders,
     request,
     !skipProxyUrlNormalize,
   );
   request = postMwReq;
+  // Render options carry that classification only when middleware's override
+  // changed the header; otherwise the page handler reads it from the request.
+  const withRscClassification = (
+    options: PagesRenderOptions | undefined,
+  ): PagesRenderOptions | undefined =>
+    isRscRequest === (request.headers.get("rsc") === "1") ? options : { ...options, isRscRequest };
 
   if (deps.dataNotFoundResponse && resolvedUrl === originalResolvedUrl) {
     // Next.js reaches router-server.ts's 404 case with the request headers
@@ -1202,6 +1219,14 @@ export async function runPagesRequest(
 
   // Step 13: Render + fallback rewrites
   if (typeof deps.renderPage === "function") {
+    const depsRenderPage = deps.renderPage;
+    const renderPage = (
+      renderRequest: Request,
+      renderUrl: string,
+      options: PagesRenderOptions | undefined,
+      headers: Headers,
+    ): Promise<Response> =>
+      depsRenderPage(renderRequest, renderUrl, withRscClassification(options), headers);
     // Reuse the Step 12 match unless afterFiles changed the pathname.
     let renderPageMatch = pageMatch;
     if (
@@ -1239,7 +1264,7 @@ export async function runPagesRequest(
     if (renderPageMatch) {
       setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
     }
-    let response = await deps.renderPage(request, resolvedUrl, initialRenderOptions, stagedHeaders);
+    let response = await renderPage(request, resolvedUrl, initialRenderOptions, stagedHeaders);
 
     // Fallback rewrites if 404 + deferred
     let matchedFallbackRewrite = false;
@@ -1271,7 +1296,7 @@ export async function runPagesRequest(
         if (renderPageMatch) {
           setFrameworkRequestRoute(matchedPathnameForRoute(renderPageMatch.route.pattern));
         }
-        response = await deps.renderPage(
+        response = await renderPage(
           request,
           resolvedUrl,
           reportsNoFallback(renderPageMatch) ? { reportNoFallback: true } : undefined,
@@ -1321,7 +1346,7 @@ export async function runPagesRequest(
         resumedPastNoFallback = true;
       }
       stagedHeaders = headersFromRecord(middlewareHeaders);
-      response = await deps.renderPage(
+      response = await renderPage(
         request,
         resolvedUrl,
         resumed
@@ -1354,7 +1379,7 @@ export async function runPagesRequest(
 
     // Deferred 404 re-render
     if (response.status === 404 && shouldDeferErrorPageOnMiss && !matchedFallbackRewrite) {
-      response = await deps.renderPage(request, resolvedUrl, undefined, stagedHeaders);
+      response = await renderPage(request, resolvedUrl, undefined, stagedHeaders);
     }
 
     // The page handler answers a subresource that reaches Next.js's 404 case
@@ -1371,7 +1396,7 @@ export async function runPagesRequest(
           isPages404SubresourceRequest(
             request.method,
             secFetchDest,
-            request.headers.get("rsc"),
+            isRscRequest,
             isDataReq &&
               (renderPageMatch.route.dataKind === "static" ||
                 renderPageMatch.route.dataKind === "server"),
@@ -1464,12 +1489,13 @@ export async function runPagesRequest(
   const devRenderIntent = (): PagesPipelineResult => ({
     type: "render",
     resolvedUrl,
-    renderOptions:
+    renderOptions: withRscClassification(
       noFallbackRoutes.length > 0
         ? { ...(isDataReq ? { isDataReq: true } : {}), noFallbackRoutes: [...noFallbackRoutes] }
         : isDataReq
           ? { isDataReq: true }
           : undefined,
+    ),
     // A resumed intent's headers replace the flushed ones, so keep each set.
     stagedHeaders: { ...middlewareHeaders },
     requestHeaders: request.headers,

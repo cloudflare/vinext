@@ -569,6 +569,47 @@ describe("middleware", () => {
     },
   );
 
+  // Next.js's /404 page check reads the RSC classification handleRSCRequest
+  // stored before middleware (base-server.ts), so an override that removes
+  // `RSC` under `skipProxyUrlNormalize` doesn't make the RSC request a
+  // subresource 404, while the render still sees the header removed.
+  it.each([
+    [{ RSC: "1" }, true],
+    [{}, false],
+  ])(
+    "classifies a /404 rewrite by the RSC header before middleware (%o)",
+    async (rscHeader, isRscRequest) => {
+      const renderPage = makeRenderPage(404, "<html>404</html>");
+      const result = await runPagesRequest(
+        makeRequest("/mw-override-404", { ...rscHeader, "Sec-Fetch-Dest": "image" }),
+        baseDeps({
+          skipProxyUrlNormalize: true,
+          hasMiddleware: true,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            rewriteUrl: "/404",
+            responseHeaders: [
+              ["x-middleware-override-headers", "sec-fetch-dest"],
+              ["x-middleware-request-sec-fetch-dest", "image"],
+            ],
+          }),
+          matchPageRoute: vi.fn().mockReturnValue({ route: { isDynamic: false, pattern: "/404" } }),
+          renderPage,
+        }),
+      );
+      expect(renderPage).toHaveBeenCalledTimes(1);
+      const [rendered, , options] = renderPage.mock.calls[0];
+      expect(rendered.headers.get("rsc")).toBeNull();
+      expect(options?.isRscRequest).toBe(isRscRequest ? true : undefined);
+      expect(result.type).toBe("response");
+      if (result.type !== "response") return;
+      expect(result.response.status).toBe(404);
+      await expect(result.response.text()).resolves.toBe(
+        isRscRequest ? "<html>404</html>" : "Not Found",
+      );
+    },
+  );
+
   // A Pages Worker returns the pipeline's Response as built, and its response
   // stage has already dropped the page handler's HEAD body.
   it.each([
