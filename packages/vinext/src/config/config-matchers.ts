@@ -361,6 +361,7 @@ function shouldEvaluateRule(ruleBasePath: false | undefined, state: BasePathMatc
 export function applyMiddlewareRequestHeaders(
   middlewareHeaders: Record<string, string | string[]>,
   request: Request,
+  keepFlightHeaders: boolean,
 ): { request: Request; postMwReqCtx: RequestContext } {
   const nextHeaders = buildRequestHeadersFromMiddlewareResponse(request.headers, middlewareHeaders);
   const unconsumedRequestHeaders = getUnconsumedMiddlewareRequestHeaders(middlewareHeaders);
@@ -379,10 +380,13 @@ export function applyMiddlewareRequestHeaders(
     // Like Next.js (`server/web/adapter.ts`: "Flight headers are not
     // overridable / removable so they are applied at the end"), the
     // request's flight headers survive middleware's request-header override,
-    // so an RSC request stays one.
-    for (const name of FLIGHT_HEADERS) {
-      const value = request.headers.get(name);
-      if (value !== null) nextHeaders.set(name, value);
+    // so an RSC request stays one. Next.js does this only without
+    // `skipProxyUrlNormalize`, which leaves them to middleware.
+    if (keepFlightHeaders) {
+      for (const name of FLIGHT_HEADERS) {
+        const value = request.headers.get(name);
+        if (value !== null) nextHeaders.set(name, value);
+      }
     }
     // Headers may be immutable (Workers), so always clone via new Headers().
     const source = request;

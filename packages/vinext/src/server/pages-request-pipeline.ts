@@ -291,6 +291,11 @@ export type PagesPipelineDeps = {
   trailingSlash: boolean;
   /** next.config `skipTrailingSlashRedirect`: serve both slash forms without a 308. */
   skipTrailingSlashRedirect?: boolean;
+  /**
+   * next.config `skipProxyUrlNormalize`: as in Next.js's middleware adapter,
+   * middleware's request-header override may then remove flight headers.
+   */
+  skipProxyUrlNormalize?: boolean;
   i18nConfig: NextI18nConfig | null;
   configRedirects: NextRedirect[];
   configRewrites: {
@@ -519,6 +524,7 @@ export async function runPagesRequest(
     basePath,
     trailingSlash,
     skipTrailingSlashRedirect,
+    skipProxyUrlNormalize,
     i18nConfig,
     configRedirects,
     configRewrites,
@@ -808,6 +814,7 @@ export async function runPagesRequest(
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
     middlewareHeaders,
     request,
+    !skipProxyUrlNormalize,
   );
   request = postMwReq;
 

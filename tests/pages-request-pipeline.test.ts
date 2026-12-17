@@ -535,6 +535,40 @@ describe("middleware", () => {
     await expect(deleted.response.text()).resolves.toBe("{}");
   });
 
+  // Next.js server/web/adapter.ts: "Flight headers are not overridable /
+  // removable", except with `skipProxyUrlNormalize`, where middleware sees
+  // them and its request-header override decides them like any other.
+  it.each([
+    [false, "1"],
+    [true, null],
+  ])(
+    "keeps flight headers over middleware's request-header override (skipProxyUrlNormalize: %s)",
+    async (skipProxyUrlNormalize, rsc) => {
+      const renderPage = makeRenderPage();
+      await runPagesRequest(
+        makeRequest("/about", { RSC: "1", "Next-Router-Prefetch": "1" }),
+        baseDeps({
+          skipProxyUrlNormalize,
+          hasMiddleware: true,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            // The override list leaves the flight headers out, which deletes them.
+            responseHeaders: [
+              ["x-middleware-override-headers", "x-added"],
+              ["x-middleware-request-x-added", "1"],
+            ],
+          }),
+          renderPage,
+        }),
+      );
+      expect(renderPage).toHaveBeenCalledTimes(1);
+      const rendered = renderPage.mock.calls[0][0];
+      expect(rendered.headers.get("x-added")).toBe("1");
+      expect(rendered.headers.get("rsc")).toBe(rsc);
+      expect(rendered.headers.get("next-router-prefetch")).toBe(rsc);
+    },
+  );
+
   // A Pages Worker returns the pipeline's Response as built, and its response
   // stage has already dropped the page handler's HEAD body.
   it.each([
