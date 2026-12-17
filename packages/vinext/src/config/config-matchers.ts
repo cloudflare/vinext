@@ -361,7 +361,8 @@ function shouldEvaluateRule(ruleBasePath: false | undefined, state: BasePathMatc
 export function applyMiddlewareRequestHeaders(
   middlewareHeaders: Record<string, string | string[]>,
   request: Request,
-  keepFlightHeaders: boolean,
+  // False under next.config `skipProxyUrlNormalize`.
+  keepFlightHeaders = true,
 ): { request: Request; postMwReqCtx: RequestContext } {
   const nextHeaders = buildRequestHeadersFromMiddlewareResponse(request.headers, middlewareHeaders);
   const unconsumedRequestHeaders = getUnconsumedMiddlewareRequestHeaders(middlewareHeaders);
