@@ -765,6 +765,30 @@ const _gFetch = globalThis as unknown as Record<PropertyKey, unknown>;
 const originalFetch: typeof globalThis.fetch = (_gFetch[_ORIG_FETCH_KEY] ??=
   globalThis.fetch) as typeof globalThis.fetch;
 
+// workerd's fetch() and Request reject every `cache` mode except "no-store"
+// and "no-cache" with `TypeError: Unsupported cache mode`, but a Next.js app
+// passes "force-cache" (and others) to steer the data cache. Next.js deletes
+// `init.cache` on the edge runtime for the same reason ("Cloudflare Workers
+// will throw an error", server/lib/patch-fetch.ts). The modes workerd supports
+// are kept, so the platform still applies them.
+// https://developers.cloudflare.com/workers/runtime-apis/request/#the-cache-property
+// `WebSocketPair` identifies workerd under any compatibility flags, and is
+// absent when a Worker build runs on Node through `vinext start`.
+const isWorkerdRuntime = "WebSocketPair" in globalThis;
+
+function toRuntimeFetchInit(init: RequestInit | undefined): RequestInit | undefined {
+  if (
+    !isWorkerdRuntime ||
+    init?.cache === undefined ||
+    init.cache === "no-store" ||
+    init.cache === "no-cache"
+  ) {
+    return init;
+  }
+  const { cache: _cache, ...rest } = init;
+  return rest;
+}
+
 const _noop = (): void => {};
 
 let _responseBodyRegistry: FinalizationRegistry<WeakRef<ReadableStream<Uint8Array>>> | undefined;
@@ -1172,6 +1196,7 @@ function dedupeFetch(
   input: string | URL | Request,
   init: RequestInit | undefined,
 ): Promise<Response> {
+  init = toRuntimeFetchInit(init);
   const state = _getState();
   const afterContext = isInsideUnifiedScope() ? getRequestContext().afterContext : null;
   // Once the request's dedupe entries have been released, at response close or
@@ -1347,7 +1372,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       nextOpts?.revalidate === 0
     ) {
       // Strip the `next` property before passing to real fetch
-      const cleanInit = stripNextFromInit(init, cacheDirective);
+      const cleanInit = stripNextFromInit(init);
       markUncachedFetchForPageOutput(input);
       return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", skipReason);
     }
@@ -1376,7 +1401,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       nextOpts?.revalidate === false ||
       (typeof nextOpts?.revalidate === "number" && nextOpts.revalidate > 0);
     if (!hasExplicitCacheOpt && hasAuthHeaders(input, init)) {
-      const cleanInit = stripNextFromInit(init, cacheDirective);
+      const cleanInit = stripNextFromInit(init);
       recordDynamicFetchObservation(input);
       return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "auto no cache");
     }
@@ -1403,7 +1428,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
       if (tags.length > 0) {
         const routeRevalidate = _getState().currentFetchRevalidate;
         if (routeRevalidate === 0) {
-          const cleanInit = stripNextFromInit(init, cacheDirective);
+          const cleanInit = stripNextFromInit(init);
           markUncachedFetchForPageOutput(input);
           return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "revalidate: 0");
         }
@@ -1413,7 +1438,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
             : routeRevalidate;
       } else {
         // next: {} with no revalidate or tags — pass through
-        const cleanInit = stripNextFromInit(init, cacheDirective);
+        const cleanInit = stripNextFromInit(init);
         recordDynamicFetchObservation(input);
         return recordFetchOutcome(await dedupeFetch(input, cleanInit), "skip", "auto no cache");
       }
@@ -1445,16 +1470,13 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     const softTags = _getState().currentFetchSoftTags;
     let fetchInit: RequestInit | undefined;
-    ({ input, init: fetchInit } = snapshotFetchRequest(
-      input,
-      stripNextFromInit(init, cacheDirective),
-    ));
+    ({ input, init: fetchInit } = snapshotFetchRequest(input, stripNextFromInit(init)));
     const initBody = fetchInit.body;
     if (initBody !== undefined && initBody !== null && !isKeyableInitBody(initBody)) {
       // Any other body (an async iterable, or an object the runtime converts
       // to a string) is built into a Request as fetch itself would, and that
       // Request's bytes are keyed and it is sent.
-      input = new Request(input, fetchInit);
+      input = new Request(input, toRuntimeFetchInit(fetchInit));
       builtBodyRequests.add(input);
       fetchInit = {};
     }
@@ -1463,13 +1485,13 @@ function createPatchedFetch(): typeof globalThis.fetch {
       cacheKey = await buildFetchCacheKey(input, fetchInit);
       // Cache-key generation may consume and stash request bodies on fetchInit;
       // normalize again so the real fetch receives the restored body.
-      fetchInit = stripNextFromInit(fetchInit, cacheDirective);
+      fetchInit = stripNextFromInit(fetchInit);
     } catch (err) {
       if (
         err instanceof BodyTooLargeForCacheKeyError ||
         err instanceof SkipCacheKeyGenerationError
       ) {
-        fetchInit = stripNextFromInit(fetchInit, cacheDirective);
+        fetchInit = stripNextFromInit(fetchInit);
         // The developer opted into caching but we couldn't build a cache key
         // (body too large / unserializable). That is an internal vinext
         // limitation, not an explicit uncached-fetch decision, so additionally
@@ -1548,7 +1570,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
         // Background refetch — deduped so only one in-flight refetch runs
         // per cache key, preventing thundering herd on popular endpoints.
         if (!pendingRefetches.has(cacheKey)) {
-          const refetchPromise = originalFetch(input, fetchInit)
+          const refetchPromise = originalFetch(input, toRuntimeFetchInit(fetchInit))
             .then(async (freshResp) => {
               await writeFetchCacheResponse(handler, cacheKey, freshResp, tags, revalidateSeconds, {
                 cloneForReturn: false,
@@ -1600,7 +1622,7 @@ function createPatchedFetch(): typeof globalThis.fetch {
 
     // Cache miss — fetch from network
     const response = await (mustBypassPendingRevalidation
-      ? originalFetch(input, fetchInit)
+      ? originalFetch(input, toRuntimeFetchInit(fetchInit))
       : dedupeFetch(input, fetchInit));
 
     const cacheValue = await buildFetchCacheValue(response, tags, revalidateSeconds);
@@ -1636,19 +1658,17 @@ function createPatchedFetch(): typeof globalThis.fetch {
  * Strip the `next` property from RequestInit before passing to real fetch.
  * The `next` property is not a standard fetch option and would cause warnings
  * in some environments.
+ *
+ * The segment's fetchCache mode is never written into the init: like Next.js
+ * (server/lib/patch-fetch.ts), it only steers the data cache, and the request
+ * keeps the caller's own `cache` option.
  */
-function stripNextFromInit(
-  init?: RequestInit,
-  cacheOverride?: RequestCache,
-): RequestInit | undefined {
+function stripNextFromInit(init?: RequestInit): RequestInit | undefined {
   if (!init) {
-    return cacheOverride === undefined ? undefined : { cache: cacheOverride };
+    return undefined;
   }
   const castInit = init as ExtendedRequestInit;
   const { next: _next, _ogBody, ...rest } = castInit;
-  if (cacheOverride !== undefined) {
-    rest.cache = cacheOverride;
-  }
   // Restore the original body if it was stashed by serializeBody (e.g. after
   // consuming a ReadableStream for cache key generation).
   if (_ogBody !== undefined) {
