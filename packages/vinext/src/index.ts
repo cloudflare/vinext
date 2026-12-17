@@ -2319,6 +2319,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // In App Router builds only `rsc` owns the app's request/response stages;
     // auxiliary Workers are also server environments but must keep their own entries.
     isServerEnvironment(environment) && (!hasAppDir || environment.name === "rsc");
+  // The environment whose output directory gets vinext-server.json. App Router
+  // metadata belongs to its RSC build. Pages Router may use Vite's `ssr`
+  // environment or a platform-owned server environment such as the one
+  // created by the Cloudflare Vite plugin.
+  const writesServerManifest = (environment: Parameters<typeof isServerEnvironment>[0]): boolean =>
+    hasAppDir ? environment.name === "rsc" : isServerEnvironment(environment);
   let warnedInlineNextConfigOverride = false;
   let hasNitroPlugin = false;
   let nitroHostRuntime: "node" | "worker" = "node";
@@ -9616,20 +9622,20 @@ export const loadServerActionClient = ${
       name: "vinext:server-manifest",
       apply: "build" as const,
       enforce: "post" as const,
+      buildStart() {
+        // Fail before bundling when the environment's `build.manifest` would
+        // collide with vinext-server.json, instead of after it.
+        const environment = this.environment;
+        if (environment && writesServerManifest(environment)) {
+          serverManifestViteManifestField(environment.config.build.manifest);
+        }
+      },
       writeBundle: {
         sequential: true,
         order: "post" as const,
         handler(options: { dir?: string }) {
           const environment = this.environment;
-          // App Router metadata belongs to its RSC build. Pages Router may use
-          // Vite's `ssr` environment or a platform-owned server environment
-          // such as the one created by the Cloudflare Vite plugin.
-          if (
-            !environment ||
-            (hasAppDir ? environment.name !== "rsc" : !isServerEnvironment(environment))
-          ) {
-            return;
-          }
+          if (!environment || !writesServerManifest(environment)) return;
 
           const outDir = options.dir;
           if (!outDir) return;

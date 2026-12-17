@@ -48,6 +48,9 @@ export function readServerRuntimeOutputDirs(serverDir: string, root: string): st
     .map((outputDir) => path.resolve(root, outputDir));
 }
 
+/** vinext's own metadata file in a server environment's output directory. */
+const SERVER_MANIFEST_FILE = "vinext-server.json";
+
 /** Where Vite writes an environment's manifest when `build.manifest` is `true`. */
 const DEFAULT_VITE_MANIFEST_FILE = ".vite/manifest.json";
 
@@ -61,6 +64,14 @@ export function serverManifestViteManifestField(manifest: boolean | string | und
 } {
   if (typeof manifest !== "string") return {};
   const file = path.normalize(manifest);
+  // vinext writes vinext-server.json into the same directory after Vite emits
+  // the manifest, so a manifest at that path would be overwritten. Compared
+  // case-insensitively, since macOS and Windows file systems are.
+  if (file.toLowerCase() === SERVER_MANIFEST_FILE) {
+    throw new Error(
+      `[vinext] The server environment's \`build.manifest\` is set to "${manifest}", which is vinext's own ${SERVER_MANIFEST_FILE}. Set \`build.manifest\` to \`true\` or another path.`,
+    );
+  }
   return file === DEFAULT_VITE_MANIFEST_FILE ? {} : { viteManifest: file };
 }
 
@@ -73,7 +84,7 @@ export function serverManifestViteManifestField(manifest: boolean | string | und
 export function resolveBuiltViteManifestPath(serverDir: string): string {
   const defaultPath = path.join(serverDir, DEFAULT_VITE_MANIFEST_FILE);
   const manifest = readJsonFile<{ viteManifest?: unknown }>(
-    path.join(serverDir, "vinext-server.json"),
+    path.join(serverDir, SERVER_MANIFEST_FILE),
   );
   const recorded = manifest?.viteManifest;
   if (typeof recorded !== "string" || recorded.length === 0) return defaultPath;

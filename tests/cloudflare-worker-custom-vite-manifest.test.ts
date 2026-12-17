@@ -11,7 +11,7 @@
  *
  * The build runs from the app's root, as the deploy does: Vite keys virtual
  * entries such as the App handler relative to the working directory of the
- * process's first build, so this file holds a single build.
+ * process's first build, so the build whose output is checked runs first.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -63,7 +63,8 @@ describe("Cloudflare Worker Vite manifest at a custom build.manifest path", () =
     for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("is found by the warm-cache deploy and by prerender", async () => {
+  /** Build an isolated copy of the fixture with the Worker's `build.manifest`. */
+  async function buildWithWorkerManifest(manifest: string): Promise<string> {
     const root = await createIsolatedFixture(
       CF_APP_FIXTURE_DIR,
       "vinext-cf-worker-custom-manifest-",
@@ -78,7 +79,7 @@ describe("Cloudflare Worker Vite manifest at a custom build.manifest path", () =
       root,
       configFile: false,
       // The user's own setting on the App Router Worker environment.
-      environments: { rsc: { build: { manifest: "worker-manifest.json" } } },
+      environments: { rsc: { build: { manifest } } },
       plugins: [
         vinext({ appDir: root, cache: { cdn: workersCacheCdnAdapter() } }),
         withoutPluginWorkerManifest(
@@ -97,6 +98,12 @@ describe("Cloudflare Worker Vite manifest at a custom build.manifest path", () =
     } finally {
       process.chdir(previousCwd);
     }
+    return root;
+  }
+
+  // Runs first: the App handler's manifest key depends on the first build.
+  it("is found by the warm-cache deploy and by prerender", async () => {
+    const root = await buildWithWorkerManifest("worker-manifest.json");
 
     const serverDir = path.join(root, "dist/server");
     // Vite writes the Worker manifest where the user asked, and only there.
@@ -118,5 +125,13 @@ describe("Cloudflare Worker Vite manifest at a custom build.manifest path", () =
         "wrangler",
       ),
     ).not.toThrow();
+  }, 240_000);
+
+  // vinext writes vinext-server.json next to the Worker after Vite emits the
+  // manifest, so a manifest at that path would be overwritten by metadata.
+  it("rejects a path that collides with vinext-server.json", async () => {
+    await expect(buildWithWorkerManifest("./vinext-server.json")).rejects.toThrow(
+      /`build\.manifest` is set to "\.\/vinext-server\.json", which is vinext's own vinext-server\.json/,
+    );
   }, 240_000);
 });
