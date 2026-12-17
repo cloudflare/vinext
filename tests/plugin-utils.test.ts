@@ -196,6 +196,15 @@ describe("plugin module utilities", () => {
     expect(
       findCloudflareEntryWorkerEnvironment({ worker: worker(), aux_worker: worker(true) }),
     ).toBeUndefined();
+    // User overrides on every 2.x Worker can form the 1.x pattern: when it
+    // points away from `ssr`, the layout is ambiguous.
+    expect(
+      findCloudflareEntryWorkerEnvironment({ ssr: worker(false), aux_worker: worker(true) }),
+    ).toBeUndefined();
+    // Both rules agree on `ssr`.
+    expect(
+      findCloudflareEntryWorkerEnvironment({ ssr: worker(true), aux_worker: worker(false) }),
+    ).toBe("ssr");
     expect(
       findCloudflareEntryWorkerEnvironment({
         ssr: worker(),

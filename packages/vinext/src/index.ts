@@ -6873,7 +6873,7 @@ export const loadServerActionClient = ${
             if (serverNames.length > 1) {
               console.warn(
                 `[vinext] Could not tell which Cloudflare Worker environment bundles the Pages Router app among ${serverNames.map((name) => JSON.stringify(name)).join(", ")}, so vinext's server entries are added to all of them. ` +
-                  'Name the entry Worker\'s environment "ssr" with cloudflare({ viteEnvironment: { name: "ssr" } }).',
+                  'Name the entry Worker\'s environment "ssr" with cloudflare({ viteEnvironment: { name: "ssr" } }), and don\'t set `build.manifest: true` on an auxiliary Worker\'s environment.',
               );
             }
           }

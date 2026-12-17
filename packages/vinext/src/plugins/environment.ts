@@ -64,14 +64,15 @@ export function serverEnvironmentNames(
  * `{ index: "virtual:cloudflare/worker-entry" }` as its build input;
  * `childEnvironments` and environments the plugin didn't create (even with an
  * input of their own) don't have it, so only environments with that input are
- * candidates. The manifest
- * flags are trusted only in the full 1.x pattern (every candidate has a
- * boolean, exactly one `true`): with 2.x, a user can set
- * `environments.<aux>.build.manifest` on auxiliary Workers while the `ssr`
- * entry Worker leaves it unset.
+ * candidates. The manifest flags are trusted only in the full 1.x pattern
+ * (every candidate has a boolean, exactly one `true`), and only when they
+ * don't point away from an `ssr` candidate: with 2.x, a user can set
+ * `environments.<name>.build.manifest` on any Worker environment, the `ssr`
+ * entry Worker included.
  *
- * Returns `undefined` when there is no server environment, or when several
- * match neither rule (a custom `viteEnvironment.name` with 2.x).
+ * Returns `undefined` when there is no server environment, when several
+ * match neither rule (a custom `viteEnvironment.name` with 2.x), or when the
+ * manifest flags pick a Worker other than an `ssr` candidate.
  */
 export function findCloudflareEntryWorkerEnvironment(
   environments: Readonly<Record<string, EnvironmentOptionsLike | undefined>>,
@@ -83,12 +84,17 @@ export function findCloudflareEntryWorkerEnvironment(
   );
   const candidates = workerNames.length > 0 ? workerNames : serverNames;
   if (candidates.length === 1) return candidates[0];
+  const hasSsr = candidates.includes("ssr");
   const manifests = candidates.map((name) => environments[name]?.build?.manifest);
   if (
     manifests.every((manifest) => typeof manifest === "boolean") &&
     manifests.filter((manifest) => manifest === true).length === 1
   ) {
-    return candidates[manifests.indexOf(true)];
+    const manifestEntry = candidates[manifests.indexOf(true)];
+    // 2.x merges user `build.manifest` overrides into its Worker
+    // environments, so the 1.x pattern can also come from a 2.x build whose
+    // entry is `ssr`. When the two rules disagree, neither can be trusted.
+    return hasSsr && manifestEntry !== "ssr" ? undefined : manifestEntry;
   }
-  return candidates.includes("ssr") ? "ssr" : undefined;
+  return hasSsr ? "ssr" : undefined;
 }
