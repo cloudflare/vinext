@@ -7,6 +7,7 @@ import {
   isEdgeRuntime,
   lastDynamicSegmentHasGenerateStaticParams,
   resolveAppPageDynamicConfig,
+  resolveAppPageEnsureStatic,
   resolveAppPageFetchCacheMode,
   resolveAppPageSegmentConfig,
   resolveAppPageStaticGenerationRuntime,
@@ -344,6 +345,18 @@ describe("resolveAppPageSegmentConfig", () => {
       fetchCache: "only-cache",
       revalidateSeconds: 0,
       runtime: "nodejs",
+    });
+  });
+
+  it("reads ensureStatic from the route's segments", () => {
+    expect(
+      resolveAppPageSegmentConfig({
+        layouts: [{}],
+        page: { ensureStatic: "navigation" },
+      }),
+    ).toEqual({
+      ensureStatic: "navigation",
+      revalidateSeconds: null,
     });
   });
 
@@ -1058,5 +1071,62 @@ describe("isAppPageStaticEligible", () => {
         isAppPageStaticEligible({ ...base, ...config, isStaticGenerationEdgeRuntime: true }),
       ).toBe(false);
     }
+  });
+});
+
+describe("resolveAppPageEnsureStatic", () => {
+  // Next.js resolves a route's ensureStatic to its most constrained level:
+  // a child segment may constrain more than its parent, and "auto" or false
+  // constrain nothing once resolved.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/app-render/segment-config/ensure-static.ts
+  it("is undefined when no segment sets a level", () => {
+    expect(resolveAppPageEnsureStatic({})).toBeUndefined();
+    expect(
+      resolveAppPageEnsureStatic({
+        layouts: [{ ensureStatic: "auto" }, null],
+        page: { ensureStatic: false },
+      }),
+    ).toBeUndefined();
+  });
+
+  it("reads a level set by a layout", () => {
+    expect(
+      resolveAppPageEnsureStatic({
+        layouts: [{}, { ensureStatic: "navigation" }],
+        page: {},
+      }),
+    ).toBe("navigation");
+  });
+
+  it("takes the most constrained level across layouts and the page", () => {
+    expect(
+      resolveAppPageEnsureStatic({
+        layouts: [{ ensureStatic: "shell" }],
+        page: { ensureStatic: "prefetch" },
+      }),
+    ).toBe("prefetch");
+    expect(
+      resolveAppPageEnsureStatic({
+        layouts: [{ ensureStatic: "prefetch" }, { ensureStatic: "auto" }],
+        page: { ensureStatic: "navigation" },
+      }),
+    ).toBe("navigation");
+  });
+
+  it("includes active parallel segments", () => {
+    expect(
+      resolveAppPageEnsureStatic({
+        page: { ensureStatic: "shell" },
+        parallelBranches: [{ page: { ensureStatic: "navigation" } }],
+      }),
+    ).toBe("navigation");
+  });
+
+  it("ignores unknown values", () => {
+    expect(
+      resolveAppPageEnsureStatic({
+        page: { ensureStatic: "always" },
+      }),
+    ).toBeUndefined();
   });
 });
