@@ -42,7 +42,11 @@ import { createElement, type ReactNode } from "react";
 import * as ReactDOM from "react-dom";
 import { setOnClientReference } from "@vitejs/plugin-rsc/ssr";
 import { getOrCreateAls } from "vinext/shims/internal/als-registry";
-import { elementKey, type RouteClientReferenceSet } from "./app-client-reference-preloader.js";
+import {
+  elementKey,
+  payloadElementKey,
+  type RouteClientReferenceSet,
+} from "./app-client-reference-preloader.js";
 import { getInlineCss } from "./app-ssr-stream.js";
 import { escapeHtmlAttr } from "./html.js";
 import { tagPromiseWithRequest } from "./isolate-shared-promise.js";
@@ -122,7 +126,10 @@ function isReached(render: StreamedClientReferences, id: string): boolean {
   const elements = render.linkedElements.get(id);
   return (
     !elements ||
-    elements.some((key) => render.renderedElements.has(key) || !render.payloadElements.has(key))
+    elements.some(
+      (key) =>
+        render.renderedElements.has(key) || !render.payloadElements.has(payloadElementKey(key)),
+    )
   );
 }
 

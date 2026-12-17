@@ -54,6 +54,17 @@ export const ElementStylesheetsContext = React.createContext<
   ((elementId: string) => React.ReactNode) | null
 >(null);
 
+/**
+ * Beside a segment rendered inside a Slot's element (a parallel slot's
+ * layouts and page), renders its stylesheets as the render reaches it, which
+ * may be below one of the slot's layouts still pending (see
+ * `ElementStylesheetsContext`). Renders nothing in the browser.
+ */
+export function SegmentStylesheets({ id }: { id: string }) {
+  const renderStylesheets = React.useContext(ElementStylesheetsContext);
+  return renderStylesheets?.(id) ?? null;
+}
+
 export const ParallelSlotsContext = React.createContext<Readonly<
   Record<string, React.ReactNode>
 > | null>(null);

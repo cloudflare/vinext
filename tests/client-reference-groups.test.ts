@@ -412,9 +412,10 @@ describe("collectClientReferencePreloadPlan", () => {
       feedDefault: "/app/dash/@feed/default.tsx",
       feedLayout: "/app/dash/@feed/layout.tsx",
       feedLoading: "/app/dash/@feed/loading.tsx",
-      teamPage: "/app/dash/@team/page.tsx",
+      teamPage: "/app/dash/@team/inner/page.tsx",
       teamDefault: "/app/dash/@team/default.tsx",
       teamLayout: "/app/dash/@team/layout.tsx",
+      teamInnerLayout: "/app/dash/@team/inner/layout.tsx",
     };
     // Each file imports a client reference of its own, named after it.
     const plan = collectClientReferencePreloadPlan({
@@ -452,6 +453,8 @@ describe("collectClientReferencePreloadPlan", () => {
               pagePath: files.teamPage,
               defaultPath: files.teamDefault,
               layoutPath: files.teamLayout,
+              configLayoutPaths: [files.teamInnerLayout],
+              configLayoutTreePositions: [1],
               loadingPath: null,
               errorPath: null,
               interceptingRoutes: [],
@@ -471,18 +474,20 @@ describe("collectClientReferencePreloadPlan", () => {
       "/page-ref.tsx",
       "/teamLayout-ref.tsx",
       "/feedDefault-ref.tsx",
+      "/teamInnerLayout-ref.tsx",
       "/teamPage-ref.tsx",
     ]);
-    // The element rendering each, as the App Router keys them: a slot's
-    // files render in the slot's element, and the page's id names the
-    // request's path.
+    // The element rendering each, as the App Router keys them: the page's id
+    // names the request's path, and a slot's files render in the slot's
+    // element, those below its outermost layout beside markers of their own.
     expect(plan.renderedElements.get("/dash")).toEqual([
       "layout:/",
       "template:/dash",
       "page:",
       "slot:team:/",
       "slot:feed:/",
-      "slot:team:/",
+      "slot-segment:1:slot:team:/",
+      "slot-segment:page:slot:team:/",
     ]);
   });
 

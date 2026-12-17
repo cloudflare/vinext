@@ -102,6 +102,28 @@ export function elementKey(elementId: string): string {
   return elementId.startsWith(ROUTE_PAGE_ELEMENT_KEY) ? ROUTE_PAGE_ELEMENT_KEY : elementId;
 }
 
+const SLOT_SEGMENT_KEY_PREFIX = "slot-segment:";
+
+/**
+ * The key of a segment inside parallel slot `slotId`'s element: its page, or
+ * its layout at `treePosition` from the slot's root. A slot's element holds
+ * its layouts and its page, so a marker beside each below the outermost
+ * layout (see `app-page-route-wiring.tsx`) reports when the render reaches
+ * it, which may be after its slot's element, below a layout still pending.
+ */
+export function slotSegmentElementKey(slotId: string, segment: "page" | number): string {
+  return `${SLOT_SEGMENT_KEY_PREFIX}${segment}:${slotId}`;
+}
+
+/**
+ * The key of the payload element holding the element `key` names: a slot
+ * segment's slot, or the element itself.
+ */
+export function payloadElementKey(key: string): string {
+  if (!key.startsWith(SLOT_SEGMENT_KEY_PREFIX)) return key;
+  return key.slice(key.indexOf(":", SLOT_SEGMENT_KEY_PREFIX.length) + 1);
+}
+
 /**
  * The client references a render of `routePattern` preloads, or of no route
  * when it is null, and those it streams.

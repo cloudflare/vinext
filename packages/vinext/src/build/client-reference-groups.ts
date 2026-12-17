@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import path from "pathslash";
 import { parseSync, type Rollup } from "vite";
 import type { AppRoute } from "../routing/app-route-graph.js";
-import { ROUTE_PAGE_ELEMENT_KEY } from "../server/app-client-reference-preloader.js";
+import {
+  ROUTE_PAGE_ELEMENT_KEY,
+  slotSegmentElementKey,
+} from "../server/app-client-reference-preloader.js";
 import { AppElementsWire } from "../server/app-elements-wire.js";
 import { actionOwnerRouteEntryIds } from "./action-owner-manifest.js";
 
@@ -77,7 +80,8 @@ function routeTreePath(route: ClientReferencePreloadRoute, treePosition: number)
  *
  * Each file maps to the id of the App Router element that renders it, as
  * `buildAppPageElements()` keys them; the route's page to
- * `ROUTE_PAGE_ELEMENT_KEY`, since its id names the request's path.
+ * `ROUTE_PAGE_ELEMENT_KEY`, since its id names the request's path, and a
+ * slot's layouts and page, when it has layouts, to `slotSegmentElementKey`.
  */
 function renderedRouteFiles(route: ClientReferencePreloadRoute): Map<string, string> {
   const layoutPath = (index: number) =>
@@ -99,16 +103,32 @@ function renderedRouteFiles(route: ClientReferencePreloadRoute): Map<string, str
         routeTreePath(route, route.templateTreePositions?.[index] ?? 0),
       ),
     ]),
-    ...route.parallelSlots.flatMap((slot) => {
+    ...route.parallelSlots.flatMap((slot): Array<[string | null | undefined, string]> => {
       const ownerIndex = slot.layoutIndex >= 0 ? slot.layoutIndex : route.layouts.length - 1;
       const slotId = AppElementsWire.encodeSlotId(
         slot.name,
         ownerIndex >= 0 ? layoutPath(ownerIndex) : "/",
       );
+      if (!slot.pagePath) return [[slot.defaultPath, slotId]];
+      // The slot's layouts and page render inside its element, as Next.js's
+      // segments, each with its CSS beside it. Below its outermost layout,
+      // which renders with the element, each renders beside a marker of its
+      // own.
+      const configLayoutPaths = slot.configLayoutPaths ?? [];
+      const hasLayouts = !!slot.layoutPath || configLayoutPaths.length > 0;
       return [
-        ...(slot.pagePath ? [slot.pagePath, slot.layoutPath] : [slot.defaultPath]),
-        ...(slot.configLayoutPaths ?? []),
-      ].map((file): [string | null | undefined, string] => [file, slotId]);
+        [slot.pagePath, hasLayouts ? slotSegmentElementKey(slotId, "page") : slotId],
+        [slot.layoutPath, slotId],
+        ...configLayoutPaths.map((file, index): [string, string] => {
+          const treePosition = slot.configLayoutTreePositions?.[index];
+          return [
+            file,
+            treePosition === undefined || (!slot.layoutPath && index === 0)
+              ? slotId
+              : slotSegmentElementKey(slotId, treePosition),
+          ];
+        }),
+      ];
     }),
   ];
   const files = new Map<string, string>();

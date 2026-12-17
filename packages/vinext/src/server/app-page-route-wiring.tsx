@@ -46,8 +46,10 @@ import {
   Children,
   HttpAccessFallbackSlot,
   ParallelSlot,
+  SegmentStylesheets,
   Slot,
 } from "vinext/shims/slot";
+import { slotSegmentElementKey } from "./app-client-reference-preloader.js";
 import { StreamedIconsInsertion } from "vinext/shims/streamed-icons";
 import { RouteFontsInsertion, type AppRouteFonts } from "vinext/shims/route-fonts";
 import { fnv1a64 } from "vinext/internal/utils/hash";
@@ -1891,8 +1893,16 @@ export function buildAppPageElements<
         // chain into one wire element. Key only the page leaf so dynamic
         // siblings reset page-local client state while the surrounding slot
         // layouts keep their state, matching Next.js segment ownership.
+        // Below a layout of its own, the page reports when SSR reaches it for
+        // its stylesheets, as Next.js renders each segment's CSS beside it.
+        const hasSlotLayouts = hasSlotTreeOverride
+          ? (slotOverride?.layoutModules ?? []).some(Boolean)
+          : !!slot.layout || (slot.configLayouts ?? []).some(Boolean);
         slotElement = (
           <Fragment key={slotResetKey}>
+            {hasSlotLayouts ? (
+              <SegmentStylesheets id={slotSegmentElementKey(slotId, "page")} />
+            ) : null}
             {slotElement}
             {slotOverride?.metadataOutlet}
           </Fragment>
@@ -1960,6 +1970,7 @@ export function buildAppPageElements<
         ...rootEntries,
       ]);
     }
+    const outermostSlotLayoutPosition = Math.min(...branchLayouts.keys());
 
     const branchLoadings = new Map<number, AppPageComponent[]>();
     for (const entry of slotLoadingEntries) {
@@ -2073,7 +2084,7 @@ export function buildAppPageElements<
       const layoutEntriesAtPosition = branchLayouts.get(treePosition) ?? [];
       for (let layoutIndex = layoutEntriesAtPosition.length - 1; layoutIndex >= 0; layoutIndex--) {
         const layoutEntry = layoutEntriesAtPosition[layoutIndex];
-        slotElement = createSlotLayoutElement(
+        const layoutElement = createSlotLayoutElement(
           layoutEntry.component,
           withUseCacheLayoutMarker(layoutEntry.component, {
             params: options.makeThenableParams(layoutEntry.params),
@@ -2082,6 +2093,18 @@ export function buildAppPageElements<
           targetIndex >= 0 ? targetIndex : undefined,
           prefetchSlotLoadingEntry ? undefined : resolveSlotNotFoundBoundary(treePosition),
         );
+        // Each layout inside the outermost one reports when SSR reaches it for
+        // its stylesheets, as the page does, since an outer one may still be
+        // pending. The outermost renders with the slot's element.
+        slotElement =
+          treePosition === outermostSlotLayoutPosition && layoutIndex === 0 ? (
+            layoutElement
+          ) : (
+            <>
+              <SegmentStylesheets id={slotSegmentElementKey(slotId, treePosition)} />
+              {layoutElement}
+            </>
+          );
       }
     }
 

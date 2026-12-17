@@ -276,6 +276,28 @@ describe("App Router production SSR route client reference preloads", () => {
     }
   });
 
+  // A parallel slot's layout is its own segment in Next.js, so the slot
+  // page's CSS below an async @slot/layout.tsx also waits for the reveal.
+  it("links a slot page's client component stylesheet below an async slot layout in the boundary's reveal", async () => {
+    const panelHref = cssHref("--loading-css-async-slot-panel");
+    for (const label of ["cold", "warm"]) {
+      const { first, html } = await readStream(`${baseUrl}/loading-css/async-slot`);
+      expect(first, label).toContain('data-testid="loading-css-async-slot-fallback"');
+      expect(first, label).not.toContain('data-testid="loading-css-async-slot-panel"');
+      expect(html, label).toContain('data-testid="loading-css-async-slot-main"');
+      expect(html, label).toContain('data-testid="loading-css-async-slot-panel"');
+      expect(stylesheetHrefs(html), label).not.toContain(panelHref);
+      const reveals = Array.from(
+        html.matchAll(/\$RR\("[^"]*","[^"]*",(\[\[.*?\]\])\)/g),
+        (match) => JSON.parse(match[1]!) as string[][],
+      );
+      expect(
+        reveals.flat().map((stylesheet) => stylesheet[0]),
+        label,
+      ).toEqual([panelHref]);
+    }
+  });
+
   // A loading.js fallback can render a streamed component the page below
   // the async layout imports too. Its stylesheet then links with the shell
   // the fallback paints in, as before, not with the boundary's reveal.
