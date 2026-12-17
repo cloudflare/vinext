@@ -153,6 +153,30 @@ describe("plugin module utilities", () => {
         aux_worker: worker(false),
       }),
     ).toBe("my_app");
+    // Neither does a user environment with an input of its own, whatever its
+    // name.
+    const userEntry = { build: { rolldownOptions: { input: "./jobs.ts" } } };
+    expect(
+      findCloudflareEntryWorkerEnvironment({
+        my_app: worker(true),
+        aux_worker: worker(false),
+        jobs: userEntry,
+      }),
+    ).toBe("my_app");
+    expect(
+      findCloudflareEntryWorkerEnvironment({
+        my_app: worker(true),
+        aux_worker: worker(false),
+        ssr: userEntry,
+      }),
+    ).toBe("my_app");
+    expect(
+      findCloudflareEntryWorkerEnvironment({
+        my_app: worker(true),
+        aux_worker: worker(false),
+        ssr: { build: { rollupOptions: { input: { index: "./ssr.ts" } } } },
+      }),
+    ).toBe("my_app");
     // 2.x sets no manifest, so a user's manifest settings on auxiliary
     // Workers don't make one of them the entry Worker.
     expect(
@@ -172,6 +196,13 @@ describe("plugin module utilities", () => {
     expect(
       findCloudflareEntryWorkerEnvironment({ worker: worker(), aux_worker: worker(true) }),
     ).toBeUndefined();
+    expect(
+      findCloudflareEntryWorkerEnvironment({
+        ssr: worker(),
+        aux_worker: worker(),
+        jobs: userEntry,
+      }),
+    ).toBe("ssr");
     // 2.x `viteEnvironment: { name: "worker", childEnvironments: ["ssr"] }`:
     // the child `ssr` environment has no Worker input.
     expect(findCloudflareEntryWorkerEnvironment({ worker: worker(), ssr: {} })).toBe("worker");

@@ -21,10 +21,22 @@ type EnvironmentOptionsLike = {
   } | null;
 };
 
-function hasBuildInput(environment: EnvironmentOptionsLike | undefined): boolean {
+/** @cloudflare/vite-plugin's Worker entry module (`VIRTUAL_WORKER_ENTRY`). */
+const CLOUDFLARE_WORKER_ENTRY = "virtual:cloudflare/worker-entry";
+
+/**
+ * Whether the environment builds a Cloudflare Worker: both plugin versions set
+ * `{ index: "virtual:cloudflare/worker-entry" }` as a Worker environment's input.
+ */
+function hasCloudflareWorkerEntryInput(environment: EnvironmentOptionsLike | undefined): boolean {
   const build = environment?.build;
   const input = build?.rolldownOptions?.input ?? build?.rollupOptions?.input;
-  return input !== undefined && input !== null;
+  return (
+    typeof input === "object" &&
+    input !== null &&
+    !Array.isArray(input) &&
+    (input as Record<string, unknown>).index === CLOUDFLARE_WORKER_ENTRY
+  );
 }
 
 /** The configured environments that build server-consumed output. */
@@ -48,9 +60,11 @@ export function serverEnvironmentNames(
  *   `viteEnvironment.name` says otherwise, and names auxiliary Workers'
  *   environments after their Workers.
  *
- * Both versions give each Worker's own environment the Worker entry as its
- * build input; `childEnvironments` and environments the plugin didn't create
- * have none, so only environments with an input are candidates. The manifest
+ * Both versions give each Worker's own environment
+ * `{ index: "virtual:cloudflare/worker-entry" }` as its build input;
+ * `childEnvironments` and environments the plugin didn't create (even with an
+ * input of their own) don't have it, so only environments with that input are
+ * candidates. The manifest
  * flags are trusted only in the full 1.x pattern (every candidate has a
  * boolean, exactly one `true`): with 2.x, a user can set
  * `environments.<aux>.build.manifest` on auxiliary Workers while the `ssr`
@@ -64,7 +78,9 @@ export function findCloudflareEntryWorkerEnvironment(
 ): string | undefined {
   const serverNames = serverEnvironmentNames(environments);
   if (serverNames.length <= 1) return serverNames[0];
-  const workerNames = serverNames.filter((name) => hasBuildInput(environments[name]));
+  const workerNames = serverNames.filter((name) =>
+    hasCloudflareWorkerEntryInput(environments[name]),
+  );
   const candidates = workerNames.length > 0 ? workerNames : serverNames;
   if (candidates.length === 1) return candidates[0];
   const manifests = candidates.map((name) => environments[name]?.build?.manifest);
