@@ -48,6 +48,7 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
@@ -2877,10 +2878,14 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           sharedOuterPolicyNeedsReconciliation =
             cache === "shared" && resourceKind === "page" && !requestTimePolicyOwner;
           const responseStageHasContentLength = response.headers.has("Content-Length");
+          // Only the page handler marks a `notFound` 404 for the bridge's /404
+          // check; a next.config header of the same name must not mark one.
+          const isPagesNotFoundRender = response.headers.has(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
           response = await applyConfigHeadersToResponseStage(
             response,
             resourceKind === "api" || requestTimePolicyOwner,
           );
+          if (!isPagesNotFoundRender) response.headers.delete(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
           // A next.config Content-Length describes neither the transported
           // Pages body nor its final framing. Preserve only a length authored
           // by the response-stage handler itself.

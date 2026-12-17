@@ -86,6 +86,7 @@ import {
 } from "./request-tracing.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
@@ -916,11 +917,13 @@ export async function runPagesRequest(
       recordCacheability: deps.recordCacheability,
     });
   }
-  // Only the page handler's own `fallback: false` rejection carries this
-  // internal marker; a copy middleware or config headers staged is dropped
-  // here, so it never reaches the page render or any response produced after
-  // this point (middleware's own terminal responses returned earlier).
+  // Only the page handler's own `fallback: false` rejection and `notFound`
+  // 404 carry these internal markers; a copy middleware or config headers
+  // staged is dropped here, so it never reaches the page render or any
+  // response produced after this point (middleware's own terminal responses
+  // returned earlier).
   delete middlewareHeaders[VINEXT_PAGES_NO_FALLBACK_HEADER];
+  delete middlewareHeaders[VINEXT_PAGES_NOT_FOUND_RENDER_HEADER];
 
   // Next.js proxies a next.config external rewrite without the config and
   // middleware headers it staged (resolve-routes returns no resHeaders for

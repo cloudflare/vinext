@@ -690,6 +690,40 @@ describe("middleware", () => {
     },
   );
 
+  it("drops a notFound marker middleware or config headers stage", async () => {
+    const renderPage = vi.fn(async () => new Response("page"));
+    const result = await runPagesRequest(
+      makeRequest("/page"),
+      baseDeps({
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "x-vinext-pages-not-found-render": "1" }),
+        }),
+        configHeaders: [
+          {
+            source: "/:path*",
+            headers: [{ key: "X-Vinext-Pages-Not-Found-Render", value: "1" }],
+          },
+        ],
+        matchPageRoute: vi.fn().mockReturnValue({
+          route: { isDynamic: false, pattern: "/page" },
+        }),
+        renderPage,
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    await expect(result.response.text()).resolves.toBe("page");
+    expect(result.response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    for (const call of renderPage.mock.calls) {
+      expect((call as unknown[])[3]).not.toSatisfy(
+        (headers: unknown) =>
+          headers instanceof Headers && headers.has("x-vinext-pages-not-found-render"),
+      );
+    }
+  });
+
   it("adds the final matched path to rewritten data responses", async () => {
     const result = await runPagesRequest(
       makeRequest("/ssr-page"),
