@@ -552,6 +552,57 @@ describe('A root package.json with "type": "commonjs"', () => {
     });
   });
 
+  describe("Cloudflare App Router build with an auxiliary Worker", () => {
+    let fixtureDir: string | undefined;
+
+    afterAll(() => {
+      if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+    });
+
+    it("pins the rsc output's module type, not the auxiliary Worker's", async () => {
+      fixtureDir = await createIsolatedFixture(
+        CF_APP_FIXTURE_SOURCE_DIR,
+        "vinext-cf-app-cjs-aux-worker-",
+        undefined,
+        path.resolve(import.meta.dirname, "./fixtures/cf-app-basic/node_modules"),
+      );
+      const { cloudflare } = (await import(
+        pathToFileURL(path.join(fixtureDir, "node_modules/@cloudflare/vite-plugin/dist/index.mjs"))
+          .href
+      )) as {
+        cloudflare: (options?: {
+          inspectorPort?: false;
+          viteEnvironment?: { name: string; childEnvironments?: string[] };
+          auxiliaryWorkers?: { config: { name: string; main: string } }[];
+        }) => Plugin;
+      };
+      const builder = await createBuilder({
+        root: fixtureDir,
+        configFile: false,
+        plugins: [
+          vinext({ appDir: fixtureDir }),
+          cloudflare({
+            inspectorPort: false,
+            viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
+            auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+          }),
+        ],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+
+      const auxDir = path.join(fixtureDir, "dist", "aux_worker");
+      expect(fs.readdirSync(auxDir)).toEqual(
+        expect.arrayContaining([expect.stringMatching(/^index\.m?js$/)]),
+      );
+      expect(fs.existsSync(path.join(auxDir, "package.json"))).toBe(false);
+      const serverPackage = path.join(fixtureDir, "dist", "server", "package.json");
+      expect(JSON.parse(fs.readFileSync(serverPackage, "utf-8"))).toMatchObject({
+        type: "module",
+      });
+    }, 180_000);
+  });
+
   describe("Pages Router production", () => {
     let fixtureDir: string;
     let server: Server | undefined;

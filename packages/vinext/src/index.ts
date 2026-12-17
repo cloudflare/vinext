@@ -6637,10 +6637,10 @@ export const loadServerActionClient = ${
         // specifically so it can recognize those layouts.
         filter: { id: /virtual:|\.[cm]?[jt]sx?(?:\?|$)/ },
         handler(code, id) {
+          // Dev too: an auxiliary Worker's entry must not get the adapter's
+          // exports, which belong to the Worker that bundles vinext's server.
           const environment = this.environment;
-          if (!isServeCommand && (!environment || !isMultiStageServerEnvironment(environment))) {
-            return null;
-          }
+          if (!environment || !isMultiStageServerEnvironment(environment)) return null;
           const transformed = matchedMultiStageOutput?.transformHostEntry?.({ code, id });
           return transformed == null ? null : { code: transformed, map: null };
         },
@@ -6864,6 +6864,21 @@ export const loadServerActionClient = ${
       name: "vinext:cloudflare-worker-manifest",
       apply: "build",
 
+      configEnvironment(name, config) {
+        if (!hasCloudflarePlugin) return null;
+        if (name === "client" || config.consumer === "client") return null;
+        if (!isVinextServerEnvironment({ name, config })) return null;
+        if (config.build?.manifest !== undefined) return null;
+        return { build: { manifest: true } };
+      },
+    },
+    {
+      // Find the Cloudflare plugin's entry Worker environment for the Pages
+      // Router, in dev and build alike: `vite dev` transforms each Worker's
+      // `virtual:cloudflare/worker-entry` too, and an auxiliary Worker's must
+      // keep only its own code there as well.
+      name: "vinext:cloudflare-entry-worker",
+
       // The Cloudflare plugin adds its Worker environments in its own `config`
       // hook, so the entry Worker can only be told apart from auxiliary
       // Workers after every plugin's `config` hook has run, and before any
@@ -6885,14 +6900,6 @@ export const loadServerActionClient = ${
             }
           }
         },
-      },
-
-      configEnvironment(name, config) {
-        if (!hasCloudflarePlugin) return null;
-        if (name === "client" || config.consumer === "client") return null;
-        if (!isVinextServerEnvironment({ name, config })) return null;
-        if (config.build?.manifest !== undefined) return null;
-        return { build: { manifest: true } };
       },
     },
     {
