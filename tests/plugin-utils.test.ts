@@ -14,7 +14,10 @@ import {
   unwrapExpression,
   walkAst,
 } from "../packages/vinext/src/plugins/ast-utils.js";
-import { isServerEnvironment } from "../packages/vinext/src/plugins/environment.js";
+import {
+  findCloudflareEntryWorkerEnvironment,
+  isServerEnvironment,
+} from "../packages/vinext/src/plugins/environment.js";
 import {
   BARE_PACKAGE_SPECIFIER_RE,
   packageNameFromSpecifier,
@@ -111,6 +114,39 @@ describe("plugin module utilities", () => {
     expect(isServerEnvironment({ name: "rsc", config: {} })).toBe(true);
     expect(isServerEnvironment({ name: "client", config: { consumer: "server" } })).toBe(false);
     expect(isServerEnvironment({ name: "worker", config: { consumer: "client" } })).toBe(false);
+  });
+
+  it("finds the Cloudflare entry Worker environment beside auxiliary Workers", () => {
+    // A single Worker, or none.
+    expect(findCloudflareEntryWorkerEnvironment({ client: {}, my_app: {} })).toBe("my_app");
+    expect(findCloudflareEntryWorkerEnvironment({ client: {} })).toBeUndefined();
+    // @cloudflare/vite-plugin 2.x: the entry Worker's environment is `ssr`.
+    expect(findCloudflareEntryWorkerEnvironment({ client: {}, ssr: {}, aux_worker: {} })).toBe(
+      "ssr",
+    );
+    // 1.x: environments are named after Workers; only the entry Worker
+    // builds a manifest.
+    expect(
+      findCloudflareEntryWorkerEnvironment({
+        client: { build: { manifest: true } },
+        my_app: { build: { manifest: true } },
+        aux_worker: { build: { manifest: false } },
+      }),
+    ).toBe("my_app");
+    expect(
+      findCloudflareEntryWorkerEnvironment({
+        my_app: { build: { manifest: true } },
+        ssr: {},
+        aux_worker: { build: { manifest: false } },
+      }),
+    ).toBe("my_app");
+    // A custom 2.x entry name can't be told apart from auxiliary Workers.
+    expect(
+      findCloudflareEntryWorkerEnvironment({ client: {}, worker: {}, aux_worker: {} }),
+    ).toBeUndefined();
+    expect(
+      findCloudflareEntryWorkerEnvironment({ browser: { consumer: "client" }, worker: {} }),
+    ).toBe("worker");
   });
 });
 

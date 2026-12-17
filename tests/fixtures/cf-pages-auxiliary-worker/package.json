@@ -1,0 +1,5 @@
+{
+  "name": "cf-pages-auxiliary-worker-fixture",
+  "private": true,
+  "type": "module"
+}
