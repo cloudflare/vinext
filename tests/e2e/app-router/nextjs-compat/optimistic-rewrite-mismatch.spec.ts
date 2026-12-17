@@ -14,17 +14,18 @@ async function navigateWatchingForDatasetShell(
   page: Page,
   href: string,
   landing: { selector: string; href: string } = { selector: "#rewrite-catch-all", href },
+  shellSelector = "#dataset-loading, #dataset-header",
 ): Promise<boolean> {
-  await page.evaluate(() => {
+  await page.evaluate((shell) => {
     Reflect.set(window, "__datasetShellSeen", false);
     const observer = new MutationObserver(() => {
-      if (document.querySelector("#dataset-loading, #dataset-header") !== null) {
+      if (document.querySelector(shell) !== null) {
         Reflect.set(window, "__datasetShellSeen", true);
       }
     });
     observer.observe(document.body, { childList: true, subtree: true });
     Reflect.set(window, "__datasetShellObserver", observer);
-  });
+  }, shellSelector);
 
   // Hold the navigation's response so an optimistic shell would be visible.
   let release!: () => void;
@@ -61,7 +62,10 @@ async function navigateWatchingForDatasetShell(
 
 // A loading-shell prefetch of an explicitly prefixed URL, which renders the
 // route it matches and so learns a correct `[locale]/datasets/[id]` template.
-async function learnDatasetTemplate(page: Page): Promise<void> {
+async function learnDatasetTemplate(
+  page: Page,
+  prefetchHref = `${ROOT}/en/datasets/x`,
+): Promise<void> {
   await page.goto(`${BASE}${ROOT}/accounts/a`);
   await waitForAppRouterHydration(page);
   await expect(page.locator("#account-page")).toHaveText("Account a");
@@ -69,7 +73,7 @@ async function learnDatasetTemplate(page: Page): Promise<void> {
   await page.evaluate((href) => {
     const router = Reflect.get(window, "next") as { router: { prefetch(href: string): void } };
     router.router.prefetch(href);
-  }, `${ROOT}/en/datasets/x`);
+  }, prefetchHref);
   await expect
     .poll(() =>
       page.evaluate((href) => {
@@ -80,7 +84,7 @@ async function learnDatasetTemplate(page: Page): Promise<void> {
           ([key, entry]) =>
             key.includes(href) && entry.outcome === "cache-seeded" && entry.pending === undefined,
         );
-      }, `${ROOT}/en/datasets/x`),
+      }, prefetchHref),
     )
     .toBe(true);
 }
@@ -149,4 +153,32 @@ test("stops predicting a template after a rewrite answers it with other params",
   expect(secondSeen, "the dataset shell shows again after a rewrite changed its params").toBe(
     false,
   );
+});
+
+// The same comparison covers an optional catch-all the server renders empty:
+// Next.js keeps its segment, with an empty param value, in the tree it compares.
+// A prefetch of `${ROOT}/en/guides/intro` learns `[locale]/guides/[[...slug]]`,
+// and middleware rewrites `${ROOT}/en/guides/home-<id>` to `${ROOT}/en/guides`,
+// whose response carries no params header.
+test("stops predicting a template after a rewrite empties its optional catch-all", async ({
+  page,
+}) => {
+  await learnDatasetTemplate(page, `${ROOT}/en/guides/intro`);
+  const shell = "#guide-loading, #guide-header";
+
+  const firstSeen = await navigateWatchingForDatasetShell(
+    page,
+    `${ROOT}/en/guides/home-a`,
+    { selector: "#guide-index-page", href: `${ROOT}/en/guides/home-a` },
+    shell,
+  );
+  expect(firstSeen, "setup: first navigation shows the optimistic guide shell").toBe(true);
+
+  const secondSeen = await navigateWatchingForDatasetShell(
+    page,
+    `${ROOT}/en/guides/home-b`,
+    { selector: "#guide-index-page", href: `${ROOT}/en/guides/home-b` },
+    shell,
+  );
+  expect(secondSeen, "the guide shell shows again after a rewrite emptied its params").toBe(false);
 });

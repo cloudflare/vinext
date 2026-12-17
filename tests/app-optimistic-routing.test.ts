@@ -1775,6 +1775,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
       isOptimisticRoutePredictionMismatch({
         elements: payload("/ja/accounts/datasets/y", "route:/:locale/:rest+"),
         predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
         predictedRouteParams: { locale: "accounts", id: "y" },
         renderedParams: { locale: "ja", rest: ["accounts", "datasets", "y"] },
       }),
@@ -1789,6 +1790,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
       isOptimisticRoutePredictionMismatch({
         elements: payload("/ja/datasets/y", datasetRoute),
         predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
         predictedRouteParams: { locale: "xx", id: "y" },
         renderedParams: { locale: "ja", id: "y" },
       }),
@@ -1797,6 +1799,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
       isOptimisticRoutePredictionMismatch({
         elements: payload("/xx/datasets/y", datasetRoute),
         predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
         predictedRouteParams: { locale: "xx", id: "y" },
         renderedParams: { locale: "xx" },
       }),
@@ -1805,10 +1808,32 @@ describe("isOptimisticRoutePredictionMismatch", () => {
       isOptimisticRoutePredictionMismatch({
         elements: payload("/docs/a/c", "route:/docs/:slug+"),
         predictedRouteId: "route:/docs/:slug+",
+        predictedRouteParamNames: ["slug"],
         predictedRouteParams: { slug: ["a", "b"] },
         renderedParams: { slug: ["a", "c"] },
       }),
     ).toBe(true);
+  });
+
+  it("compares an optional catch-all the URL leaves empty", () => {
+    const docsRoute = "route:/docs/:slug*";
+    const check = (
+      predictedRouteParams: Record<string, string | string[]>,
+      renderedParams: Record<string, string | string[]>,
+    ) =>
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs", docsRoute),
+        predictedRouteId: docsRoute,
+        predictedRouteParamNames: ["slug"],
+        predictedRouteParams,
+        renderedParams,
+      });
+    // `/docs` rewritten to `/docs/a`, and `/docs/a` rewritten to `/docs` (the
+    // server sends no params header then, which the caller reads as `{}`).
+    expect(check({}, { slug: ["a"] })).toBe(true);
+    expect(check({ slug: ["a"] }, {})).toBe(true);
+    expect(check({}, {})).toBe(false);
+    expect(check({}, { slug: [] })).toBe(false);
   });
 
   it("accepts a payload the predicted route rendered with the predicted params", () => {
@@ -1817,6 +1842,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
         isOptimisticRoutePredictionMismatch({
           elements: payload(pathname, datasetRoute),
           predictedRouteId: datasetRoute,
+          predictedRouteParamNames: ["locale", "id"],
           predictedRouteParams: { locale: "en", id: "y" },
           // A parallel slot's params can ride along; they aren't compared.
           renderedParams: { locale: "en", id: "y", tab: "info" },
@@ -1827,6 +1853,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
       isOptimisticRoutePredictionMismatch({
         elements: payload("/docs/a/b", "route:/docs/:slug+"),
         predictedRouteId: "route:/docs/:slug+",
+        predictedRouteParamNames: ["slug"],
         predictedRouteParams: { slug: ["a", "b"] },
         renderedParams: { slug: ["a", "b"] },
       }),
@@ -1839,6 +1866,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
       isOptimisticRoutePredictionMismatch({
         elements: payload("/ja/accounts/datasets/y", null),
         predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
         predictedRouteParams: { locale: "accounts", id: "y" },
         renderedParams: null,
       }),
@@ -1848,6 +1876,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
       isOptimisticRoutePredictionMismatch({
         elements: payload("/ja/datasets/y", datasetRoute),
         predictedRouteId: datasetRoute,
+        predictedRouteParamNames: ["locale", "id"],
         predictedRouteParams: { locale: "xx", id: "y" },
         renderedParams: null,
       }),

@@ -2428,6 +2428,7 @@ function bootstrapHydration(
     let prediction: {
       epoch: number;
       routeId: string;
+      routeParamNames: readonly string[];
       routeParams: Readonly<Record<string, string | string[]>>;
     } | null = null;
     // Like Next.js's HardRetry (an MPA fallback for a redirected, non-RSC,
@@ -2870,6 +2871,7 @@ function bootstrapHydration(
                 : {
                     epoch: optimisticRouteTemplates.getRetirementEpoch(),
                     routeId: optimisticPayload.template.routeId,
+                    routeParamNames: optimisticPayload.routeParamNames,
                     routeParams: optimisticPayload.routeParams,
                   };
 
@@ -3097,7 +3099,15 @@ function bootstrapHydration(
         // that a rewrite sends this URL to another route, or to the same route
         // with other params, stop predicting the template's route.
         if (prediction !== null) {
-          const { epoch, routeId: predicted, routeParams: predictedRouteParams } = prediction;
+          const {
+            epoch,
+            routeId: predicted,
+            routeParamNames: predictedRouteParamNames,
+            routeParams: predictedRouteParams,
+          } = prediction;
+          // The server leaves the header out when the route rendered with no
+          // params; a static export sends no headers at all.
+          const renderedParams = IS_STATIC_EXPORT ? null : (responseParams ?? {});
           // The navigation itself reports a failed or malformed payload.
           void Promise.resolve(rscPayload)
             .then((elements) => {
@@ -3105,8 +3115,9 @@ function bootstrapHydration(
                 isOptimisticRoutePredictionMismatch({
                   elements,
                   predictedRouteId: predicted,
+                  predictedRouteParamNames,
                   predictedRouteParams,
-                  renderedParams: responseParams,
+                  renderedParams,
                 })
               ) {
                 // Ignored if an HMR refresh reset the retired routes since.

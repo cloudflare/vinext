@@ -54,6 +54,8 @@ export type OptimisticRouteTemplate = {
 type OptimisticNavigationPayload = {
   elements: AppElements;
   params: Record<string, string | string[]>;
+  /** The params the matched route declares, set in `routeParams` or not. */
+  routeParamNames: readonly string[];
   routeParams: Record<string, string | string[]>;
   template: OptimisticRouteTemplate;
   urlParts: readonly string[];
@@ -136,9 +138,16 @@ export function matchOptimisticRouteManifestRoute(options: {
   return match;
 }
 
-function isSameParamValue(a: string | string[], b: string | string[]): boolean {
-  if (typeof a === "string" || typeof b === "string") return a === b;
-  return a.length === b.length && a.every((part, index) => part === b[index]);
+function isSameParamValue(
+  a: string | string[] | undefined,
+  b: string | string[] | undefined,
+): boolean {
+  // An optional catch-all with no value is left out on both sides.
+  const left = Array.isArray(a) && a.length === 0 ? undefined : a;
+  const right = Array.isArray(b) && b.length === 0 ? undefined : b;
+  if (left === undefined || right === undefined) return left === right;
+  if (typeof left === "string" || typeof right === "string") return left === right;
+  return left.length === right.length && left.every((part, index) => part === right[index]);
 }
 
 /**
@@ -147,16 +156,19 @@ function isSameParamValue(a: string | string[], b: string | string[]): boolean {
  * other params, as when middleware rewrites it. Like Next.js, which marks the
  * predicted pattern with hasDynamicRewrite when the server's tree differs from
  * the prediction in a segment or a param value (doSegmentsMatch in
- * segment-cache/decode-server-response.ts). A payload that doesn't name the
- * route the server matched, or a response without params, says nothing about
- * that part.
+ * segment-cache/decode-server-response.ts). Every param the predicted route
+ * declares is compared, an optional catch-all with no value included, as
+ * Next.js keeps its empty segment. A payload that doesn't name the route the
+ * server matched, or params the caller can't read, say nothing about that part.
  */
 export function isOptimisticRoutePredictionMismatch(options: {
   elements: AppElements;
   predictedRouteId: string;
+  /** The params the predicted route declares. */
+  predictedRouteParamNames: readonly string[];
   /** The route params the template predicted from the URL. */
   predictedRouteParams: Readonly<Record<string, string | string[]>>;
-  /** The params the server rendered with (`X-Vinext-Params`), if it sent them. */
+  /** The params the server rendered with (`X-Vinext-Params`), or null if unknown. */
   renderedParams: Readonly<Record<string, string | string[]>> | null;
 }): boolean {
   const renderedRouteId = AppElementsWire.readMetadata(options.elements).routeGraphId;
@@ -165,13 +177,14 @@ export function isOptimisticRoutePredictionMismatch(options: {
   if (renderedParams === null) return false;
   // The server's params can hold more than the route's own (a parallel
   // slot's), so only the predicted route's params are compared.
-  for (const [name, predictedValue] of Object.entries(options.predictedRouteParams)) {
-    const renderedValue = Object.hasOwn(renderedParams, name) ? renderedParams[name] : undefined;
-    if (renderedValue === undefined || !isSameParamValue(predictedValue, renderedValue)) {
-      return true;
-    }
-  }
-  return false;
+  const predictedParams = options.predictedRouteParams;
+  return options.predictedRouteParamNames.some(
+    (name) =>
+      !isSameParamValue(
+        Object.hasOwn(predictedParams, name) ? predictedParams[name] : undefined,
+        Object.hasOwn(renderedParams, name) ? renderedParams[name] : undefined,
+      ),
+  );
 }
 
 function mergeParams(
@@ -704,6 +717,7 @@ export function resolveOptimisticNavigationPayload(options: {
   return {
     elements: createOptimisticRouteElements(template, navigationParams),
     params: navigationParams,
+    routeParamNames: match.route.paramNames,
     routeParams,
     template,
     urlParts: urlParts.normalized,
