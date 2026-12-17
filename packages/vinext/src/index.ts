@@ -344,7 +344,11 @@ import {
   collectClientBuildFiles,
   writePagesClientAssetsModuleIfMissing,
 } from "./build/pages-client-assets-module.js";
-import { readPrerenderSecret, readServerRuntimeOutputDirs } from "./build/server-manifest.js";
+import {
+  readPrerenderSecret,
+  readServerRuntimeOutputDirs,
+  serverManifestViteManifestField,
+} from "./build/server-manifest.js";
 import {
   createPreviewBuildCredentials,
   getPreviewBuildCredentials,
@@ -2320,6 +2324,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // In App Router builds only `rsc` owns the app's request/response stages;
     // auxiliary Workers are also server environments but must keep their own entries.
     isServerEnvironment(environment) && (!hasAppDir || environment.name === "rsc");
+  // The environment whose output directory gets vinext-server.json. App Router
+  // metadata belongs to its RSC build. Pages Router may use Vite's `ssr`
+  // environment or a platform-owned server environment such as the one
+  // created by the Cloudflare Vite plugin.
+  const writesServerManifest = (environment: Parameters<typeof isServerEnvironment>[0]): boolean =>
+    hasAppDir ? environment.name === "rsc" : isServerEnvironment(environment);
   let warnedInlineNextConfigOverride = false;
   let hasNitroPlugin = false;
   let nitroHostRuntime: "node" | "worker" = "node";
@@ -6818,7 +6828,8 @@ export const loadServerActionClient = ${
     },
     {
       // Emit the Cloudflare Worker build's Vite manifest
-      // (`<serverDir>/.vite/manifest.json`). `vinext-cloudflare deploy
+      // (`<serverDir>/.vite/manifest.json`, or the custom `build.manifest`
+      // path recorded in vinext-server.json). `vinext-cloudflare deploy
       // --warm-cache` walks it to check the Worker statically imports the
       // cacheability manifest, and `resolveBuiltRscEntryPath` uses it to find
       // the App handler when a custom Worker entry owns index.js.
@@ -9618,20 +9629,20 @@ export const loadServerActionClient = ${
       name: "vinext:server-manifest",
       apply: "build" as const,
       enforce: "post" as const,
+      buildStart() {
+        // Fail before bundling when the environment's `build.manifest` would
+        // collide with vinext-server.json, instead of after it.
+        const environment = this.environment;
+        if (environment && writesServerManifest(environment)) {
+          serverManifestViteManifestField(environment.config.build.manifest);
+        }
+      },
       writeBundle: {
         sequential: true,
         order: "post" as const,
         handler(options: { dir?: string }) {
           const environment = this.environment;
-          // App Router metadata belongs to its RSC build. Pages Router may use
-          // Vite's `ssr` environment or a platform-owned server environment
-          // such as the one created by the Cloudflare Vite plugin.
-          if (
-            !environment ||
-            (hasAppDir ? environment.name !== "rsc" : !isServerEnvironment(environment))
-          ) {
-            return;
-          }
+          if (!environment || !writesServerManifest(environment)) return;
 
           const outDir = options.dir;
           if (!outDir) return;
@@ -9666,7 +9677,17 @@ export const loadServerActionClient = ${
                 }),
           };
           const source = JSON.stringify(manifest);
-          fs.writeFileSync(path.join(outDir, "vinext-server.json"), source);
+          // A custom `build.manifest` path is relative to this output
+          // directory, so only the copy written here records it. The
+          // warm-cache deploy and prerender read it from there to find the
+          // server build's Vite manifest.
+          fs.writeFileSync(
+            path.join(outDir, "vinext-server.json"),
+            JSON.stringify({
+              ...manifest,
+              ...serverManifestViteManifestField(environment.config.build.manifest),
+            }),
+          );
 
           if (path.resolve(outDir) !== canonicalServerDir) {
             fs.mkdirSync(canonicalServerDir, { recursive: true });

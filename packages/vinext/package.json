@@ -162,6 +162,10 @@
       "types": "./dist/build/report.d.ts",
       "import": "./dist/build/report.js"
     },
+    "./internal/build/server-manifest": {
+      "types": "./dist/build/server-manifest.d.ts",
+      "import": "./dist/build/server-manifest.js"
+    },
     "./internal/cache-adapters": {
       "types": "./dist/cache/cache-adapters-virtual.d.ts",
       "import": "./dist/cache/cache-adapters-virtual.js"
