@@ -217,24 +217,27 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
   });
 
   // Like Next.js canary's default LRU (`entry.size + cacheKey.length`), keys
-  // count toward cacheMaxMemorySize: "use cache" keys carry the arguments.
-  it("counts cache keys toward the default kind's cacheMaxMemorySize", async () => {
+  // count toward cacheMaxMemorySize once: "use cache" keys carry the arguments,
+  // and cache-runtime stores the key in the value as `data.url`.
+  it("counts cache keys toward the default kind's cacheMaxMemorySize once", async () => {
     try {
       configureUseCacheMemorySize({ cacheMaxMemorySize: 1024 });
       const handler = getUseCacheHandler("");
-      const value: IncrementalCacheValue = {
+      const value = (key: string): IncrementalCacheValue => ({
         kind: "FETCH",
-        data: { headers: {}, body: "x", url: "" },
+        data: { headers: {}, body: "x", url: key },
         tags: [],
         revalidate: 60,
-      };
-      const ctx = { revalidate: 60 };
+      });
+      const set = (key: string) => handler.set(key, value(key), { revalidate: 60 });
 
-      await handler.set("k".repeat(2048), value, ctx);
+      await set("k".repeat(2048));
       expect(await handler.get("k".repeat(2048))).toBeNull();
 
-      await handler.set("a".repeat(600), value, ctx);
-      await handler.set("b".repeat(600), value, ctx);
+      // A 600-character key fits once, not twice; two of them don't fit.
+      await set("a".repeat(600));
+      expect(await handler.get("a".repeat(600))).not.toBeNull();
+      await set("b".repeat(600));
       expect(await handler.get("a".repeat(600))).toBeNull();
       expect(await handler.get("b".repeat(600))).not.toBeNull();
     } finally {
@@ -257,6 +260,10 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     // default kind still does not fall back to the adapter.
     configureMemoryCacheHandler({ cacheMaxMemorySize: 0 });
     expect(getUseCacheHandler("")).not.toBe(before);
+    // Like Next's `createDefaultCacheHandler(0)`, a no-op handler: tag
+    // invalidations leave no markers behind in a long-lived isolate.
+    expect(getUseCacheHandler("")).toBeInstanceOf(NoOpCacheHandler);
+    expect(getUseCacheHandlers()).toContain(getUseCacheHandler(""));
     expect(await cached()).toBe("value-2");
     expect(await cached()).toBe("value-3");
     expect(adapter.calls).toEqual([]);

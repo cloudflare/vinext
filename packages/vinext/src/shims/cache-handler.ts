@@ -331,10 +331,12 @@ export class MemoryCacheHandler implements CacheHandler {
   }
 
   // Like Next.js's memory caches, the key counts too: "use cache" keys carry the
-  // serialized arguments.
+  // serialized arguments. A "use cache" value already holds its key as
+  // `data.url`, so it is counted once, as Next's `entry.size + cacheKey.length`.
   private estimateEntrySize(key: string, entry: MemoryEntry): number {
+    const keyInValue = entry.value?.kind === "FETCH" && entry.value.data?.url === key;
     return (
-      key.length +
+      (keyInValue ? 0 : key.length) +
       estimateIncrementalCacheValueSize(entry.value) +
       entry.tags.reduce((sum, tag) => sum + tag.length, 0) +
       64
@@ -712,12 +714,14 @@ function isolateLocalStorage(handler: CacheHandler): IsolateLocalStorage | undef
  * The default kind's own memory store, used when the data handler isn't
  * isolate-local. Like Next.js's default "use cache" handler
  * (server/lib/cache-handlers/default.ts), plain "use cache" reads miss past
- * revalidate in it (`missPastRevalidate`, passed by cache-runtime).
+ * revalidate in it (`missPastRevalidate`, passed by cache-runtime). Sized zero,
+ * it is a no-op handler that keeps no entries and no tag markers, as Next's
+ * `createDefaultCacheHandler(0)` is.
  */
 function getDefaultKindMemoryHandler(): CacheHandler {
-  return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??= new MemoryCacheHandler(
-    globalSizes[DEFAULT_KIND_MAX_SIZE_KEY],
-  ));
+  const maxSize = globalSizes[DEFAULT_KIND_MAX_SIZE_KEY];
+  return (globalHandlers[DEFAULT_KIND_HANDLER_KEY] ??=
+    maxSize === 0 ? new NoOpCacheHandler() : new MemoryCacheHandler(maxSize));
 }
 
 /**
