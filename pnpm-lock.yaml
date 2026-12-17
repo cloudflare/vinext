@@ -1511,6 +1511,8 @@ importers:
 
   tests/fixtures/app-build-outdir: {}
 
+  tests/fixtures/app-cache-components-static: {}
+
   tests/fixtures/app-cjs-mjs-pages: {}
 
   tests/fixtures/app-cjs-nested-module-scope: {}
@@ -2376,6 +2378,10 @@ importers:
   tests/fixtures/pages-declaration-special-files: {}
 
   tests/fixtures/pages-isr-query-context: {}
+
+  tests/fixtures/pages-prerender-node-serve: {}
+
+  tests/fixtures/pages-prerender-node-serve-hybrid: {}
 
   tests/fixtures/pages-route-url-query: {}
 

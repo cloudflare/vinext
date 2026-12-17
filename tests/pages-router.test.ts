@@ -593,6 +593,24 @@ async function buildPagesFixtureToOutDir(rootDir: string, outDir: string): Promi
   });
 }
 
+/**
+ * Build a Pages fixture from its current source into a fresh temporary
+ * directory, so a suite never serves a bundle an earlier run left behind.
+ * The caller removes the returned directory when it is done.
+ */
+async function buildPagesFixtureToFreshOutDir(rootDir: string, prefix: string): Promise<string> {
+  const outDir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+  // The server bundle keeps its dependencies external: resolve them from the
+  // repository's node_modules, as they would from <fixture>/dist.
+  await fsp.symlink(
+    path.resolve(import.meta.dirname, "../node_modules"),
+    path.join(outDir, "node_modules"),
+    "junction",
+  );
+  await buildPagesFixtureToOutDir(rootDir, outDir);
+  return outDir;
+}
+
 function unwrapStartedProdServer(
   result: import("node:http").Server | { server: import("node:http").Server },
 ): import("node:http").Server {
@@ -6332,6 +6350,12 @@ export const marker = "mdx-evaluated";
 describe("Production build", () => {
   const outDir = path.resolve(FIXTURE_DIR, "dist");
 
+  beforeAll(() => {
+    // The tests below build into the shared <fixture>/dist and some only build
+    // when it is missing: never let them reuse a bundle from an earlier run.
+    fs.rmSync(outDir, { recursive: true, force: true });
+  });
+
   afterAll(() => {
     // Clean up build output
     fs.rmSync(outDir, { recursive: true, force: true });
@@ -8350,40 +8374,12 @@ export default function Page({ runtimePath }) {
 });
 
 describe("Production server middleware (Pages Router)", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let outDir: string;
   let prodServer: import("node:http").Server | undefined;
   let prodUrl: string;
 
   beforeAll(async () => {
-    const serverEntryPath = path.join(outDir, "server", "entry.js");
-    const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
-
-    // Build if needed (tests may run in isolation)
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
+    outDir = await buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-middleware-");
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     prodServer = unwrapStartedProdServer(
@@ -8400,6 +8396,9 @@ describe("Production server middleware (Pages Router)", () => {
   afterAll(async () => {
     if (prodServer) {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
+    }
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
 
@@ -10523,40 +10522,12 @@ describe("Production Pages Router SSR streaming", () => {
 });
 
 describe("Production server next.config.js features (Pages Router)", () => {
-  const outDir = path.resolve(FIXTURE_DIR, "dist");
+  let outDir: string;
   let prodServer: import("node:http").Server | undefined;
   let prodUrl: string;
 
   beforeAll(async () => {
-    const serverEntryPath = path.join(outDir, "server", "entry.js");
-    const manifestPath = path.join(outDir, "client", ".vite", "ssr-manifest.json");
-
-    // Build if needed (tests may run in isolation)
-    if (!fs.existsSync(serverEntryPath) || !fs.existsSync(manifestPath)) {
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "server"),
-          ssr: "virtual:vinext-server-entry",
-          rolldownOptions: { output: { entryFileNames: "entry.js" } },
-        },
-      });
-      await build({
-        root: FIXTURE_DIR,
-        configFile: false,
-        plugins: [vinext()],
-        logLevel: "silent",
-        build: {
-          outDir: path.join(outDir, "client"),
-          manifest: true,
-          ssrManifest: true,
-          rolldownOptions: { input: "virtual:vinext-client-entry" },
-        },
-      });
-    }
+    outDir = await buildPagesFixtureToFreshOutDir(FIXTURE_DIR, "vinext-pages-prod-next-config-");
 
     const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
     prodServer = unwrapStartedProdServer(
@@ -10573,6 +10544,9 @@ describe("Production server next.config.js features (Pages Router)", () => {
   afterAll(async () => {
     if (prodServer) {
       await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
+    }
+    if (outDir) {
+      fs.rmSync(outDir, { recursive: true, force: true });
     }
   });
 

@@ -116,7 +116,10 @@ import { parseWorkerDeploymentUrl } from "./worker-deployment-url.js";
 import { PHASE_PRODUCTION_BUILD } from "vinext/shims/constants";
 import { normalizePathTrailingSlash } from "vinext/shims/url-utils";
 import { cacheabilityRoutePathname } from "vinext/internal/server/cacheability-manifest";
-import { writeCacheabilityManifestArtifact } from "./cacheability-artifact.js";
+import {
+  assertCacheabilityManifestArtifact,
+  writeCacheabilityManifestArtifact,
+} from "./cacheability-artifact.js";
 import {
   DEFAULT_CACHEABILITY_PROBE_PHASE_TIMEOUT_MS,
   DEFAULT_CACHEABILITY_PROBE_RETRIES,
@@ -1925,6 +1928,9 @@ async function deployWithCacheabilityProbe(
 
   const serverDir = path.resolve(root, options.outDir ?? "dist", "server");
   const prerenderSecret = readPrerenderSecret(root, serverDir);
+  // Fail on an artifact that cannot take the cacheability manifest before
+  // the probe version is uploaded, not after it has been probed.
+  assertCacheabilityManifestArtifact(root, options.config, options.deploymentTool, options.outDir);
 
   const probeUpload = runVersionUpload(root, options);
   const wranglerOptions = resolveDeploymentControlPlaneOptions(options, probeUpload);
