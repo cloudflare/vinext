@@ -1637,8 +1637,8 @@ describe("Pages Router integration", () => {
     const rsc = await fetch(`${baseUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
     expect(rsc.headers.get("content-type")).toContain("text/html");
     expect(await rsc.text()).toContain("404 - Page Not Found");
-    // It stays one when middleware's request-header override leaves out
-    // `RSC`: Next.js keeps flight headers over the override.
+    // It stays one when middleware's request-header override deletes `RSC`:
+    // Next.js keeps flight headers over the override.
     const rscOverride = await fetch(`${baseUrl}/subresource-404/mw-override-404`, {
       headers: { "sec-fetch-dest": "image", rsc: "1" },
     });
@@ -9562,8 +9562,8 @@ describe("Production server middleware (Pages Router)", () => {
     const rsc = await fetch(`${prodUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
     expect(rsc.headers.get("content-type")).toContain("text/html");
     expect(await rsc.text()).toContain("404 - Page Not Found");
-    // It stays one when middleware's request-header override leaves out
-    // `RSC`: Next.js keeps flight headers over the override.
+    // It stays one when middleware's request-header override deletes `RSC`:
+    // Next.js keeps flight headers over the override.
     const rscOverride = await fetch(`${prodUrl}/subresource-404/mw-override-404`, {
       headers: { "sec-fetch-dest": "image", rsc: "1" },
     });
