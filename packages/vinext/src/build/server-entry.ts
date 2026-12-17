@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "pathslash";
+import { resolveBuiltViteManifestPath } from "./server-manifest.js";
 
 const RSC_ENTRY_MANIFEST_KEY = "virtual:vinext-rsc-entry";
 
@@ -28,7 +29,7 @@ export function resolveBuiltRscEntryPath(serverDir: string): string {
   const moduleIndexPath = path.join(serverDir, "index.mjs");
   const fallbackPath =
     !fs.existsSync(indexPath) && fs.existsSync(moduleIndexPath) ? moduleIndexPath : indexPath;
-  const manifestPath = path.join(serverDir, ".vite", "manifest.json");
+  const manifestPath = resolveBuiltViteManifestPath(serverDir);
   let manifest: unknown;
   try {
     manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));

@@ -340,7 +340,11 @@ import {
   collectClientBuildFiles,
   writePagesClientAssetsModuleIfMissing,
 } from "./build/pages-client-assets-module.js";
-import { readPrerenderSecret, readServerRuntimeOutputDirs } from "./build/server-manifest.js";
+import {
+  readPrerenderSecret,
+  readServerRuntimeOutputDirs,
+  serverManifestViteManifestField,
+} from "./build/server-manifest.js";
 import {
   createPreviewBuildCredentials,
   getPreviewBuildCredentials,
@@ -6811,7 +6815,8 @@ export const loadServerActionClient = ${
     },
     {
       // Emit the Cloudflare Worker build's Vite manifest
-      // (`<serverDir>/.vite/manifest.json`). `vinext-cloudflare deploy
+      // (`<serverDir>/.vite/manifest.json`, or the custom `build.manifest`
+      // path recorded in vinext-server.json). `vinext-cloudflare deploy
       // --warm-cache` walks it to check the Worker statically imports the
       // cacheability manifest, and `resolveBuiltRscEntryPath` uses it to find
       // the App handler when a custom Worker entry owns index.js.
@@ -9659,7 +9664,17 @@ export const loadServerActionClient = ${
                 }),
           };
           const source = JSON.stringify(manifest);
-          fs.writeFileSync(path.join(outDir, "vinext-server.json"), source);
+          // A custom `build.manifest` path is relative to this output
+          // directory, so only the copy written here records it. The
+          // warm-cache deploy and prerender read it from there to find the
+          // server build's Vite manifest.
+          fs.writeFileSync(
+            path.join(outDir, "vinext-server.json"),
+            JSON.stringify({
+              ...manifest,
+              ...serverManifestViteManifestField(environment.config.build.manifest),
+            }),
+          );
 
           if (path.resolve(outDir) !== canonicalServerDir) {
             fs.mkdirSync(canonicalServerDir, { recursive: true });

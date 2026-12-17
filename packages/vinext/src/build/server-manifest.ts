@@ -47,3 +47,45 @@ export function readServerRuntimeOutputDirs(serverDir: string, root: string): st
     .filter((outputDir): outputDir is string => typeof outputDir === "string")
     .map((outputDir) => path.resolve(root, outputDir));
 }
+
+/** Where Vite writes an environment's manifest when `build.manifest` is `true`. */
+const DEFAULT_VITE_MANIFEST_FILE = ".vite/manifest.json";
+
+/**
+ * The `vinext-server.json` field for a server environment's `build.manifest`
+ * when it is a custom path: the path Vite wrote the manifest to, relative to
+ * the environment's output directory. Omitted for the default location.
+ */
+export function serverManifestViteManifestField(manifest: boolean | string | undefined): {
+  viteManifest?: string;
+} {
+  if (typeof manifest !== "string") return {};
+  const file = path.normalize(manifest);
+  return file === DEFAULT_VITE_MANIFEST_FILE ? {} : { viteManifest: file };
+}
+
+/**
+ * Resolve the Vite manifest of the server build in `serverDir`: the custom
+ * `build.manifest` path the build recorded in `vinext-server.json`, or Vite's
+ * default `<serverDir>/.vite/manifest.json`. A recorded path that leaves
+ * `serverDir` is ignored.
+ */
+export function resolveBuiltViteManifestPath(serverDir: string): string {
+  const defaultPath = path.join(serverDir, DEFAULT_VITE_MANIFEST_FILE);
+  const manifest = readJsonFile<{ viteManifest?: unknown }>(
+    path.join(serverDir, "vinext-server.json"),
+  );
+  const recorded = manifest?.viteManifest;
+  if (typeof recorded !== "string" || recorded.length === 0) return defaultPath;
+  const manifestPath = path.resolve(serverDir, recorded);
+  const relativePath = path.relative(serverDir, manifestPath);
+  if (
+    relativePath === "" ||
+    relativePath === ".." ||
+    relativePath.startsWith("../") ||
+    path.isAbsolute(relativePath)
+  ) {
+    return defaultPath;
+  }
+  return manifestPath;
+}

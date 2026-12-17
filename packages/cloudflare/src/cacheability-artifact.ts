@@ -7,6 +7,7 @@ import {
   projectCacheabilityManifestForRequestStage,
   type CacheabilityManifest,
 } from "vinext/internal/server/cacheability-manifest";
+import { resolveBuiltViteManifestPath } from "vinext/internal/build/server-manifest";
 import { resolveBuildOutputDefaultWorkerConfigPath } from "./build-output.js";
 import {
   cacheabilityManifestByteLimitError,
@@ -222,10 +223,11 @@ function resolveBuildOutputArtifact(root: string): GeneratedWorkerArtifact {
 /**
  * Where to look when the Worker's Vite manifest is missing. vinext enables
  * `build.manifest` on the Worker environment unless the user or a plugin set
- * it, so a missing file means it was turned off or removed.
+ * it, and records a custom path in vinext-server.json, so a missing file means
+ * it was turned off or removed.
  */
 const WORKER_VITE_MANIFEST_HINT =
-  "It is emitted by `build.manifest` on the Worker environment (`environments.rsc.build.manifest` for the App Router, `environments.<worker>.build.manifest` for the Worker environment the Cloudflare plugin names for the Pages Router). Set that setting to `true`, since a custom manifest path is not read, make sure no plugin removes the file, and rebuild the app before deploying.";
+  "It is emitted by `build.manifest` on the Worker environment (`environments.rsc.build.manifest` for the App Router, `environments.<worker>.build.manifest` for the Worker environment the Cloudflare plugin names for the Pages Router). Leave that setting unset, or set it to `true` or a path, make sure no plugin removes the file, and rebuild the app before deploying.";
 
 function assertModuleReachable(
   root: string,
@@ -237,7 +239,8 @@ function assertModuleReachable(
   if (!fs.existsSync(mainPath) || !fs.lstatSync(mainPath).isFile()) {
     throw new Error("Two-stage CDN warming could not find the generated Worker main module.");
   }
-  const viteManifestPath = path.join(serverDirectory, ".vite", "manifest.json");
+  // The build records a custom `build.manifest` path next to the Worker.
+  const viteManifestPath = resolveBuiltViteManifestPath(serverDirectory);
   const shownViteManifestPath = path.relative(root, viteManifestPath);
   let viteManifestSource: string;
   try {
