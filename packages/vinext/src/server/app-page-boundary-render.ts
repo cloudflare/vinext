@@ -221,6 +221,11 @@ type AppPageBoundaryRenderCommonOptions<TModule extends AppPageModule = AppPageM
    */
   isCacheCandidate?: boolean;
   isEdgeRuntime?: boolean;
+  /**
+   * The route is `dynamic = "force-static"`: its SSR `useSearchParams()`
+   * reads an empty query rather than waiting, as in the page's own render.
+   */
+  isForceStatic?: boolean;
   isRscRequest: boolean;
   loadSsrHandler: () => Promise<AppPageSsrHandler>;
   makeThenableParams: (params: AppPageParams) => unknown;
@@ -588,6 +593,7 @@ async function renderAppPageBoundaryElementResponse<TModule extends AppPageModul
           fontLinkHeader: options.buildFontLinkHeader(fontData.preloads),
           isCacheCandidate: options.isCacheCandidate,
           isEdgeRuntime: options.isEdgeRuntime,
+          isForceStatic: options.isForceStatic,
           middlewareHeaders: options.middlewareContext.headers,
           // A boundary without a route shows the root layouts, or global-not-found.
           preloadRoutePattern: options.route ? options.route.pattern : null,

@@ -19,6 +19,7 @@ const DATA_URL_GLOBAL = "__SEARCH_PARAMS_GATE_DATA_URL__";
 const DATA_REQUESTS_GLOBAL = "__SEARCH_PARAMS_GATE_DATA_REQUESTS__";
 const EVENTS_GLOBAL = "__SEARCH_PARAMS_GATE_EVENTS__";
 const TEAM_MISSING_GLOBAL = "__SEARCH_PARAMS_GATE_TEAM_MISSING__";
+const PAGE_MISSING_GLOBAL = "__SEARCH_PARAMS_GATE_PAGE_MISSING__";
 const CACHE_HANDLER_KEY = Symbol.for("vinext.cacheHandler");
 const RSC_REQUEST: RequestInit = { headers: { Accept: "text/x-component", RSC: "1" } };
 // Cache writes land after the response body ends, within this window.
@@ -110,6 +111,7 @@ describe("useSearchParams() in production cache-candidate renders", () => {
     Reflect.deleteProperty(globalThis, DATA_REQUESTS_GLOBAL);
     Reflect.deleteProperty(globalThis, EVENTS_GLOBAL);
     Reflect.deleteProperty(globalThis, TEAM_MISSING_GLOBAL);
+    Reflect.deleteProperty(globalThis, PAGE_MISSING_GLOBAL);
     server?.close();
     if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
   });
@@ -431,6 +433,46 @@ describe("useSearchParams() in production cache-candidate renders", () => {
       } finally {
         Reflect.deleteProperty(globalThis, TEAM_MISSING_GLOBAL);
         consoleError.mockRestore();
+      }
+    });
+
+    // force-static reads an empty query, so the not-found fallback for the
+    // page's notFound() renders around the layout's useSearchParams() as the
+    // page itself would, without bailing out.
+    it("renders the not-found fallback of a force-static page whose layout reads it", async () => {
+      for (const query of [crypto.randomUUID(), crypto.randomUUID()]) {
+        const response = await get(`/missing/force-static-not-found?q=${query}`);
+        expect(response.status).toBe(404);
+        expect(response.body).toContain('data-testid="force-static-not-found"');
+        expect(testIdText(response.body, "search-value")).toBe("(none)");
+        expect(response.body).not.toContain(query);
+      }
+    });
+
+    // A regeneration renders the fallback the same way, so it stores the 404
+    // in place of the stale page.
+    it("stores the not-found fallback a force-static page's regeneration renders", async () => {
+      const pathname = "/missing/force-static-not-found-regen";
+      try {
+        const stored = await getStored(pathname);
+        expect(stored.status).toBe(200);
+        expect(stored.cache).toBe("HIT");
+
+        Reflect.set(globalThis, PAGE_MISSING_GLOBAL, true);
+        // Past the route's one-second revalidate.
+        await new Promise((resolve) => setTimeout(resolve, 1_100));
+        const stale = await get(pathname);
+        expect(stale.status).toBe(200);
+        expect(stale.cache).toBe("STALE");
+
+        // The regeneration runs after the stale response.
+        await new Promise((resolve) => setTimeout(resolve, CACHE_WRITE_WINDOW_MS));
+        const later = await get(pathname);
+        expect(later.status).toBe(404);
+        expect(later.body).toContain('data-testid="force-static-regen-not-found"');
+        expect(testIdText(later.body, "search-value")).toBe("(none)");
+      } finally {
+        Reflect.deleteProperty(globalThis, PAGE_MISSING_GLOBAL);
       }
     });
 
