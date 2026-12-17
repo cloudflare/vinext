@@ -75,6 +75,8 @@ type FileBasedMetadataSource = {
   fallbackLeaf?: "children" | "default" | "slot";
   /** The page's directory for a `children` leaf, the slot's for a slot's. */
   leafBranchSegments?: readonly string[];
+  /** A slot leaf's slot branch `routeSegments`: its page's folders below the slot. */
+  slotRouteSegments?: readonly string[];
   /** A fallback leaf's boundary directory in the app tree, `@name` included. */
   boundarySegments?: readonly string[];
 };
@@ -184,11 +186,81 @@ function metadataRouteApplies(
   return resolvedRoutePrefix ? routeApplies(routePath, resolvedRoutePrefix) : false;
 }
 
-/** Whether a file sits in a named parallel slot's directory. `@children` isn't one. */
-function isInNamedSlot(route: MetadataFileRoute): boolean {
-  return Boolean(
-    route.routeSegments?.some((segment) => segment.startsWith("@") && segment !== "@children"),
-  );
+/** An active slot's place in the app tree, and its folders down to its page. */
+type ActiveSlotBranch = {
+  /** The slot directory's segments, its owner's and its `@name`. */
+  slotSegments: readonly string[];
+  /** The folders below it down to its page, as the scanner names them. */
+  folders: readonly string[];
+  /** The page's depth below the slot root, route groups included. */
+  pageDepth: number;
+};
+
+function isRouteGroupSegment(segment: string): boolean {
+  return segment.startsWith("(") && segment.endsWith(")");
+}
+
+/**
+ * The slots the head renders a page in, from its sources: a slot source's
+ * `routeSegments` are its page's folders below the slot (an intercept's are
+ * its whole path), with an `@children` folder as Next.js's `(__SLOT__)`
+ * segment. A fallback leaf closing a slot carries them as `slotRouteSegments`.
+ */
+function getActiveSlotBranches(
+  sources: readonly FileBasedMetadataSource[],
+): Map<string, ActiveSlotBranch> {
+  const branches = new Map<string, ActiveSlotBranch>();
+  for (const source of sources) {
+    const slotSegments =
+      source.fallbackLeaf === "slot"
+        ? source.leafBranchSegments
+        : source.fallbackLeaf
+          ? undefined
+          : source.slotSegments;
+    if (!slotSegments) continue;
+    const routeSegments =
+      source.fallbackLeaf === "slot" ? (source.slotRouteSegments ?? []) : source.routeSegments;
+    const folders = (
+      routeSegmentsApply(routeSegments, slotSegments)
+        ? routeSegments.slice(slotSegments.length)
+        : routeSegments
+    ).map((segment) => (segment === "(__SLOT__)" ? "@children" : segment));
+    const pageDepth = Math.max(folders.length, source.slotTreePosition ?? 0);
+    const key = slotSegments.join("/");
+    const known = branches.get(key);
+    branches.set(key, {
+      slotSegments,
+      folders: known && known.folders.length > folders.length ? known.folders : folders,
+      pageDepth: Math.max(pageDepth, known?.pageDepth ?? 0),
+    });
+  }
+  return branches;
+}
+
+/**
+ * Whether a file's directory is on an active slot's branch: its slot folder
+ * or one of the folders down to the slot's page. A slot's root page drops a
+ * route group folder above it from its segments, so a route group folder
+ * past the known ones counts while it stays above the page's depth. A
+ * page-less `@children` folder, or a sibling folder, isn't on the branch:
+ * next-app-loader only reads the folders that lead to the page it renders.
+ */
+function isOnActiveSlotBranch(
+  routeSegments: readonly string[],
+  branches: ReadonlyMap<string, ActiveSlotBranch>,
+): boolean {
+  for (const branch of branches.values()) {
+    if (!routeSegmentsApply(routeSegments, branch.slotSegments)) continue;
+    const folders = routeSegments.slice(branch.slotSegments.length);
+    if (folders.length > branch.pageDepth) continue;
+    const onBranch = folders.every((folder, index) =>
+      index < branch.folders.length
+        ? folder === branch.folders[index]
+        : isRouteGroupSegment(folder),
+    );
+    if (onBranch) return true;
+  }
+  return false;
 }
 
 /**
@@ -196,10 +268,10 @@ function isInNamedSlot(route: MetadataFileRoute): boolean {
  * directories on the head's loader tree, which Next.js's collectMetadata
  * resolves (resolveStaticMetadata) whether or not they reach the head: those
  * of the route's own branch, and, with `sources`, those of each active
- * parallel slot's, as the final step selects them. An unmatched slot renders
- * its default as a `__DEFAULT__` segment, which carries none of its
- * directory's files, so they stay out. An `@children` folder isn't a slot but
- * the `children` branch, so its files are in.
+ * parallel slot's branch. An unmatched slot renders its default as a
+ * `__DEFAULT__` segment, which carries none of its directory's files, so they
+ * stay out. An `@children` folder isn't a slot but the `children` branch, so
+ * its files are in when it holds the page the branch renders.
  */
 function selectBranchImageRoutes(
   metadataRoutes: readonly MetadataFileRoute[],
@@ -208,25 +280,19 @@ function selectBranchImageRoutes(
   routeSegments: readonly string[] | null | undefined,
   sources: readonly FileBasedMetadataSource[] | null | undefined,
 ): MetadataFileRoute[] {
+  const slotBranches = sources ? getActiveSlotBranches(sources) : null;
   return metadataRoutes.filter((route) => {
     if (!BRANCH_IMAGE_KINDS.includes(routeKindOf(route))) return false;
     if (!routeSegments || !route.routeSegments) {
       return metadataRouteApplies(route, routePath, params, routeSegments);
     }
-    if (
+    return (
       routeSegmentsApplyThroughChildren(
         routeSegments,
         route.routeSegments,
         route.childrenFolderHasPage,
-      )
-    ) {
-      return true;
-    }
-    return (
-      sources != null &&
-      isInNamedSlot(route) &&
-      metadataRouteApplies(route, routePath, params, routeSegments) &&
-      !isInactiveSlotRoute(route, sources, routeSegments)
+      ) ||
+      (slotBranches !== null && isOnActiveSlotBranch(route.routeSegments, slotBranches))
     );
   });
 }

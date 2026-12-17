@@ -3088,6 +3088,10 @@ describe("app page head resolution", () => {
     const prepare = (
       metadataRoutes: ReturnType<typeof imageFile>[],
       generateMetadata: () => Promise<unknown>,
+      // app/@modal/dashboard/page.tsx renders in the root layout's slot.
+      slotRouteSegments: string[] = ["dashboard"],
+      routeSegments: string[] = ["dashboard"],
+      slotPageDepth = slotRouteSegments.length,
     ) =>
       prepareAppPageHead<Record<string, unknown>>({
         applyFileBasedMetadata,
@@ -3095,18 +3099,17 @@ describe("app page head resolution", () => {
         layoutTreePositions: [0],
         metadataRoutes,
         pageModule: { generateMetadata },
-        // app/@modal/dashboard/page.tsx renders in the root layout's slot.
         parallelRoutes: [
           {
             pageModule: { metadata: { title: "modal" } },
-            routeSegments: ["dashboard"],
+            routeSegments: slotRouteSegments,
             slotSegments: ["@modal"],
-            slotTreePositions: [1],
+            slotTreePositions: [slotPageDepth],
           },
         ],
         params: {},
-        routePath: "/dashboard",
-        routeSegments: ["dashboard"],
+        routePath: `/${routeSegments.join("/")}`,
+        routeSegments,
       });
 
     it("fails the head with a slot file's error before any generateMetadata runs", async () => {
@@ -3142,6 +3145,72 @@ describe("app page head resolution", () => {
       await expect(prepared.metadata).rejects.toThrow("page file failed");
       expect(generateMetadata).not.toHaveBeenCalled();
       expect(slotImageMetadata).not.toHaveBeenCalled();
+    });
+
+    // The slot's own folders, route groups included, lead to its page, not
+    // the route's: app/@modal/(overlay)/dashboard/page.tsx.
+    it("resolves a grouped slot branch's files before any generateMetadata runs", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("page generateMetadata failed");
+      });
+      // app/@modal/other isn't on the slot's branch.
+      const siblingImageMetadata = vi.fn(() => [{ id: "other" }]);
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "(overlay)", "dashboard"], rejectAfter(10, "slot file failed")),
+          imageFile(["@modal", "other"], siblingImageMetadata),
+        ],
+        generateMetadata,
+        ["(overlay)", "dashboard"],
+      );
+
+      await expect(prepared.metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+      expect(siblingImageMetadata).not.toHaveBeenCalled();
+    });
+
+    // A slot's root page, app/@modal/(g)/page.tsx, has no folders in its
+    // segments, but its tree position counts the route group above it.
+    it("resolves the route group folder above a slot's root page first", async () => {
+      const generateMetadata = vi.fn(async () => {
+        throw new Error("page generateMetadata failed");
+      });
+      const prepared = prepare(
+        [imageFile(["@modal", "(g)"], rejectAfter(10, "slot file failed"))],
+        generateMetadata,
+        [],
+        [],
+        1,
+      );
+
+      await expect(prepared.metadata).rejects.toThrow("slot file failed");
+      expect(generateMetadata).not.toHaveBeenCalled();
+    });
+
+    // With app/@modal/page.tsx, the slot's page fills its `children`, and
+    // next-app-loader never reads a page-less app/@modal/@children folder.
+    it("doesn't resolve a page-less @children folder's files inside an active slot first", async () => {
+      const calls: string[] = [];
+      const generateMetadata = vi.fn(async () => {
+        calls.push("generateMetadata");
+        return { title: "page" };
+      });
+      const prepared = prepare(
+        [
+          imageFile(["@modal", "@children"], () => {
+            calls.push("@children file");
+            return [{ id: "children" }];
+          }),
+        ],
+        generateMetadata,
+        [],
+        [],
+      );
+
+      await prepared.metadata;
+      // The final step's own selection still reads the file (main's
+      // behaviour), but only after every generateMetadata.
+      expect(calls[0]).toBe("generateMetadata");
     });
 
     it("fails an HTTP-access fallback head with a slot file's error before any generateMetadata runs", async () => {

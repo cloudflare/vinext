@@ -58,7 +58,9 @@ type ResolveHttpAccessFallbackMetadataOptions<
  * branch has no files.
  */
 type FallbackLeafBranch =
-  | { kind: "children" | "slot"; segments: readonly string[] }
+  | { kind: "children"; segments: readonly string[] }
+  /** `routeSegments` are the slot branch's, its page's folders below the slot. */
+  | { kind: "slot"; segments: readonly string[]; routeSegments: readonly string[] }
   | { kind: "default" };
 
 function isPresent<T>(value: T | null | undefined): value is T {
@@ -127,6 +129,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     routeSegments: activeBoundaryRouteSegments,
     boundarySegments: activeBoundarySegments,
     ...(branch.kind === "default" ? {} : { leafBranchSegments: branch.segments }),
+    ...(branch.kind === "slot" ? { slotRouteSegments: branch.routeSegments } : {}),
   });
   const appendFallbackLeaf = (branch: FallbackLeafBranch) => {
     if (fallbackLeafMode === "final") {
@@ -210,7 +213,11 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
       !parallelRoute.pageModule
         ? { kind: "default" }
         : parallelRoute.slotSegments
-          ? { kind: "slot", segments: parallelRoute.slotSegments }
+          ? {
+              kind: "slot",
+              segments: parallelRoute.slotSegments,
+              routeSegments: parallelRouteSegments,
+            }
           : branch === options.primaryParallelBranch
             ? { kind: "children", segments: routeSegments }
             : { kind: "default" },

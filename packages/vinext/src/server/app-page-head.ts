@@ -69,6 +69,7 @@ type AppPageHeadSource = {
   slotTreePosition?: number;
   fallbackLeaf?: "children" | "default" | "slot";
   leafBranchSegments?: readonly string[];
+  slotRouteSegments?: readonly string[];
   boundarySegments?: readonly string[];
 };
 
@@ -94,6 +95,11 @@ export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = App
    */
   fallbackLeaf?: "children" | "default" | "slot";
   leafBranchSegments?: readonly string[];
+  /**
+   * A slot leaf's slot branch `routeSegments` (see AppPageHeadParallelRoute),
+   * whose folders down to the slot's page Next.js collects metadata files for.
+   */
+  slotRouteSegments?: readonly string[];
   boundarySegments?: readonly string[];
 };
 
@@ -1441,6 +1447,7 @@ function toOrderedHeadSource(
     ...(source.slotTreePosition === undefined ? {} : { slotTreePosition: source.slotTreePosition }),
     ...(source.fallbackLeaf ? { fallbackLeaf: source.fallbackLeaf } : {}),
     ...(source.leafBranchSegments ? { leafBranchSegments: source.leafBranchSegments } : {}),
+    ...(source.slotRouteSegments ? { slotRouteSegments: source.slotRouteSegments } : {}),
     ...(source.boundarySegments ? { boundarySegments: source.boundarySegments } : {}),
   };
 }
