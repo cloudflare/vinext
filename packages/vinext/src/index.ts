@@ -6807,6 +6807,13 @@ export const loadServerActionClient = ${
       ownsFileNames: (name) =>
         !hasNitroPlugin &&
         (hasCloudflarePlugin ? hasAppDir && name === "ssr" : name === "rsc" || name === "ssr"),
+      // The App Router's server is its `rsc` environment and the `ssr` one it
+      // imports; any other server environment (a Cloudflare auxiliary Worker)
+      // isn't vinext's output.
+      ownsOutput: (environment) =>
+        hasAppDir
+          ? environment.name === "rsc" || environment.name === "ssr"
+          : isVinextServerEnvironment(environment),
       getModuleOutputDirs: () => pagesClientAssetsOutputDirs,
     }),
     {

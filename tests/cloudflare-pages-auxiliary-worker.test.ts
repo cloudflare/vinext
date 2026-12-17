@@ -3,7 +3,9 @@
  * (as `vinext init` configures for the Response Store service binding). The
  * auxiliary Worker is its own server environment: vinext's Pages stage
  * entries, runtime chunks and manifests belong to the app's entry Worker only,
- * so the auxiliary Worker's output must contain just its own code.
+ * so the auxiliary Worker's output must contain just its own code. The
+ * fixture has no `"type": "module"`, so vinext pins its own server output with
+ * a `package.json`, which must not land in the auxiliary Worker's output either.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -75,6 +77,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
     // Neither vinext's stage entries, runtime chunks and manifests, nor its
     // CDN wrapper around the Worker's default export.
     expect(files.filter((file) => /vinext/i.test(file))).toEqual([]);
+    expect(files).not.toContain("package.json");
     expect(entryCode).not.toMatch(/vinext/i);
 
     // The entry Worker (named after wrangler.jsonc's `name`) keeps them.
@@ -84,6 +87,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
       expect.arrayContaining([
         "__vinext_cacheability_manifest.js",
         "vinext-server.json",
+        "package.json",
         expect.stringMatching(/^_virtual_vinext-request-stage-.*\.js$/),
         expect.stringMatching(/^_virtual_vinext-response-stage-.*\.js$/),
       ]),
