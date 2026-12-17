@@ -76,14 +76,17 @@ export function takePagesNotFoundRenderMarker(response: Response): {
   };
 }
 
+/** Page response headers that describe the page's body or redirect, not a plain-text 404. */
+const PAGES_PAGE_RESPONSE_HEADERS = ["etag", "last-modified", "location", "refresh"] as const;
+
 /**
- * `response` without the page's validators (`ETag`, `Last-Modified`), for a
- * plain-text 404 that replaces its body.
+ * `response` without the page's validators (`ETag`, `Last-Modified`) or a
+ * stored redirect's target (`Location`, `Refresh`), for a plain-text 404 that
+ * replaces it.
  */
-export function withoutPagesPageValidators(response: Response): Response {
-  if (!response.headers.has("etag") && !response.headers.has("last-modified")) return response;
+export function withoutPagesPageResponseHeaders(response: Response): Response {
+  if (!PAGES_PAGE_RESPONSE_HEADERS.some((name) => response.headers.has(name))) return response;
   return withHeaders(response, (headers) => {
-    headers.delete("etag");
-    headers.delete("last-modified");
+    for (const name of PAGES_PAGE_RESPONSE_HEADERS) headers.delete(name);
   });
 }

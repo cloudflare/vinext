@@ -299,6 +299,60 @@ describe("Pages Worker request stage", () => {
     await expect(image.text()).resolves.toBe("Not Found");
   });
 
+  // Next.js checks a /404 subresource request before it renders the page, so
+  // whatever a document request stored for /404 never answers an image.
+  it("answers an image request for /404 with the plain-text 404 over a stored redirect", async () => {
+    mocks.matchPageRoute.mockImplementation((url: string) => ({
+      route: {
+        dataKind: "static",
+        isDynamic: false,
+        pattern: url.endsWith("/404") ? "/404" : "/page",
+      },
+    }));
+    const stored = new Map<string, { status: number; headers: [string, string][] }>();
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (request, props, options) => {
+      expect(options.cache).toBe("shared");
+      const key = `${request.method} ${request.url} ${JSON.stringify(props)}`;
+      let entry = stored.get(key);
+      if (!entry) {
+        entry = {
+          status: 307,
+          headers: [
+            ["location", "/elsewhere"],
+            ["refresh", "0;url=/elsewhere"],
+            ["etag", '"redirect"'],
+          ],
+        };
+        stored.set(key, entry);
+      }
+      return new Response(null, { status: entry.status, headers: entry.headers });
+    });
+
+    const document = await handleRequestStage(
+      new Request("https://example.com/404", { headers: { "sec-fetch-dest": "document" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(document.status).toBe(307);
+    expect(document.headers.get("location")).toBe("/elsewhere");
+
+    const image = await handleRequestStage(
+      new Request("https://example.com/404", { headers: { "sec-fetch-dest": "image" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(stored.size).toBe(1);
+    expect(image.status).toBe(404);
+    expect(image.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(image.headers.has("location")).toBe(false);
+    expect(image.headers.has("refresh")).toBe(false);
+    expect(image.headers.has("etag")).toBe(false);
+    await expect(image.text()).resolves.toBe("Not Found");
+  });
+
   it("returns a cache replay's body without reading it", async () => {
     const stored = new ReadableStream<Uint8Array>({
       start(controller) {

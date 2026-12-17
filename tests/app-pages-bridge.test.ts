@@ -504,6 +504,64 @@ describe("renderPagesFallback", () => {
     },
   );
 
+  // Next.js checks a /404 subresource request before it renders the page, so
+  // a getStaticProps redirect a response-stage cache stored for /404 from a
+  // document request never answers an image. The `notFound` marker only
+  // counts on a 404 or 304.
+  it.each([
+    ["/404", false, "image", 404, "Not Found"],
+    ["/404", false, "document", 307, ""],
+    ["/gsp-not-found", true, "image", 307, ""],
+  ])(
+    "answers a stored redirect for %s (marked: %s, %s)",
+    async (pattern, marked, secFetchDest, status, body) => {
+      const response = await renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers({ "x-mw-seen": "1" }),
+            requestHeaders: null,
+            status: null,
+          },
+          pathname: pattern,
+          request: new Request(`http://localhost${pattern}`, {
+            headers: { "sec-fetch-dest": secFetchDest },
+          }),
+          url: new URL(`http://localhost${pattern}`),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({
+              route: { dataKind: "static" as const, isDynamic: false, pattern },
+            }),
+            renderPage: () =>
+              new Response(null, {
+                status: 307,
+                headers: {
+                  location: "/elsewhere",
+                  refresh: "0;url=/elsewhere",
+                  ...(marked ? { "x-vinext-pages-not-found-render": "1" } : {}),
+                },
+              }),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(status);
+      expect(response?.headers.get("x-mw-seen")).toBe("1");
+      if (status === 404) {
+        expect(response?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        // The stored redirect's target doesn't describe the plain-text 404.
+        expect(response?.headers.has("location")).toBe(false);
+        expect(response?.headers.has("refresh")).toBe(false);
+      } else {
+        expect(response?.headers.get("location")).toBe("/elsewhere");
+      }
+      expect(await response!.text()).toBe(body);
+    },
+  );
+
   it("renders a Pages route with the request's basePath removed once", async () => {
     let renderedRequestUrl: string | null = null;
     const renderPage = vi.fn((renderedRequest: Request) => {
