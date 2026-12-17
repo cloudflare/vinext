@@ -8,17 +8,21 @@ import { randomUUID } from "node:crypto";
 const backend = process.env.VINEXT_E2E_CACHE_BACKEND;
 const verificationStartedAt = Date.now();
 
+/** The build this job deployed, to the prewarm Worker and the preview alias. */
+function deployedBuild(): { buildId: string; rscBuildId: string } {
+  return {
+    buildId: fs.readFileSync("examples/response-store-demo/dist/server/BUILD_ID", "utf-8").trim(),
+    rscBuildId: fs
+      .readFileSync("examples/response-store-demo/dist/server/RSC_BUILD_ID", "utf-8")
+      .trim(),
+  };
+}
+
 // Every deployed test must wait for stable promotion away from the seed Worker.
 test.beforeAll(async ({ baseURL, playwright }) => {
   if (!backend || !baseURL?.startsWith("https://")) return;
   test.setTimeout(150_000);
-  const buildId = fs
-    .readFileSync("examples/response-store-demo/dist/server/BUILD_ID", "utf-8")
-    .trim();
-  const rscBuildId = fs
-    .readFileSync("examples/response-store-demo/dist/server/RSC_BUILD_ID", "utf-8")
-    .trim();
-  await waitForStablePromotion({ baseURL, buildId, rscBuildId, playwright });
+  await waitForStablePromotion({ baseURL, ...deployedBuild(), playwright });
 });
 
 // Ported from Next.js custom-cache-control behavior and issue #3538's proxy repro.
@@ -632,12 +636,19 @@ const previewAliasURL = process.env.VINEXT_E2E_PREVIEW_ALIAS_URL;
 const previewAlias = process.env.VINEXT_E2E_PREVIEW_ALIAS;
 
 test("Workers Cache shares one entry across the hosts of a deployed Worker", async ({
+  playwright,
   request,
 }) => {
   test.skip(backend !== "workers-cache", "the preview URL host is specific to Workers Cache");
   test.skip(!previewAliasURL || !previewAlias, "requires a preview alias of a deployed Worker");
-  test.setTimeout(240_000);
+  test.setTimeout(360_000);
   const baseURL = previewAliasURL!;
+
+  // Every push and re-run of a PR uploads a new version under the same alias,
+  // and Workers Cache keys an entry by Worker version. A request the alias
+  // still routes to an earlier version can hit that version's entry, such as
+  // a static page's query-free one, which the version read below never sees.
+  await waitForStablePromotion({ baseURL, ...deployedBuild(), playwright });
 
   const versionResponse = await request.get(`${baseURL}/api/worker-version`);
   expect(versionResponse.ok()).toBe(true);
@@ -652,8 +663,9 @@ test("Workers Cache shares one entry across the hosts of a deployed Worker", asy
   // cache and consults one upper tier on a miss, so the alias is a HIT, its
   // render stored, before the Version URL first asks for it:
   // https://developers.cloudflare.com/workers/cache/
-  // A retry asks for new entries, never ones an earlier attempt filled.
-  const attempt = `?attempt=${test.info().retry}`;
+  // Each run asks for new entries where the query is part of the key, never
+  // ones an earlier job or retry filled.
+  const attempt = `?attempt=${randomUUID()}`;
   for (const [pathname, renderOf] of [
     ["/static-default", (body: string) => /static-default-render-id[^>]*>([^<]+)</.exec(body)?.[1]],
     [

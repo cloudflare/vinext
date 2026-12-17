@@ -2,7 +2,8 @@
  * A cacheComponents fallback shell (`/en/blog/[slug]`) renders the static parts
  * of the page and leaves what waits on the missing param to its Suspense
  * fallback. Its HTML prerender aborts a task after it starts, so the SSR root
- * must render within that task.
+ * must render within that task. A fetch with no cache config in the branch the
+ * shell leaves out (`/en/news/[slug]`) doesn't make the shell dynamic.
  */
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -56,6 +57,17 @@ it.each([
       expect(html).toContain('<h1 id="shell">static shell</h1>');
       expect(html).toContain('<p id="slug-loading">loading</p>');
       expect(html).not.toContain('<p id="slug">');
+
+      // A fetch with no cache config in the branch the shell leaves out
+      // doesn't make the shell dynamic.
+      const newsShellFile = files.find((file) =>
+        file.endsWith(path.join("en", "news", "[slug].html")),
+      );
+      expect(newsShellFile, files.filter((file) => file.includes("news")).join("\n")).toBeDefined();
+      const newsHtml = fs.readFileSync(path.join(root, newsShellFile!), "utf8");
+      expect(newsHtml).toContain('<h1 id="news-shell">news shell</h1>');
+      expect(newsHtml).toContain('<p id="story-loading">loading</p>');
+      expect(newsHtml).not.toContain('<p id="story">');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

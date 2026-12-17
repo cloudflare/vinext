@@ -3086,7 +3086,7 @@ describe("app page head resolution", () => {
     const rejectAfter = (ms: number, message: string) => () =>
       new Promise((_, reject) => setTimeout(() => reject(new Error(message)), ms));
     // The root layout's @modal slot as the route manifest gives it:
-    // `pageSegments` are its page's folders on disk, which a root page's
+    // `pageDirectorySegments` are its page's folders on disk, which a root page's
     // `routeSegments` leave route groups out of.
     const modalSlotInputs = (
       routeSegments: string[],
@@ -3102,7 +3102,7 @@ describe("app page head resolution", () => {
             layoutIndex: 0,
             name: "modal",
             page: { metadata: { title: "modal" } },
-            pageSegments,
+            pageDirectorySegments: pageSegments,
             pageTreePosition: pageSegments.length,
             routeSegments: slotRouteSegments,
           },

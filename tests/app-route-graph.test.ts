@@ -8,7 +8,7 @@ import { toSlash } from "pathslash";
 import {
   buildAppRouteGraph,
   findOwnerRouteForDir,
-  findSlotPageSegments,
+  findSlotPageDirectorySegments,
   type AppRouteGraphRoute,
   type RouteManifest,
 } from "../packages/vinext/src/routing/app-route-graph.js";
@@ -642,6 +642,11 @@ describe("App Router route graph builder", () => {
         canonical(appDir, "children-slot-override/@team/[id]/@children/page.tsx"),
       );
       expect(dynamicTeam?.routeSegments).toEqual(["[id]", "(__SLOT__)"]);
+      // File-based metadata places the slot's sources by the folders on disk.
+      expect(dynamicTeam && findSlotPageDirectorySegments(dynamicTeam)).toEqual([
+        "[id]",
+        "@children",
+      ]);
       expect(dynamicTeam?.configLayoutTreePositions).toEqual([1]);
       expect(dynamic.routeSegments).toEqual(["children-slot-override", "[id]"]);
 
@@ -2263,12 +2268,12 @@ describe("App Router route graph builder", () => {
   });
 });
 
-describe("findSlotPageSegments", () => {
+describe("findSlotPageDirectorySegments", () => {
   // The slot's page folders as on disk, which file-based metadata matches
   // against: a root page's routeSegments drop the route group above it.
   it("keeps the route group folder above the selected slot root page", () => {
     expect(
-      findSlotPageSegments({
+      findSlotPageDirectorySegments({
         ownerDir: "/app/dashboard/@team",
         pagePath: "/app/dashboard/@team/(a)/page.tsx",
       }),
@@ -2277,7 +2282,7 @@ describe("findSlotPageSegments", () => {
 
   it("keeps route groups and @children folders down to a slot sub-page", () => {
     expect(
-      findSlotPageSegments({
+      findSlotPageDirectorySegments({
         ownerDir: "/app/@modal",
         pagePath: "/app/@modal/(overlay)/@children/dashboard/page.tsx",
       }),
@@ -2286,8 +2291,8 @@ describe("findSlotPageSegments", () => {
 
   it("is empty for a page at the slot root and null without a page", () => {
     expect(
-      findSlotPageSegments({ ownerDir: "/app/@modal", pagePath: "/app/@modal/page.tsx" }),
+      findSlotPageDirectorySegments({ ownerDir: "/app/@modal", pagePath: "/app/@modal/page.tsx" }),
     ).toEqual([]);
-    expect(findSlotPageSegments({ ownerDir: "/app/@modal", pagePath: null })).toBeNull();
+    expect(findSlotPageDirectorySegments({ ownerDir: "/app/@modal", pagePath: null })).toBeNull();
   });
 });

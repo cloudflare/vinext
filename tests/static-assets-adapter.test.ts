@@ -11,6 +11,7 @@ import {
 import {
   appIsrCacheKey,
   appIsrFallbackShellKey,
+  pagesI18nCacheVariant,
   pagesIsrCacheKey,
   isrGet,
 } from "../packages/vinext/src/server/isr-cache.js";
@@ -397,6 +398,85 @@ describe("staticAssetsAdapter", () => {
     expect(cached?.value).toEqual(expected);
     await adapter.set(key, null);
     expect(await adapter.get(key)).toEqual(cached);
+  });
+
+  it("packages localized Pages results under each i18n.domains host's key", async () => {
+    const root = createRoot();
+    const domains = ["example.com", "example.fr"];
+    const nextData = (locale: string | undefined) =>
+      JSON.stringify({ props: { pageProps: { locale }, __N_SSG: true }, gsp: true, locale });
+    const html = (locale: string | undefined) =>
+      `<html><script id="__NEXT_DATA__" type="application/json">${nextData(locale)}</script></html>`;
+    write(
+      root,
+      "dist/server/vinext-prerender.json",
+      JSON.stringify({
+        buildId: "build-a",
+        i18nDomains: domains,
+        routes: [
+          {
+            route: "/about",
+            path: "/fr/about",
+            locale: "fr",
+            status: "rendered",
+            revalidate: 60,
+            router: "pages",
+          },
+          {
+            route: "/gone",
+            path: "/fr/gone",
+            locale: "fr",
+            status: "rendered",
+            revalidate: false,
+            router: "pages",
+            notFound: true,
+            responseStatus: 404,
+          },
+          { route: "/plain", status: "rendered", revalidate: 60, router: "pages" },
+        ],
+      }),
+    );
+    write(root, "dist/server/prerendered-routes/fr/about.html", html("fr"));
+    write(root, "dist/server/prerendered-routes/fr/gone.html", "<html>gone</html>");
+    write(root, "dist/server/prerendered-routes/plain.html", html(undefined));
+    await finalizeCacheAdapterPrerenderOutput({ cdn: staticAssetsAdapter() }, root);
+    // One asset for each of the localized pages' three keys, one for /plain.
+    const index = JSON.parse(
+      fs.readFileSync(path.join(root, "dist/client/_vinext/static-cache/index.json"), "utf8"),
+    );
+    expect(Object.keys(index)).toHaveLength(7);
+    const adapter = createStaticAssetsCacheAdapter({
+      env: {
+        ASSETS: {
+          async fetch(input: string) {
+            const file = path.join(root, "dist/client", new URL(input).pathname);
+            return fs.existsSync(file)
+              ? new Response(fs.readFileSync(file))
+              : new Response(null, { status: 404 });
+          },
+        },
+      },
+    });
+
+    for (const variant of [
+      pagesI18nCacheVariant("fr"),
+      ...domains.map((domain) => pagesI18nCacheVariant("fr", domain)),
+    ]) {
+      expect(await adapter.get(pagesIsrCacheKey("/about", "build-a", variant))).toMatchObject({
+        cacheControl: { revalidate: 60 },
+        value: { kind: "PAGES", html: html("fr"), pageData: { pageProps: { locale: "fr" } } },
+      });
+      const gone = await adapter.get(pagesIsrCacheKey("/gone", "build-a", variant));
+      expect(gone).not.toBeNull();
+      expect(gone?.value).toBeNull();
+    }
+    expect(await adapter.get(pagesIsrCacheKey("/plain", "build-a"))).toMatchObject({
+      value: { kind: "PAGES", html: html(undefined) },
+    });
+    // An unlisted host has no packaged copy.
+    await expect(
+      adapter.get(pagesIsrCacheKey("/about", "build-a", pagesI18nCacheVariant("fr", "other.dev"))),
+    ).resolves.toBeNull();
   });
 
   it("reads the index and bodies from a host that names the adapter", async () => {

@@ -47,6 +47,8 @@ import {
 import { registerCdnPurgeRoutes } from "../packages/vinext/src/shims/cdn-purge-routes.js";
 import { setHeadersAccessPhase } from "../packages/vinext/src/shims/headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { readPrerenderedPagesValue } from "../packages/vinext/src/server/prerendered-pages.js";
+import { setPrerenderedPagesReader } from "../packages/vinext/src/shims/cache-handler.js";
 
 function resetAdapters(): void {
   setDataCacheHandler(new MemoryCacheHandler());
@@ -55,6 +57,209 @@ function resetAdapters(): void {
 
 beforeEach(resetAdapters);
 afterEach(resetAdapters);
+
+// ─── Prerendered Pages output read on a memory cache miss ────────────────
+
+// Next.js's FileSystemCache dates a prerendered page with its file's mtime, and
+// IncrementalCache.get counts revalidate from `lastModified || now`
+// (server/lib/incremental-cache/file-system-cache.ts and index.ts).
+describe("MemoryCacheHandler prerendered Pages reader", () => {
+  const now = Date.UTC(2026, 0, 1);
+
+  function readWithMtime(lastModified: number): Promise<{ cacheState?: string } | null> {
+    setPrerenderedPagesReader({
+      read: () =>
+        Promise.resolve({
+          value: {
+            kind: "PAGES",
+            html: "<p>built</p>",
+            pageData: {},
+            headers: undefined,
+            status: 200,
+          },
+          cacheControl: { revalidate: 60 },
+          lastModified,
+          autoExport: false,
+        }),
+      has: () => true,
+      supersede: () => [],
+    });
+    return new MemoryCacheHandler().get("pages:/page");
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+  });
+  afterEach(() => {
+    setPrerenderedPagesReader(undefined);
+    vi.useRealTimers();
+  });
+
+  it("counts revalidate from an mtime ahead of the server clock", async () => {
+    // Built on a host whose clock runs 10 minutes ahead: fresh until 60 s after that.
+    const result = await readWithMtime(now + 10 * 60_000);
+    expect(result).toMatchObject({ lastModified: now + 10 * 60_000 });
+    expect(result?.cacheState).toBeUndefined();
+  });
+
+  it("counts revalidate from an mtime in the past", async () => {
+    const result = await readWithMtime(now - 2 * 60_000);
+    expect(result?.cacheState).toBe("stale");
+  });
+
+  it("counts an epoch mtime from the first read", async () => {
+    const result = await readWithMtime(0);
+    expect(result).toMatchObject({ lastModified: now });
+    expect(result?.cacheState).toBeUndefined();
+  });
+});
+
+// Next.js serves an automatically static page's `.html` whatever the cache
+// handler (server/require.ts `requirePage`, server/base-server.ts), while a
+// custom handler replaces the FileSystemCache read of getStaticProps output.
+describe("DefaultCdnCacheAdapter prerendered Pages output with a custom data cache", () => {
+  const html = "<p>built</p>";
+
+  function installReader(autoExport: boolean): void {
+    setPrerenderedPagesReader({
+      read: (key) =>
+        key === "pages:/page"
+          ? Promise.resolve({
+              value: { kind: "PAGES", html, pageData: {}, headers: undefined, status: 200 },
+              cacheControl: { revalidate: false },
+              lastModified: 1_000,
+              autoExport,
+            })
+          : null,
+      has: (key) => key === "pages:/page",
+      supersede: () => [],
+    });
+  }
+
+  afterEach(() => setPrerenderedPagesReader(undefined));
+
+  // A durable handler can hold an older entry under the same key, for example
+  // from a deployment with the same build ID where the page had getStaticProps.
+  function handlerWithEntry(): CacheHandler {
+    return {
+      get: async () => ({
+        lastModified: 1,
+        value: { kind: "PAGES", html: "<p>old</p>", pageData: {}, headers: undefined, status: 200 },
+      }),
+      set: async () => {},
+      revalidateTag: async () => {},
+    };
+  }
+
+  it("serves an automatically static page from the build without asking the handler", async () => {
+    const handler = handlerWithEntry();
+    const get = vi.spyOn(handler, "get");
+    setDataCacheHandler(handler);
+    installReader(true);
+    const adapter = new DefaultCdnCacheAdapter();
+    expect(adapter.hasPrerenderedPages).toBe(true);
+    expect(await adapter.get("pages:/page", { autoExport: true })).toEqual({
+      lastModified: 1_000,
+      value: { kind: "PAGES", html, pageData: {}, headers: undefined, status: 200 },
+      cacheControl: { revalidate: false },
+    });
+    expect(await adapter.get("pages:/other", { autoExport: true })).toBeNull();
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("leaves getStaticProps output to the custom handler", async () => {
+    setDataCacheHandler(handlerWithEntry());
+    installReader(false);
+    const adapter = new DefaultCdnCacheAdapter();
+    // Not automatically static: no build HTML, even when the route is.
+    expect(await adapter.get("pages:/page", { autoExport: true })).toBeNull();
+    // An ordinary lookup reads the handler, not the build output.
+    installReader(true);
+    expect(await adapter.get("pages:/page")).toMatchObject({ value: { html: "<p>old</p>" } });
+  });
+});
+
+// Next.js rewrites the one page file every `i18n.domains` host reads, so a
+// regeneration under one key retires the artifact under all of them.
+describe("MemoryCacheHandler prerendered artifact under several keys", () => {
+  afterEach(() => setPrerenderedPagesReader(undefined));
+
+  it("drops the copies under its other keys when one key is written", async () => {
+    const aliases = new Set(["pages:/page::locale", "pages:/page::domain"]);
+    setPrerenderedPagesReader({
+      read: (key) =>
+        aliases.has(key)
+          ? Promise.resolve({
+              value: {
+                kind: "PAGES",
+                html: "<p>built</p>",
+                pageData: {},
+                headers: undefined,
+                status: 200,
+              },
+              cacheControl: { revalidate: false },
+              lastModified: Date.now(),
+              autoExport: false,
+            })
+          : null,
+      has: (key) => aliases.has(key),
+      supersede: (key) => {
+        if (!aliases.has(key)) return [];
+        const keys = [...aliases];
+        aliases.clear();
+        return keys;
+      },
+    });
+    const handler = new MemoryCacheHandler();
+    await handler.set("pages:/other", {
+      kind: "PAGES",
+      html: "<p>other</p>",
+      pageData: {},
+      headers: undefined,
+      status: 200,
+    });
+    expect(await handler.get("pages:/page::locale")).toMatchObject({
+      value: { html: "<p>built</p>" },
+    });
+
+    await handler.set("pages:/page::domain", {
+      kind: "PAGES",
+      html: "<p>new</p>",
+      pageData: {},
+      headers: undefined,
+      status: 200,
+    });
+    expect(await handler.get("pages:/page::domain")).toMatchObject({
+      value: { html: "<p>new</p>" },
+    });
+    expect(await handler.get("pages:/page::locale")).toBeNull();
+    expect(await handler.get("pages:/other")).toMatchObject({ value: { html: "<p>other</p>" } });
+  });
+});
+
+describe("readPrerenderedPagesValue", () => {
+  const route = { route: "/page", status: "rendered", router: "pages" };
+  const nextData = '{"props":{"pageProps":{}},"page":"/page","autoExport":true}';
+
+  it("reads the data script vinext writes, with or without a nonce", () => {
+    for (const attrs of ["", ' nonce="n"']) {
+      const html = `<script src="/a.js"></script><script id="__NEXT_DATA__" type="application/json"${attrs}>${nextData}</script>`;
+      expect(readPrerenderedPagesValue(route, html)).toMatchObject({
+        value: { kind: "PAGES", pageData: { pageProps: {} } },
+        autoExport: true,
+      });
+    }
+  });
+
+  it("stays linear on many unterminated script tags", () => {
+    const started = performance.now();
+    const html = '<script id="__NEXT_DATA__" type="application/json" '.repeat(20_000);
+    expect(readPrerenderedPagesValue(route, html)).toBeUndefined();
+    expect(readPrerenderedPagesValue(route, "<script ".repeat(20_000))).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+});
 
 // ─── Backwards-compatible data cache aliases ─────────────────────────────
 

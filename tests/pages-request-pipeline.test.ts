@@ -467,7 +467,7 @@ describe("middleware", () => {
         isDataRequest: true,
         runMiddleware: makeMiddleware({
           continue: true,
-          responseHeaders: [["x-middleware-seen", "1"]],
+          responseHeaders: [["x-mw-seen", "1"]],
         }),
       }),
     );
@@ -475,7 +475,100 @@ describe("middleware", () => {
     expect(result.type).toBe("response");
     if (result.type !== "response") return;
     expect(result.response.status).toBe(404);
-    expect(result.response.headers.get("x-middleware-seen")).toBe("1");
+    expect(result.response.headers.get("x-mw-seen")).toBe("1");
+  });
+
+  // Next.js routes a stale data URL through middleware to router-server.ts's
+  // 404 case, which reads `Sec-Fetch-Dest` from the request as middleware
+  // left it (`isNonHtmlSecFetchDest()`), and sets its status and content type
+  // after middleware's.
+  it("chooses the deferred data 404 from middleware's request header overrides", async () => {
+    const added = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json"),
+      baseDeps({
+        dataNotFoundResponse: new Response("{}", { status: 404 }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          status: 201,
+          responseHeaders: [
+            ["x-middleware-override-headers", "sec-fetch-dest"],
+            ["x-middleware-request-sec-fetch-dest", "image"],
+            ["content-type", "image/png"],
+            ["x-mw-seen", "1"],
+          ],
+        }),
+      }),
+    );
+    expect(added.type).toBe("response");
+    if (added.type !== "response") return;
+    expect(added.response.status).toBe(404);
+    expect(added.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(added.response.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(added.response.headers.get("x-mw-seen")).toBe("1");
+    await expect(added.response.text()).resolves.toBe("Not Found");
+
+    const deleted = await runPagesRequest(
+      makeRequest("/_next/data/stale/journal.json", { "Sec-Fetch-Dest": "image" }),
+      baseDeps({
+        dataNotFoundResponse: new Response("Not Found", { status: 404 }),
+        isDataReq: true,
+        isDataRequest: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          status: 201,
+          // The override list leaves Sec-Fetch-Dest out, which deletes it.
+          responseHeaders: [
+            ["x-middleware-override-headers", "accept"],
+            ["x-middleware-request-accept", "*/*"],
+          ],
+        }),
+      }),
+    );
+    expect(deleted.type).toBe("response");
+    if (deleted.type !== "response") return;
+    expect(deleted.response.status).toBe(404);
+    expect(deleted.response.headers.get("content-type")).toBe("application/json");
+    await expect(deleted.response.text()).resolves.toBe("{}");
+  });
+
+  // A Pages Worker returns the pipeline's Response as built, and its response
+  // stage has already dropped the page handler's HEAD body.
+  it.each([
+    [
+      "a stale data URL",
+      "/_next/data/stale/journal.json",
+      { dataNotFoundResponse: new Response("{}", { status: 404 }), isDataReq: true },
+    ],
+    ["a path outside the basePath", "/missing.png", { basePath: "/app", hadBasePath: false }],
+    [
+      "an unmatched path",
+      "/missing.png",
+      { renderPage: vi.fn(async () => new Response(null, { status: 404 })) },
+    ],
+  ])("answers a subresource HEAD for %s without a body", async (_name, pathname, overrides) => {
+    const result = await runPagesRequest(
+      new Request(`http://localhost${pathname}`, {
+        headers: { "Sec-Fetch-Dest": "image" },
+        method: "HEAD",
+      }),
+      baseDeps({
+        ...overrides,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          status: 201,
+          responseHeaders: [["x-mw-seen", "1"]],
+        }),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(result.response.headers.get("x-mw-seen")).toBe("1");
+    expect(result.response.body).toBeNull();
   });
 
   it("adds the final matched path to rewritten data responses", async () => {

@@ -61,10 +61,15 @@ import {
   parseNextDataPathname,
 } from "./pages-data-route.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
+import {
+  isNonHtmlSubresourceRequest,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 import {
   isrGet,
   isrSet,
+  pagesI18nCacheVariant,
   pagesIsrCacheKey,
   coalesceOnDemandResponse,
   triggerBackgroundRegeneration,
@@ -628,9 +633,7 @@ export function createPagesPageHandler(
     // A domain can serve prefixed locales as well as its default locale. Keep
     // both dimensions, and leave old domain-only entries unreachable.
     const i18nCacheVariant = i18nConfig
-      ? localeInfo.domainLocale
-        ? JSON.stringify([String(localeInfo.domainLocale.domain).toLowerCase(), locale])
-        : "locale:" + String(locale)
+      ? pagesI18nCacheVariant(locale, localeInfo.domainLocale?.domain)
       : null;
     const pageIsrCacheKey = isrCacheKeyForRequest(i18nCacheVariant);
 
@@ -664,6 +667,13 @@ export function createPagesPageHandler(
     let renderAsPath = asPath;
 
     if (!match) {
+      // A subresource (an image, a font...) can't display the 404 page, so it
+      // gets the plain-text 404 without rendering it, as in Next.js's
+      // router-server.ts `isNonHtmlSecFetchDest()` check, which runs before
+      // its `_next/data` miss response too.
+      if (isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))) {
+        return notFoundStaticAssetResponse(undefined, request.method);
+      }
       if (isDataReq) {
         return buildNextDataNotFoundResponse();
       }
@@ -1324,6 +1334,17 @@ export function createPagesPageHandler(
           });
           noFallbackRejections.add(rejection);
           return rejection;
+        }
+
+        // Nothing else answers the rejected path, so Next.js reaches
+        // router-server.ts's 404 case, where a subresource (an image, a
+        // font...) gets the plain-text 404 instead of the 404 page.
+        if (
+          pageDataResult.kind !== "render" &&
+          pageDataResult.noFallback &&
+          isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+        ) {
+          return notFoundStaticAssetResponse(undefined, request.method);
         }
 
         if (pageDataResult.kind === "notFound") {
