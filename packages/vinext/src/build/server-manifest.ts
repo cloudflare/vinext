@@ -6,7 +6,7 @@
  * dependency.
  */
 
-import path from "pathslash";
+import path, { toSlash } from "pathslash";
 import { readJsonFile } from "../utils/safe-json-file.js";
 
 /**
@@ -66,9 +66,20 @@ export function serverManifestViteManifestField(manifest: boolean | string | und
   const file = path.normalize(manifest);
   // vinext writes vinext-server.json into the same directory after Vite emits
   // the manifest, so a manifest at that path would be overwritten, and one
-  // under a `vinext-server.json/` directory would make the write fail.
-  // Compared case-insensitively, since macOS and Windows file systems are.
-  if (file.split("/")[0].toLowerCase() === SERVER_MANIFEST_FILE) {
+  // under a `vinext-server.json/` directory would make the write fail. Every
+  // prefix of the path as written is checked, not only the normalized path:
+  // writing `vinext-server.json/../manifest.json` still creates a
+  // `vinext-server.json/` directory on the way. Compared case-insensitively,
+  // since macOS and Windows file systems are.
+  const segments = toSlash(manifest).split("/");
+  const collides = segments.some(
+    (_, index) =>
+      path
+        .normalize(segments.slice(0, index + 1).join("/"))
+        .split("/")[0]
+        .toLowerCase() === SERVER_MANIFEST_FILE,
+  );
+  if (collides) {
     throw new Error(
       `[vinext] The server environment's \`build.manifest\` is set to "${manifest}", which collides with vinext's own ${SERVER_MANIFEST_FILE}. Set \`build.manifest\` to \`true\` or another path.`,
     );

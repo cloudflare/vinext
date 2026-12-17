@@ -129,8 +129,13 @@ describe("Cloudflare Worker Vite manifest at a custom build.manifest path", () =
 
   // vinext writes vinext-server.json next to the Worker after Vite emits the
   // manifest, so a manifest at that path would be overwritten by metadata, and
-  // one inside a vinext-server.json directory would make that write fail.
-  it.each(["vinext-server.json", "vinext-server.json/manifest.json"])(
+  // one inside a vinext-server.json directory would make that write fail. A
+  // path that only passes through that directory still creates it.
+  it.each([
+    "vinext-server.json",
+    "vinext-server.json/manifest.json",
+    "vinext-server.json/../worker-manifest.json",
+  ])(
     "rejects %s, which collides with vinext-server.json",
     async (manifest) => {
       await expect(buildWithWorkerManifest(manifest)).rejects.toThrow(
