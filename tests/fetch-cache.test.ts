@@ -10,7 +10,7 @@
  * - Independent cache entries per URL
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vite-plus/test";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vite-plus/test";
 
 // We need to mock fetch at the module level BEFORE fetch-cache.ts captures
 // `originalFetch`. Use vi.stubGlobal to intercept at import time.
@@ -55,7 +55,24 @@ const {
   _resetPendingRefetches,
   consumeDynamicFetchObservations,
   peekDynamicFetchObservations,
+  peekUncachedFetchObservation,
+  ensureFetchPatch,
 } = await import("../packages/vinext/src/shims/fetch-cache.js");
+// The uncached-fetch observations are only recorded in cacheComponents builds,
+// decided when the patch is installed. Install it as one, after the MSW setup
+// file's `beforeAll` wraps the global fetch, then restore the flag so nothing
+// else in this file reads it.
+// tests/fetch-cache-standard-build.test.ts covers a build without it.
+beforeAll(() => {
+  const previousCacheComponents = process.env.__NEXT_CACHE_COMPONENTS;
+  process.env.__NEXT_CACHE_COMPONENTS = "true";
+  try {
+    ensureFetchPatch();
+  } finally {
+    if (previousCacheComponents === undefined) delete process.env.__NEXT_CACHE_COMPONENTS;
+    else process.env.__NEXT_CACHE_COMPONENTS = previousCacheComponents;
+  }
+});
 const { getCacheHandler, revalidatePath, revalidateTag, MemoryCacheHandler, setCacheHandler } =
   await import("../packages/vinext/src/shims/cache.js");
 const { consumeDynamicUsage, setHeadersContext } =
@@ -2969,6 +2986,239 @@ describe("fetch cache shim", () => {
       // The safety bypass is automatic, not an explicit uncached-fetch
       // decision, so the page is not marked dynamic.
       expect(consumeDynamicUsage()).toBe(false);
+      // It has no explicit cache config either, which a cacheComponents
+      // prerender leaves hanging whatever the fetch's headers
+      // (`hasNoExplicitCacheConfig` in Next.js's patch-fetch.ts).
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a tags-only fetch as uncached without changing its fetch cache entry", async () => {
+      fetchMock.mockClear();
+      const first = await fetch("https://api.example.com/tags-only-uncached", {
+        next: { tags: ["tags-only-uncached"] },
+      });
+      const second = await fetch("https://api.example.com/tags-only-uncached", {
+        next: { tags: ["tags-only-uncached"] },
+      });
+
+      // Tags aren't a cache config (`hasNoExplicitCacheConfig` in Next.js's
+      // patch-fetch.ts ignores them), so a cacheComponents prerender leaves
+      // the fetch hanging. The fetch is still cached, and is no dynamic fetch
+      // observation, as before.
+      expect(peekUncachedFetchObservation()).toBe(true);
+      expect(peekDynamicFetchObservations()).toEqual([]);
+      expect(await second.json()).toEqual(await first.json());
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(consumeDynamicUsage()).toBe(false);
+    });
+
+    it("records a fetch with no cache config as uncached until the observations are consumed", async () => {
+      await fetch("https://api.example.com/no-cache-config");
+
+      expect(peekUncachedFetchObservation()).toBe(true);
+      expect(consumeDynamicFetchObservations()).toEqual([
+        "https://api.example.com/no-cache-config",
+      ]);
+      expect(peekUncachedFetchObservation()).toBe(false);
+    });
+
+    it("records a fetch with no cache config as uncached only once its promise is consumed", async () => {
+      // With cacheComponents, Next.js returns a hanging promise for this fetch
+      // in a prerender (`makeDynamicHangingPromise` in patch-fetch.ts), so a
+      // page that never awaits it stays static.
+      const pending = fetch("https://api.example.com/no-cache-config-unawaited");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+      expect(pending).toBeInstanceOf(Promise);
+
+      const response = await pending;
+      expect(response).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config as uncached when only a catch handler is attached", async () => {
+      const value = await fetch("https://api.example.com/no-cache-config-catch").catch(() => null);
+      expect(value).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("does not record a fetch with no cache config whose detached catch handler never runs", async () => {
+      // Attaching a handler doesn't make a render wait on Next.js's hanging
+      // promise; only consuming the chained promise does.
+      void fetch("https://api.example.com/no-cache-config-detached-catch").catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+
+      const chained = fetch("https://api.example.com/no-cache-config-chained-catch").catch(
+        () => null,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(peekUncachedFetchObservation()).toBe(false);
+      expect(await chained).toBeInstanceOf(Response);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config once its detached finally handler runs", async () => {
+      // Next.js's hanging promise never runs the handler in a prerender, so
+      // anything it changes would be output Next.js never stores.
+      let ran = false;
+      let settled!: () => void;
+      const done = new Promise<void>((resolve) => {
+        settled = resolve;
+      });
+      void fetch("https://api.example.com/no-cache-config-detached-finally").finally(() => {
+        ran = true;
+        settled();
+      });
+      await done;
+      expect(ran).toBe(true);
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch with no cache config once its detached catch handler runs", async () => {
+      fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("network down")));
+      let settled!: () => void;
+      const done = new Promise<void>((resolve) => {
+        settled = resolve;
+      });
+      void fetch("https://api.example.com/no-cache-config-detached-catch-rejected").catch(() => {
+        settled();
+      });
+      await done;
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("records a fetch promise reused across requests in each request that consumes it", async () => {
+      // runWithFetchCache manages its own ALS scope.
+      cleanup?.();
+      cleanup = null;
+      try {
+        // A promise memoized in module scope by the first request.
+        let shared!: Promise<Response>;
+        const first = await runWithFetchCache(async () => {
+          shared = fetch("https://api.example.com/no-cache-config-shared");
+          await shared;
+          return peekUncachedFetchObservation();
+        });
+        const later = await Promise.all(
+          [0, 1].map(() =>
+            runWithFetchCache(async () => {
+              expect(peekUncachedFetchObservation()).toBe(false);
+              await shared;
+              return peekUncachedFetchObservation();
+            }),
+          ),
+        );
+        expect(first).toBe(true);
+        expect(later).toEqual([true, true]);
+      } finally {
+        cleanup = withFetchCache();
+      }
+    });
+
+    it("keeps the native chaining-cycle rejection for a catch handler returning its own chain", async () => {
+      fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("network down")));
+      const chained: Promise<unknown> = fetch(
+        "https://api.example.com/no-cache-config-catch-cycle",
+      ).catch(() => chained);
+      const outcome = await Promise.race([
+        chained.then(
+          () => "fulfilled",
+          (error: unknown) => error,
+        ),
+        new Promise((resolve) => setTimeout(() => resolve("pending"), 100)),
+      ]);
+      expect(outcome).toBeInstanceOf(TypeError);
+      expect((outcome as TypeError).message).toMatch(/cycle/i);
+    });
+
+    it("records a fetch whose next.revalidate Next.js rejects as uncached", async () => {
+      // Next.js's `validateRevalidate` throws "Invalid revalidate value" for
+      // these, so none of them is a cache config that lets the page be stored.
+      for (const revalidate of [-1, Number.NaN, "60", null]) {
+        await fetch("https://api.example.com/invalid-revalidate", {
+          next: { revalidate: revalidate as number },
+        });
+        expect(peekUncachedFetchObservation()).toBe(true);
+        consumeDynamicFetchObservations();
+      }
+
+      // Values it accepts still count as a cache config.
+      await fetch("https://api.example.com/valid-revalidate-false", {
+        next: { revalidate: false },
+      });
+      await fetch("https://api.example.com/valid-revalidate-60", { next: { revalidate: 60 } });
+      expect(peekUncachedFetchObservation()).toBe(false);
+    });
+
+    it("records a fetch with an invalid next.revalidate as uncached alongside another cache config", async () => {
+      // Next.js validates `next.revalidate` on its own, so it throws for these
+      // too, whatever the call's cache mode or the route's fetchCache.
+      await fetch("https://api.example.com/invalid-revalidate-force-cache", {
+        cache: "force-cache",
+        next: { revalidate: -1 },
+      });
+      expect(peekUncachedFetchObservation()).toBe(true);
+      consumeDynamicFetchObservations();
+
+      setCurrentFetchCacheMode("auto");
+      try {
+        await fetch("https://api.example.com/invalid-revalidate-route-auto", {
+          next: { revalidate: Number.NaN },
+        });
+        expect(peekUncachedFetchObservation()).toBe(true);
+      } finally {
+        setCurrentFetchCacheMode(null);
+      }
+    });
+
+    it("records an explicit cache: default fetch as uncached", async () => {
+      await fetch("https://api.example.com/default-cache-mode", { cache: "default" });
+
+      // Next.js's `hasNoExplicitCacheConfig` treats "default" as no config.
+      expect(peekUncachedFetchObservation()).toBe(true);
+    });
+
+    it("does not record a fetch with another explicit cache mode as uncached", async () => {
+      await fetch("https://api.example.com/reload-cache-mode", { cache: "reload" });
+      await fetch("https://api.example.com/reload-cache-mode-tags", {
+        cache: "reload",
+        next: { tags: ["reload-tags"] },
+      });
+      await fetch("https://api.example.com/reload-cache-mode-auth", {
+        cache: "reload",
+        headers: { Authorization: "Bearer alice" },
+      });
+
+      // Any call-level cache mode other than "default" is an explicit cache
+      // config in Next.js, so a cacheComponents prerender doesn't hang on it.
+      expect(peekUncachedFetchObservation()).toBe(false);
+    });
+
+    it("does not record fetches as uncached under an explicit fetchCache = auto", async () => {
+      setCurrentFetchCacheMode("auto");
+      try {
+        await fetch("https://api.example.com/route-auto-no-config");
+        await fetch("https://api.example.com/route-auto-tags", {
+          next: { tags: ["route-auto-tags"] },
+        });
+        await fetch("https://api.example.com/route-auto-auth", {
+          headers: { Authorization: "Bearer alice" },
+        });
+        await fetch("https://api.example.com/route-auto-empty-next", { next: {} });
+
+        // Next.js requires `pageFetchCacheMode == undefined`, so an explicit
+        // route `fetchCache = "auto"` counts as cache config.
+        expect(peekUncachedFetchObservation()).toBe(false);
+        // They stay dynamic fetch observations, as before.
+        expect(peekDynamicFetchObservations()).toEqual([
+          "https://api.example.com/route-auto-auth",
+          "https://api.example.com/route-auto-empty-next",
+          "https://api.example.com/route-auto-no-config",
+        ]);
+      } finally {
+        setCurrentFetchCacheMode(null);
+      }
     });
 
     it("explicit no-store with auth headers marks the page dynamic instead of taking the auth bypass", async () => {
@@ -4398,6 +4648,8 @@ describe("fetch cache shim", () => {
       expect(peekDynamicFetchObservations()).toContain(
         "https://api.example.com/large-body-page-output",
       );
+      // An explicit cache opt-in isn't an uncached fetch for cacheComponents.
+      expect(peekUncachedFetchObservation()).toBe(false);
     });
 
     it("oversized Request body bypasses cache without cloning the body when content-length exceeds the limit", async () => {

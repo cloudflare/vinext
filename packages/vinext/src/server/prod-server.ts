@@ -77,7 +77,7 @@ import {
   isNextDataPathname,
   parseNextDataPathname,
   shouldAddTrailingSlashToPagesDataPath,
-  buildNextDataNotFoundResponse,
+  buildStaleNextDataNotFoundResponse,
   encodeUrlParserIgnoredCharacters,
   urlParserCreatesPagesDataPath,
 } from "./pages-data-route.js";
@@ -1778,6 +1778,20 @@ function resolveAppRouterHandler(
   process.exit(1);
 }
 
+/**
+ * Serve prerendered Pages Router routes from `prerendered-routes` on a memory
+ * cache miss, as `next start` reads `.next/server/pages`. Skipped for the
+ * prerender's own server, which must render the pages it writes.
+ */
+async function installPrerenderedPagesReader(
+  serverDir: string,
+  purpose: ProdServerOptions["purpose"],
+): Promise<void> {
+  // Loaded on demand for the same reason as seed-cache below.
+  const { installPrerenderedPagesReader: install } = await import("./prerendered-pages.js");
+  install(purpose === "prerender" ? null : serverDir);
+}
+
 type AppRouterPrerenderSeeder = (serverDir: string) => Promise<number>;
 
 // Loaded on demand: seed-cache imports React, which picks its development or
@@ -2058,6 +2072,7 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
 
   // Seed the memory cache with pre-rendered routes so the first request to
   // any pre-rendered page is a cache HIT instead of a full re-render.
+  if (appRouterHasPagesDir) await installPrerenderedPagesReader(serverDir, purpose);
   const seedPrerenderedRoutes = resolveAppRouterPrerenderSeeder(rscModule);
   const seededRoutes = await runWithServerEntryRequire(rscEntryRequire, () =>
     seedPrerenderedRoutes(serverDir),
@@ -2314,6 +2329,12 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
         ctx.recordPrerenderSpecialError = (marker) => {
           recorded.marker = marker;
         };
+        // The build's own render requests carry the secret. Next.js's export
+        // worker renders their pages without running the proxy, so a proxy
+        // that redirects or blocks the concrete path can't fail them.
+        if (prerenderSecret && req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret) {
+          ctx.isBuildPrerender = true;
+        }
       }
       const response = await rscHandler(request, ctx);
       if (request.signal.aborted) {
@@ -2427,6 +2448,11 @@ type PagesRouterServerOptions = {
   clientDir: string;
   serverDir: string;
   serverEntryPath: string;
+  /**
+   * Where the prerender wrote `vinext-prerender.json` and `prerendered-routes`
+   * (`<build.outDir>/server`). Defaults to `serverDir`.
+   */
+  prerenderServerDir?: string;
   compress: boolean;
   purpose?: ProdServerOptions["purpose"];
 };
@@ -2484,6 +2510,8 @@ async function startPagesRouterServer(options: PagesRouterServerOptions) {
 export async function createPagesPreviewHandler(options: {
   clientDir: string;
   serverDir: string;
+  /** Where the prerender wrote its manifest and pages, when not `serverDir`. */
+  prerenderServerDir?: string;
   host: string;
   port: number;
 }): Promise<((req: IncomingMessage, res: ServerResponse) => void) | null> {
@@ -2497,6 +2525,7 @@ export async function createPagesPreviewHandler(options: {
     clientDir,
     serverDir,
     serverEntryPath,
+    prerenderServerDir: options.prerenderServerDir && path.resolve(options.prerenderServerDir),
     compress: false,
   });
 }
@@ -2603,6 +2632,8 @@ async function createPagesRouterRequestHandler(
     clientEntryLookup: "any-client-entry",
     crossOrigin: vinextConfig?.crossOrigin ?? "",
   });
+
+  await installPrerenderedPagesReader(options.prerenderServerDir ?? serverDir, purpose);
 
   // Build the static file metadata cache at startup (same as App Router).
   const staticCache = await StaticFileCache.create(clientDir);
@@ -2790,7 +2821,10 @@ async function createPagesRouterRequestHandler(
         if (!dataMatch) {
           // Wrong buildId (or malformed) — surface a JSON 404 so the client
           // hard-navigates instead of silently rendering an empty page.
-          const notFound = buildNextDataNotFoundResponse();
+          const notFound = buildStaleNextDataNotFoundResponse(
+            req.method,
+            req.headers["sec-fetch-dest"],
+          );
           if (!skipProxyUrlNormalize) {
             await sendWebResponse(notFound, req, res, compress);
             return;
@@ -2832,7 +2866,9 @@ async function createPagesRouterRequestHandler(
       // middleware sees them.
       const reqHeaders = filterInternalHeaders(rawReqHeaders);
       if (revalidationHostname) reqHeaders.set("host", revalidationHostname);
-      const method = req.method ?? "GET";
+      // Fetch forbids TRACE, TRACK and CONNECT; carry them under a stand-in
+      // that Pages code maps back to the real method.
+      const method = toFetchRequestMethod(req.method) ?? "GET";
       const signal = signalFromNodeResponse(res);
       // Match Next.js: an already-aborted request carries no body.
       const hasBody = method !== "GET" && method !== "HEAD" && !signal.aborted;
@@ -2956,6 +2992,12 @@ async function createPagesRouterRequestHandler(
         isDataReq,
         isDataRequest,
         hasMiddleware,
+        // The build's own render requests carry the secret. Next.js's export
+        // worker renders their pages without running middleware.
+        isBuildPrerender:
+          purpose === "prerender" &&
+          !!prerenderSecret &&
+          req.headers[VINEXT_PRERENDER_SECRET_HEADER] === prerenderSecret,
         middlewareRequest,
         dataNotFoundResponse,
         ctx: undefined, // Node has no platform ExecutionContext; each handler below creates its own

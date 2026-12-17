@@ -164,6 +164,7 @@ import {
 import { findMiddlewareFile, isProxyFile, runMiddleware } from "./server/middleware.js";
 import { validateMiddlewareMatcherPatterns } from "./server/middleware-matcher-pattern.js";
 import {
+  buildStaleNextDataNotFoundResponse,
   encodeUrlParserIgnoredCharacters,
   isNextDataPathname,
   normalizeNextDataPagePathname,
@@ -178,7 +179,6 @@ import {
 import {
   MIDDLEWARE_NEXT_HEADER,
   MIDDLEWARE_REWRITE_HEADER,
-  NEXTJS_DEPLOYMENT_ID_HEADER,
   VINEXT_MW_CTX_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
   VINEXT_TIMING_HEADER,
@@ -219,6 +219,10 @@ import {
   registerNitroPublicFiles,
   type NitroPublicFilesOptions,
 } from "./build/nitro-public-files.js";
+import {
+  registerNitroOutputFileTracing,
+  type NitroOutputFileTracingContext,
+} from "./build/output-file-tracing.js";
 import {
   emitNextClientRuntimeManifests,
   getPagesManifestPage,
@@ -2210,13 +2214,14 @@ type InternalUserConfig = UserConfig & {
 };
 
 type NitroSetupContext = {
-  options: NitroPublicFilesOptions & {
-    buildDir?: string;
-    exportConditions?: string[];
-    ignore?: string[];
-    publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
-    traceDeps?: string[];
-  };
+  options: NitroPublicFilesOptions &
+    NitroOutputFileTracingContext["options"] & {
+      buildDir?: string;
+      exportConditions?: string[];
+      ignore?: string[];
+      publicAssets?: { dir: string; baseURL?: string; fallthrough?: boolean; maxAge?: number }[];
+      traceDeps?: string[];
+    };
   hooks: { callHook(name: string, ...args: unknown[]): Promise<unknown> };
 };
 
@@ -2324,6 +2329,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let warnedInlineNextConfigOverride = false;
   let hasNitroPlugin = false;
   let nitroHostRuntime: "node" | "worker" = "node";
+  let finishNitroOutputFileTracing: (() => void) | undefined;
+  let nitroOutputFileTracingRegistered = false;
   // Whether vinext's Nitro runtime plugin runs requests for public files
   // through vinext and serves the files through Nitro's static handler.
   let nitroPublicFiles = false;
@@ -8220,25 +8227,19 @@ export const loadServerActionClient = ${
                 } else {
                   // Stale buildId or malformed path. Return a JSON 404 here
                   // (matching the prod-server path) so clients hard-navigate
-                  // instead of trying to parse Vite's HTML 404 as JSON.
-                  // Mirror Next.js pages-handler.ts: set x-nextjs-deployment-id on
-                  // `_next/data` notFound exits for deployment-skew protection. Fixes #1829.
-                  const deploymentId =
-                    process.env.__VINEXT_DEPLOYMENT_ID || process.env.NEXT_DEPLOYMENT_ID;
-                  const notFoundHeaders: Record<string, string> = {
-                    "Content-Type": "application/json",
-                  };
-                  if (deploymentId) notFoundHeaders[NEXTJS_DEPLOYMENT_ID_HEADER] = deploymentId;
+                  // instead of trying to parse Vite's HTML 404 as JSON. Its
+                  // x-nextjs-deployment-id header protects against deployment
+                  // skew (#1829); a subresource gets the plain-text 404.
+                  const notFound = buildStaleNextDataNotFoundResponse(
+                    req.method,
+                    req.headers["sec-fetch-dest"],
+                  );
                   if (!nextConfig?.skipProxyUrlNormalize) {
-                    res.writeHead(404, notFoundHeaders);
-                    res.end("{}");
+                    await writeWebResponseToNodeRes(res, notFound);
                     return;
                   }
                   isDataReq = true;
-                  dataNotFoundResponse = new Response("{}", {
-                    status: 404,
-                    headers: notFoundHeaders,
-                  });
+                  dataNotFoundResponse = notFound;
                 }
               }
 
@@ -9724,6 +9725,13 @@ export const loadServerActionClient = ${
           force: true,
         });
       },
+      // nf3 has copied the traced packages by now (Nitro traces them in
+      // buildEnd), and Nitro's compiled hooks, which presets use to package
+      // the server directory, haven't run yet.
+      writeBundle() {
+        if (this.environment?.name !== "nitro" || this.environment.mode !== "build") return;
+        finishNitroOutputFileTracing?.();
+      },
       nitro: {
         setup: (nitro: NitroSetupContext) => {
           nitroOptions = nitro.options;
@@ -9787,6 +9795,18 @@ export const loadServerActionClient = ${
             nitro.options.traceDeps = [
               ...new Set([...(nitro.options.traceDeps ?? []), ...resolvedServerExternalPackages]),
             ];
+          }
+
+          // Nitro's file trace misses files a package only reads at runtime;
+          // outputFileTracingIncludes/Excludes name them, as in Next.js. The
+          // first Nitro instance set up is the production one. Nitro sets up
+          // its prerender instance with this module too, later but before
+          // the production build writes its output, and that one must not
+          // replace the production build's step. Its preset doesn't tell it
+          // apart: the prerender:config hook can change it.
+          if (!nitroOutputFileTracingRegistered) {
+            nitroOutputFileTracingRegistered = true;
+            finishNitroOutputFileTracing = registerNitroOutputFileTracing(nitro, root, nextConfig);
           }
         },
       },
@@ -10071,17 +10091,28 @@ export const loadServerActionClient = ${
       },
     },
     // `vite preview` for plain Node Pages Router builds. App Router builds use
-    // @vitejs/plugin-rsc's preview handler, and Cloudflare and Nitro builds
+    // @vitejs/plugin-rsc's preview handler (for hybrid builds this plugin only
+    // installs the prerendered Pages reader), and Cloudflare and Nitro builds
     // their own plugins. Like plugin-rsc's, this handler runs after Vite's
     // preview middleware (proxy, compression, `base`, static files), so it
     // only handles the requests Vite doesn't serve.
     {
       name: "vinext:preview-server",
       async configurePreviewServer(server) {
-        if (hasAppDir || hasCloudflarePlugin || hasNitroPlugin) return;
+        if (hasCloudflarePlugin || hasNitroPlugin) return;
         if (nextConfig?.output === "export") return;
-        const { createPagesPreviewHandler } = await import("./server/prod-server.js");
         const { build, environments, preview, root } = server.config;
+        if (hasAppDir) {
+          // plugin-rsc serves the hybrid build; let its memory cache read the
+          // prerendered Pages routes, as `vinext start` does.
+          if (!hasPagesDir) return;
+          // The prerender writes its manifest and pages to <build.outDir>/server
+          // whatever `rscOutDir` says (build/run-prerender.ts).
+          const { installPrerenderedPagesReader } = await import("./server/prerendered-pages.js");
+          installPrerenderedPagesReader(path.resolve(root, build.outDir, "server"));
+          return;
+        }
+        const { createPagesPreviewHandler } = await import("./server/prod-server.js");
         const handler = await createPagesPreviewHandler({
           clientDir: path.resolve(
             root,
@@ -10091,6 +10122,9 @@ export const loadServerActionClient = ${
             root,
             environments.ssr?.build.outDir ?? path.join(build.outDir, "server"),
           ),
+          // The prerender writes here whatever the SSR environment's outDir is
+          // (build/run-prerender.ts).
+          prerenderServerDir: path.resolve(root, build.outDir, "server"),
           host: typeof preview.host === "string" ? preview.host : "localhost",
           port: preview.port ?? 4173,
         });
