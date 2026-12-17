@@ -25,7 +25,11 @@
  * pre-split implementation.
  */
 
-import type { CacheHandlerValue, IncrementalCacheValue } from "./cache-handler.js";
+import {
+  hasPrerenderedPagesReader,
+  type CacheHandlerValue,
+  type IncrementalCacheValue,
+} from "./cache-handler.js";
 import type { VinextAssetFetcher } from "../server/multi-stage.js";
 import { getExplicitCdnCacheAdapter } from "./cdn-cache-state.js";
 export { setCdnCacheAdapter } from "./cdn-cache-state.js";
@@ -301,9 +305,23 @@ export class DefaultCdnCacheAdapter implements CdnCacheAdapter {
 
   constructor(private readonly buildIdentity?: string) {}
 
+  /** The Node production server serves prerendered Pages output. */
+  get hasPrerenderedPages(): boolean {
+    return hasPrerenderedPagesReader();
+  }
+
   async get(key: string, ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
-    const { getDataCacheHandler } = await import("./cache-handler.js");
-    return getDataCacheHandler().get(key, ctx);
+    const { getDataCacheHandler, isBuiltInMemoryCacheHandler, readPrerenderedStaticPage } =
+      await import("./cache-handler.js");
+    const handler = getDataCacheHandler();
+    // `next start` serves an automatically static page's build HTML whatever
+    // the cache handler, without asking it. A custom handler never stores these
+    // pages, so whatever it holds under the key isn't this build's page. The
+    // built-in memory handler reads the build HTML on a miss itself.
+    if (ctx?.autoExport === true && !isBuiltInMemoryCacheHandler(handler)) {
+      return readPrerenderedStaticPage(key);
+    }
+    return handler.get(key, ctx);
   }
 
   async set(
