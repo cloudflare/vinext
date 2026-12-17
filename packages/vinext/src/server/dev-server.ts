@@ -895,29 +895,6 @@ export function createSSRHandler(
     }
 
     const { route, params } = match;
-    // As in the prod handler and Next.js base-server.ts, a direct /404 request
-    // from a subresource (an image, a font...) gets the plain-text 404 without
-    // rendering the page. A data request is exempt only for a page with data
-    // methods, so only that request loads the page first.
-    if (
-      route.pattern === "/404" &&
-      isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])
-    ) {
-      const pageModule = isDataReq ? await importModule(runner, route.filePath) : null;
-      if (
-        isPages404SubresourceRequest(
-          req.method,
-          req.headers["sec-fetch-dest"],
-          req.headers.rsc,
-          !!pageModule &&
-            (typeof pageModule.getStaticProps === "function" ||
-              typeof pageModule.getServerSideProps === "function"),
-        )
-      ) {
-        sendSubresourceNotFound(res);
-        return;
-      }
-    }
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
     // with that status. Next exempts only /404 data requests. As in the prod
     // handler, a middleware rewrite status wins.
@@ -1009,6 +986,23 @@ export function createSSRHandler(
               DocumentComponent: (docModule?.default ?? null) as any,
             };
           });
+        // As in the prod handler and Next.js base-server.ts, a /404 render for
+        // a subresource (an image, a font...) gets the plain-text 404. Next.js
+        // loads the page first (findPageComponents) and skips only its render.
+        if (
+          route.pattern === "/404" &&
+          isPages404SubresourceRequest(
+            req.method,
+            req.headers["sec-fetch-dest"],
+            req.headers.rsc,
+            isDataReq &&
+              (typeof pageModule.getStaticProps === "function" ||
+                typeof pageModule.getServerSideProps === "function"),
+          )
+        ) {
+          sendSubresourceNotFound(res);
+          return;
+        }
         isStaticPropsRender =
           typeof pageModule.getStaticProps === "function" &&
           typeof pageModule.getServerSideProps !== "function";

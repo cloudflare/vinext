@@ -34,6 +34,7 @@ import { requestContextFromRequest, type RequestContext } from "./request-contex
 import { isExternalUrl } from "../utils/external-url.js";
 import { canonicalizeLocalDestination } from "../routing/utils.js";
 import { attachRequestCfMetadata } from "../server/request-pipeline.js";
+import { FLIGHT_HEADERS } from "../server/headers.js";
 import {
   substituteDestinationParams,
   substituteRedirectDestinationQuery,
@@ -375,6 +376,14 @@ export function applyMiddlewareRequestHeaders(
   }
 
   if (nextHeaders) {
+    // Like Next.js (`server/web/adapter.ts`: "Flight headers are not
+    // overridable / removable so they are applied at the end"), the
+    // request's flight headers survive middleware's request-header override,
+    // so an RSC request stays one.
+    for (const name of FLIGHT_HEADERS) {
+      const value = request.headers.get(name);
+      if (value !== null) nextHeaders.set(name, value);
+    }
     // Headers may be immutable (Workers), so always clone via new Headers().
     const source = request;
     request = new Request(request.url, {

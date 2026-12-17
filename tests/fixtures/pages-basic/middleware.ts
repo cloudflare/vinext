@@ -428,6 +428,14 @@ export function middleware(request: NextRequest) {
     });
   }
 
+  // A rewrite to /404 whose request-header override leaves out the request's
+  // flight headers, which Next.js keeps anyway.
+  if (url.pathname === "/subresource-404/mw-override-404") {
+    return NextResponse.rewrite(new URL("/404", request.url), {
+      request: { headers: new Headers({ "x-subresource-override": "1" }) },
+    });
+  }
+
   if (url.pathname === "/header-override-delete") {
     const headers = new Headers(request.headers);
     headers.delete("authorization");
