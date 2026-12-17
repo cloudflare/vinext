@@ -765,8 +765,8 @@ export function createSSRHandler(
        */
       resume?: (pattern: string) => Promise<boolean>;
       /**
-       * Whether the request had `RSC: 1` before middleware, when a
-       * `skipProxyUrlNormalize` request-header override changed it.
+       * Whether the request had `RSC: 1` before middleware, when
+       * middleware's request-header override removed it.
        */
       isRscRequest?: boolean;
     },
@@ -1356,6 +1356,20 @@ export function createSSRHandler(
               res.end('{"notFound":true}');
               return;
             }
+            // Next.js answers notFound with render404(), which reaches the
+            // base-server.ts `is404Page` check a direct /404 request does, so a
+            // subresource gets the plain-text 404 over the headers already set.
+            if (
+              isPages404SubresourceRequest(
+                req.method,
+                req.headers["sec-fetch-dest"],
+                renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+                false,
+              )
+            ) {
+              sendSubresourceNotFound(res);
+              return;
+            }
             // Next.js sets the gSSP `revalidate: 0` default before render404(),
             // so a 404 render that ends early or throws still carries it.
             if (!res.getHeader("Cache-Control")) {
@@ -1537,6 +1551,20 @@ export function createSSRHandler(
               }
               res.writeHead(404, notFoundHeaders);
               res.end('{"notFound":true}');
+              return;
+            }
+            // Next.js answers notFound with render404(), which reaches the
+            // base-server.ts `is404Page` check a direct /404 request does, so a
+            // subresource gets the plain-text 404 over the headers already set.
+            if (
+              isPages404SubresourceRequest(
+                req.method,
+                req.headers["sec-fetch-dest"],
+                renderOptions?.isRscRequest ?? req.headers.rsc === "1",
+                false,
+              )
+            ) {
+              sendSubresourceNotFound(res);
               return;
             }
             await renderErrorPage(

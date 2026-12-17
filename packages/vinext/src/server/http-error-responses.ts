@@ -160,7 +160,8 @@ export function isNonHtmlSubresourceRequest(
  * !isRSCRequest`, then `isNonHtmlSecFetchDest()`. A `_next/data` request is a
  * data request there only for a page with getStaticProps or
  * getServerSideProps (`isSSG || hasServerProps`), so `isPageDataRequest` is
- * that. `isRscRequest` is whether the request had `RSC: 1` before middleware.
+ * that. `isRscRequest` is whether the request had `RSC: 1` before or after
+ * middleware.
  *
  * @see packages/next/src/server/base-server.ts in `.nextjs-ref`
  */

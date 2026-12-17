@@ -428,11 +428,18 @@ export function middleware(request: NextRequest) {
     });
   }
 
-  // A rewrite to /404 whose request-header override deletes `RSC`, a flight
-  // header Next.js keeps anyway.
+  // A rewrite to /404 whose request-header override deletes `RSC`: Next.js
+  // classified the request as RSC before middleware.
   if (url.pathname === "/subresource-404/mw-override-404") {
     const headers = new Headers(request.headers);
     headers.delete("rsc");
+    return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
+  }
+  // A rewrite to /404 whose request-header override adds `RSC: 1`: Next.js
+  // classifies the request again after middleware.
+  if (url.pathname === "/subresource-404/mw-add-rsc-404") {
+    const headers = new Headers(request.headers);
+    headers.set("rsc", "1");
     return NextResponse.rewrite(new URL("/404", request.url), { request: { headers } });
   }
 

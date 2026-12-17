@@ -756,8 +756,8 @@ describe("createPagesPageHandler — status pages", () => {
   });
 
   // The request pipeline passes the RSC classification made before middleware
-  // when a `skipProxyUrlNormalize` override removed `RSC`, as Next.js's /404
-  // check reads the `isRSCRequest` metadata stored before middleware.
+  // when middleware's override removed `RSC`, as Next.js's /404 check reads
+  // the `isRSCRequest` metadata stored before middleware.
   it.each([
     [undefined, "text/plain; charset=utf-8"],
     [true, "text/html"],

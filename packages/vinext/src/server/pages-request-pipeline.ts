@@ -139,8 +139,8 @@ export type PagesRenderOptions = {
   noFallbackRejected?: string;
   /**
    * Whether the request was an RSC request (`RSC: 1`) before middleware, set
-   * only when a `skipProxyUrlNormalize` request-header override changed `RSC`.
-   * Next.js's /404 page check reads the classification made before middleware.
+   * only when middleware's request-header override removed `RSC`. Next.js's
+   * /404 page check reads the classification made before middleware.
    */
   isRscRequest?: boolean;
 };
@@ -297,11 +297,6 @@ export type PagesPipelineDeps = {
   trailingSlash: boolean;
   /** next.config `skipTrailingSlashRedirect`: serve both slash forms without a 308. */
   skipTrailingSlashRedirect?: boolean;
-  /**
-   * next.config `skipProxyUrlNormalize`: as in Next.js's middleware adapter,
-   * middleware's request-header override may then remove flight headers.
-   */
-  skipProxyUrlNormalize?: boolean;
   i18nConfig: NextI18nConfig | null;
   configRedirects: NextRedirect[];
   configRewrites: {
@@ -530,7 +525,6 @@ export async function runPagesRequest(
     basePath,
     trailingSlash,
     skipTrailingSlashRedirect,
-    skipProxyUrlNormalize,
     i18nConfig,
     configRedirects,
     configRewrites,
@@ -817,19 +811,19 @@ export async function runPagesRequest(
   }
 
   // Step 6: Unpack middleware request headers
-  // Next.js classifies an RSC request before middleware runs (base-server.ts
-  // `handleRSCRequest` stores `isRSCRequest`), and its /404 page check reads
-  // that, so a `skipProxyUrlNormalize` override that changes `RSC` downstream
-  // doesn't reclassify the request.
-  const isRscRequest = request.headers.get("rsc") === "1";
+  // Next.js's /404 page check reads the `isRSCRequest` metadata, which
+  // `handleRSCRequest` (base-server.ts) only ever sets: once before middleware
+  // and again on the render pass, over the request middleware's override
+  // changed. So the request counts as RSC with `RSC: 1` before or after.
+  const hadRscHeader = request.headers.get("rsc") === "1";
   const { postMwReqCtx, request: postMwReq } = applyMiddlewareRequestHeaders(
     middlewareHeaders,
     request,
-    !skipProxyUrlNormalize,
   );
   request = postMwReq;
+  const isRscRequest = hadRscHeader || request.headers.get("rsc") === "1";
   // Render options carry that classification only when middleware's override
-  // changed the header; otherwise the page handler reads it from the request.
+  // removed the header; otherwise the page handler reads it from the request.
   const withRscClassification = (
     options: PagesRenderOptions | undefined,
   ): PagesRenderOptions | undefined =>

@@ -437,7 +437,7 @@ type RenderPageOptions = {
   reportNoFallback?: boolean;
   /** Pattern of a `fallback: false` route already known to reject this path. */
   noFallbackRejected?: string;
-  /** The request's RSC classification before middleware, when its override changed `RSC`. */
+  /** The request's RSC classification before middleware, when its override removed `RSC`. */
   isRscRequest?: boolean;
   err?: unknown;
 };
@@ -1368,6 +1368,37 @@ export function createPagesPageHandler(
         }
 
         if (pageDataResult.kind === "notFound") {
+          // Next.js answers notFound with render404(), which reaches the same
+          // base-server.ts `is404Page` check as a direct /404 request: a
+          // subresource gets the plain-text 404, with the headers already set
+          // (getServerSideProps's own, the cache state) and the check's
+          // Cache-Control and Content-Type over them. Data requests never get
+          // here: they answered with the notFound JSON.
+          if (
+            isPages404SubresourceRequest(
+              request.method,
+              request.headers.get("sec-fetch-dest"),
+              options?.isRscRequest ?? request.headers.get("rsc") === "1",
+              false,
+            )
+          ) {
+            // The page's ISR entry already holds the notFound result, as
+            // Next.js's response cache does; this response is never stored.
+            markRouteCacheabilityFinalResponseUncacheable("subresource not-found");
+            const headers = new Headers();
+            for (const [name, value] of Object.entries(pageDataResult.responseHeaders ?? {})) {
+              setPagesResponseHeader(headers, name, value);
+            }
+            if (isOnDemandRevalidate) {
+              headers.set(NEXTJS_CACHE_HEADER, "REVALIDATED");
+            } else if (pageDataResult.cacheState) {
+              setCacheStateHeaders(headers, pageDataResult.cacheState);
+            }
+            return notFoundStaticAssetResponse(
+              finalizePagesPreviewResponse(new Response(null, { headers }), preview).headers,
+              request.method,
+            );
+          }
           const notFoundRoute = findNotFoundRoute();
           let notFoundResponse: Response;
           if (notFoundRoute && routePattern !== "/404" && routePattern !== "/_error") {

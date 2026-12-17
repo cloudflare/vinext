@@ -535,86 +535,30 @@ describe("middleware", () => {
     await expect(deleted.response.text()).resolves.toBe("{}");
   });
 
-  // Next.js server/web/adapter.ts: "Flight headers are not overridable /
-  // removable", except with `skipProxyUrlNormalize`, where middleware sees
-  // them and its request-header override decides them like any other.
+  // Next.js's /404 page check reads the `isRSCRequest` metadata, which
+  // handleRSCRequest (base-server.ts) sets before middleware and again on the
+  // render pass, so an override that removes or adds `RSC` doesn't make the
+  // RSC request a subresource 404. The render still sees the header as
+  // middleware left it.
   it.each([
-    [false, "1"],
-    [true, null],
+    ["removes RSC", { RSC: "1" }, false, null, true, "<html>404</html>"],
+    ["adds RSC", {}, true, "1", undefined, "<html>404</html>"],
+    ["leaves RSC out", {}, false, null, undefined, "Not Found"],
   ])(
-    "keeps flight headers over middleware's request-header override (skipProxyUrlNormalize: %s)",
-    async (skipProxyUrlNormalize, rsc) => {
-      const renderPage = makeRenderPage();
-      await runPagesRequest(
-        makeRequest("/about", { RSC: "1", "Next-Router-Prefetch": "1" }),
-        baseDeps({
-          skipProxyUrlNormalize,
-          hasMiddleware: true,
-          runMiddleware: makeMiddleware({
-            continue: true,
-            // The override list leaves the flight headers out, which deletes them.
-            responseHeaders: [
-              ["x-middleware-override-headers", "x-added"],
-              ["x-middleware-request-x-added", "1"],
-            ],
-          }),
-          renderPage,
-        }),
-      );
-      expect(renderPage).toHaveBeenCalledTimes(1);
-      const rendered = renderPage.mock.calls[0][0];
-      expect(rendered.headers.get("x-added")).toBe("1");
-      expect(rendered.headers.get("rsc")).toBe(rsc);
-      expect(rendered.headers.get("next-router-prefetch")).toBe(rsc);
-    },
-  );
-
-  // The flight headers join the override, so an ordinary middleware response
-  // header still applies after it, as in App middleware.
-  it("lets an ordinary middleware response header follow the kept flight headers", async () => {
-    const renderPage = makeRenderPage();
-    await runPagesRequest(
-      makeRequest("/about", { RSC: "1" }),
-      baseDeps({
-        hasMiddleware: true,
-        runMiddleware: makeMiddleware({
-          continue: true,
-          responseHeaders: [
-            ["x-middleware-override-headers", "x-added"],
-            ["x-middleware-request-x-added", "1"],
-            ["rsc", "0"],
-          ],
-        }),
-        renderPage,
-      }),
-    );
-    const rendered = renderPage.mock.calls[0][0];
-    expect(rendered.headers.get("x-added")).toBe("1");
-    expect(rendered.headers.get("rsc")).toBe("0");
-  });
-
-  // Next.js's /404 page check reads the RSC classification handleRSCRequest
-  // stored before middleware (base-server.ts), so an override that removes
-  // `RSC` under `skipProxyUrlNormalize` doesn't make the RSC request a
-  // subresource 404, while the render still sees the header removed.
-  it.each([
-    [{ RSC: "1" }, true],
-    [{}, false],
-  ])(
-    "classifies a /404 rewrite by the RSC header before middleware (%o)",
-    async (rscHeader, isRscRequest) => {
+    "classifies a /404 rewrite by the RSC header before or after middleware (%s)",
+    async (_name, rscHeader, addsRsc, renderedRsc, isRscRequest, body) => {
       const renderPage = makeRenderPage(404, "<html>404</html>");
       const result = await runPagesRequest(
         makeRequest("/mw-override-404", { ...rscHeader, "Sec-Fetch-Dest": "image" }),
         baseDeps({
-          skipProxyUrlNormalize: true,
           hasMiddleware: true,
           runMiddleware: makeMiddleware({
             continue: true,
             rewriteUrl: "/404",
             responseHeaders: [
-              ["x-middleware-override-headers", "sec-fetch-dest"],
+              ["x-middleware-override-headers", addsRsc ? "sec-fetch-dest,rsc" : "sec-fetch-dest"],
               ["x-middleware-request-sec-fetch-dest", "image"],
+              ...(addsRsc ? [["x-middleware-request-rsc", "1"] as [string, string]] : []),
             ],
           }),
           matchPageRoute: vi.fn().mockReturnValue({ route: { isDynamic: false, pattern: "/404" } }),
@@ -623,14 +567,12 @@ describe("middleware", () => {
       );
       expect(renderPage).toHaveBeenCalledTimes(1);
       const [rendered, , options] = renderPage.mock.calls[0];
-      expect(rendered.headers.get("rsc")).toBeNull();
-      expect(options?.isRscRequest).toBe(isRscRequest ? true : undefined);
+      expect(rendered.headers.get("rsc")).toBe(renderedRsc);
+      expect(options?.isRscRequest).toBe(isRscRequest);
       expect(result.type).toBe("response");
       if (result.type !== "response") return;
       expect(result.response.status).toBe(404);
-      await expect(result.response.text()).resolves.toBe(
-        isRscRequest ? "<html>404</html>" : "Not Found",
-      );
+      await expect(result.response.text()).resolves.toBe(body);
     },
   );
 

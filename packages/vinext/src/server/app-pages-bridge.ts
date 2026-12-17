@@ -60,7 +60,7 @@ type PagesFallbackRenderOptions = {
   noFallbackRoutes?: readonly string[];
   /** Answer a `fallback: false` rejection with the marked 404, so routing can go on. */
   reportNoFallback?: boolean;
-  /** The request's RSC classification before middleware, when the render request's `RSC` differs. */
+  /** The request's RSC classification for the /404 check, when the render request's `RSC` differs. */
   isRscRequest?: boolean;
 };
 
@@ -369,15 +369,18 @@ export async function renderPagesFallback(
       getRequestExecutionContext() ?? undefined,
       middlewareContext.requestHeaders,
     ] as const;
-    // Next.js classifies an RSC request before middleware runs, so the page
-    // handler's /404 check gets that classification when the render request's
-    // `RSC` header no longer says it.
-    const rscChanged = isRscRequest !== (renderRequest.headers.get("rsc") === "1");
+    // Next.js's /404 page check counts a request as RSC when it had `RSC: 1`
+    // before middleware or has it after (base-server.ts `handleRSCRequest`
+    // only ever sets `isRSCRequest`), so the page handler gets that
+    // classification when the render request's `RSC` header no longer says it.
+    const renderHasRscHeader = renderRequest.headers.get("rsc") === "1";
+    const pages404IsRscRequest = isRscRequest || renderHasRscHeader;
+    const rscChanged = pages404IsRscRequest !== renderHasRscHeader;
     const renderOptions: PagesFallbackRenderOptions | undefined =
       isDataRequest || reportsNoFallback || rscChanged
         ? {
             ...(isDataRequest ? { isDataReq: true } : {}),
-            ...(rscChanged ? { isRscRequest } : {}),
+            ...(rscChanged ? { isRscRequest: pages404IsRscRequest } : {}),
             ...(reportsNoFallback
               ? {
                   reportNoFallback: true,
@@ -432,7 +435,7 @@ export async function renderPagesFallback(
       isPages404SubresourceRequest(
         renderRequest.method,
         renderRequest.headers.get("sec-fetch-dest"),
-        isRscRequest,
+        pages404IsRscRequest,
         isDataRequest &&
           (pageMatch.route.dataKind === "static" || pageMatch.route.dataKind === "server"),
       )

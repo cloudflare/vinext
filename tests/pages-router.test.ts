@@ -1637,13 +1637,46 @@ describe("Pages Router integration", () => {
     const rsc = await fetch(`${baseUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
     expect(rsc.headers.get("content-type")).toContain("text/html");
     expect(await rsc.text()).toContain("404 - Page Not Found");
-    // It stays one when middleware's request-header override deletes `RSC`:
-    // Next.js keeps flight headers over the override.
+    // Next.js counts the request as RSC when it has `RSC: 1` before or after
+    // middleware, so a request-header override that deletes or adds it still
+    // renders the page.
     const rscOverride = await fetch(`${baseUrl}/subresource-404/mw-override-404`, {
       headers: { "sec-fetch-dest": "image", rsc: "1" },
     });
     expect(rscOverride.headers.get("content-type")).toContain("text/html");
     expect(await rscOverride.text()).toContain("404 - Page Not Found");
+    const rscAdded = await fetch(`${baseUrl}/subresource-404/mw-add-rsc-404`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rscAdded.headers.get("content-type")).toContain("text/html");
+    expect(await rscAdded.text()).toContain("404 - Page Not Found");
+
+    // A getServerSideProps or getStaticProps notFound reaches the same check
+    // through Next.js's render404(). The getServerSideProps headers stay,
+    // under the plain-text 404's Content-Type and Cache-Control.
+    const gsspNotFound = await fetch(`${baseUrl}/posts/missing`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gsspNotFound.status).toBe(404);
+    expect(gsspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gsspNotFound.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(gsspNotFound.headers.get("set-cookie")).toContain("missing=two; Path=/");
+    expect(gsspNotFound.headers.get("surrogate-control")).toBe("max-age=600s, delta=noop");
+    expect(await gsspNotFound.text()).toBe("Not Found");
+    const gspNotFound = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspNotFound.status).toBe(404);
+    expect(gspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await gspNotFound.text()).toBe("Not Found");
+    // A document request still gets the 404 page, from the stored notFound.
+    const gspDocument = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(gspDocument.status).toBe(404);
+    expect(await gspDocument.text()).toContain("404 - Page Not Found");
 
     // A data request is exempt only for a page with getStaticProps or
     // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
@@ -9562,13 +9595,46 @@ describe("Production server middleware (Pages Router)", () => {
     const rsc = await fetch(`${prodUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
     expect(rsc.headers.get("content-type")).toContain("text/html");
     expect(await rsc.text()).toContain("404 - Page Not Found");
-    // It stays one when middleware's request-header override deletes `RSC`:
-    // Next.js keeps flight headers over the override.
+    // Next.js counts the request as RSC when it has `RSC: 1` before or after
+    // middleware, so a request-header override that deletes or adds it still
+    // renders the page.
     const rscOverride = await fetch(`${prodUrl}/subresource-404/mw-override-404`, {
       headers: { "sec-fetch-dest": "image", rsc: "1" },
     });
     expect(rscOverride.headers.get("content-type")).toContain("text/html");
     expect(await rscOverride.text()).toContain("404 - Page Not Found");
+    const rscAdded = await fetch(`${prodUrl}/subresource-404/mw-add-rsc-404`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(rscAdded.headers.get("content-type")).toContain("text/html");
+    expect(await rscAdded.text()).toContain("404 - Page Not Found");
+
+    // A getServerSideProps or getStaticProps notFound reaches the same check
+    // through Next.js's render404(). The getServerSideProps headers stay,
+    // under the plain-text 404's Content-Type and Cache-Control.
+    const gsspNotFound = await fetch(`${prodUrl}/posts/missing`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gsspNotFound.status).toBe(404);
+    expect(gsspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gsspNotFound.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(gsspNotFound.headers.get("set-cookie")).toContain("missing=two; Path=/");
+    expect(gsspNotFound.headers.get("surrogate-control")).toBe("max-age=600s, delta=noop");
+    expect(await gsspNotFound.text()).toBe("Not Found");
+    const gspNotFound = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspNotFound.status).toBe(404);
+    expect(gspNotFound.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await gspNotFound.text()).toBe("Not Found");
+    // A document request still gets the 404 page, from the stored notFound.
+    const gspDocument = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "document" },
+    });
+    expect(gspDocument.status).toBe(404);
+    expect(await gspDocument.text()).toContain("404 - Page Not Found");
 
     // A data request is exempt only for a page with getStaticProps or
     // getServerSideProps (`isNextDataRequest`). This 404 page has neither.

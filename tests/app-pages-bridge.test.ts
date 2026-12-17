@@ -396,15 +396,17 @@ describe("renderPagesFallback", () => {
     expect(await response!.text()).toBe("pages");
   });
 
-  // Next.js's /404 page check reads the RSC classification made before
-  // middleware, so a render request whose `RSC` middleware's override removed
-  // still renders the /404 page, and the page handler gets the classification.
+  // Next.js's /404 page check counts a request as RSC with `RSC: 1` before or
+  // after middleware, so a render request whose `RSC` middleware's override
+  // removed or added still renders the /404 page, and the page handler gets
+  // the classification when the render request no longer says it.
   it.each([
-    [true, "<html>404</html>"],
-    [false, "Not Found"],
+    [true, {}, { isRscRequest: true }, "<html>404</html>"],
+    [false, { rsc: "1" }, undefined, "<html>404</html>"],
+    [false, {}, undefined, "Not Found"],
   ])(
-    "classifies a /404 rewrite by the RSC request before middleware (%s)",
-    async (isRscRequest, body) => {
+    "classifies a /404 rewrite by the RSC request before or after middleware (%s, %o)",
+    async (isRscRequest, renderHeaders, renderOptions, body) => {
       const renderPage = vi.fn(
         (
           _req: Request,
@@ -426,7 +428,7 @@ describe("renderPagesFallback", () => {
           middlewareContext: { headers: null, requestHeaders: null, status: null },
           pathname: "/404",
           request: new Request("http://localhost/source", {
-            headers: { "sec-fetch-dest": "image" },
+            headers: { "sec-fetch-dest": "image", ...renderHeaders },
           }),
           url: new URL("http://localhost/source"),
         },
@@ -439,9 +441,7 @@ describe("renderPagesFallback", () => {
         },
       );
 
-      expect(renderPage.mock.calls[0][5]).toEqual(
-        isRscRequest ? { isRscRequest: true } : undefined,
-      );
+      expect(renderPage.mock.calls[0][5]).toEqual(renderOptions);
       expect(response?.status).toBe(404);
       expect(await response!.text()).toBe(body);
     },
