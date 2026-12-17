@@ -79,8 +79,11 @@ const exportMapFiles = new WeakMap<BarrelExportMap, ReadonlySet<string>>();
 /**
  * The file each `export * from "./sub"` path resolved to, or null when none of
  * its candidate paths exists, per export map cache. A later walk that reaches
- * the same path then skips the failed probes before it. Dropped when a file is
- * created or deleted, which can change the first candidate that exists.
+ * the same path then skips the failed probes before it, and the read of the
+ * file it resolved to when that file's export map is cached. Dropped when a
+ * file is created or deleted, which can change the first candidate that
+ * exists, and when a change invalidates an export map: Vite need not report a
+ * file created outside the root, so editing the barrel must find it again.
  */
 const wildcardResolutions = new WeakMap<Map<string, BarrelExportMap>, Map<string, string | null>>();
 
@@ -626,8 +629,11 @@ async function buildExportMapFromFile(
             let resolved: string | null = null;
             let subMap: BarrelExportMap | undefined;
             for (const candidate of toTry) {
-              // A sub-module an earlier walk mapped exists and needs no read.
-              subMap = cache.get(candidate);
+              // A candidate resolved since the last create or delete exists,
+              // so its mapped sub-module needs no read. Any other candidate is
+              // read first: a cached map may be from a walk that was still in
+              // flight when its file was deleted.
+              subMap = known === candidate ? cache.get(candidate) : undefined;
               if (!subMap) {
                 const candidateContent = await readFile(candidate);
                 if (candidateContent === null) continue;
@@ -897,11 +903,6 @@ export function createOptimizeImportsPlugin(
     },
 
     watchChange(id, change) {
-      // A new or removed file can change which candidate path an
-      // `export * from "./sub"` resolves to, so find them again.
-      if (change.event !== "update") {
-        forgetWildcardResolutions(barrelCaches.exportMapCache);
-      }
       // A barrel file, or a file it reaches through `export *`, changed in dev:
       // drop every export map built from it, so the transforms that Vite
       // re-runs (the file is a watch dependency of each module whose imports
@@ -913,6 +914,14 @@ export function createOptimizeImportsPlugin(
           barrelCaches.exportMapCache.delete(entry);
           invalidated.add(entry);
         }
+      }
+      // A new or removed file can change which candidate path an
+      // `export * from "./sub"` resolves to, so find them again. Vite only
+      // reports a create it watches, which a new file next to a watched one
+      // outside the root need not be, so an edit that invalidates an export
+      // map, such as to the barrel itself, finds them again too.
+      if (change.event !== "update" || invalidated.size > 0) {
+        forgetWildcardResolutions(barrelCaches.exportMapCache);
       }
       if (invalidated.size === 0) return;
       // Drop the sub-package specifiers those barrels registered: the edit may

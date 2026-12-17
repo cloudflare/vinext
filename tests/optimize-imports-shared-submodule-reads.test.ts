@@ -132,4 +132,46 @@ describe("buildBarrelExportMap shared sub-modules", () => {
     const map = await buildBarrelExportMap(`${root}/index.js`, readFile, cache);
     expect([...(map?.keys() ?? [])]).toEqual(["fromJs"]);
   });
+
+  it("does not trust a sub-module mapped by a read from before its file was deleted", async () => {
+    const root = "/fake/deleted-during-read";
+    const files = new Map([
+      [`${root}/index.js`, `export * from "./value";`],
+      [`${root}/value.js`, `export const fromJs = 1;`],
+      [`${root}/value.ts`, `export const fromTs = 1;`],
+    ]);
+    // Hold the first read of `value.js`, and answer it as the disk was when it
+    // started: the file still there.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    let reading!: () => void;
+    const read = new Promise<void>((resolve) => (reading = resolve));
+    let held = false;
+    const readFile = async (p: string): Promise<string | null> => {
+      if (p === `${root}/value.js` && !held) {
+        held = true;
+        const content = files.get(p) ?? null;
+        reading();
+        await released;
+        return content;
+      }
+      return files.get(p) ?? null;
+    };
+    const cache = new Map();
+
+    const walk = buildBarrelExportMap(`${root}/index.js`, readFile, cache);
+    await read;
+    // `value.js` is deleted while it is read. No export map holds it yet, so
+    // the plugin's `watchChange` only forgets the resolutions.
+    files.delete(`${root}/value.js`);
+    forgetWildcardResolutions(cache);
+    release();
+    await walk;
+    // The old walk still mapped the deleted file.
+    expect(cache.has(`${root}/value.js`)).toBe(true);
+
+    cache.delete(`${root}/index.js`);
+    const map = await buildBarrelExportMap(`${root}/index.js`, readFile, cache);
+    expect([...(map?.keys() ?? [])]).toEqual(["fromTs"]);
+  });
 });

@@ -304,7 +304,8 @@ describe("optimize-imports TypeScript barrel", () => {
         return toSlash(String(target)) === INDEX ? `${content}\n// edited\n` : content;
       }) as any);
       try {
-        watchChange(VALUES_JS, "create");
+        // No `create` event: Vite need not report a new file outside the root
+        // next to a watched one, so the edit to the barrel alone finds it.
         watchChange(INDEX);
         expect(await transform("rsc", importFresh)).toContain(
           `import { Fresh } from ${JSON.stringify(VALUES_JS)}`,
