@@ -1766,6 +1766,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
       routeGraphId,
       routeId: AppElementsWire.encodeRouteId(renderedPathname, null),
     });
+  const datasetRoute = "route:/:locale/datasets/:id";
 
   it("flags a payload a rewrite rendered with another route than the predicted one", () => {
     // `/accounts/datasets/y` reads as `[locale]=accounts` + `datasets/[id]`,
@@ -1773,27 +1774,82 @@ describe("isOptimisticRoutePredictionMismatch", () => {
     expect(
       isOptimisticRoutePredictionMismatch({
         elements: payload("/ja/accounts/datasets/y", "route:/:locale/:rest+"),
-        predictedRouteId: "route:/:locale/datasets/:id",
+        predictedRouteId: datasetRoute,
+        predictedRouteParams: { locale: "accounts", id: "y" },
+        renderedParams: { locale: "ja", rest: ["accounts", "datasets", "y"] },
       }),
     ).toBe(true);
   });
 
-  it("accepts a payload the predicted route rendered, rewritten or not", () => {
-    for (const pathname of ["/en/datasets/y", "/ja/datasets/y"]) {
+  it("flags a payload a rewrite rendered with the predicted route but other params", () => {
+    // `/xx/datasets/y` reads as `[locale]=xx`, but middleware rewrote it to
+    // `/ja/datasets/y`: same route, another param value. Next.js marks the
+    // pattern too (doSegmentsMatch compares param values).
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParams: { locale: "xx", id: "y" },
+        renderedParams: { locale: "ja", id: "y" },
+      }),
+    ).toBe(true);
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/xx/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParams: { locale: "xx", id: "y" },
+        renderedParams: { locale: "xx" },
+      }),
+    ).toBe(true);
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs/a/c", "route:/docs/:slug+"),
+        predictedRouteId: "route:/docs/:slug+",
+        predictedRouteParams: { slug: ["a", "b"] },
+        renderedParams: { slug: ["a", "c"] },
+      }),
+    ).toBe(true);
+  });
+
+  it("accepts a payload the predicted route rendered with the predicted params", () => {
+    for (const pathname of ["/en/datasets/y", "/rewritten/en/datasets/y"]) {
       expect(
         isOptimisticRoutePredictionMismatch({
-          elements: payload(pathname, "route:/:locale/datasets/:id"),
-          predictedRouteId: "route:/:locale/datasets/:id",
+          elements: payload(pathname, datasetRoute),
+          predictedRouteId: datasetRoute,
+          predictedRouteParams: { locale: "en", id: "y" },
+          // A parallel slot's params can ride along; they aren't compared.
+          renderedParams: { locale: "en", id: "y", tab: "info" },
         }),
       ).toBe(false);
     }
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/docs/a/b", "route:/docs/:slug+"),
+        predictedRouteId: "route:/docs/:slug+",
+        predictedRouteParams: { slug: ["a", "b"] },
+        renderedParams: { slug: ["a", "b"] },
+      }),
+    ).toBe(false);
   });
 
-  it("says nothing about a payload that doesn't name the route the server matched", () => {
+  it("says nothing about what the payload doesn't name", () => {
+    // No matched route: only the params are compared.
     expect(
       isOptimisticRoutePredictionMismatch({
         elements: payload("/ja/accounts/datasets/y", null),
-        predictedRouteId: "route:/:locale/datasets/:id",
+        predictedRouteId: datasetRoute,
+        predictedRouteParams: { locale: "accounts", id: "y" },
+        renderedParams: null,
+      }),
+    ).toBe(false);
+    // No params header: only the route is compared.
+    expect(
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/ja/datasets/y", datasetRoute),
+        predictedRouteId: datasetRoute,
+        predictedRouteParams: { locale: "xx", id: "y" },
+        renderedParams: null,
       }),
     ).toBe(false);
   });

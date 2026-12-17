@@ -45,15 +45,18 @@ async function navigateWatchingForDatasetShell(
   }, href);
   await expect.poll(() => requested).toBe(true);
   await page.waitForTimeout(500);
+  // Only an optimistic shell can show while the response is held; the real
+  // dataset page renders the same header once it arrives.
+  const seenWhileHeld = await page.evaluate(() => {
+    (Reflect.get(window, "__datasetShellObserver") as MutationObserver).disconnect();
+    return Reflect.get(window, "__datasetShellSeen") === true;
+  });
   release();
 
   await expect(page.locator(landing.selector)).toBeVisible();
   await expect(page).toHaveURL(`${BASE}${landing.href}`);
   await page.unroute(pattern);
-  return page.evaluate(() => {
-    (Reflect.get(window, "__datasetShellObserver") as MutationObserver).disconnect();
-    return Reflect.get(window, "__datasetShellSeen") === true;
-  });
+  return seenWhileHeld;
 }
 
 // A loading-shell prefetch of an explicitly prefixed URL, which renders the
@@ -121,4 +124,29 @@ test("stops predicting a template after the server redirects a URL it predicted"
     href: `${ROOT}/en/accounts/z`,
   });
   expect(secondSeen, "the dataset shell shows again after a redirect contradicted it").toBe(false);
+});
+
+// Next.js canary compares param values too: a server tree that renders the
+// predicted route with another param value diverges from the prediction
+// (doSegmentsMatch in segment-cache/decode-server-response.ts), which marks the
+// pattern with hasDynamicRewrite. Middleware rewrites
+// `${ROOT}/en/datasets/alias-<id>` to `${ROOT}/en/datasets/<id>`.
+test("stops predicting a template after a rewrite answers it with other params", async ({
+  page,
+}) => {
+  await learnDatasetTemplate(page);
+
+  const firstSeen = await navigateWatchingForDatasetShell(page, `${ROOT}/en/datasets/alias-y`, {
+    selector: "#dataset-y-page",
+    href: `${ROOT}/en/datasets/alias-y`,
+  });
+  expect(firstSeen, "setup: first navigation shows the optimistic dataset shell").toBe(true);
+
+  const secondSeen = await navigateWatchingForDatasetShell(page, `${ROOT}/en/datasets/alias-z`, {
+    selector: "#dataset-z-page",
+    href: `${ROOT}/en/datasets/alias-z`,
+  });
+  expect(secondSeen, "the dataset shell shows again after a rewrite changed its params").toBe(
+    false,
+  );
 });

@@ -173,6 +173,14 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       target.search = "";
       return NextResponse.redirect(target);
     }
+    // An alias serves the dataset of another id: the same route, other params.
+    // Coverage: tests/e2e/app-router/nextjs-compat/optimistic-rewrite-mismatch.spec.ts
+    const alias = /^\/en\/datasets\/alias-([^/]+)$/.exec(rest);
+    if (alias) {
+      const target = request.nextUrl.clone();
+      target.pathname = `/nextjs-compat/optimistic-rewrite/en/datasets/${alias[1]}`;
+      return NextResponse.rewrite(target);
+    }
     if (!rest.startsWith("/en/") && !rest.startsWith("/ja/")) {
       const target = request.nextUrl.clone();
       target.pathname = `/nextjs-compat/optimistic-rewrite/ja${rest}`;

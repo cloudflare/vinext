@@ -2423,8 +2423,13 @@ function bootstrapHydration(
         ));
     const releaseNavigationInFlight = trackAppRouterNavigationInFlight();
     // The route a learned template predicted for the URL being fetched, if
-    // any, and the store's retirement epoch when it did.
-    let prediction: { epoch: number; routeId: string } | null = null;
+    // any, with the route params it read from the URL, and the store's
+    // retirement epoch when it did.
+    let prediction: {
+      epoch: number;
+      routeId: string;
+      routeParams: Readonly<Record<string, string | string[]>>;
+    } | null = null;
     // Like Next.js's HardRetry (an MPA fallback for a redirected, non-RSC,
     // other-build or failed response), which marks the predicted pattern too,
     // in case this document is restored from BFCache.
@@ -2865,6 +2870,7 @@ function bootstrapHydration(
                 : {
                     epoch: optimisticRouteTemplates.getRetirementEpoch(),
                     routeId: optimisticPayload.template.routeId,
+                    routeParams: optimisticPayload.routeParams,
                   };
 
             if (
@@ -3088,10 +3094,10 @@ function bootstrapHydration(
 
         // The server's answer is authoritative even if a newer navigation
         // supersedes this one or a skipped-layout retry follows. Once it shows
-        // that a rewrite sends this URL to another route, stop predicting the
-        // template's route.
+        // that a rewrite sends this URL to another route, or to the same route
+        // with other params, stop predicting the template's route.
         if (prediction !== null) {
-          const { epoch, routeId: predicted } = prediction;
+          const { epoch, routeId: predicted, routeParams: predictedRouteParams } = prediction;
           // The navigation itself reports a failed or malformed payload.
           void Promise.resolve(rscPayload)
             .then((elements) => {
@@ -3099,6 +3105,8 @@ function bootstrapHydration(
                 isOptimisticRoutePredictionMismatch({
                   elements,
                   predictedRouteId: predicted,
+                  predictedRouteParams,
+                  renderedParams: responseParams,
                 })
               ) {
                 // Ignored if an HMR refresh reset the retired routes since.

@@ -136,19 +136,42 @@ export function matchOptimisticRouteManifestRoute(options: {
   return match;
 }
 
+function isSameParamValue(a: string | string[], b: string | string[]): boolean {
+  if (typeof a === "string" || typeof b === "string") return a === b;
+  return a.length === b.length && a.every((part, index) => part === b[index]);
+}
+
 /**
  * Whether a navigation's payload proves the template it predicted from wrong:
- * the server rendered another route for the URL, as when middleware rewrites
- * it. Like Next.js's dispatchRetryDueToTreeMismatch, which marks the predicted
- * pattern with hasDynamicRewrite. A payload that doesn't name the route the
- * server matched says nothing.
+ * the server rendered another route for the URL, or the predicted route with
+ * other params, as when middleware rewrites it. Like Next.js, which marks the
+ * predicted pattern with hasDynamicRewrite when the server's tree differs from
+ * the prediction in a segment or a param value (doSegmentsMatch in
+ * segment-cache/decode-server-response.ts). A payload that doesn't name the
+ * route the server matched, or a response without params, says nothing about
+ * that part.
  */
 export function isOptimisticRoutePredictionMismatch(options: {
   elements: AppElements;
   predictedRouteId: string;
+  /** The route params the template predicted from the URL. */
+  predictedRouteParams: Readonly<Record<string, string | string[]>>;
+  /** The params the server rendered with (`X-Vinext-Params`), if it sent them. */
+  renderedParams: Readonly<Record<string, string | string[]>> | null;
 }): boolean {
   const renderedRouteId = AppElementsWire.readMetadata(options.elements).routeGraphId;
-  return renderedRouteId !== null && renderedRouteId !== options.predictedRouteId;
+  if (renderedRouteId !== null && renderedRouteId !== options.predictedRouteId) return true;
+  const renderedParams = options.renderedParams;
+  if (renderedParams === null) return false;
+  // The server's params can hold more than the route's own (a parallel
+  // slot's), so only the predicted route's params are compared.
+  for (const [name, predictedValue] of Object.entries(options.predictedRouteParams)) {
+    const renderedValue = Object.hasOwn(renderedParams, name) ? renderedParams[name] : undefined;
+    if (renderedValue === undefined || !isSameParamValue(predictedValue, renderedValue)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function mergeParams(
