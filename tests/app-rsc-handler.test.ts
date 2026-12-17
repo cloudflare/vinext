@@ -3494,7 +3494,7 @@ describe("createAppRscHandler", () => {
             status: 404,
             headers: {
               "content-type": "text/html; charset=utf-8",
-              ...(marked ? { "x-vinext-pages-not-found-render": "1" } : {}),
+              ...(marked ? { "x-vinext-pages-not-found-render": "page" } : {}),
             },
           }),
       };

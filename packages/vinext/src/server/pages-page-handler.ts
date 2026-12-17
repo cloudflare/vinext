@@ -64,6 +64,7 @@ import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
 import {
   createPagesNotFoundRenderToken,
   markPagesNotFoundRender,
+  pagesNotFoundRenderMarker,
   settlePagesNotFoundRenderMarker,
 } from "./pages-not-found-render.js";
 import {
@@ -1408,7 +1409,10 @@ export function createPagesPageHandler(
             } else if (pageDataResult.cacheState) {
               setCacheStateHeaders(headers, pageDataResult.cacheState);
             }
-            headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, getNotFoundRenderToken());
+            headers.set(
+              VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
+              pagesNotFoundRenderMarker(getNotFoundRenderToken(), "plain-text"),
+            );
             return notFoundStaticAssetResponse(
               finalizePagesPreviewResponse(new Response(null, { headers }), preview).headers,
               request.method,

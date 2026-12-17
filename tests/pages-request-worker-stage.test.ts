@@ -267,7 +267,7 @@ describe("Pages Worker request stage", () => {
           body: "<html>404</html>",
           headers: [
             ["content-type", "text/html; charset=utf-8"],
-            ["x-vinext-pages-not-found-render", "1"],
+            ["x-vinext-pages-not-found-render", "page"],
           ],
         };
         stored.set(key, entry);

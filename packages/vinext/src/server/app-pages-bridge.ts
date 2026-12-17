@@ -15,13 +15,12 @@ import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
 import type { PagesRouteDataKind, RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
-import {
-  VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
-  VINEXT_PRERENDER_NOT_FOUND_HEADER,
-} from "./headers.js";
+import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
-import { withoutPagesPageResponseHeaders } from "./pages-not-found-render.js";
+import {
+  readPagesNotFoundRender,
+  withoutStoredPagesResponseHeaders,
+} from "./pages-not-found-render.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -442,12 +441,12 @@ export async function renderPagesFallback(
     // it renders /404 and before it answers a conditional request, so a /404
     // match gets the plain-text 404 whatever a response-stage cache stored
     // for it (a getStaticProps redirect too), and so does the cache's 304
-    // for a stored 404 page, without the page's validators or redirect
-    // target, which don't describe its body.
+    // for a stored 404 page, without what describes the stored response
+    // rather than the plain-text body (`withoutStoredPagesResponseHeaders`).
+    const is404Route = pageMatch?.route.pattern === "/404";
+    const notFoundRender = readPagesNotFoundRender(pagesRes);
     if (
-      (pageMatch?.route.pattern === "/404" ||
-        ((pagesRes.status === 404 || pagesRes.status === 304) &&
-          pagesRes.headers.has(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER))) &&
+      (is404Route || notFoundRender !== null) &&
       isPages404SubresourceRequest(
         renderRequest.method,
         renderRequest.headers.get("sec-fetch-dest"),
@@ -456,10 +455,13 @@ export async function renderPagesFallback(
           (pageMatch?.route.dataKind === "static" || pageMatch?.route.dataKind === "server"),
       )
     ) {
-      const merged = applyPagesMiddlewareContext(withoutPagesPageResponseHeaders(pagesRes), {
-        ...middlewareContext,
-        status: null,
-      });
+      const merged = applyPagesMiddlewareContext(
+        withoutStoredPagesResponseHeaders(pagesRes, is404Route, notFoundRender),
+        {
+          ...middlewareContext,
+          status: null,
+        },
+      );
       merged.body?.cancel().catch(() => {});
       return applyDraftModeCookie(
         notFoundStaticAssetResponse(merged.headers, renderRequest.method),

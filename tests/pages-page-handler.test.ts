@@ -520,7 +520,9 @@ describe("createPagesPageHandler — route miss", () => {
 
       const response = await handler(request, "/source", null, null, null);
       expect(response.status).toBe(404);
-      expect(response.headers.get("x-vinext-pages-not-found-render")).toBe("1");
+      expect(response.headers.get("x-vinext-pages-not-found-render")).toBe(
+        dest === "image" ? "plain-text" : "page",
+      );
       expect(response.headers.get("content-type")).toContain(
         dest === "image" ? "text/plain" : "text/html",
       );
@@ -528,6 +530,42 @@ describe("createPagesPageHandler — route miss", () => {
       expect(notFoundPage.headers.has("x-vinext-pages-not-found-render")).toBe(false);
     },
   );
+
+  // Next.js's `is404Page` branch only overwrites the status, Cache-Control
+  // and Content-Type, so the headers getServerSideProps set before returning
+  // `notFound` stay on the plain-text 404.
+  it("keeps getServerSideProps headers on a subresource notFound 404", async () => {
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/source",
+            makePageModule({
+              getServerSideProps: async ({
+                res,
+              }: {
+                res: { setHeader(name: string, value: string): void };
+              }) => {
+                res.setHeader("Last-Modified", "Wed, 16 Dec 2026 00:00:00 GMT");
+                return { notFound: true };
+              },
+            }),
+          ),
+          makeRoute("/404"),
+        ],
+      }),
+    );
+    const request = new Request("http://localhost/source", {
+      headers: { "Sec-Fetch-Dest": "image" },
+    });
+
+    const response = await handler(request, "/source", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(response.headers.get("last-modified")).toBe("Wed, 16 Dec 2026 00:00:00 GMT");
+    expect(response.headers.get("x-vinext-pages-not-found-render")).toBe("plain-text");
+  });
 
   it("strips a notFound marker that page code sets on an ordinary 404 render", async () => {
     // getServerSideProps returns props, so no `notFound` 404 occurred: the
@@ -544,7 +582,7 @@ describe("createPagesPageHandler — route miss", () => {
                 res: { statusCode: number; setHeader(name: string, value: string): void };
               }) => {
                 res.statusCode = 404;
-                res.setHeader("x-vinext-pages-not-found-render", "1");
+                res.setHeader("x-vinext-pages-not-found-render", "page");
                 return { props: {} };
               },
             }),

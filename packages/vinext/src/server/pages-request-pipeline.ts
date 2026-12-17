@@ -92,7 +92,7 @@ import {
 } from "./headers.js";
 import {
   takePagesNotFoundRenderMarker,
-  withoutPagesPageResponseHeaders,
+  withoutStoredPagesResponseHeaders,
 } from "./pages-not-found-render.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
@@ -1398,14 +1398,16 @@ export async function runPagesRequest(
     // check before it renders /404 and before it answers a conditional
     // request, so a /404 match gets the plain-text 404 whatever a
     // response-stage cache stored for it (a getStaticProps redirect too),
-    // and so does the cache's 304 for a stored 404 page, without the page's
-    // validators or redirect target, which don't describe its body.
-    // (`isNotFoundRender` already holds only for a marked 404 or 304.)
+    // and so does the cache's 304 for a stored 404 page, without what
+    // describes the stored response rather than the plain-text body
+    // (`withoutStoredPagesResponseHeaders`). (`notFoundRender` is only set
+    // for a marked 404 or 304.)
     const secFetchDest = request.headers.get("sec-fetch-dest");
+    const is404Route = renderPageMatch?.route.pattern === "/404";
     if (
       !renderPageMatch || rejectedWithoutResume
         ? response.status === 404 && isNonHtmlSubresourceRequest(request.method, secFetchDest)
-        : (renderPageMatch.route.pattern === "/404" || notFoundRender.isNotFoundRender) &&
+        : (is404Route || notFoundRender.notFoundRender !== null) &&
           isPages404SubresourceRequest(
             request.method,
             secFetchDest,
@@ -1415,7 +1417,10 @@ export async function runPagesRequest(
                 renderPageMatch.route.dataKind === "server"),
           )
     ) {
-      const merged = mergeHeaders(withoutPagesPageResponseHeaders(response), middlewareHeaders);
+      const merged = mergeHeaders(
+        withoutStoredPagesResponseHeaders(response, is404Route, notFoundRender.notFoundRender),
+        middlewareHeaders,
+      );
       merged.body?.cancel().catch(() => {});
       return {
         type: "response",

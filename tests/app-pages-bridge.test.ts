@@ -451,15 +451,21 @@ describe("renderPagesFallback", () => {
   // render404(), whose base-server.ts `is404Page` check sets the status after
   // middleware's. The page handler's marker names that 404, a stored one too;
   // the App request handler strips it later.
+  // The page handler's own plain-text 404 keeps the headers already set
+  // (getServerSideProps's own), as Next.js's `is404Page` branch only
+  // overwrites the status, Cache-Control and Content-Type; a stored 404
+  // page's validators don't describe the plain-text body.
   it.each([
-    [true, 404, 404, "Not Found"],
-    [false, 404, 201, "<html>404</html>"],
+    ["page", 404, 404, "Not Found"],
+    [null, 404, 201, "<html>404</html>"],
+    ["1", 404, 201, "<html>404</html>"],
     // A response-stage cache answers If-None-Match for a stored 404 page with
     // a 304 that keeps its headers.
-    [true, 304, 404, "Not Found"],
-  ])(
-    "answers a subresource request for a notFound 404 page (marked: %s, rendered %s)",
-    async (marked, renderStatus, status, body) => {
+    ["page", 304, 404, "Not Found"],
+    ["plain-text", 404, 404, "Not Found"],
+  ] as const)(
+    "answers a subresource request for a notFound 404 (marker: %s, rendered %s)",
+    async (marker, renderStatus, status, body) => {
       const response = await renderPagesFallback(
         {
           isRscRequest: false,
@@ -481,24 +487,40 @@ describe("renderPagesFallback", () => {
               route: { dataKind: "static" as const, isDynamic: false, pattern: "/gsp-not-found" },
             }),
             renderPage: () =>
-              new Response(renderStatus === 304 ? null : "<html>404</html>", {
-                status: renderStatus,
-                headers: {
-                  ...(renderStatus === 304 ? {} : { "content-type": "text/html; charset=utf-8" }),
-                  etag: '"html-404"',
-                  ...(marked ? { "x-vinext-pages-not-found-render": "1" } : {}),
+              new Response(
+                renderStatus === 304
+                  ? null
+                  : marker === "plain-text"
+                    ? "Not Found"
+                    : "<html>404</html>",
+                {
+                  status: renderStatus,
+                  headers: {
+                    ...(renderStatus === 304
+                      ? {}
+                      : {
+                          "content-type":
+                            marker === "plain-text"
+                              ? "text/plain; charset=utf-8"
+                              : "text/html; charset=utf-8",
+                        }),
+                    etag: '"etag"',
+                    "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
+                    ...(marker ? { "x-vinext-pages-not-found-render": marker } : {}),
+                  },
                 },
-              }),
+              ),
           }),
         },
       );
 
       expect(response?.status).toBe(status);
       expect(response?.headers.get("x-mw-seen")).toBe("1");
-      if (marked) {
+      if (status === 404) {
         expect(response?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-        // The 404 page's validator doesn't describe the plain-text body.
-        expect(response?.headers.has("etag")).toBe(false);
+        const keepsValidators = marker === "plain-text";
+        expect(response?.headers.has("etag")).toBe(keepsValidators);
+        expect(response?.headers.has("last-modified")).toBe(keepsValidators);
       }
       expect(await response!.text()).toBe(body);
     },
@@ -541,7 +563,7 @@ describe("renderPagesFallback", () => {
                 headers: {
                   location: "/elsewhere",
                   refresh: "0;url=/elsewhere",
-                  ...(marked ? { "x-vinext-pages-not-found-render": "1" } : {}),
+                  ...(marked ? { "x-vinext-pages-not-found-render": "page" } : {}),
                 },
               }),
           }),
