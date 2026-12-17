@@ -19,7 +19,6 @@ import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
 
 const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-basic");
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
-const PROBE_BODY = "fetch-cache-mode-upstream";
 
 type CloudflarePluginFactory = (options: {
   viteEnvironment: { name: string; childEnvironments: string[] };
@@ -39,11 +38,20 @@ describe("segment fetchCache modes on the Workers runtime in dev", () => {
   let server: ViteDevServer | undefined;
   let upstream: http.Server | undefined;
   let baseUrl = "";
+  // Requests the upstream server received, by path. Each one answers with its
+  // path's running count, so a data-cache hit shows as a repeated count.
+  const upstreamHits = new Map<string, number>();
 
   beforeAll(async () => {
-    upstream = http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/plain" });
-      res.end(PROBE_BODY);
+    upstream = http.createServer((req, res) => {
+      const pathname = new URL(req.url ?? "/", "http://upstream").pathname;
+      const hits = (upstreamHits.get(pathname) ?? 0) + 1;
+      upstreamHits.set(pathname, hits);
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end(String(hits));
+      });
     });
     await new Promise<void>((resolve) => upstream!.listen(0, "127.0.0.1", resolve));
     const upstreamAddress = upstream.address();
@@ -91,18 +99,24 @@ describe("segment fetchCache modes on the Workers runtime in dev", () => {
   });
 
   it.each([
-    ["no segment config (control)", "/fetch-cache-mode/auto"],
-    ['dynamic = "error"', "/fetch-cache-mode/dynamic-error"],
-    ['fetchCache = "force-cache"', "/fetch-cache-mode/force-cache"],
-    [
-      'no segment config and an explicit cache: "force-cache"',
-      "/fetch-cache-mode/explicit-force-cache",
-    ],
+    ["no segment config (control)", "auto"],
+    ['dynamic = "error"', "dynamic-error"],
+    ['fetchCache = "force-cache"', "force-cache"],
+    ['no segment config and an explicit cache: "force-cache"', "explicit-force-cache"],
   ])(
-    "a server-side fetch on a page with %s succeeds",
-    async (_, route) => {
-      expect(await readResult(new URL(route, baseUrl))).toBe(`ok:${PROBE_BODY}`);
+    "a server-side fetch on a page with %s reaches the upstream server",
+    async (_, name) => {
+      expect(await readResult(new URL(`/fetch-cache-mode/${name}`, baseUrl))).toBe("ok:1");
+      expect(upstreamHits.get(`/${name}`)).toBe(1);
     },
     60_000,
   );
+
+  it("keys a body built into a Request on the caller's cache mode", async () => {
+    // force-cache and reload, each with next.revalidate, are two data-cache
+    // entries, as in Next.js's generateCacheKey, even though workerd's
+    // Request can't hold force-cache or reload.
+    expect(await readResult(new URL("/fetch-cache-mode/non-keyable-body", baseUrl))).toBe("ok:1,2");
+    expect(upstreamHits.get("/non-keyable-body")).toBe(2);
+  }, 60_000);
 });

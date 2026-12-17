@@ -1476,9 +1476,13 @@ function createPatchedFetch(): typeof globalThis.fetch {
       // Any other body (an async iterable, or an object the runtime converts
       // to a string) is built into a Request as fetch itself would, and that
       // Request's bytes are keyed and it is sent.
-      input = new Request(input, toRuntimeFetchInit(fetchInit));
+      const runtimeInit = toRuntimeFetchInit(fetchInit);
+      input = new Request(input, runtimeInit);
       builtBodyRequests.add(input);
-      fetchInit = {};
+      // On workerd the Request can't hold a cache mode workerd rejects. Keep
+      // the caller's mode for the cache key: Next.js builds the key from
+      // `init.cache` before deleting it on the edge. Every send drops it again.
+      fetchInit = runtimeInit === fetchInit ? {} : { cache: fetchInit.cache };
     }
     let cacheKey: string;
     try {

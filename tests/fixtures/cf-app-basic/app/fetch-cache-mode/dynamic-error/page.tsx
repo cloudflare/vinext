@@ -4,5 +4,5 @@ import { FetchProbe } from "../probe";
 export const dynamic = "error";
 
 export default function FetchCacheModeDynamicErrorPage() {
-  return <FetchProbe />;
+  return <FetchProbe path="dynamic-error" />;
 }

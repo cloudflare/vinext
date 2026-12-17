@@ -4,11 +4,12 @@ const PROBE_URL = process.env.VINEXT_FETCH_CACHE_MODE_PROBE_URL ?? "http://127.0
 
 // A plain server-side fetch, with no `cache` option unless `init` gives one,
 // as a client library (supabase-js, for example) would make it. The page's
-// segment config decides how vinext caches it.
-export async function FetchProbe({ init }: { init?: RequestInit } = {}) {
+// segment config decides how vinext caches it. Each page fetches its own
+// upstream path, so no page reads a data-cache entry another page stored.
+export async function FetchProbe({ path, init }: { path: string; init?: RequestInit }) {
   let result: string;
   try {
-    const res = await fetch(PROBE_URL, init);
+    const res = await fetch(new URL(path, PROBE_URL), init);
     result = `ok:${await res.text()}`;
   } catch (error) {
     result = `error:${error instanceof Error ? error.message : String(error)}`;
