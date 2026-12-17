@@ -36,6 +36,11 @@ export function serverEnvironmentNames(
  *   `viteEnvironment.name` says otherwise, and names auxiliary Workers'
  *   environments after their Workers.
  *
+ * A lone `build.manifest: true` only identifies the entry Worker beside an
+ * explicit `false`, the 1.x signature: with 2.x, a user can set
+ * `environments.<aux>.build.manifest = true` on an auxiliary Worker while the
+ * `ssr` entry Worker leaves it unset.
+ *
  * Returns `undefined` when there is no server environment, or when several
  * match neither rule (a custom `viteEnvironment.name` with 2.x).
  */
@@ -44,7 +49,9 @@ export function findCloudflareEntryWorkerEnvironment(
 ): string | undefined {
   const serverNames = serverEnvironmentNames(environments);
   if (serverNames.length <= 1) return serverNames[0];
-  const withManifest = serverNames.filter((name) => environments[name]?.build?.manifest === true);
-  if (withManifest.length === 1) return withManifest[0];
+  const manifestOf = (name: string) => environments[name]?.build?.manifest;
+  const withManifest = serverNames.filter((name) => manifestOf(name) === true);
+  const hasV1Signature = serverNames.some((name) => manifestOf(name) === false);
+  if (withManifest.length === 1 && hasV1Signature) return withManifest[0];
   return serverNames.includes("ssr") ? "ssr" : undefined;
 }

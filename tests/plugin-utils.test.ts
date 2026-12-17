@@ -140,6 +140,21 @@ describe("plugin module utilities", () => {
         aux_worker: { build: { manifest: false } },
       }),
     ).toBe("my_app");
+    // 2.x sets no manifest, so a user's `manifest: true` on an auxiliary
+    // Worker, with no 1.x `false` beside it, doesn't make it the entry Worker.
+    expect(
+      findCloudflareEntryWorkerEnvironment({
+        client: { build: { manifest: true } },
+        ssr: {},
+        aux_worker: { build: { manifest: true } },
+      }),
+    ).toBe("ssr");
+    expect(
+      findCloudflareEntryWorkerEnvironment({
+        worker: {},
+        aux_worker: { build: { manifest: true } },
+      }),
+    ).toBeUndefined();
     // A custom 2.x entry name can't be told apart from auxiliary Workers.
     expect(
       findCloudflareEntryWorkerEnvironment({ client: {}, worker: {}, aux_worker: {} }),
