@@ -1329,7 +1329,7 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
       routeSegments: ["dashboard"],
       slots: {
         alpha: {
-          folderSegments: ["@children"],
+          pageDirectorySegments: ["@children"],
           layoutIndex: 0,
           // app/dashboard/@alpha/@children/not-found.js
           notFound: { metadata: { title: "Alpha missing" } },
@@ -1367,6 +1367,7 @@ describe("file images of an HTTP-access fallback boundary's directory", () => {
       routeSegments: ["dashboard", "(__SLOT__)", "settings"],
       slots: {
         alpha: {
+          pageDirectorySegments: ["(__SLOT__)", "settings"],
           layoutIndex: 0,
           // app/dashboard/@alpha/(__SLOT__)/not-found.js beside
           // app/dashboard/@alpha/(__SLOT__)/settings/page.js
@@ -2055,7 +2056,7 @@ describe("file images in generateMetadata's parent outside the route branch", ()
       slots: {
         modal: {
           // app/dashboard/@modal/(group)/page.js, as the route graph gives it.
-          folderSegments: ["(group)"],
+          pageDirectorySegments: ["(group)"],
           layoutIndex: 1,
           page: readParent(slotPage),
           pageTreePosition: 1,

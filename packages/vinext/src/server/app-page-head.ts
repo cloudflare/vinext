@@ -194,11 +194,6 @@ type AppPageHeadSlot<TModule extends AppPageHeadModule = AppPageHeadModule> = {
    */
   pageTreePosition?: number | null;
   routeSegments?: readonly string[] | null;
-  /**
-   * `routeSegments` as on disk: an `@children` folder named as such, and a
-   * root page's route groups kept. Set only when they differ.
-   */
-  folderSegments?: readonly string[] | null;
 };
 
 /** A route group whose name a slot's segments don't report. */
@@ -707,13 +702,10 @@ export function resolveActiveParallelRouteHeadInputs<TModule extends AppPageHead
     ];
     const pageTreePosition = slot.pageTreePosition;
     // The slot's folders down to its page, as on disk: the manifest's
-    // pageDirectorySegments, or else routeSegments, which keep them but for an
-    // `@children` folder, which the route scanner names separately, so a route
-    // group literally named `(__SLOT__)` stays itself, and a root page's route
-    // groups, which folderSegments keep. A directory deeper than they reach
-    // isn't known.
-    const slotFolders =
-      slot.pageDirectorySegments ?? slot.folderSegments ?? slot.routeSegments ?? [];
+    // pageDirectorySegments, which name an `@children` folder and a root
+    // page's route groups as routeSegments don't. A directory deeper than they
+    // reach isn't known.
+    const slotFolders = slot.pageDirectorySegments ?? slot.routeSegments ?? [];
     const slotDirectory = (treePosition: number | null | undefined) =>
       treePosition != null && treePosition <= slotFolders.length
         ? [...slotSegments, ...slotFolders.slice(0, treePosition)]

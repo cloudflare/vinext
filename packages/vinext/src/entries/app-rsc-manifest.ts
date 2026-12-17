@@ -471,7 +471,6 @@ function buildRouteEntries(routes: AppRoute[], imports: ImportAllocator): string
         notFoundTreePositions: ${JSON.stringify(slot.notFoundTreePositions ?? [])},
         layoutIndex: ${slot.layoutIndex},
         routeSegments: ${JSON.stringify(slot.routeSegments)},
-        folderSegments: ${JSON.stringify(slot.folderSegments ?? null)},
         slotPatternParts: ${slot.slotPatternParts ? JSON.stringify(slot.slotPatternParts) : "null"},
         slotParamNames: ${slot.slotParamNames ? JSON.stringify(slot.slotParamNames) : "null"},
         intercepts: [
