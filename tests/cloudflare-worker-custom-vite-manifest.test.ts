@@ -8,10 +8,6 @@
  * Like cloudflare-worker-vite-manifest.test.ts, this models
  * @cloudflare/vite-plugin 2.0, which no longer sets `build.manifest` on the
  * Worker environment, by stripping the 1.x plugin's own `build.manifest`.
- *
- * The build runs from the app's root, as the deploy does: Vite keys virtual
- * entries such as the App handler relative to the working directory of the
- * process's first build, so the build whose output is checked runs first.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -91,17 +87,10 @@ describe("Cloudflare Worker Vite manifest at a custom build.manifest path", () =
       ],
       logLevel: "silent",
     });
-    const previousCwd = process.cwd();
-    try {
-      process.chdir(root);
-      await builder.buildApp();
-    } finally {
-      process.chdir(previousCwd);
-    }
+    await builder.buildApp();
     return root;
   }
 
-  // Runs first: the App handler's manifest key depends on the first build.
   it("is found by the warm-cache deploy and by prerender", async () => {
     const root = await buildWithWorkerManifest("worker-manifest.json");
 
