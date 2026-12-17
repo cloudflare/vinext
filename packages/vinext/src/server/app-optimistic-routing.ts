@@ -158,16 +158,22 @@ function isSameParamValue(
  * the prediction in a segment or a param value (doSegmentsMatch in
  * segment-cache/decode-server-response.ts). Every param the predicted route
  * declares is compared, an optional catch-all with no value included, as
- * Next.js keeps its empty segment. A payload that doesn't name the route the
- * server matched, or params the caller can't read, say nothing about that part.
+ * Next.js keeps its empty segment. Both sides are navigation params, so an
+ * active parallel slot that overrides a param of the route with its own value
+ * overrides it on both. A payload that doesn't name the route the server
+ * matched, or params the caller can't read, say nothing about that part.
  */
 export function isOptimisticRoutePredictionMismatch(options: {
   elements: AppElements;
   predictedRouteId: string;
   /** The params the predicted route declares. */
   predictedRouteParamNames: readonly string[];
-  /** The route params the template predicted from the URL. */
-  predictedRouteParams: Readonly<Record<string, string | string[]>>;
+  /**
+   * The navigation params the template predicted from the URL: the route's,
+   * merged with its active slots' as the server merges them for
+   * `X-Vinext-Params`.
+   */
+  predictedParams: Readonly<Record<string, string | string[]>>;
   /** The params the server rendered with (`X-Vinext-Params`), or null if unknown. */
   renderedParams: Readonly<Record<string, string | string[]>> | null;
 }): boolean {
@@ -177,7 +183,7 @@ export function isOptimisticRoutePredictionMismatch(options: {
   if (renderedParams === null) return false;
   // The server's params can hold more than the route's own (a parallel
   // slot's), so only the predicted route's params are compared.
-  const predictedParams = options.predictedRouteParams;
+  const predictedParams = options.predictedParams;
   return options.predictedRouteParamNames.some(
     (name) =>
       !isSameParamValue(

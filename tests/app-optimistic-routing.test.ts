@@ -27,6 +27,7 @@ import type {
   RouteManifestRoute,
   RouteManifestSlotBinding,
 } from "../packages/vinext/src/routing/app-route-graph.js";
+import { resolveAppPageNavigationParams } from "../packages/vinext/src/server/app-page-navigation-params.js";
 import {
   createBfcacheChildSegmentStateKey,
   createNestedBfcacheSlotSegmentId,
@@ -1776,7 +1777,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
         elements: payload("/ja/accounts/datasets/y", "route:/:locale/:rest+"),
         predictedRouteId: datasetRoute,
         predictedRouteParamNames: ["locale", "id"],
-        predictedRouteParams: { locale: "accounts", id: "y" },
+        predictedParams: { locale: "accounts", id: "y" },
         renderedParams: { locale: "ja", rest: ["accounts", "datasets", "y"] },
       }),
     ).toBe(true);
@@ -1791,7 +1792,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
         elements: payload("/ja/datasets/y", datasetRoute),
         predictedRouteId: datasetRoute,
         predictedRouteParamNames: ["locale", "id"],
-        predictedRouteParams: { locale: "xx", id: "y" },
+        predictedParams: { locale: "xx", id: "y" },
         renderedParams: { locale: "ja", id: "y" },
       }),
     ).toBe(true);
@@ -1800,7 +1801,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
         elements: payload("/xx/datasets/y", datasetRoute),
         predictedRouteId: datasetRoute,
         predictedRouteParamNames: ["locale", "id"],
-        predictedRouteParams: { locale: "xx", id: "y" },
+        predictedParams: { locale: "xx", id: "y" },
         renderedParams: { locale: "xx" },
       }),
     ).toBe(true);
@@ -1809,7 +1810,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
         elements: payload("/docs/a/c", "route:/docs/:slug+"),
         predictedRouteId: "route:/docs/:slug+",
         predictedRouteParamNames: ["slug"],
-        predictedRouteParams: { slug: ["a", "b"] },
+        predictedParams: { slug: ["a", "b"] },
         renderedParams: { slug: ["a", "c"] },
       }),
     ).toBe(true);
@@ -1818,14 +1819,14 @@ describe("isOptimisticRoutePredictionMismatch", () => {
   it("compares an optional catch-all the URL leaves empty", () => {
     const docsRoute = "route:/docs/:slug*";
     const check = (
-      predictedRouteParams: Record<string, string | string[]>,
+      predictedParams: Record<string, string | string[]>,
       renderedParams: Record<string, string | string[]>,
     ) =>
       isOptimisticRoutePredictionMismatch({
         elements: payload("/docs", docsRoute),
         predictedRouteId: docsRoute,
         predictedRouteParamNames: ["slug"],
-        predictedRouteParams,
+        predictedParams,
         renderedParams,
       });
     // `/docs` rewritten to `/docs/a`, and `/docs/a` rewritten to `/docs` (the
@@ -1843,7 +1844,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
           elements: payload(pathname, datasetRoute),
           predictedRouteId: datasetRoute,
           predictedRouteParamNames: ["locale", "id"],
-          predictedRouteParams: { locale: "en", id: "y" },
+          predictedParams: { locale: "en", id: "y" },
           // A parallel slot's params can ride along; they aren't compared.
           renderedParams: { locale: "en", id: "y", tab: "info" },
         }),
@@ -1854,10 +1855,78 @@ describe("isOptimisticRoutePredictionMismatch", () => {
         elements: payload("/docs/a/b", "route:/docs/:slug+"),
         predictedRouteId: "route:/docs/:slug+",
         predictedRouteParamNames: ["slug"],
-        predictedRouteParams: { slug: ["a", "b"] },
+        predictedParams: { slug: ["a", "b"] },
         renderedParams: { slug: ["a", "b"] },
       }),
     ).toBe(false);
+  });
+
+  it("compares a route param a parallel slot overrides with the slot's value", () => {
+    // app/[id]/[...rest] with an active slot whose pattern also captures
+    // `id`, one segment later: for `/a/b/c` the route reads `id=a`, the slot
+    // `id=b`, and the server's X-Vinext-Params carries the slot's value.
+    const slotRoute = "route:/:id/:rest+";
+    const slotId = "slot:/@slot";
+    const slotPatternParts = [":other", ":id", ":catchAll+"];
+    const slotParamNames = ["other", "id", "catchAll"];
+    const routeManifest = manifest(
+      [
+        route({
+          id: slotRoute,
+          isDynamic: true,
+          paramNames: ["id", "rest"],
+          pattern: "/:id/:rest+",
+          patternParts: [":id", ":rest+"],
+          slotIds: [slotId],
+        }),
+      ],
+      [
+        {
+          defaultId: null,
+          id: `${slotRoute}::${slotId}`,
+          ownerLayoutId: "layout:/",
+          routeId: slotRoute,
+          routeSegments: ["[other]", "[id]", "[...catchAll]"],
+          slotId,
+          slotParamNames,
+          slotPatternParts,
+          state: "active",
+        },
+      ],
+    );
+    const serverRoute = {
+      params: ["id", "rest"],
+      slots: { [slotId]: { page: { default: () => null }, slotParamNames, slotPatternParts } },
+    };
+    const predictedParams = resolveOptimisticNavigationParamsForHref({
+      basePath: "",
+      href: "/a/b/c",
+      routeManifest,
+    });
+    if (predictedParams === null) throw new Error("expected a route match");
+    const renderedParams = resolveAppPageNavigationParams(
+      serverRoute,
+      { id: "a", rest: ["b", "c"] },
+      "/a/b/c",
+      null,
+    );
+    expect(renderedParams.id).toBe("b");
+
+    const check = (rendered: Record<string, string | string[]>) =>
+      isOptimisticRoutePredictionMismatch({
+        elements: payload("/a/b/c", slotRoute),
+        predictedRouteId: slotRoute,
+        predictedRouteParamNames: ["id", "rest"],
+        predictedParams,
+        renderedParams: rendered,
+      });
+    expect(check(renderedParams)).toBe(false);
+    // A rewrite to `/a/z/c` still changes the slot's `id`.
+    expect(
+      check(
+        resolveAppPageNavigationParams(serverRoute, { id: "a", rest: ["z", "c"] }, "/a/z/c", null),
+      ),
+    ).toBe(true);
   });
 
   it("says nothing about what the payload doesn't name", () => {
@@ -1867,7 +1936,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
         elements: payload("/ja/accounts/datasets/y", null),
         predictedRouteId: datasetRoute,
         predictedRouteParamNames: ["locale", "id"],
-        predictedRouteParams: { locale: "accounts", id: "y" },
+        predictedParams: { locale: "accounts", id: "y" },
         renderedParams: null,
       }),
     ).toBe(false);
@@ -1877,7 +1946,7 @@ describe("isOptimisticRoutePredictionMismatch", () => {
         elements: payload("/ja/datasets/y", datasetRoute),
         predictedRouteId: datasetRoute,
         predictedRouteParamNames: ["locale", "id"],
-        predictedRouteParams: { locale: "xx", id: "y" },
+        predictedParams: { locale: "xx", id: "y" },
         renderedParams: null,
       }),
     ).toBe(false);

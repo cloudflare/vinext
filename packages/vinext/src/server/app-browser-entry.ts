@@ -2423,13 +2423,13 @@ function bootstrapHydration(
         ));
     const releaseNavigationInFlight = trackAppRouterNavigationInFlight();
     // The route a learned template predicted for the URL being fetched, if
-    // any, with the route params it read from the URL, and the store's
+    // any, with the navigation params it read from the URL, and the store's
     // retirement epoch when it did.
     let prediction: {
       epoch: number;
+      params: Readonly<Record<string, string | string[]>>;
       routeId: string;
       routeParamNames: readonly string[];
-      routeParams: Readonly<Record<string, string | string[]>>;
     } | null = null;
     // Like Next.js's HardRetry (an MPA fallback for a redirected, non-RSC,
     // other-build or failed response), which marks the predicted pattern too,
@@ -2870,9 +2870,10 @@ function bootstrapHydration(
                 ? null
                 : {
                     epoch: optimisticRouteTemplates.getRetirementEpoch(),
+                    // Merged with active slots' params, like X-Vinext-Params.
+                    params: optimisticPayload.params,
                     routeId: optimisticPayload.template.routeId,
                     routeParamNames: optimisticPayload.routeParamNames,
-                    routeParams: optimisticPayload.routeParams,
                   };
 
             if (
@@ -3101,9 +3102,9 @@ function bootstrapHydration(
         if (prediction !== null) {
           const {
             epoch,
+            params: predictedParams,
             routeId: predicted,
             routeParamNames: predictedRouteParamNames,
-            routeParams: predictedRouteParams,
           } = prediction;
           // The server leaves the header out when the route rendered with no
           // params; a static export sends no headers at all.
@@ -3115,8 +3116,8 @@ function bootstrapHydration(
                 isOptimisticRoutePredictionMismatch({
                   elements,
                   predictedRouteId: predicted,
+                  predictedParams,
                   predictedRouteParamNames,
-                  predictedRouteParams,
                   renderedParams,
                 })
               ) {
