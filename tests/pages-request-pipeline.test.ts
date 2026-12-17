@@ -569,6 +569,30 @@ describe("middleware", () => {
     },
   );
 
+  // The flight headers join the override, so an ordinary middleware response
+  // header still applies after it, as in App middleware.
+  it("lets an ordinary middleware response header follow the kept flight headers", async () => {
+    const renderPage = makeRenderPage();
+    await runPagesRequest(
+      makeRequest("/about", { RSC: "1" }),
+      baseDeps({
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: [
+            ["x-middleware-override-headers", "x-added"],
+            ["x-middleware-request-x-added", "1"],
+            ["rsc", "0"],
+          ],
+        }),
+        renderPage,
+      }),
+    );
+    const rendered = renderPage.mock.calls[0][0];
+    expect(rendered.headers.get("x-added")).toBe("1");
+    expect(rendered.headers.get("rsc")).toBe("0");
+  });
+
   // Next.js's /404 page check reads the RSC classification handleRSCRequest
   // stored before middleware (base-server.ts), so an override that removes
   // `RSC` under `skipProxyUrlNormalize` doesn't make the RSC request a

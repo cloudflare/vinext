@@ -6,7 +6,7 @@ import {
   type VinextResponseStageTransport,
 } from "./multi-stage.js";
 
-export const PAGES_RESPONSE_STAGE_PROTOCOL_VERSION = 7;
+export const PAGES_RESPONSE_STAGE_PROTOCOL_VERSION = 8;
 export const PAGES_RESPONSE_STAGE_POLICY_OWNER_HEADER =
   "x-vinext-pages-response-stage-policy-owner";
 export type PagesResponseStagePolicyOwner = "request-time" | "static";

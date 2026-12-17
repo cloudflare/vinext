@@ -60,6 +60,8 @@ type PagesFallbackRenderOptions = {
   noFallbackRoutes?: readonly string[];
   /** Answer a `fallback: false` rejection with the marked 404, so routing can go on. */
   reportNoFallback?: boolean;
+  /** The request's RSC classification before middleware, when the render request's `RSC` differs. */
+  isRscRequest?: boolean;
 };
 
 type PagesRouteMatch = {
@@ -367,10 +369,15 @@ export async function renderPagesFallback(
       getRequestExecutionContext() ?? undefined,
       middlewareContext.requestHeaders,
     ] as const;
+    // Next.js classifies an RSC request before middleware runs, so the page
+    // handler's /404 check gets that classification when the render request's
+    // `RSC` header no longer says it.
+    const rscChanged = isRscRequest !== (renderRequest.headers.get("rsc") === "1");
     const renderOptions: PagesFallbackRenderOptions | undefined =
-      isDataRequest || reportsNoFallback
+      isDataRequest || reportsNoFallback || rscChanged
         ? {
             ...(isDataRequest ? { isDataReq: true } : {}),
+            ...(rscChanged ? { isRscRequest } : {}),
             ...(reportsNoFallback
               ? {
                   reportNoFallback: true,
@@ -425,7 +432,7 @@ export async function renderPagesFallback(
       isPages404SubresourceRequest(
         renderRequest.method,
         renderRequest.headers.get("sec-fetch-dest"),
-        renderRequest.headers.get("rsc") === "1",
+        isRscRequest,
         isDataRequest &&
           (pageMatch.route.dataKind === "static" || pageMatch.route.dataKind === "server"),
       )

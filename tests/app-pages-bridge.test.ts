@@ -396,6 +396,57 @@ describe("renderPagesFallback", () => {
     expect(await response!.text()).toBe("pages");
   });
 
+  // Next.js's /404 page check reads the RSC classification made before
+  // middleware, so a render request whose `RSC` middleware's override removed
+  // still renders the /404 page, and the page handler gets the classification.
+  it.each([
+    [true, "<html>404</html>"],
+    [false, "Not Found"],
+  ])(
+    "classifies a /404 rewrite by the RSC request before middleware (%s)",
+    async (isRscRequest, body) => {
+      const renderPage = vi.fn(
+        (
+          _req: Request,
+          _url: string,
+          _query: unknown,
+          _ctx: unknown,
+          _mw: unknown,
+          _opts?: unknown,
+        ) =>
+          new Response("<html>404</html>", {
+            status: 404,
+            headers: { "content-type": "text/html" },
+          }),
+      );
+      const response = await renderPagesFallback(
+        {
+          allowRscDocumentFallback: true,
+          isRscRequest,
+          middlewareContext: { headers: null, requestHeaders: null, status: null },
+          pathname: "/404",
+          request: new Request("http://localhost/source", {
+            headers: { "sec-fetch-dest": "image" },
+          }),
+          url: new URL("http://localhost/source"),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({ route: { isDynamic: false, pattern: "/404" } }),
+            renderPage,
+          }),
+        },
+      );
+
+      expect(renderPage.mock.calls[0][5]).toEqual(
+        isRscRequest ? { isRscRequest: true } : undefined,
+      );
+      expect(response?.status).toBe(404);
+      expect(await response!.text()).toBe(body);
+    },
+  );
+
   it("renders a Pages route with the request's basePath removed once", async () => {
     let renderedRequestUrl: string | null = null;
     const renderPage = vi.fn((renderedRequest: Request) => {
