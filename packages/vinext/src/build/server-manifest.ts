@@ -65,11 +65,12 @@ export function serverManifestViteManifestField(manifest: boolean | string | und
   if (typeof manifest !== "string") return {};
   const file = path.normalize(manifest);
   // vinext writes vinext-server.json into the same directory after Vite emits
-  // the manifest, so a manifest at that path would be overwritten. Compared
-  // case-insensitively, since macOS and Windows file systems are.
-  if (file.toLowerCase() === SERVER_MANIFEST_FILE) {
+  // the manifest, so a manifest at that path would be overwritten, and one
+  // under a `vinext-server.json/` directory would make the write fail.
+  // Compared case-insensitively, since macOS and Windows file systems are.
+  if (file.split("/")[0].toLowerCase() === SERVER_MANIFEST_FILE) {
     throw new Error(
-      `[vinext] The server environment's \`build.manifest\` is set to "${manifest}", which is vinext's own ${SERVER_MANIFEST_FILE}. Set \`build.manifest\` to \`true\` or another path.`,
+      `[vinext] The server environment's \`build.manifest\` is set to "${manifest}", which collides with vinext's own ${SERVER_MANIFEST_FILE}. Set \`build.manifest\` to \`true\` or another path.`,
     );
   }
   return file === DEFAULT_VITE_MANIFEST_FILE ? {} : { viteManifest: file };
