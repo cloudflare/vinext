@@ -109,7 +109,20 @@ export type CacheHandler = {
   resetRequestCache?(): void;
 };
 
+/**
+ * Brands the built-in handlers that keep nothing outside this isolate (the
+ * in-memory and no-op ones). A symbol rather than `instanceof`, because
+ * duplicated stage modules each have their own copy of the classes.
+ */
+const ISOLATE_LOCAL_HANDLER = Symbol.for("vinext.isolateLocalCacheHandler");
+
+function isIsolateLocal(handler: CacheHandler): boolean {
+  return (handler as unknown as Record<symbol, unknown>)[ISOLATE_LOCAL_HANDLER] === true;
+}
+
 export class NoOpCacheHandler implements CacheHandler {
+  readonly [ISOLATE_LOCAL_HANDLER] = true;
+
   async get(_key: string, _ctx?: Record<string, unknown>): Promise<CacheHandlerValue | null> {
     return null;
   }
@@ -213,6 +226,7 @@ type TagManifestEntry = {
 };
 
 export class MemoryCacheHandler implements CacheHandler {
+  readonly [ISOLATE_LOCAL_HANDLER] = true;
   private store = new Map<string, MemoryEntry>();
   private tagsManifest = new Map<string, TagManifestEntry>();
   private readonly maxMemoryCacheSize: number;
@@ -412,7 +426,13 @@ const HANDLER_KEY = Symbol.for("vinext.cacheHandler");
 const CONFIGURED_HANDLER_KEY = Symbol.for("vinext.configuredCacheHandler");
 const EXPLICIT_HANDLER_KEY = Symbol.for("vinext.explicitCacheHandler");
 const LAZY_HANDLER_KEY = Symbol.for("vinext.lazyCacheHandler");
+const DEFAULT_USE_CACHE_HANDLER_KEY = Symbol.for("vinext.defaultUseCacheHandler");
+const MEMORY_OPTIONS_KEY = Symbol.for("vinext.memoryCacheHandlerOptions");
 const globalHandlers = globalThis as unknown as Record<PropertyKey, CacheHandler>;
+const globalMemoryOptions = globalThis as unknown as Record<
+  PropertyKey,
+  MemoryCacheHandlerOptions | undefined
+>;
 
 class LazyDataCacheHandler implements CacheHandler {
   private resolved: Promise<CacheHandler> | undefined;
@@ -465,6 +485,13 @@ function getActiveHandler(): CacheHandler {
 }
 
 export function configureMemoryCacheHandler(options?: MemoryCacheHandlerOptions): void {
+  // Both entries configure it at module load; only a new size replaces the
+  // default kind's cache (and drops what it holds).
+  const previous = globalMemoryOptions[MEMORY_OPTIONS_KEY];
+  globalMemoryOptions[MEMORY_OPTIONS_KEY] = options;
+  if (resolveMemoryCacheMaxSize(previous) !== resolveMemoryCacheMaxSize(options)) {
+    delete globalHandlers[DEFAULT_USE_CACHE_HANDLER_KEY];
+  }
   const current = globalHandlers[HANDLER_KEY];
   if (current && !(current instanceof MemoryCacheHandler)) return;
   globalHandlers[HANDLER_KEY] = new MemoryCacheHandler(options);
@@ -515,6 +542,39 @@ export function registerLazyDataCacheHandler(load: () => Promise<void>): void {
 
 export function getDataCacheHandler(): CacheHandler {
   return getActiveHandler();
+}
+
+/**
+ * The handler behind a `"use cache"` function of the given kind, matching
+ * Next.js's `cacheHandlers`: the default kind (`"use cache"`) is kept in this
+ * isolate's memory, and `"use cache: remote"` (or any other named kind) in the
+ * configured data cache, which every instance shares. A remote read is a
+ * network round trip, which Next.js documents as paying off "only at a high
+ * hit rate", so an app opts into it per function. Without a configured data
+ * cache, every kind shares the one in-memory handler, as Next.js's `remote`
+ * falls back to its `default`, and a no-op handler (prerendering, or an app
+ * turning caching off) disables every kind.
+ *
+ * As in Next.js, a revalidation reaches the default kind only in the isolate
+ * that ran it: other isolates keep their entries until their cacheLife ends.
+ *
+ * https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/handlers.ts
+ */
+export function getUseCacheHandler(kind: string): CacheHandler {
+  const dataCache = getActiveHandler();
+  if (kind !== "" || isIsolateLocal(dataCache)) return dataCache;
+  return (globalHandlers[DEFAULT_USE_CACHE_HANDLER_KEY] ??= new MemoryCacheHandler(
+    globalMemoryOptions[MEMORY_OPTIONS_KEY],
+  ));
+}
+
+/** Every handler `"use cache"` entries may be in, for tag revalidation. */
+export function getUseCacheHandlers(): CacheHandler[] {
+  const dataCache = getActiveHandler();
+  const defaultUseCache = globalHandlers[DEFAULT_USE_CACHE_HANDLER_KEY];
+  return defaultUseCache && defaultUseCache !== dataCache
+    ? [dataCache, defaultUseCache]
+    : [dataCache];
 }
 
 export function setCacheHandler(handler: CacheHandler): void {

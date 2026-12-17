@@ -8006,6 +8006,116 @@ describe('"use cache" runtime', () => {
     expect(callCount).toBe(2);
   });
 
+  // Next.js keeps the default kind in memory and gives "remote" to the
+  // platform's or the configured handler, falling back to the default when
+  // there is none:
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/handlers.ts
+  describe("handler kinds", () => {
+    async function installRemoteHandler() {
+      const { setCacheHandler } = await import("../packages/vinext/src/shims/cache.js");
+      const entries = new Map<string, unknown>();
+      const remote = {
+        get: vi.fn(async (key: string) => (entries.get(key) as never) ?? null),
+        set: vi.fn(async (key: string, value: unknown) => {
+          entries.set(key, { lastModified: Date.now(), value });
+        }),
+        revalidateTag: vi.fn(async () => {}),
+      };
+      setCacheHandler(remote);
+      return remote;
+    }
+
+    afterEach(async () => {
+      const { configureMemoryCacheHandler, setCacheHandler, MemoryCacheHandler } =
+        await import("../packages/vinext/src/shims/cache.js");
+      configureMemoryCacheHandler();
+      setCacheHandler(new MemoryCacheHandler());
+    });
+
+    it('keeps "use cache" in memory when a data cache is configured', async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const remote = await installRemoteHandler();
+      let calls = 0;
+      const cached = registerCachedFunction(async () => ++calls, "test:kind-default-memory");
+
+      await expect(cached()).resolves.toBe(1);
+      await expect(cached()).resolves.toBe(1);
+      expect(remote.get).not.toHaveBeenCalled();
+      expect(remote.set).not.toHaveBeenCalled();
+    });
+
+    it('keeps "use cache: remote" in the configured data cache', async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const remote = await installRemoteHandler();
+      const cached = registerCachedFunction(async () => "shared", "test:kind-remote", "remote");
+
+      await expect(cached()).resolves.toBe("shared");
+      expect(remote.get).toHaveBeenCalledOnce();
+      expect(remote.set).toHaveBeenCalledOnce();
+    });
+
+    it("shares one memory handler between kinds when no data cache is configured", async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, MemoryCacheHandler } =
+        await import("../packages/vinext/src/shims/cache.js");
+      const memory = new MemoryCacheHandler();
+      const set = vi.spyOn(memory, "set");
+      setCacheHandler(memory);
+
+      await registerCachedFunction(async () => 1, "test:kind-shared-default")();
+      await registerCachedFunction(async () => 2, "test:kind-shared-remote", "remote")();
+      expect(set).toHaveBeenCalledTimes(2);
+    });
+
+    // Prerendering installs the no-op handler so routes don't share cached values.
+    it("disables every kind under the no-op handler", async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { setCacheHandler, NoOpCacheHandler } =
+        await import("../packages/vinext/src/shims/cache.js");
+      setCacheHandler(new NoOpCacheHandler());
+      let calls = 0;
+      const cached = registerCachedFunction(async () => ++calls, "test:kind-noop");
+
+      await expect(cached()).resolves.toBe(1);
+      await expect(cached()).resolves.toBe(2);
+    });
+
+    // Next.js sizes its default handler with cacheMaxMemorySize; 0 keeps nothing.
+    it('sizes the "use cache" memory with cacheMaxMemorySize', async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { configureMemoryCacheHandler } = await import("../packages/vinext/src/shims/cache.js");
+      await installRemoteHandler();
+      configureMemoryCacheHandler({ cacheMaxMemorySize: 0 });
+      let calls = 0;
+      const cached = registerCachedFunction(async () => ++calls, "test:kind-memory-size");
+
+      await expect(cached()).resolves.toBe(1);
+      await expect(cached()).resolves.toBe(2);
+    });
+
+    it('revalidates tagged "use cache" entries in memory and in the data cache', async () => {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { cacheTag, revalidateTag } = await import("../packages/vinext/src/shims/cache.js");
+      const remote = await installRemoteHandler();
+      let calls = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheTag("kind-tag");
+        return ++calls;
+      }, "test:kind-default-tag");
+
+      await expect(cached()).resolves.toBe(1);
+      revalidateTag("kind-tag", { expire: 0 });
+      await vi.waitFor(() => expect(remote.revalidateTag).toHaveBeenCalled());
+      await expect(cached()).resolves.toBe(2);
+    });
+  });
+
   // Next.js's `shouldForceRevalidate` skips the cache handler read during an
   // on-demand revalidation (`workStore.isOnDemandRevalidate`), for every cache
   // the request reaches, but still stores the fresh result:

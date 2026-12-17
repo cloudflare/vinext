@@ -27,7 +27,7 @@
 
 import { cache as reactCache } from "react";
 import {
-  getDataCacheHandler,
+  getUseCacheHandler,
   type CachedFetchValue,
   type CacheControlMetadata,
   type CacheHandlerValue,
@@ -847,8 +847,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
       }
 
-      // Shared cache ("use cache" / "use cache: remote")
-      const handler = getDataCacheHandler();
+      // Shared cache: this isolate's memory for "use cache", the configured
+      // data cache for "use cache: remote" (see getUseCacheHandler).
+      const handler = getUseCacheHandler(cacheVariant);
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
       const coarseCacheKey = cacheKey;
