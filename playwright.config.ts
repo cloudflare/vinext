@@ -97,6 +97,7 @@ const projectServers = {
     // one and fails it.
     isolatedTestMatch: [
       "**/app-router/hmr-suspense-scroll.spec.ts",
+      "**/app-router/interception-rebuild.spec.ts",
       "**/app-router/view-transition-types.spec.ts",
     ],
     testIgnore: [
