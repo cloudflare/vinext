@@ -37,6 +37,11 @@ export type FetchCacheState = {
    */
   isDraftMode: boolean;
   dynamicFetchUrls: Set<string>;
+  /**
+   * URLs fetched with no explicit cache config (tags alone aren't one), which
+   * a cacheComponents prerender leaves hanging in Next.js.
+   */
+  uncachedFetchUrls: Set<string>;
   refreshStaleFetchesInForeground: boolean;
   isFetchDedupeActive: boolean;
   currentFetchDedupeEntries: Map<string, FetchDedupeEntry[]>;
@@ -64,6 +69,7 @@ function createFetchCacheState(): FetchCacheState {
     currentForceDynamicFetchDefault: false,
     isDraftMode: false,
     dynamicFetchUrls: new Set<string>(),
+    uncachedFetchUrls: new Set<string>(),
     refreshStaleFetchesInForeground: false,
     isFetchDedupeActive: false,
     currentFetchDedupeEntries: new Map(),
@@ -143,6 +149,7 @@ export function runWithDetachedFetchObservations<T>(fn: () => Promise<T>): Promi
     return runWithUnifiedStateMutation((uCtx) => {
       uCtx.currentRequestTags = [];
       uCtx.dynamicFetchUrls = new Set<string>();
+      uCtx.uncachedFetchUrls = new Set<string>();
     }, fn);
   }
   return fetchCacheAls.run(
@@ -150,6 +157,7 @@ export function runWithDetachedFetchObservations<T>(fn: () => Promise<T>): Promi
       ...getFetchCacheState(),
       currentRequestTags: [],
       dynamicFetchUrls: new Set<string>(),
+      uncachedFetchUrls: new Set<string>(),
     },
     fn,
   );
