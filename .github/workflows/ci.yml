@@ -177,6 +177,10 @@ jobs:
       - name: Build plugin
         run: vp run build
 
+      - name: Check nested root-param getters in dev and production
+        if: runner.os == 'Windows'
+        run: vp test run --project integration tests/nextjs-compat/root-param-getters.test.ts
+
       - name: Pack vinext packages for local install
         run: |
           vp pm pack --pack-destination "${{ runner.temp }}"
