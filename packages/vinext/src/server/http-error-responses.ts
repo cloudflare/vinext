@@ -155,6 +155,25 @@ export function isNonHtmlSubresourceRequest(
 }
 
 /**
+ * Whether a render of the Pages `/404` page should get the plain-text 404
+ * instead, as in Next.js base-server.ts: `is404Page && !isNextDataRequest &&
+ * !isRSCRequest`, then `isNonHtmlSecFetchDest()`. A `_next/data` request is a
+ * data request there only for a page with getStaticProps or
+ * getServerSideProps (`isSSG || hasServerProps`), so `isPageDataRequest` is
+ * that. A request with `RSC: 1` is an RSC request.
+ *
+ * @see packages/next/src/server/base-server.ts in `.nextjs-ref`
+ */
+export function isPages404SubresourceRequest(
+  method: string | undefined,
+  secFetchDest: string | string[] | null | undefined,
+  rsc: string | string[] | null | undefined,
+  isPageDataRequest: boolean,
+): boolean {
+  return !isPageDataRequest && rsc !== "1" && isNonHtmlSubresourceRequest(method, secFetchDest);
+}
+
+/**
  * Build a 405 Method Not Allowed plain-text response with the `Allow` header set.
  *
  * `allowedMethods` is rendered as the comma-separated `Allow` header value.

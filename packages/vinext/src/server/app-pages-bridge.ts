@@ -7,9 +7,13 @@ import {
   resetRouteCacheability,
 } from "vinext/shims/cacheability-classification";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
+import {
+  isPages404SubresourceRequest,
+  notFoundStaticAssetResponse,
+} from "./http-error-responses.js";
 import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
-import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
+import type { PagesRouteDataKind, RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
 import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
@@ -62,6 +66,7 @@ type PagesRouteMatch = {
   route: {
     isDynamic: boolean;
     pattern: string;
+    dataKind?: PagesRouteDataKind;
   };
 };
 
@@ -409,6 +414,28 @@ export async function renderPagesFallback(
     if (rendersOnCopy) {
       void request.body?.cancel().catch(() => {});
       if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
+    }
+    // The page handler answers a subresource request for the /404 page with
+    // the plain-text 404. Next.js's base-server.ts sets that status and
+    // content type after middleware's, so keep middleware's other headers
+    // only, as the Pages request pipeline does.
+    if (
+      pagesRes.status === 404 &&
+      pageMatch?.route.pattern === "/404" &&
+      isPages404SubresourceRequest(
+        renderRequest.method,
+        renderRequest.headers.get("sec-fetch-dest"),
+        renderRequest.headers.get("rsc"),
+        isDataRequest &&
+          (pageMatch.route.dataKind === "static" || pageMatch.route.dataKind === "server"),
+      )
+    ) {
+      const merged = applyPagesMiddlewareContext(pagesRes, { ...middlewareContext, status: null });
+      merged.body?.cancel().catch(() => {});
+      return applyDraftModeCookie(
+        notFoundStaticAssetResponse(merged.headers, renderRequest.method),
+        getDraftModeCookieHeader(),
+      );
     }
     const response = applyDraftModeCookie(
       applyPagesMiddlewareContext(pagesRes, middlewareContext),

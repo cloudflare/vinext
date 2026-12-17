@@ -63,6 +63,7 @@ import {
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
 import {
   isNonHtmlSubresourceRequest,
+  isPages404SubresourceRequest,
   notFoundStaticAssetResponse,
 } from "./http-error-responses.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
@@ -750,15 +751,18 @@ export function createPagesPageHandler(
     const isCacheabilityProbe = isRouteCacheabilityProbe();
     const isTopLevelPageRoute = !isRouteMissErrorRender && options?.__forcedRoute === undefined;
     // A direct /404 request from a subresource (an image, a font...) gets the
-    // plain-text 404 without rendering the page, as in Next.js base-server.ts
-    // (`is404Page && !isNextDataRequest`, then `isNonHtmlSecFetchDest()`).
+    // plain-text 404 without rendering the page, as in Next.js base-server.ts.
     // It runs before cacheability classification and the ISR lookup, so a
     // cached /404 document never answers it.
     if (
       isTopLevelPageRoute &&
       route.pattern === "/404" &&
-      !isDataReq &&
-      isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+      isPages404SubresourceRequest(
+        request.method,
+        request.headers.get("sec-fetch-dest"),
+        request.headers.get("rsc"),
+        isDataReq && (isStaticPropsRoute || typeof pageModule.getServerSideProps === "function"),
+      )
     ) {
       return notFoundStaticAssetResponse(undefined, request.method);
     }

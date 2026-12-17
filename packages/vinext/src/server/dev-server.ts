@@ -59,7 +59,10 @@ import {
   resolvePagesI18nRequest,
 } from "./pages-i18n.js";
 import { buildDefaultPagesNotFoundResponse } from "./pages-default-404.js";
-import { isNonHtmlSubresourceRequest } from "./http-error-responses.js";
+import {
+  isNonHtmlSubresourceRequest,
+  isPages404SubresourceRequest,
+} from "./http-error-responses.js";
 import { buildPagesReadinessNextData } from "./pages-readiness.js";
 import { resolvePagesPageMethodResponse } from "./pages-page-method.js";
 import {
@@ -894,14 +897,26 @@ export function createSSRHandler(
     const { route, params } = match;
     // As in the prod handler and Next.js base-server.ts, a direct /404 request
     // from a subresource (an image, a font...) gets the plain-text 404 without
-    // rendering the page.
+    // rendering the page. A data request is exempt only for a page with data
+    // methods, so only that request loads the page first.
     if (
       route.pattern === "/404" &&
-      !isDataReq &&
       isNonHtmlSubresourceRequest(req.method, req.headers["sec-fetch-dest"])
     ) {
-      sendSubresourceNotFound(res);
-      return;
+      const pageModule = isDataReq ? await importModule(runner, route.filePath) : null;
+      if (
+        isPages404SubresourceRequest(
+          req.method,
+          req.headers["sec-fetch-dest"],
+          req.headers.rsc,
+          !!pageModule &&
+            (typeof pageModule.getStaticProps === "function" ||
+              typeof pageModule.getServerSideProps === "function"),
+        )
+      ) {
+        sendSubresourceNotFound(res);
+        return;
+      }
     }
     // Like Next.js base-server.ts, a direct /404 or /500 page request answers
     // with that status. Next exempts only /404 data requests. As in the prod

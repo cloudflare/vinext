@@ -1633,13 +1633,21 @@ describe("Pages Router integration", () => {
       expect(await res.text()).toContain("404 - Page Not Found");
     }
 
-    // A data request for /404 is exempt, as in Next.js.
+    // An RSC request is exempt, as in Next.js.
+    const rsc = await fetch(`${baseUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
+    expect(rsc.headers.get("content-type")).toContain("text/html");
+    expect(await rsc.text()).toContain("404 - Page Not Found");
+
+    // A data request is exempt only for a page with getStaticProps or
+    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
     const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${baseUrl}/about`)).text())?.[1];
     expect(buildId).toBeTruthy();
     const data = await fetch(`${baseUrl}/_next/data/${buildId}/404.json`, {
       headers: { "sec-fetch-dest": "image" },
     });
-    expect(data.headers.get("content-type")).toContain("application/json");
+    expect(data.status).toBe(404);
+    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await data.text()).toBe("Not Found");
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.
@@ -9543,13 +9551,21 @@ describe("Production server middleware (Pages Router)", () => {
       expect(await res.text()).toContain("404 - Page Not Found");
     }
 
-    // A data request for /404 is exempt, as in Next.js.
+    // An RSC request is exempt, as in Next.js.
+    const rsc = await fetch(`${prodUrl}/404`, { headers: { "sec-fetch-dest": "image", rsc: "1" } });
+    expect(rsc.headers.get("content-type")).toContain("text/html");
+    expect(await rsc.text()).toContain("404 - Page Not Found");
+
+    // A data request is exempt only for a page with getStaticProps or
+    // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
     const buildId = /"buildId":"([^"]+)"/.exec(await (await fetch(`${prodUrl}/about`)).text())?.[1];
     expect(buildId).toBeTruthy();
     const data = await fetch(`${prodUrl}/_next/data/${buildId}/404.json`, {
       headers: { "sec-fetch-dest": "image" },
     });
-    expect(data.headers.get("content-type")).toContain("application/json");
+    expect(data.status).toBe(404);
+    expect(data.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await data.text()).toBe("Not Found");
 
     // A middleware rewrite to /404 gets it too, and its status and content
     // type yield to the 404's, as in Next.js; its other headers stay.

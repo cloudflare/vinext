@@ -69,6 +69,7 @@ import {
 } from "./revalidation-request.js";
 import {
   isNonHtmlSubresourceRequest,
+  isPages404SubresourceRequest,
   methodNotAllowedResponse,
   notFoundStaticAssetResponse,
   sanitizeMethodNotAllowedHeaders,
@@ -1352,14 +1353,22 @@ export async function runPagesRequest(
     // The page handler answers a subresource that reaches Next.js's 404 case
     // with the plain-text 404. That case sets the status and content type
     // after middleware's, so keep middleware's other headers only. Next.js's
-    // base-server.ts answers a /404 page render outside a data request the
-    // same way.
+    // base-server.ts answers a /404 page render the same way, as the page
+    // handler does (`isPages404SubresourceRequest`).
+    const secFetchDest = request.headers.get("sec-fetch-dest");
     if (
       response.status === 404 &&
-      (!renderPageMatch ||
-        rejectedWithoutResume ||
-        (renderPageMatch.route.pattern === "/404" && !isDataReq)) &&
-      isNonHtmlSubresourceRequest(request.method, request.headers.get("sec-fetch-dest"))
+      (!renderPageMatch || rejectedWithoutResume
+        ? isNonHtmlSubresourceRequest(request.method, secFetchDest)
+        : renderPageMatch.route.pattern === "/404" &&
+          isPages404SubresourceRequest(
+            request.method,
+            secFetchDest,
+            request.headers.get("rsc"),
+            isDataReq &&
+              (renderPageMatch.route.dataKind === "static" ||
+                renderPageMatch.route.dataKind === "server"),
+          ))
     ) {
       const merged = mergeHeaders(response, middlewareHeaders);
       merged.body?.cancel().catch(() => {});
