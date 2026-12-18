@@ -7,6 +7,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createBuilder, createServer } from "vite";
 import vinext from "../packages/vinext/src/index.js";
+import { testCacheDir } from "./helpers.js";
 import { createPagesNodeExternalsPlugin } from "../packages/vinext/src/plugins/pages-node-externals.js";
 import { startProdServer } from "../packages/vinext/src/server/prod-server.js";
 
@@ -84,6 +85,7 @@ describe("ESM externals", () => {
     const root = FIXTURE_ROOT;
     const server = await createServer({
       root,
+      cacheDir: testCacheDir(root),
       configFile: false,
       logLevel: "silent",
       plugins: [vinext({ appDir: root })],

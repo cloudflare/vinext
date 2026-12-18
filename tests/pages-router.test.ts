@@ -32,6 +32,7 @@ import {
   serverDefinesWithBuildValues,
   sourceVinextWorkerDeps,
   startFixtureServer,
+  testCacheDir,
 } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 import { registerFrameworkTracingIntegration } from "../packages/vinext/src/server/tracer.js";
@@ -4742,6 +4743,7 @@ describe("Virtual server entry generation", () => {
     // Create a minimal server just to access the plugin's virtual module
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -4767,6 +4769,7 @@ describe("Virtual server entry generation", () => {
     // A mismatch prevents client-side hydration for dynamic route pages.
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -4840,6 +4843,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [
         vinext({ appDir: tmpDir }),
@@ -4933,6 +4937,7 @@ describe("Virtual server entry generation", () => {
     const realTmpDir = fs.realpathSync.native(tmpDir);
     const testServer = await createServer({
       root: realTmpDir,
+      cacheDir: testCacheDir(realTmpDir),
       configFile: false,
       plugins: [
         {
@@ -4993,6 +4998,7 @@ describe("Virtual server entry generation", () => {
     const fixture = writePagesAppGlobalCssFixture(tmpDir);
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5039,6 +5045,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5080,6 +5087,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5123,6 +5131,7 @@ describe("Virtual server entry generation", () => {
     const appPath = fixture.appPath;
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5174,6 +5183,7 @@ describe("Virtual server entry generation", () => {
     const transitivePath = path.join(tmpDir, "lib", "transitive.ts");
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5232,6 +5242,7 @@ describe("Virtual server entry generation", () => {
     const resolveImporters: string[] = [];
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [
         {
@@ -5297,6 +5308,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: linkDir,
+      cacheDir: testCacheDir(linkDir),
       configFile: false,
       plugins: [vinext({ appDir: linkDir })],
       server: { port: 0, cors: false },
@@ -5351,6 +5363,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5406,6 +5419,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5447,6 +5461,7 @@ describe("Virtual server entry generation", () => {
     );
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       environments: { ssr: { optimizeDeps: { noDiscovery: false } } },
@@ -5566,6 +5581,7 @@ describe("Virtual server entry generation", () => {
   it("client entry statically imports next/router so window.next.router is set before hydration", async () => {
     const testServer = await createServer({
       root: FIXTURE_DIR,
+      cacheDir: testCacheDir(FIXTURE_DIR),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -5619,6 +5635,7 @@ describe("Virtual server entry generation", () => {
 
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },
@@ -5682,6 +5699,7 @@ describe("Virtual server entry generation", () => {
 
     const testServer = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext({ appDir: tmpDir })],
       server: { port: 0, cors: false },

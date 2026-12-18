@@ -117,10 +117,15 @@ if (process.env.VINEXT_PARALLEL_INTEGRATION === "true") {
   });
 }
 
-export function testCacheDir(fixtureDir: string): string | undefined {
+/**
+ * A Vite cacheDir of this worker's own for a fixture root. Pass a `name` for a
+ * server that runs while another server on the same root is live, so their
+ * optimizers don't share one cache.
+ */
+export function testCacheDir(fixtureDir: string, name?: string): string | undefined {
   if (process.env.VINEXT_PARALLEL_INTEGRATION !== "true") return undefined;
 
-  const fixture = path.resolve(fixtureDir);
+  const fixture = name ? `${path.resolve(fixtureDir)}\0${name}` : path.resolve(fixtureDir);
   let cacheDir = testCacheDirs.get(fixture);
   if (!cacheDir) {
     if (!testCacheRoot) {
