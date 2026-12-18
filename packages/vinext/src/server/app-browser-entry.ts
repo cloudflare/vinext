@@ -387,8 +387,13 @@ const historyController = new AppBrowserHistoryController({
   readHistoryState: () => window.history.state,
   readCurrentHref: () => window.location.href,
   pushHistoryState: (state, href, land) => pushHistoryStateWithoutNotify(state, "", href, land),
-  replaceHistoryState: (state, href, land) =>
-    replaceHistoryStateWithoutNotify(state, "", href, land),
+  replaceHistoryState: (state, href, land) => {
+    // The hydration commit's metadata writes (tree snapshot id, traversal
+    // index) would overwrite the entry a missed traversal reached before the
+    // router listener's move replays it; skip them, as Next.js does.
+    if (href === undefined && appRouterPopstateListener?.hasMissedTraversal()) return;
+    replaceHistoryStateWithoutNotify(state, "", href, land);
+  },
   readVisibleNavigationMetadata: () => {
     if (!hasBrowserRouterState()) return null;
     const routerState = getBrowserRouterState();

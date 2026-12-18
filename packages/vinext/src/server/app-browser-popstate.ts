@@ -123,6 +123,11 @@ export type AppRouterPopstateListenerRegistration = {
   // Moves the listener behind every popstate listener added since it was
   // registered.
   moveLast(): void;
+  // Whether a traversal the router hasn't handled is pending until moveLast()
+  // replays it. The router's state-only history writes skip while it is: they
+  // would overwrite the traversed-to entry (Next.js's HistoryUpdater skips its
+  // first write on hasMissedTraversal() the same way). Always false once moved.
+  hasMissedTraversal(): boolean;
 };
 
 type PopstateListenerTarget = {
@@ -219,13 +224,17 @@ export function registerAppRouterPopstateListener(
   return {
     moveLast() {
       if (isMoved) return;
+      const missedTraversal = hasMissedTraversal();
       isMoved = true;
       navigation?.removeEventListener?.("currententrychange", onCurrentEntryChange);
       target.removeEventListener("popstate", earlyListener);
       target.addEventListener("popstate", lateListener);
-      if (hasMissedTraversal()) {
+      if (missedTraversal) {
         listener(deps.createPopstateEvent(deps.getHistoryState()));
       }
+    },
+    hasMissedTraversal() {
+      return !isMoved && hasMissedTraversal();
     },
   };
 }

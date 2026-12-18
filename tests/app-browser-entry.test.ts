@@ -9587,6 +9587,54 @@ describe("registerAppRouterPopstateListener", () => {
     ]);
   });
 
+  it("keeps the traversed-to entry for the replay when the hydration commit's writes check it", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    let flushed = false;
+    const writes: unknown[] = [];
+    // The router's state-only history write, as wired in the browser entry.
+    const replaceHistoryState = (state: unknown) => {
+      if (router?.registration.hasMissedTraversal()) return;
+      writes.push(state);
+      win.replace(state);
+    };
+    win.target.addEventListener("popstate", () => {
+      calls.push("earlier");
+      if (flushed) return;
+      flushed = true;
+      // The hydration commit's layout effects: the hydrated tree's snapshot id
+      // and the activation entry's traversal index, then the move.
+      replaceHistoryState({ __vinext_historyIndex: 0, __vinext_treeSnapshotId: "doc:0" });
+      router?.registration.moveLast();
+    });
+    router = registerRouter(win, () => calls.push("router"));
+
+    const target = { __vinext_historyIndex: 1, __vinext_treeSnapshotId: "old:3" };
+    win.traverse(target);
+
+    expect(writes).toEqual([]);
+    expect(win.deps.getHistoryState()).toBe(target);
+    expect(calls).toEqual(["earlier", "router"]);
+    expect(router.handled).toMatchObject([{ state: target, replayed: true }]);
+
+    // Once moved, the router's writes land again.
+    expect(router.registration.hasMissedTraversal()).toBe(false);
+    replaceHistoryState({ __vinext_historyIndex: 1, __vinext_treeSnapshotId: "doc:1" });
+    expect(writes).toHaveLength(1);
+  });
+
+  it("lets the router's writes through while no traversal was missed", () => {
+    const win = createWindowLike();
+    const router = registerRouter(win);
+
+    expect(router.registration.hasMissedTraversal()).toBe(false);
+    win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
+    expect(router.registration.hasMissedTraversal()).toBe(false);
+    win.traverse({ __vinext_historyIndex: 2 });
+    expect(router.registration.hasMissedTraversal()).toBe(false);
+  });
+
   it("doesn't replay a traversal to an entry vinext didn't write", () => {
     const win = createWindowLike();
     const calls: string[] = [];
