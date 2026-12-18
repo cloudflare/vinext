@@ -546,15 +546,13 @@ describe("postcss.config.json precedence", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("rejects a null package.json postcss key, as Turbopack does", async () => {
-    // Turbopack selects package.json whenever the key is present
-    // (turbopack-core/src/resolve/mod.rs), then reads `config.plugins` of null
-    // (turbopack-node/js/src/transforms/postcss.ts).
+  it("skips a null package.json postcss key and loads postcss.config.json, as webpack does", async () => {
+    // webpack's findConfig() only uses a non-null object key
+    // (packages/next/src/lib/find-config.ts), then finds postcss.config.json.
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");
-    await expect(
-      resolvePostcssStringPlugins(path.join(fixture, "package-field-null")),
-    ).rejects.toThrow(/`postcss` key is null/);
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "package-field-null"));
+    expect(resolved?.plugins).toEqual([expect.objectContaining({ postcssPlugin: "root-marker" })]);
   });
 
   it("ignores a package.json postcss field above the project, as Turbopack does", async () => {
@@ -585,13 +583,17 @@ describe("postcss.config.json precedence", () => {
     ]);
   });
 
-  it("uses an ancestor's postcss.config.json, resolving its plugins from its directory", async () => {
-    // inherits/ has no config; the fixture root's lists ./root-plugin.cjs,
-    // which only exists next to that config.
+  it("uses an ancestor's postcss.config.json, resolving its plugins from the project root", async () => {
+    // inherits/ has no config; the fixture root's lists ./root-plugin.cjs. Next.js
+    // resolves it from the project: webpack's `require.resolve(name, { paths: [dir] })`
+    // (build/webpack/config/blocks/css/plugins.ts), and Turbopack's transform
+    // with the project path as its cwd. inherits/ has its own root-plugin.cjs.
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");
     const resolved = await resolvePostcssStringPlugins(path.join(fixture, "inherits"));
-    expect(resolved?.plugins).toEqual([expect.objectContaining({ postcssPlugin: "root-marker" })]);
+    expect(resolved?.plugins).toEqual([
+      expect.objectContaining({ postcssPlugin: "inherits-marker" }),
+    ]);
   });
 
   it("rejects `plugins: null`, as Next.js does", async () => {
@@ -602,12 +604,19 @@ describe("postcss.config.json precedence", () => {
     );
   });
 
-  it("rejects a falsy array entry, which Turbopack passes on to PostCSS", async () => {
+  it("rejects a false array entry, as both Next.js bundlers do", async () => {
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");
     await expect(
       resolvePostcssStringPlugins(path.join(fixture, "plugins-falsy-entry")),
     ).rejects.toThrow(/false is not a PostCSS plugin/);
+  });
+
+  it("skips a null array entry, as webpack does", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "plugins-null-entry"));
+    expect(resolved?.plugins).toEqual([]);
   });
 
   it("accepts the escapes and identifiers JSON5 allows", async () => {

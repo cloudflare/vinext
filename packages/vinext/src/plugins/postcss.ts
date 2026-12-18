@@ -2,7 +2,7 @@ import path from "pathslash";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { importExportWithCommonJsFallback } from "../utils/commonjs-loader.js";
-import { parseProgram } from "./ast-utils.js";
+import JSON5 from "json5";
 
 async function loadPluginExport(resolvedPath: string): Promise<unknown> {
   return importExportWithCommonJsFallback(resolvedPath);
@@ -73,9 +73,6 @@ export function resolvePostcssStringPlugins(
 async function resolvePostcssStringPluginsUncached(
   projectRoot: string,
 ): Promise<{ plugins: unknown[] } | undefined> {
-  // Checked first: a package.json key wins over every config file in Turbopack.
-  const hasPackageKey = packageJsonHasPostcssField(projectRoot);
-
   // Find the PostCSS config file
   let configPath: string | null = null;
   for (const name of POSTCSS_CONFIG_FILES) {
@@ -87,8 +84,8 @@ async function resolvePostcssStringPluginsUncached(
   }
 
   if (!configPath || path.basename(configPath) === POSTCSS_CONFIG_JSON) {
-    const jsonPath = findPostcssConfigJson(projectRoot, hasPackageKey);
-    return jsonPath ? loadPostcssConfigJson(jsonPath) : undefined;
+    const jsonPath = findPostcssConfigJson(projectRoot);
+    return jsonPath ? loadPostcssConfigJson(jsonPath, projectRoot) : undefined;
   }
 
   // Load the config file
@@ -187,8 +184,8 @@ const POSTCSS_CONFIG_FILES_BEFORE_JSON = [
  * project up is searched for the config names in order, and the nearest
  * directory with any of them wins.
  */
-function findPostcssConfigJson(projectRoot: string, hasPackageKey: boolean): string | null {
-  if (hasPackageKey) return null;
+function findPostcssConfigJson(projectRoot: string): string | null {
+  if (packageJsonHasPostcssField(projectRoot)) return null;
   for (let dir = projectRoot; ; dir = path.dirname(dir)) {
     if (POSTCSS_CONFIG_FILES_BEFORE_JSON.some((name) => fs.existsSync(path.join(dir, name)))) {
       return null;
@@ -200,28 +197,25 @@ function findPostcssConfigJson(projectRoot: string, hasPackageKey: boolean): str
 }
 
 /**
- * Whether the directory's own package.json has a `postcss` key. Turbopack selects
- * package.json when the key is present at all (`json.get("postcss").is_some()` in
- * turbopack-core/src/resolve/mod.rs), whatever its value, ahead of every config file.
+ * Whether the directory's own package.json has a non-null `postcss` key, which
+ * wins over every config file (`find_context_file_or_package_key` in
+ * turbopack-core/src/resolve/mod.rs). A `null` value counts as absent, as
+ * webpack's findConfig() skips it (packages/next/src/lib/find-config.ts) and
+ * Vite's lilconfig does too; Turbopack would select it and then fail.
  */
 function packageJsonHasPostcssField(dir: string): boolean {
-  let pkg: unknown;
   try {
-    pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
+    return (
+      typeof pkg === "object" &&
+      pkg !== null &&
+      "postcss" in pkg &&
+      pkg.postcss !== null &&
+      pkg.postcss !== undefined
+    );
   } catch {
     return false;
   }
-  if (typeof pkg !== "object" || pkg === null || !("postcss" in pkg)) return false;
-  // Turbopack's PostCSS transform then reads `config.plugins`, which throws
-  // for `null` (turbopack-node/js/src/transforms/postcss.ts). Vite's lilconfig
-  // skips a null value instead, so fail here, as Next.js does.
-  if (pkg.postcss === null) {
-    throw new Error(
-      `[vinext] ${path.join(dir, "package.json")}: the \`postcss\` key is null. ` +
-        "Remove it, or set it to a PostCSS config object.",
-    );
-  }
-  return true;
 }
 
 /**
@@ -255,33 +249,45 @@ async function loadPostcssPlugins(projectRoot: string, plugins: unknown[]): Prom
  * config files there is no fallback: a config that can't be loaded throws,
  * as it does in Next.js, rather than being silently ignored.
  *
- * Next.js parses it as JSON5, with webpack (findConfig()) and Turbopack
- * (`read_json5` in turbopack-node/src/transforms/postcss.rs). Object-form plugins
- * (`{ "name": options }`) skip entries whose options are falsy, as Turbopack's
- * PostCSS transform does (turbopack/crates/turbopack-node/js/src/transforms/postcss.ts).
+ * Next.js parses it as JSON5 with both bundlers: webpack's findConfig() with
+ * `next/dist/compiled/json5` (packages/next/src/lib/find-config.ts), and
+ * Turbopack with `read_json5` (turbopack-node/src/transforms/postcss.rs).
+ * A shape is rejected only when both bundlers reject it.
  */
-async function loadPostcssConfigJson(configPath: string): Promise<{ plugins: unknown[] }> {
-  const config = parseJson5Object(fs.readFileSync(configPath, "utf-8"));
-  if (!config) {
-    throw new Error(`[vinext] Failed to parse ${configPath}: expected a JSON5 object.`);
+async function loadPostcssConfigJson(
+  configPath: string,
+  projectRoot: string,
+): Promise<{ plugins: unknown[] }> {
+  let config: unknown;
+  try {
+    config = JSON5.parse(fs.readFileSync(configPath, "utf-8"));
+  } catch (error) {
+    throw new Error(
+      `[vinext] Failed to parse ${configPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
   }
 
-  // As Turbopack's transform: an array's bare names become `[name, {}]`, an object's entries with
-  // truthy options become `[name, options]` tuples (`true` included), and
-  // `null` fails, where Turbopack's `Object.entries(null)` throws.
-  const { plugins } = config;
+  // As Turbopack's transform (turbopack-node/js/src/transforms/postcss.ts):
+  // an array's bare names become `[name, {}]`, and an object's entries with
+  // truthy options become `[name, options]` tuples (`true` included). A missing
+  // `plugins` means none; `plugins: null` fails in both bundlers.
+  const plugins =
+    typeof config === "object" && config !== null
+      ? (config as { plugins?: unknown }).plugins
+      : undefined;
   let entries: unknown[];
   if (Array.isArray(plugins)) {
-    // Turbopack keeps a falsy entry, and PostCSS then rejects it
-    // (`false is not a PostCSS plugin`), where the shared loader below would
-    // drop it as postcss-load-config does.
-    const falsyIndex = plugins.findIndex((plugin) => !plugin);
+    // A `false`, `0` or `""` entry fails in both bundlers: webpack reports an
+    // unknown PostCSS plugin (build/webpack/config/blocks/css/plugins.ts), and
+    // PostCSS rejects it under Turbopack. webpack skips a `null` entry, so it
+    // is skipped here too. The shared loader below would drop them all.
+    const falsyIndex = plugins.findIndex((plugin) => !plugin && plugin !== null);
     if (falsyIndex !== -1) {
       throw new Error(
         `[vinext] ${configPath}: ${String(plugins[falsyIndex])} is not a PostCSS plugin.`,
       );
     }
-    // A bare name becomes `[name, {}]`, so its factory is called with `{}`.
     entries = plugins.map((plugin) => (typeof plugin === "string" ? [plugin, {}] : plugin));
   } else if (plugins === null) {
     throw new Error(`[vinext] ${configPath}: \`plugins\` must be an object or an array.`);
@@ -291,10 +297,12 @@ async function loadPostcssConfigJson(configPath: string): Promise<{ plugins: unk
     entries = [];
   }
 
-  // Plugins resolve from the config's directory, as Turbopack evaluates the
-  // config there.
+  // Plugins resolve from the project root, as Next.js resolves them with both
+  // bundlers: webpack with `require.resolve(name, { paths: [dir] })`
+  // (build/webpack/config/blocks/css/plugins.ts), and Turbopack's transform,
+  // which runs with the project path as its cwd (turbopack-node/src/transforms/postcss.rs).
   try {
-    return { plugins: await loadPostcssPlugins(path.dirname(configPath), entries) };
+    return { plugins: await loadPostcssPlugins(projectRoot, entries) };
   } catch (error) {
     throw new Error(
       `[vinext] Failed to load a PostCSS plugin from ${configPath}: ${
@@ -302,127 +310,5 @@ async function loadPostcssConfigJson(configPath: string): Promise<{ plugins: unk
       }`,
       { cause: error },
     );
-  }
-}
-
-/**
- * Parse a JSON5 document whose top-level value is an object. JSON5 is a subset
- * of JavaScript expression syntax, so the source is parsed as an expression and
- * only the node types JSON5 allows are accepted: string, number, boolean and
- * null literals, `+`/`-` numbers, `Infinity`, `NaN`, arrays, and objects with
- * identifier or string keys. The source of each sign, string, identifier and
- * number is also checked against JSON5's lexical grammar, which is narrower
- * than JavaScript's. Returns null for anything else.
- */
-function parseJson5Object(source: string): Record<string, unknown> | null {
-  const text = `(${source}\n)`;
-  let program;
-  try {
-    // Parentheses are kept so that only the wrapper added here is accepted.
-    program = parseProgram(text, { preserveParens: true });
-  } catch {
-    return null;
-  }
-  const statement = program.body.length === 1 ? program.body[0] : undefined;
-  if (statement?.type !== "ExpressionStatement") return null;
-  const wrapper = statement.expression;
-  if (wrapper.type !== "ParenthesizedExpression") return null;
-  if (wrapper.expression.type !== "ObjectExpression") return null;
-  const value = json5Value(wrapper.expression, text);
-  return value === undefined ? null : (value as Record<string, unknown>);
-}
-
-/** A JSON5 number without its sign: hex, or decimal with optional fraction and exponent. */
-const JSON5_NUMBER_RE =
-  /^(?:0[xX][0-9a-fA-F]+|(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/;
-
-/**
- * A JSON5 escape: `\0` not before a digit, `\xHH`, `\uHHHH`, a line
- * continuation, or any other character but a digit, `x` or `u`. JavaScript
- * also allows `\u{...}`, `\1`-`\9` and legacy octal escapes, which JSON5 rejects.
- */
-const JSON5_ESCAPE = String.raw`\\(?:0(?![0-9])|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|\r\n|[^0-9xu])`;
-const JSON5_STRING_RE = new RegExp(
-  String.raw`^(?:"(?:[^"\\\n\r]|${JSON5_ESCAPE})*"|'(?:[^'\\\n\r]|${JSON5_ESCAPE})*')$`,
-);
-
-/** A JSON5 (ES5) identifier, whose only escape is `\uHHHH`. */
-const JSON5_IDENTIFIER_RE =
-  /^(?:[$_\p{L}\p{Nl}]|\\u[0-9a-fA-F]{4})(?:[$_\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}\u200C\u200D]|\\u[0-9a-fA-F]{4})*$/u;
-
-// oxlint-disable-next-line typescript/no-explicit-any
-function json5Value(node: any, text: string): unknown {
-  const raw: string = text.slice(node.start, node.end);
-  switch (node.type) {
-    case "Literal":
-      if (typeof node.value === "number") {
-        // OXC also accepts JavaScript-only spellings (0b10, 0o10, 1_000, 010)
-        // that JSON5 rejects.
-        return JSON5_NUMBER_RE.test(raw) ? node.value : undefined;
-      }
-      if (typeof node.value === "string") {
-        return JSON5_STRING_RE.test(raw) ? node.value : undefined;
-      }
-      return typeof node.value === "bigint" || node.regex ? undefined : node.value;
-    case "Identifier":
-      // Spelled out: JSON5 has no escapes in `Infinity` or `NaN`.
-      if (raw === "Infinity") return Infinity;
-      if (raw === "NaN") return NaN;
-      return undefined;
-    case "UnaryExpression": {
-      if (node.operator !== "-" && node.operator !== "+") return undefined;
-      const argument = node.argument;
-      // JSON5's sign is part of the number token: nothing may come between them.
-      if (argument.start !== node.start + 1) return undefined;
-      const isNumber =
-        (argument.type === "Literal" && typeof argument.value === "number") ||
-        argument.type === "Identifier";
-      if (!isNumber) return undefined;
-      const number = json5Value(argument, text);
-      if (typeof number !== "number") return undefined;
-      return node.operator === "-" ? -number : number;
-    }
-    case "ArrayExpression": {
-      const values: unknown[] = [];
-      for (const element of node.elements) {
-        if (!element) return undefined;
-        const value = json5Value(element, text);
-        if (value === undefined) return undefined;
-        values.push(value);
-      }
-      return values;
-    }
-    case "ObjectExpression": {
-      const object: Record<string, unknown> = {};
-      for (const property of node.properties) {
-        if (property.type !== "Property" || property.computed || property.kind !== "init") {
-          return undefined;
-        }
-        if (property.method || property.shorthand) return undefined;
-        const keyRaw = text.slice(property.key.start, property.key.end);
-        let key: string;
-        if (property.key.type === "Identifier" && JSON5_IDENTIFIER_RE.test(keyRaw)) {
-          key = property.key.name;
-        } else if (
-          property.key.type === "Literal" &&
-          typeof property.key.value === "string" &&
-          JSON5_STRING_RE.test(keyRaw)
-        ) {
-          key = property.key.value;
-        } else return undefined;
-        const value = json5Value(property.value, text);
-        if (value === undefined) return undefined;
-        // An own property even for "__proto__", as the JSON5 parser defines it.
-        Object.defineProperty(object, key, {
-          value,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
-      return object;
-    }
-    default:
-      return undefined;
   }
 }
