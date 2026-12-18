@@ -47,6 +47,15 @@ import { getScriptNonceFromNodeHeaderSources } from "./csp.js";
 import { mergeRouteParamsIntoQuery, parseQueryString as parseQuery } from "../utils/query.js";
 import { stripViteModuleQuery } from "../utils/path.js";
 import type React from "react";
+// Rendering uses the app's React from `loadPagesDevReact()`. This import only
+// keeps loading `react-dom/server` natively when the plugin loads, as `react`
+// is by the modules imported here. Node picks both packages' CommonJS builds
+// from NODE_ENV at that moment. `vite build` sets NODE_ENV=production after
+// the plugin has loaded, so a renderer first loaded later (by a prerender or
+// the production server in the same process) would be the production build
+// next to a development `react`, and React fails ("dispatcher.getOwner is
+// not a function").
+import "react-dom/server";
 import { logRequest, now } from "./request-log.js";
 import {
   createValidFileMatcher,
