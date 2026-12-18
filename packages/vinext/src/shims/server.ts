@@ -198,7 +198,8 @@ function readStringField(source: object, key: string): string | undefined {
 export class NextRequest extends Request {
   private _nextUrl: NextURL;
   private _url: string;
-  private _cookies: RequestCookies;
+  private _cookies?: RequestCookies;
+  private _cookieHeader: string | null;
 
   constructor(input: URL | RequestInfo, init?: RequestInit) {
     // Match Next.js: reject relative URLs with the canonical error before any
@@ -271,7 +272,7 @@ export class NextRequest extends Request {
     this._url = process.env.__NEXT_NO_MIDDLEWARE_URL_NORMALIZE
       ? url.toString()
       : this._nextUrl.toString();
-    this._cookies = new RequestCookies(this.headers);
+    this._cookieHeader = this.headers.get("cookie");
   }
 
   get nextUrl(): NextURL {
@@ -283,7 +284,8 @@ export class NextRequest extends Request {
   }
 
   get cookies(): RequestCookies {
-    return this._cookies;
+    // Parse the construction-time header, but keep mutations linked to this.headers.
+    return (this._cookies ??= new RequestCookies(this.headers, this._cookieHeader));
   }
 
   get page(): void {
@@ -895,9 +897,9 @@ export class RequestCookies {
   private _headers: Headers;
   private _parsed: Map<string, string>;
 
-  constructor(headers: Headers) {
+  constructor(headers: Headers, cookieHeader: string | null = headers.get("cookie")) {
     this._headers = headers;
-    this._parsed = parseEdgeRequestCookieHeader(headers.get("cookie") ?? "");
+    this._parsed = parseEdgeRequestCookieHeader(cookieHeader ?? "");
   }
 
   get(name: string): CookieEntry | undefined {
