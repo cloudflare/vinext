@@ -2564,11 +2564,33 @@ describe("resolveNextConfig adapterPath", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  // Runs before any adapter warning is emitted, since each warns only once per
+  // process and a wrongly chosen source would otherwise be hidden.
+  it("lets an explicit empty value override the other sources", async () => {
+    // Next.js keeps a non-nullish `adapterPath: ""` over the NEXT_ADAPTER_PATH
+    // default, copies a non-nullish `experimental.adapterPath` over the
+    // top-level key, and loads no adapter when the result is empty.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await resolveNextConfig({ adapterPath: "" });
+    await resolveNextConfig({ experimental: { adapterPath: "" } });
+    await resolveNextConfig({ adapterPath: "./other.mjs", experimental: { adapterPath: "" } });
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("warns once for adapterPath and still resolves the config", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
+    // A nullish experimental.adapterPath falls through to the top-level key:
+    // Next.js drops null/undefined config values before applying defaults.
     await expect(
-      resolveNextConfig({ adapterPath: "./my-adapter.mjs", basePath: "/docs" }),
+      resolveNextConfig({
+        adapterPath: "./my-adapter.mjs",
+        experimental: { adapterPath: null } as never,
+        basePath: "/docs",
+      }),
     ).resolves.toMatchObject({ basePath: "/docs" });
     await resolveNextConfig({ adapterPath: "./my-adapter.mjs" });
 
@@ -2602,6 +2624,22 @@ describe("resolveNextConfig adapterPath", () => {
       adapterWarning("environment variable NEXT_ADAPTER_PATH"),
     ]);
   });
+
+  it("falls through a nullish adapterPath to NEXT_ADAPTER_PATH", async () => {
+    // Next.js drops null/undefined config values before applying defaults.
+    // A fresh module, so the warning already emitted above isn't deduplicated.
+    vi.resetModules();
+    const fresh = await import("../packages/vinext/src/config/next-config.js");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await fresh.resolveNextConfig({ adapterPath: null } as never);
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning("environment variable NEXT_ADAPTER_PATH"),
+    ]);
+  });
+
 });
 
 describe("resolveNextConfig hashSalt", () => {

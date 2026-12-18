@@ -1128,18 +1128,29 @@ function warnConfigOnce(message: string): void {
 
 /**
  * Warn that a Next.js Deployment Adapter is configured but won't run.
- * Next.js reads `adapterPath` (moved out of `experimental`, which still wins
- * when set) and defaults it to `NEXT_ADAPTER_PATH`, with or without a config
- * file (server/config.ts, config-shared.ts defaultConfig). vinext has no
- * adapter API, so the adapter's hooks are never called.
+ * Like Next.js, the first non-nullish source wins, even an empty string:
+ * `experimental.adapterPath` (copied over the top-level key), then
+ * `adapterPath`, then the `NEXT_ADAPTER_PATH` default, with or without a
+ * config file (server/config.ts assignDefaults and
+ * warnOptionHasBeenMovedOutOfExperimental, config-shared.ts defaultConfig).
+ * An adapter loads only when the result is truthy (`if (config.adapterPath)`
+ * in applyModifyConfig). vinext has no adapter API, so its hooks never run.
  */
 function warnUnsupportedAdapterPath(config: NextConfig | null): void {
   const experimental = readOptionalRecord(config?.experimental);
-  let source: string | undefined;
-  if (experimental?.adapterPath) source = 'next.config option "experimental.adapterPath"';
-  else if (config?.adapterPath) source = 'next.config option "adapterPath"';
-  else if (process.env.NEXT_ADAPTER_PATH) source = "environment variable NEXT_ADAPTER_PATH";
-  if (!source) return;
+  let source: string;
+  let value: unknown;
+  if (experimental?.adapterPath != null) {
+    source = 'next.config option "experimental.adapterPath"';
+    value = experimental.adapterPath;
+  } else if (config?.adapterPath != null) {
+    source = 'next.config option "adapterPath"';
+    value = config.adapterPath;
+  } else {
+    source = "environment variable NEXT_ADAPTER_PATH";
+    value = process.env.NEXT_ADAPTER_PATH;
+  }
+  if (!value) return;
   warnConfigOnce(
     `[vinext] ${source} is not supported and will be ignored: Next.js Deployment Adapters don't run under vinext, so the adapter's modifyConfig and onBuildComplete hooks are not called. ` +
       "Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets instead.",
