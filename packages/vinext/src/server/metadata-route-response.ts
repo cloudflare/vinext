@@ -64,6 +64,7 @@ import { buildPageCacheTags } from "./implicit-tags.js";
 import { interceptionMarkerPatternParam } from "../routing/route-pattern.js";
 import { resolveClientStaleTimeSeconds } from "../utils/cache-control-metadata.js";
 import { VINEXT_METADATA_ROUTE_CACHE_HEADER } from "./headers.js";
+import { createMetadataImageHandlerError, isImageMetadataRoute } from "./metadata-image-route.js";
 import {
   isRenderDynamicLatched,
   getActiveDraftModeState,
@@ -98,6 +99,7 @@ type MetadataRouteBackgroundRegenerator = (
 
 export type MetadataRuntimeRoute = MetadataFileRoute & {
   fileDataBase64?: string;
+  sourcePath?: string;
 };
 
 type MetadataRouteRequestOptions = {
@@ -203,15 +205,6 @@ function isRobotsConfig(value: unknown): value is RobotsConfig {
 
 function isManifestConfig(value: unknown): value is ManifestConfig {
   return isObject(value) && !Array.isArray(value);
-}
-
-function isImageMetadataRoute(route: MetadataRuntimeRoute): boolean {
-  return (
-    route.type === "icon" ||
-    route.type === "apple-icon" ||
-    route.type === "opengraph-image" ||
-    route.type === "twitter-image"
-  );
 }
 
 function metadataRouteCacheHeader(route: MetadataRuntimeRoute): string {
@@ -1019,6 +1012,9 @@ async function callDynamicMetadataRoute(
   functions: MetadataRouteFunctions,
 ): Promise<Response> {
   if (!functions.defaultExport) {
+    if (isImageMetadataRoute(route)) {
+      throw createMetadataImageHandlerError(route.sourcePath ?? route.filePath ?? route.servedUrl);
+    }
     console.warn(`[vinext] Dynamic metadata route ${route.servedUrl} has no default export.`);
     return notFoundResponse();
   }

@@ -185,8 +185,24 @@ function hasNamedExportInProgram(program: Program, name: string): boolean {
   return false;
 }
 
-function hasRuntimeExportedNameInProgram(program: Program, name: string): boolean {
+export function hasRuntimeExportedNameInProgram(program: Program, name: string): boolean {
   for (const node of program.body) {
+    if (
+      node.type === "ExportDefaultDeclaration" &&
+      name === "default" &&
+      node.declaration.type !== "TSInterfaceDeclaration"
+    ) {
+      return true;
+    }
+    if (
+      node.type === "ExportAllDeclaration" &&
+      name === "default" &&
+      node.exportKind !== "type" &&
+      node.exported &&
+      moduleExportNameValue(node.exported) === name
+    ) {
+      return true;
+    }
     if (node.type !== "ExportNamedDeclaration" || node.exportKind === "type") continue;
     if (declarationHasBindingName(node.declaration, name)) return true;
 
