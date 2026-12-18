@@ -1,6 +1,7 @@
 {
   "plugins": {
     "./postcss-marker-plugin.cjs": { "color": "rgb(1, 2, 3)" },
+    "./postcss-esmodule-plugin.cjs": {},
     "./postcss-disabled-plugin.cjs": false
   }
 }

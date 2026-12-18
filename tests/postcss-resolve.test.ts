@@ -518,4 +518,48 @@ describe("postcss.config.json in an App Router dev server", () => {
     expect(css).toContain(".postcss-json-marker");
     expect(css).toContain("rgb(1, 2, 3)");
   });
+
+  it("unwraps the default export of a transpiled CommonJS plugin", () => {
+    expect(css).toContain(".postcss-json-esmodule-marker");
+  });
+});
+
+describe("postcss.config.json precedence", () => {
+  const fixture = path.resolve(import.meta.dirname, "fixtures/postcss-config-json-precedence");
+
+  it("defers to a package.json postcss field, which wins over config files", async () => {
+    // The package-field directory's postcss.config.json lists a plugin that
+    // doesn't exist, so loading it would throw.
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "package-field")),
+    ).resolves.toBeUndefined();
+  });
+
+  it("searches the directory a string css.postcss names, not the project root", async () => {
+    const { createServer } = await import("vite");
+    const vinext = (await import("../packages/vinext/src/index.js")).default;
+    const root = await createIsolatedFixture(fixture, "vinext-postcss-search-dir-");
+    try {
+      const server = await createServer({
+        root,
+        configFile: false,
+        plugins: [vinext()],
+        css: { postcss: "search-dir" },
+        server: { port: 0 },
+        logLevel: "silent",
+      });
+      try {
+        const postcssConfig = server.config.css?.postcss as { plugins: unknown[] };
+        expect(postcssConfig.plugins).toEqual([
+          expect.objectContaining({ postcssPlugin: "search-dir-marker" }),
+        ]);
+      } finally {
+        await server.close();
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
 });

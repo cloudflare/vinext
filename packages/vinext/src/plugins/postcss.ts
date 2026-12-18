@@ -87,6 +87,9 @@ async function resolvePostcssStringPluginsUncached(
   }
 
   if (path.basename(configPath) === POSTCSS_CONFIG_JSON) {
+    // A `postcss` field in package.json wins over every config file, in
+    // Next.js's findConfig() and in Vite's postcss-load-config, which loads it.
+    if (hasPackageJsonPostcssField(projectRoot)) return undefined;
     return loadPostcssConfigJson(projectRoot, configPath);
   }
 
@@ -148,6 +151,39 @@ async function resolvePostcssStringPluginsUncached(
 }
 
 /**
+ * Load a plugin module, unwrapping a transpiled CommonJS module's `default`
+ * export (`{ __esModule: true, default: factory }`), as postcss-load-config
+ * and Turbopack's PostCSS transform do.
+ */
+async function loadPluginFactory(resolvedPath: string): Promise<unknown> {
+  const mod = await loadPluginExport(resolvedPath);
+  if (
+    (typeof mod === "object" || typeof mod === "function") &&
+    mod &&
+    "default" in mod &&
+    mod.default
+  ) {
+    return mod.default;
+  }
+  return mod;
+}
+
+function hasPackageJsonPostcssField(dir: string): boolean {
+  try {
+    const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
+    return (
+      typeof pkg === "object" &&
+      pkg !== null &&
+      "postcss" in pkg &&
+      typeof pkg.postcss === "object" &&
+      pkg.postcss !== null
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Load array-form PostCSS plugins: a string name, a `[name, options]` tuple,
  * or an already-loaded plugin, which passes through. Names resolve from the
  * project root, as Next.js resolves them (`require.resolve(name, { paths: [dir] })`).
@@ -157,16 +193,14 @@ async function loadPostcssPlugins(projectRoot: string, plugins: unknown[]): Prom
   return Promise.all(
     plugins.filter(Boolean).map(async (plugin: unknown) => {
       if (typeof plugin === "string") {
-        const resolved = req.resolve(plugin);
-        const fn = await loadPluginExport(resolved);
+        const fn = await loadPluginFactory(req.resolve(plugin));
         // If the export is a function, call it to get the plugin instance
         return typeof fn === "function" ? fn() : fn;
       }
       // Array tuple form: ["plugin-name", { options }]
       if (Array.isArray(plugin) && typeof plugin[0] === "string") {
         const [name, options] = plugin;
-        const resolved = req.resolve(name);
-        const fn = await loadPluginExport(resolved);
+        const fn = await loadPluginFactory(req.resolve(name));
         return typeof fn === "function" ? fn(options) : fn;
       }
       // Already a function or plugin object — pass through
