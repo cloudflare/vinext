@@ -199,7 +199,9 @@ function findPostcssConfigJson(projectRoot: string): string | null {
 function packageJsonHasPostcssField(dir: string): boolean {
   try {
     const pkg: unknown = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8"));
-    return typeof pkg === "object" && pkg !== null && "postcss" in pkg && pkg.postcss != null;
+    // Turbopack selects package.json when the key is present at all
+    // (`json.get("postcss").is_some()`), whatever its value, `null` included.
+    return typeof pkg === "object" && pkg !== null && "postcss" in pkg;
   } catch {
     return false;
   }

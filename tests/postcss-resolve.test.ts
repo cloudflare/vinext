@@ -546,6 +546,14 @@ describe("postcss.config.json precedence", () => {
     ).resolves.toBeUndefined();
   });
 
+  it("defers to a package.json postcss key even when it is null, as Turbopack does", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "package-field-null")),
+    ).resolves.toBeUndefined();
+  });
+
   it("ignores a package.json postcss field above the project, as Turbopack does", async () => {
     // Turbopack reads the package.json field only in the project directory, so
     // package-field/nested uses its own postcss.config.json.
