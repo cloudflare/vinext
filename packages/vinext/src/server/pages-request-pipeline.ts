@@ -86,9 +86,14 @@ import {
 } from "./request-tracing.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
+import {
+  takePagesNotFoundRenderMarker,
+  withoutStoredPagesRedirectHeaders,
+} from "./pages-not-found-render.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 
@@ -912,11 +917,13 @@ export async function runPagesRequest(
       recordCacheability: deps.recordCacheability,
     });
   }
-  // Only the page handler's own `fallback: false` rejection carries this
-  // internal marker; a copy middleware or config headers staged is dropped
-  // here, so it never reaches the page render or any response produced after
-  // this point (middleware's own terminal responses returned earlier).
+  // Only the page handler's own `fallback: false` rejection and `notFound`
+  // 404 carry these internal markers; a copy middleware or config headers
+  // staged is dropped here, so it never reaches the page render or any
+  // response produced after this point (middleware's own terminal responses
+  // returned earlier).
   delete middlewareHeaders[VINEXT_PAGES_NO_FALLBACK_HEADER];
+  delete middlewareHeaders[VINEXT_PAGES_NOT_FOUND_RENDER_HEADER];
 
   // Next.js proxies a next.config external rewrite without the config and
   // middleware headers it staged (resolve-routes returns no resHeaders for
@@ -1376,27 +1383,31 @@ export async function runPagesRequest(
       response = await renderPage(request, resolvedUrl, undefined, stagedHeaders);
     }
 
-    // The page handler answers a subresource that reaches Next.js's 404 case
-    // with the plain-text 404. That case sets the status and content type
-    // after middleware's, so keep middleware's other headers only. Next.js's
-    // base-server.ts answers a /404 page render the same way, as the page
-    // handler does (`isPages404SubresourceRequest`).
+    // The page handler marks every render Next.js's base-server.ts `is404Page`
+    // check applies to: a top-level /404 render that isn't a page data request
+    // (the handler decides that from the loaded page module), and the 404 a
+    // getStaticProps or getServerSideProps `notFound` answers with (Next.js's
+    // render404()). A response-stage cache may have stored that render from a
+    // document request, so the check runs again here, past the cache.
+    const notFoundRender = takePagesNotFoundRenderMarker(response);
+    response = notFoundRender.response;
+
+    // The page handler answers a subresource that reaches Next.js's 404 case,
+    // or the `is404Page` check, with the plain-text 404. Next.js sets that
+    // status and content type after middleware's, so keep middleware's other
+    // headers only. Next.js makes the `is404Page` check before the page runs
+    // and before it answers a conditional request, so a marked render becomes
+    // the plain-text 404 whatever a response-stage cache stored for it (the
+    // cache's 304, or a stored redirect, without its target).
     const secFetchDest = request.headers.get("sec-fetch-dest");
     if (
-      response.status === 404 &&
-      (!renderPageMatch || rejectedWithoutResume
-        ? isNonHtmlSubresourceRequest(request.method, secFetchDest)
-        : renderPageMatch.route.pattern === "/404" &&
-          isPages404SubresourceRequest(
-            request.method,
-            secFetchDest,
-            isRscRequest,
-            isDataReq &&
-              (renderPageMatch.route.dataKind === "static" ||
-                renderPageMatch.route.dataKind === "server"),
-          ))
+      (notFoundRender.notFoundRender !== null &&
+        isPages404SubresourceRequest(request.method, secFetchDest, isRscRequest, false)) ||
+      ((!renderPageMatch || rejectedWithoutResume) &&
+        response.status === 404 &&
+        isNonHtmlSubresourceRequest(request.method, secFetchDest))
     ) {
-      const merged = mergeHeaders(response, middlewareHeaders);
+      const merged = mergeHeaders(withoutStoredPagesRedirectHeaders(response), middlewareHeaders);
       merged.body?.cancel().catch(() => {});
       return {
         type: "response",

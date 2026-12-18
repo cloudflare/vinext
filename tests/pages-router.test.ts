@@ -1676,7 +1676,27 @@ describe("Pages Router integration", () => {
       headers: { "sec-fetch-dest": "document" },
     });
     expect(gspDocument.status).toBe(404);
+    expect(gspDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
     expect(await gspDocument.text()).toContain("404 - Page Not Found");
+    // An image request after the document request still gets the plain-text
+    // 404, and a middleware rewrite's status and content type yield to it.
+    const gspAfterDocument = await fetch(`${baseUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspAfterDocument.status).toBe(404);
+    expect(gspAfterDocument.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gspAfterDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspAfterDocument.text()).toBe("Not Found");
+    for (const rewritten of ["mw-rewrite-gsp-not-found.png", "mw-rewrite-gssp-not-found.png"]) {
+      const response = await fetch(`${baseUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(response.status, rewritten).toBe(404);
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("x-subresource-mw")).toBe("1");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      expect(await response.text()).toBe("Not Found");
+    }
 
     // A data request is exempt only for a page with getStaticProps or
     // getServerSideProps (`isNextDataRequest`). This 404 page has neither.
@@ -9634,7 +9654,27 @@ describe("Production server middleware (Pages Router)", () => {
       headers: { "sec-fetch-dest": "document" },
     });
     expect(gspDocument.status).toBe(404);
+    expect(gspDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
     expect(await gspDocument.text()).toContain("404 - Page Not Found");
+    // An image request after the document request still gets the plain-text
+    // 404, and a middleware rewrite's status and content type yield to it.
+    const gspAfterDocument = await fetch(`${prodUrl}/subresource-404/gsp-not-found`, {
+      headers: { "sec-fetch-dest": "image" },
+    });
+    expect(gspAfterDocument.status).toBe(404);
+    expect(gspAfterDocument.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(gspAfterDocument.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    expect(await gspAfterDocument.text()).toBe("Not Found");
+    for (const rewritten of ["mw-rewrite-gsp-not-found.png", "mw-rewrite-gssp-not-found.png"]) {
+      const response = await fetch(`${prodUrl}/subresource-404/${rewritten}`, {
+        headers: { "sec-fetch-dest": "image" },
+      });
+      expect(response.status, rewritten).toBe(404);
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("x-subresource-mw")).toBe("1");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      expect(await response.text()).toBe("Not Found");
+    }
 
     // A data request is exempt only for a page with getStaticProps or
     // getServerSideProps (`isNextDataRequest`). This 404 page has neither.

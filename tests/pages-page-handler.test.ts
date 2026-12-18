@@ -502,6 +502,126 @@ describe("createPagesPageHandler — route miss", () => {
     }
   });
 
+  // The request pipeline makes Next.js's `is404Page` check on a notFound 404
+  // past any response-stage cache, by the page handler's marker.
+  it.each(["document", "image"])(
+    "marks a getStaticProps notFound 404 for a %s request",
+    async (dest) => {
+      const sourceRoute = makeRoute(
+        "/source",
+        makePageModule({ getStaticProps: async () => ({ notFound: true, revalidate: 7 }) }),
+      );
+      const handler = createPagesPageHandler(
+        makeOpts({ pageRoutes: [sourceRoute, makeRoute("/404")] }),
+      );
+      const request = new Request("http://localhost/source", {
+        headers: { "Sec-Fetch-Dest": dest },
+      });
+
+      const response = await handler(request, "/source", null, null, null);
+      expect(response.status).toBe(404);
+      expect(response.headers.get("x-vinext-pages-not-found-render")).toBe(
+        dest === "image" ? "plain-text" : "page",
+      );
+      expect(response.headers.get("content-type")).toContain(
+        dest === "image" ? "text/plain" : "text/html",
+      );
+    },
+  );
+
+  // Next.js's `is404Page` check applies to every top-level /404 render but a
+  // page data request, which the handler tells from the loaded module, so
+  // the request pipeline can make it again past a response-stage cache.
+  it.each([
+    ["a document request", "document", false, makePageModule(), "page"],
+    ["an image request", "image", false, makePageModule(), "plain-text"],
+    [
+      "a data request for a getStaticProps /404",
+      "image",
+      true,
+      makePageModule({ getStaticProps: async () => ({ props: {} }) }),
+      null,
+    ],
+    ["a data request for a /404 without data methods", "document", true, makePageModule(), "page"],
+  ])("marks a top-level /404 render for %s", async (_name, dest, isDataReq, pageModule, marker) => {
+    const handler = createPagesPageHandler(
+      makeOpts({ pageRoutes: [makeRoute("/", makePageModule()), makeRoute("/404", pageModule)] }),
+    );
+    const request = new Request("http://localhost/404", { headers: { "Sec-Fetch-Dest": dest } });
+
+    const response = await handler(request, "/404", null, null, isDataReq ? { isDataReq } : null);
+    expect(response.headers.get("x-vinext-pages-not-found-render")).toBe(marker);
+    // Another render of the same request, for another route, isn't marked.
+    const other = await handler(request, "/", null, null, null);
+    expect(other.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+  });
+
+  // Next.js's `is404Page` branch only overwrites the status, Cache-Control
+  // and Content-Type, so the headers getServerSideProps set before returning
+  // `notFound` stay on the plain-text 404.
+  it("keeps getServerSideProps headers on a subresource notFound 404", async () => {
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/source",
+            makePageModule({
+              getServerSideProps: async ({
+                res,
+              }: {
+                res: { setHeader(name: string, value: string): void };
+              }) => {
+                res.setHeader("Last-Modified", "Wed, 16 Dec 2026 00:00:00 GMT");
+                return { notFound: true };
+              },
+            }),
+          ),
+          makeRoute("/404"),
+        ],
+      }),
+    );
+    const request = new Request("http://localhost/source", {
+      headers: { "Sec-Fetch-Dest": "image" },
+    });
+
+    const response = await handler(request, "/source", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(response.headers.get("last-modified")).toBe("Wed, 16 Dec 2026 00:00:00 GMT");
+    expect(response.headers.get("x-vinext-pages-not-found-render")).toBe("plain-text");
+  });
+
+  it("strips a notFound marker that page code sets on an ordinary 404 render", async () => {
+    // getServerSideProps returns props, so no `notFound` 404 occurred: the
+    // request pipeline must not answer an image request with the plain-text 404.
+    const handler = createPagesPageHandler(
+      makeOpts({
+        pageRoutes: [
+          makeRoute(
+            "/",
+            makePageModule({
+              getServerSideProps: async ({
+                res,
+              }: {
+                res: { statusCode: number; setHeader(name: string, value: string): void };
+              }) => {
+                res.statusCode = 404;
+                res.setHeader("x-vinext-pages-not-found-render", "page");
+                return { props: {} };
+              },
+            }),
+          ),
+        ],
+      }),
+    );
+
+    const response = await handler(makeRequest(), "/", null, null, null);
+
+    expect(response.status).toBe(404);
+    expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+  });
+
   it("preserves an explicit no-store policy from a dynamic error page", async () => {
     const sourceRoute = makeRoute(
       "/source",

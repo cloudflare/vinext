@@ -427,6 +427,20 @@ export function middleware(request: NextRequest) {
       headers: { "content-type": "image/png", "x-subresource-mw": "1" },
     });
   }
+  // Rewrites to a getStaticProps and a getServerSideProps `notFound` page,
+  // which render the 404 page.
+  if (url.pathname === "/subresource-404/mw-rewrite-gsp-not-found.png") {
+    return NextResponse.rewrite(new URL("/subresource-404/gsp-not-found", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
+  if (url.pathname === "/subresource-404/mw-rewrite-gssp-not-found.png") {
+    return NextResponse.rewrite(new URL("/posts/missing", request.url), {
+      status: 201,
+      headers: { "content-type": "image/png", "x-subresource-mw": "1" },
+    });
+  }
 
   // A rewrite to /404 whose request-header override deletes `RSC`: Next.js
   // classified the request as RSC before middleware.

@@ -547,7 +547,14 @@ describe("middleware", () => {
   ])(
     "classifies a /404 rewrite by the RSC header before or after middleware (%s)",
     async (_name, rscHeader, addsRsc, renderedRsc, isRscRequest, body) => {
-      const renderPage = makeRenderPage(404, "<html>404</html>");
+      // A /404 render a response-stage cache stored, with the page handler's marker.
+      const renderPage = vi.fn(
+        async (_request: Request, _url: string, _options?: PagesRenderOptions) =>
+          new Response("<html>404</html>", {
+            status: 404,
+            headers: { "x-vinext-pages-not-found-render": "page" },
+          }),
+      );
       const result = await runPagesRequest(
         makeRequest("/mw-override-404", { ...rscHeader, "Sec-Fetch-Dest": "image" }),
         baseDeps({
@@ -610,6 +617,234 @@ describe("middleware", () => {
     expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
     expect(result.response.headers.get("x-mw-seen")).toBe("1");
     expect(result.response.body).toBeNull();
+  });
+
+  // Next.js answers a getStaticProps or getServerSideProps `notFound` with
+  // render404(), whose base-server.ts `is404Page` check runs after its
+  // response cache and sets the status after middleware's. The page handler
+  // marks that 404, so a 404 page a response-stage cache stored from a
+  // document request still becomes the plain-text 404 for a subresource.
+  it.each([
+    ["an image request", { "Sec-Fetch-Dest": "image" }, "page", 404, 404, "Not Found"],
+    ["a document request", { "Sec-Fetch-Dest": "document" }, "page", 404, 201, "<html>404</html>"],
+    [
+      "an RSC image request",
+      { "Sec-Fetch-Dest": "image", RSC: "1" },
+      "page",
+      404,
+      201,
+      "<html>404</html>",
+    ],
+    ["an unmarked 404", { "Sec-Fetch-Dest": "image" }, null, 404, 201, "<html>404</html>"],
+    ["a copy of the marker", { "Sec-Fetch-Dest": "image" }, "1", 404, 201, "<html>404</html>"],
+    // A response-stage cache answers If-None-Match for a stored 404 page with
+    // a 304 that keeps its headers, before the pipeline sees it.
+    [
+      "an image request a stored 404 page's 304 answers",
+      { "Sec-Fetch-Dest": "image", "If-None-Match": '"html-404"' },
+      "page",
+      304,
+      404,
+      "Not Found",
+    ],
+  ] as const)(
+    "answers a marked notFound 404 page for %s",
+    async (_name, headers, marked, renderStatus, status, body) => {
+      const result = await runPagesRequest(
+        makeRequest("/gsp-not-found", headers),
+        baseDeps({
+          hasMiddleware: true,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            status: 201,
+            responseHeaders: [
+              ["content-type", "image/png"],
+              ["x-mw-seen", "1"],
+            ],
+          }),
+          matchPageRoute: vi.fn().mockReturnValue({
+            route: { dataKind: "static", isDynamic: false, pattern: "/gsp-not-found" },
+          }),
+          renderPage: vi.fn(
+            async () =>
+              new Response(renderStatus === 304 ? null : "<html>404</html>", {
+                status: renderStatus,
+                headers: {
+                  ...(renderStatus === 304 ? {} : { "content-type": "text/html; charset=utf-8" }),
+                  etag: '"html-404"',
+                  "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
+                  "x-nextjs-cache": "HIT",
+                  ...(marked ? { "x-vinext-pages-not-found-render": marked } : {}),
+                },
+              }),
+          ),
+        }),
+      );
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(status);
+      expect(result.response.headers.get("x-mw-seen")).toBe("1");
+      expect(result.response.headers.get("x-nextjs-cache")).toBe("HIT");
+      expect(result.response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      if (status === 404) {
+        expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+        expect(result.response.headers.get("cache-control")).toBe(
+          "private, no-cache, no-store, max-age=0, must-revalidate",
+        );
+        // Next.js's check only overwrites the status, Cache-Control and
+        // Content-Type; the no-store plain-text 404 is never revalidated.
+        expect(result.response.headers.get("etag")).toBe('"html-404"');
+      }
+      await expect(result.response.text()).resolves.toBe(body);
+    },
+  );
+
+  // The page handler decides the `_next/data` exemption from the loaded /404
+  // module and marks only a render the check applies to. The pipeline goes by
+  // that marker, not the route's build-time dataKind, which misses
+  // `export { loader as getStaticProps }`.
+  it.each([
+    ["an unmarked page data response", null, 200, "application/json", '{"pageProps":{}}'],
+    ["a marked /404 render", "page", 404, "text/plain; charset=utf-8", "Not Found"],
+  ] as const)(
+    "answers a /404 data request with a non-HTML dest by the page handler's marker (%s)",
+    async (_name, marker, status, contentType, body) => {
+      const result = await runPagesRequest(
+        makeRequest("/404", { "Sec-Fetch-Dest": "image" }),
+        baseDeps({
+          isDataReq: true,
+          isDataRequest: true,
+          matchPageRoute: vi.fn().mockReturnValue({
+            route: { dataKind: "none", isDynamic: false, pattern: "/404" },
+          }),
+          renderPage: vi.fn(
+            async () =>
+              new Response(marker ? "<html>404</html>" : '{"pageProps":{}}', {
+                status: marker ? 404 : 200,
+                headers: {
+                  "content-type": marker ? "text/html; charset=utf-8" : "application/json",
+                  ...(marker ? { "x-vinext-pages-not-found-render": marker } : {}),
+                },
+              }),
+          ),
+        }),
+      );
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(status);
+      expect(result.response.headers.get("content-type")).toBe(contentType);
+      expect(result.response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      await expect(result.response.text()).resolves.toBe(body);
+    },
+  );
+
+  // Next.js makes the check before the page runs, so a redirect a
+  // response-stage cache stored for a marked render never answers an image.
+  it("answers an image request with the plain-text 404 over a marked stored redirect", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/404", { "Sec-Fetch-Dest": "image" }),
+      baseDeps({
+        matchPageRoute: vi.fn().mockReturnValue({
+          route: { dataKind: "static", isDynamic: false, pattern: "/404" },
+        }),
+        renderPage: vi.fn(
+          async () =>
+            new Response(null, {
+              status: 307,
+              headers: {
+                location: "/elsewhere",
+                refresh: "0;url=/elsewhere",
+                "x-vinext-pages-not-found-render": "page",
+              },
+            }),
+        ),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(result.response.headers.has("location")).toBe(false);
+    expect(result.response.headers.has("refresh")).toBe(false);
+    await expect(result.response.text()).resolves.toBe("Not Found");
+  });
+
+  // The page handler answers a subresource request for a getServerSideProps
+  // `notFound` with the plain-text 404 itself, keeping the headers
+  // getServerSideProps set, as Next.js's `is404Page` branch only overwrites
+  // the status, Cache-Control and Content-Type. The pipeline keeps the status
+  // and content type over middleware's, and those headers too.
+  it("keeps the headers on the page handler's plain-text notFound 404", async () => {
+    const result = await runPagesRequest(
+      makeRequest("/gssp-not-found", { "Sec-Fetch-Dest": "image" }),
+      baseDeps({
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          status: 201,
+          responseHeaders: [
+            ["content-type", "image/png"],
+            ["x-mw-seen", "1"],
+          ],
+        }),
+        matchPageRoute: vi.fn().mockReturnValue({
+          route: { dataKind: "server", isDynamic: false, pattern: "/gssp-not-found" },
+        }),
+        renderPage: vi.fn(
+          async () =>
+            new Response("Not Found", {
+              status: 404,
+              headers: {
+                "content-type": "text/plain; charset=utf-8",
+                etag: '"gssp"',
+                "last-modified": "Wed, 16 Dec 2026 00:00:00 GMT",
+                location: "/gssp-location",
+                "x-vinext-pages-not-found-render": "plain-text",
+              },
+            }),
+        ),
+      }),
+    );
+    if (result.type !== "response") throw new Error("expected response");
+    expect(result.response.status).toBe(404);
+    expect(result.response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(result.response.headers.get("x-mw-seen")).toBe("1");
+    expect(result.response.headers.get("etag")).toBe('"gssp"');
+    expect(result.response.headers.get("last-modified")).toBe("Wed, 16 Dec 2026 00:00:00 GMT");
+    expect(result.response.headers.get("location")).toBe("/gssp-location");
+    expect(result.response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    await expect(result.response.text()).resolves.toBe("Not Found");
+  });
+
+  it("drops a notFound marker middleware or config headers stage", async () => {
+    const renderPage = vi.fn(async () => new Response("page"));
+    const result = await runPagesRequest(
+      makeRequest("/page"),
+      baseDeps({
+        hasMiddleware: true,
+        runMiddleware: makeMiddleware({
+          continue: true,
+          responseHeaders: new Headers({ "x-vinext-pages-not-found-render": "1" }),
+        }),
+        configHeaders: [
+          {
+            source: "/:path*",
+            headers: [{ key: "X-Vinext-Pages-Not-Found-Render", value: "1" }],
+          },
+        ],
+        matchPageRoute: vi.fn().mockReturnValue({
+          route: { isDynamic: false, pattern: "/page" },
+        }),
+        renderPage,
+      }),
+    );
+
+    if (result.type !== "response") throw new Error("expected response");
+    await expect(result.response.text()).resolves.toBe("page");
+    expect(result.response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+    for (const call of renderPage.mock.calls) {
+      expect((call as unknown[])[3]).not.toSatisfy(
+        (headers: unknown) =>
+          headers instanceof Headers && headers.has("x-vinext-pages-not-found-render"),
+      );
+    }
   });
 
   it("adds the final matched path to rewritten data responses", async () => {
