@@ -550,7 +550,10 @@ describe("createPagesPageHandler — route miss", () => {
     const request = new Request("http://localhost/404", { headers: { "Sec-Fetch-Dest": dest } });
 
     const response = await handler(request, "/404", null, null, isDataReq ? { isDataReq } : null);
+    // As in Next.js, only a /404 render that isn't a data request gets 404.
+    expect(response.status).toBe(isDataReq ? 200 : 404);
     expect(response.headers.get("x-vinext-pages-not-found-render")).toBe(marker);
+    if (marker === null) await expect(response.json()).resolves.toMatchObject({ pageProps: {} });
     // Another render of the same request, for another route, isn't marked.
     const other = await handler(request, "/", null, null, null);
     expect(other.headers.has("x-vinext-pages-not-found-render")).toBe(false);
