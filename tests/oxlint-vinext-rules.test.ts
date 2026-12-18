@@ -97,6 +97,7 @@ ruleTester.run("vinext/no-client-hooks-in-server-runtime", noClientHooksInServer
     'import { useContext } from "react";',
     'import type { useState } from "react";',
     'import { type useRef } from "react";',
+    'import { type default as React } from "react";\ntype S = typeof React.useState;',
     'import { useState } from "./local-state.js";',
     'import React from "react";\nconst element = React.createElement("div");',
     // The rule only looks at bindings from react and react-dom.
@@ -132,6 +133,11 @@ ruleTester.run("vinext/no-client-hooks-in-server-runtime", noClientHooksInServer
     {
       code: 'import * as R from "react";\nR.useSyncExternalStore(subscribe, read);',
       errors: [{ message: /`useSyncExternalStore`/ }],
+    },
+    {
+      // A default import written as a named specifier.
+      code: 'import { default as React } from "react";\nReact.useState(0);',
+      errors: [{ message: /`useState`/, line: 2 }],
     },
     {
       // Nested scopes that don't shadow the import still resolve to it.

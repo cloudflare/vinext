@@ -82,13 +82,16 @@ export const noClientHooksInServerRuntime = defineRule({
         if (exempt || node.importKind === "type") return;
         if (!REACT_MODULES.has(node.source.value)) return;
         for (const specifier of node.specifiers) {
-          if (specifier.type !== "ImportSpecifier") {
+          if (specifier.type === "ImportSpecifier" && specifier.importKind === "type") continue;
+          // `import { default as React }` is a default import written as a
+          // named specifier.
+          const imported =
+            specifier.type === "ImportSpecifier" ? moduleExportName(specifier.imported) : null;
+          if (imported === null || imported === "default") {
             reactNamespaces.add(specifier.local.name);
             reactNamespaceSpecifiers.add(specifier);
             continue;
           }
-          if (specifier.importKind === "type") continue;
-          const imported = moduleExportName(specifier.imported);
           if (CLIENT_HOOKS.has(imported)) {
             context.report({ node: specifier, message: message(imported) });
           }
