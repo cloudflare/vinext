@@ -20,6 +20,10 @@ const VINEXT_ENTRY_URL = pathToFileURL(
 // The same Vite that VITE_CLI_PATH runs. vinext only writes its lock file when
 // that Vite has no lock of its own, so tests that read the file skip otherwise.
 const HAS_NATIVE_COMMAND_LOCK = supportsNativeCommandLock(viteVersion);
+// Each project links the workspace node_modules, so Vite's default cache
+// would resolve to the workspace's, which parallel test files share. Vite
+// resolves a relative cacheDir against each server's own root.
+const PROJECT_CACHE_DIR = ".vite-cache";
 const roots: string[] = [];
 let server: ViteDevServer | undefined;
 let child: ChildProcess | undefined;
@@ -92,6 +96,7 @@ describe("Vite dev lifecycle", () => {
     const watchCwd = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-watch-cwd-"));
     roots.push(watchCwd);
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       plugins: [vinext()],
@@ -587,6 +592,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -609,6 +615,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -638,6 +645,7 @@ export default { plugins: [vinext()] };
     });
     try {
       server = await createServer({
+        cacheDir: PROJECT_CACHE_DIR,
         root,
         configFile: false,
         logLevel: "silent",
@@ -656,6 +664,7 @@ export default { plugins: [vinext()] };
       ).toBe(true);
 
       const nested = await createServer({
+        cacheDir: PROJECT_CACHE_DIR,
         root,
         configFile: false,
         logLevel: "silent",
@@ -683,6 +692,7 @@ export default { plugins: [vinext()] };
     useViteCliArgv();
     try {
       server = await createServer({
+        cacheDir: PROJECT_CACHE_DIR,
         root,
         configFile: false,
         logLevel: "silent",
@@ -694,6 +704,7 @@ export default { plugins: [vinext()] };
 
       await server.restart();
       const nested = await createServer({
+        cacheDir: PROJECT_CACHE_DIR,
         root,
         configFile: false,
         logLevel: "silent",
@@ -712,6 +723,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -743,7 +755,11 @@ export default { plugins: [vinext()] };
     useViteCliArgv();
     try {
       // Mirror `vite dev`: Vite loads the config file, with no inline root or port.
-      server = await createServer({ logLevel: "silent", plugins: [vinext()] });
+      server = await createServer({
+        cacheDir: PROJECT_CACHE_DIR,
+        logLevel: "silent",
+        plugins: [vinext()],
+      });
       expect(ownsCliLifecycle(server)).toBe(true);
       expect(server.config.server.port).toBe(5173);
       await server.listen();
@@ -764,6 +780,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -791,6 +808,7 @@ export default { plugins: [vinext()] };
       const nestedRoot = createProject();
       useViteCliArgv();
       server = await createServer({
+        cacheDir: PROJECT_CACHE_DIR,
         root,
         configFile: false,
         logLevel: "silent",
@@ -803,6 +821,7 @@ export default { plugins: [vinext()] };
       else await Promise.all([server.restart(), server.restart()]);
 
       const nested = await createServer({
+        cacheDir: PROJECT_CACHE_DIR,
         ...server.config.inlineConfig,
         root: nestedRoot,
         server: {},
@@ -826,6 +845,7 @@ export default { plugins: [vinext()] };
     useViteCliArgv();
     let configCalls = 0;
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root: firstRoot,
       configFile: false,
       logLevel: "silent",
@@ -859,6 +879,7 @@ export default { plugins: [vinext()] };
     let configCalls = 0;
     let nested: ViteDevServer | undefined;
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -869,6 +890,7 @@ export default { plugins: [vinext()] };
           async config() {
             if (++configCalls !== 2) return;
             nested = await createServer({
+              cacheDir: PROJECT_CACHE_DIR,
               root: nestedRoot,
               configFile: false,
               logLevel: "silent",
@@ -897,6 +919,7 @@ export default { plugins: [vinext()] };
     useViteCliArgv();
     let configureCount = 0;
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -928,6 +951,7 @@ export default { plugins: [vinext()] };
     useViteCliArgv();
     let configureCount = 0;
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -963,6 +987,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -977,6 +1002,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -992,6 +1018,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -1016,6 +1043,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     process.argv = [process.execPath, "/project/tests/dev.test.ts"];
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -1030,6 +1058,7 @@ export default { plugins: [vinext()] };
     const root = createProject();
     useViteCliArgv();
     server = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -1039,6 +1068,7 @@ export default { plugins: [vinext()] };
     const outerLock = readLockfile(getLockfilePath(root));
 
     const nested = await createServer({
+      cacheDir: PROJECT_CACHE_DIR,
       root,
       configFile: false,
       logLevel: "silent",
@@ -1062,6 +1092,7 @@ export default { plugins: [vinext()] };
     let nested: ViteDevServer | undefined;
     try {
       server = await createServer({
+        cacheDir: PROJECT_CACHE_DIR,
         root,
         configFile: false,
         logLevel: "silent",
@@ -1073,6 +1104,7 @@ export default { plugins: [vinext()] };
               order: "pre",
               async handler() {
                 nested = await createServer({
+                  cacheDir: PROJECT_CACHE_DIR,
                   root,
                   configFile: false,
                   logLevel: "silent",
