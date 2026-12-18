@@ -1239,7 +1239,12 @@ export function createFontOwnerPlugin(options: {
         const s = new MagicString(code);
         walkAstScopes(program, (node, scope) => {
           if (node.type !== "CallExpression") return;
-          const callee = node.callee;
+          // Read the callee and the options through syntax-only wrappers
+          // (`localFont!(...)`, `(localFont as typeof localFont)(...)`,
+          // `localFont({...} satisfies T)`), as `vinext:local-fonts` does, so
+          // every call it rewrites carries its owner.
+          const callee = unwrapExpression(node.callee);
+          if (!callee) return;
           let local: string | null = null;
           let google: boolean | undefined;
           if (callee.type === "Identifier") {
@@ -1261,7 +1266,7 @@ export function createFontOwnerPlugin(options: {
           // Only a name that resolves to the module scope is the import: a
           // parameter or local of the same name shadows it.
           if (google === undefined || findAstBindingScope(scope, local!)?.parent !== null) return;
-          const firstArgument = node.arguments[0];
+          const firstArgument = unwrapExpression(node.arguments[0]);
           if (firstArgument?.type === "ObjectExpression") {
             s.appendLeft(firstArgument.start + 1, `_vinextOwner: ${quotedKey}, `);
           } else if (google && node.arguments.length === 0) {
