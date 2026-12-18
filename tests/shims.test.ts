@@ -1270,15 +1270,13 @@ describe("next/navigation shim", () => {
       },
       history: {
         state: { [historyTraversalIndexKey]: 4 } as unknown,
-        // Records whether the push shows as in progress inside the native
-        // call, where the browser fires currententrychange.
         pushState(data: unknown, _unused: string, url?: string | URL | null) {
-          events.push(isPushInProgress() ? "native push (in progress)" : "native push");
+          events.push("native push");
           this.state = data;
           if (url) win.location.href = new URL(url, win.location.href).href;
         },
         replaceState(data: unknown, _unused: string, url?: string | URL | null) {
-          events.push(isPushInProgress() ? "native replace (in progress)" : "native replace");
+          events.push("native replace");
           this.state = data;
           if (url) win.location.href = new URL(url, win.location.href).href;
         },
@@ -1286,7 +1284,6 @@ describe("next/navigation shim", () => {
       addEventListener: vi.fn(),
     };
     const events: string[] = [];
-    let isPushInProgress = () => false;
     (globalThis as any).window = win;
 
     try {
@@ -1300,33 +1297,28 @@ describe("next/navigation shim", () => {
         flushCommittingNavigationUrl: vi.fn(),
       });
       const {
-        getHistoryPushInProgress,
         pushHistoryStateWithoutNotify,
         replaceHistoryStateWithoutNotify,
         subscribeToHistoryPushes,
       } = await import("../packages/vinext/src/shims/app-router-navigation.js");
-      isPushInProgress = () => getHistoryPushInProgress() !== null;
-      const unsubscribe = subscribeToHistoryPushes(() =>
-        events.push(isPushInProgress() ? "pushed (in progress)" : "pushed"),
-      );
+      const unsubscribe = subscribeToHistoryPushes(() => events.push("pushed"));
 
-      // The app's writes: in progress during the native call, and notified
-      // once it returns, before the write's bookkeeping, which can flush
-      // React's passive effects.
+      // The app's writes: notified once the native call returns, before the
+      // write's bookkeeping, which can flush React's passive effects.
       win.history.pushState({ app: true }, "", "/b");
-      expect(events).toEqual(["native push (in progress)", "pushed", "claim"]);
+      expect(events).toEqual(["native push", "pushed", "claim"]);
       events.length = 0;
       win.history.pushState({ [historyTraversalIndexKey]: 9 }, "", "/c");
-      expect(events).toEqual(["native push (in progress)", "pushed", "commit app-owned"]);
+      expect(events).toEqual(["native push", "pushed", "commit app-owned"]);
       events.length = 0;
 
       // The router's pushes, with a URL (forwarded through the patch once) and
       // state-only.
       pushHistoryStateWithoutNotify({ [historyTraversalIndexKey]: 10 }, "", "/d");
-      expect(events).toEqual(["native push (in progress)", "pushed"]);
+      expect(events).toEqual(["native push", "pushed"]);
       events.length = 0;
       pushHistoryStateWithoutNotify({ [historyTraversalIndexKey]: 11 }, "");
-      expect(events).toEqual(["native push (in progress)", "pushed"]);
+      expect(events).toEqual(["native push", "pushed"]);
       events.length = 0;
 
       // A replace keeps the entry, so it isn't a push.
@@ -1337,8 +1329,7 @@ describe("next/navigation shim", () => {
 
       unsubscribe();
       win.history.pushState({ app: true }, "", "/g");
-      expect(events).toEqual(["native push (in progress)", "claim"]);
-      expect(getHistoryPushInProgress()).toBeNull();
+      expect(events).toEqual(["native push", "claim"]);
     } finally {
       vi.resetModules();
       if (previousWindow === undefined) {
@@ -1358,8 +1349,6 @@ describe("next/navigation shim", () => {
       const previousWindow = (globalThis as any).window;
       const events: string[] = [];
       let wrapper: "land, then throw" | "throw" | "no-op" = "land, then throw";
-      let getHistoryPushInProgress: () => unknown = () => null;
-      const pushesInProgress: unknown[] = [];
       let nextKey = 1;
       const navigation = { currentEntry: { key: "entry-0" } };
       const history = {
@@ -1370,9 +1359,6 @@ describe("next/navigation shim", () => {
         },
         // A wrapper installed before boot, around the native write.
         pushState(data: unknown, _unused: string, url?: string | URL | null) {
-          // App code the wrapper runs before writing sees the push in progress,
-          // with the entry key from before it.
-          pushesInProgress.push(getHistoryPushInProgress());
           if (wrapper === "throw") throw new Error("wrapper failed before the write");
           if (wrapper === "no-op") return;
           // The browser stores a structured clone of the data, in a new entry.
@@ -1398,9 +1384,9 @@ describe("next/navigation shim", () => {
 
       try {
         vi.resetModules();
-        const shim = await import("../packages/vinext/src/shims/app-router-navigation.js");
-        getHistoryPushInProgress = shim.getHistoryPushInProgress;
-        shim.subscribeToHistoryPushes(() => events.push("pushed"));
+        const { subscribeToHistoryPushes } =
+          await import("../packages/vinext/src/shims/app-router-navigation.js");
+        subscribeToHistoryPushes(() => events.push("pushed"));
 
         // The application catches the error; the entry has landed.
         expect(() => win.history.pushState({ app: true }, "", "/b")).toThrow(
@@ -1430,16 +1416,6 @@ describe("next/navigation shim", () => {
         win.history.pushState({ app: true }, "", "/d");
         expect(win.location.href).toBe("http://localhost/b2");
         expect(events).toEqual([]);
-        const keyBefore = (key: string) => ({
-          entryKeyBeforePush: hasNavigationApi ? key : undefined,
-        });
-        expect(pushesInProgress).toEqual([
-          keyBefore("entry-0"),
-          keyBefore("entry-1"),
-          keyBefore("entry-2"),
-          keyBefore("entry-2"),
-        ]);
-        expect(getHistoryPushInProgress()).toBeNull();
       } finally {
         vi.resetModules();
         if (previousWindow === undefined) {

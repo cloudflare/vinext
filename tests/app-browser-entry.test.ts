@@ -9302,6 +9302,9 @@ describe("registerAppRouterPopstateListener", () => {
     let stopped = false;
     let nextKey = 1;
     const activationEntry = { key: "entry-0" };
+    // The document's other entries, which traverse() goes to in turn.
+    const priorEntries = Array.from({ length: 10 }, (_, index) => ({ key: `prior-${index + 1}` }));
+    let nextPriorEntry = 0;
     // The app's currententrychange listeners; one can stop the event with
     // stopImmediatePropagation(), as on a real NavigationCurrentEntryChangeEvent.
     type EntryChangeEvent = { navigationType: string; stopImmediatePropagation(): void };
@@ -9310,6 +9313,7 @@ describe("registerAppRouterPopstateListener", () => {
     const navigation = {
       activation: { entry: activationEntry },
       currentEntry: activationEntry,
+      entries: () => [...priorEntries, ...entries.map(({ entry }) => entry)],
       addEventListener(type: "currententrychange", listener: EntryChangeListener) {
         entryChangeListeners = [...entryChangeListeners, listener];
       },
@@ -9331,11 +9335,9 @@ describe("registerAppRouterPopstateListener", () => {
         if (entryChangeStopped) break;
       }
     };
-    // vinext's History patch: a push is in progress during the native call,
-    // with the entry key from before it, and its listeners are called once the
-    // pushed entry lands.
+    // vinext's History patch: its listeners are called once a pushed entry
+    // lands.
     let historyPushListeners: Array<() => void> = [];
-    let historyPushInProgress: { entryKeyBeforePush: string } | null = null;
     const historyPushes = {
       subscribe(listener: () => void) {
         historyPushListeners = [...historyPushListeners, listener];
@@ -9343,7 +9345,6 @@ describe("registerAppRouterPopstateListener", () => {
           historyPushListeners = historyPushListeners.filter((candidate) => candidate !== listener);
         };
       },
-      getInProgress: () => historyPushInProgress,
     };
     const entries: Array<{ entry: { key: string }; state: unknown }> = [
       { entry: activationEntry, state: { __vinext_historyIndex: 0 } },
@@ -9402,7 +9403,7 @@ describe("registerAppRouterPopstateListener", () => {
       // Moves history to a new entry with this state, then dispatches its
       // popstate.
       traverse(state: unknown = { __vinext_historyIndex: nextKey }) {
-        changeEntry({ key: `entry-${nextKey++}` }, "traverse");
+        changeEntry(priorEntries[nextPriorEntry++], "traverse");
         historyState = state;
         return dispatchPopstate(browserPopstate(state));
       },
@@ -9412,17 +9413,23 @@ describe("registerAppRouterPopstateListener", () => {
       // installed before boot, which runs app code before the write and can
       // throw, so nothing lands.
       push(state: unknown, beforeWrite?: () => void) {
-        historyPushInProgress = { entryKeyBeforePush: navigation.currentEntry.key };
-        try {
-          beforeWrite?.();
+        beforeWrite?.();
+        const entry = { key: `entry-${nextKey++}` };
+        entries.push({ entry, state });
+        historyState = state;
+        changeEntry(entry, "push");
+        for (const listener of historyPushListeners) listener();
+      },
+      // A pushState a navigate listener intercepts with a precommitHandler: the
+      // call returns before the entry commits, so the patch isn't notified.
+      // Returns the commit.
+      pushWithDeferredCommit(state: unknown) {
+        return () => {
           const entry = { key: `entry-${nextKey++}` };
           entries.push({ entry, state });
           historyState = state;
           changeEntry(entry, "push");
-        } finally {
-          historyPushInProgress = null;
-        }
-        for (const listener of historyPushListeners) listener();
+        };
       },
       // A state-only history.replaceState: the entry keeps its key.
       replace(state: unknown) {
@@ -9688,6 +9695,24 @@ describe("registerAppRouterPopstateListener", () => {
     // The browser's traversal still reaches the router, from the move.
     expect(calls).toEqual(["earlier", "earlier", "router", "router"]);
     expect(router.handled).toMatchObject([{ state: appState }, { state: target, replayed: true }]);
+  });
+
+  it("doesn't replay a startup pushState whose commit a navigate listener deferred", () => {
+    const win = createWindowLike();
+    const historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation, win.historyPushes);
+    // While main() awaits the initial RSC stream, the app pushes; its navigate
+    // listener's precommitHandler commits the entry after pushState returned.
+    const commit = win.pushWithDeferredCommit({
+      __vinext_externalHistoryState: true,
+      __vinext_historyIndex: 1,
+    });
+    commit();
+    expect(hasMissedAppRouterTraversal(historyEntries, win.deps)).toBe(false);
+
+    const router = registerRouter(win, undefined, historyEntries);
+    expect(router.registration.hasMissedTraversal()).toBe(false);
+    router.registration.moveLast();
+    expect(router.handled).toEqual([]);
   });
 
   it("replays a traversal when a pre-boot wrapper flushes the move inside a push, then throws", () => {

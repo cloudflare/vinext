@@ -20,7 +20,6 @@ import {
   commitClientNavigationState,
   getClientNavigationState,
   type ClientNavigationState,
-  type HistoryPushInProgress,
   type RouterHistoryWrite,
   type RouterHistoryWriteLanding,
 } from "./navigation.js";
@@ -2033,14 +2032,11 @@ function notifyHistoryPush(state: ClientNavigationState): void {
   for (const listener of state.historyPushListeners) listener();
 }
 
-// Writes through the history methods taken when the patch was installed. A
-// push is marked in progress for the native call, with the Navigation API's
-// current entry key from before it. That call fires currententrychange
-// synchronously, so an application listener of that event can run app code
-// (and flush React's passive effects) before the call returns; a wrapper
-// installed before boot can do the same before it writes. Push subscribers are
-// notified once a new entry has landed: such a wrapper may write it and then
-// throw, or return without writing it.
+// Writes through the history methods taken when the patch was installed. Push
+// subscribers are notified once the call has landed a new entry: a wrapper
+// installed before boot may write it and then throw, or return without writing
+// it, and a navigate listener can defer its commit (precommitHandler), which
+// lands no entry before the call returns.
 function writeOriginalHistoryState(
   state: ClientNavigationState,
   method: "pushState" | "replaceState",
@@ -2056,12 +2052,9 @@ function writeOriginalHistoryState(
     .navigation;
   const entryKeyBeforeWrite = navigation?.currentEntry?.key;
   const historyStateBeforeWrite = window.history.state;
-  const outerPush = state.historyPushInProgress;
-  state.historyPushInProgress = outerPush ?? { entryKeyBeforePush: entryKeyBeforeWrite };
   try {
     state.originalPushState.call(window.history, data, unused, url);
   } finally {
-    state.historyPushInProgress = outerPush;
     // A push gives the current entry a new Navigation API key. Without the
     // Navigation API, history.state stays the same object until a write lands.
     const landed = navigation
@@ -2086,16 +2079,6 @@ export function subscribeToHistoryPushes(listener: () => void): () => void {
   return () => {
     state.historyPushListeners.delete(listener);
   };
-}
-
-/**
- * The push through the History patch or a router write that is inside its
- * native history call, or `null`. Its entry is current once the Navigation
- * API's current entry key differs from `entryKeyBeforePush`, but its push
- * subscribers haven't been notified yet. Until then the push hasn't written.
- */
-export function getHistoryPushInProgress(): HistoryPushInProgress | null {
-  return getClientNavigationState()?.historyPushInProgress ?? null;
 }
 
 export function pushHistoryStateWithoutNotify(

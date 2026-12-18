@@ -5,7 +5,6 @@ import {
   type HistoryTraversalIntent,
 } from "./app-browser-state.js";
 import type { NavigationRuntimeNavigate } from "../client/navigation-runtime.js";
-import type { HistoryPushInProgress } from "vinext/shims/navigation";
 
 type RestoreScrollPosition = (
   state: unknown,
@@ -143,6 +142,7 @@ type NavigationHistoryEntryLike = { readonly key: string };
 export type NavigationLike = {
   readonly activation?: { readonly entry?: NavigationHistoryEntryLike | null } | null;
   readonly currentEntry?: NavigationHistoryEntryLike | null;
+  entries?(): readonly NavigationHistoryEntryLike[];
 };
 
 // Only entries the router can restore are replayed: the ones it wrote, and the
@@ -159,35 +159,41 @@ function isRouterHistoryState(state: unknown): boolean {
 // traversal, so its entry counts as seen. Next.js installs its History patch
 // and its check in the same effect, so such a write is never replayed there
 // either. Starts from the activation entry, as Next.js's hasMissedTraversal().
+//
+// It also knows which entries a traversal can reach: the document's entries
+// when tracking starts, and each one seen since. A push always makes an entry
+// with a new key, so one the tracker hasn't seen land is no traversal: a push
+// whose currententrychange runs app code before the patch is notified, or one
+// whose commit the app defers with a navigate listener's precommitHandler.
 export type AppRouterHistoryEntryTracker = {
   // Key of the last entry the router saw, or undefined without the Navigation
   // API.
   getSeenEntryKey(): string | undefined;
   // Marks the current entry as seen (a popstate the router is about to handle).
   markCurrentEntrySeen(): void;
-  // The push inside its native history call, or null: once the current entry's
-  // key differs from entryKeyBeforePush, the entry is the one it is landing,
-  // not marked as seen yet.
-  getPushInProgress(): HistoryPushInProgress | null;
+  // Whether a traversal can have reached the entry with this key.
+  isKnownEntry(key: string): boolean;
   stop(): void;
 };
 
-// vinext's History patch, as the tracker sees it (subscribeToHistoryPushes and
-// getHistoryPushInProgress in shims/app-router-navigation.ts).
+// vinext's History patch, as the tracker sees it (subscribeToHistoryPushes in
+// shims/app-router-navigation.ts).
 export type HistoryPushSource = {
   // Calls the listener as each entry pushed through the patch or a router write
   // lands; returns the unsubscribe.
   subscribe(listener: () => void): () => void;
-  getInProgress(): HistoryPushInProgress | null;
 };
 
 export function trackAppRouterHistoryEntries(
   getNavigation: () => NavigationLike | undefined,
   historyPushes: HistoryPushSource,
 ): AppRouterHistoryEntryTracker {
-  let seenEntryKey = getNavigation()?.activation?.entry?.key;
+  const navigation = getNavigation();
+  let seenEntryKey = navigation?.activation?.entry?.key;
+  const knownEntryKeys = new Set(navigation?.entries?.().map((entry) => entry.key));
   const markCurrentEntrySeen = (): void => {
     seenEntryKey = getNavigation()?.currentEntry?.key ?? seenEntryKey;
+    if (seenEntryKey !== undefined) knownEntryKeys.add(seenEntryKey);
   };
 
   // Counted at the History write site rather than from the Navigation API's
@@ -201,7 +207,7 @@ export function trackAppRouterHistoryEntries(
   return {
     getSeenEntryKey: () => seenEntryKey,
     markCurrentEntrySeen,
-    getPushInProgress: () => historyPushes.getInProgress(),
+    isKnownEntry: (key) => knownEntryKeys.has(key),
     stop: unsubscribe,
   };
 }
@@ -219,19 +225,13 @@ export function hasMissedAppRouterTraversal(
 ): boolean {
   const seenEntryKey = historyEntries.getSeenEntryKey();
   const currentEntryKey = deps.getNavigation()?.currentEntry?.key;
-  // The native pushState fires currententrychange before it returns, so an
-  // application listener of that event can flush the move while the pushed
-  // entry is current but not yet marked as seen. A push is no traversal; one
-  // made over a missed traversal leaves that entry, as once it has landed. A
-  // push that hasn't written yet (a wrapper installed before boot that flushes
-  // the move first, then may throw) leaves the current entry as it was, so it is
-  // checked as usual.
-  const pushInProgress = historyEntries.getPushInProgress();
-  if (pushInProgress && currentEntryKey !== pushInProgress.entryKeyBeforePush) return false;
+  // A push the tracker hasn't seen land makes an unknown entry: no traversal.
+  // One made over a missed traversal leaves that entry, as once it has landed.
   return (
     seenEntryKey !== undefined &&
     currentEntryKey !== undefined &&
     currentEntryKey !== seenEntryKey &&
+    historyEntries.isKnownEntry(currentEntryKey) &&
     isRouterHistoryState(deps.getHistoryState())
   );
 }

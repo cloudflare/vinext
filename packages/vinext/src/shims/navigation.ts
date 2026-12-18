@@ -174,10 +174,6 @@ type NavigationListener = () => void;
 const _CLIENT_NAV_STATE_KEY = Symbol.for("vinext.clientNavigationState");
 
 /** @internal Shared with the App Router navigation runtime. */
-// A push inside its native history call, with the Navigation API's current
-// entry key from before it (undefined without the Navigation API).
-export type HistoryPushInProgress = { readonly entryKeyBeforePush: string | undefined };
-
 export type ClientNavigationState = {
   listeners: Set<NavigationListener>;
   cachedSearch: string;
@@ -197,9 +193,6 @@ export type ClientNavigationState = {
   // Run after each entry pushed through the App Router's History patch or a
   // router write (see subscribeToHistoryPushes in app-router-navigation.ts).
   historyPushListeners: Set<() => void>;
-  // The outermost push inside its native history call (see
-  // getHistoryPushInProgress in app-router-navigation.ts).
-  historyPushInProgress: HistoryPushInProgress | null;
   hasPendingNavigationUpdate: boolean;
   suppressUrlNotifyCount: number;
   navigationSnapshotActiveCount: number;
@@ -269,7 +262,6 @@ export function getClientNavigationState(): ClientNavigationState | null {
     routerHistoryWriteDepth: 0,
     routerHistoryWrite: null,
     historyPushListeners: new Set(),
-    historyPushInProgress: null,
     hasPendingNavigationUpdate: false,
     suppressUrlNotifyCount: 0,
     navigationSnapshotActiveCount: 0,
