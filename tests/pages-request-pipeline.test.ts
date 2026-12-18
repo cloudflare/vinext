@@ -7,6 +7,12 @@ import {
   type PagesRenderOptions,
 } from "../packages/vinext/src/server/pages-request-pipeline.js";
 import { MIDDLEWARE_SKIP_HEADER } from "../packages/vinext/src/server/headers.js";
+import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+  type CdnCacheAdapter,
+  type CdnResponseHeaders,
+} from "../packages/vinext/src/shims/cdn-cache.js";
 import { PRERENDER_REVALIDATE_HEADER } from "../packages/vinext/src/utils/protocol-headers.js";
 import { runWithExecutionContext } from "../packages/vinext/src/shims/request-context.js";
 import { NextRequest } from "../packages/vinext/src/shims/server.js";
@@ -17,6 +23,25 @@ import {
 } from "../packages/vinext/src/shims/cacheability-classification.js";
 
 // Helpers
+
+// A CDN adapter that, like the Cloudflare one, clears the provider policy and
+// tags it owns for a non-cacheable policy.
+const providerClearingAdapter: CdnCacheAdapter = {
+  buildResponseHeaders: ({ cacheControl }): CdnResponseHeaders =>
+    /no-store|private/.test(cacheControl ?? "")
+      ? {
+          "Cache-Control": cacheControl ?? null,
+          "Cloudflare-CDN-Cache-Control": null,
+          "Cache-Tag": null,
+        }
+      : { "Cache-Control": cacheControl ?? null, "Cloudflare-CDN-Cache-Control": "max-age=60" },
+  ownsBackgroundRevalidation: false,
+  async get() {
+    return null;
+  },
+  async revalidateTag() {},
+  async set() {},
+};
 
 function makeRequest(pathname: string, headers?: Record<string, string>): Request {
   return new Request(`http://localhost${pathname}`, { headers });
@@ -735,6 +760,52 @@ describe("middleware", () => {
       await expect(result.response.text()).resolves.toBe(body);
     },
   );
+
+  // The plain-text 404 is no-store, so the CDN adapter clears the provider
+  // policy and tags a stored render or middleware carried, which a CDN would
+  // otherwise honour over Cache-Control.
+  it("clears the adapter's provider cache headers on the plain-text 404", async () => {
+    setCdnCacheAdapter(providerClearingAdapter);
+    try {
+      const result = await runPagesRequest(
+        makeRequest("/gsp-not-found", { "Sec-Fetch-Dest": "image" }),
+        baseDeps({
+          hasMiddleware: true,
+          runMiddleware: makeMiddleware({
+            continue: true,
+            responseHeaders: [
+              ["cloudflare-cdn-cache-control", "max-age=300"],
+              ["x-mw-seen", "1"],
+            ],
+          }),
+          matchPageRoute: vi.fn().mockReturnValue({
+            route: { dataKind: "static", isDynamic: false, pattern: "/gsp-not-found" },
+          }),
+          renderPage: vi.fn(
+            async () =>
+              new Response("<html>404</html>", {
+                status: 404,
+                headers: {
+                  "cache-tag": "page-tag",
+                  "cloudflare-cdn-cache-control": "max-age=31536000",
+                  "x-vinext-pages-not-found-render": "page",
+                },
+              }),
+          ),
+        }),
+      );
+      if (result.type !== "response") throw new Error("expected response");
+      expect(result.response.status).toBe(404);
+      expect(result.response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(result.response.headers.has("cloudflare-cdn-cache-control")).toBe(false);
+      expect(result.response.headers.has("cache-tag")).toBe(false);
+      expect(result.response.headers.get("x-mw-seen")).toBe("1");
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    }
+  });
 
   // Next.js makes the check before the page runs, so a redirect a
   // response-stage cache stored for a marked render never answers an image.

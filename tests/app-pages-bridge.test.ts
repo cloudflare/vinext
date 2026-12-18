@@ -14,9 +14,34 @@ import { handlePagesApiRoute } from "../packages/vinext/src/server/pages-api-rou
 import { VINEXT_PAGES_NO_FALLBACK_HEADER } from "../packages/vinext/src/server/headers.js";
 import { pagesNoFallbackHeaderValue } from "../packages/vinext/src/server/pages-no-fallback.js";
 import {
+  DefaultCdnCacheAdapter,
+  setCdnCacheAdapter,
+  type CdnCacheAdapter,
+  type CdnResponseHeaders,
+} from "../packages/vinext/src/shims/cdn-cache.js";
+import {
   runWithExecutionContext,
   type ExecutionContextLike,
 } from "../packages/vinext/src/shims/request-context.js";
+
+// A CDN adapter that, like the Cloudflare one, clears the provider policy and
+// tags it owns for a non-cacheable policy.
+const providerClearingAdapter: CdnCacheAdapter = {
+  buildResponseHeaders: ({ cacheControl }): CdnResponseHeaders =>
+    /no-store|private/.test(cacheControl ?? "")
+      ? {
+          "Cache-Control": cacheControl ?? null,
+          "Cloudflare-CDN-Cache-Control": null,
+          "Cache-Tag": null,
+        }
+      : { "Cache-Control": cacheControl ?? null, "Cloudflare-CDN-Cache-Control": "max-age=60" },
+  ownsBackgroundRevalidation: false,
+  async get() {
+    return null;
+  },
+  async revalidateTag() {},
+  async set() {},
+};
 
 describe("matchPagesFallbackRoute", () => {
   const request = new Request("https://example.test/fr/about", {
@@ -524,6 +549,57 @@ describe("renderPagesFallback", () => {
       expect(await response!.text()).toBe(body);
     },
   );
+
+  // The plain-text 404 is no-store, so the CDN adapter clears the provider
+  // policy and tags a stored render or middleware carried.
+  it("clears the adapter's provider cache headers on the plain-text 404", async () => {
+    setCdnCacheAdapter(providerClearingAdapter);
+    try {
+      const response = await renderPagesFallback(
+        {
+          isRscRequest: false,
+          middlewareContext: {
+            headers: new Headers({
+              "cloudflare-cdn-cache-control": "max-age=300",
+              "x-mw-seen": "1",
+            }),
+            requestHeaders: null,
+            status: null,
+          },
+          pathname: "/gsp-not-found",
+          request: new Request("http://localhost/gsp-not-found", {
+            headers: { "sec-fetch-dest": "image" },
+          }),
+          url: new URL("http://localhost/gsp-not-found"),
+        },
+        {
+          ...defaultDeps,
+          loadPagesEntry: () => ({
+            matchPageRoute: () => ({ route: { isDynamic: false, pattern: "/gsp-not-found" } }),
+            renderPage: () =>
+              new Response("<html>404</html>", {
+                status: 404,
+                headers: {
+                  "cache-tag": "page-tag",
+                  "cloudflare-cdn-cache-control": "max-age=31536000",
+                  "x-vinext-pages-not-found-render": "page",
+                },
+              }),
+          }),
+        },
+      );
+
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response?.headers.has("cloudflare-cdn-cache-control")).toBe(false);
+      expect(response?.headers.has("cache-tag")).toBe(false);
+      expect(response?.headers.get("x-mw-seen")).toBe("1");
+    } finally {
+      setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+    }
+  });
 
   // Next.js makes the `is404Page` check before the page runs, so a redirect
   // a response-stage cache stored from a document request for a marked

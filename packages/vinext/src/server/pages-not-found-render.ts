@@ -1,4 +1,6 @@
+import { applyCdnResponseHeaders, NO_STORE_CACHE_CONTROL } from "./cache-control.js";
 import { VINEXT_PAGES_NOT_FOUND_RENDER_HEADER } from "./headers.js";
+import { notFoundStaticAssetResponse } from "./http-error-responses.js";
 
 type StreamedHtmlResponse = Response & { __vinextStreamedHtmlResponse?: boolean };
 
@@ -127,4 +129,18 @@ export function withoutStoredPagesRedirectHeaders(response: Response): Response 
     headers.delete("location");
     headers.delete("refresh");
   });
+}
+
+/**
+ * The plain-text 404 for a subresource request, over `headers` (middleware's,
+ * and those a stored render carried). Next.js's check sets its no-store
+ * `Cache-Control` last; the active CDN adapter first clears the cacheable
+ * provider policy and tags it owns (`Cloudflare-CDN-Cache-Control`,
+ * `Cache-Tag`...), which a stored artifact or middleware may carry and which
+ * a CDN would otherwise honour over `Cache-Control`.
+ */
+export function pagesSubresourceNotFoundResponse(headers: Headers, method: string): Response {
+  const responseHeaders = new Headers(headers);
+  applyCdnResponseHeaders(responseHeaders, { cacheControl: NO_STORE_CACHE_CONTROL });
+  return notFoundStaticAssetResponse(responseHeaders, method);
 }

@@ -7,10 +7,7 @@ import {
   resetRouteCacheability,
 } from "vinext/shims/cacheability-classification";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
-import {
-  isPages404SubresourceRequest,
-  notFoundStaticAssetResponse,
-} from "./http-error-responses.js";
+import { isPages404SubresourceRequest } from "./http-error-responses.js";
 import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
 import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
@@ -22,6 +19,7 @@ import {
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
 import {
+  pagesSubresourceNotFoundResponse,
   readPagesNotFoundRender,
   withoutStoredPagesRedirectHeaders,
 } from "./pages-not-found-render.js";
@@ -464,7 +462,7 @@ export async function renderPagesFallback(
       const headers = new Headers(merged.headers);
       headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, "plain-text");
       return applyDraftModeCookie(
-        notFoundStaticAssetResponse(headers, renderRequest.method),
+        pagesSubresourceNotFoundResponse(headers, renderRequest.method),
         getDraftModeCookieHeader(),
       );
     }

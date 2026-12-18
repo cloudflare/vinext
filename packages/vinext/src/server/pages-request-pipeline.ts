@@ -91,6 +91,7 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import {
+  pagesSubresourceNotFoundResponse,
   takePagesNotFoundRenderMarker,
   withoutStoredPagesRedirectHeaders,
 } from "./pages-not-found-render.js";
@@ -1420,7 +1421,7 @@ export async function runPagesRequest(
       merged.body?.cancel().catch(() => {});
       return {
         type: "response",
-        response: notFoundStaticAssetResponse(merged.headers, request.method),
+        response: pagesSubresourceNotFoundResponse(merged.headers, request.method),
         cacheControlFinal: true,
       };
     }
