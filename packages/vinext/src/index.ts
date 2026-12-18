@@ -9523,8 +9523,11 @@ export const loadServerActionClient = ${
             const replacement =
               `import ${urlVar} from ${JSON.stringify(absImagePath + "?vinext-image-url")};\n` +
               `import ${metaVar} from ${JSON.stringify(absImagePath + "?vinext-meta")};\n` +
+              // Like the JSON Next.js's image loader emits, an image without blur
+              // data has no `blurDataURL` key at all.
               `var ${varName} = { src: ${urlVar}, width: ${metaVar}.width, height: ${metaVar}.height, ` +
-              `blurDataURL: ${metaVar}.blurDataURL, blurWidth: ${metaVar}.blurWidth, blurHeight: ${metaVar}.blurHeight };`;
+              `...(${metaVar}.blurDataURL !== undefined && { blurDataURL: ${metaVar}.blurDataURL }), ` +
+              `blurWidth: ${metaVar}.blurWidth, blurHeight: ${metaVar}.blurHeight };`;
 
             s.overwrite(importNode.start, importNode.end, replacement);
             hasChanges = true;

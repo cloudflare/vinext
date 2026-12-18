@@ -545,7 +545,8 @@ describe("vinext:image-imports — blur placeholder", () => {
     expect(meta.blurHeight).toBe(6);
   });
 
-  it("passes blurDataURL, blurWidth and blurHeight through to the StaticImageData object", async () => {
+  /** Transform `import hero from "./test-8x6.jpg"` and evaluate it with the given meta module. */
+  async function transformedImport(meta: Record<string, unknown>) {
     const plugin = getImagePlugin();
     const transform = unwrapHook(plugin.transform);
     const code = `import hero from "./test-8x6.jpg";\nexport default hero;`;
@@ -556,11 +557,22 @@ describe("vinext:image-imports — blur placeholder", () => {
         /import\s+(\w+)\s+from\s+['"][^'"]*\?vinext-(image-url|meta)['"]\s*;/g,
         (_m: string, name: string, kind: string) =>
           kind === "meta"
-            ? `const ${name} = { width: 8, height: 6, blurDataURL: "data:image/jpeg;base64,AA==", blurWidth: 8, blurHeight: 6 };`
+            ? `const ${name} = ${JSON.stringify(meta)};`
             : `const ${name} = "/hero.jpg";`,
       )
       .replace("export default hero;", "hero;");
-    expect(vm.runInNewContext(exec)).toEqual({
+    return vm.runInNewContext(exec);
+  }
+
+  it("passes blurDataURL, blurWidth and blurHeight through to the StaticImageData object", async () => {
+    const image = await transformedImport({
+      width: 8,
+      height: 6,
+      blurDataURL: "data:image/jpeg;base64,AA==",
+      blurWidth: 8,
+      blurHeight: 6,
+    });
+    expect(image).toEqual({
       src: "/hero.jpg",
       width: 8,
       height: 6,
@@ -568,6 +580,14 @@ describe("vinext:image-imports — blur placeholder", () => {
       blurWidth: 8,
       blurHeight: 6,
     });
+  });
+
+  // Next.js's loader emits JSON, so an animated or unsupported image's object
+  // has no blurDataURL key, not one set to undefined.
+  it("leaves the blurDataURL key out of an image without blur data", async () => {
+    const image = await transformedImport({ width: 8, height: 6, blurWidth: 0, blurHeight: 0 });
+    expect(Object.keys(image)).toEqual(["src", "width", "height", "blurWidth", "blurHeight"]);
+    expect(Object.hasOwn(image, "blurDataURL")).toBe(false);
   });
 
   // Ported from Next.js: test/unit/next-image-loader/get-blur-image.test.ts
