@@ -202,6 +202,28 @@ describe("<Image>: unoptimized local src with a deployment ID", () => {
     expect(imgSrcSet(html)).toBeUndefined();
   });
 
+  // Nor sizes: generateImgAttrs returns `sizes: undefined` too.
+  it("renders no sizes for an auto-unoptimized svg, with fill or custom sizes", () => {
+    const fillHtml = ReactDOMServer.renderToString(
+      React.createElement(Image, { alt: "x", src: "/test.svg", fill: true }),
+    );
+    expect(imgSrc(fillHtml)).toBe("/test.svg?dpl=dpl_123");
+    expect(fillHtml).not.toContain("sizes=");
+    expect(imgSrcSet(fillHtml)).toBeUndefined();
+
+    const sizedHtml = ReactDOMServer.renderToString(
+      React.createElement(Image, {
+        alt: "x",
+        src: "/test.svg",
+        sizes: "50vw",
+        width: 100,
+        height: 200,
+      }),
+    );
+    expect(imgSrc(sizedHtml)).toBe("/test.svg?dpl=dpl_123");
+    expect(sizedHtml).not.toContain("sizes=");
+  });
+
   it("leaves overrideSrc as written", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Image, {

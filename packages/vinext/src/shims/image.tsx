@@ -522,8 +522,8 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   const isSvg = isSvgUrl(src);
   const skipOptimization = isSvg && !__dangerouslyAllowSVG;
   // An SVG served as-is is unoptimized in Next.js (generateImgAttrs in
-  // get-img-props.ts), so it gets the deployment ID and no srcSet, and
-  // `overrideSrc` wins over it as written.
+  // get-img-props.ts), so it gets the deployment ID and no srcSet or sizes,
+  // and `overrideSrc` wins over it as written.
   // next/legacy/image's default loader returns it before that step.
   const unoptimizedSvg = skipOptimization && !legacySvg;
   const unoptimizedSrc = unoptimizedSvg ? overrideSrc || withDeploymentId(src) : src;
@@ -563,7 +563,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         }
       : undefined;
 
-  const imageSizes = sizes ?? (fill ? "100vw" : undefined);
+  const imageSizes = unoptimizedSvg ? undefined : (sizes ?? (fill ? "100vw" : undefined));
   preloadImageResource({
     shouldPreload,
     src: optimizedSrc,
