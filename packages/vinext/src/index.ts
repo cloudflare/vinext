@@ -293,6 +293,7 @@ import {
 } from "./plugins/rsc-client-reference-loaders.js";
 import { createRscReferenceValidationNormalizerPlugin } from "./plugins/rsc-reference-validation-normalizer.js";
 import { createScanBuildCssPlugin } from "./plugins/scan-build-css.js";
+import { createLayoutOwnedGlobalCssPlugin } from "./plugins/layout-owned-global-css.js";
 import {
   createInstrumentationClientTransformPlugin,
   createInstrumentationServerTransformPlugin,
@@ -6411,6 +6412,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                       ),
                   }
                 : undefined,
+              this.environment.config.command === "serve"
+                ? { root: this.environment.config.root, base: this.environment.config.base }
+                : undefined,
             );
           }
           if (id === RESOLVED_APP_ROUTE_MANIFEST && hasAppDir) {
@@ -6536,6 +6540,14 @@ export const loadServerActionClient = ${
         },
       },
     },
+    createLayoutOwnedGlobalCssPlugin(
+      () => appDir,
+      () => (hasPagesDir ? pagesDir : null),
+      {
+        getPageExtensions: () => nextConfig.pageExtensions,
+        getMdxOptions: () => nextConfig.mdx,
+      },
+    ),
     {
       name: "vinext:pages-client-assets-resolver",
       // The resolver and writer share a build-scoped destination registry.
