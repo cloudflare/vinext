@@ -2,7 +2,7 @@
 // Router SSR, as it does in Next.js (issue #585).
 import voidElements, { hr } from "cjs-void-elements";
 import { hljs, loadCore } from "cjs-highlight";
-import memberExports, { member, defined } from "cjs-member-exports";
+import memberExports, { member, defined, hidden } from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
 import { directory, suffixedFile } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
@@ -23,6 +23,7 @@ import { linkedCondition } from "cjs-linked";
 import generatedNames from "cjs-generated-names";
 import { condition as topLevelReturnCondition } from "cjs-top-level-return";
 import { format } from "esm-module-entry";
+import { kinds as esmRequireTargetKinds } from "cjs-require-esm-target";
 
 export default function HomePage() {
   return (
@@ -33,7 +34,7 @@ export default function HomePage() {
         {hljs.highlight("xml", "<a/>")} {String(loadCore() === hljs)}
       </p>
       <p id="member-exports">
-        member exports: {member} {defined} {String(memberExports.member === member)}
+        member exports: {member} {defined} {hidden} {String(memberExports.member === member)}
       </p>
       <p id="nested-default">nested default: {JSON.stringify(nestedDefault)}</p>
       <p id="dirname">dirname: {directory}</p>
@@ -67,6 +68,7 @@ export default function HomePage() {
       </p>
       <p id="top-level-return">top-level return: {topLevelReturnCondition}</p>
       <p id="esm-entry">module entry: {format}</p>
+      <p id="esm-require-target">esm require target: {esmRequireTargetKinds}</p>
     </>
   );
 }

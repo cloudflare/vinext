@@ -49,11 +49,16 @@ describe.each([
     await server?.close();
   });
 
-  it.runIf(appDir)("serves the App Router beside the Pages Router", async () => {
-    const res = await fetch(`${baseUrl}/app-route`);
-    expect(res.status).toBe(200);
-    expect(await res.text()).toContain('<p id="app-route">app route</p>');
-  });
+  // The first App Router request compiles the rsc environment.
+  it.runIf(appDir)(
+    "serves the App Router beside the Pages Router",
+    async () => {
+      const res = await fetch(`${baseUrl}/app-route`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain('<p id="app-route">app route</p>');
+    },
+    60_000,
+  );
 
   it("renders a page importing a module.exports package", () => {
     expect(html).not.toContain("module is not defined");
@@ -71,9 +76,9 @@ describe.each([
     );
   });
 
-  it("exports module.exports.x and Object.defineProperty(exports, ...) keys", () => {
+  it("exports module.exports.x and Object.defineProperty(exports, ...) keys, enumerable or not", () => {
     expect(html).toMatch(
-      /<p id="member-exports">member exports: (<!-- -->)?member(<!-- -->)? (<!-- -->)?defined(<!-- -->)? (<!-- -->)?true<\/p>/,
+      /<p id="member-exports">member exports: (<!-- -->)?member(<!-- -->)? (<!-- -->)?defined(<!-- -->)? (<!-- -->)?hidden(<!-- -->)? (<!-- -->)?true<\/p>/,
     );
   });
 
@@ -107,6 +112,10 @@ describe.each([
     expect(html).toMatch(
       /<p id="require-condition-file">require condition file: (<!-- -->)?require\.cjs<\/p>/,
     );
+  });
+
+  it("loads a require-condition target that is an ES module without ESM syntax as ESM", () => {
+    expect(html).toMatch(/<p id="esm-require-target">esm require target: (<!-- -->)?esm esm<\/p>/);
   });
 
   it("resolves a package whose exports map has only a require condition", () => {

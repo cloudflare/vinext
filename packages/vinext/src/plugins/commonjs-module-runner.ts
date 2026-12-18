@@ -24,13 +24,22 @@ const cjsInteropHelper = (name: string): string =>
 export const COMMONJS_MODULE_RUNNER_MARKER = "export const __cjs_module_runner_transform = true;";
 
 // The module runner's `export *` helper, in scope of every module it
-// evaluates. It re-exports each enumerable key of `module.exports` except
-// `default` and names already exported. Typed by Vite's public constant
+// evaluates. It re-exports each enumerable key (own or inherited) of an
+// object, except `default`, `__esModule` and names already exported, and
+// skips primitives, arrays and promises. Typed by Vite's public constant
 // without loading the runner here.
 const SSR_EXPORT_ALL_KEY: typeof ssrExportAllKey = "__vite_ssr_exportAll__";
 
+// A view of the own property names of `module.exports` that the helper
+// enumerates, so a non-enumerable own property
+// (`Object.defineProperty(exports, "x", { value })`) is a named export too,
+// as in Node and Next.js. Each name reads through to `module.exports`. Empty
+// for what the helper skips.
+const OWN_PROPERTY_NAMES_VIEW = `((e) => { const v = {}; if (((typeof e === "object" && e !== null) || typeof e === "function") && !Array.isArray(e) && !(e instanceof Promise)) for (const k of Object.getOwnPropertyNames(e)) Object.defineProperty(v, k, { enumerable: true, get: () => e[k] }); return v; })(module.exports)`;
+
 const MODULE_RUNNER_FOOTER = `
 ;${SSR_EXPORT_ALL_KEY}(module.exports);
+${SSR_EXPORT_ALL_KEY}(${OWN_PROPERTY_NAMES_VIEW});
 export default module.exports;
 ${COMMONJS_MODULE_RUNNER_MARKER}
 `;
@@ -52,8 +61,9 @@ const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
  * called with `this` as the exports object, as Node runs it. Every CommonJS
  * export form works (`module.exports = …`, `module.exports.x = …`,
  * `Object.defineProperty(exports, …)`, top-level `this.x = …`). The default
- * export is `module.exports` itself and its keys become named exports, as in
- * Node. `__filename` and `__dirname` are left to `vinext:import-meta-url`.
+ * export is `module.exports` itself and its keys, enumerable or not, become
+ * named exports, as in Node. `__filename` and `__dirname` are left to
+ * `vinext:import-meta-url`.
  *
  * `require(x)` becomes `await import(x)` where it is evaluated outside any
  * nested function, class field initializer or static block, so it runs in place, in
