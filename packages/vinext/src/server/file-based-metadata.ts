@@ -82,6 +82,13 @@ type FileBasedMetadataSource = {
   slotPageSegments?: readonly string[];
   /** A fallback leaf's boundary directory in the app tree, `@name` included. */
   boundarySegments?: readonly string[];
+  /**
+   * Set only on a hidden branch's sources, such as a slot intercept's beside
+   * the source page that heads the route: the params its own folders' files
+   * resolve with in the branch pass (`branchFiles`), as the head's are the
+   * source's. Only that pass reads hidden sources.
+   */
+  hiddenBranchParams?: AppPageParams;
 };
 
 type FileBasedMetadataOptions = {
@@ -195,16 +202,18 @@ type ActiveSlotBranch = {
   slotSegments: readonly string[];
   /** The folders below it down to its page, as on disk. */
   folders: readonly string[];
+  /** A hidden branch's params (see FileBasedMetadataSource). */
+  hiddenBranchParams?: AppPageParams;
 };
 
 /**
  * The slots the head renders a page in, from its sources: a slot source, or a
  * fallback leaf closing a slot, carries its page's folders below the slot as
  * `slotPageSegments`. Without them, a slot source's `routeSegments` stand in.
+ * A hidden branch can share its slot with a shown one, such as an intercept
+ * beside the slot's page, so each branch keeps its own folders.
  */
-function getActiveSlotBranches(
-  sources: readonly FileBasedMetadataSource[],
-): Map<string, ActiveSlotBranch> {
+function getActiveSlotBranches(sources: readonly FileBasedMetadataSource[]): ActiveSlotBranch[] {
   const branches = new Map<string, ActiveSlotBranch>();
   for (const source of sources) {
     const slotSegments =
@@ -221,13 +230,22 @@ function getActiveSlotBranches(
         : routeSegmentsApply(source.routeSegments, slotSegments)
           ? source.routeSegments.slice(slotSegments.length)
           : source.routeSegments);
-    const key = slotSegments.join("/");
+    const { hiddenBranchParams } = source;
+    // A shown slot's sources are one branch, its page's the deepest; a
+    // hidden branch's are each kept, beside the shown one.
+    const key = hiddenBranchParams
+      ? `hidden\0${slotSegments.join("/")}\0${folders.join("/")}`
+      : slotSegments.join("/");
     const known = branches.get(key);
     if (!known || folders.length > known.folders.length) {
-      branches.set(key, { slotSegments, folders });
+      branches.set(key, {
+        slotSegments,
+        folders,
+        ...(hiddenBranchParams ? { hiddenBranchParams } : {}),
+      });
     }
   }
-  return branches;
+  return [...branches.values()];
 }
 
 /**
@@ -237,17 +255,49 @@ function getActiveSlotBranches(
  * isn't: next-app-loader only reads the folders that lead to the page it
  * renders.
  */
-function isOnActiveSlotBranch(
+function isOnSlotBranch(routeSegments: readonly string[], branch: ActiveSlotBranch): boolean {
+  return (
+    routeSegmentsApply(routeSegments, branch.slotSegments) &&
+    routeSegmentsApply(branch.folders, routeSegments.slice(branch.slotSegments.length))
+  );
+}
+
+/** Whether a file's directory is on the route's own branch (see selectBranchImageRoutes). */
+function isOnRouteBranch(
+  route: MetadataFileRoute,
   routeSegments: readonly string[],
-  branches: ReadonlyMap<string, ActiveSlotBranch>,
-): boolean {
-  for (const branch of branches.values()) {
-    if (!routeSegmentsApply(routeSegments, branch.slotSegments)) continue;
-    if (routeSegmentsApply(branch.folders, routeSegments.slice(branch.slotSegments.length))) {
-      return true;
-    }
+): route is MetadataFileRoute & { routeSegments: readonly string[] } {
+  return (
+    route.routeSegments !== undefined &&
+    routeSegmentsApplyThroughChildren(
+      routeSegments,
+      route.routeSegments,
+      route.childrenFolderHasPage,
+    )
+  );
+}
+
+/**
+ * The params a branch file resolves with: a hidden branch's own, for a file
+ * only on that branch, since the head's are the source's; otherwise the
+ * head's. A folder a hidden branch shares with a shown one, such as its slot
+ * folder, keeps the head's.
+ */
+function getBranchFileParams(
+  route: MetadataFileRoute,
+  params: AppPageParams,
+  routeSegments: readonly string[] | null | undefined,
+  slotBranches: readonly ActiveSlotBranch[],
+): AppPageParams {
+  const segments = route.routeSegments;
+  if (!segments || (routeSegments && isOnRouteBranch(route, routeSegments))) return params;
+  let hiddenParams: AppPageParams | undefined;
+  for (const branch of slotBranches) {
+    if (!isOnSlotBranch(segments, branch)) continue;
+    if (!branch.hiddenBranchParams) return params;
+    hiddenParams ??= branch.hiddenBranchParams;
   }
-  return false;
+  return hiddenParams ?? params;
 }
 
 /**
@@ -273,13 +323,10 @@ function selectBranchImageRoutes(
     if (!routeSegments || !route.routeSegments) {
       return metadataRouteApplies(route, routePath, params, routeSegments);
     }
+    const segments = route.routeSegments;
     return (
-      routeSegmentsApplyThroughChildren(
-        routeSegments,
-        route.routeSegments,
-        route.childrenFolderHasPage,
-      ) ||
-      (slotBranches !== null && isOnActiveSlotBranch(route.routeSegments, slotBranches))
+      isOnRouteBranch(route, routeSegments) ||
+      (slotBranches?.some((branch) => isOnSlotBranch(segments, branch)) ?? false)
     );
   });
 }
@@ -292,6 +339,8 @@ function selectBranchImageRoutes(
  * the items are placed as the final step places them (groupImageRoutesByItem);
  * without, they are the directories, from the root down. Within an item, the
  * files start by kind, in BRANCH_IMAGE_KINDS order, as its Promise.all does.
+ * An item is one directory, so its files share their params
+ * (getBranchFileParams).
  * https://github.com/vercel/next.js/blob/canary/packages/next/src/lib/metadata/resolve-metadata.ts
  */
 async function resolveBranchImageRoutes(
@@ -299,6 +348,7 @@ async function resolveBranchImageRoutes(
   params: AppPageParams,
   cache: FileMetadataHeadDataCache,
   sources: readonly FileBasedMetadataSource[] | null | undefined,
+  routeSegments: readonly string[] | null | undefined,
 ): Promise<void> {
   const kindOrder = (route: MetadataFileRoute) => BRANCH_IMAGE_KINDS.indexOf(routeKindOf(route));
   // Within a kind, by name: createStaticMetadataFromRoute sorts each kind's
@@ -325,8 +375,11 @@ async function resolveBranchImageRoutes(
       .sort((left, right) => left - right)
       .map((depth) => directories.get(depth) ?? []);
   }
+  const slotBranches = sources ? getActiveSlotBranches(sources) : [];
   for (const item of items) {
-    await resolveHeadDataList(byKind(item), params, cache);
+    const itemParams =
+      item.length > 0 ? getBranchFileParams(item[0], params, routeSegments, slotBranches) : params;
+    await resolveHeadDataList(byKind(item), itemParams, cache);
   }
 }
 
@@ -1263,6 +1316,7 @@ export async function applyFileBasedMetadata(
       params,
       options.headDataCache ?? new Map(),
       sources,
+      routeSegments,
     );
     return metadata;
   }

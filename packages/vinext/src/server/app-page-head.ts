@@ -71,6 +71,8 @@ type AppPageHeadSource = {
   leafBranchSegments?: readonly string[];
   slotPageSegments?: readonly string[];
   boundarySegments?: readonly string[];
+  /** A hidden branch's params, for the branch pass only (see startBranchImageFiles). */
+  hiddenBranchParams?: AppPageParams;
 };
 
 export type OrderedAppPageMetadataSource<TModule extends AppPageHeadModule = AppPageHeadModule> = {
@@ -1681,7 +1683,22 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     createHiddenHeadBranch(hidden, slots[hidden.parallelRouteIndex], options.params, routeSegments),
   );
   // The shown items' places, as the final step gets them (below), before any
-  // of their metadata is known.
+  // of their metadata is known, and each hidden branch's after its slot's:
+  // Next.js's tree holds it, so its files run before any generateMetadata()
+  // too, with its own params.
+  const slotSources = slots.map((slot) =>
+    createSlotMetadataSources([slot], [slot.segments.map(() => null)]),
+  );
+  for (const hidden of options.hiddenParallelRoutes ?? []) {
+    const branch = createParallelRouteHeadBranch(hidden.route, options.params, routeSegments);
+    const hiddenBranchParams = hidden.route.params ?? options.fileMetadataParams ?? options.params;
+    const sources = createSlotMetadataSources([branch], [branch.segments.map(() => null)]).map(
+      (source) => ({ ...source, hiddenBranchParams }),
+    );
+    const slotIndex = hidden.parallelRouteIndex in slots ? hidden.parallelRouteIndex : -1;
+    if (slotIndex === -1) slotSources.push(sources);
+    else slotSources[slotIndex] = [...slotSources[slotIndex], ...sources];
+  }
   const branchFiles = startBranchImageFiles(options, headDataCache, [
     ...createMetadataSources(
       layoutInputs.map(() => null),
@@ -1690,10 +1707,7 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       null,
       Boolean(options.pageModule),
     ),
-    ...createSlotMetadataSources(
-      slots,
-      slots.map((slot) => slot.segments.map(() => null)),
-    ),
+    ...slotSources.flat(),
   ]);
   const outletIndex =
     options.outletParallelRouteIndex != null && options.outletParallelRouteIndex in slots

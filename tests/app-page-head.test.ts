@@ -3327,6 +3327,109 @@ describe("app page head resolution", () => {
       expect(childrenImageMetadata).not.toHaveBeenCalled();
     });
 
+    // When app/feed/page.tsx keeps the head, the intercept beside it,
+    // app/feed/@modal/(.)photo/[id]/page.tsx, is still part of the tree
+    // Next.js resolves, so its files run first, with the intercept's params.
+    describe("a hidden intercept branch", () => {
+      const slots = {
+        "modal@feed/@modal": {
+          layoutIndex: 1,
+          name: "modal",
+          page: { metadata: { title: "modal" } },
+          pageDirectorySegments: [],
+          pageTreePosition: 0,
+          routeSegments: [],
+        },
+      };
+      const prepareFeed = (
+        metadataRoutes: ReturnType<typeof imageFile>[],
+        generateMetadata: () => Promise<unknown>,
+      ) => {
+        const inputs = {
+          layoutTreePositions: [0, 1],
+          params: {},
+          routeSegments: ["feed"],
+          slots,
+        };
+        const shown = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>(inputs);
+        const intercept = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
+          ...inputs,
+          interceptPage: { metadata: { title: "photo" } },
+          interceptParams: { id: "1" },
+          interceptSlotKey: "modal@feed/@modal",
+          interceptSourcePageSegments: ["feed", "@modal", "(.)photo", "[id]"],
+        });
+        return prepareAppPageHead<Record<string, unknown>>({
+          applyFileBasedMetadata,
+          hiddenParallelRoutes: [
+            { parallelRouteIndex: 0, route: intercept[0].head, sharedLayoutCount: 0 },
+          ],
+          layoutModules: [{ metadata: { title: "root" } }, { metadata: { title: "feed" } }],
+          layoutTreePositions: [0, 1],
+          metadataRoutes,
+          pageModule: { generateMetadata },
+          parallelRoutes: shown.map((input) => input.head),
+          params: {},
+          routePath: "/feed",
+          routeSegments: ["feed"],
+        });
+      };
+
+      it("fails the head with its file's error before any generateMetadata runs", async () => {
+        const generateMetadata = vi.fn(async () => {
+          throw new Error("page generateMetadata failed");
+        });
+        const seenParams: unknown[] = [];
+        const interceptImageMetadata = vi.fn(async (props?: { params: Promise<unknown> }) => {
+          seenParams.push(await props?.params);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          throw new Error("intercept file failed");
+        });
+        // app/feed/@modal/other is on neither branch.
+        const siblingImageMetadata = vi.fn(() => [{ id: "other" }]);
+        const prepared = prepareFeed(
+          [
+            imageFile(["feed", "@modal", "(.)photo", "[id]"], interceptImageMetadata),
+            imageFile(["feed", "@modal", "other"], siblingImageMetadata),
+          ],
+          generateMetadata,
+        );
+
+        await expect(prepared.metadata).rejects.toThrow("intercept file failed");
+        expect(generateMetadata).not.toHaveBeenCalled();
+        expect(siblingImageMetadata).not.toHaveBeenCalled();
+        expect(interceptImageMetadata).toHaveBeenCalledTimes(1);
+        expect(seenParams).toEqual([{ id: "1" }]);
+      });
+
+      it("runs its files after the shown branch's, then the head renders", async () => {
+        const calls: string[] = [];
+        const generateMetadata = vi.fn(async () => {
+          calls.push("generateMetadata");
+          return { title: "page" };
+        });
+        const prepared = prepareFeed(
+          [
+            imageFile(["feed", "@modal", "(.)photo", "[id]"], () => {
+              calls.push("intercept file");
+              return [{ id: "photo" }];
+            }),
+            imageFile(["feed"], () => {
+              calls.push("feed file");
+              return [{ id: "feed" }];
+            }),
+          ],
+          generateMetadata,
+        );
+
+        // The shown slot's page is the last item, so its title wins.
+        await expect(prepared.metadata).resolves.toEqual(
+          expect.objectContaining({ title: "modal" }),
+        );
+        expect(calls).toEqual(["feed file", "intercept file", "generateMetadata"]);
+      });
+    });
+
     // The fallback leaf closing the slot keeps its page's folders, so the
     // route group above app/@modal/(g)/page.tsx stays on its branch.
     it("fails an HTTP-access fallback head with a slot root page's group file before any generateMetadata runs", async () => {
