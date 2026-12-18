@@ -349,7 +349,7 @@ One deliberate exception to the rule above: **source files under `packages/vinex
 `oxlint-plugins/vinext.ts` holds lint rules that keep known-bad patterns out of the codebase. `vite.config.ts` decides which files each one covers. When one fires, fix the code. If the pattern is genuinely needed, disable the rule on that line with `oxlint-disable-next-line` and a comment giving the reason.
 
 - `vinext/no-shell-true` (whole repository): no `shell: true` in `child_process` options. Pass the executable and an argument array.
-- `vinext/no-client-hooks-in-server-runtime` (`packages/vinext/src/server`, except the browser-side `app-browser-*` modules): no client-only React hooks (`useState`, `useEffect`, `useRef`, `useTransition` and the like) in server runtime modules.
+- `vinext/no-client-hooks-in-server-runtime` (`packages/vinext/src/server`, except the browser-only modules exempted in `vite.config.ts`: the `app-browser-*` modules and the helpers only they import): no client-only React hooks (`useState`, `useEffect`, `useRef`, `useTransition` and the like) in server runtime modules.
 - `vinext/no-json-parse-assertion` (`packages/*/src`): don't assert a type on `JSON.parse` output (`JSON.parse(text) as T`, `const value: T = JSON.parse(text)`). Parse into `unknown` and narrow it with type guards (`isUnknownRecord` from `utils/record.ts`, `typeof`, `Array.isArray`).
 - `vinext/no-silent-catch` (`packages/*/src`): a `catch` block that is empty, or holds only `return;`, needs a comment inside it saying why ignoring the error is safe. Otherwise handle, rethrow or log the error.
 
