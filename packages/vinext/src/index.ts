@@ -2987,17 +2987,17 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       }
       const isDev = this.environment.mode === "dev";
       const isServer = this.environment.config.consumer === "server";
+      const readsModulePath = code.includes("__filename") || code.includes("__dirname");
+      // Server environments inline every dependency into Vite's ESM module
+      // runner, where `module` and `exports` don't exist. The App Router's
+      // @vitejs/plugin-rsc converts CommonJS dependencies there; Pages-only
+      // apps don't load it, so convert them here.
       const bundledDependency =
         isDev &&
         isServer &&
+        (readsModulePath || !hasAppDir) &&
         importMetaUrlCapability.isBundledCommonJsDependencyId(id) &&
-        (code.includes("__filename") ||
-          code.includes("__dirname") ||
-          // Server environments inline every dependency into Vite's ESM
-          // module runner, where `module` and `exports` don't exist. The App
-          // Router's @vitejs/plugin-rsc converts CommonJS dependencies there;
-          // Pages-only apps don't load it, so convert them here.
-          (!hasAppDir && isCommonJsModuleSource(code, id)));
+        (readsModulePath || isCommonJsModuleSource(code, id));
       const projectLocal =
         !bundledDependency && !id.includes("/node_modules/") && !id.includes("\\node_modules\\");
       // vite-plugin-commonjs strips comments from the whole module before it
