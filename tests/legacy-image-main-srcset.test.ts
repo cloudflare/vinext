@@ -107,4 +107,22 @@ describe("next/legacy/image main <img> srcset (legacy getWidths)", () => {
     expect(main.sizes).toBe("100vw");
     expect(main).toEqual(fallback);
   });
+
+  it("writes sizes and srcSet before src", () => {
+    const html = renderToString(
+      React.createElement(LegacyImage, {
+        src: "/test.png",
+        width: 100,
+        height: 100,
+        layout: "responsive",
+        loading: "eager",
+        loader: ({ src, width }) => `https://cdn.test${src}?w=${width}`,
+      } as ImageProps),
+    );
+    const img = /<img[^>]*>/.exec(html)?.[0] ?? "";
+    const position = (name: string) => img.search(new RegExp(`\\s${name}="`));
+    expect(position("sizes")).toBeGreaterThan(-1);
+    expect(position("sizes")).toBeLessThan(position("srcSet"));
+    expect(position("srcSet")).toBeLessThan(position("src"));
+  });
 });

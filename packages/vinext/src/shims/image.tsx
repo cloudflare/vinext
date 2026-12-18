@@ -581,19 +581,22 @@ const ImageImpl = forwardRef<HTMLImageElement, ImagePropsWithLegacyAttributes>(f
   return (
     <img
       ref={mergedRef}
-      src={optimizedSrc}
       alt={alt}
       width={fill ? undefined : imgWidth}
       height={fill ? undefined : imgHeight}
       loading={imageLoading}
       fetchPriority={priorityFetchPriority}
       decoding="async"
-      srcSet={srcSet}
-      sizes={imageSizes}
       className={className}
       onLoad={handleLoad}
       onError={handleError}
       style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
+      // Keep `sizes` and `srcSet` before `src`, as Next.js does: React sets
+      // attributes in order, and Safari would otherwise start fetching `src`
+      // before the responsive attributes are set.
+      sizes={imageSizes}
+      srcSet={srcSet}
+      src={optimizedSrc}
       {...rest}
       data-nimg={fill ? "fill" : "1"}
     />
