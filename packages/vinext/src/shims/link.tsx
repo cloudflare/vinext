@@ -1917,4 +1917,9 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   /* oxlint-enable eslint-plugin-react-hooks/rules-of-hooks */
 });
 
+// `next/link` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/link.js), so a CommonJS dependency's
+// `__importDefault(require("next/link")).default` is the component.
+export const __esModule = true;
+
 export default Link;

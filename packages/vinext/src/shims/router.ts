@@ -4993,4 +4993,9 @@ export class Router {
   }
 }
 
+// `next/router` is CommonJS in Next.js with `__esModule` set
+// (packages/next/dist/client/router.js), so a CommonJS dependency's
+// `__importDefault(require("next/router")).default` is the router singleton.
+export const __esModule = true;
+
 export default singletonRouter;
