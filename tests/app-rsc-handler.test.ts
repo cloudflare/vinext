@@ -3625,6 +3625,83 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // Next.js's `is404Page` check sets the plain-text 404's Cache-Control after
+  // the next.config headers it staged (base-server.ts), so a matching
+  // Cache-Control rule doesn't replace it, whether the single stage applies
+  // config headers when it finalizes the response or a response stage
+  // applied them to the render.
+  it.each(["single-stage", "response-stage"] as const)(
+    "keeps the hybrid Pages plain-text 404's Cache-Control over a next.config rule (%s)",
+    async (mode) => {
+      const pagesEntry: PagesEntry = {
+        matchPageRoute: () => ({ route: { isDynamic: true, pattern: "/items/:id" } }),
+        renderPage: () =>
+          new Response("<html>404</html>", {
+            status: 404,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "x-vinext-pages-not-found-render": "page",
+            },
+          }),
+      };
+      let responseStageHandler: ReturnType<typeof createHandler>;
+      const options = {
+        configHeaders: [
+          {
+            source: "/items/:id",
+            headers: [
+              { key: "cache-control", value: "public, s-maxage=60" },
+              { key: "x-config", value: "1" },
+            ],
+          },
+        ],
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        renderPagesFallback: (fallbackOptions) =>
+          renderPagesBridge(fallbackOptions, {
+            buildRequestHeaders: () => null,
+            applyRouteHandlerMiddlewareContext: (response: Response) => response,
+            getDraftModeCookieHeader: () => null,
+            loadPagesEntry: () => {
+              const dispatch = fallbackOptions.dispatchPagesResponseStage;
+              if (!dispatch) return pagesEntry;
+              return {
+                ...pagesEntry,
+                renderPage(stageRequest) {
+                  return dispatch(stageRequest, "page", "static", false, false, undefined);
+                },
+              };
+            },
+          }),
+      } satisfies Partial<TestHandlerOptions>;
+      responseStageHandler = createHandler(options);
+      const requestStageHandler = createHandler(options);
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        (request, props, stageOptions) =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+      );
+
+      const response = await requestStageHandler(
+        new Request("https://example.test/docs/items/1", {
+          headers: { "sec-fetch-dest": "image" },
+        }),
+        null,
+        false,
+        mode === "response-stage" ? dispatchResponseStage : undefined,
+      );
+
+      if (mode === "response-stage") expect(dispatchResponseStage).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(404);
+      expect(response.headers.get("cache-control")).toBe(
+        "private, no-cache, no-store, max-age=0, must-revalidate",
+      );
+      expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(response.headers.get("x-config")).toBe("1");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      await expect(response.text()).resolves.toBe("Not Found");
+    },
+  );
+
   // Only the page handler marks a plain-text 404. A copy of the marker that
   // middleware stages on an ordinary page must not keep the request stage's
   // policy off it past a shared response stage.

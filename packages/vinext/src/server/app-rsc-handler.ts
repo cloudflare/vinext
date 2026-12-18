@@ -2935,12 +2935,22 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
 
     // Next.js answers the locale-detection redirect before it stages
     // next.config headers, so only the Pages route's own responses get them.
-    const markPagesResponse = (pagesResponse: Response): Response =>
-      dispatchPagesResponseStage
+    // The bridge's plain-text 404 keeps its never-cache policy over a
+    // next.config Cache-Control rule, which a single stage applies only when
+    // it finalizes the response, as Next.js's `is404Page` check sets it after
+    // the staged config headers (base-server.ts). Like an unmatched route's
+    // 404, it is reasserted after them.
+    const markPagesResponse = (renderedResponse: Response): Response => {
+      const pagesResponse =
+        notFoundRender === "plain-text"
+          ? withUnmatchedRouteCacheControl(renderedResponse)
+          : renderedResponse;
+      return dispatchPagesResponseStage
         ? markAppRscResponseConfigHeadersApplied(pagesResponse)
         : isLocaleRedirect(response)
           ? pagesResponse
           : markAppRscApplicationResponse(pagesResponse);
+    };
     const isRewritten = resolvedUrl !== originalResolvedUrl;
     const isPrerender = typeof process !== "undefined" && process.env?.VINEXT_PRERENDER === "1";
     if ((!pagesDataRequest || !isRewritten) && !isPrerender) {
