@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { build, transformWithOxc } from "vite-plus";
 import {
   COMMONJS_SYNTAX_CODE_FILTER,
+  isCommonJsClientModule,
   mayContainCommonJsSyntax,
 } from "../packages/vinext/src/plugins/commonjs-syntax.js";
 
@@ -187,5 +188,35 @@ describe("mayContainCommonJsSyntax", () => {
     expect(missed).toEqual([]);
     expect(transformed).toBeGreaterThan(0);
     expect(skipped).toBeGreaterThan(0);
+  });
+});
+
+// #1219: vinext converts these node_modules client modules before plugin-rsc's
+// `rsc:use-client`, which reads the directive from the parsed prologue and
+// only ESM exports.
+describe("isCommonJsClientModule", () => {
+  it.each([
+    ["tsc's output", `"use strict";\n'use client';\nexports.X = X;`],
+    [
+      "a comment before a directive's terminator",
+      `"use strict" /* c */; "use client"; exports.X = X;`,
+    ],
+    ["module.exports", `'use client'\nmodule.exports = () => 1;`],
+  ])("matches %s", (_name, code) => {
+    expect(isCommonJsClientModule(code)).toBe(true);
+  });
+
+  it.each([
+    [
+      "an ESM client module with a local require",
+      `"use client"; function require(x) { return { local: x }; } export const value = require("./dep").local;`,
+    ],
+    ["an import statement", `"use client"; import a from "a"; exports.x = a;`],
+    ["import.meta", `"use client"; exports.url = import.meta.url;`],
+    ["a directive after the prologue", `"use strict"; exports.X = 1; "use client";`],
+    ["a commented-out directive", `// "use client"\nexports.X = 1;`],
+    ["a syntax error", `"use client"; exports.X = ;`],
+  ])("skips %s", (_name, code) => {
+    expect(isCommonJsClientModule(code)).toBe(false);
   });
 });

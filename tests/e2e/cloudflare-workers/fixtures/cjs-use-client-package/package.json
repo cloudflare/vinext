@@ -1,0 +1,8 @@
+{
+  "name": "@vinext/e2e-cjs-use-client-package-cloudflare",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "tsc-cjs-use-client": "1.0.0"
+  }
+}

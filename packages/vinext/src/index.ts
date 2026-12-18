@@ -431,7 +431,7 @@ import {
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
-import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
+import { COMMONJS_SYNTAX_CODE_FILTER, isCommonJsClientModule } from "./plugins/commonjs-syntax.js";
 import {
   createRequireConditionResolutionPlugin,
   isConditionalRequireScriptModuleId,
@@ -2980,7 +2980,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       const projectLocal =
         !bundledDependency && !id.includes("/node_modules/") && !id.includes("\\node_modules\\");
       // A CommonJS "use client" module from node_modules (tsc's `exports.X =
-      // X`, like @next/third-parties) that is not pre-bundled. plugin-rsc's
+      // X`, like @next/third-parties) that is not pre-bundled. ESM client
+      // modules keep their own exports and are left alone. plugin-rsc's
       // `rsc:use-client` reads only ESM exports and drops the module body, so
       // in rsc it would become a client reference with no exports, and its
       // components would be undefined. Next.js proxies every CommonJS export.
@@ -2989,9 +2990,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       // shim's namespace (next/script) instead of its default export. Builds
       // bundle those two environments with Rolldown's own CommonJS interop.
       const clientReferenceCommonJs =
-        !projectLocal &&
-        (isDev || this.environment.name === "rsc") &&
-        getLeadingReactDirective(code) === "use client";
+        !projectLocal && (isDev || this.environment.name === "rsc") && isCommonJsClientModule(code);
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.

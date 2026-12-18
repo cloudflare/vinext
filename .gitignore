@@ -5,6 +5,10 @@ tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modul
 !tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modules/lib-cjs/**
 !tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modules/lib-esm/
 !tests/e2e/cloudflare-workers/fixtures/client-module-with-package-type/node_modules/lib-esm/**
+!tests/e2e/cloudflare-workers/fixtures/cjs-use-client-package/node_modules/
+tests/e2e/cloudflare-workers/fixtures/cjs-use-client-package/node_modules/*
+!tests/e2e/cloudflare-workers/fixtures/cjs-use-client-package/node_modules/tsc-cjs-use-client/
+!tests/e2e/cloudflare-workers/fixtures/cjs-use-client-package/node_modules/tsc-cjs-use-client/**
 !tests/fixtures/cf-app-basic/node_modules/
 tests/fixtures/cf-app-basic/node_modules/*
 !tests/fixtures/cf-app-basic/node_modules/module-identity-dependency/
@@ -21,6 +25,7 @@ dist/
 !packages/types/next/upstream/dist/**
 !tests/fixtures/optimize-imports-node-cjs/node_modules/*/dist/
 !tests/fixtures/cf-app-basic/node_modules/tsc-cjs-use-client/dist/
+!tests/e2e/cloudflare-workers/fixtures/cjs-use-client-package/node_modules/tsc-cjs-use-client/dist/
 out/
 *.tsbuildinfo
 .vite/
