@@ -9307,7 +9307,11 @@ describe("registerAppRouterPopstateListener", () => {
     let nextPriorEntry = 0;
     // The app's currententrychange listeners; one can stop the event with
     // stopImmediatePropagation(), as on a real NavigationCurrentEntryChangeEvent.
-    type EntryChangeEvent = { navigationType: string; stopImmediatePropagation(): void };
+    type EntryChangeEvent = {
+      isTrusted: boolean;
+      navigationType: string;
+      stopImmediatePropagation(): void;
+    };
     type EntryChangeListener = (event: EntryChangeEvent) => void;
     let entryChangeListeners: EntryChangeListener[] = [];
     const navigation = {
@@ -9325,6 +9329,7 @@ describe("registerAppRouterPopstateListener", () => {
       navigation.currentEntry = entry;
       let entryChangeStopped = false;
       const event = {
+        isTrusted: true,
         navigationType,
         stopImmediatePropagation() {
           entryChangeStopped = true;
@@ -9713,6 +9718,58 @@ describe("registerAppRouterPopstateListener", () => {
     expect(router.registration.hasMissedTraversal()).toBe(false);
     router.registration.moveLast();
     expect(router.handled).toEqual([]);
+  });
+
+  it("replays a traversal back from a startup push whose commit a navigate listener deferred", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    addFlushingListener(win, calls, () => router);
+    const historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation, win.historyPushes);
+    router = registerRouter(win, () => calls.push("router"), historyEntries);
+
+    // The precommitHandler commits the entry after pushState returned, so the
+    // patch isn't notified; its currententrychange is.
+    const commit = win.pushWithDeferredCommit({
+      __vinext_externalHistoryState: true,
+      __vinext_historyIndex: 1,
+    });
+    commit();
+    expect(router.registration.hasMissedTraversal()).toBe(false);
+
+    // Back to the activation entry; an earlier listener flushes the move.
+    win.traverseTo(0);
+
+    expect(calls).toEqual(["earlier", "router"]);
+    expect(router.handled).toMatchObject([{ state: { __vinext_historyIndex: 0 }, replayed: true }]);
+  });
+
+  it("replays a traversal back to an entry a nested push covered before its notification", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    // A before-interactive script's currententrychange listener, added before
+    // vinext's, pushes again from inside the outer push.
+    let nested = false;
+    win.addEntryChangeListener((event) => {
+      if (event.navigationType !== "push" || nested) return;
+      nested = true;
+      win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 2 });
+    });
+    addFlushingListener(win, calls, () => router);
+    const historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation, win.historyPushes);
+    router = registerRouter(win, () => calls.push("router"), historyEntries);
+
+    const outer = { __vinext_externalHistoryState: true, __vinext_historyIndex: 1 };
+    win.push(outer);
+    expect(nested).toBe(true);
+    expect(router.registration.hasMissedTraversal()).toBe(false);
+
+    // Back to the outer push's entry; an earlier listener flushes the move.
+    win.traverseTo(1);
+
+    expect(calls).toEqual(["earlier", "router"]);
+    expect(router.handled).toMatchObject([{ state: outer, replayed: true }]);
   });
 
   it("replays a traversal when a pre-boot wrapper flushes the move inside a push, then throws", () => {
