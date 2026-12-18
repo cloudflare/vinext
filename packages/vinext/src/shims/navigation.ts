@@ -881,9 +881,12 @@ export function useSelectedLayoutSegment(parallelRoutesKey?: string): string | n
   const segments = useSelectedLayoutSegments(parallelRoutesKey);
   if (segments.length === 0) return null;
 
-  return parallelRoutesKey === undefined || parallelRoutesKey === "children"
-    ? segments[0]
-    : segments[segments.length - 1];
+  const segment =
+    parallelRoutesKey === undefined || parallelRoutesKey === "children"
+      ? segments[0]
+      : segments[segments.length - 1];
+  // As in Next.js, a default.tsx in the slot isn't a selected segment.
+  return segment === "__DEFAULT__" ? null : segment;
 }
 
 /**
