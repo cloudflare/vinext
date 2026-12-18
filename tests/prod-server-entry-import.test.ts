@@ -251,7 +251,8 @@ describe("server entry import URL resolution", () => {
   // A stable symlink pointed at each build in turn, as deploys that switch a
   // `current` link do. The rebuilt entry has a real path of its own, so it is
   // a first import, and its require() must not return what Node cached for
-  // the link's path. Run in plain Node against the built prod-server, as
+  // the link's path, nor the previous target's when the link is switched
+  // while the entry is being imported. Run in plain Node against the built prod-server, as
   // --preserve-symlinks is a process flag.
   it.each([
     ["real paths", []],
@@ -262,6 +263,7 @@ describe("server entry import URL resolution", () => {
       const dir = makeTmpDir();
       const builds = path.resolve(import.meta.dirname, "fixtures/prod-server-rebuild/commonjs");
       fs.cpSync(builds, dir, { recursive: true });
+      fs.cpSync(builds, path.join(dir, "racing-builds"), { recursive: true });
       const link = path.join(dir, "current");
       const prodServer = pathToFileURL(
         path.resolve(import.meta.dirname, "../packages/vinext/dist/server/prod-server.js"),
@@ -278,6 +280,17 @@ describe("server entry import URL resolution", () => {
           const entry = await importServerEntryModule(entryPath);
           loaded.push([entry.loaded, entry.dependency]);
         }
+
+        // Pointed at the other build while the import is under way: the entry
+        // and its require() still come from one build.
+        const racing = ${JSON.stringify(path.join(dir, "racing"))};
+        const racingTargets = ${JSON.stringify(["build-1", "build-2"].map((build) => path.join(dir, "racing-builds", build)))};
+        fs.symlinkSync(racingTargets[0], racing, "junction");
+        const pending = importServerEntryModule(${JSON.stringify(path.join(dir, "racing", "entry.mjs"))});
+        fs.rmSync(racing, { force: true });
+        fs.symlinkSync(racingTargets[1], racing, "junction");
+        const raced = await pending;
+        loaded.push([raced.loaded, raced.dependency]);
         console.log(JSON.stringify(loaded));
       `;
       const { stdout } = await execFileAsync(process.execPath, [
@@ -288,6 +301,7 @@ describe("server entry import URL resolution", () => {
       ]);
       expect(JSON.parse(stdout)).toEqual([
         ["first", "first"],
+        ["second", "second"],
         ["second", "second"],
       ]);
     },

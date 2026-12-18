@@ -271,17 +271,6 @@ function runWithServerEntryRequire<T>(entryRequire: ServerEntryRequire, callback
   return serverEntryRequireStorage.run(entryRequire, callback);
 }
 
-/**
- * A `require` for a server entry, bound to the entry's real path, which the
- * entry's own imports resolve from. Node caches CommonJS resolutions by the
- * requiring module's path, so a `require` bound to a symlinked path would keep
- * returning the previous target's modules after the symlink is pointed at
- * another build.
- */
-function createServerEntryRequire(entryPath: string): ServerEntryRequire {
-  return createRequire(resolveCanonicalServerEntry(entryPath).href);
-}
-
 /** Content version of the per-build values module each leaf URL was last loaded from. */
 const loadedBuildValuesVersions = new Map<string, string>();
 /** The latest refresh of each leaf URL, so concurrent imports run one at a time. */
@@ -339,15 +328,40 @@ export async function importServerEntryModule(
   outputRoot: string = path.dirname(entryPath),
   // oxlint-disable-next-line typescript/no-explicit-any -- built entry modules are untyped, matching the previous inline `await import(...)`
 ): Promise<any> {
-  const entryRequire = createServerEntryRequire(entryPath);
+  return (await importServerEntry(entryPath, outputRoot)).module;
+}
+
+/**
+ * Import a built server entry, with the `require` it runs with, for the
+ * server to use at request time too.
+ *
+ * The `require` is bound to the real path the entry is imported under, which
+ * the entry's own imports resolve from. Node caches CommonJS resolutions by
+ * the requiring module's path, so a `require` bound to a symlinked path would
+ * keep returning the previous target's modules after the symlink is pointed
+ * at another build. It is derived from the entry's URL, never by resolving
+ * the path again, so a symlink switched meanwhile cannot pair the entry with
+ * another build's CommonJS.
+ */
+async function importServerEntry(
+  entryPath: string,
+  outputRoot: string,
+  // oxlint-disable-next-line typescript/no-explicit-any -- built entry modules are untyped
+): Promise<{ module: any; entryRequire: ServerEntryRequire }> {
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
+  const entryFileUrl = new URL(entryUrl);
+  entryFileUrl.search = "";
+  const entryRequire = createRequire(entryFileUrl);
   const load = () => runWithServerEntryRequire(entryRequire, () => import(entryUrl));
-  if (!entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) return load();
+  if (!entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
+    return { module: await load(), entryRequire };
+  }
   // The entry is imported under its real path, whose directory a symlinked
   // entry file does not share.
   const outputRoots = [outputRoot, path.dirname(entryPath), fileURLToPath(new URL(".", entryUrl))];
-  return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
+  const module = await importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
+  return { module, entryRequire };
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
@@ -1991,12 +2005,14 @@ async function startAppRouterServer(options: AppRouterServerOptions) {
   // next.config `compress: false` turns compression off, as in `next start`.
   const compress = compressOption && readServerCompress(serverDir);
 
-  // Import the RSC handler. importServerEntryModule uses the bare file://
+  // Import the RSC handler. importServerEntry uses the bare file://
   // URL so lazy chunks that import the entry back resolve to the same module
   // instance, and only cache-busts when this function runs again after a
   // rebuild to the same path (e.g. across test describe blocks).
-  const rscModule = await importServerEntryModule(rscEntryPath, serverDir);
-  const rscEntryRequire = createServerEntryRequire(rscEntryPath);
+  const { module: rscModule, entryRequire: rscEntryRequire } = await importServerEntry(
+    rscEntryPath,
+    serverDir,
+  );
   const rscHandler = resolveAppRouterHandler(rscModule.default);
   const workerEntry =
     rscModule.default && typeof rscModule.default === "object"
@@ -2531,12 +2547,14 @@ async function createPagesRouterRequestHandler(
     purpose,
   } = options;
 
-  // Import the server entry module. importServerEntryModule uses the bare
+  // Import the server entry module. importServerEntry uses the bare
   // file:// URL so lazy chunks that import the entry back resolve to the same
   // module instance, and only cache-busts when this function runs again after
   // a rebuild to the same output path.
-  const serverEntry = await importServerEntryModule(serverEntryPath, serverDir);
-  const serverEntryRequire = createServerEntryRequire(serverEntryPath);
+  const { module: serverEntry, entryRequire: serverEntryRequire } = await importServerEntry(
+    serverEntryPath,
+    serverDir,
+  );
   const {
     renderPage,
     handleApiRoute: handleApi,
