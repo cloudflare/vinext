@@ -993,7 +993,9 @@ function runtimeStaticDependencySpecifiers(
     try {
       program = parseProgram(code, { lang });
     } catch {
-      // Unparseable code has no `export {}` statements to collect.
+      // The prescan matched, but this fallback can't collect `export {}`
+      // statements from code it can't parse. The invalid module fails
+      // elsewhere, so skip it here.
     }
     for (const statement of program?.body ?? []) {
       if (statement.type !== "ExportNamedDeclaration" || !statement.source) continue;

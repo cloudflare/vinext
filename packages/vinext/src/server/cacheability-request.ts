@@ -404,7 +404,8 @@ async function drainProbeBody(response: Response, deadlineAt: number): Promise<s
     try {
       reader.releaseLock();
     } catch {
-      // The lock is already released, or the stream already errored.
+      // Best-effort cleanup: a failed release leaves nothing to undo, and the
+      // caller's own error or result matters more than this one.
     }
   }
 }
@@ -486,7 +487,8 @@ function continueCapturedBody(
     try {
       reader.releaseLock();
     } catch {
-      // The lock is already released, or the stream already errored.
+      // Best-effort cleanup: a failed release leaves nothing to undo, and the
+      // caller's own error or result matters more than this one.
     }
   };
   return new ReadableStream<Uint8Array>(
@@ -594,7 +596,8 @@ export async function captureCacheabilityAdmissionBody(
       try {
         reader.releaseLock();
       } catch {
-        // The lock is already released, or the stream already errored.
+        // Best-effort cleanup: a failed release leaves nothing to undo, and the
+        // caller's own error or result matters more than this one.
       }
     };
     try {

@@ -2,7 +2,8 @@
  * Oxlint rule: vinext/no-silent-catch.
  *
  * Reports a `catch` clause that drops the error without a word: its block is
- * empty, or holds nothing but a bare `return;`, and has no comment. A silent
+ * empty, or holds nothing but a bare `return;` (stray `;` empty statements
+ * don't count), and has no comment. A silent
  * catch hides real failures (a typo, a permissions error, a broken build
  * artifact) behind the fallback path, and leaves the next reader guessing
  * whether ignoring the error was deliberate.
@@ -27,7 +28,9 @@ export const noSilentCatch = defineRule({
   createOnce(context) {
     return {
       CatchClause(node) {
-        const statements = node.body.body;
+        const statements = node.body.body.filter(
+          (statement) => statement.type !== "EmptyStatement",
+        );
         const isSilent =
           statements.length === 0 ||
           (statements.length === 1 &&
