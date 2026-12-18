@@ -17,7 +17,10 @@ it.
 2. Decide on each one:
    - **In scope and right:** fix it, with a test when it is about behaviour.
    - **Wrong, or not worth it:** decline it, and say why in one or two
-     sentences. Declining is fine; the reviewer sees your reason.
+     sentences. Declining is fine; the reviewer sees your reason. The
+     reason is your own evidence, or a rule you name by its file and
+     section; never a decision you say the maintainers made, unless you can
+     link their comment.
    - **Past the issue** (a refactor, another bug, a new feature): leave it,
      and say so. If it has to be settled before this can merge, ask the
      maintainers. If it is worth doing later, note it as a follow-up, with
