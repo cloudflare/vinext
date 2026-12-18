@@ -1818,10 +1818,11 @@ function restoreEmbeddedHydrationNavigationContext(
   searchParams: SearchParamInput,
   params: Record<string, string | string[]>,
   searchParamsFromBrowser: boolean,
+  documentUrl: URL,
 ): void {
   restoreHydrationNavigationContext(
     pathname,
-    searchParamsFromBrowser ? window.location.search : searchParams,
+    searchParamsFromBrowser ? documentUrl.search : searchParams,
     params,
   );
 }
@@ -1969,7 +1970,22 @@ function recoverFromBadInitialRscResponse(reason: string): null {
   return null;
 }
 
-async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null> {
+/**
+ * The URL of the document being hydrated. A Back/Forward press before the
+ * popstate listener exists (see hasMissedTraversalBeforePopstateListener) has
+ * already moved window.location to the traversed-to entry, but the document,
+ * the payload it embeds and the query it hydrates with are still those of the
+ * entry it was loaded on: its Navigation API activation entry. The listener's
+ * replay then navigates to the traversed-to entry.
+ */
+function readHydrationDocumentUrl(): URL {
+  const activationUrl = hasMissedTraversalBeforePopstateListener()
+    ? getWindowNavigation()?.activation?.entry?.url
+    : null;
+  return new URL(activationUrl ?? window.location.href);
+}
+
+async function readInitialRscStream(documentUrl: URL): Promise<ReadableStream<Uint8Array> | null> {
   const vinext = getVinextBrowserGlobal();
   const runtimeRsc = getNavigationRuntime()?.bootstrap.rsc;
 
@@ -1981,7 +1997,7 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
     clearHardNavigationLoopGuard();
 
     if (runtimeRsc) {
-      applyRuntimeRscBootstrap(runtimeRsc);
+      applyRuntimeRscBootstrap(runtimeRsc, documentUrl);
       if (runtimeRsc.done) {
         registerNavigationRuntimeBootstrap({ rsc: undefined });
         return chunksToReadableStream(runtimeRsc.rsc);
@@ -2000,7 +2016,7 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
 
   const rscHeaders = createRscRequestHeaders();
   const rscResponse = await fetch(
-    await createRscRequestUrl(window.location.pathname + window.location.search, rscHeaders),
+    await createRscRequestUrl(documentUrl.pathname + documentUrl.search, rscHeaders),
     { credentials: "include", headers: rscHeaders },
   );
 
@@ -2049,14 +2065,14 @@ async function readInitialRscStream(): Promise<ReadableStream<Uint8Array> | null
     parseRenderedPathAndSearchHeader(
       rscResponse.headers.get(VINEXT_RENDERED_PATH_AND_SEARCH_HEADER),
     ),
-    window.location,
+    documentUrl,
   );
   restoreHydrationNavigationContext(rendered.pathname, rendered.search, params);
 
   return rscResponse.body;
 }
 
-function applyRuntimeRscBootstrap(rsc: NavigationRuntimeRscBootstrap): void {
+function applyRuntimeRscBootstrap(rsc: NavigationRuntimeRscBootstrap, documentUrl: URL): void {
   setClientRscCompatibilityId(rsc.compatibilityId);
   const params = rsc.params ?? {};
   if (rsc.params) {
@@ -2068,6 +2084,7 @@ function applyRuntimeRscBootstrap(rsc: NavigationRuntimeRscBootstrap): void {
       rsc.nav.searchParams,
       params,
       rsc.searchParamsFromBrowser === true,
+      documentUrl,
     );
   }
 }
@@ -2188,7 +2205,11 @@ async function main(): Promise<void> {
   }
 
   const initialRscBootstrap = getNavigationRuntime()?.bootstrap.rsc;
-  const rscStream = await readInitialRscStream();
+  // Read once, so the payload, its navigation context and the hydration
+  // snapshot all belong to the same URL, even when a traversal lands while
+  // the payload is fetched.
+  const documentUrl = readHydrationDocumentUrl();
+  const rscStream = await readInitialRscStream(documentUrl);
   // null signals that readInitialRscStream aborted hydration — either because
   // a reload is in flight (first-attempt recovery) or the endpoint is
   // persistently broken (post-reload). Bootstrap is a separate synchronous
@@ -2197,26 +2218,23 @@ async function main(): Promise<void> {
   // The recovery path reloads the document, which resets the "starting" claim;
   // this module instance is intentionally not eligible to retry bootstrap.
   if (rscStream === null) return;
-  bootstrapHydration(rscStream, devErrorOverlay, initialRscBootstrap);
+  bootstrapHydration(rscStream, devErrorOverlay, initialRscBootstrap, documentUrl.href);
 }
 
 function bootstrapHydration(
   rscStream: ReadableStream<Uint8Array>,
   devErrorOverlay: DevErrorOverlayModule | null,
   initialRscBootstrap: NavigationRuntimeRscBootstrap | undefined,
+  documentHref: string,
 ): void {
   const hydrationCachePublication = createHydrationCachePublication();
   const cacheGeneration = clientNavigationCacheGeneration;
   const [reactBranch, cacheBranch] = rscStream.tee();
-  // A Back/Forward press while main() awaited the initial RSC stream already
-  // moved the URL to another entry, but this payload is still the document's:
-  // the hydrated tree belongs to the URL the document was loaded on (its
-  // Navigation API activation entry), and the replay then navigates to the
-  // traversed-to entry, as Next.js's replay restores it.
+  // The hydrated tree belongs to documentHref (see readHydrationDocumentUrl),
+  // even after a Back/Forward press moved the URL to another entry; the
+  // replay then navigates to the traversed-to entry, as Next.js's replay
+  // restores it.
   const missedTraversalBeforeBootstrap = hasMissedTraversalBeforePopstateListener();
-  const documentHref =
-    (missedTraversalBeforeBootstrap ? getWindowNavigation()?.activation?.entry?.url : null) ??
-    window.location.href;
   const initialNavigationSnapshot = withLateRenderedSearch(
     createClientNavigationRenderSnapshot(
       documentHref,

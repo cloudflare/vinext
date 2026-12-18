@@ -64,15 +64,23 @@ test("a pushState made before hydration keeps the hydration commit's history sta
   expect(new URL(page.url()).pathname).toBe("/popstate-capture-guard/b");
 });
 
-// Navigates Home -> B on the client, then reloads B with its client modules
-// held, so history changes land before the reloaded document hydrates. Chrome
-// keeps both entries same-document across the reload (as in Next.js's
-// back-before-hydration test).
-async function reloadPageBHoldingClientModules(page: Page, baseURL: string | undefined) {
-  await page.goto(`${baseURL}/popstate-capture-guard`);
+// Navigates Home -> B (or C) on the client, then reloads that page with its
+// client modules held, so history changes land before the reloaded document
+// hydrates. Chrome keeps both entries same-document across the reload (as in
+// Next.js's back-before-hydration test).
+async function reloadPageBHoldingClientModules(
+  page: Page,
+  baseURL: string | undefined,
+  {
+    homeSearch = "",
+    linkName = "Go to B",
+    heading = "Page B",
+  }: { homeSearch?: string; linkName?: string; heading?: string } = {},
+) {
+  await page.goto(`${baseURL}/popstate-capture-guard${homeSearch}`);
   await waitForAppRouterHydration(page);
-  await page.getByRole("link", { name: "Go to B" }).click();
-  await expect(page.getByRole("heading", { name: "Page B" })).toBeVisible();
+  await page.getByRole("link", { name: linkName }).click();
+  await expect(page.getByRole("heading", { name: heading })).toBeVisible();
 
   let holding = true;
   const held: Array<() => void> = [];
@@ -81,7 +89,7 @@ async function reloadPageBHoldingClientModules(page: Page, baseURL: string | und
     await route.continue();
   });
   await page.reload({ waitUntil: "commit" });
-  await expect(page.getByRole("heading", { name: "Page B" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: heading })).toBeVisible();
   await page.evaluate(() => {
     (window as unknown as { __stayed: boolean }).__stayed = true;
   });
@@ -146,6 +154,46 @@ test("a pushState of copied App Router state before hydration gets fresh history
   ).toBe("string");
   await expect(page.getByRole("heading", { name: "Page B" })).toBeVisible();
   expect(page.url()).toBe(`${baseURL}/popstate-capture-guard/b?copied=1`);
+  expect(await page.evaluate(() => (window as unknown as { __stayed?: boolean }).__stayed)).toBe(
+    true,
+  );
+});
+
+// The traversal moves window.location before the reloaded document hydrates,
+// but the payload, and the query its client page hydrates with, are still the
+// document's. Page C is stored in production, so its document hides the query
+// and the browser supplies it. The replay then renders the traversed-to entry.
+test("Back before a reloaded client page hydrates hydrates the page with its own query", async ({
+  page,
+  baseURL,
+}) => {
+  const hydrationErrors: string[] = [];
+  page.on("console", (message) => {
+    if (message.type() === "error" && /hydrat/i.test(message.text())) {
+      hydrationErrors.push(message.text());
+    }
+  });
+  const releaseModules = await reloadPageBHoldingClientModules(page, baseURL, {
+    homeSearch: "?q=home",
+    linkName: "C with a query",
+    heading: "Page C",
+  });
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard/c?q=c`);
+  await page.goBack({ waitUntil: "commit" });
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?q=home`);
+  releaseModules();
+  await waitForAppRouterHydration(page);
+
+  await expect(page.getByRole("heading", { name: "Home" })).toBeVisible();
+  expect(page.url()).toBe(`${baseURL}/popstate-capture-guard?q=home`);
+  expect(
+    await page.evaluate(
+      () =>
+        (window as unknown as { __popstateCaptureQueries?: Array<string | undefined> })
+          .__popstateCaptureQueries,
+    ),
+  ).toEqual(["c"]);
+  expect(hydrationErrors).toEqual([]);
   expect(await page.evaluate(() => (window as unknown as { __stayed?: boolean }).__stayed)).toBe(
     true,
   );
