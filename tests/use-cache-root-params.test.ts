@@ -154,4 +154,42 @@ describe('"use cache" root-param entry generation', () => {
       runWithGenerateStaticParamsRootParams("/[lang]", {}, ["lang"], () => getRootParam("lang")),
     ).rejects.toThrow("the `lang` parameter was not provided by a parent `generateStaticParams`");
   });
+
+  it('keys a dev "use cache: private" parent by root params a reused child read', async () => {
+    // Like Next.js's `serveJoinedCacheEntry`, a private value reused within the
+    // request hands its root params to the private parent that reuses it, so
+    // the parent's persisted dev entry is keyed by them.
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const { registerCachedFunction, runWithPrivateCache } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { getRootParam, runWithRootParamsScope } =
+        await import("../packages/vinext/src/shims/root-params.js");
+
+      const child = registerCachedFunction(
+        async () => String(await getRootParam("lang")),
+        "test:dev-private-root-param-child",
+        "private",
+      );
+      let parentCalls = 0;
+      const parent = registerCachedFunction(
+        async () => `${await child()}:${++parentCalls}`,
+        "test:dev-private-root-param-parent",
+        "private",
+      );
+      // Each request reads the child before the parent reuses it.
+      const request = (lang: string) =>
+        runWithPrivateCache(() =>
+          runWithRootParamsScope({ lang }, async () => {
+            await child();
+            return parent();
+          }),
+        );
+
+      await expect(request("en")).resolves.toBe("en:1");
+      await expect(request("fr")).resolves.toBe("fr:2");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

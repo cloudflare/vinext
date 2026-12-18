@@ -500,9 +500,47 @@ export function clearPrivateCache(): void {
   }
 }
 
+/**
+ * A "use cache: private" result retained for the rest of the request, with the
+ * metadata collected alongside it.
+ */
+type PrivateCacheEntry<TResult> = {
+  result: TResult;
+  serialized?: SerializedCacheResult["cacheEntry"];
+  tags: readonly string[];
+  readRootParamNames?: ReadonlySet<string>;
+  life?: CacheLifeConfig;
+};
+
+/**
+ * Hand a retained private result's metadata to the enclosing cache scope, like
+ * Next.js's `serveJoinedCacheEntry` for a completed invocation: a private
+ * parent that reuses it then records the tags, root params and life its first
+ * execution would have. At the top level, the request already got them from
+ * that first execution.
+ */
+function replayPrivateCacheMetadata(entry: PrivateCacheEntry<unknown>): void {
+  const parentCtx = cacheContextStorage.getStore();
+  if (!parentCtx) return;
+  for (const tag of entry.tags) {
+    if (!parentCtx.tags.includes(tag)) parentCtx.tags.push(tag);
+  }
+  propagateRootParamNamesToParent(entry.readRootParamNames);
+  if (entry.life) propagateCacheLife(parentCtx, entry.life);
+}
+
 // ---------------------------------------------------------------------------
 // Development persistence for "use cache: private"
 // ---------------------------------------------------------------------------
+
+/**
+ * Whether this request was sent with `cache-control: no-cache` (as a hard
+ * reload is), which in dev bypasses persisted private entries, like Next.js's
+ * `shouldForceRevalidate`.
+ */
+function isDevNoCacheRequest(): boolean {
+  return getRequestHeadersAndCookies()?.headers.get("cache-control") === "no-cache";
+}
 
 // Ported from Next.js (server/use-cache/use-cache-wrapper.ts). Next-internal
 // cookies that must not vary the private cache key, since they're not part of
@@ -911,16 +949,19 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // "use cache: private" uses per-request in-memory cache. In dev, a miss
       // there reads through the persisted private store below, and what it
       // serves is retained for the rest of the request.
-      let retainPrivateResult:
-        | ((result: TResult, serialized: SerializedCacheResult["cacheEntry"]) => void)
-        | undefined;
+      let retainPrivateResult: ((entry: PrivateCacheEntry<TResult>) => void) | undefined;
+      // Like Next.js's `shouldForceRevalidate`, a dev request sent with
+      // `cache-control: no-cache` bypasses both the value retained earlier in
+      // the request and the dev store. It still executes and stores.
+      const forceRevalidateDevPrivate = isDevPrivate && isDevNoCacheRequest();
       if (cacheVariant === "private") {
         const privateCache = _getPrivateState()._privateCache!;
         const privateKey = cacheKey;
-        const privateHit = privateCache.get(privateKey) as
-          | { result: TResult; serialized?: SerializedCacheResult["cacheEntry"] }
-          | undefined;
+        const privateHit = forceRevalidateDevPrivate
+          ? undefined
+          : (privateCache.get(privateKey) as PrivateCacheEntry<TResult> | undefined);
         if (privateHit !== undefined) {
+          replayPrivateCacheMetadata(privateHit);
           // The private cache is heterogeneous across cached functions; the key
           // includes this function's stable id, so a hit belongs to this TResult.
           if (privateHit.serialized) {
@@ -936,11 +977,19 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Like Next.js, a draft mode request neither reads nor writes the dev store.
         if (!isDevPrivate || isDraftModeEnabled()) {
           const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
-          if (execution.cacheable) privateCache.set(privateKey, execution);
+          if (execution.cacheable) {
+            privateCache.set(privateKey, {
+              result: execution.result,
+              serialized: execution.serialized,
+              tags: execution.ctx.tags,
+              readRootParamNames: execution.ctx.readRootParamNames,
+              life: execution.effectiveLife,
+            } satisfies PrivateCacheEntry<TResult>);
+          }
           return execution.result;
         }
-        retainPrivateResult = (result, serialized) => {
-          if (serialized) privateCache.set(privateKey, { result, serialized });
+        retainPrivateResult = (entry) => {
+          if (entry.serialized) privateCache.set(privateKey, entry);
         };
       }
 
@@ -996,7 +1045,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // Passed to these reads and the writes below, so a handler can tell a write
       // filling what a read missed.
       const cacheRead = {};
-      if (!_hasPendingRevalidatedTag(softTags) && !_isOnDemandRevalidate()) {
+      if (
+        !_hasPendingRevalidatedTag(softTags) &&
+        !_isOnDemandRevalidate() &&
+        !forceRevalidateDevPrivate
+      ) {
         try {
           existing = await handler.get(cacheKey, {
             kind: "FETCH",
@@ -1185,7 +1238,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         }
 
         const finalResult = collectedResult ? collectedResult.result : result;
-        if (propagate) retainPrivateResult?.(finalResult, collectedResult?.cacheEntry ?? null);
+        if (propagate) {
+          retainPrivateResult?.({
+            result: finalResult,
+            serialized: collectedResult?.cacheEntry ?? null,
+            tags: ctx.tags,
+            readRootParamNames: rootParamNames,
+            life: effectiveLife,
+          });
+        }
         return finalResult;
       };
 
@@ -1209,9 +1270,15 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             { preserveServerReferences: true },
           );
           recordRequestScopedCacheControl(existing.cacheControl);
-          retainPrivateResult?.(result, {
-            body: existing.value.data.body,
-            headers: existing.value.data.headers,
+          retainPrivateResult?.({
+            result,
+            serialized: {
+              body: existing.value.data.body,
+              headers: existing.value.data.headers,
+            },
+            tags: existing.value.tags ?? [],
+            readRootParamNames: knownRootParamsByFunctionId.get(id),
+            life: existing.cacheControl && cacheControlToLife(existing.cacheControl),
           });
           if (existing.cacheState === "stale") {
             const staleEntry = existing;
@@ -1309,21 +1376,24 @@ function throwPrivateUseCacheOutsideRequestError(): never {
   throw error;
 }
 
-function recordRequestScopedCacheControl(cacheControl: CacheControlMetadata | undefined): void {
-  if (cacheControl === undefined) return;
-  // A hit must contribute the same claim its producing execution did — to the
-  // enclosing cache scope when nested, else to the request (like the MISS
-  // path's `propagateCacheLife`); otherwise the inner claim vanishes once the
-  // outer entry goes warm.
-  const life: CacheLifeConfig = {
+function cacheControlToLife(cacheControl: CacheControlMetadata): CacheLifeConfig {
+  return {
     // `false` is an indefinite lifetime and does not constrain the enclosing
     // scope's finite revalidation window.
     revalidate: cacheControl.revalidate === false ? undefined : cacheControl.revalidate,
     expire: cacheControl.expire,
     stale: cacheControl.stale,
   };
+}
+
+function recordRequestScopedCacheControl(cacheControl: CacheControlMetadata | undefined): void {
+  if (cacheControl === undefined) return;
+  // A hit must contribute the same claim its producing execution did — to the
+  // enclosing cache scope when nested, else to the request (like the MISS
+  // path's `propagateCacheLife`); otherwise the inner claim vanishes once the
+  // outer entry goes warm.
   const parentCtx = cacheContextStorage.getStore();
-  propagateCacheLife(parentCtx, life);
+  propagateCacheLife(parentCtx, cacheControlToLife(cacheControl));
 
   // A warm nested HIT must preserve the same dynamic-cache validation as the
   // MISS that produced it. The persisted cache-control fields already contain
@@ -1389,8 +1459,10 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   result: Awaited<ReturnType<T>>;
   cacheable: boolean;
   serialized?: SerializedCacheResult["cacheEntry"];
+  ctx: CacheContext;
+  effectiveLife: CacheLifeConfig;
 }> {
-  const { result, collectedResult } = await runCachedFunctionWithContext<
+  const { result, collectedResult, ctx, effectiveLife } = await runCachedFunctionWithContext<
     T,
     SerializedCacheResult<Awaited<ReturnType<T>>> | null
   >(fn, args, variant, (value) => serializeCacheResult(value, rsc));
@@ -1398,6 +1470,8 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
     result: collectedResult ? collectedResult.result : result,
     cacheable: collectedResult?.cacheEntry !== null,
     serialized: collectedResult?.cacheEntry,
+    ctx,
+    effectiveLife,
   };
 }
 

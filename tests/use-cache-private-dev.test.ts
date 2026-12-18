@@ -104,18 +104,47 @@ describe('"use cache: private" in dev', () => {
     const headers = testHeaders("transport");
     const initialValue = await renderValue(PAGE, headers);
 
-    // A browser reload adds `cache-control`/`pragma`, and `accept`/`sec-fetch-*`
+    // A browser reload adds `cache-control: max-age=0`, and `accept`/`sec-fetch-*`
     // differ between an HTML navigation and an RSC request for the same page.
     expect(
       await renderValue(PAGE, {
         ...headers,
         accept: "text/html",
-        "cache-control": "no-cache",
+        "cache-control": "max-age=0",
         pragma: "no-cache",
         "sec-fetch-dest": "document",
         "sec-fetch-mode": "navigate",
       }),
     ).toBe(initialValue);
+  }, 60_000);
+
+  it("bypasses the persisted entry for a no-cache request in dev", async () => {
+    const headers = testHeaders("no-cache");
+    const initialValue = await renderValue(PAGE, headers);
+
+    // Like Next.js's `shouldForceRevalidate`, `cache-control: no-cache` (a hard
+    // reload) ignores the persisted entry...
+    const freshValue = await renderValue(PAGE, { ...headers, "cache-control": "no-cache" });
+    expect(freshValue).not.toBe(initialValue);
+
+    // ...but still stores the fresh one, which an ordinary reload then serves.
+    expect(await renderValue(PAGE, headers)).toBe(freshValue);
+  }, 60_000);
+
+  it("tags a persisted parent with the tags of a child reused earlier in the request", async () => {
+    const headers = testHeaders("nested-tag");
+    const nestedPage = `${PAGE}/nested`;
+    // The page reads the child before the parent, so the parent's execution
+    // reuses the child's request-local value.
+    const initialValue = await renderValue(nestedPage, headers);
+    expect(await renderValue(nestedPage, headers)).toBe(initialValue);
+
+    const res = await fetch(`${baseUrl}${nestedPage}/revalidate`, { method: "POST" });
+    expect(res.status).toBe(200);
+
+    // The child's tag expired the parent's entry too, so it is regenerated
+    // rather than served stale.
+    expect(await renderValue(nestedPage, headers)).not.toBe(initialValue);
   }, 60_000);
 
   it("revalidates a persisted entry by tag in dev", async () => {
