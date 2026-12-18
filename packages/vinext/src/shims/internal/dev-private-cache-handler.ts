@@ -95,8 +95,11 @@ class DevPrivateCacheHandler implements CacheHandler {
     const expire = readCacheControlNumberField(ctx, "expire");
     const stale = readCacheControlNumberField(ctx, "stale");
     const lastModified = readCacheTimestamp(ctx, Date.now());
+    // The runtime stores the key in `data.url` too: count it once, like
+    // `MemoryCacheHandler.estimateEntrySize`.
+    const keyInValue = data?.kind === "FETCH" && data.data.url === key;
     const size =
-      key.length +
+      (keyInValue ? 0 : key.length) +
       (data?.kind === "FETCH" ? data.data.body.length + data.data.url.length : 0) +
       [...tags].reduce((sum, tag) => sum + tag.length, 0) +
       64;

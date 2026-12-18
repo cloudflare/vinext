@@ -2380,7 +2380,13 @@ export default {
 export default __appRscHandler;`
 }
 
+import { bumpDevHmrGeneration as __bumpDevHmrGeneration } from "vinext/shims/internal/dev-hmr-generation";
+
 if (import.meta.hot) {
+  // Every server edit that reaches this self-accepting entry re-evaluates it.
+  // Dev "use cache: private" keys carry this count, like Next.js's HMR refresh
+  // hash, so no persisted entry outlives a server edit.
+  __bumpDevHmrGeneration();
   import.meta.hot.accept();
 }
 `;

@@ -63,6 +63,7 @@ import {
 } from "./unified-request-context.js";
 import { getRequestHeadersAndCookies, isDraftModeEnabled, markDynamicUsage } from "./headers.js";
 import { getDevPrivateCacheHandler } from "./internal/dev-private-cache-handler.js";
+import { getDevHmrGeneration } from "./internal/dev-hmr-generation.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
 import {
   createPprFallbackShellSuspensePromise,
@@ -608,11 +609,12 @@ function computePrivateCacheKeyRequestSuffix(): string {
 }
 
 // Next.js keeps a persisted dev entry from outliving a code edit with the HMR
-// refresh hash in every cache key. Vinext has no such hash, but an edit makes
-// Vite re-evaluate the edited module and its importers, which registers their
-// cache functions again. Each registration takes a new number from this
-// counter (on globalThis, so it survives the re-evaluated runtime), and its
-// persisted private entries are keyed by it.
+// refresh hash in every cache key. Vinext keys dev private entries by the
+// dev-server-wide HMR generation, which the RSC entry bumps on every server
+// edit (see dev-hmr-generation.ts), and by a registration number: an edit
+// makes Vite re-evaluate the edited module and its importers, which registers
+// their cache functions again. Each registration takes a new number from this
+// counter (on globalThis, so it survives the re-evaluated runtime).
 const _DEV_REGISTRATION_COUNTER_KEY = Symbol.for("vinext.cacheRuntime.devRegistrationCounter");
 
 function nextDevRegistrationId(): number {
@@ -769,7 +771,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
   const isDev = isDevelopment();
   // "use cache: private" is persisted in dev, like Next.js, in a store of its
   // own that a data cache adapter can't replace. Its keys carry this
-  // registration's id, so an edit that re-evaluates the module misses.
+  // registration's id and the dev HMR generation, so a server edit misses.
   const isDevPrivate = isDev && cacheVariant === "private";
   const devRegistrationKey = isDevPrivate ? `:dev-registration:${nextDevRegistrationId()}` : "";
 
@@ -1020,7 +1022,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           : { builtInMissPastRevalidate: true };
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
-      if (isDevPrivate) cacheKey += devRegistrationKey + computePrivateCacheKeyRequestSuffix();
+      if (isDevPrivate) {
+        cacheKey +=
+          `${devRegistrationKey}:dev-hmr:${getDevHmrGeneration()}` +
+          computePrivateCacheKeyRequestSuffix();
+      }
       const coarseCacheKey = cacheKey;
       if (knownRootParamNames && rootParams) {
         cacheKey += computeRootParamsCacheKeySuffix(rootParams, knownRootParamNames);

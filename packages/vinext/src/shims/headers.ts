@@ -398,16 +398,22 @@ export function getHeadersContext(): HeadersContext | null {
 
 /**
  * The request's headers and cookies as `headers()` and `cookies()` read them
- * (Next-internal flight headers removed), without marking dynamic usage. Used
- * to scope development's persisted "use cache: private" entries.
+ * now (Next-internal flight headers removed), without marking dynamic usage.
+ * Used to scope development's persisted "use cache: private" entries, so the
+ * key reflects the same cookies the cached function sees: in a Server Action
+ * or Route Handler, that is the mutable jar once the action has created it.
  */
 export function getRequestHeadersAndCookies(): {
   headers: Headers;
-  cookies: ReadonlyMap<string, string>;
+  cookies: Iterable<readonly [string, string]>;
 } | null {
   const ctx = _getState().headersContext;
   if (!ctx || ctx.accessError) return null;
-  return { headers: _getReadonlyHeaders(ctx), cookies: ctx.cookies };
+  const cookies =
+    _areCookiesMutableInCurrentPhase() && ctx.mutableCookies
+      ? ctx.mutableCookies.getAll().map(({ name, value }) => [name, value] as const)
+      : ctx.cookies;
+  return { headers: _getReadonlyHeaders(ctx), cookies };
 }
 
 /** Serialize the effective request-cookie view, including middleware Set-Cookie overlays. */

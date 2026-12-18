@@ -15,6 +15,10 @@ import { APP_FIXTURE_DIR, startFixtureServer } from "./helpers.js";
 
 const PAGE = "/use-cache-private-dev-persist";
 const HMR_VALUE_FILE = path.join(APP_FIXTURE_DIR, "app/use-cache-private-dev-persist/hmr/value.ts");
+const HMR_GLOBAL_MARKER_FILE = path.join(
+  APP_FIXTURE_DIR,
+  "app/use-cache-private-dev-persist/hmr-global/marker.ts",
+);
 
 let server: ViteDevServer;
 let baseUrl: string;
@@ -221,5 +225,61 @@ describe('"use cache: private" in dev', () => {
     } finally {
       await writeFile(HMR_VALUE_FILE, original);
     }
+  }, 60_000);
+
+  it("does not serve a persisted entry after a server edit outside the function's imports", async () => {
+    const original = await readFile(HMR_GLOBAL_MARKER_FILE, "utf8");
+    const headers = testHeaders("hmr-global");
+    const hmrPage = `${PAGE}/hmr-global`;
+    const renderHmrPage = async () => {
+      const res = await fetch(`${baseUrl}${hmrPage}`, { headers });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      return {
+        module: html.match(/<p id="module">([^<]*)<\/p>/)?.[1],
+        value: html.match(/<p id="value">([^<]*)<\/p>/)?.[1],
+      };
+    };
+    try {
+      const initial = await renderHmrPage();
+      expect(initial).toEqual({ module: "initial", value: expect.stringMatching(/^initial:/) });
+      expect((await renderHmrPage()).value).toBe(initial.value);
+
+      // The module defining the cached function doesn't import the edited one,
+      // so it isn't re-evaluated. Like Next.js's HMR refresh hash, any server
+      // edit must still keep the old entry from being served.
+      await writeFile(HMR_GLOBAL_MARKER_FILE, original.replace('"initial"', '"edited"'));
+
+      let edited = initial;
+      await expect
+        .poll(
+          async () => {
+            edited = await renderHmrPage();
+            return edited.module;
+          },
+          { timeout: 15_000, interval: 100 },
+        )
+        .toBe("edited");
+      expect(edited.value).toMatch(/^edited:/);
+    } finally {
+      await writeFile(HMR_GLOBAL_MARKER_FILE, original);
+    }
+  }, 60_000);
+
+  it("keys a persisted entry by the cookies a Route Handler set before it ran", async () => {
+    const headers = testHeaders("handler-cookies", { cookie: "use-cache-private-cookie=a" });
+    const readValue = async (route: "set" | "read") => {
+      const res = await fetch(`${baseUrl}${PAGE}/cookies/${route}`, { headers });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { value: string }).value;
+    };
+
+    // The handler sets the cookie before the private function reads it, so the
+    // function sees the new value...
+    const fromSet = await readValue("set");
+    expect(fromSet).toMatch(/^set-by-handler:/);
+
+    // ...and its entry must not be served to a request carrying the old one.
+    expect(await readValue("read")).toMatch(/^a:/);
   }, 60_000);
 });
