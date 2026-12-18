@@ -39,6 +39,7 @@
  */
 import React, { type ComponentType, type ReactNode } from "react";
 import { withScriptNonce } from "vinext/shims/script-nonce-context";
+import type { StyledJsxCollector } from "vinext/shims/internal/styled-jsx-collector";
 // Static import so the identity comparison below is established once at
 // module evaluation. A previous version used `await import(...)` per request
 // and was flagged by reviewers as unnecessary work — and worse, it left a
@@ -114,6 +115,12 @@ type DocumentRenderPageInput = {
   initialStylesheetHrefs?: ReadonlySet<string> | undefined;
   /** Extra `DocumentContext` fields (pathname/query/asPath). */
   context?: Record<string, unknown> | undefined;
+  /**
+   * The render's styled-jsx collector. `renderPage` wraps the page tree in
+   * it, `defaultGetInitialProps` returns its styles, and styles left in it
+   * after `getInitialProps` are prepended to the page HTML, as in Next.js.
+   */
+  styledJsx?: StyledJsxCollector | undefined;
 };
 
 /**
@@ -190,7 +197,8 @@ export async function runDocumentRenderPage(
   ): Promise<{ html: string; head: ReactNode[] }> => {
     const enhancers: RenderPageEnhancers =
       typeof opts === "function" ? { enhanceComponent: opts } : opts;
-    const enhancedElement = enhancePageElement(enhancers);
+    const pageElement = enhancePageElement(enhancers);
+    const enhancedElement = input.styledJsx ? input.styledJsx.wrap(pageElement) : pageElement;
     // Nonce responsibility lives here so prod and dev produce identical
     // output — callers' `enhancePageElement` must not apply it themselves.
     const wrapped = withScriptNonce(
@@ -209,7 +217,10 @@ export async function runDocumentRenderPage(
     // forward to `ctx.renderPage` (the styled-components / emotion pattern)
     // also work through the defaultGetInitialProps helper below.
     renderPage,
-    defaultGetInitialProps: async (ctx: { renderPage: typeof renderPage }) => {
+    defaultGetInitialProps: async (
+      ctx: { renderPage: typeof renderPage },
+      options: { nonce?: string } = {},
+    ) => {
       // Mirrors Next.js's `ctx.defaultGetInitialProps`: wrap App in an
       // identity enhancer so renderPage is still invoked even when a user
       // doesn't pass any enhancers themselves.
@@ -217,7 +228,8 @@ export async function runDocumentRenderPage(
         // oxlint-disable-next-line @typescript-eslint/no-explicit-any
         enhanceApp: (App) => (props: any) => React.createElement(App, props),
       });
-      return { html: result.html, head: result.head ?? [], styles: undefined };
+      const styles = input.styledJsx?.takeStyles(options.nonce || input.scriptNonce);
+      return { html: result.html, head: result.head ?? [], styles };
     },
     ...input.context,
   });
@@ -248,5 +260,8 @@ export async function runDocumentRenderPage(
     );
   }
 
-  return { status: "rendered", bodyHtml: docInitialProps.html, stylesHTML, docProps, head };
+  // Next.js prepends styles that `getInitialProps` left in the registry to
+  // the page HTML (`rawStyledJsxInsertedHTML + content`).
+  const bodyHtml = (input.styledJsx?.takeStylesHTML() ?? "") + docInitialProps.html;
+  return { status: "rendered", bodyHtml, stylesHTML, docProps, head };
 }

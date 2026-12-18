@@ -2,6 +2,7 @@ import React, { type ComponentType, type ReactNode } from "react";
 import type { VinextNextData } from "../client/vinext-next-data.js";
 import type { CachedPagesValue } from "vinext/shims/cache-handler";
 import { withScriptNonce } from "vinext/shims/script-nonce-context";
+import { createStyledJsxCollector } from "vinext/shims/internal/styled-jsx-collector";
 import { getCdnCacheAdapter } from "vinext/shims/cdn-cache";
 import { markRouteCacheabilityExplicitResponsePolicy } from "vinext/shims/cacheability-classification";
 import { getRequestExecutionContext } from "vinext/shims/request-context";
@@ -440,6 +441,7 @@ async function buildPagesCompositeStream(
   bodyStream: ReadableStream<Uint8Array>,
   shellPrefix: string,
   shellSuffix: string,
+  getBodyTail: () => string,
 ): Promise<ReadableStream<Uint8Array>> {
   const encoder = new TextEncoder();
 
@@ -458,7 +460,7 @@ async function buildPagesCompositeStream(
       } finally {
         reader.releaseLock();
       }
-      controller.enqueue(encoder.encode(shellSuffix));
+      controller.enqueue(encoder.encode(getBodyTail() + shellSuffix));
       controller.close();
     },
   });
@@ -494,6 +496,8 @@ async function writePagesIsrCache(options: {
   routePattern: string;
   shellPrefix: string;
   shellSuffix: string;
+  /** HTML that ends the body, read once the body stream is complete. */
+  getBodyTail: () => string;
   status: number;
   stream: ReadableStream<Uint8Array>;
   setCache: RenderPagesPageResponseOptions["isrSet"];
@@ -503,7 +507,7 @@ async function writePagesIsrCache(options: {
     options.cacheKey,
     {
       kind: "PAGES",
-      html: options.shellPrefix + bodyHtml + options.shellSuffix,
+      html: options.shellPrefix + bodyHtml + options.getBodyTail() + options.shellSuffix,
       pageData: options.pageData,
       headers: undefined,
       status: options.status,
@@ -593,9 +597,12 @@ export async function renderPagesPageResponse(
   // `withScriptNonce` and `styles` rendering) lives in the shared helper so
   // prod and dev stay in lockstep.
   const traceDocument = options.traceDocument ?? ((callback) => callback());
+  // Like Next.js, every Pages render collects its styled-jsx styles.
+  const styledJsx = createStyledJsxCollector();
   const documentResult = await traceDocument(async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent: options.DocumentComponent,
+      styledJsx,
       enhancePageElement: options.enhancePageElement,
       renderToReadableStream: options.renderToReadableStream,
       // Render the collected `styles` fragment with the plain stream renderer
@@ -636,7 +643,7 @@ export async function renderPagesPageResponse(
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
       const pageElement = withScriptNonce(
-        React.createElement(React.Fragment, null, options.createPageElement(renderProps)),
+        styledJsx.wrap(options.createPageElement(renderProps)),
         options.scriptNonce,
         options.initialStylesheetHrefs,
       );
@@ -673,10 +680,21 @@ export async function renderPagesPageResponse(
   // `styles` returned by `_document.getInitialProps()` (e.g. collected
   // styled-components / emotion <style> tags) is already rendered to a string
   // by the shared helper, ready to merge into the SSR head.
-  if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
+  // Without that hook, Next.js renders the styled-jsx styles as the Document
+  // `styles`. Next.js renders the whole body first; streamed Suspense
+  // boundaries that register styles after the shell get them at the end of
+  // the body below.
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : styledJsx.takeStylesHTML();
+  if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
-    tailHeadHTML += documentRenderPage.stylesHTML;
+    tailHeadHTML += stylesHTML;
   }
+  // Both tee branches end with the render, and the first takes the styles.
+  let bodyTail: string | undefined;
+  const getBodyTail = () => (bodyTail ??= styledJsx.takeStylesHTML());
   const { prefix: shellPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
     fontHeadHTML,
     nextDataScript,
@@ -731,6 +749,7 @@ export async function renderPagesPageResponse(
       setCache: options.isrSet,
       shellPrefix,
       shellSuffix,
+      getBodyTail,
       // Next.js stores no status for a Pages entry, so one that `_app` or
       // `_document` set on its res never replays from the cache.
       status: options.isStaticPropsRoute ? (options.statusCode ?? 200) : finalStatus,
@@ -765,6 +784,7 @@ export async function renderPagesPageResponse(
     responseBodyStream,
     shellPrefix,
     shellSuffix,
+    getBodyTail,
   );
 
   // Capture user-set Cache-Control (from getServerSideProps's res.setHeader)
