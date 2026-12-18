@@ -223,6 +223,8 @@ export function createLayoutOwnedGlobalCssPlugin(
   let pagesConsumerScan: Promise<void> | null = null;
   let pagesConsumerScanState: "idle" | "scanning" | "complete" = "idle";
   let pagesScanIsConservative = false;
+  // RSC import targets, checked at the end of the RSC build for externals.
+  const rscImportedIds = new Set<string>();
 
   function isPagesServerEnvironment(environment: { name: string } | undefined): boolean {
     return environment !== undefined && environment.name !== "client" && environment.name !== "rsc";
@@ -316,6 +318,40 @@ export function createLayoutOwnedGlobalCssPlugin(
     imports.add(importedId);
     addImport(importer, importedId, false);
     if (pagesConsumers.has(importer)) markPagesConsumer(importedId);
+  }
+
+  function recordRscModule(
+    importer: string,
+    importedIds: readonly string[],
+    dynamicallyImportedIds: readonly string[],
+  ): void {
+    const importerPath = path.resolve(cleanModuleId(importer));
+    if (
+      isDescendantPath(importerPath, path.resolve(getAppDir())) &&
+      isAppSharedOwner(importerPath)
+    ) {
+      addOwners(importer, [path.dirname(importerPath)]);
+    }
+
+    for (const importedId of importedIds) {
+      if (importedId.startsWith("\0")) continue;
+      const importedPath = cleanModuleId(importedId);
+      if (!path.isAbsolute(importedPath)) continue;
+      addImport(importer, importedId);
+      if (
+        STYLESHEET_RE.test(importedPath) &&
+        !CSS_MODULE_RE.test(importedPath) &&
+        !hasNonStylesheetQuery(importedId)
+      ) {
+        globalStylesheets.add(importedId);
+      }
+      addOwners(importedId, moduleOwners.get(graphModuleId(importer)) ?? []);
+      rscImportedIds.add(importedId);
+    }
+
+    for (const importedId of dynamicallyImportedIds) {
+      if (!importedId.startsWith("\0")) addImport(importer, importedId, false);
+    }
   }
 
   function allConsumersInheritOwner(moduleId: string, owner: string, appDir: string): boolean {
@@ -546,25 +582,43 @@ export function createLayoutOwnedGlobalCssPlugin(
       }
     },
 
+    moduleParsed(moduleInfo) {
+      // The RSC graph comes from the ids Rolldown already resolved, so recording
+      // it doesn't resolve every import a second time.
+      if (this.environment?.name !== "rsc") return;
+      recordRscModule(moduleInfo.id, moduleInfo.importedIds, moduleInfo.dynamicallyImportedIds);
+    },
+
+    async buildEnd() {
+      if (this.environment?.name !== "rsc") return;
+      // Every module is loaded by now, so an imported id without code is
+      // external: scan its sources for the stylesheets it imports.
+      for (const importedId of rscImportedIds) {
+        const moduleInfo = this.getModuleInfo(importedId);
+        if (moduleInfo && moduleInfo.code !== null) continue;
+        try {
+          await scanExternalModule(this, importedId);
+        } catch {
+          pagesScanIsConservative = true;
+        }
+      }
+      rscImportedIds.clear();
+    },
+
     async resolveDynamicImport(source, importer) {
       if (typeof source !== "string" || !importer) return null;
+      if (!isPagesServerEnvironment(this.environment)) return null;
       const resolved = await this.resolve(source, importer, { skipSelf: true });
       if (!resolved || resolved.id.startsWith("\0")) return null;
-      if (this.environment?.name === "rsc") {
-        addImport(importer, resolved.id, false);
-        return null;
-      } else if (isPagesServerEnvironment(this.environment)) {
-        const pagesDir = getPagesDir();
-        if (!pagesDir) return resolved;
-        const normalizedPagesDir = path.resolve(pagesDir);
-        const importerId = graphModuleId(importer);
-        if (isDescendantPath(path.resolve(cleanModuleId(importer)), normalizedPagesDir)) {
-          markPagesConsumer(importer);
-        }
-        if (pagesConsumers.has(importerId)) addPagesImport(importer, resolved.id);
-        return resolved;
+      const pagesDir = getPagesDir();
+      if (!pagesDir) return resolved;
+      const normalizedPagesDir = path.resolve(pagesDir);
+      const importerId = graphModuleId(importer);
+      if (isDescendantPath(path.resolve(cleanModuleId(importer)), normalizedPagesDir)) {
+        markPagesConsumer(importer);
       }
-      return null;
+      if (pagesConsumers.has(importerId)) addPagesImport(importer, resolved.id);
+      return resolved;
     },
 
     async resolveId(source, importer) {
@@ -584,37 +638,6 @@ export function createLayoutOwnedGlobalCssPlugin(
         if (isPagesRoute) markPagesConsumer(importer);
         addPagesImport(importer, resolved.id);
         return null;
-      }
-
-      if (this.environment?.name === "rsc") {
-        if (isDescendantPath(importerPath, normalizedAppDir) && isAppSharedOwner(importerPath)) {
-          addOwners(importer, [path.dirname(importerPath)]);
-        }
-
-        const resolved = await this.resolve(source, importer, { skipSelf: true });
-        if (!resolved || resolved.id.startsWith("\0")) return null;
-
-        const resolvedPath = cleanModuleId(resolved.id);
-        if (!path.isAbsolute(resolvedPath)) return null;
-        const isGlobalStylesheet =
-          STYLESHEET_RE.test(resolvedPath) && !CSS_MODULE_RE.test(resolvedPath);
-        addImport(importer, resolved.id);
-
-        const isStylesheetImport =
-          isGlobalStylesheet && !isNonStylesheetImport(source, resolved.id);
-        if (isStylesheetImport) {
-          globalStylesheets.add(resolved.id);
-        }
-        addOwners(resolved.id, moduleOwners.get(graphModuleId(importer)) ?? []);
-        if (resolved.external) {
-          try {
-            await scanExternalModule(this, resolved.id);
-          } catch {
-            pagesScanIsConservative = true;
-          }
-        }
-
-        return isStylesheetImport ? resolved : null;
       }
 
       if (this.environment?.name !== "client") return null;
