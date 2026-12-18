@@ -137,6 +137,14 @@ type NavigationHistoryEntryLike = { readonly key: string };
 export type NavigationLike = {
   readonly activation?: { readonly entry?: NavigationHistoryEntryLike | null } | null;
   readonly currentEntry?: NavigationHistoryEntryLike | null;
+  addEventListener?(
+    type: "currententrychange",
+    listener: (event: { readonly navigationType?: string | null }) => void,
+  ): void;
+  removeEventListener?(
+    type: "currententrychange",
+    listener: (event: { readonly navigationType?: string | null }) => void,
+  ): void;
 };
 
 // Only entries the router can restore are replayed: the ones it wrote, and the
@@ -161,7 +169,10 @@ function isRouterHistoryState(state: unknown): boolean {
 // traversal when the Navigation API shows the current entry isn't the last one
 // the router saw (the activation entry, or the entry of the last popstate the
 // early listener handled) and the router can restore it. Without the Navigation
-// API the traversal is left unhandled, as in Next.js.
+// API the traversal is left unhandled, as in Next.js. A pushState/replaceState
+// before the move (from an earlier passive effect) is no traversal, so its
+// entry counts as seen: Next.js installs its History patch and its check in the
+// same effect, so such a write is never replayed there either.
 export function registerAppRouterPopstateListener(
   target: PopstateListenerTarget,
   listener: (event: PopStateEvent) => void,
@@ -172,7 +183,16 @@ export function registerAppRouterPopstateListener(
   },
 ): AppRouterPopstateListenerRegistration {
   let isMoved = false;
-  let handledEntryKey = deps.getNavigation()?.activation?.entry?.key;
+  const navigation = deps.getNavigation();
+  let handledEntryKey = navigation?.activation?.entry?.key;
+
+  // Fired synchronously by pushState/replaceState, with their type; a
+  // traversal fires it as "traverse", before its popstate.
+  const onCurrentEntryChange = (event: { readonly navigationType?: string | null }): void => {
+    if (event.navigationType === "traverse") return;
+    handledEntryKey = deps.getNavigation()?.currentEntry?.key ?? handledEntryKey;
+  };
+  navigation?.addEventListener?.("currententrychange", onCurrentEntryChange);
 
   const earlyListener = (event: Event): void => {
     // Before the listener runs: its handling can flush the move.
@@ -198,6 +218,7 @@ export function registerAppRouterPopstateListener(
     moveLast() {
       if (isMoved) return;
       isMoved = true;
+      navigation?.removeEventListener?.("currententrychange", onCurrentEntryChange);
       target.removeEventListener("popstate", earlyListener);
       target.addEventListener("popstate", lateListener);
       if (hasMissedTraversal()) {

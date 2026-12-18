@@ -9300,7 +9300,25 @@ describe("registerAppRouterPopstateListener", () => {
     let stopped = false;
     let nextKey = 1;
     const activationEntry = { key: "entry-0" };
-    const navigation = { activation: { entry: activationEntry }, currentEntry: activationEntry };
+    type EntryChangeListener = (event: { navigationType: string }) => void;
+    let entryChangeListeners: EntryChangeListener[] = [];
+    const navigation = {
+      activation: { entry: activationEntry },
+      currentEntry: activationEntry,
+      addEventListener(type: "currententrychange", listener: EntryChangeListener) {
+        entryChangeListeners = [...entryChangeListeners, listener];
+      },
+      removeEventListener(type: "currententrychange", listener: EntryChangeListener) {
+        entryChangeListeners = entryChangeListeners.filter((candidate) => candidate !== listener);
+      },
+    };
+    const changeEntry = (entry: { key: string }, navigationType: string) => {
+      navigation.currentEntry = entry;
+      for (const listener of entryChangeListeners) listener({ navigationType });
+    };
+    const entries: Array<{ entry: { key: string }; state: unknown }> = [
+      { entry: activationEntry, state: { __vinext_historyIndex: 0 } },
+    ];
     let historyState: unknown = { __vinext_historyIndex: 0 };
     const target = {
       addEventListener(type: "popstate", listener: Listener) {
@@ -9347,7 +9365,21 @@ describe("registerAppRouterPopstateListener", () => {
       // Moves history to a new entry with this state, then dispatches its
       // popstate.
       traverse(state: unknown = { __vinext_historyIndex: nextKey }) {
-        navigation.currentEntry = { key: `entry-${nextKey++}` };
+        changeEntry({ key: `entry-${nextKey++}` }, "traverse");
+        historyState = state;
+        return dispatchPopstate(Object.assign(new Event("popstate"), { state }));
+      },
+      // history.pushState: a new entry, with no popstate.
+      push(state: unknown) {
+        const entry = { key: `entry-${nextKey++}` };
+        entries.push({ entry, state });
+        historyState = state;
+        changeEntry(entry, "push");
+      },
+      // history.back() to an entry made earlier, then its popstate.
+      traverseTo(index: number) {
+        const { entry, state } = entries[index];
+        changeEntry(entry, "traverse");
         historyState = state;
         return dispatchPopstate(Object.assign(new Event("popstate"), { state }));
       },
@@ -9495,6 +9527,33 @@ describe("registerAppRouterPopstateListener", () => {
 
     expect(calls).toEqual(["earlier", "router"]);
     expect(router.handled).toMatchObject([{ state, replayed: true }]);
+  });
+
+  it("doesn't replay a pushState before the move, which is no traversal", () => {
+    const win = createWindowLike();
+    const router = registerRouter(win);
+
+    // A child's passive effect runs before the effect that moves the listener.
+    win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
+    router.registration.moveLast();
+
+    expect(router.handled).toEqual([]);
+  });
+
+  it("replays a traversal back to an entry pushed before the move", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    addFlushingListener(win, calls, () => router);
+    router = registerRouter(win, () => calls.push("router"));
+
+    const pushed = { __vinext_externalHistoryState: true, __vinext_historyIndex: 1 };
+    win.push(pushed);
+    win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 2 });
+    win.traverseTo(1);
+
+    expect(calls).toEqual(["earlier", "router"]);
+    expect(router.handled).toMatchObject([{ state: pushed, replayed: true }]);
   });
 
   it("doesn't replay a traversal to an entry vinext didn't write", () => {
