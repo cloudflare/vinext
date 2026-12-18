@@ -194,6 +194,7 @@ describe("matchRemotePattern", () => {
   });
 
   it("should match hostname pattern with single asterisk by itself", () => {
+    // lgtm[js/incomplete-hostname-regexp] — a remotePatterns glob, not a regex: matchRemotePattern escapes its literal dots
     const p = { hostname: "avatars.*.example.com" } as const;
     expect(m(p, new URL("https://com"))).toBe(false);
     expect(m(p, new URL("https://example.com"))).toBe(false);
