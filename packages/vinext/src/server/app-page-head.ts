@@ -1683,22 +1683,38 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
     createHiddenHeadBranch(hidden, slots[hidden.parallelRouteIndex], options.params, routeSegments),
   );
   // The shown items' places, as the final step gets them (below), before any
-  // of their metadata is known, and each hidden branch's after its slot's:
+  // of their metadata is known, and each hidden branch's own items where
+  // walkAppPageHead visits them: after the layouts it shares with its slot.
   // Next.js's tree holds it, so its files run before any generateMetadata()
   // too, with its own params.
-  const slotSources = slots.map((slot) =>
-    createSlotMetadataSources([slot], [slot.segments.map(() => null)]),
-  );
-  for (const hidden of options.hiddenParallelRoutes ?? []) {
+  const hiddenSources = (options.hiddenParallelRoutes ?? []).map((hidden, index) => {
+    const { parallelRouteIndex, segments, sharedLayoutCount } = hiddenBranches[index];
     const branch = createParallelRouteHeadBranch(hidden.route, options.params, routeSegments);
     const hiddenBranchParams = hidden.route.params ?? options.fileMetadataParams ?? options.params;
-    const sources = createSlotMetadataSources([branch], [branch.segments.map(() => null)]).map(
-      (source) => ({ ...source, hiddenBranchParams }),
+    const sources = createSlotMetadataSources(
+      [{ ...branch, segments }],
+      [segments.map(() => null)],
+    ).map((source) => ({ ...source, hiddenBranchParams }));
+    return { parallelRouteIndex, sharedLayoutCount, sources };
+  });
+  const hiddenSourcesAt = (parallelRouteIndex: number, layoutCount: number) =>
+    hiddenSources.flatMap((hidden) =>
+      hidden.parallelRouteIndex === parallelRouteIndex && hidden.sharedLayoutCount === layoutCount
+        ? hidden.sources
+        : [],
     );
-    const slotIndex = hidden.parallelRouteIndex in slots ? hidden.parallelRouteIndex : -1;
-    if (slotIndex === -1) slotSources.push(sources);
-    else slotSources[slotIndex] = [...slotSources[slotIndex], ...sources];
-  }
+  const slotSources = slots.flatMap((slot, slotIndex) => {
+    const shown = createSlotMetadataSources([slot], [slot.segments.map(() => null)]);
+    let layoutCount = 0;
+    const sources = slot.segments.flatMap((segment, segmentIndex) => {
+      const before = hiddenSourcesAt(slotIndex, layoutCount);
+      if (!segment.page) layoutCount++;
+      return [...before, shown[segmentIndex]];
+    });
+    return slot.segments.at(-1)?.page
+      ? sources
+      : [...sources, ...hiddenSourcesAt(slotIndex, layoutCount)];
+  });
   const branchFiles = startBranchImageFiles(options, headDataCache, [
     ...createMetadataSources(
       layoutInputs.map(() => null),
@@ -1707,7 +1723,8 @@ function prepareAppPageHeadInner<TModule extends AppPageHeadModule>(
       null,
       Boolean(options.pageModule),
     ),
-    ...slotSources.flat(),
+    ...slotSources,
+    ...hiddenSourcesAt(-1, 0),
   ]);
   const outletIndex =
     options.outletParallelRouteIndex != null && options.outletParallelRouteIndex in slots

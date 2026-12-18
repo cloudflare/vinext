@@ -3331,25 +3331,30 @@ describe("app page head resolution", () => {
     // app/feed/@modal/(.)photo/[id]/page.tsx, is still part of the tree
     // Next.js resolves, so its files run first, with the intercept's params.
     describe("a hidden intercept branch", () => {
-      const slots = {
-        "modal@feed/@modal": {
-          layoutIndex: 1,
-          name: "modal",
-          page: { metadata: { title: "modal" } },
-          pageDirectorySegments: [],
-          pageTreePosition: 0,
-          routeSegments: [],
-        },
-      };
+      // The shown slot page is app/feed/@modal/page.tsx, or with
+      // `shownPageSegments` one in a route group, such as (shown)/page.tsx.
+      // With `slotLayout`, app/feed/@modal/layout.tsx is shared by both.
       const prepareFeed = (
         metadataRoutes: ReturnType<typeof imageFile>[],
         generateMetadata: () => Promise<unknown>,
+        { shownPageSegments = [] as string[], slotLayout = false } = {},
       ) => {
+        const layout = slotLayout ? { metadata: { description: "modal layout" } } : null;
         const inputs = {
           layoutTreePositions: [0, 1],
           params: {},
           routeSegments: ["feed"],
-          slots,
+          slots: {
+            "modal@feed/@modal": {
+              layout,
+              layoutIndex: 1,
+              name: "modal",
+              page: { metadata: { title: "modal" } },
+              pageDirectorySegments: shownPageSegments,
+              pageTreePosition: shownPageSegments.length,
+              routeSegments: [],
+            },
+          },
         };
         const shown = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>(inputs);
         const intercept = resolveActiveParallelRouteHeadInputs<Record<string, unknown>>({
@@ -3362,7 +3367,11 @@ describe("app page head resolution", () => {
         return prepareAppPageHead<Record<string, unknown>>({
           applyFileBasedMetadata,
           hiddenParallelRoutes: [
-            { parallelRouteIndex: 0, route: intercept[0].head, sharedLayoutCount: 0 },
+            {
+              parallelRouteIndex: 0,
+              route: intercept[0].head,
+              sharedLayoutCount: slotLayout ? 1 : 0,
+            },
           ],
           layoutModules: [{ metadata: { title: "root" } }, { metadata: { title: "feed" } }],
           layoutTreePositions: [0, 1],
@@ -3427,6 +3436,53 @@ describe("app page head resolution", () => {
           expect.objectContaining({ title: "modal" }),
         );
         expect(calls).toEqual(["feed file", "intercept file", "generateMetadata"]);
+      });
+
+      // walkAppPageHead visits the hidden branch where it leaves the shown one,
+      // after the layouts they share and before the shown branch's own items.
+      it("runs its files before the shown branch's own, after the folders they share", async () => {
+        const calls: string[] = [];
+        const generateMetadata = vi.fn(async () => {
+          calls.push("generateMetadata");
+          return { title: "page" };
+        });
+        const file = (segments: string[], name: string) =>
+          imageFile(segments, () => {
+            calls.push(name);
+            return [{ id: name }];
+          });
+        const prepared = prepareFeed(
+          [
+            file(["feed", "@modal", "(shown)"], "shown file"),
+            file(["feed", "@modal", "(.)photo", "[id]"], "intercept file"),
+            file(["feed", "@modal"], "slot file"),
+          ],
+          generateMetadata,
+          { shownPageSegments: ["(shown)"], slotLayout: true },
+        );
+
+        await prepared.metadata;
+        expect(calls).toEqual(["slot file", "intercept file", "shown file", "generateMetadata"]);
+      });
+
+      it("fails with its file's error over a shallower shown file's", async () => {
+        const generateMetadata = vi.fn(async () => ({ title: "page" }));
+        const shownImageMetadata = vi.fn(rejectAfter(0, "shown file failed"));
+        const prepared = prepareFeed(
+          [
+            imageFile(["feed", "@modal", "(shown)"], shownImageMetadata),
+            imageFile(
+              ["feed", "@modal", "(.)photo", "[id]"],
+              rejectAfter(10, "intercept file failed"),
+            ),
+          ],
+          generateMetadata,
+          { shownPageSegments: ["(shown)"] },
+        );
+
+        await expect(prepared.metadata).rejects.toThrow("intercept file failed");
+        expect(shownImageMetadata).not.toHaveBeenCalled();
+        expect(generateMetadata).not.toHaveBeenCalled();
       });
     });
 

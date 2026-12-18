@@ -301,6 +301,29 @@ function getBranchFileParams(
 }
 
 /**
+ * Where a slot file's directory falls in walkAppPageHead's order, which visits
+ * a hidden branch where it leaves the shown branch of its slot: 0 for a
+ * folder on both (or on neither), 1 for one only on the hidden branch, 2 for
+ * one only on the shown branch. A slot's directories sort by this, then by
+ * depth, so a hidden branch's files run before the shown branch's own.
+ */
+function getBranchFileRank(
+  route: MetadataFileRoute,
+  slotBranches: readonly ActiveSlotBranch[],
+): number {
+  const segments = route.routeSegments;
+  if (!segments) return 0;
+  let onShown = false;
+  let onHidden = false;
+  for (const branch of slotBranches) {
+    if (!isOnSlotBranch(segments, branch)) continue;
+    if (branch.hiddenBranchParams) onHidden = true;
+    else onShown = true;
+  }
+  return onShown === onHidden ? 0 : onHidden ? 1 : 2;
+}
+
+/**
  * The icon, apple-icon, opengraph-image and twitter-image files of the
  * directories on the head's loader tree, which Next.js's collectMetadata
  * resolves (resolveStaticMetadata) whether or not they reach the head: those
@@ -360,9 +383,12 @@ async function resolveBranchImageRoutes(
       (left, right) =>
         kindOrder(left) - kindOrder(right) || left.servedUrl.localeCompare(right.servedUrl),
     );
+  const slotBranches = sources ? getActiveSlotBranches(sources) : [];
   let items: MetadataFileRoute[][];
   if (sources) {
-    items = groupImageRoutesByItem(routes, sources);
+    items = groupImageRoutesByItem(routes, sources, (route) =>
+      getBranchFileRank(route, slotBranches),
+    );
   } else {
     const directories = new Map<number, MetadataFileRoute[]>();
     for (const route of routes) {
@@ -375,7 +401,6 @@ async function resolveBranchImageRoutes(
       .sort((left, right) => left - right)
       .map((depth) => directories.get(depth) ?? []);
   }
-  const slotBranches = sources ? getActiveSlotBranches(sources) : [];
   for (const item of items) {
     const itemParams =
       item.length > 0 ? getBranchFileParams(item[0], params, routeSegments, slotBranches) : params;
@@ -782,8 +807,13 @@ function getSocialImageMergeOrder(
 function groupImageRoutesByItem(
   routes: readonly MetadataFileRoute[],
   sources: readonly FileBasedMetadataSource[] | null | undefined,
+  /** Orders a slot's directories before their depth (see getBranchFileRank). */
+  rank?: (route: MetadataFileRoute) => number,
 ): MetadataFileRoute[][] {
-  const items = new Map<string, { depth: number; order: number; routes: MetadataFileRoute[] }>();
+  const items = new Map<
+    string,
+    { depth: number; order: number; rank: number; routes: MetadataFileRoute[] }
+  >();
   for (const route of routes) {
     const order = sources ? getSocialImageMerge(route, sources, true).index : 0;
     const key = `${order}\0${route.routeSegments?.join("/") ?? route.routePrefix}`;
@@ -791,11 +821,19 @@ function groupImageRoutesByItem(
     if (item) {
       item.routes.push(route);
     } else {
-      items.set(key, { depth: routeSpecificity(route), order, routes: [route] });
+      items.set(key, {
+        depth: routeSpecificity(route),
+        order,
+        rank: rank?.(route) ?? 0,
+        routes: [route],
+      });
     }
   }
   return [...items.values()]
-    .sort((left, right) => left.order - right.order || left.depth - right.depth)
+    .sort(
+      (left, right) =>
+        left.order - right.order || left.rank - right.rank || left.depth - right.depth,
+    )
     .map((item) => item.routes);
 }
 
