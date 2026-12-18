@@ -60,7 +60,7 @@ export function mayContainCommonJsSyntax(code: string): boolean {
  * replaces with an empty `export {}`. That marker makes Rolldown read the
  * module as ESM, so it can't rely on Rolldown's own CommonJS interop.
  */
-export type CommonJsClientModuleKind = "commonjs" | "erased-module-syntax";
+type CommonJsClientModuleKind = "commonjs" | "erased-module-syntax";
 
 export type CommonJsClientModule = {
   kind: CommonJsClientModuleKind;
