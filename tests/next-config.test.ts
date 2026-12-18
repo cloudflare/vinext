@@ -2639,7 +2639,6 @@ describe("resolveNextConfig adapterPath", () => {
       adapterWarning("environment variable NEXT_ADAPTER_PATH"),
     ]);
   });
-
 });
 
 describe("resolveNextConfig hashSalt", () => {
