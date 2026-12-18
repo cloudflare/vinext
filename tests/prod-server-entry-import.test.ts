@@ -138,13 +138,9 @@ describe("server entry import URL resolution", () => {
     const bumped = new Date(Date.now() + 10_000);
     fs.utimesSync(entryPath, bumped, bumped);
 
+    expect(resolveServerEntryImportUrl(entryPath)).toContain("?vinext-rebuild=");
     rememberCurrentServerEntryImportMtime(entryPath);
     expect(resolveServerEntryImportUrl(entryPath)).toBe(firstBuildUrl);
-
-    // A later rebuild is still told apart from the injected build.
-    const rebuilt = new Date(Date.now() + 20_000);
-    fs.utimesSync(entryPath, rebuilt, rebuilt);
-    expect(resolveServerEntryImportUrl(entryPath)).toContain("?vinext-rebuild=");
   });
 
   it("shares the module instance with chunks that import the entry by bare specifier", async () => {
@@ -224,34 +220,20 @@ describe("server entry import URL resolution", () => {
 
   it("requires a rebuild's own CommonJS modules", async () => {
     const dir = makeTmpDir();
+    const builds = path.resolve(import.meta.dirname, "fixtures/prod-server-rebuild/commonjs");
     const entryPath = path.join(dir, "entry.mjs");
-    const dependencyPath = path.join(dir, "node_modules", "dep", "index.cjs");
-    fs.mkdirSync(path.dirname(dependencyPath), { recursive: true });
-    function writeBuild(value: string, mtime: Date): void {
-      fs.writeFileSync(
-        path.join(dir, "entry-relative.cjs"),
-        `module.exports = { value: ${JSON.stringify(value)} };\n`,
-      );
-      fs.writeFileSync(dependencyPath, `module.exports = { value: ${JSON.stringify(value)} };\n`);
-      fs.writeFileSync(
-        entryPath,
-        [
-          'export const local = globalThis.require("./entry-relative.cjs");',
-          "export const loaded = local.value;",
-          'export const dependency = globalThis.require("./node_modules/dep/index.cjs").value;',
-          "",
-        ].join("\n"),
-      );
+    function copyBuild(build: string, mtime: Date): void {
+      fs.cpSync(path.join(builds, build), dir, { recursive: true });
       fs.utimesSync(entryPath, mtime, mtime);
     }
 
-    writeBuild("first", new Date("2026-01-01T00:00:00Z"));
+    copyBuild("build-1", new Date("2026-01-01T00:00:00Z"));
     const first = await importServerEntryModule(entryPath);
     expect([first.loaded, first.dependency]).toEqual(["first", "first"]);
 
     // Rebuild to the same path: the output's own CommonJS module is loaded
     // again, while a package below it stays the instance already loaded.
-    writeBuild("second", new Date("2026-01-02T00:00:00Z"));
+    copyBuild("build-2", new Date("2026-01-02T00:00:00Z"));
     const second = await importServerEntryModule(entryPath);
     expect([second.loaded, second.dependency]).toEqual(["second", "first"]);
 
@@ -260,81 +242,5 @@ describe("server entry import URL resolution", () => {
     const again = await importServerEntryModule(entryPath);
     expect(again).toBe(second);
     expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(second.local);
-  });
-
-  it("loads a fresh graph when a rebuild returns to an earlier build", async () => {
-    const dir = makeTmpDir();
-    const entryPath = path.join(dir, "entry.mjs");
-    function writeBuild(value: string, mtime: Date): void {
-      fs.writeFileSync(
-        path.join(dir, "entry-relative.cjs"),
-        `module.exports = { value: ${JSON.stringify(value)} };\n`,
-      );
-      fs.writeFileSync(
-        entryPath,
-        [
-          'export const local = globalThis.require("./entry-relative.cjs");',
-          "export const loaded = local.value;",
-          "",
-        ].join("\n"),
-      );
-      fs.utimesSync(entryPath, mtime, mtime);
-    }
-    const firstTime = new Date("2026-01-01T00:00:00Z");
-    const secondTime = new Date("2026-01-02T00:00:00Z");
-
-    writeBuild("first", firstTime);
-    const first = await importServerEntryModule(entryPath);
-    writeBuild("second", secondTime);
-    const second = await importServerEntryModule(entryPath);
-    expect(second.loaded).toBe("second");
-
-    // Restore the first build, its mtime included, and then the second: each
-    // change of build is a graph of its own, whose CommonJS is the one a
-    // later require() returns, never the instance an earlier graph cached.
-    for (const [value, mtime, earlier] of [
-      ["first", firstTime, first],
-      ["second", secondTime, second],
-    ] as const) {
-      writeBuild(value, mtime);
-      const restored = await importServerEntryModule(entryPath);
-      expect(restored).not.toBe(earlier);
-      expect(restored.loaded).toBe(value);
-      expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(restored.local);
-    }
-  });
-
-  it("keeps a first import's CommonJS while a rebuild of it waits", async () => {
-    const dir = makeTmpDir();
-    const entryPath = path.join(dir, "entry.mjs");
-    fs.writeFileSync(path.join(dir, "shared.cjs"), "module.exports = {};\n");
-    const gate = globalThis as typeof globalThis & { __vinextFirstImportPause?: Promise<void> };
-    let release!: () => void;
-    gate.__vinextFirstImportPause = new Promise<void>((resolve) => (release = resolve));
-    fs.writeFileSync(
-      entryPath,
-      [
-        'const before = globalThis.require("./shared.cjs");',
-        "await globalThis.__vinextFirstImportPause;",
-        'export const consistent = before === globalThis.require("./shared.cjs");',
-        "",
-      ].join("\n"),
-    );
-    fs.utimesSync(entryPath, new Date("2026-01-01T00:00:00Z"), new Date("2026-01-01T00:00:00Z"));
-
-    try {
-      const first = importServerEntryModule(entryPath);
-      // Let the first import reach its pause, then rebuild the entry.
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      fs.utimesSync(entryPath, new Date("2026-01-02T00:00:00Z"), new Date("2026-01-02T00:00:00Z"));
-      const rebuilt = importServerEntryModule(entryPath);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      release();
-
-      expect((await first).consistent).toBe(true);
-      expect((await rebuilt).consistent).toBe(true);
-    } finally {
-      delete gate.__vinextFirstImportPause;
-    }
   });
 });

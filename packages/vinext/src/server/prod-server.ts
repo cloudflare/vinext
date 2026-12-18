@@ -29,11 +29,7 @@ import path from "pathslash";
 import zlib from "node:zlib";
 import { resolveClientBuildFile } from "./client-build-files.js";
 import { BUILD_VALUES_EXPORT, BUILD_VALUES_MODULE } from "./build-values.js";
-import {
-  importFirstServerEntry,
-  importRebuiltServerEntry,
-  REBUILD_IMPORT_PARAM,
-} from "./rebuild-import-scope.js";
+import { importRebuiltServerEntry, REBUILD_IMPORT_PARAM } from "./rebuild-import-scope.js";
 import {
   StaticFileCache,
   contentTypeForPath,
@@ -145,20 +141,13 @@ import { shouldRestoreLocaleRootTrailingSlash } from "./pages-i18n.js";
 import { staticPathsToJson } from "./prerender-static-params-json.js";
 
 /**
- * The build each server entry was last imported from in this process (the
- * entry's mtime, and the content version of the per-build values module at
- * its output root), the URL it was imported under, and every URL it has been
- * imported under. Node's ESM cache pins each URL to the build it first loaded
- * forever, so rebuilds to the same path must be detected and loaded through a
- * cache-busted URL instead.
+ * The build each bare (query-less) server-entry URL was first imported from
+ * in this process: the entry's mtime, and the content version of the
+ * per-build values module at its output root. Node's ESM cache pins a bare URL to that
+ * build forever, so rebuilds to the same path must be detected and loaded
+ * through a cache-busted URL instead.
  */
-type ServerEntryBuild = {
-  mtime: number;
-  buildValuesVersion?: string;
-  url: string;
-  issued: Set<string>;
-};
-const serverEntryBuilds = new Map<string, ServerEntryBuild>();
+const bareServerEntryBuilds = new Map<string, { mtime: number; buildValuesVersion?: string }>();
 
 function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: number } {
   // The catch only covers realpathSync.native failing on filesystems that
@@ -195,10 +184,9 @@ function resolveCanonicalServerEntry(entryPath: string): { href: string; mtime: 
  * A `?vinext-rebuild=<mtime>` query string is appended only when the same
  * path is imported again after a rebuild (different mtime) — e.g. test suites
  * that rebuild a fixture to the same output path within one process — where
- * the bare URL's cache entry would return the stale previous build. Every
- * change of build gets a URL the process has not imported yet, even one that
- * restores an earlier build, mtime included. {@link importServerEntryModule} then passes the query on to every module
- * the entry loads from its output root (see enableRebuildImportScope), so
+ * the bare URL's cache entry would return the stale previous build.
+ * {@link importServerEntryModule} then passes the query on to every module
+ * the entry loads from its output roots (see enableRebuildImportScope), so
  * the rebuilt entry, its chunks and the fixed-name SSR entry form a module
  * graph of their own, and chunks importing the entry back resolve to the
  * rebuilt instance, and drops the output's CommonJS modules from the
@@ -227,37 +215,23 @@ export function resolveServerEntryImportUrl(
   buildValuesVersion?: string,
 ): string {
   const { href, mtime } = resolveCanonicalServerEntry(entryPath);
-  const build = serverEntryBuilds.get(href);
-  if (build === undefined) {
-    serverEntryBuilds.set(href, { mtime, buildValuesVersion, url: href, issued: new Set([href]) });
+  const bare = bareServerEntryBuilds.get(href);
+  if (bare === undefined) {
+    bareServerEntryBuilds.set(href, { mtime, buildValuesVersion });
     return href;
   }
-  build.buildValuesVersion ??= buildValuesVersion;
-  const valuesChanged =
-    buildValuesVersion !== undefined && buildValuesVersion !== build.buildValuesVersion;
-  if (!valuesChanged && build.mtime === mtime) return build.url;
-  // A build the process has served before, restored with its mtime, still
-  // gets a graph of its own: the URL it was loaded under keeps the CommonJS
-  // instances of that time, which the builds since have evicted.
-  const base = `${href}?${REBUILD_IMPORT_PARAM}=${valuesChanged ? `${mtime}-${buildValuesVersion}` : mtime}`;
-  let url = base;
-  for (let generation = 1; build.issued.has(url); generation++) url = `${base}-g${generation}`;
-  build.mtime = mtime;
-  build.buildValuesVersion = buildValuesVersion ?? build.buildValuesVersion;
-  build.url = url;
-  build.issued.add(url);
-  return url;
+  bare.buildValuesVersion ??= buildValuesVersion;
+  if (bare.buildValuesVersion === buildValuesVersion || buildValuesVersion === undefined) {
+    return bare.mtime === mtime ? href : `${href}?${REBUILD_IMPORT_PARAM}=${mtime}`;
+  }
+  return `${href}?${REBUILD_IMPORT_PARAM}=${mtime}-${buildValuesVersion}`;
 }
 
-/**
- * Record an entry rewritten in place after its import, such as by the
- * prerender's injection of globals, as the build its current URL holds.
- */
 export function rememberCurrentServerEntryImportMtime(entryPath: string): void {
   const { href, mtime } = resolveCanonicalServerEntry(entryPath);
-  const build = serverEntryBuilds.get(href);
-  if (build) build.mtime = mtime;
-  else serverEntryBuilds.set(href, { mtime, url: href, issued: new Set([href]) });
+  const bare = bareServerEntryBuilds.get(href);
+  if (bare) bare.mtime = mtime;
+  else bareServerEntryBuilds.set(href, { mtime });
 }
 
 type ServerEntryRequire = ReturnType<typeof createRequire>;
@@ -361,14 +335,12 @@ export async function importServerEntryModule(
   const entryRequire = createServerEntryRequire(entryPath);
   const buildValuesVersion = await refreshBuildValuesModule(outputRoot);
   const entryUrl = resolveServerEntryImportUrl(entryPath, buildValuesVersion);
-  const load = (url: string) => runWithServerEntryRequire(entryRequire, () => import(url));
+  const load = () => runWithServerEntryRequire(entryRequire, () => import(entryUrl));
+  if (!entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) return load();
   // The entry is imported under its real path, whose directory a symlinked
   // entry file does not share.
   const outputRoots = [outputRoot, path.dirname(entryPath), fileURLToPath(new URL(".", entryUrl))];
-  if (entryUrl.includes(`?${REBUILD_IMPORT_PARAM}=`)) {
-    return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
-  }
-  return importFirstServerEntry(outputRoots, () => load(entryUrl));
+  return importRebuiltServerEntry(entryUrl, outputRoots, entryRequire.cache, load);
 }
 
 /** Convert a Node.js IncomingMessage into a ReadableStream for Web Request body. */
