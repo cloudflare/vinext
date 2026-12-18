@@ -136,6 +136,7 @@ import {
   isRscScanGlobImportsAffected,
 } from "./plugins/rsc-scan-glob-imports.js";
 import {
+  createRscFizzDevPlugin,
   createRscFizzOptimizeDepsPlugin,
   createRscFizzResolvePlugin,
 } from "./plugins/rsc-react-dom-server.js";
@@ -6487,6 +6488,7 @@ export const loadServerActionClient = ${
     // Route handlers and Server Components can render HTML with react-dom's
     // Fizz renderer, as in Next.js. See plugins/rsc-react-dom-server.ts.
     createRscFizzResolvePlugin(reactDomBuild),
+    createRscFizzDevPlugin(),
     {
       // On Node, `react-dom/server` resolves to React's Node Fizz build, which
       // schedules its work with setImmediate. plugin-rsc imports the edge build

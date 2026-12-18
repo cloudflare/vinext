@@ -32,6 +32,9 @@ type ReactDomFizzEntry = "server" | "static";
  */
 const FIZZ_REQUEST_RE = /^react-dom\/(server|static)(?:\.(edge|browser))?$/;
 
+/** {@link FIZZ_REQUEST_RE}'s requests with an explicit build. */
+const FIZZ_EXPLICIT_BUILD_REQUEST_RE = /^react-dom\/(server|static)\.(?:edge|browser)$/;
+
 /**
  * The `react-server` stubs those requests resolve to, by file name. The
  * dependency optimizer resolves its `include` entries before its Rolldown
@@ -169,6 +172,31 @@ export function createRscFizzResolvePlugin(
             )?.id,
           reactDomRootOf,
         );
+      },
+    },
+  };
+}
+
+/**
+ * Explicit `.edge` and `.browser` requests in RSC dev. The dependency
+ * optimizer pre-bundles only the bare entries, as it resolves its `include`
+ * entries without vinext's plugins and every spelling to the same
+ * `react-server` stub, so it cannot keep the build a spelling names. These
+ * load the bare entry's pre-bundled build instead: the Node build exports
+ * everything the edge and browser builds do, and Workers dev already uses the
+ * edge build.
+ */
+export function createRscFizzDevPlugin(): Plugin {
+  return {
+    name: "vinext:rsc-react-dom-server:dev",
+    apply: "serve",
+    enforce: "pre",
+    resolveId: {
+      filter: { id: FIZZ_EXPLICIT_BUILD_REQUEST_RE },
+      async handler(id, importer, options) {
+        if (this.environment?.name !== "rsc") return;
+        const entry = FIZZ_EXPLICIT_BUILD_REQUEST_RE.exec(id)![1];
+        return this.resolve(`react-dom/${entry}`, importer, { ...options, skipSelf: true });
       },
     },
   };

@@ -56,6 +56,13 @@ async function expectRenderedRoutes(baseUrl: string): Promise<void> {
   const prerenderedBody = await prerendered.text();
   expect(prerendered.status).toBe(200);
   expect(prerenderedBody).toBe("<p>Hello Static</p>");
+
+  // react-dom/server.edge, server.browser, static.edge and static.browser.
+  const explicit = await fetch(`${baseUrl}/api/explicit-build-render`);
+  const explicitBody = await explicit.text();
+  expect(explicitBody).not.toContain("is not supported in React Server Components");
+  expect(explicit.status).toBe(200);
+  expect(explicitBody).toBe("<p>Hello Build</p>".repeat(4));
 }
 
 describe("App Router route handlers rendering with react-dom/server", () => {
