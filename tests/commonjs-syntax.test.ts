@@ -205,7 +205,17 @@ describe("isCommonJsClientModule", () => {
     // The require-condition pre-resolution sees it before vinext:jsx-in-js.
     ["raw JSX", `'use client';\nexports.X = () => <p>{require("a").label}</p>;`],
   ])("matches %s", (_name, code) => {
-    expect(isCommonJsClientModule(code)).toBe(true);
+    expect(isCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBe(true);
+  });
+
+  // The pre-resolution also sees TypeScript dependencies before Vite strips
+  // their types, so the parser language follows the file.
+  it.each([
+    ["client.ts", `"use client"; type Kind = string; const a: Kind = require("a"); exports.a = a;`],
+    ["client.cts", `"use client"; exports.a = require("a") as string;`],
+    ["client.tsx", `"use client"; exports.X = (p: { a: string }) => <p>{p.a}</p>;`],
+  ])("matches a TypeScript CommonJS client module in %s", (file, code) => {
+    expect(isCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)).toBe(true);
   });
 
   it.each([
@@ -219,6 +229,6 @@ describe("isCommonJsClientModule", () => {
     ["a commented-out directive", `// "use client"\nexports.X = 1;`],
     ["a syntax error", `"use client"; exports.X = ;`],
   ])("skips %s", (_name, code) => {
-    expect(isCommonJsClientModule(code)).toBe(false);
+    expect(isCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBe(false);
   });
 });

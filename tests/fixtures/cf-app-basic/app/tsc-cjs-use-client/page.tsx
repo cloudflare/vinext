@@ -2,8 +2,14 @@
 // `exports.X = X`, next/script through __importDefault), nested in a package
 // whose entry re-exports it, like @next/third-parties/google. The package also
 // has a CommonJS client module that ships raw JSX, and one that requires a
-// package with separate `import` and `require` conditions.
-import { ConditionalCjsClient, RawJsxCjsClient, TscCjsClient } from "tsc-cjs-use-client";
+// package with separate `import` and `require` conditions, in JavaScript and
+// in TypeScript.
+import {
+  ConditionalCjsClient,
+  RawJsxCjsClient,
+  TscCjsClient,
+  TypedConditionalCjsClient,
+} from "tsc-cjs-use-client";
 
 export default function Page() {
   return (
@@ -11,6 +17,7 @@ export default function Page() {
       <TscCjsClient label="ok" />
       <RawJsxCjsClient label="ok" />
       <ConditionalCjsClient />
+      <TypedConditionalCjsClient />
     </>
   );
 }

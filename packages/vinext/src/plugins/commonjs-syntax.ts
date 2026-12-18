@@ -1,4 +1,5 @@
 import { parseSync } from "vite";
+import { scriptParserLanguage } from "./ast-utils.js";
 
 // `require` as a whole identifier followed, through closing parentheses, by a
 // call, an optional call, or a comment before either.
@@ -42,14 +43,16 @@ export function mayContainCommonJsSyntax(code: string): boolean {
  * The directive comes from the parser's directive prologue, as plugin-rsc
  * reads it, so comments and statement terminators between directives don't
  * hide it. A module with `import` / `export` statements or `import.meta` is
- * ESM, and one that fails to parse is left alone. It parses as JSX, a superset
- * of script JavaScript: the require-condition pre-resolution calls this before
- * `vinext:jsx-in-js` has compiled raw JSX in a directive file from
- * node_modules.
+ * ESM, and one that fails to parse is left alone. The language comes from
+ * `id`: the require-condition pre-resolution calls this on the raw source,
+ * before Vite strips TypeScript and before `vinext:jsx-in-js` compiles raw JSX
+ * in a directive file from node_modules. JavaScript files therefore parse as
+ * JSX, a superset of script JavaScript.
  */
-export function isCommonJsClientModule(code: string): boolean {
+export function isCommonJsClientModule(code: string, id: string): boolean {
   if (!code.includes("use client")) return false;
-  const result = parseSync("file.jsx", code, { lang: "jsx" });
+  const lang = scriptParserLanguage(id) ?? "jsx";
+  const result = parseSync(`file.${lang}`, code, { lang });
   if (result.errors.length > 0 || result.module.hasModuleSyntax) return false;
   for (const statement of result.program.body) {
     if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") {

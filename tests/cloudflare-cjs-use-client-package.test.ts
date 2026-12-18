@@ -28,6 +28,10 @@ const RAW_JSX_RENDERED = /id="raw-jsx-cjs-use-client">raw jsx cjs client: (?:<!-
 // `require` conditions loads the `require` branch, as in Node and Next.js.
 const CONDITIONAL_RENDERED =
   /id="conditional-cjs-use-client">conditional require: (?:<!-- -->)?require</;
+// The same in a CommonJS client module shipped as TypeScript, whose types are
+// still in the source the pre-resolution reads.
+const TYPED_CONDITIONAL_RENDERED =
+  /id="typed-conditional-cjs-use-client">typed conditional require: (?:<!-- -->)?require</;
 // Marker comments vite-plugin-commonjs puts in a module it converts.
 const COMMONJS_CONVERTED = "[vite-plugin-commonjs]";
 const DEV_ENVIRONMENTS = ["rsc", "ssr", "client"] as const;
@@ -109,6 +113,7 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     expect(html).toMatch(RENDERED);
     expect(html).toMatch(RAW_JSX_RENDERED);
     expect(html).toMatch(CONDITIONAL_RENDERED);
+    expect(html).toMatch(TYPED_CONDITIONAL_RENDERED);
   }, 60_000);
 
   // A "use client" ES module without import or export statements has no
@@ -210,5 +215,6 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
     expect(html).toMatch(RENDERED);
     expect(html).toMatch(RAW_JSX_RENDERED);
     expect(html).toMatch(CONDITIONAL_RENDERED);
+    expect(html).toMatch(TYPED_CONDITIONAL_RENDERED);
   }, 60_000);
 });

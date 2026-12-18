@@ -2935,7 +2935,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       (environment.mode === "dev" || environment.name === "rsc") &&
       code.includes("use client") &&
       importMetaUrlCapability.isBundledCommonJsDependencyId(id) &&
-      isCommonJsClientModule(code)
+      isCommonJsClientModule(code, id)
     );
   }
   // vite-plugin-commonjs converts these modules, so the require-condition
