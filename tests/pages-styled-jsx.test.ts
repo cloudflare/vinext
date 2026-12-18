@@ -138,15 +138,19 @@ describe.each(targetsFor(FIXTURE_DIR))(
       expect(html).toContain("<p>shell</p>");
     });
 
-    // Next.js's registry is outermost, and a nested `StyleRegistry` reuses
-    // the root registry (styled-jsx's `StyleRegistry` takes the context's
-    // registry first), so rules inside the app's own registries reach the head.
+    // Next.js's registry is outermost, and styled-jsx's `StyleRegistry` takes
+    // the registry in context before its `registry` prop, so the rules inside
+    // the app's own registries reach the head, and a registry the app
+    // configured is neither emitted nor flushed.
     it("collects the styles rendered inside the app's own StyleRegistry", async () => {
-      const { status, html, head } = await render(target, "/own-registry");
-      expect(status).toBe(200);
-      expect(html).toMatch(/<h1 class="jsx-[\w-]+">own registry<\/h1>/);
-      expect(head).toMatch(STYLED_JSX_RULE("h1", "teal"));
-      expect(head).toMatch(STYLED_JSX_RULE("p", "orange"));
+      for (let request = 0; request < 2; request++) {
+        const { status, html, head } = await render(target, "/own-registry");
+        expect(status).toBe(200);
+        expect(html).toMatch(/<h1 class="jsx-[\w-]+">own registry<\/h1>/);
+        expect(head).toMatch(STYLED_JSX_RULE("h1", "teal"));
+        expect(head).toMatch(STYLED_JSX_RULE("p", "orange"));
+        expect(html).not.toContain("shared-only");
+      }
     });
 
     it("emits no styled-jsx styles for a page without them", async () => {

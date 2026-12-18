@@ -38,38 +38,27 @@ export function createPagesStyleRegistry(
   context: StyledJsxCollectorContext | null | undefined,
 ): PagesStyleRegistry | null {
   if (!context) return null;
-  const collector: StyledJsxCollector = { registry: null, registries: new Set() };
-  // The rules of every registry the render used, each id once (Next.js has a
-  // single registry, where styled-jsx dedupes by id), emptying the registries.
-  const flushRules = (): Array<[string, string]> => {
-    const rules = new Map<string, string>();
-    for (const registry of collector.registries) {
-      for (const [id, css] of registry.cssRules()) {
-        if (!rules.has(id)) rules.set(id, css);
-      }
-      registry.flush();
-    }
-    return [...rules];
-  };
+  const collector: StyledJsxCollector = { registry: null };
   return {
     wrap(element) {
       return React.createElement(context.Provider, { value: collector }, element);
     },
     flushStyles(nonce) {
-      // styled-jsx's `styles()` renders each rule as `<style id="__<id>" nonce>`
-      // with the rules as raw inner HTML (`dangerouslySetInnerHTML`).
-      return flushRules().map(([id, css]) =>
-        React.createElement("style", {
-          id: `__${id}`,
-          key: `__${id}`,
-          nonce: nonce || undefined,
-          dangerouslySetInnerHTML: { __html: css },
-        }),
-      );
+      const registry = collector.registry;
+      if (!registry) return [];
+      const styles = registry.styles(nonce ? { nonce } : undefined);
+      registry.flush();
+      return styles;
     },
     flushStylesHTML(nonce) {
+      const registry = collector.registry;
+      if (!registry) return "";
+      const rules = registry.cssRules();
+      registry.flush();
+      // styled-jsx's `styles()` renders `<style id="__<id>" nonce>` with the
+      // rules as raw inner HTML (`dangerouslySetInnerHTML`).
       const nonceAttr = nonce ? ` nonce="${escapeHtmlAttr(nonce)}"` : "";
-      return flushRules()
+      return rules
         .map(([id, css]) => `<style id="__${escapeHtmlAttr(id)}"${nonceAttr}>${css}</style>`)
         .join("");
     },

@@ -1,8 +1,12 @@
-import { StyleRegistry } from "styled-jsx";
+import { StyleRegistry, createStyleRegistry } from "styled-jsx";
 
-// Styles rendered inside StyleRegistry components of the app's own. In Next.js
-// the render's registry is outermost, so these registries reuse it and their
-// rules reach the document head.
+// A registry the app configures and shares across requests, holding a rule of
+// its own. In Next.js the render's registry is outermost, and styled-jsx's
+// StyleRegistry takes the registry in context before its `registry` prop, so
+// the page's rules go to the render's registry and this one is left alone.
+const sharedRegistry = createStyleRegistry();
+sharedRegistry.add({ id: "shared-only", children: ["p.shared-only{color:red}"] });
+
 function Title() {
   return (
     <h1>
@@ -32,7 +36,7 @@ function Note() {
 export default function Page() {
   return (
     <div>
-      <StyleRegistry>
+      <StyleRegistry registry={sharedRegistry}>
         <Title />
       </StyleRegistry>
       <StyleRegistry>
