@@ -84,6 +84,7 @@ import {
 } from "./pages-dev-hydration.js";
 import { isSerializableProps } from "./pages-serializable-props.js";
 import { isDangerousScheme } from "vinext/shims/url-safety";
+import DefaultPagesApp from "vinext/shims/app";
 import {
   loadUserDocumentInitialProps,
   type RenderPageEnhancers,
@@ -1843,8 +1844,10 @@ export function createSSRHandler(
             let FinalApp: any = AppComponent;
             // oxlint-disable-next-line @typescript-eslint/no-explicit-any
             let FinalComp: any = PageComponent;
-            if (renderPageOpts && typeof renderPageOpts.enhanceApp === "function" && FinalApp) {
-              FinalApp = renderPageOpts.enhanceApp(FinalApp);
+            if (renderPageOpts && typeof renderPageOpts.enhanceApp === "function") {
+              // Next.js always hands enhanceApp an App: the built-in
+              // `next/app` default when the app has no custom `pages/_app`.
+              FinalApp = renderPageOpts.enhanceApp(FinalApp ?? DefaultPagesApp);
             }
             if (renderPageOpts && typeof renderPageOpts.enhanceComponent === "function") {
               FinalComp = renderPageOpts.enhanceComponent(FinalComp);
@@ -2231,8 +2234,8 @@ async function renderErrorPage(
           enhancePageElement: (renderPageOpts) => {
             let FinalApp = AppComponent;
             let FinalComponent = ErrorComponent;
-            if (renderPageOpts.enhanceApp && FinalApp) {
-              FinalApp = renderPageOpts.enhanceApp(FinalApp);
+            if (renderPageOpts.enhanceApp) {
+              FinalApp = renderPageOpts.enhanceApp(FinalApp ?? DefaultPagesApp);
             }
             if (renderPageOpts.enhanceComponent) {
               FinalComponent = renderPageOpts.enhanceComponent(FinalComponent);
