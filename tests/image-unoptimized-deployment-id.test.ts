@@ -193,12 +193,13 @@ describe("<Image>: unoptimized local src with a deployment ID", () => {
     expect(imgSrc(html)).toBe("/test.png?v=1&dpl=dpl_123");
   });
 
-  it("adds ?dpl= to an auto-unoptimized relative svg, srcSet included", () => {
+  // Next.js renders no srcSet for an unoptimized image (generateImgAttrs).
+  it("adds ?dpl= to an auto-unoptimized relative svg, with no srcSet", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Image, { alt: "x", src: "/test.svg", width: 100, height: 200 }),
     );
     expect(imgSrc(html)).toBe("/test.svg?dpl=dpl_123");
-    expect(imgSrcSet(html)).toBe("/test.svg?dpl=dpl_123 100w");
+    expect(imgSrcSet(html)).toBeUndefined();
   });
 
   it("leaves overrideSrc as written", () => {
@@ -215,7 +216,7 @@ describe("<Image>: unoptimized local src with a deployment ID", () => {
     expect(imgSrc(html)).toBe("/override.png");
   });
 
-  it("leaves overrideSrc as written for an auto-unoptimized svg, srcSet included", () => {
+  it("leaves overrideSrc as written for an auto-unoptimized svg, with no srcSet", () => {
     const html = ReactDOMServer.renderToString(
       React.createElement(Image, {
         alt: "x",
@@ -226,7 +227,7 @@ describe("<Image>: unoptimized local src with a deployment ID", () => {
       }),
     );
     expect(imgSrc(html)).toBe("/override.svg");
-    expect(imgSrcSet(html)).toBe("/override.svg 100w");
+    expect(imgSrcSet(html)).toBeUndefined();
   });
 });
 

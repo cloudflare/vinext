@@ -521,12 +521,12 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   const imgQuality = parseImageQuality(quality) ?? 75;
   const isSvg = isSvgUrl(src);
   const skipOptimization = isSvg && !__dangerouslyAllowSVG;
-  // An SVG served as-is is unoptimized in Next.js, so it gets the deployment
-  // ID, and `overrideSrc` wins over it as written. It is used for the SVG
-  // fallback srcSet too, which browsers prefer over `src`.
+  // An SVG served as-is is unoptimized in Next.js (generateImgAttrs in
+  // get-img-props.ts), so it gets the deployment ID and no srcSet, and
+  // `overrideSrc` wins over it as written.
   // next/legacy/image's default loader returns it before that step.
-  const unoptimizedSrc =
-    skipOptimization && !legacySvg ? overrideSrc || withDeploymentId(src) : src;
+  const unoptimizedSvg = skipOptimization && !legacySvg;
+  const unoptimizedSrc = unoptimizedSvg ? overrideSrc || withDeploymentId(src) : src;
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
@@ -536,10 +536,10 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       : undefined;
   const srcSet = optimizedAttributes
     ? optimizedAttributes.srcSet
-    : imgWidth && !fill
+    : imgWidth && !fill && !unoptimizedSvg
       ? RESPONSIVE_WIDTHS.filter((w) => w <= imgWidth * 2)
-          .map((w) => `${unoptimizedSrc} ${w}w`)
-          .join(", ") || `${unoptimizedSrc} ${imgWidth}w`
+          .map((w) => `${src} ${w}w`)
+          .join(", ") || `${src} ${imgWidth}w`
       : undefined;
 
   // The main `src` also goes through the optimization endpoint. Use the
