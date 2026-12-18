@@ -119,9 +119,9 @@ export function classifyCommonJsClientModule(
     }
   }
   if (!useClient) return null;
-  // Each recognized getter has its own `defineProperty`, so a module with no
-  // other occurrence has no other definition to look for.
-  if (getterExports.length > 0 && code.split("defineProperty").length - 1 > getterExports.length) {
+  // Always scan the AST: counting `defineProperty` in the source would miss
+  // an identifier spelled with a unicode escape.
+  if (getterExports.length > 0) {
     const unsafe = unsafeCommonJsExportDefinitions(result.program);
     getterExports = getterExports.filter((name) => !unsafe.has(name));
   }

@@ -382,6 +382,10 @@ describe("classifyCommonJsClientModule", () => {
     ],
     ["an unsafe descriptor", `${GETTER}\nObject.defineProperty(exports, "X", descriptor);`],
     ["a missing descriptor", `${GETTER}\nObject.defineProperty(exports, "X");`],
+    [
+      "an unsafe getter beside a getter spelled with a unicode escape",
+      `${GETTER.replace("defineProperty", "def\\u0069neProperty")}\nObject.defineProperty(exports, "X", { get: () => f() });`,
+    ],
   ])("leaves out a getter's name redefined by %s", (_name, statements) => {
     const module = classifyCommonJsClientModule(
       `'use client';\n${statements}\n${GETTER.replaceAll('"X"', '"Y"')}`,
