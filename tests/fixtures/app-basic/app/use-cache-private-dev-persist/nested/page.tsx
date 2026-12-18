@@ -14,8 +14,13 @@ async function getParentValue() {
 }
 
 async function PrivateValue() {
-  await getChildValue();
-  return <p id="value">{await getParentValue()}</p>;
+  const child = await getChildValue();
+  return (
+    <>
+      <p id="child">{child}</p>
+      <p id="value">{await getParentValue()}</p>
+    </>
+  );
 }
 
 export default function Page() {

@@ -46,6 +46,21 @@ async function waitForValue(
   return value;
 }
 
+// The nested page renders a private child, then a private parent that reuses it.
+const NESTED_PAGE = `${PAGE}/nested`;
+
+async function renderNested(
+  headers: Record<string, string>,
+): Promise<{ child?: string; parent?: string }> {
+  const res = await fetch(`${baseUrl}${NESTED_PAGE}`, { headers });
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  return {
+    child: html.match(/<p id="child">([^<]*)<\/p>/)?.[1],
+    parent: html.match(/<p id="value">([^<]*)<\/p>/)?.[1],
+  };
+}
+
 // Each test sends its own value of this header, so the entries one test
 // persists are never served to another.
 function testHeaders(name: string, extra: Record<string, string> = {}): Record<string, string> {
@@ -129,22 +144,33 @@ describe('"use cache: private" in dev', () => {
 
     // ...but still stores the fresh one, which an ordinary reload then serves.
     expect(await renderValue(PAGE, headers)).toBe(freshValue);
+
+    // It also bypasses a private value retained earlier in the same request,
+    // so the parent runs the child again instead of reusing it.
+    const nested = await renderNested({ ...headers, "cache-control": "no-cache" });
+    expect(nested.child).toBeTruthy();
+    expect(nested.parent?.startsWith(`${nested.child}:`)).toBe(false);
   }, 60_000);
 
   it("tags a persisted parent with the tags of a child reused earlier in the request", async () => {
     const headers = testHeaders("nested-tag");
-    const nestedPage = `${PAGE}/nested`;
+    const renderNestedPage = () => renderNested(headers);
     // The page reads the child before the parent, so the parent's execution
-    // reuses the child's request-local value.
-    const initialValue = await renderValue(nestedPage, headers);
-    expect(await renderValue(nestedPage, headers)).toBe(initialValue);
+    // reuses the child's request-local value and embeds it.
+    const initial = await renderNestedPage();
+    expect(initial.child).toBeTruthy();
+    expect(initial.parent?.startsWith(`${initial.child}:`)).toBe(true);
+    await renderNestedPage();
 
-    const res = await fetch(`${baseUrl}${nestedPage}/revalidate`, { method: "POST" });
+    const res = await fetch(`${baseUrl}${NESTED_PAGE}/revalidate`, { method: "POST" });
     expect(res.status).toBe(200);
 
-    // The child's tag expired the parent's entry too, so it is regenerated
-    // rather than served stale.
-    expect(await renderValue(nestedPage, headers)).not.toBe(initialValue);
+    // The child's tag expired the parent's entry too, so the parent is
+    // regenerated around the fresh child instead of served stale around an
+    // older one.
+    const revalidated = await renderNestedPage();
+    expect(revalidated.child).not.toBe(initial.child);
+    expect(revalidated.parent?.startsWith(`${revalidated.child}:`)).toBe(true);
   }, 60_000);
 
   it("revalidates a persisted entry by tag in dev", async () => {

@@ -161,33 +161,48 @@ describe('"use cache" root-param entry generation', () => {
     // the parent's persisted dev entry is keyed by them.
     vi.stubEnv("NODE_ENV", "development");
     try {
-      const { registerCachedFunction, runWithPrivateCache } =
+      const { registerCachedFunction } =
         await import("../packages/vinext/src/shims/cache-runtime.js");
       const { getRootParam, runWithRootParamsScope } =
         await import("../packages/vinext/src/shims/root-params.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
 
       const child = registerCachedFunction(
         async () => String(await getRootParam("lang")),
         "test:dev-private-root-param-child",
         "private",
       );
-      let parentCalls = 0;
       const parent = registerCachedFunction(
-        async () => `${await child()}:${++parentCalls}`,
+        async () => `${await child()}:${Math.random()}`,
         "test:dev-private-root-param-parent",
         "private",
       );
-      // Each request reads the child before the parent reuses it.
-      const request = (lang: string) =>
-        runWithPrivateCache(() =>
+      // Each request reads the child before the parent reuses it. A request
+      // serves a stale entry, as a page render does.
+      const request = async (lang: string) => {
+        const pending: Promise<unknown>[] = [];
+        const context = createRequestContext({
+          unstableCacheRevalidation: "background",
+          executionContext: { waitUntil: (promise) => void pending.push(promise) },
+        });
+        const value = await runWithRequestContext(context, () =>
           runWithRootParamsScope({ lang }, async () => {
             await child();
             return parent();
           }),
         );
+        await Promise.all(pending);
+        return value;
+      };
 
-      await expect(request("en")).resolves.toBe("en:1");
-      await expect(request("fr")).resolves.toBe("fr:2");
+      const en = await request("en");
+      expect(en).toMatch(/^en:/);
+      // The persisted entry is served (stale) to the same root param...
+      await expect(request("en")).resolves.toBe(en);
+      // ...but not to another one: without the child's root param, the parent's
+      // entry would sit at the coarse key and serve "en" here.
+      await expect(request("fr")).resolves.toMatch(/^fr:/);
     } finally {
       vi.unstubAllEnvs();
     }
