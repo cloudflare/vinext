@@ -3,9 +3,16 @@
   "plugins": {
     "./postcss-marker-plugin.cjs": {
       "color": "rgb(1, 2, 3)",
-      "json5": { "positive": +1, "infinite": Infinity, "notANumber": NaN, "hex": 0x10 }
+      "json5": {
+        "positive": +1,
+        "infinite": Infinity,
+        "notANumber": NaN,
+        "hex": 0x10,
+        "__proto__": { "own": true }
+      }
     },
     "./postcss-esmodule-plugin.cjs": {},
+    "./postcss-true-plugin.cjs": true,
     "./postcss-disabled-plugin.cjs": false
   }
 }

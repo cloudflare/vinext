@@ -4312,13 +4312,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // inject via css.postcss so Vite uses the resolved plugins.
         // Only do this if the user hasn't already set css.postcss inline.
         // A string css.postcss is the directory Vite searches for the config,
-        // which postcss-load-config resolves against the working directory.
+        // which postcss-load-config resolves against the working directory
+        // (an empty string included: it searches process.cwd()).
         // oxlint-disable-next-line typescript/no-explicit-any
         let postcssOverride: { plugins: any[] } | undefined;
-        if (!config.css?.postcss) {
-          postcssOverride = await resolvePostcssStringPlugins(root);
-        } else if (typeof config.css.postcss === "string") {
+        if (typeof config.css?.postcss === "string") {
           postcssOverride = await resolvePostcssStringPlugins(path.resolve(config.css.postcss));
+        } else if (!config.css?.postcss) {
+          postcssOverride = await resolvePostcssStringPlugins(root);
         }
 
         // Translate `sassOptions` from next.config into Vite's

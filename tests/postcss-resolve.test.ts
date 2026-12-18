@@ -524,6 +524,10 @@ describe("postcss.config.json in an App Router dev server", () => {
     expect(css).toMatch(/--json5-values:\s*parsed/);
   });
 
+  it("passes `true` options to the plugin factory, as Turbopack does", () => {
+    expect(css).toMatch(/--options:\s*true/);
+  });
+
   it("unwraps the default export of a transpiled CommonJS plugin", () => {
     expect(css).toContain(".postcss-json-esmodule-marker");
   });
@@ -552,34 +556,66 @@ describe("postcss.config.json precedence", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("searches the directory a string css.postcss names, resolved from the working directory", async () => {
-    const { createServer } = await import("vite");
-    const vinext = (await import("../packages/vinext/src/index.js")).default;
-    const root = await createIsolatedFixture(fixture, "vinext-postcss-search-dir-");
-    const previousCwd = process.cwd();
-    try {
-      // postcss-load-config resolves a relative search path against the
-      // working directory, not the Vite root: "." here is search-dir.
-      process.chdir(path.join(root, "search-dir"));
-      const server = await createServer({
-        root,
-        configFile: false,
-        plugins: [vinext()],
-        css: { postcss: "." },
-        server: { port: 0 },
-        logLevel: "silent",
-      });
+  it("uses an ancestor's postcss.config.json, resolving its plugins from its directory", async () => {
+    // inherits/ has no config; the fixture root's lists ./root-plugin.cjs,
+    // which only exists next to that config.
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "inherits"));
+    expect(resolved?.plugins).toEqual([expect.objectContaining({ postcssPlugin: "root-marker" })]);
+  });
+
+  it("rejects `plugins: null`, as Next.js does", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(resolvePostcssStringPlugins(path.join(fixture, "plugins-null"))).rejects.toThrow(
+      /`plugins` must be an object or an array/,
+    );
+  });
+
+  it("rejects numbers JSON5 doesn't allow, such as 0b10", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(resolvePostcssStringPlugins(path.join(fixture, "invalid-number"))).rejects.toThrow(
+      /Failed to parse/,
+    );
+  });
+
+  it.each([
+    ["a relative search path", "."],
+    ["an empty search path", ""],
+  ])(
+    "resolves %s in css.postcss from the working directory",
+    async (_name, searchPath) => {
+      const { createServer } = await import("vite");
+      const vinext = (await import("../packages/vinext/src/index.js")).default;
+      const root = await createIsolatedFixture(fixture, "vinext-postcss-search-dir-");
+      const previousCwd = process.cwd();
       try {
-        const postcssConfig = server.config.css?.postcss as { plugins: unknown[] };
-        expect(postcssConfig.plugins).toEqual([
-          expect.objectContaining({ postcssPlugin: "search-dir-marker" }),
-        ]);
+        // postcss-load-config resolves the search path against the working
+        // directory (`path ? resolve(path) : process.cwd()`), not the Vite root.
+        process.chdir(path.join(root, "search-dir"));
+        const server = await createServer({
+          root,
+          configFile: false,
+          plugins: [vinext()],
+          css: { postcss: searchPath },
+          server: { port: 0 },
+          logLevel: "silent",
+        });
+        try {
+          const postcssConfig = server.config.css?.postcss as { plugins: unknown[] };
+          expect(postcssConfig.plugins).toEqual([
+            expect.objectContaining({ postcssPlugin: "search-dir-marker" }),
+          ]);
+        } finally {
+          await server.close();
+        }
       } finally {
-        await server.close();
+        process.chdir(previousCwd);
+        fs.rmSync(root, { recursive: true, force: true });
       }
-    } finally {
-      process.chdir(previousCwd);
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }, 30000);
+    },
+    30000,
+  );
 });
