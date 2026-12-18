@@ -3,11 +3,15 @@
  * runs on in-memory sources through Oxlint's RuleTester; vite.config.ts
  * decides which files each rule applies to.
  */
-import { describe, it } from "vite-plus/test";
+import fs from "node:fs";
+import path from "node:path";
+import { toSlash } from "pathslash";
+import { describe, expect, it } from "vite-plus/test";
 import { RuleTester } from "vite-plus/lint/plugins-dev";
 
 import { noClientHooksInServerRuntime } from "../oxlint-plugins/vinext/no-client-hooks-in-server-runtime.ts";
 import { noJsonParseAssertion } from "../oxlint-plugins/vinext/no-json-parse-assertion.ts";
+import viteConfig from "../vite.config.ts";
 import { noShellTrue } from "../oxlint-plugins/vinext/no-shell-true.ts";
 import { noSilentCatch } from "../oxlint-plugins/vinext/no-silent-catch.ts";
 
@@ -99,6 +103,9 @@ ruleTester.run("vinext/no-client-hooks-in-server-runtime", noClientHooksInServer
     // The rule only looks at bindings from react and react-dom.
     "const store = { useState() {} };\nstore.useState();",
     'import * as React from "react";\nconst key = "useState";\nReact[key];',
+    // A local binding that shadows the import isn't React.
+    'import React from "react";\nfunction f(React: Store) { React.useState(); }',
+    'import * as R from "react";\nfunction f() { const R = store; R.useRef(); }',
     {
       code: '"use client";\nimport { useEffect, useState } from "react";',
     },
@@ -126,6 +133,11 @@ ruleTester.run("vinext/no-client-hooks-in-server-runtime", noClientHooksInServer
     {
       code: 'import * as R from "react";\nR.useSyncExternalStore(subscribe, read);',
       errors: [{ message: /`useSyncExternalStore`/ }],
+    },
+    {
+      // Nested scopes that don't shadow the import still resolve to it.
+      code: 'import React from "react";\nfunction f(store: Store) { return () => React.useState(store); }',
+      errors: [{ message: /`useState`/ }],
     },
     {
       // A directive after other statements is not a directive.
@@ -187,4 +199,83 @@ ruleTester.run("vinext/no-json-parse-assertion", noJsonParseAssertion, {
       errors: 1,
     },
   ],
+});
+
+describe("vinext/no-client-hooks-in-server-runtime file globs in vite.config.ts", () => {
+  const RULE = "vinext/no-client-hooks-in-server-runtime";
+  const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+  const SRC = "packages/vinext/src";
+  const SERVER = `${SRC}/server`;
+
+  type Override = { files: string[]; rules?: Record<string, unknown> };
+  const overrides = (viteConfig as { lint: { overrides: Override[] } }).lint.overrides;
+
+  // Later overrides win, as in Oxlint.
+  function ruleSetting(file: string): unknown {
+    let setting: unknown = undefined;
+    for (const override of overrides) {
+      if (!override.rules || !(RULE in override.rules)) continue;
+      if (override.files.some((glob) => path.matchesGlob(file, glob))) {
+        setting = override.rules[RULE];
+      }
+    }
+    return setting;
+  }
+
+  function sourceFiles(dir: string): string[] {
+    return fs
+      .readdirSync(path.join(REPO_ROOT, dir), { recursive: true, encoding: "utf8" })
+      .filter((file) => /\.tsx?$/.test(file))
+      .map((file) => `${dir}/${toSlash(file)}`);
+  }
+
+  const read = (file: string) => fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+  const isBrowserEntryModule = (file: string) =>
+    /^app-browser-.*\.tsx?$/.test(path.posix.basename(file));
+
+  // server/ modules that the app-browser-* modules import and that nothing
+  // else in the package source mentions by path.
+  function browserOnlyServerModules(): string[] {
+    const sources = sourceFiles(SRC);
+    const browserEntries = sources.filter(
+      (file) => file.startsWith(`${SERVER}/`) && isBrowserEntryModule(file),
+    );
+    const candidates = new Set<string>();
+    for (const entry of browserEntries) {
+      for (const match of read(entry).matchAll(/from "\.\/([^"]+)\.js"/g)) {
+        const name = match[1];
+        if (!isBrowserEntryModule(`${name}.ts`)) candidates.add(name);
+      }
+    }
+    const others = sources
+      .filter((file) => !browserEntries.includes(file))
+      .map((file) => ({ file, code: read(file) }));
+    return [...candidates]
+      .filter((name) =>
+        others.every(
+          ({ file, code }) =>
+            file === `${SERVER}/${name}.ts` || !new RegExp(`/${name}(\\.js)?["']`).test(code),
+        ),
+      )
+      .map((name) => `${SERVER}/${name}.ts`)
+      .sort();
+  }
+
+  it("applies to server runtime modules", () => {
+    expect(ruleSetting(`${SERVER}/app-rsc-handler.ts`)).toBe("error");
+    expect(ruleSetting(`${SERVER}/app-page-route-wiring.tsx`)).toBe("error");
+    expect(ruleSetting(`${SRC}/shims/link.tsx`)).toBeUndefined();
+  });
+
+  it("exempts exactly the browser-only modules in server/", () => {
+    const exempt = sourceFiles(SERVER)
+      .filter((file) => !isBrowserEntryModule(file) && ruleSetting(file) === "off")
+      .sort();
+    const browserOnly = browserOnlyServerModules();
+    expect(browserOnly).toContain(`${SERVER}/app-inline-css-client.ts`);
+    expect(exempt).toEqual(browserOnly);
+    for (const file of sourceFiles(SERVER).filter(isBrowserEntryModule)) {
+      expect(ruleSetting(file)).toBe("off");
+    }
+  });
 });
