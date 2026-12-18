@@ -247,4 +247,60 @@ describe('"use cache" root-param entry generation', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("joins a dev private fill by its root-param key before its write lands", async () => {
+    // Once a fill shows it read `lang`, a same-root request computes the
+    // specific key. Until the fill's writes land, it must join the fill there,
+    // not run the function again.
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      const { registerCachedFunction } =
+        await import("../packages/vinext/src/shims/cache-runtime.js");
+      const { getRootParam, runWithRootParamsScope } =
+        await import("../packages/vinext/src/shims/root-params.js");
+      const { createRequestContext, runWithRequestContext } =
+        await import("../packages/vinext/src/shims/unified-request-context.js");
+      const { getDevPrivateCacheHandler } =
+        await import("../packages/vinext/src/shims/internal/dev-private-cache-handler.js");
+
+      // Hold the fill's first write (the coarse redirect) until released.
+      const store = getDevPrivateCacheHandler();
+      const set = store.set.bind(store);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let firstWriteStarted!: () => void;
+      const writing = new Promise<void>((resolve) => (firstWriteStarted = resolve));
+      let writes = 0;
+      const spy = vi.spyOn(store, "set").mockImplementation(async (...args) => {
+        if (writes++ === 0) {
+          firstWriteStarted();
+          await gate;
+        }
+        return set(...args);
+      });
+      try {
+        let runs = 0;
+        const cached = registerCachedFunction(
+          async () => `${String(await getRootParam("lang"))}:${++runs}`,
+          "test:dev-private-cross-request-specific-key",
+          "private",
+        );
+        const request = () =>
+          runWithRequestContext(createRequestContext(), () =>
+            runWithRootParamsScope({ lang: "en" }, () => cached()),
+          );
+
+        const first = request();
+        await writing;
+        const second = request();
+        release();
+        await expect(Promise.all([first, second])).resolves.toEqual(["en:1", "en:1"]);
+        expect(runs).toBe(1);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

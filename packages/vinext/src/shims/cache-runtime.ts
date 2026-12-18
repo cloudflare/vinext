@@ -783,16 +783,24 @@ function getPendingDevPrivateFills(): Map<string, Promise<DevPrivateFill | null>
   >()) as Map<string, Promise<DevPrivateFill | null>>;
 }
 
-/**
- * Register this invocation as the leader of the dev private fill for `key`.
- * The returned function settles it once, with the entry to share (or null when
- * nothing was stored, so a joiner runs its own fill), or with the leader's error.
- */
-function leadDevPrivateFill(
-  key: string,
-): (fill: DevPrivateFill | null | Promise<DevPrivateFill | null>) => void {
+type DevPrivateFillLeader = {
+  /**
+   * Settle the fill once, with the entry to share (or null when nothing was
+   * stored, so a joiner runs its own fill), or with the leader's error.
+   */
+  settle: (fill: DevPrivateFill | null | Promise<DevPrivateFill | null>) => void;
+  /**
+   * Also register the fill under `key`: the root-param-specific key, once the
+   * fill shows which root params it read. A request that computes that key
+   * before the leader's write lands then joins instead of filling again.
+   */
+  alias: (key: string) => void;
+};
+
+/** Register this invocation as the leader of the dev private fill for `key`. */
+function leadDevPrivateFill(key: string): DevPrivateFillLeader {
   const fills = getPendingDevPrivateFills();
-  let settle!: (fill: DevPrivateFill | null | Promise<DevPrivateFill | null>) => void;
+  let settle!: DevPrivateFillLeader["settle"];
   const settled = new Promise<DevPrivateFill | null>((resolve) => {
     settle = resolve;
   });
@@ -801,12 +809,24 @@ function leadDevPrivateFill(
   const shared = shareIsolatePromise(settled);
   // Without a joiner, the leader's own error surfaces in its render instead.
   shared.catch(() => {});
+  const keys = [key];
+  let done = false;
   const cleanup = () => {
-    if (fills.get(key) === shared) fills.delete(key);
+    done = true;
+    for (const registered of keys) {
+      if (fills.get(registered) === shared) fills.delete(registered);
+    }
   };
   shared.then(cleanup, cleanup);
   fills.set(key, shared);
-  return settle;
+  return {
+    settle,
+    alias(aliasKey) {
+      if (done || fills.has(aliasKey)) return;
+      keys.push(aliasKey);
+      fills.set(aliasKey, shared);
+    },
+  };
 }
 
 /**
@@ -1106,7 +1126,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
       // In dev, join a concurrent request's pending fill for the same private
       // key, or lead one. Draft mode requests never reach this point.
-      let settleDevPrivateFill: ReturnType<typeof leadDevPrivateFill> | undefined;
+      let devPrivateFillLeader: DevPrivateFillLeader | undefined;
       if (isDevPrivate) {
         for (;;) {
           const pendingFill = getPendingDevPrivateFills().get(cacheKey);
@@ -1142,7 +1162,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           });
           return result;
         }
-        settleDevPrivateFill = leadDevPrivateFill(cacheKey);
+        devPrivateFillLeader = leadDevPrivateFill(cacheKey);
       }
 
       // Check cache — deserialize via RSC stream when available, JSON otherwise.
@@ -1226,6 +1246,13 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           ctx.readRootParamNames && ctx.readRootParamNames.size > 0
             ? addKnownRootParamNames(id, ctx.readRootParamNames)
             : knownRootParamsByFunctionId.get(id);
+        // Now that the root params are known, a same-root request computes the
+        // specific key: it must find this fill there until the write lands.
+        if (propagate && devPrivateFillLeader && rootParamNames && rootParams) {
+          devPrivateFillLeader.alias(
+            coarseCacheKey + computeRootParamsCacheKeySuffix(rootParams, rootParamNames),
+          );
+        }
 
         if (propagate) {
           // Bubble the cache scope's tags up to the surrounding request so the
@@ -1362,7 +1389,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         }
 
         const finalResult = collectedResult ? collectedResult.result : result;
-        if (propagate && settleDevPrivateFill) {
+        if (propagate && devPrivateFillLeader) {
           const serialized = collectedResult?.cacheEntry;
           const fill: DevPrivateFill | null =
             serialized && written
@@ -1377,7 +1404,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
                   },
                 }
               : null;
-          settleDevPrivateFill(written ? written.then(() => fill) : fill);
+          devPrivateFillLeader.settle(written ? written.then(() => fill) : fill);
         }
         if (propagate) {
           retainPrivateResult?.({
@@ -1420,7 +1447,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             readRootParamNames: knownRootParamsByFunctionId.get(id),
             cacheControl: existing.cacheControl,
           } satisfies DevPrivateFill;
-          settleDevPrivateFill?.(hit);
+          devPrivateFillLeader?.settle(hit);
           retainPrivateResult?.({
             ...hit,
             result,
@@ -1438,8 +1465,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
 
       const generation = generate(true, existing?.cacheState ? existing : undefined);
       // Like Next.js, the joiners of a failed fill fail with the leader's error.
-      if (settleDevPrivateFill) {
-        const settle = settleDevPrivateFill;
+      if (devPrivateFillLeader) {
+        const { settle } = devPrivateFillLeader;
         generation.catch((error: unknown) => settle(Promise.reject(error)));
       }
       return generation;
