@@ -2036,8 +2036,8 @@ function notifyHistoryPush(state: ClientNavigationState): void {
 // push is marked in progress for the native call, which fires the Navigation
 // API's currententrychange synchronously: an application listener of that event
 // can run app code (and flush React's passive effects) before the call returns.
-// Push subscribers are notified once the entry has landed, also when a wrapper
-// installed before boot pushed it and then threw.
+// Push subscribers are notified once a new entry has landed: a wrapper installed
+// before boot may write it and then throw, or return without writing it.
 function writeOriginalHistoryState(
   state: ClientNavigationState,
   method: "pushState" | "replaceState",
@@ -2049,27 +2049,22 @@ function writeOriginalHistoryState(
     state.originalReplaceState.call(window.history, data, unused, url);
     return;
   }
+  const navigation = (window as { navigation?: { currentEntry?: { key: string } | null } })
+    .navigation;
+  const entryKeyBeforeWrite = navigation?.currentEntry?.key;
   const historyStateBeforeWrite = window.history.state;
-  let threw = false;
-  let pushError: unknown;
   state.historyPushDepth += 1;
   try {
     state.originalPushState.call(window.history, data, unused, url);
-  } catch (error) {
-    threw = true;
-    pushError = error;
   } finally {
     state.historyPushDepth -= 1;
+    // A push gives the current entry a new Navigation API key. Without the
+    // Navigation API, history.state stays the same object until a write lands.
+    const landed = navigation
+      ? navigation.currentEntry?.key !== entryKeyBeforeWrite
+      : window.history.state !== historyStateBeforeWrite;
+    if (landed) notifyHistoryPush(state);
   }
-  if (!threw) {
-    notifyHistoryPush(state);
-    return;
-  }
-  // history.state is the same object until a history write lands, so a new one
-  // means the wrapper wrote the entry. No comparison with the data: it may be
-  // structured-clone data JSON can't serialize (a BigInt, a cycle).
-  if (window.history.state !== historyStateBeforeWrite) notifyHistoryPush(state);
-  throw pushError;
 }
 
 /**

@@ -1349,78 +1349,92 @@ describe("next/navigation shim", () => {
     }
   });
 
-  it("notifies history push subscribers when a wrapper lands an app push, then throws", async () => {
-    const previousWindow = (globalThis as any).window;
-    const events: string[] = [];
-    let throwAfterPush = true;
-    const history = {
-      state: { __vinext_historyIndex: 4 } as unknown,
-      replaceState(data: unknown, _unused: string, url?: string | URL | null) {
-        this.state = data;
-        if (url) win.location.href = new URL(url, win.location.href).href;
-      },
-      // A wrapper installed before boot: the native write, then a throw.
-      pushState(data: unknown, _unused: string, url?: string | URL | null) {
-        if (!throwAfterPush) throw new Error("wrapper failed before the write");
-        // The browser stores a structured clone of the data.
-        this.state = structuredClone(data);
-        if (url) win.location.href = new URL(url, win.location.href).href;
-        throw new Error("wrapper failed after the write");
-      },
-    };
-    const win = {
-      location: {
-        pathname: "/a",
-        search: "",
-        hash: "",
-        href: "http://localhost/a",
-        origin: "http://localhost",
-      },
-      history,
-      addEventListener: vi.fn(),
-    };
-    (globalThis as any).window = win;
+  it.each([
+    ["with the Navigation API", true],
+    ["without the Navigation API", false],
+  ])(
+    "notifies history push subscribers only when a pre-boot wrapper lands the push, %s",
+    async (_name, hasNavigationApi) => {
+      const previousWindow = (globalThis as any).window;
+      const events: string[] = [];
+      let wrapper: "land, then throw" | "throw" | "no-op" = "land, then throw";
+      let nextKey = 1;
+      const navigation = { currentEntry: { key: "entry-0" } };
+      const history = {
+        state: { __vinext_historyIndex: 4 } as unknown,
+        replaceState(data: unknown, _unused: string, url?: string | URL | null) {
+          this.state = data;
+          if (url) win.location.href = new URL(url, win.location.href).href;
+        },
+        // A wrapper installed before boot, around the native write.
+        pushState(data: unknown, _unused: string, url?: string | URL | null) {
+          if (wrapper === "throw") throw new Error("wrapper failed before the write");
+          if (wrapper === "no-op") return;
+          // The browser stores a structured clone of the data, in a new entry.
+          this.state = structuredClone(data);
+          navigation.currentEntry = { key: `entry-${nextKey++}` };
+          if (url) win.location.href = new URL(url, win.location.href).href;
+          throw new Error("wrapper failed after the write");
+        },
+      };
+      const win = {
+        location: {
+          pathname: "/a",
+          search: "",
+          hash: "",
+          href: "http://localhost/a",
+          origin: "http://localhost",
+        },
+        history,
+        ...(hasNavigationApi ? { navigation } : {}),
+        addEventListener: vi.fn(),
+      };
+      (globalThis as any).window = win;
 
-    try {
-      vi.resetModules();
-      const { subscribeToHistoryPushes } =
-        await import("../packages/vinext/src/shims/app-router-navigation.js");
-      subscribeToHistoryPushes(() => events.push("pushed"));
+      try {
+        vi.resetModules();
+        const { subscribeToHistoryPushes } =
+          await import("../packages/vinext/src/shims/app-router-navigation.js");
+        subscribeToHistoryPushes(() => events.push("pushed"));
 
-      // The application catches the error; the entry has landed.
-      expect(() => win.history.pushState({ app: true }, "", "/b")).toThrow(
-        "wrapper failed after the write",
-      );
-      expect(win.location.href).toBe("http://localhost/b");
-      expect(events).toEqual(["pushed"]);
-      events.length = 0;
+        // The application catches the error; the entry has landed.
+        expect(() => win.history.pushState({ app: true }, "", "/b")).toThrow(
+          "wrapper failed after the write",
+        );
+        expect(win.location.href).toBe("http://localhost/b");
+        expect(events).toEqual(["pushed"]);
+        events.length = 0;
 
-      // Structured-clone data JSON can't serialize lands the same way.
-      const cyclic: Record<string, unknown> = { count: 1n };
-      cyclic.self = cyclic;
-      expect(() => win.history.pushState(cyclic, "", "/b2")).toThrow(
-        "wrapper failed after the write",
-      );
-      expect(win.location.href).toBe("http://localhost/b2");
-      expect(events).toEqual(["pushed"]);
-      events.length = 0;
+        // Structured-clone data JSON can't serialize lands the same way.
+        const cyclic: Record<string, unknown> = { count: 1n };
+        cyclic.self = cyclic;
+        expect(() => win.history.pushState(cyclic, "", "/b2")).toThrow(
+          "wrapper failed after the write",
+        );
+        expect(win.location.href).toBe("http://localhost/b2");
+        expect(events).toEqual(["pushed"]);
+        events.length = 0;
 
-      // A wrapper that throws before writing lands no entry.
-      throwAfterPush = false;
-      expect(() => win.history.pushState({ app: true }, "", "/c")).toThrow(
-        "wrapper failed before the write",
-      );
-      expect(win.location.href).toBe("http://localhost/b2");
-      expect(events).toEqual([]);
-    } finally {
-      vi.resetModules();
-      if (previousWindow === undefined) {
-        delete (globalThis as any).window;
-      } else {
-        (globalThis as any).window = previousWindow;
+        // A wrapper that throws before writing lands no entry.
+        wrapper = "throw";
+        expect(() => win.history.pushState({ app: true }, "", "/c")).toThrow(
+          "wrapper failed before the write",
+        );
+        // Nor does one that returns without writing (it vetoed the push).
+        wrapper = "no-op";
+        win.history.pushState({ app: true }, "", "/d");
+        expect(win.location.href).toBe("http://localhost/b2");
+        expect(events).toEqual([]);
+      } finally {
+        vi.resetModules();
+        if (previousWindow === undefined) {
+          delete (globalThis as any).window;
+        } else {
+          (globalThis as any).window = previousWindow;
+        }
       }
-    }
-  });
+    },
+  );
 
   const sameUrl = (url: string | URL | null | undefined) => url;
   it.each([
