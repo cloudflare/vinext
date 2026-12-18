@@ -265,8 +265,11 @@ export function registerAppRouterPopstateListener(
   const { historyEntries } = deps;
 
   const earlyListener = (event: Event): void => {
-    // Before the listener runs: its handling can flush the move.
-    historyEntries.markCurrentEntrySeen();
+    // Before the listener runs: its handling can flush the move. Only the
+    // browser's own popstate is the traversal to the current entry. One the app
+    // dispatches (say, from an earlier listener of the browser's) carries other
+    // state, so it leaves the entry unseen, for the move to replay.
+    if (event.isTrusted) historyEntries.markCurrentEntrySeen();
     listener(event as PopStateEvent);
   };
   const lateListener = (event: Event): void => {

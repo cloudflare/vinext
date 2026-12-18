@@ -9361,6 +9361,10 @@ describe("registerAppRouterPopstateListener", () => {
         listeners = listeners.filter((candidate) => candidate !== entry);
       },
     };
+    // The browser's popstate is trusted; one the app dispatches isn't. Node's
+    // Event can't be made trusted, so the browser's is a plain object.
+    const browserPopstate = (state: unknown) =>
+      ({ type: "popstate", state, isTrusted: true }) as unknown as Event;
     const dispatchPopstate = (event: Event) => {
       const clone = listeners;
       const outerStopped = stopped;
@@ -9400,7 +9404,7 @@ describe("registerAppRouterPopstateListener", () => {
       traverse(state: unknown = { __vinext_historyIndex: nextKey }) {
         changeEntry({ key: `entry-${nextKey++}` }, "traverse");
         historyState = state;
-        return dispatchPopstate(Object.assign(new Event("popstate"), { state }));
+        return dispatchPopstate(browserPopstate(state));
       },
       // vinext's patched history.pushState: a new entry, with no popstate.
       // The native write fires currententrychange before it returns, then the
@@ -9430,10 +9434,14 @@ describe("registerAppRouterPopstateListener", () => {
         const { entry, state } = entries[index];
         changeEntry(entry, "traverse");
         historyState = state;
-        return dispatchPopstate(Object.assign(new Event("popstate"), { state }));
+        return dispatchPopstate(browserPopstate(state));
       },
       stopImmediatePropagation() {
         stopped = true;
+      },
+      // A popstate the app dispatches itself, with no traversal.
+      dispatchAppPopstate(state: unknown) {
+        return dispatchPopstate(Object.assign(new Event("popstate"), { state }));
       },
     };
   }
@@ -9650,6 +9658,36 @@ describe("registerAppRouterPopstateListener", () => {
     win.traverse();
     expect(calls).toEqual(["guard", "router"]);
     expect(router.handled).toHaveLength(1);
+  });
+
+  it("replays a traversal when an app popstate dispatched inside it flushes the move", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    let flushed = false;
+    const appState = { __vinext_historyIndex: 7 };
+    // An earlier listener of the browser's popstate dispatches one of the app's
+    // own. The router's restore for it flushes React's passive effects (the
+    // guard and the move).
+    win.target.addEventListener("popstate", (event) => {
+      calls.push("earlier");
+      if (!event.isTrusted) return;
+      win.dispatchAppPopstate(appState);
+    });
+    router = registerRouter(win, () => {
+      calls.push("router");
+      if (flushed) return;
+      flushed = true;
+      win.target.addEventListener("popstate", () => calls.push("guard"));
+      router?.registration.moveLast();
+    });
+
+    const target = { __vinext_historyIndex: 1 };
+    win.traverse(target);
+
+    // The browser's traversal still reaches the router, from the move.
+    expect(calls).toEqual(["earlier", "earlier", "router", "router"]);
+    expect(router.handled).toMatchObject([{ state: appState }, { state: target, replayed: true }]);
   });
 
   it("replays a traversal when a pre-boot wrapper flushes the move inside a push, then throws", () => {
