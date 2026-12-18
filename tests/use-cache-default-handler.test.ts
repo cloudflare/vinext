@@ -16,6 +16,7 @@ import {
 } from "../packages/vinext/src/shims/cache-handler.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
 import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import { refreshUseCacheDevKeys } from "../packages/vinext/src/shims/use-cache-dev-refresh.js";
 import {
   createRequestContext,
   runWithRequestContext,
@@ -780,6 +781,133 @@ describe('"use cache" handler routing without an adapter', () => {
       configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
       globals[handlerKey] = previous;
     }
+  });
+
+  // Next.js canary's default handler serves a stale entry under `next dev` until
+  // `max(expire, MIN_PRERENDERABLE_EXPIRE)` instead of dropping it at
+  // revalidate, keeps `expire: 0` entries, and still drops entries with an
+  // expired tag; the wrapper refreshes what it serves in the background, and
+  // keys dev entries by the HMR refresh hash.
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/lib/cache-handlers/default.ts
+  // https://github.com/vercel/next.js/blob/canary/packages/next/src/server/use-cache/use-cache-wrapper.ts
+  describe("on the dev server", () => {
+    const refreshHashKey = Symbol.for("vinext.useCacheDevRefreshHash");
+    const plainRead = { missPastRevalidate: true };
+    const entry = (tags: string[] = [], revalidate = 1): IncrementalCacheValue => ({
+      kind: "FETCH",
+      data: { headers: {}, body: "cached", url: "" },
+      tags,
+      revalidate,
+    });
+
+    beforeEach(() => {
+      vi.stubEnv("NODE_ENV", "development");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      delete (globalThis as Record<PropertyKey, unknown>)[refreshHashKey];
+    });
+
+    it("serves an entry stale past revalidate until max(expire, 5 minutes)", async () => {
+      const memory = installVinextMemoryHandler();
+      const start = Date.now();
+      await memory.set("dev-short", entry(), { revalidate: 1, expire: 60 });
+      await memory.set("dev-long", entry(), { revalidate: 1, expire: 600 });
+      expect((await memory.get("dev-short", plainRead))?.cacheState).toBeUndefined();
+
+      vi.setSystemTime(start + 1_500);
+      expect((await memory.get("dev-short", plainRead))?.cacheState).toBe("stale");
+      // Past its real expire, it is still kept for five minutes.
+      vi.setSystemTime(start + 120_000);
+      expect((await memory.get("dev-short", plainRead))?.cacheState).toBe("stale");
+      // "use cache: remote" falls back to the same store and gets the same policy.
+      expect((await memory.get("dev-short", { builtInMissPastRevalidate: true }))?.cacheState).toBe(
+        "stale",
+      );
+
+      vi.setSystemTime(start + 300_001);
+      expect(await memory.get("dev-short", plainRead)).toBeNull();
+      expect((await memory.get("dev-long", plainRead))?.cacheState).toBe("stale");
+      vi.setSystemTime(start + 600_001);
+      expect(await memory.get("dev-long", plainRead)).toBeNull();
+    });
+
+    it("keeps revalidate 0 and expire 0 entries, served stale", async () => {
+      const memory = installVinextMemoryHandler();
+      const start = Date.now();
+      await memory.set("dev-revalidate-zero", entry([], 0), {
+        missPastRevalidate: true,
+        cacheControl: { revalidate: 0, expire: 0 },
+      });
+      expect((await memory.get("dev-revalidate-zero", plainRead))?.cacheState).toBe("stale");
+      vi.setSystemTime(start + 300_001);
+      expect(await memory.get("dev-revalidate-zero", plainRead)).toBeNull();
+
+      // Other reads of the shared memory handler still don't store revalidate 0.
+      await memory.set("dev-fetch-revalidate-zero", entry([], 0), { revalidate: 0 });
+      expect(await memory.get("dev-fetch-revalidate-zero")).toBeNull();
+    });
+
+    it("still drops an entry once its tag expires", async () => {
+      const memory = installVinextMemoryHandler();
+      await memory.set("dev-tagged", entry(["dev-tag"], 60), { revalidate: 60, expire: 600 });
+      vi.setSystemTime(Date.now() + 10);
+      await memory.revalidateTag("dev-tag", { expire: 0 });
+      vi.setSystemTime(Date.now() + 10);
+      expect(await memory.get("dev-tagged", plainRead)).toBeNull();
+    });
+
+    it('serves a stale "use cache" result and refreshes it in the background', async () => {
+      installVinextMemoryHandler();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 1, expire: 600 });
+        return `value-${++runs}`;
+      }, "test:dev-serve-stale");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(runs).toBe(1);
+
+      vi.setSystemTime(Date.now() + 1_500);
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      await vi.waitFor(() => expect(runs).toBe(2));
+      // Once the refresh is stored, a read gets it (a read before that serves the
+      // stale value again and starts another refresh).
+      await vi.waitFor(async () =>
+        expect(await inDynamicRender(() => cached())).not.toBe("value-1"),
+      );
+    });
+
+    it("refreshes a short-lived entry on every request render", async () => {
+      installVinextMemoryHandler();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ expire: 0 });
+        return `value-${++runs}`;
+      }, "test:dev-expire-zero");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      await vi.waitFor(() => expect(runs).toBe(2));
+    });
+
+    it("misses entries stored before a server module update", async () => {
+      installVinextMemoryHandler();
+      let runs = 0;
+      const cached = registerCachedFunction(async () => {
+        cacheLife({ revalidate: 60, expire: 600 });
+        return `value-${++runs}`;
+      }, "test:dev-hmr-refresh");
+      refreshUseCacheDevKeys();
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+      expect(await inDynamicRender(() => cached())).toBe("value-1");
+
+      refreshUseCacheDevKeys();
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+      expect(await inDynamicRender(() => cached())).toBe("value-2");
+    });
   });
 
   it("recognises isolate-local handlers from another copy of the module", () => {

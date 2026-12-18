@@ -1,5 +1,6 @@
 import type { RenderObservation } from "../server/cache-proof.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
+import { isUseCacheDevServer } from "./use-cache-dev-refresh.js";
 import {
   readCacheControlNumberField,
   readCacheControlRevalidateField,
@@ -154,6 +155,13 @@ type MemoryEntry = {
 };
 
 const DEFAULT_MEMORY_CACHE_MAX_SIZE = 50 * 1024 * 1024;
+
+/**
+ * The dev server keeps a "use cache" entry at least this long (Next.js's
+ * `MIN_PRERENDERABLE_EXPIRE`, five minutes), so a short-lived one still serves
+ * a reload. Below it, "use cache" treats an entry as dynamic anyway.
+ */
+const DEV_MIN_USE_CACHE_RETENTION_SECONDS = 300;
 
 type MemoryCacheHandlerOptions = Pick<CacheHandlerContext, "maxMemoryCacheSize"> & {
   cacheMaxMemorySize?: number;
@@ -433,11 +441,37 @@ export class MemoryCacheHandler implements CacheHandler {
       (entry.revalidateAt !== null && now > entry.revalidateAt) ||
       (requestedRevalidateAt !== null && now > requestedRevalidateAt) ||
       (entry.expireAt !== null && now > entry.expireAt);
+    const missesPastRevalidate = this.missesPastRevalidate(ctx);
+    // Like Next.js's default "use cache" handler under `next dev`, the dev server
+    // keeps a "use cache" entry until its expire time, and at least
+    // DEV_MIN_USE_CACHE_RETENTION_SECONDS, serving it stale past its revalidate
+    // time (or its real expire) while "use cache" refreshes it in the background.
+    // An expired tag still drops it above.
+    if (missesPastRevalidate && isUseCacheDevServer()) {
+      const expire = entry.cacheControl?.expire;
+      const retainUntil =
+        expire === undefined
+          ? entry.expireAt
+          : entry.lastModified + Math.max(expire, DEV_MIN_USE_CACHE_RETENTION_SECONDS) * 1000;
+      if (retainUntil !== null && now > retainUntil) {
+        if (isStored) this.deleteEntry(key);
+        return null;
+      }
+      if (isStored) this.touchEntry(key, entry);
+      const isDevStale = hasStaleTag || isPastRevalidate || entry.cacheControl?.revalidate === 0;
+      return {
+        lastModified: entry.lastModified,
+        value: entry.value,
+        ...(isDevStale ? { cacheState: "stale" as const } : {}),
+        cacheControl: entry.cacheControl,
+      };
+    }
+
     // Like Next.js's default "use cache" handler in production, an entry past its
     // time-based revalidate (or expire) is a miss for "use cache" reads instead
     // of a stale hit, while a tag-stale entry is still served stale. Other reads
     // keep stale-while-revalidate.
-    if (this.missesPastRevalidate(ctx) && isPastRevalidate) {
+    if (missesPastRevalidate && isPastRevalidate) {
       // Not worth serving stale and warming in a store likely to evict it.
       if (isStored) this.deleteEntry(key);
       return null;
@@ -500,10 +534,14 @@ export class MemoryCacheHandler implements CacheHandler {
       // but never let it override an explicit `ctx.revalidate: 0` no-store.
       effectiveRevalidate ??= false;
     }
-    if (effectiveRevalidate === 0) return undefined;
+    // The dev server keeps even a `revalidate: 0` or `expire: 0` "use cache"
+    // entry, to serve it stale (see readEntry), as Next.js's dev server does.
+    const missesPastRevalidate = this.missesPastRevalidate(ctx);
+    const keepsDynamicEntry = missesPastRevalidate && isUseCacheDevServer();
+    if (effectiveRevalidate === 0 && !keepsDynamicEntry) return undefined;
     // Like Next.js's default "use cache" handler in production, a "use cache"
     // `expire: 0` entry is regenerated on every read, so it isn't stored.
-    if (this.missesPastRevalidate(ctx) && effectiveExpire === 0) return undefined;
+    if (missesPastRevalidate && effectiveExpire === 0 && !keepsDynamicEntry) return undefined;
 
     const now = lastModified ?? readCacheTimestamp(ctx, Date.now());
     const revalidateAt =

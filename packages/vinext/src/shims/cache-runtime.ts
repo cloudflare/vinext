@@ -81,6 +81,7 @@ import { suppressHangingPromiseAbortRejections } from "./internal/make-hanging-p
 import type { VinextCacheFunctionInvocation } from "../server/multi-stage.js";
 import { shareIsolatePromise } from "../server/isolate-shared-promise.js";
 import { isInsideWorkStoreScope } from "./internal/work-store-scope.js";
+import { getUseCacheDevRefreshHash, isUseCacheDevServer } from "./use-cache-dev-refresh.js";
 
 import {
   snapshotFlightReply,
@@ -268,7 +269,11 @@ function getUseCacheBuildIdDefine(): string | undefined {
 }
 
 function getUseCacheKeySeed(): string | undefined {
-  return getUseCacheDeploymentIdDefine() || getUseCacheBuildIdDefine();
+  const seed = getUseCacheDeploymentIdDefine() || getUseCacheBuildIdDefine();
+  // Like Next.js's dev server, which keys by `[buildId, hmrRefreshHash]`, a dev
+  // entry stored before a server module edit is never read again.
+  const devRefreshHash = getUseCacheDevRefreshHash();
+  return devRefreshHash === undefined ? seed : `${seed ?? ""}:hmr:${devRefreshHash}`;
 }
 
 /**
@@ -592,6 +597,20 @@ function isServableCacheState(cacheState: string | undefined): boolean {
   );
 }
 
+// Like Next.js's dev server, a short-lived entry (an `expire` under five minutes, which
+// the dev memory store keeps that long anyway) that a request render reads is also
+// regenerated in the background, so the next reload shows a fresh value. Not when an
+// enclosing cache reads it.
+function isDevShortLivedRequestRead(cacheControl: CacheControlMetadata | undefined): boolean {
+  return (
+    cacheControl?.expire !== undefined &&
+    cacheControl.expire < DYNAMIC_EXPIRE &&
+    cacheContextStorage.getStore() === undefined &&
+    unstableCacheContextStorage.getStore() !== true &&
+    isServableCacheState("stale")
+  );
+}
+
 // Like Next.js, the background regeneration feeds neither its cache life nor its tags (its
 // own or its fetches') back into the request, or an enclosing cache, that served the stale
 // value.
@@ -634,13 +653,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
     ? JSON.stringify([id, options.serverReferenceId])
     : id;
 
-  // In dev mode, skip the shared cache so code changes are immediately
-  // visible after HMR. Without this, the MemoryCacheHandler returns stale
-  // results because the cache key (module path + export name) doesn't
-  // change when the file is edited — only the function body changes.
-  // Per-request ("use cache: private") caching still works in dev since
-  // it's scoped to a single request and doesn't persist across HMR.
-  const isDev = typeof process !== "undefined" && process.env.NODE_ENV === "development";
+  // Like Next.js, the dev server uses the shared cache too. Code changes still
+  // show after HMR because the dev RSC entry refreshes the key seed on every
+  // server module update (see use-cache-dev-refresh.ts).
+  const isDev = isUseCacheDevServer();
 
   const invoke = (args: TArgs, replay?: CacheFlightArguments): Promise<TResult> => {
     if (cacheVariant === "private") {
@@ -839,11 +855,11 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         return execution.result;
       }
 
-      // Draft mode joins dev in skipping shared cache lookup/storage: the key
-      // covers function id, build seed and arguments but not draft state, so a
-      // preview request would otherwise seed unpublished content into an entry
-      // later served to public requests. Mirrors Next.js's `isDraftMode` guard.
-      if (isDev || isDraftModeEnabled()) {
+      // Draft mode skips shared cache lookup/storage: the key covers function
+      // id, build seed and arguments but not draft state, so a preview request
+      // would otherwise seed unpublished content into an entry later served to
+      // public requests. Mirrors Next.js's `isDraftMode` guard.
+      if (isDraftModeEnabled()) {
         return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
       }
 
@@ -852,7 +868,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       const handler = getUseCacheHandler(cacheVariant);
       // Like Next.js's default "use cache" handler in production, plain "use
       // cache" treats an entry past its revalidate time as a miss, and doesn't
-      // store an `expire: 0` entry, even in a memory handler it shares with
+      // store an `expire: 0` entry (the dev server serves it stale until it
+      // expires instead), even in a memory handler it shares with
       // `unstable_cache` and `fetch` (which keep stale-while-revalidate). So
       // does "use cache: remote" without an adapter, where it lands in vinext's
       // own memory handler, as Next's `remote` falls back to that default
@@ -1098,7 +1115,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             { preserveServerReferences: true },
           );
           recordRequestScopedCacheControl(existing.cacheControl);
-          if (existing.cacheState === "stale") {
+          if (
+            existing.cacheState === "stale" ||
+            (isDev && isDevShortLivedRequestRead(existing.cacheControl))
+          ) {
             const staleEntry = existing;
             regenerateInBackground(id, () => generate(false, staleEntry));
           }
@@ -1307,8 +1327,8 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
  *   throws (see the `parentCtx.variant !== "private"` guard below). Entry into
  *   a private cache from a public parent is rejected earlier to prevent request
  *   data from flowing into a shared cache entry.
- * - Dev mode (`registerCachedFunction`, NODE_ENV=development): skips the
- *   shared cache and always reaches here via `executeWithContext`.
+ * - Draft mode and speculative fallback params (`registerCachedFunction`):
+ *   skip the shared cache and always reach here via `executeWithContext`.
  *
  * In all three paths, this helper propagates the resolved life to the
  * enclosing cache scope, or to the request when there is none. The

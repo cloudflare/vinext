@@ -1007,6 +1007,7 @@ const prerenderToReadableStream = (model, options) =>
 import { createElement } from "react";
 import { getNavigationContext as _getNavigationContext } from "next/navigation";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
+import { refreshUseCacheDevKeys as __refreshUseCacheDevKeys } from "vinext/shims/use-cache-dev-refresh";
 import { getRequestExecutionContext as __getRequestExecutionContext } from "vinext/shims/request-context";
 import { shareIsolatePromise as __shareIsolatePromise } from ${JSON.stringify(isolateSharedPromisePath)};
 import { headersContextFromRequest, getDraftModeCookieHeader, getAndClearPendingCookies, consumeDynamicUsage, consumeInvalidDynamicUsageError, setHeadersAccessPhase } from "next/headers";
@@ -2382,6 +2383,13 @@ export default __appRscHandler;`
 
 if (import.meta.hot) {
   import.meta.hot.accept();
+  // Like Next.js's HMR refresh hash, abandon dev "use cache" entries stored
+  // before a server module edit: when this entry is (re-)evaluated, around every
+  // update the RSC module runner applies, and on a full reload.
+  __refreshUseCacheDevKeys();
+  import.meta.hot.on("vite:beforeUpdate", __refreshUseCacheDevKeys);
+  import.meta.hot.on("vite:afterUpdate", __refreshUseCacheDevKeys);
+  import.meta.hot.on("vite:beforeFullReload", __refreshUseCacheDevKeys);
 }
 `;
 }

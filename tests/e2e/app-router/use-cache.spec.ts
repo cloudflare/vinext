@@ -100,26 +100,25 @@ test.describe('"use cache" file-level directive', () => {
     await expect(page.getByTestId("message")).toContainText("use cache");
   });
 
-  // In dev mode, shared cache is bypassed so HMR changes are immediately
-  // reflected (cache key is module path + export name, not file content).
-  // Each request executes fresh, so timestamps differ between requests.
-  test("use-cache page returns fresh data on each request in dev mode", async ({ request }) => {
-    // First request
+  // Like `next dev` (Next.js canary's default cache handler keeps a dev entry
+  // until max(expire, 5 minutes) and serves it stale), a warm reload is served
+  // from the cache instead of rendering the page again. HMR edits still show
+  // (see the HMR tests below), because each update gives dev entries new keys.
+  test("use-cache page serves the cached render on a warm reload in dev mode", async ({
+    request,
+  }) => {
     const res1 = await request.get(`${BASE}/use-cache-test`);
     expect(res1.status()).toBe(200);
-    const html1 = await res1.text();
-    const ts1 = html1.match(/data-testid="timestamp">(\d+)</)?.[1];
-    expect(ts1).toBeDefined();
+    expect((await res1.text()).match(/data-testid="timestamp">(\d+)</)?.[1]).toBeDefined();
 
-    // Small delay to ensure timestamp changes
     await new Promise((r) => setTimeout(r, 50));
 
-    // Second request — should return fresh (different) timestamp in dev
+    // The first request stored an entry (or refreshed one) before it returned,
+    // so the second is rendered from a cached value made before it was sent.
+    const sentAt = Date.now();
     const res2 = await request.get(`${BASE}/use-cache-test`);
-    const html2 = await res2.text();
-    const ts2 = html2.match(/data-testid="timestamp">(\d+)</)?.[1];
-
-    expect(Number(ts2)).toBeGreaterThan(Number(ts1));
+    const ts2 = (await res2.text()).match(/data-testid="timestamp">(\d+)</)?.[1];
+    expect(Number(ts2)).toBeLessThan(sentAt);
   });
 
   // TTL expiry: the "seconds" cacheLife profile has revalidate: 1s, so after
@@ -140,15 +139,17 @@ test.describe('"use cache" file-level directive', () => {
     const html2 = await res2.text();
     const ts2 = html2.match(/data-testid="timestamp">(\d+)</)?.[1];
 
-    // After revalidation, the timestamp should be different
-    // (might need another request if the first returned stale)
+    // After revalidation, the timestamp should be different. The dev server
+    // serves the stale entry while it refreshes it in the background, so a
+    // later request gets the refreshed one.
     if (ts1 === ts2) {
-      // Stale response — try again to get the revalidated one
-      await new Promise((r) => setTimeout(r, 100));
-      const res3 = await request.get(`${BASE}/use-cache-test`);
-      const html3 = await res3.text();
-      const ts3 = html3.match(/data-testid="timestamp">(\d+)</)?.[1];
-      expect(Number(ts3)).toBeGreaterThan(Number(ts1));
+      await expect
+        .poll(async () => {
+          const res3 = await request.get(`${BASE}/use-cache-test`);
+          const html3 = await res3.text();
+          return Number(html3.match(/data-testid="timestamp">(\d+)</)?.[1]);
+        })
+        .toBeGreaterThan(Number(ts1));
     } else {
       expect(Number(ts2)).toBeGreaterThan(Number(ts1));
     }
@@ -176,27 +177,25 @@ test.describe('"use cache" function-level directive', () => {
     await expect(page.getByTestId("message")).toContainText("function-level");
   });
 
-  // In dev mode, shared cache is bypassed for HMR correctness.
-  // Each request re-executes getData(), producing fresh values.
-  test("function-level use-cache returns fresh data on each request in dev mode", async ({
+  // Like `next dev`, the page renders again on a warm reload but getData()'s
+  // result comes from the cache.
+  test("function-level use-cache serves cached data on a warm reload in dev mode", async ({
     request,
   }) => {
-    // First request
     const res1 = await request.get(`${BASE}/use-cache-fn-test`);
     expect(res1.status()).toBe(200);
-    const html1 = await res1.text();
-    const dataValue1 = html1.match(/data-testid="data-value">(\d+)</)?.[1];
-    expect(dataValue1).toBeDefined();
+    expect((await res1.text()).match(/data-testid="data-value">(\d+)</)?.[1]).toBeDefined();
 
-    // Wait a bit so timestamp changes
     await new Promise((r) => setTimeout(r, 50));
 
-    // Second request — should return fresh (different) data in dev
+    const sentAt = Date.now();
     const res2 = await request.get(`${BASE}/use-cache-fn-test`);
     const html2 = await res2.text();
     const dataValue2 = html2.match(/data-testid="data-value">(\d+)</)?.[1];
+    const pageTimestamp2 = html2.match(/data-testid="page-timestamp">(\d+)</)?.[1];
 
-    expect(Number(dataValue2)).toBeGreaterThan(Number(dataValue1));
+    expect(Number(dataValue2)).toBeLessThan(sentAt);
+    expect(Number(pageTimestamp2)).toBeGreaterThanOrEqual(sentAt);
   });
 });
 
@@ -214,7 +213,7 @@ test.describe('"use cache" direct client imports', () => {
 
   test("cached exports of an .mts module become callable server references", async ({ page }) => {
     // The call is a server action request, not the module body run in the
-    // browser (dev bypasses the shared cache, so results are not compared).
+    // browser (results are not compared across calls).
     const serverActionRequests: string[] = [];
     page.on("request", (request) => {
       const actionId = request.headers()["x-rsc-action"];

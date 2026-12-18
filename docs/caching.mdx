@@ -576,6 +576,10 @@ As in Next.js, where `cacheHandlers.default` is in memory and `cacheHandlers.rem
 
 `cacheHandlers` in `next.config` is not supported, so the default kind can't be moved to another handler.
 
+### In development
+
+As in `next dev`, `vinext dev` caches `"use cache"` and `"use cache: remote"` results too, so a reload reuses them instead of running every cached function again. Past its revalidate time, the in-memory store serves an entry stale while it refreshes in the background, and keeps it until its `cacheLife` expire time, or at least five minutes. An entry with an expire time under five minutes is also refreshed in the background each time a request reads it. Editing a server module invalidates every entry, so changes show after HMR. `revalidateTag()`, `updateTag()` and `revalidatePath()` still invalidate entries straight away, and draft mode skips the cache. A production server keeps the behavior described above.
+
 ## How `"use cache"` arguments are keyed
 
 As in Next.js, a `"use cache"` function's arguments are serialized with React's Server Function argument encoder, and that serialized form is the cache key. Files and Blobs are keyed by their bytes alone, so files with the same contents share an entry even if their names, types, or timestamps differ. Values the encoder can't serialize, such as JSX, functions, and class instances, are passed through without affecting the key; the function can render or return them but can't read their properties.
