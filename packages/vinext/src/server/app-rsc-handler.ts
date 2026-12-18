@@ -2922,9 +2922,11 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
     if (pagesFallbackResponse) preserveRouteCacheabilityResponsePolicy();
     if (!pagesFallbackResponse) return null;
     // The bridge has made the `is404Page` check on a marked render, here or
-    // in the response stage that rendered it; drop the marker.
-    const response = takePagesNotFoundRenderMarker(pagesFallbackResponse).response;
-    if (sharedOuterPolicyNeedsReconciliation) {
+    // in the response stage that rendered it; drop the marker. Next.js sets
+    // the plain-text 404's no-store Cache-Control after middleware's
+    // (base-server.ts), so the request stage's policy stays off it.
+    const { notFoundRender, response } = takePagesNotFoundRenderMarker(pagesFallbackResponse);
+    if (sharedOuterPolicyNeedsReconciliation && notFoundRender !== "plain-text") {
       reconcileCdnResponseHeadersAfterOuterPolicy(
         response.headers,
         await loadOuterResponsePolicy(),

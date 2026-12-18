@@ -3550,6 +3550,81 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // Next.js sets the plain-text 404's no-store Cache-Control after
+  // middleware's (base-server.ts), so the request stage doesn't put
+  // middleware's policy back over it past a shared response stage, while the
+  // 404 page a document request gets still takes it.
+  it.each([
+    ["image", 404, "private, no-cache, no-store, max-age=0, must-revalidate", "Not Found"],
+    ["document", 404, "public, max-age=60", "<html>404</html>"],
+  ] as const)(
+    "keeps the hybrid Pages plain-text 404's Cache-Control over middleware's (%s)",
+    async (dest, status, cacheControl, body) => {
+      const pagesEntry: PagesEntry = {
+        matchPageRoute: () => ({ route: { isDynamic: true, pattern: "/items/:id" } }),
+        renderPage: () =>
+          new Response("<html>404</html>", {
+            status: 404,
+            headers: {
+              "cache-control": "s-maxage=31536000",
+              "content-type": "text/html; charset=utf-8",
+              "x-vinext-pages-not-found-render": "page",
+            },
+          }),
+      };
+      let responseStageHandler: ReturnType<typeof createHandler>;
+      const options = {
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        middlewareModule: {
+          default() {
+            return new Response(null, {
+              headers: { "cache-control": "public, max-age=60", "x-middleware-next": "1" },
+            });
+          },
+        },
+        renderPagesFallback: (fallbackOptions) =>
+          renderPagesBridge(fallbackOptions, {
+            buildRequestHeaders: () => null,
+            applyRouteHandlerMiddlewareContext: (response: Response) => response,
+            getDraftModeCookieHeader: () => null,
+            loadPagesEntry: () => {
+              const dispatch = fallbackOptions.dispatchPagesResponseStage;
+              if (!dispatch) return pagesEntry;
+              return {
+                ...pagesEntry,
+                renderPage(stageRequest) {
+                  return dispatch(stageRequest, "page", "static", false, false, undefined);
+                },
+              };
+            },
+          }),
+      } satisfies Partial<TestHandlerOptions>;
+      responseStageHandler = createHandler(options);
+      const requestStageHandler = createHandler(options);
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        (request, props, stageOptions) =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+      );
+
+      const response = await requestStageHandler(
+        new Request("https://example.test/docs/items/1", {
+          headers: { "sec-fetch-dest": dest },
+        }),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+
+      expect(dispatchResponseStage).toHaveBeenCalledTimes(1);
+      expect(dispatchResponseStage.mock.calls[0]![2]).toMatchObject({ cache: "shared" });
+      expect(response.status).toBe(status);
+      expect(response.headers.get("cache-control")).toBe(cacheControl);
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      await expect(response.text()).resolves.toBe(body);
+    },
+  );
+
   // Past a rejecting page, a data request gets a data 404 so the Pages client
   // hard-navigates. The request stage answers it, so deploy warming reports
   // it as skipped by its BYPASS label.

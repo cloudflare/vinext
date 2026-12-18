@@ -475,7 +475,16 @@ export type PagesPipelineResult =
   // pre-refactor behavior.
   // `configAnswered`: a next.config redirect or external rewrite answered the
   // request itself, so no page or API route ran.
-  | { type: "response"; response: Response; defaultContentType?: string; configAnswered?: true }
+  // `cacheControlFinal`: the response's Cache-Control is set after
+  // middleware's, as Next.js does for its plain-text 404, so a request stage
+  // must not put its own policy back over it.
+  | {
+      type: "response";
+      response: Response;
+      defaultContentType?: string;
+      configAnswered?: true;
+      cacheControlFinal?: true;
+    }
   // `handled`: an adapter-supplied callback (e.g. Node public-file serving) already
   // wrote the response to its own output; the adapter should just return.
   | { type: "handled" }
@@ -1412,6 +1421,7 @@ export async function runPagesRequest(
       return {
         type: "response",
         response: notFoundStaticAssetResponse(merged.headers, request.method),
+        cacheControlFinal: true,
       };
     }
 

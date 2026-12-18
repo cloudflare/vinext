@@ -299,6 +299,49 @@ describe("Pages Worker request stage", () => {
     await expect(image.text()).resolves.toBe("Not Found");
   });
 
+  // Next.js sets the plain-text 404's no-store Cache-Control after
+  // middleware's (base-server.ts), so the request stage doesn't put
+  // middleware's policy back over it, while a stored page still gets it.
+  it("keeps the plain-text 404's Cache-Control over middleware's after a shared response stage", async () => {
+    mocks.runMiddleware.mockResolvedValue({
+      continue: true,
+      responseHeaders: new Headers({ "cache-control": "public, max-age=60", "x-mw": "1" }),
+    });
+    const dispatch = vi.fn<DispatchWorkerResponseStage>(async (_request, _props, options) => {
+      expect(options.cache).toBe("shared");
+      return new Response("<html>404</html>", {
+        status: 404,
+        headers: {
+          "cache-control": "s-maxage=31536000",
+          "content-type": "text/html; charset=utf-8",
+          "x-vinext-pages-not-found-render": "page",
+        },
+      });
+    });
+
+    const image = await handleRequestStage(
+      new Request("https://example.com/page", { headers: { "sec-fetch-dest": "image" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(image.status).toBe(404);
+    expect(image.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(image.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(image.headers.get("x-mw")).toBe("1");
+
+    const document = await handleRequestStage(
+      new Request("https://example.com/page", { headers: { "sec-fetch-dest": "document" } }),
+      undefined,
+      undefined,
+      dispatch,
+    );
+    expect(document.status).toBe(404);
+    expect(document.headers.get("cache-control")).toBe("public, max-age=60");
+  });
+
   // Next.js checks a /404 subresource request before it renders the page, so
   // whatever a document request stored for /404 (with the page handler's
   // marker) never answers an image.

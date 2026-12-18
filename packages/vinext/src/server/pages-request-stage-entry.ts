@@ -939,7 +939,9 @@ async function handleRequestImpl(
     const result = await runPagesRequest(request, deps);
     if (result.type === "response") {
       let response = result.response;
-      if (sharedResponseHeaders && sharedOuterPolicyHeaders) {
+      // Next.js sets the plain-text 404's no-store Cache-Control after
+      // middleware's (base-server.ts), so middleware's policy stays off it.
+      if (sharedResponseHeaders && sharedOuterPolicyHeaders && !result.cacheControlFinal) {
         reconcileCdnResponseHeadersAfterOuterPolicy(response.headers, sharedOuterPolicyHeaders);
       }
       // Middleware or a next.config redirect or external rewrite answered in

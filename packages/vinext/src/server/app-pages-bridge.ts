@@ -15,7 +15,11 @@ import { pagesRouteHasPriorityOverAppRoute } from "./hybrid-route-priority.js";
 import { isLocaleRedirect, markLocaleRedirect } from "./pages-i18n.js";
 import type { RuntimePagesDataKind } from "./pages-route-data-kind.js";
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
-import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
+import {
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
+  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
+  VINEXT_PRERENDER_NOT_FOUND_HEADER,
+} from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
 import {
   readPagesNotFoundRender,
@@ -455,8 +459,12 @@ export async function renderPagesFallback(
         status: null,
       });
       merged.body?.cancel().catch(() => {});
+      // The App request handler strips the marker; `plain-text` tells it the
+      // no-store Cache-Control is final, as Next.js sets it after middleware's.
+      const headers = new Headers(merged.headers);
+      headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, "plain-text");
       return applyDraftModeCookie(
-        notFoundStaticAssetResponse(merged.headers, renderRequest.method),
+        notFoundStaticAssetResponse(headers, renderRequest.method),
         getDraftModeCookieHeader(),
       );
     }

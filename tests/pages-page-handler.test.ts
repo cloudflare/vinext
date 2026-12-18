@@ -892,7 +892,9 @@ describe("createPagesPageHandler — status pages", () => {
         headers: { "Sec-Fetch-Dest": "image" },
       });
       const res = await handler(request, "/404", null, null, { isRscRequest });
-      expect(res.status).toBe(404);
+      // Canary sets 404 on a direct /404 only under `!isRSCRequest`
+      // (base-server.ts), so only the plain-text case pins the status.
+      if (!isRscRequest) expect(res.status).toBe(404);
       expect(res.headers.get("content-type")).toContain(contentType);
     },
   );
