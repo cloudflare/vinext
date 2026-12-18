@@ -1381,11 +1381,13 @@ describe("handleMetadataRouteRequest", () => {
       return [await request(), await request()];
     });
 
-    expect(metadataCalls).toBe(2);
+    // The handler stays out of the outer metadata cache in development. Like
+    // `next dev`, the function's own "use cache" entry serves the second request.
+    expect(metadataCalls).toBe(1);
     expect(outerReads).toBe(0);
     expect(outerWrites).toBe(0);
     expect(await responses[0]?.text()).toContain("/runtime-1");
-    expect(await responses[1]?.text()).toContain("/runtime-2");
+    expect(await responses[1]?.text()).toContain("/runtime-1");
   });
 
   for (const cacheControl of ["no-store", "no-cache"]) {
