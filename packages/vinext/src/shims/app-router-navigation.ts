@@ -2065,12 +2065,10 @@ function writeOriginalHistoryState(
     notifyHistoryPush(state);
     return;
   }
-  if (
-    window.history.state !== historyStateBeforeWrite &&
-    isSameHistoryStateData(window.history.state, data)
-  ) {
-    notifyHistoryPush(state);
-  }
+  // history.state is the same object until a history write lands, so a new one
+  // means the wrapper wrote the entry. No comparison with the data: it may be
+  // structured-clone data JSON can't serialize (a BigInt, a cycle).
+  if (window.history.state !== historyStateBeforeWrite) notifyHistoryPush(state);
   throw pushError;
 }
 

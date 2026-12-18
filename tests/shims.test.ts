@@ -1362,7 +1362,8 @@ describe("next/navigation shim", () => {
       // A wrapper installed before boot: the native write, then a throw.
       pushState(data: unknown, _unused: string, url?: string | URL | null) {
         if (!throwAfterPush) throw new Error("wrapper failed before the write");
-        this.state = data;
+        // The browser stores a structured clone of the data.
+        this.state = structuredClone(data);
         if (url) win.location.href = new URL(url, win.location.href).href;
         throw new Error("wrapper failed after the write");
       },
@@ -1394,12 +1395,22 @@ describe("next/navigation shim", () => {
       expect(events).toEqual(["pushed"]);
       events.length = 0;
 
+      // Structured-clone data JSON can't serialize lands the same way.
+      const cyclic: Record<string, unknown> = { count: 1n };
+      cyclic.self = cyclic;
+      expect(() => win.history.pushState(cyclic, "", "/b2")).toThrow(
+        "wrapper failed after the write",
+      );
+      expect(win.location.href).toBe("http://localhost/b2");
+      expect(events).toEqual(["pushed"]);
+      events.length = 0;
+
       // A wrapper that throws before writing lands no entry.
       throwAfterPush = false;
       expect(() => win.history.pushState({ app: true }, "", "/c")).toThrow(
         "wrapper failed before the write",
       );
-      expect(win.location.href).toBe("http://localhost/b");
+      expect(win.location.href).toBe("http://localhost/b2");
       expect(events).toEqual([]);
     } finally {
       vi.resetModules();
