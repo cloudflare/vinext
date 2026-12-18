@@ -115,6 +115,21 @@ describe("cacheComponents static page without cacheLife", () => {
     }
   });
 
+  it("never stores a page that catches a short-stale 'use cache' rejection", async () => {
+    // Next.js keeps a rejected function's errored stream as an entry with the
+    // life it resolved, and leaves it out of prerenders like any other entry
+    // with stale < 30s. Catching the rejection must not make the page static.
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(`${baseUrl}/short-stale-cache-error`);
+      const body = await response.text();
+      expect(body).toContain("short-stale error fallback");
+      expect(response.headers.get("x-vinext-cache")).not.toBe("HIT");
+      expect(response.headers.get("cache-control") ?? "").not.toContain("s-maxage");
+      expect(body).toContain('"initialCacheKind":"dynamic"');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  });
+
   it("stores a page whose 'use cache' entry has stale of exactly 30s", async () => {
     // The threshold is exclusive: `stale >= MIN_PREFETCHABLE_STALE` stays
     // prefetchable, like Next.js's `use-cache` fixture, which raised its

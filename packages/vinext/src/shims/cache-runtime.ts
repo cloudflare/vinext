@@ -126,27 +126,58 @@ const MIN_PREFETCHABLE_STALE = 30;
  * dynamic, like `cookies()`, and suspends in a PPR fallback shell.
  */
 function excludeUnprefetchableEntry<T>(stale: number | undefined, value: T): T | Promise<T> {
-  if (stale === undefined || stale >= MIN_PREFETCHABLE_STALE) return value;
+  if (!isUnprefetchableInRender(stale)) return value;
+  markDynamicUsage();
+  return createPprFallbackShellSuspensePromise<T>('dynamic "use cache"') ?? value;
+}
+
+function isUnprefetchableInRender(stale: number | undefined): boolean {
+  if (stale === undefined || stale >= MIN_PREFETCHABLE_STALE) return false;
   const workUnitStore = workUnitAsyncStorage.getStore();
-  if (!workUnitStore) return value;
+  if (!workUnitStore) return false;
   switch (workUnitStore.type) {
     case "prerender":
     case "prerender-client":
     case "prerender-runtime":
     case "request":
-      break;
+      return true;
     case "cache":
     case "private-cache":
     case "unstable-cache":
     case "generate-static-params":
     case "prerender-legacy":
-      return value;
+      return false;
     default:
       workUnitStore satisfies never;
-      return value;
+      return false;
   }
-  markDynamicUsage();
-  return createPprFallbackShellSuspensePromise<T>('dynamic "use cache"') ?? value;
+}
+
+/**
+ * Runs an outermost cache's function for the current render. Next.js stores a
+ * rejected function's errored stream as an entry with the life it resolved,
+ * and leaves it out of prerenders like any other short-stale entry. So a
+ * rejection whose life has `stale < MIN_PREFETCHABLE_STALE` still makes the
+ * render dynamic before it reaches the caller (or suspends in a PPR fallback
+ * shell): a caller that catches it and renders fallback content must not leave
+ * the page static.
+ */
+async function excludeUnprefetchableRejection<R>(
+  run: (onRejected: (life: CacheLifeConfig) => void) => Promise<R>,
+): Promise<R> {
+  let rejectedLife = undefined as CacheLifeConfig | undefined;
+  try {
+    return await run((life) => {
+      rejectedLife = life;
+    });
+  } catch (error) {
+    if (rejectedLife && isUnprefetchableInRender(rejectedLife.stale)) {
+      markDynamicUsage();
+      const suspended = createPprFallbackShellSuspensePromise<R>('dynamic "use cache"');
+      if (suspended) return suspended;
+    }
+    throw error;
+  }
 }
 
 /**
@@ -857,7 +888,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // a concrete route's entry or become an unguarded persisted replay.
         // Keep decoded values plus lazy framework suspension for execution;
         // concrete params still follow the normal cache path below.
-        const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
+        const execution = await excludeUnprefetchableRejection((onRejected) =>
+          executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
+        );
         return excludeUnprefetchableEntry(execution.stale, execution.result);
       }
 
@@ -890,7 +923,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // preview request would otherwise seed unpublished content into an entry
       // later served to public requests. Mirrors Next.js's `isDraftMode` guard.
       if (isDev || isDraftModeEnabled()) {
-        const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
+        const execution = await excludeUnprefetchableRejection((onRejected) =>
+          executeWithContext(callFn, callArgs, cacheVariant, rsc, onRejected),
+        );
         return excludeUnprefetchableEntry(execution.stale, execution.result);
       }
 
@@ -981,12 +1016,18 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // Like Next.js, an entry is dated from when its generation started, so a tag
         // invalidated while it ran still covers it.
         const timestamp = Date.now();
-        const { result, ctx, effectiveLife, collectedResult } = await runCachedFunctionWithContext(
-          callFn,
-          callArgs,
-          cacheVariant,
-          (value) => serializeCacheResult(value, rsc),
-        );
+        const run = (onRejected?: (life: CacheLifeConfig) => void) =>
+          runCachedFunctionWithContext(
+            callFn,
+            callArgs,
+            cacheVariant,
+            (value) => serializeCacheResult(value, rsc),
+            onRejected,
+          );
+        // A background regeneration doesn't feed the request that served the stale value.
+        const { result, ctx, effectiveLife, collectedResult } = await (propagate
+          ? excludeUnprefetchableRejection(run)
+          : run());
 
         const rootParamNames =
           ctx.readRootParamNames && ctx.readRootParamNames.size > 0
@@ -1319,6 +1360,7 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   args: any[],
   variant: string,
   rsc: RscModule,
+  onRejected?: (life: CacheLifeConfig) => void,
 ): Promise<{
   result: Awaited<ReturnType<T>>;
   cacheable: boolean;
@@ -1328,7 +1370,7 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   const { result, effectiveLife, collectedResult } = await runCachedFunctionWithContext<
     T,
     SerializedCacheResult<Awaited<ReturnType<T>>> | null
-  >(fn, args, variant, (value) => serializeCacheResult(value, rsc));
+  >(fn, args, variant, (value) => serializeCacheResult(value, rsc), onRejected);
   return {
     result: collectedResult ? collectedResult.result : result,
     cacheable: collectedResult?.cacheEntry !== null,
@@ -1386,6 +1428,8 @@ async function runCachedFunctionWithContext<
     result: PromiseLike<Awaited<ReturnType<T>>>,
     context: CacheContext,
   ) => Promise<TCollected>,
+  /** Called with the resolved life when `fn` rejects, before the rejection propagates. */
+  onRejected?: (life: CacheLifeConfig) => void,
 ): Promise<CachedFunctionResult<Awaited<ReturnType<T>>, TCollected>> {
   const parentCtx = cacheContextStorage.getStore();
 
@@ -1431,6 +1475,7 @@ async function runCachedFunctionWithContext<
   const workUnitType: "cache" | "private-cache" = variant === "private" ? "private-cache" : "cache";
   let result: Awaited<ReturnType<T>>;
   let effectiveLife: CacheLifeConfig;
+  let rejected = false;
   try {
     result = await workUnitAsyncStorage.run({ type: workUnitType }, () =>
       cacheContextStorage.run(ctx, async () => {
@@ -1452,6 +1497,9 @@ async function runCachedFunctionWithContext<
         return await lazyValue;
       }),
     );
+  } catch (error) {
+    rejected = true;
+    throw error;
   } finally {
     // Sequencing invariant: this must run after `fn(...args)` settles. By
     // then every nested cache has finished and pushed its own life into
@@ -1473,6 +1521,7 @@ async function runCachedFunctionWithContext<
     ) {
       parentCtx.dynamicNestedCacheError ??= eagerError;
     }
+    if (rejected) onRejected?.(effectiveLife);
   }
 
   if (ctx.invalidDynamicUsageError) {
