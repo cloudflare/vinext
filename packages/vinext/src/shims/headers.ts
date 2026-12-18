@@ -32,7 +32,7 @@ import {
   getHeadersShimState as _getState,
   headersShimAls as _als,
   isInsideAnyCacheScope,
-  isInsidePrivateUseCache,
+  getPrivateUseCacheScope,
   markDynamicUsage,
   markRenderRequestApiUsage,
   throwIfInsideCacheScope,
@@ -780,6 +780,21 @@ function _getReadonlyCookies(ctx: HeadersContext): RequestCookies {
   return ctx.readonlyCookies;
 }
 
+// Like Next.js's `RequestCookiesAdapter.fresh()` for each private-cache work
+// unit: every "use cache: private" execution gets its own readonly wrapper over
+// the request's cookies, so its `cookies()` object and promise are never shared
+// with the request or another private execution.
+const _privateScopeCookies = new WeakMap<object, RequestCookies>();
+
+function _getPrivateScopeCookies(ctx: HeadersContext, scope: object): RequestCookies {
+  let cookies = _privateScopeCookies.get(scope);
+  if (!cookies) {
+    cookies = _sealCookies(new RequestCookies(ctx.cookies));
+    _privateScopeCookies.set(scope, cookies);
+  }
+  return cookies;
+}
+
 function _getReadonlyHeaders(ctx: HeadersContext): Headers {
   if (!ctx.readonlyHeaders) {
     const cleaned = new Headers(ctx.headers);
@@ -948,11 +963,12 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
   }
 
   // Like Next.js, a "use cache: private" scope reads the request's cookies
-  // read-only (a fresh copy of the outer request store's readonly cookies),
-  // even in a Server Action or Route Handler: development's persisted private
-  // entries are keyed by these same cookies.
-  const cookieStore =
-    _areCookiesMutableInCurrentPhase() && !isInsidePrivateUseCache()
+  // read-only, even in a Server Action or Route Handler: development's
+  // persisted private entries are keyed by these same cookies.
+  const privateScope = getPrivateUseCacheScope();
+  const cookieStore = privateScope
+    ? _getPrivateScopeCookies(state.headersContext, privateScope)
+    : _areCookiesMutableInCurrentPhase()
       ? _getMutableCookies(state.headersContext)
       : _getReadonlyCookies(state.headersContext);
 

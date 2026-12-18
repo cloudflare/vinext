@@ -33249,6 +33249,52 @@ describe("cache scope guards for dynamic APIs", () => {
     }
   });
 
+  it('gives each "use cache: private" execution its own readonly cookies', async () => {
+    const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
+    const { cookies, setHeadersContext } = await import("../packages/vinext/src/shims/headers.js");
+
+    // Ported from Next.js: use-cache-wrapper.ts creates each private-cache work
+    // unit with `RequestCookiesAdapter.fresh(outerWorkUnitStore.cookies)`.
+    const privateScope = <T>(fn: () => Promise<T>) =>
+      cacheContextStorage.run(
+        {
+          tags: [],
+          lifeConfigs: [],
+          nestedLifeConfigs: [],
+          variant: "private",
+          hasExplicitRevalidate: false,
+          hasExplicitExpire: false,
+          dynamicNestedCacheError: undefined,
+        },
+        fn,
+      );
+    try {
+      setHeadersContext({
+        headers: new Headers({ cookie: "test-cookie=allowed" }),
+        cookies: new Map([["test-cookie", "allowed"]]),
+      });
+
+      const outer = cookies();
+      const [firstA, firstB] = await privateScope(async () => [cookies(), cookies()]);
+      const [second] = await privateScope(async () => [cookies()]);
+
+      // One execution reuses its own promise...
+      expect(firstA).toBe(firstB);
+      // ...but no other execution, or the request, shares it or its object.
+      expect(second).not.toBe(firstA);
+      expect(outer).not.toBe(firstA);
+      expect(await second).not.toBe(await firstA);
+      expect(await outer).not.toBe(await firstA);
+      // Each reads the same request cookies, read-only.
+      expect((await firstA).get("test-cookie")?.value).toBe("allowed");
+      expect((await second).get("test-cookie")?.value).toBe("allowed");
+      const secondCookies = await second;
+      expect(() => secondCookies.set("a", "b")).toThrow("Cookies can only be modified");
+    } finally {
+      setHeadersContext(null);
+    }
+  });
+
   it('cookies() sync access throws the "use cache" error instead of a TypeError', async () => {
     const { cacheContextStorage } = await import("../packages/vinext/src/shims/cache-runtime.js");
     const { cookies, setHeadersContext } = await import("../packages/vinext/src/shims/headers.js");
