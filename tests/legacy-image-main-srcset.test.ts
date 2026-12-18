@@ -96,6 +96,11 @@ describe("next/legacy/image main <img> srcset (legacy getWidths)", () => {
         width: 100,
         height: 100,
         layout: "responsive",
+        // Eager and blurred: Next.js renders both the main image and its
+        // fallback with generateImgAttrs (a lazy main image starts empty).
+        loading: "eager",
+        placeholder: "blur",
+        blurDataURL: "data:image/png;base64,iVBORw0KGgo=",
       } as ImageProps),
     );
     const [main, fallback] = Array.from(html.matchAll(/<img[^>]*>/g), ([img]) => {
