@@ -825,6 +825,23 @@ describe("vinext:local-fonts plugin", () => {
     expect(result).toBeNull();
   });
 
+  it("does not promote font paths under quoted `src`/`path` keys", () => {
+    // Next.js's font transform accepts only identifier keys in loader
+    // options and rejects a quoted one with "Unexpected object key type".
+    const plugin = getLocalFontsPlugin();
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import localFont from 'next/font/local';`,
+      `const a = localFont({ "src": "./a.woff2" });`,
+      `const b = localFont({ src: [{ 'path': "./b.woff2" }] });`,
+    ].join("\n");
+    const result = transform.call(plugin, code, "/app/fonts.ts");
+    expect(result).not.toBeNull();
+    expect(result.code).not.toContain("__vinext_local_font_");
+    expect(result.code).toContain(`localFont({ "src": "./a.woff2" ,`);
+    expect(result.code).toContain(`localFont({ src: [{ 'path': "./b.woff2" }] ,`);
+  });
+
   it("reads options wrapped in a TypeScript `satisfies` or `as`", () => {
     const plugin = getLocalFontsPlugin();
     const transform = unwrapHook(plugin.transform);

@@ -373,22 +373,27 @@ function moduleExportName(node: ESTree.ModuleExportName): string {
  * fonts and utility exports. `local` is the binding an import specifier
  * creates, `null` for a re-export.
  *
- * A named `default` specifier (`{ default as fonts }`) is neither: Next.js's
- * font transform takes it as a font function named `default`, and rejects
- * its member calls (`fonts.Inter(...)`), so it is not given the default
- * proxy that a default import (`import fonts from ...`) gets.
+ * A named `default` specifier (`{ default as fonts }`) is neither, and is
+ * not given the default proxy that a default import (`import fonts from
+ * ...`) gets: Next.js's font transform takes it as a font function named
+ * `default` and rejects its member calls (`fonts.Inter(...)`), and Next.js's
+ * `next/font/google` (`export * from ...`) has no default export.
+ * `namesDefault` makes the caller point such a statement at the virtual
+ * module, which doesn't export `default` either, so it fails to resolve.
  */
 function collectGoogleFontSpecifiers(specifiers: Array<{ name: string; local: string | null }>): {
   fonts: string[];
   utilities: string[];
   fontLocals: Map<string, string>;
+  namesDefault: boolean;
 } {
   const fonts = new Set<string>();
   const utilities = new Set<string>();
   const fontLocals = new Map<string, string>();
+  let namesDefault = false;
   for (const { name, local } of specifiers) {
     if (name === "default") {
-      continue;
+      namesDefault = true;
     } else if (GOOGLE_FONT_UTILITY_EXPORTS.has(name)) {
       utilities.add(name);
     } else {
@@ -400,6 +405,7 @@ function collectGoogleFontSpecifiers(specifiers: Array<{ name: string; local: st
     fonts: Array.from(fonts),
     utilities: Array.from(utilities),
     fontLocals,
+    namesDefault,
   };
 }
 
@@ -699,7 +705,7 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
             if (defaultLocal) proxyObjectLocals.add(defaultLocal);
             for (const [local, imported] of specifiers.fontLocals) fontLocals.set(local, imported);
 
-            if (specifiers.fonts.length > 0) {
+            if (specifiers.fonts.length > 0 || specifiers.namesDefault) {
               const virtualId = encodeGoogleFontsVirtualId({
                 hasDefault: Boolean(defaultLocal),
                 fonts: specifiers.fonts,
@@ -727,7 +733,7 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
                   : [{ name: moduleExportName(specifier.local), local: null }],
               ),
             );
-            if (specifiers.fonts.length === 0) continue;
+            if (specifiers.fonts.length === 0 && !specifiers.namesDefault) continue;
             const virtualId = encodeGoogleFontsVirtualId({
               hasDefault: false,
               fonts: specifiers.fonts,
@@ -1079,8 +1085,10 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
           // to an asset import — Vite resolves it as a static asset and
           // returns the correct URL for both dev and prod.
           walkAst(options, (node) => {
-            if (node.type !== "Property" || node.computed) return;
-            const key = getAstName(node.key);
+            // Only an identifier key: Next.js's font transform rejects a
+            // quoted one (`"src": ...`) with "Unexpected object key type".
+            if (node.type !== "Property" || node.computed || node.key.type !== "Identifier") return;
+            const key = node.key.name;
             if (key !== "src" && key !== "path") return;
             // Read through syntax-only wrappers (`"./a.woff2" as const`), but
             // replace the whole value so no assertion is left on the import.

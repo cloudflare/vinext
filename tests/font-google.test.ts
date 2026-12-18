@@ -6,6 +6,7 @@ import { http, HttpResponse } from "msw";
 import { server } from "./_msw/server.js";
 import vinext from "../packages/vinext/src/index.js";
 import {
+  generateGoogleFontsVirtualModule,
   parseStaticObjectLiteral,
   _rewriteCachedFontCssToServedUrls as rewriteCachedFontCssToServedUrls,
 } from "../packages/vinext/src/plugins/fonts.js";
@@ -1494,11 +1495,29 @@ describe("vinext:google-fonts plugin", () => {
       expect(result.code).not.toContain("_vinext");
       expect(fetchMock.count()).toBe(0);
 
+      // A statement naming only `default` is pointed at the virtual module
+      // too, rather than left to the shim, whose default export is a proxy.
       const onlyDefault = [
         `import { default as fonts } from 'next/font/google';`,
+        `export { default as googleFonts } from 'next/font/google';`,
         `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
       ].join("\n");
-      expect(await transform.call(plugin, onlyDefault, "/app/layout.tsx")).toBeNull();
+      const onlyDefaultResult = await transform.call(plugin, onlyDefault, "/app/layout.tsx");
+      expect(onlyDefaultResult.code).toBe(
+        [
+          `import { default as fonts } from "virtual:vinext-google-fonts?";`,
+          `export { default as googleFonts } from "virtual:vinext-google-fonts?";`,
+          `export const inter = fonts.Inter({ weight: '400', subsets: ['latin'] });`,
+        ].join("\n"),
+      );
+      for (const id of [
+        "virtual:vinext-google-fonts?",
+        "virtual:vinext-google-fonts?fonts=Roboto",
+      ]) {
+        const virtualModule = generateGoogleFontsVirtualModule(id, "/shims/font-google.js");
+        expect(virtualModule).not.toBeNull();
+        expect(virtualModule).not.toMatch(/\bdefault\b/);
+      }
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
