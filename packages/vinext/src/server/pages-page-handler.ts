@@ -209,6 +209,16 @@ function stripPagesNotFoundFramingHeaders(response: Response): Response {
   });
 }
 
+/**
+ * Next.js sets this on a route miss's 404 before rendering it, over any
+ * middleware or next.config `headers()` policy (router-server.ts, "404 case").
+ * The request stage reasserts it after merging those headers.
+ */
+function withRouteMissCacheControl(response: Response): Response {
+  applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
+  return response;
+}
+
 type PagesNotFoundResHeaders = Record<string, string | number | boolean | string[]>;
 
 /**
@@ -675,10 +685,10 @@ export function createPagesPageHandler(
         return notFoundStaticAssetResponse(undefined, request.method);
       }
       if (isDataReq) {
-        return buildNextDataNotFoundResponse();
+        return withRouteMissCacheControl(buildNextDataNotFoundResponse());
       }
       if (!renderErrorPageOnMiss) {
-        return buildDefaultPagesNotFoundResponse();
+        return withRouteMissCacheControl(buildDefaultPagesNotFoundResponse());
       }
       const notFoundRoute = findNotFoundRoute();
       if (notFoundRoute) {
@@ -687,7 +697,7 @@ export function createPagesPageHandler(
         renderStatusCodeOverride = 404;
         renderAsPath = routeUrl;
       } else {
-        return buildDefaultPagesNotFoundResponse();
+        return withRouteMissCacheControl(buildDefaultPagesNotFoundResponse());
       }
     }
 

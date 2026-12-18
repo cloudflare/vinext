@@ -39,6 +39,7 @@ import {
   normalizeTrailingSlash,
 } from "./request-pipeline.js";
 import { applyConfigHeadersToHeaderRecord } from "./config-headers.js";
+import { applyCdnResponseHeaders, NEVER_CACHE_CONTROL } from "./cache-control.js";
 import type { HeaderRecord } from "./request-pipeline.js";
 import {
   finalizeMissingStaticAssetResponse,
@@ -89,7 +90,22 @@ import {
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
+import { preserveFullyBufferedBodyMetadata } from "./fully-buffered-response.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
+
+/** Apply a route miss's never-cache policy, rebuilding immutable headers. */
+function withRouteMissCacheControl(response: Response): Response {
+  try {
+    applyCdnResponseHeaders(response.headers, { cacheControl: NEVER_CACHE_CONTROL });
+    return response;
+  } catch {
+    // Workerd accepts a Response as ResponseInit and keeps its cf and
+    // encodeBody, so an already encoded body isn't encoded again.
+    const rebuilt = new Response(response.body, response as ResponseInit);
+    applyCdnResponseHeaders(rebuilt.headers, { cacheControl: NEVER_CACHE_CONTROL });
+    return preserveFullyBufferedBodyMetadata(response, rebuilt);
+  }
+}
 
 function ruleUsesUnkeyedRequestCondition(rule: NextRedirect | NextRewrite): boolean {
   return [...(rule.has ?? []), ...(rule.missing ?? [])].some(
@@ -1377,9 +1393,13 @@ export async function runPagesRequest(
       headers.set("content-type", "application/json");
       headers.set("x-nextjs-matched-path", matchResolvedPathname(pathname));
       const notFoundResponse = new Response("{}", { status: 200, headers });
+      const mergedNotFound = mergeHeaders(notFoundResponse, matchedPathHeaders, undefined);
       return {
         type: "response",
-        response: mergeHeaders(notFoundResponse, matchedPathHeaders, undefined),
+        // Next.js sets the route miss's never-cache policy before answering
+        // this `{}` (router-server.ts, "404 case", then invokeRender), over
+        // middleware and next.config headers.
+        response: deps.matchPageRoute ? withRouteMissCacheControl(mergedNotFound) : mergedNotFound,
         defaultContentType: "application/json",
       };
     }
@@ -1406,7 +1426,13 @@ export async function runPagesRequest(
       matchedPathHeaders[VINEXT_PRERENDER_REWRITTEN_HEADER] =
         resolvedUrl === originalResolvedUrl && !resumedResultForRuntime ? "0" : "1";
     }
-    const merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus);
+    let merged = mergeHeaders(response, matchedPathHeaders, middlewareStatus);
+    // Next.js sets this on a route miss's 404 after middleware and next.config
+    // headers (router-server.ts, "404 case"). Through the adapter, so it also
+    // clears a provider-owned policy those headers staged.
+    if (deps.matchPageRoute && !renderPageMatch && response.status === 404) {
+      merged = withRouteMissCacheControl(merged);
+    }
     // Preserve the streaming marker so the adapter can decide stream-vs-buffer.
     // mergeHeaders may create a new Response object (losing non-standard properties),
     // so we copy the marker from the original render response to the merged one.

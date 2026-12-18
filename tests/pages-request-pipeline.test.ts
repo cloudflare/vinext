@@ -15,6 +15,11 @@ import {
   CACHEABILITY_REQUEST_STATE,
   type RouteCacheabilityState,
 } from "../packages/vinext/src/shims/cacheability-classification.js";
+import {
+  DefaultCdnCacheAdapter,
+  isNonCacheableCacheControl,
+  setCdnCacheAdapter,
+} from "../packages/vinext/src/shims/cdn-cache.js";
 
 // Helpers
 
@@ -50,6 +55,36 @@ function makeRenderPage(status = 200, body = "ok") {
     async (_req: Request, _url: string, _opts?: PagesRenderOptions) =>
       new Response(body, { status }),
   );
+}
+
+const NEVER_CACHE = "private, no-cache, no-store, max-age=0, must-revalidate";
+const EDGE_CACHE_HEADER = "Edge-Cache-Control";
+
+/**
+ * Like the Cloudflare adapter: an edge-only policy header that wins over
+ * Cache-Control, which a never-cache policy clears.
+ */
+function useEdgePolicyAdapter(): void {
+  setCdnCacheAdapter({
+    buildResponseHeaders: ({ cacheControl }) =>
+      isNonCacheableCacheControl(cacheControl)
+        ? { "Cache-Control": cacheControl, [EDGE_CACHE_HEADER]: null }
+        : { "Cache-Control": "private, max-age=0", [EDGE_CACHE_HEADER]: cacheControl },
+    ownsBackgroundRevalidation: false,
+    responsePolicy: {
+      isHeader: (name) => name.toLowerCase() === EDGE_CACHE_HEADER.toLowerCase(),
+      readCacheControl: (headers) => headers.get(EDGE_CACHE_HEADER) ?? headers.get("Cache-Control"),
+      hasExplicitNonCacheablePolicy: (headers) => {
+        const value = headers.get(EDGE_CACHE_HEADER) ?? headers.get("Cache-Control");
+        return value !== null && isNonCacheableCacheControl(value);
+      },
+    },
+    async get() {
+      return null;
+    },
+    async revalidateTag() {},
+    async set() {},
+  });
 }
 
 async function cacheabilityReasonFor(
@@ -687,6 +722,71 @@ describe("middleware", () => {
     expect(result.response.headers.get("content-type")).toContain("application/json");
     expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/unknown");
     expect(await result.response.text()).toBe("{}");
+  });
+
+  // Ported from Next.js: router-server.ts sets this in its "404 case" before
+  // invokeRender answers a middleware data miss with `{}`, over middleware and
+  // next.config headers.
+  it.each([
+    ["Cache-Control", "public, s-maxage=60"],
+    [EDGE_CACHE_HEADER, "public, max-age=60"],
+  ])(
+    "sends a middleware data miss out uncached under a next.config %s policy",
+    async (key, value) => {
+      useEdgePolicyAdapter();
+      try {
+        const result = await runPagesRequest(
+          makeRequest("/unknown"),
+          baseDeps({
+            isDataReq: true,
+            isDataRequest: true,
+            hasMiddleware: true,
+            configHeaders: [{ source: "/:path*", headers: [{ key, value }] }],
+            runMiddleware: makeMiddleware({ continue: true }),
+            matchPageRoute: vi.fn().mockReturnValue(null),
+            renderPage: makeRenderPage(404, "not found"),
+          }),
+        );
+
+        expect(result.type).toBe("response");
+        if (result.type !== "response") return;
+        expect(result.response.headers.get("x-nextjs-matched-path")).toBe("/unknown");
+        expect(result.response.headers.get("Cache-Control")).toBe(NEVER_CACHE);
+        expect(result.response.headers.get(EDGE_CACHE_HEADER)).toBeNull();
+      } finally {
+        setCdnCacheAdapter(new DefaultCdnCacheAdapter());
+      }
+    },
+  );
+
+  it("rebuilds a route miss's 404 with immutable headers from the response itself", async () => {
+    const rendered = new Response("missing", {
+      status: 404,
+      statusText: "Not Found Here",
+      headers: { "x-upstream": "kept" },
+    });
+    // Like a fetch() or service-binding response: its headers are immutable.
+    Object.defineProperty(rendered.headers, "set", {
+      value() {
+        throw new TypeError("immutable");
+      },
+    });
+    const result = await runPagesRequest(
+      makeRequest("/unknown"),
+      baseDeps({
+        matchPageRoute: vi.fn().mockReturnValue(null),
+        renderPage: vi.fn(async () => rendered),
+      }),
+    );
+
+    expect(result.type).toBe("response");
+    if (result.type !== "response") return;
+    expect(result.response).not.toBe(rendered);
+    expect(result.response.status).toBe(404);
+    expect(result.response.statusText).toBe("Not Found Here");
+    expect(result.response.headers.get("x-upstream")).toBe("kept");
+    expect(result.response.headers.get("Cache-Control")).toBe(NEVER_CACHE);
+    expect(await result.response.text()).toBe("missing");
   });
 
   it("keeps data misses as JSON 404 when generated wiring provides a no-op middleware", async () => {
