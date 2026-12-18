@@ -99,16 +99,18 @@ describe("rebuild import scope", () => {
         const scope = await import(${JSON.stringify(scopeModule)});
         const first = await import(${JSON.stringify(graphEntry)});
         await (await first.chunk()).marker;
-        scope.enableRebuildImportScope(${JSON.stringify(graphDir)});
-        const rebuilt = await import(${JSON.stringify(`${graphEntry}?vinext-rebuild=2`)});
+        const rebuiltUrl = ${JSON.stringify(`${graphEntry}?vinext-rebuild=2`)};
+        const rebuilt = await scope.importRebuiltServerEntry(rebuiltUrl, [${JSON.stringify(graphDir)}], {}, () => import(rebuiltUrl));
         const rebuiltChunk = await rebuilt.chunk();
 
         const outsideFirst = await import(${JSON.stringify(outsideEntry)});
-        scope.enableRebuildImportScope(
-          ${JSON.stringify(path.join(fixture, "outside", "server"))},
-          ${JSON.stringify(path.join(fixture, "outside", "entry"))},
+        const outsideUrl = ${JSON.stringify(`${outsideEntry}?vinext-rebuild=2`)};
+        const outsideRebuilt = await scope.importRebuiltServerEntry(
+          outsideUrl,
+          [${JSON.stringify(path.join(fixture, "outside", "server"))}, ${JSON.stringify(path.join(fixture, "outside", "entry"))}],
+          {},
+          () => import(outsideUrl),
         );
-        const outsideRebuilt = await import(${JSON.stringify(`${outsideEntry}?vinext-rebuild=2`)});
         console.log(JSON.stringify({
           freshShared: rebuilt.instance !== first.instance,
           freshQueried: rebuilt.queried !== first.queried,

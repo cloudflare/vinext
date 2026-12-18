@@ -175,7 +175,7 @@ function registerRebuildHook(): void {
  * `require.cache` does not clear. For the same reason, an `import()` that an
  * output-local CommonJS module starts is not scoped either.
  */
-export function enableRebuildImportScope(...outputRoots: string[]): readonly string[] {
+function enableRebuildImportScope(...outputRoots: string[]): readonly string[] {
   const scopes = [...new Set(outputRoots.flatMap(scopeHrefs))].sort();
   const key = JSON.stringify(scopes);
   if (!outputRootGroups.has(key)) {
