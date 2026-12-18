@@ -1334,6 +1334,30 @@ describe("vinext:google-fonts plugin", () => {
     );
   });
 
+  it("imports a string-literal import name under its local name from the virtual module", async () => {
+    // Next.js loads `{ "Roboto" as Inter }` as the font `Inter`, so the
+    // statement must import `Inter`, the name the virtual module exports.
+    const plugin = getGoogleFontsPlugin();
+    initPlugin(plugin, { command: "serve" });
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import { "Roboto" as Inter, Lora } from 'next/font/google';`,
+      `export const inter = Inter({ subsets: ['latin'] });`,
+    ].join("\n");
+    const result = await transform.call(plugin, code, "/app/layout.tsx");
+    expect(result).not.toBeNull();
+    expect(result.code).toContain(
+      `import { Inter as Inter, Lora } from "virtual:vinext-google-fonts?fonts=Inter%2CLora";`,
+    );
+    expect(result.code).not.toContain(`"Roboto"`);
+    const virtualModule = generateGoogleFontsVirtualModule(
+      "virtual:vinext-google-fonts?fonts=Inter%2CLora",
+      "/shims/font-google-base.js",
+    );
+    expect(virtualModule).toContain(`export const Inter =`);
+    expect(virtualModule).not.toContain(`export const Roboto =`);
+  });
+
   it("throws a build error when a static font is called without an explicit weight (regression for #885)", async () => {
     // Anton has only weight '400' and no variable face, so calling it
     // without weight should error at build time. Pre-port vinext silently

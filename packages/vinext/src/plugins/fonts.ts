@@ -725,6 +725,18 @@ export function createGoogleFontsPlugin(fontGoogleShimPath: string, shimsDir: st
                 utilities: specifiers.utilities,
               });
               s.overwrite(node.source.start, node.source.end, JSON.stringify(virtualId));
+              // The virtual module exports each font under the name taken
+              // above, so a string-literal import name gives way to the local
+              // name here too: `{ "Roboto" as Inter }` imports `Inter`.
+              for (const specifier of node.specifiers) {
+                if (specifier.type === "ImportSpecifier" && specifier.imported.type === "Literal") {
+                  s.overwrite(
+                    specifier.imported.start,
+                    specifier.imported.end,
+                    specifier.local.name,
+                  );
+                }
+              }
             } else if (namespaceLocal) {
               const proxyImportName = `__vinext_google_fonts_proxy_${proxyImportCounter++}`;
               const replacementLines = [
