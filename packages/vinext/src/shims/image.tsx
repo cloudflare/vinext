@@ -144,6 +144,18 @@ function preloadImageResource(input: {
 }
 
 /**
+ * The src, srcSet and sizes of an optimized image, computed by the caller.
+ * Only next/legacy/image passes them: it picks its widths with the legacy
+ * rules (`getWidths` in packages/next/src/client/legacy/image.tsx), which
+ * differ from the ones `generateImageAttributes` ports.
+ */
+export type LegacyImageAttributes = {
+  src: string;
+  srcSet: string | undefined;
+  sizes: string | undefined;
+};
+
+/**
  * Props the next/legacy/image shim passes to this component on top of the
  * public ones. Never part of the public `next/image` API.
  */
@@ -153,6 +165,8 @@ export type InternalImageProps = ImageProps & {
    * treating it as unoptimized. Unoptimized sources get the deployment ID.
    */
   legacySvg?: boolean;
+  /** next/legacy/image's precomputed src, srcSet and sizes. */
+  legacyAttributes?: LegacyImageAttributes;
 };
 
 const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Image(
@@ -181,6 +195,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     objectFit,
     objectPosition,
     legacySvg,
+    legacyAttributes,
     ...rest
   },
   ref,
@@ -385,8 +400,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     );
   }
 
-  // If a custom loader is provided, use basic img with loader URL
-  if (loader) {
+  // If a custom loader is provided, use basic img with loader URL. A legacy
+  // image's attributes already come from its loader.
+  if (loader && !legacyAttributes) {
     const resolvedQuality = parseImageQuality(quality) ?? 75;
     const resolvedSrc = loader({ src, width: imgWidth ?? 0, quality: resolvedQuality });
     preloadImageResource({
@@ -418,7 +434,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   // For remote URLs, validate against remotePatterns. Non-fill images use
   // @unpic/react for CDN URL transforms; fill uses a plain img so the DOM
   // element keeps Next.js's absolute-positioned fill contract.
-  if (isRemoteUrl(src)) {
+  if (isRemoteUrl(src) && !legacyAttributes) {
     const validation = validateRemoteUrl(src);
     if (!validation.allowed) {
       if (__isDev) {
@@ -530,8 +546,9 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
-  const optimizedAttributes =
-    (fill || imgWidth) && !skipOptimization
+  const optimizedAttributes = legacyAttributes
+    ? legacyAttributes
+    : (fill || imgWidth) && !skipOptimization
       ? generateImageAttributes(src, fill ? undefined : imgWidth, imgQuality, sizes)
       : undefined;
   const srcSet = optimizedAttributes
@@ -544,11 +561,13 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
 
   // The main `src` also goes through the optimization endpoint. Use the
   // declared width (or the first responsive width as fallback).
-  const optimizedSrc = skipOptimization
-    ? unoptimizedSrc
-    : optimizedAttributes
-      ? optimizedAttributes.src
-      : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
+  const optimizedSrc = legacyAttributes
+    ? legacyAttributes.src
+    : skipOptimization
+      ? unoptimizedSrc
+      : optimizedAttributes
+        ? optimizedAttributes.src
+        : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
 
   // Blur placeholder: show a low-quality background while the image loads.
   // Sanitize blurDataURL to prevent CSS injection via crafted data URLs.
@@ -563,7 +582,11 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         }
       : undefined;
 
-  const imageSizes = unoptimizedSvg ? undefined : (sizes ?? (fill ? "100vw" : undefined));
+  const imageSizes = legacyAttributes
+    ? legacyAttributes.sizes
+    : unoptimizedSvg
+      ? undefined
+      : (sizes ?? (fill ? "100vw" : undefined));
   preloadImageResource({
     shouldPreload,
     src: optimizedSrc,
@@ -577,20 +600,24 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   return (
     <img
       ref={mergedRef}
-      src={optimizedSrc}
       alt={alt}
       width={fill ? undefined : imgWidth}
       height={fill ? undefined : imgHeight}
       loading={imageLoading}
       fetchPriority={priorityFetchPriority}
       decoding="async"
-      srcSet={srcSet}
-      sizes={imageSizes}
       className={className}
       onLoad={handleLoad}
       onError={handleError}
       style={getImageStyle(fill, style, blurStyle, legacyFill, showAltText)}
+      // Keep the remaining props (`crossOrigin`, `referrerPolicy`, ...),
+      // `sizes` and `srcSet` before `src`, as Next.js does: React sets
+      // attributes in order, and Safari would otherwise start fetching `src`
+      // before the request and responsive attributes are set.
       {...rest}
+      sizes={imageSizes}
+      srcSet={srcSet}
+      src={optimizedSrc}
       data-nimg={fill ? "fill" : "1"}
     />
   );
