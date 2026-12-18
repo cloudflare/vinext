@@ -157,6 +157,9 @@ catalogs:
     ipaddr.js:
       specifier: ^2.1.0
       version: 2.4.0
+    json5:
+      specifier: ^2.2.3
+      version: 2.2.3
     knip:
       specifier: ^6.16.0
       version: 6.16.0
@@ -1289,6 +1292,9 @@ importers:
       ipaddr.js:
         specifier: 'catalog:'
         version: 2.4.0
+      json5:
+        specifier: 'catalog:'
+        version: 2.2.3
       magic-string:
         specifier: 'catalog:'
         version: 0.30.21

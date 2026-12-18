@@ -1,0 +1,5 @@
+// JSON5 values can't be parenthesized.
+{
+  plugins: {},
+  value: (1),
+}
