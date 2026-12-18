@@ -1126,6 +1126,26 @@ function warnConfigOnce(message: string): void {
   console.warn(message);
 }
 
+/**
+ * Warn that a Next.js Deployment Adapter is configured but won't run.
+ * Next.js reads `adapterPath` (moved out of `experimental`, which still wins
+ * when set) and defaults it to `NEXT_ADAPTER_PATH`, with or without a config
+ * file (server/config.ts, config-shared.ts defaultConfig). vinext has no
+ * adapter API, so the adapter's hooks are never called.
+ */
+function warnUnsupportedAdapterPath(config: NextConfig | null): void {
+  const experimental = readOptionalRecord(config?.experimental);
+  let source: string | undefined;
+  if (experimental?.adapterPath) source = 'next.config option "experimental.adapterPath"';
+  else if (config?.adapterPath) source = 'next.config option "adapterPath"';
+  else if (process.env.NEXT_ADAPTER_PATH) source = "environment variable NEXT_ADAPTER_PATH";
+  if (!source) return;
+  warnConfigOnce(
+    `[vinext] ${source} is not supported and will be ignored: Next.js Deployment Adapters don't run under vinext, so the adapter's modifyConfig and onBuildComplete hooks are not called. ` +
+      "Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets instead.",
+  );
+}
+
 function warnDeprecatedConfigOptions(config: NextConfig, root: string): void {
   const configFileName = path.basename(findNextConfigPath(root) ?? "next.config.js");
   const warnings = [
@@ -2039,6 +2059,7 @@ export async function resolveNextConfig(
   root: string = toSlash(process.cwd()),
   options: { dev?: boolean } = {},
 ): Promise<ResolvedNextConfig> {
+  warnUnsupportedAdapterPath(config);
   if (!config) {
     const buildId = await resolveBuildId(undefined);
     const deploymentId = resolveDeploymentId(undefined);

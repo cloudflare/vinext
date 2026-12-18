@@ -2534,6 +2534,76 @@ describe("resolveNextConfig globalNotFound", () => {
   });
 });
 
+// Next.js reads `adapterPath` (moved out of `experimental`) and defaults it to
+// NEXT_ADAPTER_PATH (packages/next/src/server/config-shared.ts, server/config.ts).
+// vinext doesn't run Deployment Adapters, so it warns once and carries on.
+describe("resolveNextConfig adapterPath", () => {
+  const OLD_ENV = process.env.NEXT_ADAPTER_PATH;
+  const adapterWarning = (source: string) =>
+    `[vinext] ${source} is not supported and will be ignored: Next.js Deployment Adapters don't run under vinext, so the adapter's modifyConfig and onBuildComplete hooks are not called. ` +
+    "Deploy with vinext's Cloudflare Workers, standalone output or Nitro targets instead.";
+
+  beforeEach(() => {
+    delete process.env.NEXT_ADAPTER_PATH;
+  });
+
+  afterEach(() => {
+    if (OLD_ENV !== undefined) process.env.NEXT_ADAPTER_PATH = OLD_ENV;
+    else delete process.env.NEXT_ADAPTER_PATH;
+    vi.restoreAllMocks();
+  });
+
+  it("does not warn when no adapter is configured", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await resolveNextConfig({});
+    await resolveNextConfig(null);
+    process.env.NEXT_ADAPTER_PATH = "";
+    await resolveNextConfig({ adapterPath: "", experimental: { adapterPath: undefined } });
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("warns once for adapterPath and still resolves the config", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveNextConfig({ adapterPath: "./my-adapter.mjs", basePath: "/docs" }),
+    ).resolves.toMatchObject({ basePath: "/docs" });
+    await resolveNextConfig({ adapterPath: "./my-adapter.mjs" });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning('next.config option "adapterPath"'),
+    ]);
+  });
+
+  it("warns for the legacy experimental.adapterPath", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(
+      resolveNextConfig({ experimental: { adapterPath: "./my-adapter.mjs" } }),
+    ).resolves.toMatchObject({ basePath: "" });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning('next.config option "experimental.adapterPath"'),
+    ]);
+  });
+
+  it("warns once for NEXT_ADAPTER_PATH, with or without a config file", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.NEXT_ADAPTER_PATH = "./my-adapter.mjs";
+
+    await expect(resolveNextConfig(null)).resolves.toMatchObject({ basePath: "" });
+    await expect(resolveNextConfig({ basePath: "/docs" })).resolves.toMatchObject({
+      basePath: "/docs",
+    });
+
+    expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      adapterWarning("environment variable NEXT_ADAPTER_PATH"),
+    ]);
+  });
+});
+
 describe("resolveNextConfig hashSalt", () => {
   const OLD_ENV = process.env.NEXT_HASH_SALT;
 
