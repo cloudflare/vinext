@@ -259,5 +259,10 @@ export async function runDocumentRenderPage(
     );
   }
 
-  return { status: "rendered", bodyHtml: docInitialProps.html, stylesHTML, docProps, head };
+  // styled-jsx rules the document's render registered but didn't return
+  // (it called `ctx.renderPage()` without `defaultGetInitialProps()`) go
+  // ahead of the body, as Next.js's `styledJsxInsertedHTML()` does.
+  const bodyHtml = (input.styleRegistry?.flushStylesHTML() ?? "") + docInitialProps.html;
+
+  return { status: "rendered", bodyHtml, stylesHTML, docProps, head };
 }

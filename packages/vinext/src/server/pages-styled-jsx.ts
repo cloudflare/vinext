@@ -8,57 +8,103 @@
  * server HTML carries the page's styled-jsx CSS:
  *
  * @see .nextjs-ref/packages/next/src/server/render.tsx (`jsxStyleRegistry`,
- *   `<StyleRegistry registry={jsxStyleRegistry}>` and `defaultGetInitialProps`)
+ *   `<StyleRegistry registry={jsxStyleRegistry}>`, `defaultGetInitialProps`
+ *   and `styledJsxInsertedHTML`)
  *
- * The runtime is the one `vinext/shims/styled-jsx-registry` holds: null until
- * a module compiled from `<style jsx>` loads, so pages of apps without
- * styled-jsx render exactly as before.
+ * vinext provides a collector instead (`vinext/shims/styled-jsx-registry`), in
+ * which the first styled-jsx element of the render creates the registry, so
+ * apps without styled-jsx never load it.
  */
-import React, { type ReactElement, type ReactNode } from "react";
-import type { StyledJsxRuntime } from "vinext/shims/styled-jsx-registry";
+import React, { type Context, type ReactElement, type ReactNode } from "react";
+import type { StyledJsxCollector } from "vinext/shims/styled-jsx-registry";
+import { escapeHtmlAttr } from "./html.js";
 
-export type { StyledJsxRuntime };
+export type StyledJsxCollectorContext = Context<StyledJsxCollector | null>;
 
 /** One render's styled-jsx registry. */
 export type PagesStyleRegistry = {
-  /** Wrap a Pages tree so its styled-jsx elements register in this registry. */
+  /** Wrap a Pages tree so its styled-jsx elements register in this render. */
   wrap(element: ReactNode): ReactElement;
   /**
-   * The `<style>` elements collected so far, emptying the registry. Mirrors
+   * The `<style>` elements registered so far, emptying the registry. Mirrors
    * `jsxStyleRegistry.styles({ nonce }); jsxStyleRegistry.flush()`.
    */
   flushStyles(nonce?: string): ReactElement[];
+  /** The same, as the HTML styled-jsx's `<style>` elements render to. */
+  flushStylesHTML(nonce?: string): string;
 };
 
 export function createPagesStyleRegistry(
-  runtime: StyledJsxRuntime | null | undefined,
+  context: StyledJsxCollectorContext | null | undefined,
 ): PagesStyleRegistry | null {
-  if (!runtime) return null;
-  const { StyleRegistry } = runtime;
-  const registry = runtime.createStyleRegistry();
+  if (!context) return null;
+  const collector: StyledJsxCollector = { registry: null };
   return {
     wrap(element) {
-      return React.createElement(StyleRegistry, { registry }, element);
+      return React.createElement(context.Provider, { value: collector }, element);
     },
     flushStyles(nonce) {
+      const registry = collector.registry;
+      if (!registry) return [];
       const styles = registry.styles(nonce ? { nonce } : undefined);
       registry.flush();
       return styles;
+    },
+    flushStylesHTML(nonce) {
+      const registry = collector.registry;
+      if (!registry) return "";
+      const rules = registry.cssRules();
+      registry.flush();
+      // styled-jsx's `styles()` renders `<style id="__<id>" nonce>` with the
+      // rules as raw inner HTML (`dangerouslySetInnerHTML`).
+      const nonceAttr = nonce ? ` nonce="${escapeHtmlAttr(nonce)}"` : "";
+      return rules
+        .map(([id, css]) => `<style id="__${escapeHtmlAttr(id)}"${nonceAttr}>${css}</style>`)
+        .join("");
     },
   };
 }
 
 /**
- * Flush a render's styled-jsx rules to the HTML of the document's `styles`,
- * for a document whose `getInitialProps` didn't already return them. Empty
- * when nothing registered, so pages without styled-jsx render nothing extra.
+ * Pass a streamed Pages body through, emitting the styled-jsx rules that
+ * register after the shell (inside Suspense boundaries that resolve later) as
+ * `<style>` elements ahead of the content that uses them.
+ *
+ * Next.js renders the whole Pages body before writing the document, so all of
+ * its rules reach the head. vinext streams the body after the shell, so rules
+ * that register later go into the stream. Chunks are held until the next
+ * macrotask: React writes each flush synchronously, so a batch ends on a flush
+ * boundary and the styles never land inside a tag. They go between top-level
+ * children of the root container, which hydration skips.
  */
-export async function renderPagesStyledJsxStyles(
-  styleRegistry: PagesStyleRegistry | null,
+export function createPagesStyledJsxStreamTransform(
+  styleRegistry: PagesStyleRegistry,
   nonce: string | undefined,
-  renderToString: (element: ReactElement) => Promise<string>,
-): Promise<string> {
-  const styles = styleRegistry?.flushStyles(nonce);
-  if (!styles || styles.length === 0) return "";
-  return renderToString(React.createElement(React.Fragment, null, styles));
+): TransformStream<Uint8Array, Uint8Array> {
+  const encoder = new TextEncoder();
+  let pending: Uint8Array[] = [];
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const emit = (controller: TransformStreamDefaultController<Uint8Array>) => {
+    timer = null;
+    const stylesHTML = styleRegistry.flushStylesHTML(nonce);
+    if (stylesHTML) controller.enqueue(encoder.encode(stylesHTML));
+    for (const chunk of pending) controller.enqueue(chunk);
+    pending = [];
+  };
+  return new TransformStream({
+    transform(chunk, controller) {
+      pending.push(chunk);
+      timer ??= setTimeout(() => {
+        try {
+          emit(controller);
+        } catch {
+          // The stream was cancelled or errored; nothing left to write to.
+        }
+      }, 0);
+    },
+    flush(controller) {
+      if (timer) clearTimeout(timer);
+      emit(controller);
+    },
+  });
 }

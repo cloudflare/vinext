@@ -34,8 +34,8 @@ import {
 } from "./pages-document-initial-props.js";
 import {
   createPagesStyleRegistry,
-  renderPagesStyledJsxStyles,
-  type StyledJsxRuntime,
+  createPagesStyledJsxStreamTransform,
+  type StyledJsxCollectorContext,
 } from "./pages-styled-jsx.js";
 import { fnv1a52 } from "../utils/hash.js";
 import { readStreamAsText } from "../utils/text-stream.js";
@@ -185,11 +185,11 @@ type RenderPagesPageResponseOptions = {
   enhancePageElement?: ((opts: RenderPageEnhancers) => ReactNode) | undefined;
   DocumentComponent: ComponentType | null;
   /**
-   * styled-jsx's runtime, or null when no loaded module uses styled-jsx. Each
+   * `StyledJsxCollectorContext` from `vinext/shims/styled-jsx-registry`. Each
    * render collects its `<style jsx>` rules in a fresh registry and writes
    * them into the head, like Next.js.
    */
-  styledJsx?: StyledJsxRuntime | null;
+  styledJsx?: StyledJsxCollectorContext | null;
   err?: Error;
   flushPreloads?: (() => Promise<void> | void) | undefined;
   fontLinkHeader: string;
@@ -677,7 +677,8 @@ export async function renderPagesPageResponse(
   if (documentResult.responseSent && options.documentReqRes?.responsePromise) {
     return options.documentReqRes.responsePromise;
   }
-  const { bodyStream, documentRenderPage } = documentResult;
+  const { documentRenderPage } = documentResult;
+  let { bodyStream } = documentResult;
   if (!bodyStream) throw new Error("Pages document render did not produce a body stream");
 
   const headFromShim = options.getSSRHeadHTML?.() ?? "";
@@ -694,12 +695,14 @@ export async function renderPagesPageResponse(
   // Without a `getInitialProps` of its own, the document's `styles` are the
   // styled-jsx rules the body's shell registered (Next.js's default
   // `getInitialProps` does the same).
-  const stylesHTML =
-    documentRenderPage.status === "rendered"
-      ? documentRenderPage.stylesHTML
-      : await renderPagesStyledJsxStyles(styleRegistry, options.scriptNonce, async (element) =>
-          readStreamAsText(await options.renderToReadableStream(element)),
-        );
+  let stylesHTML = documentRenderPage.status === "rendered" ? documentRenderPage.stylesHTML : "";
+  if (documentRenderPage.status === "skipped" && styleRegistry) {
+    stylesHTML = styleRegistry.flushStylesHTML(options.scriptNonce);
+    // Rules that register after the shell stream in with the body.
+    bodyStream = bodyStream.pipeThrough(
+      createPagesStyledJsxStreamTransform(styleRegistry, options.scriptNonce),
+    );
+  }
   if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += stylesHTML;

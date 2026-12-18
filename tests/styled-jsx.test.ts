@@ -303,7 +303,7 @@ describe("styled-jsx compatibility plugin", () => {
     expect(result.code).not.toContain("styled-jsx/css");
   });
 
-  it("registers styled-jsx's runtime from server modules only", async () => {
+  it("renders server styled-jsx through the Pages render's collector", async () => {
     const plugin = createStyledJsxPlugin(process.cwd());
     const transformHook = plugin.transform as {
       handler(this: unknown, source: string, id: string): Promise<{ code: string }>;
@@ -317,21 +317,23 @@ describe("styled-jsx compatibility plugin", () => {
         source,
         "/app/page.js",
       );
-    const registration = 'import "virtual:vinext-styled-jsx-registry";';
+    const wrapperImport = 'from "virtual:vinext-styled-jsx-style"';
 
-    expect((await transformIn("ssr", "server")).code).toContain(registration);
-    expect((await transformIn("client", "client")).code).not.toContain(registration);
-    expect((await transformIn("rsc", "server")).code).not.toContain(registration);
+    const server = (await transformIn("ssr", "server")).code;
+    expect(server).toContain(wrapperImport);
+    expect(server).not.toContain('"styled-jsx/style"');
+    expect((await transformIn("client", "client")).code).toContain('from "styled-jsx/style"');
+    expect((await transformIn("rsc", "server")).code).toContain('from "styled-jsx/style"');
 
-    const resolved = await resolveId.handler("virtual:vinext-styled-jsx-registry");
-    expect(resolved).toBe("\0virtual:vinext-styled-jsx-registry");
-    const registryModule = load.handler(resolved!);
-    expect(registryModule).toContain(
-      'import { StyleRegistry, createStyleRegistry } from "styled-jsx";',
+    const resolved = await resolveId.handler("virtual:vinext-styled-jsx-style");
+    expect(resolved).toBe("\0virtual:vinext-styled-jsx-style");
+    const wrapper = load.handler(resolved!);
+    expect(wrapper).toContain('import JSXStyle from "styled-jsx/style";');
+    expect(wrapper).toContain(
+      'import { StyledJsxCollectorContext } from "vinext/shims/styled-jsx-registry";',
     );
-    expect(registryModule).toContain(
-      "registerStyledJsxRuntime({ StyleRegistry, createStyleRegistry });",
-    );
+    expect(wrapper).toContain("collector.registry ??= createStyleRegistry();");
+    expect(wrapper).toContain("VinextJSXStyle.dynamic = JSXStyle.dynamic;");
   });
 
   it("transforms global style tags", async () => {

@@ -122,8 +122,8 @@ import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 import {
   createPagesStyleRegistry,
-  renderPagesStyledJsxStyles,
-  type StyledJsxRuntime,
+  createPagesStyledJsxStreamTransform,
+  type StyledJsxCollectorContext,
 } from "./pages-styled-jsx.js";
 
 type PagesDevReact = typeof import("./pages-dev-react.js");
@@ -141,15 +141,14 @@ function loadPagesDevReact(runner: ModuleImporter): Promise<PagesDevReact> {
 }
 
 /**
- * The styled-jsx runtime registered in the module runner by the compiled
- * `<style jsx>` modules loaded so far (the page, `_app` and `_document` load
- * before their render), or null when none uses styled-jsx.
+ * The styled-jsx collector context, from the module runner: the instance the
+ * compiled `<style jsx>` modules it loads read.
  */
-async function loadPagesDevStyledJsx(runner: ModuleImporter): Promise<StyledJsxRuntime | null> {
+async function loadPagesDevStyledJsx(runner: ModuleImporter): Promise<StyledJsxCollectorContext> {
   const registry = (await runner.import(
     "vinext/shims/styled-jsx-registry",
   )) as typeof import("vinext/shims/styled-jsx-registry");
-  return registry.getStyledJsxRuntime();
+  return registry.StyledJsxCollectorContext;
 }
 
 /**
@@ -393,8 +392,8 @@ async function streamPageToResponseImpl(
     /** Keep a response Content-Type set before rendering a notFound page. */
     preserveExistingContentType?: boolean;
     onDocumentBody?: (stream: ReadableStream<Uint8Array>) => void;
-    /** styled-jsx's runtime, or null when no loaded module uses styled-jsx. */
-    styledJsx?: StyledJsxRuntime | null;
+    /** `StyledJsxCollectorContext` from `vinext/shims/styled-jsx-registry`. */
+    styledJsx?: StyledJsxCollectorContext | null;
   },
 ): Promise<void> {
   const {
@@ -471,7 +470,8 @@ async function streamPageToResponseImpl(
   };
   const documentResult = await tracePagesDocumentStream(routePattern, renderDocument);
   if (documentResult.responseSent) return;
-  const { bodyStream, documentRenderPage } = documentResult;
+  const { documentRenderPage } = documentResult;
+  let { bodyStream } = documentResult;
   if (!bodyStream) throw new Error("Pages document render did not produce a body stream");
   onDocumentBody?.(bodyStream);
 
@@ -490,12 +490,14 @@ async function streamPageToResponseImpl(
   let tailHeadHTML = getTailHeadHTML?.() ?? "";
   // Without a `getInitialProps` of its own, the document's `styles` are the
   // styled-jsx rules the body's shell registered, as in production.
-  const stylesHTML =
-    documentRenderPage.status === "rendered"
-      ? documentRenderPage.stylesHTML
-      : await renderPagesStyledJsxStyles(styleRegistry, scriptNonce, (styles) =>
-          renderToStringAsync(renderToReadableStream, styles),
-        );
+  let stylesHTML = documentRenderPage.status === "rendered" ? documentRenderPage.stylesHTML : "";
+  if (documentRenderPage.status === "skipped" && styleRegistry) {
+    stylesHTML = styleRegistry.flushStylesHTML(scriptNonce);
+    // Rules that register after the shell stream in with the body.
+    bodyStream = bodyStream.pipeThrough(
+      createPagesStyledJsxStreamTransform(styleRegistry, scriptNonce),
+    );
+  }
   if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += stylesHTML;
@@ -2323,9 +2325,8 @@ async function renderErrorPage(
           renderToStringAsync(renderToReadableStream, styleRegistry?.wrap(element) ?? element),
         );
         const traceMetaHTML = getClientTraceMetadataHTML(context.clientTraceMetadata);
-        const stylesHTML = await renderPagesStyledJsxStyles(styleRegistry, scriptNonce, (styles) =>
-          renderToStringAsync(renderToReadableStream, styles),
-        );
+        // The page was rendered whole (`allReady`), so every rule is in.
+        const stylesHTML = styleRegistry?.flushStylesHTML(scriptNonce) ?? "";
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
           markDocumentAssetPropsProtectedTags(assetHtml, protectedAssetMarker);

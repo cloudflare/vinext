@@ -25,15 +25,31 @@ const STYLED_JSX_RUNTIME_IDS = ["styled-jsx", "styled-jsx/style"];
 const NATIVE_STYLED_JSX_PREFIX = "\0vinext-styled-jsx-native:";
 const NATIVE_STYLED_JSX_ID_RE = /^\0vinext-styled-jsx-native:/;
 const JS_IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
-// Registers, for the Pages Router server, the registry pieces of the styled-jsx
-// copy compiled `styled-jsx/style` imports resolve to. Only server modules
+// On the server, compiled `<style jsx>` renders styled-jsx's `JSXStyle` through
+// this wrapper. Outside a styled-jsx registry, it registers in the Pages Router
+// render's collector (`vinext/shims/styled-jsx-registry`), creating the
+// registry when the render's first styled-jsx element renders. Only modules
 // compiled from `<style jsx>` import it, so apps without styled-jsx never load
 // styled-jsx on the server.
-const VIRTUAL_STYLED_JSX_REGISTRY_ID = "virtual:vinext-styled-jsx-registry";
-const RESOLVED_VIRTUAL_STYLED_JSX_REGISTRY_ID = `\0${VIRTUAL_STYLED_JSX_REGISTRY_ID}`;
-const VIRTUAL_STYLED_JSX_REGISTRY_ID_RE = /^virtual:vinext-styled-jsx-registry$/;
-const RESOLVED_VIRTUAL_STYLED_JSX_REGISTRY_ID_RE = /^\0virtual:vinext-styled-jsx-registry$/;
-const COMPILED_STYLED_JSX_STYLE_RE = /["']styled-jsx\/style["']/;
+const VIRTUAL_STYLED_JSX_STYLE_ID = "virtual:vinext-styled-jsx-style";
+const RESOLVED_VIRTUAL_STYLED_JSX_STYLE_ID = `\0${VIRTUAL_STYLED_JSX_STYLE_ID}`;
+const VIRTUAL_STYLED_JSX_STYLE_ID_RE = /^virtual:vinext-styled-jsx-style$/;
+const RESOLVED_VIRTUAL_STYLED_JSX_STYLE_ID_RE = /^\0virtual:vinext-styled-jsx-style$/;
+const COMPILED_STYLED_JSX_STYLE_IMPORT_RE = /(\bfrom\s*)(["'])styled-jsx\/style\2/g;
+const STYLED_JSX_STYLE_WRAPPER = `import { createElement, useContext } from "react";
+import JSXStyle from "styled-jsx/style";
+import { StyleRegistry, createStyleRegistry, useStyleRegistry } from "styled-jsx";
+import { StyledJsxCollectorContext } from "vinext/shims/styled-jsx-registry";
+
+export default function VinextJSXStyle(props) {
+  const registry = useStyleRegistry();
+  const collector = useContext(StyledJsxCollectorContext);
+  if (registry || !collector) return createElement(JSXStyle, props);
+  collector.registry ??= createStyleRegistry();
+  return createElement(StyleRegistry, { registry: collector.registry }, createElement(JSXStyle, props));
+}
+VinextJSXStyle.dynamic = JSXStyle.dynamic;
+`;
 const STYLED_JSX_SOURCE_RE =
   /(?:<style\b|from\s+["']styled-jsx\/css["']|require\s*\(\s*["']styled-jsx\/css["']\s*\))/;
 const STYLED_JSX_CSS_RE =
@@ -189,11 +205,9 @@ export function createStyledJsxPlugin(
       }
     },
     resolveId: {
-      filter: { id: [STYLED_JSX_IMPORT_RE, VIRTUAL_STYLED_JSX_REGISTRY_ID_RE] },
+      filter: { id: [STYLED_JSX_IMPORT_RE, VIRTUAL_STYLED_JSX_STYLE_ID_RE] },
       async handler(source, _importer, resolveOptions) {
-        if (source === VIRTUAL_STYLED_JSX_REGISTRY_ID) {
-          return RESOLVED_VIRTUAL_STYLED_JSX_REGISTRY_ID;
-        }
+        if (source === VIRTUAL_STYLED_JSX_STYLE_ID) return RESOLVED_VIRTUAL_STYLED_JSX_STYLE_ID;
         const packageJson = getNextPackageJson();
         if (development && packageJson && this.environment.name === "client") {
           // An absolute path would bypass the dev dependency optimizer and
@@ -225,16 +239,12 @@ export function createStyledJsxPlugin(
       },
     },
     load: {
-      filter: { id: [RESOLVED_VIRTUAL_STYLED_JSX_REGISTRY_ID_RE, NATIVE_STYLED_JSX_ID_RE] },
+      filter: { id: [RESOLVED_VIRTUAL_STYLED_JSX_STYLE_ID_RE, NATIVE_STYLED_JSX_ID_RE] },
       handler(id) {
         if (id.startsWith(NATIVE_STYLED_JSX_PREFIX)) {
           return createNativeStyledJsxModule(id.slice(NATIVE_STYLED_JSX_PREFIX.length));
         }
-        return [
-          'import { StyleRegistry, createStyleRegistry } from "styled-jsx";',
-          'import { registerStyledJsxRuntime } from "vinext/shims/styled-jsx-registry";',
-          "registerStyledJsxRuntime({ StyleRegistry, createStyleRegistry });",
-        ].join("\n");
+        return STYLED_JSX_STYLE_WRAPPER;
       },
     },
     transform: {
@@ -273,18 +283,18 @@ export function createStyledJsxPlugin(
             },
           },
         });
-        // Server renders collect the rules of the `<style jsx>` elements this
-        // module renders in a registry (see server/pages-styled-jsx.ts), so a
-        // server module that renders them registers styled-jsx's runtime.
-        // React Server Components can't render them, so `rsc` never does.
-        // Appended: a hoisted import that leaves the source map's lines intact.
-        const registersRuntime =
-          this.environment?.config.consumer === "server" &&
-          this.environment.name !== "rsc" &&
-          COMPILED_STYLED_JSX_STYLE_RE.test(result.code);
+        // Server renders collect the rules of the `<style jsx>` elements in a
+        // per-render registry (see server/pages-styled-jsx.ts). React Server
+        // Components can't render them, so `rsc` keeps styled-jsx's own.
+        const collectsStyles =
+          this.environment?.config.consumer === "server" && this.environment.name !== "rsc";
         return {
-          code: registersRuntime
-            ? `${result.code}\nimport ${JSON.stringify(VIRTUAL_STYLED_JSX_REGISTRY_ID)};\n`
+          code: collectsStyles
+            ? result.code.replace(
+                COMPILED_STYLED_JSX_STYLE_IMPORT_RE,
+                (_match, from: string, quote: string) =>
+                  `${from}${quote}${VIRTUAL_STYLED_JSX_STYLE_ID}${quote}`,
+              )
             : result.code,
           map: result.map ?? null,
         };

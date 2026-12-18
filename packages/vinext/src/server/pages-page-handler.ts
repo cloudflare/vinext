@@ -114,7 +114,7 @@ import {
 } from "./pages-get-initial-props.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
-import type { StyledJsxRuntime } from "./pages-styled-jsx.js";
+import type { StyledJsxCollectorContext } from "./pages-styled-jsx.js";
 
 export async function renderTracedPagesPageResponse(
   options: Parameters<typeof renderPagesPageResponse>[0],
@@ -411,8 +411,8 @@ export type CreatePagesPageHandlerOptions = {
   AppComponent: ComponentType | null;
   /** The `_document` page component (or null). */
   DocumentComponent: ComponentType | null;
-  /** `getStyledJsxRuntime` from `vinext/shims/styled-jsx-registry`. */
-  getStyledJsxRuntime?: () => StyledJsxRuntime | null;
+  /** `StyledJsxCollectorContext` from `vinext/shims/styled-jsx-registry`. */
+  styledJsx?: StyledJsxCollectorContext | null;
 };
 
 // Internal render options (mirrors the options shape passed to `renderPage`).
@@ -513,7 +513,7 @@ export function createPagesPageHandler(
     enhancePageElement,
     AppComponent,
     DocumentComponent,
-    getStyledJsxRuntime,
+    styledJsx,
   } = opts;
 
   function renderToStringAsync(element: ReactNode): Promise<string> {
@@ -1145,7 +1145,7 @@ export function createPagesPageHandler(
               return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
             },
             DocumentComponent,
-            styledJsx: getStyledJsxRuntime?.() ?? null,
+            styledJsx,
             err: err instanceof Error ? err : undefined,
             flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
             fontLinkHeader,

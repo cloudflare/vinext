@@ -1,30 +1,21 @@
 /**
- * The styled-jsx runtime the Pages Router server renders with.
+ * The per-render styled-jsx collector of the Pages Router server.
  *
- * Server modules compiled from `<style jsx>` import
- * `virtual:vinext-styled-jsx-registry`, which registers the registry pieces of
- * the styled-jsx copy their compiled `styled-jsx/style` import resolves to, so
- * the render's registry and the components share one React context. Apps that
- * never use styled-jsx never load it, and every render reads null.
+ * Every Pages render provides a collector (see server/pages-styled-jsx.ts).
+ * On the server, modules compiled from `<style jsx>` render their styles
+ * through `virtual:vinext-styled-jsx-style`, which creates the render's
+ * styled-jsx registry in the collector the first time one renders, even in a
+ * module loaded lazily during the render. Apps that never use styled-jsx never
+ * load it: their collector stays empty.
  */
-import type { ComponentType, ReactElement, ReactNode } from "react";
+import { createContext, type ReactElement } from "react";
 
 export type StyledJsxStyleSheetRegistry = {
   styles(options?: { nonce?: string }): ReactElement[];
+  cssRules(): Array<[string, string]>;
   flush(): void;
 };
 
-export type StyledJsxRuntime = {
-  StyleRegistry: ComponentType<{ registry?: StyledJsxStyleSheetRegistry; children?: ReactNode }>;
-  createStyleRegistry: () => StyledJsxStyleSheetRegistry;
-};
+export type StyledJsxCollector = { registry: StyledJsxStyleSheetRegistry | null };
 
-let styledJsxRuntime: StyledJsxRuntime | null = null;
-
-export function registerStyledJsxRuntime(runtime: StyledJsxRuntime): void {
-  styledJsxRuntime = runtime;
-}
-
-export function getStyledJsxRuntime(): StyledJsxRuntime | null {
-  return styledJsxRuntime;
-}
+export const StyledJsxCollectorContext = createContext<StyledJsxCollector | null>(null);
