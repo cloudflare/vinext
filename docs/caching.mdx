@@ -179,6 +179,8 @@ cloudflare({
 });
 ```
 
+With the Pages Router, also name the application Worker's environment `ssr` with `viteEnvironment: { name: "ssr" }` (as `vinext init` does): vinext adds its server only to the `ssr` environment, so the Response Store Worker keeps just its own code. Without an `ssr` environment, vinext adds its server to every Worker and prints a warning.
+
 Build both Workers and deploy the Response Store explicitly. `cf deploy` creates the named R2 bucket if it does not already exist:
 
 ```sh

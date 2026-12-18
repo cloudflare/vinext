@@ -173,6 +173,8 @@ cloudflare({
 });
 ```
 
+With the Pages Router, also name the application Worker's environment `ssr` with `viteEnvironment: { name: "ssr" }` (as `vinext init` does): vinext adds its server only to the `ssr` environment, so the Response Store Worker keeps just its own code. Without an `ssr` environment, vinext adds its server to every Worker and prints a warning.
+
 Metadata sharding is opt-in and works in either deployment mode:
 
 ```ts

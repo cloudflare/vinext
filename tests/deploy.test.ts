@@ -3229,7 +3229,7 @@ describe("generatePagesRouterViteConfig", () => {
     expect(content).toContain('import vinext from "vinext"');
     expect(content).toContain('from "@cloudflare/vite-plugin"');
     expect(content).toContain("vinext({");
-    expect(content).toContain("cloudflare()");
+    expect(content).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
     // Should NOT include RSC plugin
     expect(content).not.toContain("plugin-rsc");
   });
@@ -3950,8 +3950,17 @@ describe("generatePagesRouterViteConfig", () => {
   it("generates the default config", () => {
     const config = generatePagesRouterViteConfig();
     expect(config).toContain("vinext({");
-    expect(config).toContain("cloudflare()");
+    expect(config).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
     expect(config).not.toContain("resolve:");
+  });
+
+  it("names the entry Worker's environment ssr beside the Response Store auxiliary Worker", () => {
+    // vinext bundles the Pages Router server into `ssr` only, so the
+    // auxiliary Worker keeps just its own code.
+    const config = generatePagesRouterViteConfig(undefined, "IMAGES", "CF_VERSION_METADATA", true);
+    expect(config).toContain(
+      'cloudflare({ auxiliaryWorkers: [{ config: responseStoreServiceBinding }], viteEnvironment: { name: "ssr" } })',
+    );
   });
 });
 

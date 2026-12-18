@@ -1,18 +1,20 @@
 /**
  * A Pages Router app built with the Cloudflare plugin and an auxiliary Worker
  * (as `vinext init` configures for the Response Store service binding). The
- * auxiliary Worker is its own server environment: vinext's Pages stage
- * entries, runtime chunks and manifests belong to the app's entry Worker only,
+ * entry Worker's environment is `ssr`, from `viteEnvironment: { name: "ssr" }`.
+ * The auxiliary Worker is its own server environment: vinext's Pages stage
+ * entries, runtime chunks and manifests belong to the `ssr` Worker only,
  * so the auxiliary Worker's output must contain just its own code. The
  * fixture has no `"type": "module"`, so vinext pins its own server output with
  * a `package.json`, which must not land in the auxiliary Worker's output either.
  * In dev, the auxiliary Worker's entry must not get the CDN adapter's exports.
+ * Without an `ssr` environment vinext doesn't guess the entry Worker: it warns.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { createBuilder, createServer, type Plugin, type ViteDevServer } from "vite";
-import { afterAll, describe, expect, it } from "vite-plus/test";
+import { createBuilder, createServer, resolveConfig, type Plugin, type ViteDevServer } from "vite";
+import { afterAll, describe, expect, it, vi } from "vite-plus/test";
 import { workersCacheCdnAdapter } from "../packages/cloudflare/src/cache/workers-cache-cdn-adapter.js";
 import vinext from "../packages/vinext/src/index.js";
 import { createIsolatedFixture, sourceVinextWorkerDeps } from "./helpers.js";
@@ -25,6 +27,7 @@ const CLOUDFLARE_NODE_MODULES = path.resolve(
 
 type CloudflarePluginFactory = (options?: {
   inspectorPort?: false;
+  viteEnvironment?: { name: string };
   auxiliaryWorkers?: { config: { name: string; main: string } }[];
 }) => Plugin | Plugin[];
 
@@ -68,6 +71,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
         vinext({ appDir: root, cache: { cdn: workersCacheCdnAdapter() } }),
         cloudflare({
           inspectorPort: false,
+          viteEnvironment: { name: "ssr" },
           auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
         }),
         sourceVinextWorkerDeps(),
@@ -80,10 +84,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
     expect(aux?.code).toBeDefined();
     expect(aux!.code).not.toMatch(/VinextCachedResponse|VinextUncachedResponse/);
 
-    const entry =
-      await server.environments.vinext_cf_pages_auxiliary_worker!.transformRequest(
-        CLOUDFLARE_WORKER_ENTRY,
-      );
+    const entry = await server.environments.ssr!.transformRequest(CLOUDFLARE_WORKER_ENTRY);
     expect(entry?.code).toMatch(/VinextCachedResponse/);
   }, 180_000);
 
@@ -103,6 +104,7 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
         vinext({ appDir: root, cache: { cdn: workersCacheCdnAdapter() } }),
         cloudflare({
           inspectorPort: false,
+          viteEnvironment: { name: "ssr" },
           auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
         }),
       ],
@@ -125,8 +127,8 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
     expect(files).not.toContain("package.json");
     expect(entryCode).not.toMatch(/vinext/i);
 
-    // The entry Worker (named after wrangler.jsonc's `name`) keeps them.
-    const workerDir = path.join(root, "dist/vinext_cf_pages_auxiliary_worker");
+    // The entry Worker keeps them.
+    const workerDir = path.join(root, "dist/ssr");
     const workerFiles = listFiles(workerDir);
     expect(workerFiles).toEqual(
       expect.arrayContaining([
@@ -143,4 +145,39 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
       /VinextCachedResponse/,
     );
   }, 240_000);
+
+  it("warns instead of guessing the entry Worker when there is no ssr environment", async () => {
+    const root = await createIsolatedFixture(
+      FIXTURE_DIR,
+      "vinext-cf-pages-aux-worker-warn-",
+      undefined,
+      CLOUDFLARE_NODE_MODULES,
+    );
+    roots.push(root);
+    const cloudflare = await loadCloudflarePlugin(root);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await resolveConfig(
+        {
+          root,
+          configFile: false,
+          plugins: [
+            vinext({ appDir: root }),
+            cloudflare({
+              inspectorPort: false,
+              auxiliaryWorkers: [{ config: { name: "aux-worker", main: "./aux-worker.js" } }],
+            }),
+          ],
+          logLevel: "silent",
+        },
+        "build",
+      );
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('cloudflare({ viteEnvironment: { name: "ssr" } })'),
+      );
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('"aux_worker"'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

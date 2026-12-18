@@ -1704,7 +1704,7 @@ ${hasCssModules ? '    patchCssModules({ exportMode: "default" }),\n' : ""}    $
     assetsBinding,
     assetsDirectory,
   ).replace(/\n/g, "\n    ")},
-    cloudflare(${legacyStaticAssets ? '{ viteEnvironment: { name: "ssr" } }' : serviceBinding ? "{ auxiliaryWorkers: [{ config: responseStoreServiceBinding }] }" : ""}),
+    cloudflare({ ${serviceBinding ? "auxiliaryWorkers: [{ config: responseStoreServiceBinding }], " : ""}viteEnvironment: { name: "ssr" } }),
   ],${hasCssModules ? cssModulesConfigSource() : ""}
 });
 `;
@@ -2171,7 +2171,9 @@ function endsWithCommaIgnoringWhitespaceAndComments(code: string): boolean {
 function cloudflarePluginExpression(isAppRouter: boolean, binding: string): string {
   return isAppRouter
     ? `${binding}({\n  viteEnvironment: {\n    name: "rsc",\n    childEnvironments: ["ssr"],\n  },\n})`
-    : `${binding}()`;
+    : // vinext bundles the Pages Router server into the `ssr` environment only,
+      // which keeps it out of auxiliary Workers.
+      `${binding}({ viteEnvironment: { name: "ssr" } })`;
 }
 
 /**

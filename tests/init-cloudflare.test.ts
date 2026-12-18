@@ -925,7 +925,7 @@ module.exports = defineConfig({ plugins: [vinext()] });
     });
 
     expect(output).toContain('const { cloudflare } = require("@cloudflare/vite-plugin");');
-    expect(output).toContain("cloudflare()");
+    expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
   });
 
   it("adds both plugins to an empty config with one plugins property", () => {
@@ -936,7 +936,7 @@ module.exports = defineConfig({ plugins: [vinext()] });
     expectValidConfig(output);
     expect(output.match(/\bplugins\s*:/g)).toHaveLength(1);
     expect(output).toContain("vinext()");
-    expect(output).toContain("cloudflare()");
+    expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
   });
 
   it("preserves populated plugin arrays while adding both missing plugins", () => {
@@ -950,7 +950,7 @@ module.exports = defineConfig({ plugins: [vinext()] });
     expect(output.match(/\bplugins\s*:/g)).toHaveLength(1);
     expect(output).toContain("custom()");
     expect(output).toContain("vinext()");
-    expect(output).toContain("cloudflare()");
+    expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
   });
 
   it("wraps inline plugin arrays while preserving comments", () => {
@@ -968,7 +968,7 @@ export default { plugins: [first(), /* keep second */ second()] };
     });
     expectValidConfig(output);
     expect(output).toContain(
-      "plugins: [\n    first(),\n    /* keep second */\n    second(),\n    vinext(),\n    cloudflare(),\n  ]",
+      'plugins: [\n    first(),\n    /* keep second */\n    second(),\n    vinext(),\n    cloudflare({ viteEnvironment: { name: "ssr" } }),\n  ]',
     );
     expect(
       updateViteConfigForCloudflare("vite.config.ts", output, {
@@ -999,7 +999,7 @@ export default {
     expect(output).toContain("// Keep this plugin first.");
     expect(output).toContain("custom()");
     expect(output).toContain("vinext()");
-    expect(output).toContain("cloudflare()");
+    expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
   });
 
   it("handles long comment-like plugin array suffixes without regex backtracking", () => {
@@ -1011,7 +1011,7 @@ export default {
     );
     expectValidConfig(output);
     expect(output).toContain("vinext()");
-    expect(output).toContain("cloudflare()");
+    expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
   });
 
   it.each(['custom("/*")', "custom(`//`)"])(
@@ -1025,7 +1025,7 @@ export default {
       expectValidConfig(output);
       expect(output).not.toContain(`${expression},,`);
       expect(output).toContain("vinext()");
-      expect(output).toContain("cloudflare()");
+      expect(output).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
     },
   );
 
@@ -1040,7 +1040,7 @@ export default {
     expect(output).toContain('import vinext2 from "vinext"');
     expect(output).toContain('import { cloudflare as cloudflare2 } from "@cloudflare/vite-plugin"');
     expect(output).toContain("vinext2()");
-    expect(output).toContain("cloudflare2()");
+    expect(output).toContain('cloudflare2({ viteEnvironment: { name: "ssr" } })');
   });
 
   it("uses the collision-free Response Store adapter binding", () => {
@@ -1065,9 +1065,9 @@ export default {
   });
 
   it.each([
-    ["enum cloudflare { Existing }", "cloudflare2"],
-    ["namespace vinext { export const existing = true }", "vinext2"],
-  ])("avoids TypeScript runtime binding collisions from %s", (declaration, binding) => {
+    ["enum cloudflare { Existing }", 'cloudflare2({ viteEnvironment: { name: "ssr" } })'],
+    ["namespace vinext { export const existing = true }", "vinext2()"],
+  ])("avoids TypeScript runtime binding collisions from %s", (declaration, call) => {
     const output = updateViteConfigForCloudflare(
       "vite.config.ts",
       `${declaration}\nexport default {};\n`,
@@ -1075,7 +1075,7 @@ export default {
     );
 
     expectValidConfig(output);
-    expect(output).toContain(`${binding}()`);
+    expect(output).toContain(call);
   });
 
   it.each([

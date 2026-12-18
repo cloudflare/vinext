@@ -120,7 +120,7 @@ describe("CSS Modules discovery", () => {
       const config = readFile(tmpDir, "vite.config.ts");
       expect(config).toContain('patchCssModules({ exportMode: "default" })');
       expect(config).toContain('localsConvention: "camelCase"');
-      expect(config).toContain("cloudflare()");
+      expect(config).toContain('cloudflare({ viteEnvironment: { name: "ssr" } })');
     },
   );
 
