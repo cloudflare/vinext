@@ -22,6 +22,9 @@ what no longer applies instead of keeping it open for someone to answer:
 - A feature that is **not a fit** closes as not planned with a reply,
   instead of waiting in Needs maintainer response.
 
+It replaces `alcora/triage-issues`, so a project's Issue triage workflow from
+that package updates to this one in place, keeping its runs and settings.
+
 The rest is as upstream describes below.
 
 Triages each new issue, on GitHub or reported in Alcora, and moves it to the

@@ -824,6 +824,7 @@
       "alcora/issue-duplicates-skill": "^1.0.0",
       "alcora/classify": "^1.4.0",
       "alcora/repository-user": "^1.1.0"
-    }
+    },
+    "replaces": ["alcora/triage-issues"]
   }
 }
