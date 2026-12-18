@@ -1155,6 +1155,9 @@ export async function buildPageElements<
             : null,
       renderElementWithMetadataOutlet:
         isSiblingIntercept && EffectivePageComponent ? createSiblingInterceptElement : null,
+      pageStylesheetModules: isSiblingIntercept
+        ? [...(opts?.interceptLayouts ?? []), effectivePageModule]
+        : [effectivePageModule],
       createPageElement(component, props, slotLayoutIndex, slotNotFoundBoundary) {
         return createPageElement(
           component,

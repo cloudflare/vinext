@@ -287,6 +287,7 @@ import { clientReferenceDedupPlugin } from "./plugins/client-reference-dedup.js"
 import { dataUrlCssPlugin } from "./plugins/css-data-url.js";
 import { createCssModuleImportCompatibilityPlugin } from "./plugins/css-module-imports.js";
 import { createCssTargetPlugin } from "./plugins/css-target.js";
+import { createGlobalStylesheetChunksPlugin } from "./plugins/global-stylesheet-chunks.js";
 import {
   createRouteClientReferencesFallbackPlugin,
   createRscClientReferenceLoadersPlugin,
@@ -2034,9 +2035,12 @@ _reactServerShims.set("next/dist/client/components/navigation", "navigation");
 const clientManualChunks = createClientManualChunks(_shimsDir);
 const clientCodeSplittingConfig = createClientCodeSplittingConfig(clientManualChunks);
 const appClientManualChunks = createClientManualChunks(_shimsDir, true);
-const appClientCodeSplittingConfig = createClientCodeSplittingConfig(appClientManualChunks);
+const appClientCodeSplittingConfig = createClientCodeSplittingConfig(appClientManualChunks, true);
 const appOnlyClientManualChunks = createClientManualChunks(_shimsDir, true, false);
-const appOnlyClientCodeSplittingConfig = createClientCodeSplittingConfig(appOnlyClientManualChunks);
+const appOnlyClientCodeSplittingConfig = createClientCodeSplittingConfig(
+  appOnlyClientManualChunks,
+  true,
+);
 
 function getClientOutputConfig(preserveAppRouteBoundaries = false, hasPagesRouter = true) {
   const codeSplitting = !preserveAppRouteBoundaries
@@ -2717,6 +2721,33 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       cacheRuntime: pathToFileURL(resolveShimModulePath(shimsDir, "cache-callable-runtime")).href,
       allowMissingRsc: true,
     });
+  }
+
+  /**
+   * The stylesheets plugin-rsc links for each server module (its assets
+   * manifest's `serverResources`, complete once the client build has
+   * generated its bundle), for the App Router's route stylesheet hints.
+   */
+  async function collectRouteStylesheets(
+    config: Pick<ResolvedConfig, "command" | "plugins">,
+  ): Promise<Record<string, string[]> | undefined> {
+    if (!rscPluginModulePromise) return undefined;
+    const { getPluginApi } = await rscPluginModulePromise;
+    const assetsManifest = getPluginApi(config)?.manager.buildAssetsManifest;
+    // Without a precedence, plugin-rsc's links aren't hoisted stylesheets, so
+    // there is no order for hints to keep.
+    if (!assetsManifest?.serverResources || assetsManifest.cssLinkPrecedence === false) {
+      return undefined;
+    }
+    const serverResources = assetsManifest.serverResources;
+    const routeStylesheets: Record<string, string[]> = {};
+    for (const [key, resources] of Object.entries(serverResources)) {
+      // A `renderBuiltUrl` runtime expression can't be serialized; those
+      // stylesheets keep only plugin-rsc's links.
+      const css = resources.css.filter((href): href is string => typeof href === "string");
+      if (css.length > 0) routeStylesheets[key] = css;
+    }
+    return Object.keys(routeStylesheets).length > 0 ? routeStylesheets : undefined;
   }
 
   async function resolveHasServerActions(
@@ -6300,6 +6331,20 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
                 hasServerActions,
                 actionOwners: this.environment.config.command === "build" ? undefined : null,
                 devFontOwners: this.environment.config.command !== "build",
+                // plugin-rsc lists a module's stylesheets under its resolved id
+                // relative to the root (RscPluginManager.toRelativeId).
+                stylesheetKey:
+                  this.environment.config.command === "build"
+                    ? (filePath: string) =>
+                        toSlash(
+                          path.relative(
+                            this.environment.config.root,
+                            this.environment.config.resolve.preserveSymlinks
+                              ? toSlash(filePath)
+                              : canonicalize(filePath),
+                          ),
+                        )
+                    : null,
                 i18n: nextConfig?.i18n,
                 imageConfig: {
                   deviceSizes: nextConfig?.images?.deviceSizes,
@@ -10018,7 +10063,7 @@ export const loadServerActionClient = ${
       closeBundle: {
         sequential: true,
         order: "post",
-        handler() {
+        async handler() {
           const envConfig = this.environment.config;
           if (this.environment.name === "client") {
             const buildRoot = envConfig.root ?? process.cwd();
@@ -10051,6 +10096,7 @@ export const loadServerActionClient = ${
               sharedChunks: runtimeMetadata.sharedChunks,
               lazyChunks: runtimeMetadata.lazyChunks ?? undefined,
               dynamicPreloads: runtimeMetadata.dynamicPreloads ?? undefined,
+              routeStylesheets: await collectRouteStylesheets(envConfig),
               crossOrigin: nextConfig.crossOrigin ?? "",
               clientBuildFiles: clientBuildFiles.length > 0 ? clientBuildFiles : undefined,
             });
@@ -10424,6 +10470,7 @@ export const loadServerActionClient = ${
   }
   if (rscPluginPromise) {
     plugins.push(createRscReferenceValidationNormalizerPlugin());
+    plugins.push(createGlobalStylesheetChunksPlugin());
     plugins.push(
       createRscClientReferenceLoadersPlugin({
         onClientReferenceModules(modules) {

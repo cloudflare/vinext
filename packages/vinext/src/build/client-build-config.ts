@@ -416,10 +416,53 @@ export function findUnsupportedClientOutputFileNames(
   return unsupported;
 }
 
+// Stylesheet languages Vite's CSS plugin compiles (its `CSS_LANGS_RE`), and
+// the `.module.<lang>` files it scopes as CSS modules (its `cssModuleRE`).
+const STYLESHEET_ID_RE = /\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
+const CSS_MODULE_ID_RE = /\.module\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)$/;
+
+/**
+ * Chunk name for a global (non-module) stylesheet, or null for any other
+ * module. Ids with a query (`?inline`, `?url`, `?raw`, …) are not stylesheet
+ * imports and are left alone.
+ *
+ * App Router builds give each global stylesheet a chunk of its own in both the
+ * RSC and the client build. Vite then emits it as a CSS file of its own, named
+ * by its content hash, so a stylesheet that a server component and a client
+ * chunk both import (for example through `next/dynamic`) has the same URL in
+ * both builds. The browser then loads it once, where the route first linked it:
+ * React dedupes `<link rel="stylesheet">` resources by href, and so does Vite's
+ * preload helper for stylesheets already in the document (the route's
+ * stylesheet hints put them there before a client render loads any chunk; see
+ * server/app-route-stylesheet-hints.ts). Bundled with other CSS, each build's
+ * copy has a different hash, and the copy a dynamic chunk appends at the end of
+ * `<head>` overrides the CSS modules linked before it.
+ */
+export function globalStylesheetChunkName(moduleId: string): string | null {
+  if (moduleId.includes("?") || moduleId.includes("\0")) return null;
+  if (!STYLESHEET_ID_RE.test(moduleId) || CSS_MODULE_ID_RE.test(moduleId)) return null;
+  const hash = createHash("sha256").update(toSlash(moduleId)).digest("hex").slice(0, 12);
+  return `global-css-${hash}`;
+}
+
+/**
+ * Chunk group that splits each global stylesheet into a chunk of its own. See
+ * {@link globalStylesheetChunkName}. It must come before every other group:
+ * a group also takes in its modules' dependencies, so a stylesheet another
+ * group took first would stay bundled with that group's CSS.
+ */
+export const GLOBAL_STYLESHEET_CHUNK_GROUP = {
+  name: globalStylesheetChunkName,
+  debugName: "global-css",
+  minSize: 0,
+};
+
 export function createClientCodeSplittingConfig(
   clientManualChunks: (id: string) => string | undefined,
+  splitGlobalStylesheets = false,
 ) {
   const chunkGroup = (chunkName: string) => ({
+    debugName: chunkName,
     name(moduleId: string) {
       return clientManualChunks(moduleId) === chunkName ? chunkName : null;
     },
@@ -434,7 +477,9 @@ export function createClientCodeSplittingConfig(
   return {
     minSize: 10_000,
     groups: [
+      ...(splitGlobalStylesheets ? [GLOBAL_STYLESHEET_CHUNK_GROUP] : []),
       {
+        debugName: "vinext",
         name(moduleId: string) {
           const chunkName = clientManualChunks(moduleId);
           return chunkName === "vinext-navigation" || chunkName === "vinext-app-router"
@@ -518,6 +563,7 @@ export function createRscFrameworkChunkOutputConfig() {
     sanitizeFileName: sanitizeRscChunkFileName,
     codeSplitting: {
       groups: [
+        GLOBAL_STYLESHEET_CHUNK_GROUP,
         {
           name: "framework",
           test: RSC_FRAMEWORK_CHUNK_TEST,

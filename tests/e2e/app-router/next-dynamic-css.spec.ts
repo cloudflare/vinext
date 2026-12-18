@@ -1,0 +1,133 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expect, test } from "@playwright/test";
+import { createBuilder } from "vite";
+import {
+  startChildProductionServer,
+  stopChildProductionServer,
+  type ChildProductionServer,
+} from "../production-server";
+import { waitForAppRouterHydration } from "../helpers";
+
+// Ported from Next.js:
+// test/e2e/app-dir/next-dynamic-css/next-dynamic-css.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/next-dynamic-css/next-dynamic-css.test.ts
+// The fixture (tests/fixtures/app-next-dynamic-css) is the upstream app with
+// the padding comments in the CSS modules removed, plus /a and /b for the
+// vinext-specific checks at the end. Production build only: Next.js skips the
+// inner2 ordering assertion in dev. Its "registered before the first commit"
+// case is webpack-only (it targets webpack's runtime stylesheet list), so it
+// is not ported.
+const FIXTURE_DIR = path.resolve(process.cwd(), "tests/fixtures/app-next-dynamic-css");
+
+let fixtureRoot = "";
+let server: ChildProductionServer | undefined;
+let baseUrl = "";
+
+test.describe.configure({ mode: "serial" });
+
+test.beforeAll(async () => {
+  test.setTimeout(180_000);
+  fixtureRoot = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), "vinext-next-dynamic-css-e2e-")),
+  );
+  await fs.cp(FIXTURE_DIR, fixtureRoot, { recursive: true });
+  await fs.symlink(
+    path.resolve(process.cwd(), "node_modules"),
+    path.join(fixtureRoot, "node_modules"),
+    "junction",
+  );
+
+  const vinext = (await import("../../../packages/vinext/src/index.js")).default;
+  const builder = await createBuilder({
+    root: fixtureRoot,
+    configFile: false,
+    plugins: [vinext({ appDir: fixtureRoot })],
+    logLevel: "silent",
+  });
+  await builder.buildApp();
+
+  server = await startChildProductionServer(fixtureRoot);
+  baseUrl = `http://127.0.0.1:${server.port}`;
+});
+
+test.afterAll(async () => {
+  if (server) await stopChildProductionServer(server);
+  if (fixtureRoot) await fs.rm(fixtureRoot, { recursive: true, force: true });
+});
+
+test.describe("next-dynamic-css", () => {
+  test("should have correct order of styles between global and css modules", async ({ page }) => {
+    await page.goto(`${baseUrl}/page`);
+    const server = page.locator("#server");
+    await expect(server).toHaveText("Hello Server");
+    await expect(server).toHaveCSS("background-color", "rgb(0, 128, 0)");
+    await expect(server).toHaveCSS("color", "rgb(0, 0, 0)");
+  });
+
+  test("should have correct order of styles on client component that is sharing styles with next/dynamic", async ({
+    page,
+  }) => {
+    await page.goto(`${baseUrl}/page`);
+    const inner2 = page.locator("#inner2");
+    await expect(inner2).toHaveText("Hello Inner 2");
+    await expect(inner2).toHaveCSS("background-color", "rgb(0, 128, 0)");
+    await expect(inner2).toHaveCSS("color", "rgb(0, 0, 0)");
+  });
+
+  test("should have correct order of styles on next/dynamic loaded component", async ({ page }) => {
+    await page.goto(`${baseUrl}/page`);
+    const component = page.locator("#component");
+    await expect(component).toHaveText("Hello Component");
+    await expect(component).toHaveCSS("background-color", "rgb(0, 128, 0)");
+    await expect(component).toHaveCSS("color", "rgb(0, 0, 0)");
+  });
+
+  test("should have correct order of global styles between layout and pages", async ({ page }) => {
+    await page.goto(`${baseUrl}/page`);
+    const global = page.locator("#global");
+    await expect(global).toHaveText("Hello Global");
+    await expect(global).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    await expect(global).toHaveCSS("color", "rgb(0, 0, 0)");
+    await expect(page.locator("body")).toHaveCSS("background-color", "rgb(255, 255, 255)");
+  });
+});
+
+test.describe("next-dynamic-css (vinext)", () => {
+  test("keeps the order after a client navigation", async ({ page }) => {
+    await page.goto(`${baseUrl}/a`);
+    await expect(page.locator("#a")).toHaveText("Hello A");
+    await waitForAppRouterHydration(page);
+    await page.click("#to-page");
+    await expect(page.locator("#component")).toHaveText("Hello Component");
+    for (const selector of ["#server", "#inner2", "#component"]) {
+      await expect(page.locator(selector)).toHaveCSS("background-color", "rgb(0, 128, 0)");
+    }
+    await expect(page.locator("body")).toHaveCSS("background-color", "rgb(255, 255, 255)");
+  });
+
+  test("loads a stylesheet that only a next/dynamic import brings to the route", async ({
+    page,
+  }) => {
+    // /a links shared.css through its server components; /b's only source of
+    // it is the next/dynamic chunk, which must still load it.
+    await page.goto(`${baseUrl}/b`);
+    await expect(page.locator("#b")).toHaveText("Hello B");
+    await expect(page.locator("#b")).toHaveCSS("color", "rgb(0, 0, 255)");
+  });
+
+  test("requests no missing assets", async ({ page }) => {
+    const failed: string[] = [];
+    page.on("response", (response) => {
+      if (response.url().includes("/_next/static/") && response.status() >= 400) {
+        failed.push(`${response.status()} ${response.url()}`);
+      }
+    });
+    await page.goto(`${baseUrl}/page`);
+    await expect(page.locator("#component")).toHaveText("Hello Component");
+    await page.goto(`${baseUrl}/b`);
+    await expect(page.locator("#b")).toHaveText("Hello B");
+    expect(failed).toEqual([]);
+  });
+});

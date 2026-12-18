@@ -172,6 +172,11 @@ type AppRouterConfig = {
    * build's route font manifest.
    */
   devFontOwners?: boolean;
+  /**
+   * Production builds only: the key a route module's stylesheets are listed
+   * under in the build's `routeStylesheets`, for the route's stylesheet hints.
+   */
+  stylesheetKey?: ((filePath: string) => string) | null;
   redirects?: NextRedirect[];
   rewrites?: {
     beforeFiles: NextRewrite[];
@@ -900,6 +905,7 @@ export function generateRscEntry(
     globalNotFoundPath:
       config?.globalNotFound === true ? (config.globalNotFoundPath ?? null) : null,
     appNotFoundPath: config?.appNotFoundPath ?? null,
+    stylesheetKey: config?.stylesheetKey ?? null,
   });
   const {
     imports,

@@ -25,6 +25,8 @@ import {
   createRscFrameworkChunkOutputConfig,
   createMultiStageCodeSplittingConfig,
   createMultiStageChunkFileNames,
+  GLOBAL_STYLESHEET_CHUNK_GROUP,
+  globalStylesheetChunkName,
   RSC_FRAMEWORK_CHUNK_TEST,
   sanitizeRscChunkFileName,
   isRscFrameworkModule,
@@ -6775,6 +6777,27 @@ describe("getClientTreeshakeConfig", () => {
   });
 });
 
+// ─── globalStylesheetChunkName ────────────────────────────────────────────────
+
+describe("globalStylesheetChunkName", () => {
+  it("names one chunk per global stylesheet, the same in every build", () => {
+    const name = globalStylesheetChunkName("/app/page/global.css");
+    expect(name).toMatch(/^global-css-[0-9a-f]{12}$/);
+    expect(globalStylesheetChunkName("/app/page/global.css")).toBe(name);
+    expect(globalStylesheetChunkName("/app/page/global2.css")).not.toBe(name);
+    expect(globalStylesheetChunkName("/app/styles.scss")).toMatch(/^global-css-/);
+  });
+
+  it("leaves CSS modules, queried ids and other modules alone", () => {
+    expect(globalStylesheetChunkName("/app/page/server.module.css")).toBeNull();
+    expect(globalStylesheetChunkName("/app/page/styles.module.scss")).toBeNull();
+    expect(globalStylesheetChunkName("/app/page/global.css?inline")).toBeNull();
+    expect(globalStylesheetChunkName("/app/page/global.css?url")).toBeNull();
+    expect(globalStylesheetChunkName("\0virtual:styles.css")).toBeNull();
+    expect(globalStylesheetChunkName("/app/page/page.tsx")).toBeNull();
+  });
+});
+
 // ─── createRscFrameworkChunkOutputConfig ──────────────────────────────────────
 
 describe("createRscFrameworkChunkOutputConfig", () => {
@@ -6786,6 +6809,7 @@ describe("createRscFrameworkChunkOutputConfig", () => {
       sanitizeFileName: sanitizeRscChunkFileName,
       codeSplitting: {
         groups: [
+          GLOBAL_STYLESHEET_CHUNK_GROUP,
           {
             name: "framework",
             test: RSC_FRAMEWORK_CHUNK_TEST,
