@@ -273,7 +273,10 @@ function refreshOffThreadRebuildScope(): void {
  * or by CommonJS, stays the instance the first `require()` of it loaded, on
  * every release: Node's CommonJS loader evaluates it under its bare file URL,
  * whatever URL a hook resolves it to, and keeps it in the ESM module map,
- * which evicting `require.cache` does not clear.
+ * which evicting `require.cache` does not clear. For the same reason, an
+ * `import()` that an output-local CommonJS module starts has the module's bare
+ * file URL as its parent, so the module it imports is not scoped either, and
+ * stays the instance an earlier build loaded.
  */
 export function enableRebuildImportScope(...outputRoots: string[]): void {
   registerServerOutputRoots(...outputRoots);

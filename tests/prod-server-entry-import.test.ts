@@ -138,9 +138,13 @@ describe("server entry import URL resolution", () => {
     const bumped = new Date(Date.now() + 10_000);
     fs.utimesSync(entryPath, bumped, bumped);
 
-    expect(resolveServerEntryImportUrl(entryPath)).toContain("?vinext-rebuild=");
     rememberCurrentServerEntryImportMtime(entryPath);
     expect(resolveServerEntryImportUrl(entryPath)).toBe(firstBuildUrl);
+
+    // A later rebuild is still told apart from the injected build.
+    const rebuilt = new Date(Date.now() + 20_000);
+    fs.utimesSync(entryPath, rebuilt, rebuilt);
+    expect(resolveServerEntryImportUrl(entryPath)).toContain("?vinext-rebuild=");
   });
 
   it("shares the module instance with chunks that import the entry by bare specifier", async () => {
@@ -256,6 +260,48 @@ describe("server entry import URL resolution", () => {
     const again = await importServerEntryModule(entryPath);
     expect(again).toBe(second);
     expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(second.local);
+  });
+
+  it("loads a fresh graph when a rebuild returns to an earlier build", async () => {
+    const dir = makeTmpDir();
+    const entryPath = path.join(dir, "entry.mjs");
+    function writeBuild(value: string, mtime: Date): void {
+      fs.writeFileSync(
+        path.join(dir, "entry-relative.cjs"),
+        `module.exports = { value: ${JSON.stringify(value)} };\n`,
+      );
+      fs.writeFileSync(
+        entryPath,
+        [
+          'export const local = globalThis.require("./entry-relative.cjs");',
+          "export const loaded = local.value;",
+          "",
+        ].join("\n"),
+      );
+      fs.utimesSync(entryPath, mtime, mtime);
+    }
+    const firstTime = new Date("2026-01-01T00:00:00Z");
+    const secondTime = new Date("2026-01-02T00:00:00Z");
+
+    writeBuild("first", firstTime);
+    const first = await importServerEntryModule(entryPath);
+    writeBuild("second", secondTime);
+    const second = await importServerEntryModule(entryPath);
+    expect(second.loaded).toBe("second");
+
+    // Restore the first build, its mtime included, and then the second: each
+    // change of build is a graph of its own, whose CommonJS is the one a
+    // later require() returns, never the instance an earlier graph cached.
+    for (const [value, mtime, earlier] of [
+      ["first", firstTime, first],
+      ["second", secondTime, second],
+    ] as const) {
+      writeBuild(value, mtime);
+      const restored = await importServerEntryModule(entryPath);
+      expect(restored).not.toBe(earlier);
+      expect(restored.loaded).toBe(value);
+      expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(restored.local);
+    }
   });
 
   it("keeps a first import's CommonJS while a rebuild of it waits", async () => {
