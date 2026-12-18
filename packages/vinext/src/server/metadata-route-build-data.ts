@@ -114,6 +114,9 @@ function createMetadataHeadData(input: MetadataHeadDataInput): MetadataRouteHead
   }
 
   const href = `${route.servedUrl}?${contentHash}`;
+  if (routeKind === "openGraphVideo") {
+    return { kind: routeKind, href, type: route.contentType };
+  }
   const isSvgRoute =
     route.contentType === "image/svg+xml" || route.servedUrl.toLowerCase().endsWith(".svg");
 

@@ -8,6 +8,7 @@
  *   - manifest.ts/.json/.webmanifest → /manifest.webmanifest (application/manifest+json)
  *   - icon.tsx/.png   → /icon (image/*)
  *   - opengraph-image.tsx/.png → /opengraph-image (image/*)
+ *   - opengraph-video.mp4/.webm → /opengraph-video.mp4/.webm (video/*)
  *   - twitter-image.tsx/.png → /twitter-image (image/*)
  *   - apple-icon.tsx/.png → /apple-icon (image/*)
  *   - favicon.ico → /favicon.ico (image/x-icon)
@@ -148,6 +149,13 @@ export const METADATA_FILE_MAP: Record<
     contentType: "image/png",
     canBeDynamic: true,
     staticExtensions: [".jpg", ".jpeg", ".png", ".gif"],
+    nestable: true,
+  },
+  "opengraph-video": {
+    urlPath: "/opengraph-video",
+    contentType: "video/mp4",
+    canBeDynamic: false,
+    staticExtensions: [".mp4", ".webm"],
     nestable: true,
   },
   "twitter-image": {
@@ -498,6 +506,11 @@ export type MetadataRouteHeadData =
       alt?: string;
     }
   | {
+      kind: "openGraphVideo";
+      href: string;
+      type: string;
+    }
+  | {
       kind: "manifest";
       href: string;
     };
@@ -509,6 +522,7 @@ export function getMetadataRouteKind(
   if (route.type === "icon") return "icon";
   if (route.type === "apple-icon") return "apple";
   if (route.type === "opengraph-image") return "openGraph";
+  if (route.type === "opengraph-video") return "openGraphVideo";
   if (route.type === "twitter-image") return "twitter";
   if (route.type === "manifest") return "manifest";
   return null;
@@ -525,15 +539,22 @@ export function getMetadataImageRouteKind(
 }
 
 /**
- * The query a page links a metadata route with (file-based-metadata): image
- * and icon links carry the source file's content hash
+ * The query a page links a metadata route with (file-based-metadata): image,
+ * video and icon links carry the source file's content hash
  * (`/opengraph-image?<hash>`), sitemaps, robots and manifests none.
  */
 export function metadataRouteLinkSearch(
   route: Pick<MetadataFileRoute, "contentHash" | "type">,
 ): string | undefined {
   return route.contentHash &&
-    ["apple-icon", "favicon", "icon", "opengraph-image", "twitter-image"].includes(route.type)
+    [
+      "apple-icon",
+      "favicon",
+      "icon",
+      "opengraph-image",
+      "opengraph-video",
+      "twitter-image",
+    ].includes(route.type)
     ? `?${route.contentHash}`
     : undefined;
 }
@@ -605,6 +626,7 @@ function getMetadataServedUrl(
     metaType === "icon" ||
     metaType === "apple-icon" ||
     metaType === "opengraph-image" ||
+    metaType === "opengraph-video" ||
     metaType === "twitter-image"
   ) {
     return withMetadataSuffix(`/${routeBaseName}${ext}`, suffix);
@@ -617,6 +639,7 @@ export function matchMetadataFileBaseName(metaType: string, baseName: string): s
   if (baseName === metaType) {
     return baseName;
   }
+  if (!baseName.startsWith(metaType)) return null;
 
   if (
     metaType === "icon" ||
@@ -816,6 +839,10 @@ export function scanMetadataFiles(
     if (!fs.existsSync(dir)) return;
 
     const entries = fs.readdirSync(dir, { withFileTypes: true });
+    // The convention uses one static video per segment, preferring MP4.
+    const hasMp4 = entries.some(
+      (entry) => !entry.isDirectory() && entry.name === "opengraph-video.mp4",
+    );
     for (const entry of entries) {
       if (entry.isDirectory()) {
         const dirName = entry.name;
@@ -831,6 +858,7 @@ export function scanMetadataFiles(
 
       // Check each metadata file pattern
       const fileName = entry.name;
+      if (hasMp4 && fileName === "opengraph-video.webm") continue;
 
       for (const [metaType, config] of Object.entries(METADATA_FILE_MAP)) {
         // Check nestability — non-nestable types only at root
@@ -966,6 +994,8 @@ function getStaticContentType(ext: string, fallback: string): string {
     ".jpeg": "image/jpeg",
     ".gif": "image/gif",
     ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
   };
   return map[ext] ?? fallback;
 }
