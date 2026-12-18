@@ -415,7 +415,10 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("segment fetchCache force-no-store forwards no-store to the real fetch", async () => {
+  // The segment's fetchCache mode only steers the data cache. Like Next.js
+  // (server/lib/patch-fetch.ts), the real fetch gets the caller's own `cache`
+  // option, never the segment mode: workerd rejects modes like "force-cache".
+  it("segment fetchCache force-no-store sends the caller's own cache option to the real fetch", async () => {
     setCurrentFetchCacheMode("force-no-store");
 
     await fetch("https://api.example.com/segment-force-no-store-init", {
@@ -423,9 +426,22 @@ describe("fetch cache shim", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledWith("https://api.example.com/segment-force-no-store-init", {
-      cache: "no-store",
+      cache: "force-cache",
     });
   });
+
+  it.each(["only-cache", "force-cache", "default-cache"] as const)(
+    "segment fetchCache %s does not add a cache option to the real fetch",
+    async (mode) => {
+      setCurrentFetchCacheMode(mode);
+
+      await fetch(`https://api.example.com/segment-${mode}-init`);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(`https://api.example.com/segment-${mode}-init`);
+      expect(fetchMock.mock.calls[0]?.[1]?.cache).toBeUndefined();
+    },
+  );
 
   // Ported from Next.js: test/e2e/app-dir/app-static/app-static.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-static/app-static.test.ts
@@ -480,9 +496,10 @@ describe("fetch cache shim", () => {
     setCurrentForceDynamicFetchDefault(true);
 
     await fetch("https://api.example.com/force-dynamic-default");
-    expect(fetchMock).toHaveBeenLastCalledWith("https://api.example.com/force-dynamic-default", {
-      cache: "no-store",
-    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "https://api.example.com/force-dynamic-default",
+      undefined,
+    );
     expect(consumeDynamicUsage()).toBe(true);
 
     await fetch("https://api.example.com/force-dynamic-cache-default", {
@@ -491,7 +508,7 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenLastCalledWith(
       "https://api.example.com/force-dynamic-cache-default",
       {
-        cache: "no-store",
+        cache: "default",
       },
     );
     expect(consumeDynamicUsage()).toBe(true);
@@ -521,9 +538,7 @@ describe("fetch cache shim", () => {
     });
     expect(fetchMock).toHaveBeenLastCalledWith(
       "https://api.example.com/force-dynamic-revalidate-false",
-      {
-        cache: "no-store",
-      },
+      undefined,
     );
     expect(consumeDynamicUsage()).toBe(true);
   });
@@ -551,9 +566,7 @@ describe("fetch cache shim", () => {
     await fetch("https://api.example.com/force-dynamic-segment-default-no-store");
     expect(fetchMock).toHaveBeenLastCalledWith(
       "https://api.example.com/force-dynamic-segment-default-no-store",
-      {
-        cache: "no-store",
-      },
+      undefined,
     );
   });
 
@@ -569,9 +582,10 @@ describe("fetch cache shim", () => {
     });
     const data1 = await res1.json();
     expect(data1.count).toBe(1);
-    expect(fetchMock).toHaveBeenLastCalledWith("https://api.example.com/force-dynamic-tags-only", {
-      cache: "no-store",
-    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "https://api.example.com/force-dynamic-tags-only",
+      undefined,
+    );
     expect(getCollectedFetchTags()).toEqual([]);
     expect(consumeDynamicUsage()).toBe(true);
 
