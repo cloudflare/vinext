@@ -159,10 +159,16 @@ function applyPagesMiddlewareContext(
   const middlewareHeaders: Record<string, string | string[]> = {};
   if (middlewareContext.headers) {
     for (const [key, value] of middlewareContext.headers) {
-      // Only the page handler's own `fallback: false` rejection carries this
-      // internal marker; a copy middleware staged must not turn an ordinary
-      // 404 into one, as the Pages request pipeline also ensures.
-      if (key !== "set-cookie" && key !== VINEXT_PAGES_NO_FALLBACK_HEADER) {
+      // Only the page handler's own `fallback: false` rejection, and its own
+      // /404 or `notFound` render, carry these internal markers; a copy
+      // middleware staged must not turn an ordinary response into one (the
+      // App request handler skips the outer policy for a `plain-text` one),
+      // as the Pages request pipeline also ensures.
+      if (
+        key !== "set-cookie" &&
+        key !== VINEXT_PAGES_NO_FALLBACK_HEADER &&
+        key !== VINEXT_PAGES_NOT_FOUND_RENDER_HEADER
+      ) {
         middlewareHeaders[key] = value;
       }
     }

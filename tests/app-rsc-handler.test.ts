@@ -3625,6 +3625,79 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // Only the page handler marks a plain-text 404. A copy of the marker that
+  // middleware stages on an ordinary page must not keep the request stage's
+  // policy off it past a shared response stage.
+  it.each(["image", "document"] as const)(
+    "reconciles middleware's Cache-Control over an ordinary hybrid Pages page whose marker middleware forged (%s)",
+    async (dest) => {
+      const pagesEntry: PagesEntry = {
+        matchPageRoute: () => ({ route: { isDynamic: true, pattern: "/items/:id" } }),
+        renderPage: () =>
+          new Response("<html>item</html>", {
+            headers: {
+              "cache-control": "s-maxage=31536000",
+              "content-type": "text/html; charset=utf-8",
+            },
+          }),
+      };
+      let responseStageHandler: ReturnType<typeof createHandler>;
+      const options = {
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        middlewareModule: {
+          default() {
+            return new Response(null, {
+              headers: {
+                "cache-control": "public, max-age=60",
+                "x-middleware-next": "1",
+                "x-vinext-pages-not-found-render": "plain-text",
+              },
+            });
+          },
+        },
+        renderPagesFallback: (fallbackOptions) =>
+          renderPagesBridge(fallbackOptions, {
+            buildRequestHeaders: () => null,
+            applyRouteHandlerMiddlewareContext: (response: Response) => response,
+            getDraftModeCookieHeader: () => null,
+            loadPagesEntry: () => {
+              const dispatch = fallbackOptions.dispatchPagesResponseStage;
+              if (!dispatch) return pagesEntry;
+              return {
+                ...pagesEntry,
+                renderPage(stageRequest) {
+                  return dispatch(stageRequest, "page", "static", false, false, undefined);
+                },
+              };
+            },
+          }),
+      } satisfies Partial<TestHandlerOptions>;
+      responseStageHandler = createHandler(options);
+      const requestStageHandler = createHandler(options);
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        (request, props, stageOptions) =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+      );
+
+      const response = await requestStageHandler(
+        new Request("https://example.test/docs/items/1", {
+          headers: { "sec-fetch-dest": dest },
+        }),
+        null,
+        false,
+        dispatchResponseStage,
+      );
+
+      expect(dispatchResponseStage).toHaveBeenCalledTimes(1);
+      expect(dispatchResponseStage.mock.calls[0]![2]).toMatchObject({ cache: "shared" });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      await expect(response.text()).resolves.toBe("<html>item</html>");
+    },
+  );
+
   // Past a rejecting page, a data request gets a data 404 so the Pages client
   // hard-navigates. The request stage answers it, so deploy warming reports
   // it as skipped by its BYPASS label.
