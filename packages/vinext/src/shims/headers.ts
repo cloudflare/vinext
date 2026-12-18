@@ -396,6 +396,20 @@ export function getHeadersContext(): HeadersContext | null {
   return _getState().headersContext;
 }
 
+/**
+ * The request's headers and cookies as `headers()` and `cookies()` read them
+ * (Next-internal flight headers removed), without marking dynamic usage. Used
+ * to scope development's persisted "use cache: private" entries.
+ */
+export function getRequestHeadersAndCookies(): {
+  headers: Headers;
+  cookies: ReadonlyMap<string, string>;
+} | null {
+  const ctx = _getState().headersContext;
+  if (!ctx || ctx.accessError) return null;
+  return { headers: _getReadonlyHeaders(ctx), cookies: ctx.cookies };
+}
+
 /** Serialize the effective request-cookie view, including middleware Set-Cookie overlays. */
 export function getEffectiveRequestCookieHeader(): string | null {
   const context = getHeadersContext();

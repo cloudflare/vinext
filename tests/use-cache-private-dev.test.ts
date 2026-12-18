@@ -1,0 +1,170 @@
+/**
+ * Next.js persists `"use cache: private"` entries in `next dev` in a dedicated
+ * in-memory handler, scoped by the request's cookies and headers and forced to
+ * `revalidate: 0`, so a reload serves the stale entry while a fresh one warms in
+ * the background (vercel/next.js#94694).
+ *
+ * Ported from Next.js: test/e2e/app-dir/use-cache-private/use-cache-private.test.ts
+ * https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/use-cache-private/use-cache-private.test.ts
+ */
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import type { ViteDevServer } from "vite";
+import { APP_FIXTURE_DIR, startFixtureServer } from "./helpers.js";
+
+const PAGE = "/use-cache-private-dev-persist";
+const HMR_VALUE_FILE = path.join(APP_FIXTURE_DIR, "app/use-cache-private-dev-persist/hmr/value.ts");
+
+let server: ViteDevServer;
+let baseUrl: string;
+
+async function renderValue(pathname: string, headers: Record<string, string>): Promise<string> {
+  const res = await fetch(`${baseUrl}${pathname}`, { headers });
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  const match = html.match(/<p id="value">([^<]*)<\/p>/);
+  expect(match, html.slice(0, 2000)).not.toBeNull();
+  return match![1];
+}
+
+async function waitForValue(
+  pathname: string,
+  headers: Record<string, string>,
+  predicate: (value: string) => boolean,
+): Promise<string> {
+  let value = "";
+  await expect
+    .poll(
+      async () => {
+        value = await renderValue(pathname, headers);
+        return predicate(value);
+      },
+      { timeout: 15_000, interval: 100 },
+    )
+    .toBe(true);
+  return value;
+}
+
+// Each test sends its own value of this header, so the entries one test
+// persists are never served to another.
+function testHeaders(name: string, extra: Record<string, string> = {}): Record<string, string> {
+  return { "x-use-cache-private-test": `${name}-${Date.now()}`, ...extra };
+}
+
+describe('"use cache: private" in dev', () => {
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(APP_FIXTURE_DIR, { appRouter: true }));
+    // Warm up the dev server so dependency optimization doesn't affect results.
+    await fetch(`${baseUrl}${PAGE}`);
+  }, 120_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("serves a stale entry on reload in dev and warms a fresh one in the background", async () => {
+    const headers = testHeaders("stale");
+    const initialValue = await renderValue(PAGE, headers);
+
+    // The persisted entry is always stale: it is served on reload...
+    expect(await renderValue(PAGE, headers)).toBe(initialValue);
+
+    // ...while a fresh entry warms in the background for a later reload.
+    await waitForValue(PAGE, headers, (value) => value !== initialValue);
+  }, 60_000);
+
+  it("keys persisted entries by cookies in dev", async () => {
+    const headers = testHeaders("cookies");
+    const valueA = await renderValue(PAGE, { ...headers, cookie: "use-cache-private-test=a" });
+    const valueB = await renderValue(PAGE, { ...headers, cookie: "use-cache-private-test=b" });
+
+    // A different cookie produces a different private entry.
+    expect(valueB).not.toBe(valueA);
+
+    // Switching back to the original cookie hits its own persisted entry.
+    expect(await renderValue(PAGE, { ...headers, cookie: "use-cache-private-test=a" })).toBe(
+      valueA,
+    );
+  }, 60_000);
+
+  it("keys persisted entries by headers in dev", async () => {
+    const tag = `headers-${Date.now()}`;
+    const valueA = await renderValue(PAGE, { "x-use-cache-private-test": `${tag}-a` });
+    const valueB = await renderValue(PAGE, { "x-use-cache-private-test": `${tag}-b` });
+
+    // A different header value produces a different private entry.
+    expect(valueB).not.toBe(valueA);
+
+    // Re-sending the original header value hits its own persisted entry.
+    expect(await renderValue(PAGE, { "x-use-cache-private-test": `${tag}-a` })).toBe(valueA);
+  }, 60_000);
+
+  it("does not key persisted entries by transport and content negotiation headers", async () => {
+    const headers = testHeaders("transport");
+    const initialValue = await renderValue(PAGE, headers);
+
+    // A browser reload adds `cache-control`/`pragma`, and `accept`/`sec-fetch-*`
+    // differ between an HTML navigation and an RSC request for the same page.
+    expect(
+      await renderValue(PAGE, {
+        ...headers,
+        accept: "text/html",
+        "cache-control": "no-cache",
+        pragma: "no-cache",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+      }),
+    ).toBe(initialValue);
+  }, 60_000);
+
+  it("revalidates a persisted entry by tag in dev", async () => {
+    const headers = testHeaders("tag");
+    const initialValue = await renderValue(PAGE, headers);
+    expect(await renderValue(PAGE, headers)).toBe(initialValue);
+
+    const res = await fetch(`${baseUrl}${PAGE}/revalidate`, { method: "POST" });
+    expect(res.status).toBe(200);
+
+    // The expired entry is regenerated rather than served stale.
+    expect(await renderValue(PAGE, headers)).not.toBe(initialValue);
+  }, 60_000);
+
+  it("does not serve a persisted entry after an edit to the code it runs", async () => {
+    const original = await readFile(HMR_VALUE_FILE, "utf8");
+    const headers = testHeaders("hmr");
+    const hmrPage = `${PAGE}/hmr`;
+    const renderHmrPage = async () => {
+      const res = await fetch(`${baseUrl}${hmrPage}`, { headers });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      return {
+        module: html.match(/<p id="module">([^<]*)<\/p>/)?.[1],
+        value: html.match(/<p id="value">([^<]*)<\/p>/)?.[1],
+      };
+    };
+    try {
+      const initial = await renderHmrPage();
+      expect(initial).toEqual({ module: "initial", value: expect.stringMatching(/^initial:/) });
+      expect((await renderHmrPage()).value).toBe(initial.value);
+
+      await writeFile(HMR_VALUE_FILE, 'export const hmrValue = "edited";\n');
+
+      // The first render that runs the edited module must not be served the
+      // entry the old code persisted, as Next.js's HMR refresh hash ensures.
+      let edited = initial;
+      await expect
+        .poll(
+          async () => {
+            edited = await renderHmrPage();
+            return edited.module;
+          },
+          { timeout: 15_000, interval: 100 },
+        )
+        .toBe("edited");
+      expect(edited.value).toMatch(/^edited:/);
+    } finally {
+      await writeFile(HMR_VALUE_FILE, original);
+    }
+  }, 60_000);
+});

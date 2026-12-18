@@ -22,7 +22,9 @@
  * Cache variants:
  * - "use cache"           — shared cache (default profile)
  * - "use cache: remote"   — shared cache (explicit)
- * - "use cache: private"  — per-request cache (not shared across requests)
+ * - "use cache: private"  — per-request cache (not shared across requests); in
+ *                           development also persisted, scoped by the request's
+ *                           cookies and headers
  */
 
 import { cache as reactCache } from "react";
@@ -59,7 +61,8 @@ import {
   getRequestContext,
   runWithUnifiedStateMutation,
 } from "./unified-request-context.js";
-import { isDraftModeEnabled, markDynamicUsage } from "./headers.js";
+import { getRequestHeadersAndCookies, isDraftModeEnabled, markDynamicUsage } from "./headers.js";
+import { getDevPrivateCacheHandler } from "./internal/dev-private-cache-handler.js";
 import { getFallbackParamsSnapshot, restoreThenableParams } from "./thenable-params.js";
 import {
   createPprFallbackShellSuspensePromise,
@@ -173,7 +176,7 @@ export type CacheContext = {
   nestedLifeConfigs: CacheLifeConfig[];
   /** Cache variant: "default" | "remote" | "private" */
   variant: string;
-  /** Root params observed while producing this public cache entry. */
+  /** Root params observed while producing this cache entry. */
   readRootParamNames?: Set<string>;
   /** Whether cacheLife() was called with an explicit revalidate value */
   hasExplicitRevalidate: boolean;
@@ -498,6 +501,93 @@ export function clearPrivateCache(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Development persistence for "use cache: private"
+// ---------------------------------------------------------------------------
+
+// Ported from Next.js (server/use-cache/use-cache-wrapper.ts). Next-internal
+// cookies that must not vary the private cache key, since they're not part of
+// the application's own cookie state.
+const COOKIES_EXCLUDED_FROM_PRIVATE_CACHE_KEY = new Set<string>([
+  "next-instant-navigation-testing",
+]);
+
+// Request and transport headers that must not vary the private cache key: they
+// differ between otherwise-equivalent requests (a reload adds `cache-control`,
+// `accept` and `sec-fetch-*` differ between an HTML and an RSC request) or are
+// connection- and proxy-level. `cookie` is keyed separately, through the cookie
+// exclusions above. Flight headers are already gone from what `headers()` reads.
+const HEADERS_EXCLUDED_FROM_PRIVATE_CACHE_KEY = new Set<string>([
+  "accept",
+  "accept-encoding",
+  "cache-control",
+  "connection",
+  "cookie",
+  "if-match",
+  "if-modified-since",
+  "if-none-match",
+  "if-range",
+  "if-unmodified-since",
+  "keep-alive",
+  "pragma",
+  "priority",
+  "purpose",
+  "range",
+  "sec-fetch-dest",
+  "sec-fetch-mode",
+  "sec-fetch-site",
+  "sec-fetch-user",
+  "sec-purpose",
+  "te",
+  "upgrade",
+  "upgrade-insecure-requests",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-port",
+  "x-forwarded-proto",
+]);
+
+function compareEntryNames([nameA]: [string, string], [nameB]: [string, string]): number {
+  return nameA < nameB ? -1 : nameA > nameB ? 1 : 0;
+}
+
+/**
+ * Scope a development private cache key by the request's cookies and headers,
+ * like Next.js's `computePrivateCacheKeyRequestSuffix`, so entries for distinct
+ * requests don't collide. Like Next.js it over-keys: a cache that reads one
+ * cookie still varies by all of them.
+ */
+function computePrivateCacheKeyRequestSuffix(): string {
+  const request = getRequestHeadersAndCookies();
+  if (!request) return "";
+  const relevantCookies = [...request.cookies]
+    .filter(([name]) => !COOKIES_EXCLUDED_FROM_PRIVATE_CACHE_KEY.has(name))
+    .sort(compareEntryNames);
+  const relevantHeaders = [...request.headers.entries()]
+    .filter(([name]) => !HEADERS_EXCLUDED_FROM_PRIVATE_CACHE_KEY.has(name))
+    .sort(compareEntryNames);
+  if (relevantCookies.length === 0 && relevantHeaders.length === 0) return "";
+  return JSON.stringify({ cookies: relevantCookies, headers: relevantHeaders });
+}
+
+// Next.js keeps a persisted dev entry from outliving a code edit with the HMR
+// refresh hash in every cache key. Vinext has no such hash, but an edit makes
+// Vite re-evaluate the edited module and its importers, which registers their
+// cache functions again. Each registration takes a new number from this
+// counter (on globalThis, so it survives the re-evaluated runtime), and its
+// persisted private entries are keyed by it.
+const _DEV_REGISTRATION_COUNTER_KEY = Symbol.for("vinext.cacheRuntime.devRegistrationCounter");
+
+function nextDevRegistrationId(): number {
+  const next = ((_g[_DEV_REGISTRATION_COUNTER_KEY] as number | undefined) ?? 0) + 1;
+  _g[_DEV_REGISTRATION_COUNTER_KEY] = next;
+  return next;
+}
+
+function isDevelopment(): boolean {
+  return typeof process !== "undefined" && process.env.NODE_ENV === "development";
+}
+
+// ---------------------------------------------------------------------------
 // Root-param-aware shared cache keys
 // ---------------------------------------------------------------------------
 
@@ -550,7 +640,7 @@ function isRootParamRedirect(entry: CacheHandlerValue | null): boolean {
 function propagateRootParamNamesToParent(names: ReadonlySet<string> | undefined): void {
   if (!names || names.size === 0) return;
   const parent = cacheContextStorage.getStore();
-  if (!parent || parent.variant === "private") return;
+  if (!parent) return;
   for (const name of names) parent.readRootParamNames?.add(name);
 }
 
@@ -638,9 +728,12 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
   // visible after HMR. Without this, the MemoryCacheHandler returns stale
   // results because the cache key (module path + export name) doesn't
   // change when the file is edited — only the function body changes.
-  // Per-request ("use cache: private") caching still works in dev since
-  // it's scoped to a single request and doesn't persist across HMR.
-  const isDev = typeof process !== "undefined" && process.env.NODE_ENV === "development";
+  const isDev = isDevelopment();
+  // "use cache: private" is persisted in dev, like Next.js, in a store of its
+  // own that a data cache adapter can't replace. Its keys carry this
+  // registration's id, so an edit that re-evaluates the module misses.
+  const isDevPrivate = isDev && cacheVariant === "private";
+  const devRegistrationKey = isDevPrivate ? `:dev-registration:${nextDevRegistrationId()}` : "";
 
   const invoke = (args: TArgs, replay?: CacheFlightArguments): Promise<TResult> => {
     if (cacheVariant === "private") {
@@ -815,10 +908,16 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
       }
 
-      // "use cache: private" uses per-request in-memory cache
+      // "use cache: private" uses per-request in-memory cache. In dev, a miss
+      // there reads through the persisted private store below, and what it
+      // serves is retained for the rest of the request.
+      let retainPrivateResult:
+        | ((result: TResult, serialized: SerializedCacheResult["cacheEntry"]) => void)
+        | undefined;
       if (cacheVariant === "private") {
         const privateCache = _getPrivateState()._privateCache!;
-        const privateHit = privateCache.get(cacheKey) as
+        const privateKey = cacheKey;
+        const privateHit = privateCache.get(privateKey) as
           | { result: TResult; serialized?: SerializedCacheResult["cacheEntry"] }
           | undefined;
         if (privateHit !== undefined) {
@@ -834,22 +933,30 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           return privateHit.result;
         }
 
-        const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
-        if (execution.cacheable) privateCache.set(cacheKey, execution);
-        return execution.result;
+        // Like Next.js, a draft mode request neither reads nor writes the dev store.
+        if (!isDevPrivate || isDraftModeEnabled()) {
+          const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
+          if (execution.cacheable) privateCache.set(privateKey, execution);
+          return execution.result;
+        }
+        retainPrivateResult = (result, serialized) => {
+          if (serialized) privateCache.set(privateKey, { result, serialized });
+        };
       }
 
       // Draft mode joins dev in skipping shared cache lookup/storage: the key
       // covers function id, build seed and arguments but not draft state, so a
       // preview request would otherwise seed unpublished content into an entry
       // later served to public requests. Mirrors Next.js's `isDraftMode` guard.
-      if (isDev || isDraftModeEnabled()) {
+      if (!isDevPrivate && (isDev || isDraftModeEnabled())) {
         return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
       }
 
       // Shared cache: plain "use cache" in this isolate's memory, "use cache:
       // remote" (and other named kinds) in the configured data cache adapter.
-      const handler = getUseCacheHandler(cacheVariant);
+      // A dev private entry goes to the dev-only private store, scoped by the
+      // request's cookies and headers.
+      const handler = isDevPrivate ? getDevPrivateCacheHandler() : getUseCacheHandler(cacheVariant);
       // Like Next.js's default "use cache" handler in production, plain "use
       // cache" treats an entry past its revalidate time as a miss, and doesn't
       // store an `expire: 0` entry, even in a memory handler it shares with
@@ -857,12 +964,14 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // does "use cache: remote" without an adapter, where it lands in vinext's
       // own memory handler, as Next's `remote` falls back to that default
       // handler: the handler decides, as a lazy adapter proxy may resolve to it.
-      const missPastRevalidateCtx =
-        cacheVariant === "" || cacheVariant === "default"
+      const missPastRevalidateCtx = isDevPrivate
+        ? {}
+        : cacheVariant === "" || cacheVariant === "default"
           ? { missPastRevalidate: true }
           : { builtInMissPastRevalidate: true };
       const rootParams = getCurrentRootParams();
       const knownRootParamNames = knownRootParamsByFunctionId.get(id);
+      if (isDevPrivate) cacheKey += devRegistrationKey + computePrivateCacheKeyRequestSuffix();
       const coarseCacheKey = cacheKey;
       if (knownRootParamNames && rootParams) {
         cacheKey += computeRootParamsCacheKeySuffix(rootParams, knownRootParamNames);
@@ -961,7 +1070,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         if (collectedResult?.cacheEntry) {
           try {
             let cacheFunctionInvocation: VinextCacheFunctionInvocation | undefined;
-            if (options.serverReferenceId && options.encodeInvocation) {
+            if (!isDevPrivate && options.serverReferenceId && options.encodeInvocation) {
               try {
                 cacheFunctionInvocation = {
                   // Like the cache key, a public page cache replays without the
@@ -1075,7 +1184,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           }
         }
 
-        return collectedResult ? collectedResult.result : result;
+        const finalResult = collectedResult ? collectedResult.result : result;
+        if (propagate) retainPrivateResult?.(finalResult, collectedResult?.cacheEntry ?? null);
+        return finalResult;
       };
 
       if (
@@ -1098,6 +1209,10 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             { preserveServerReferences: true },
           );
           recordRequestScopedCacheControl(existing.cacheControl);
+          retainPrivateResult?.(result, {
+            body: existing.value.data.body,
+            headers: existing.value.data.headers,
+          });
           if (existing.cacheState === "stale") {
             const staleEntry = existing;
             regenerateInBackground(id, () => generate(false, staleEntry));
@@ -1409,6 +1524,12 @@ async function runCachedFunctionWithContext<
     // function still propagates: a cached page that calls `cacheLife()` and
     // then `notFound()` keeps its lifetime.
     effectiveLife = resolveCacheLife(ctx);
+    // Like Next.js, a private cache in dev is forced to `revalidate: 0` and a
+    // 5-minute `expire`, so its persisted entry is always served stale while a
+    // fresh one is warmed in the background.
+    if (ctx.variant === "private" && isDevelopment()) {
+      effectiveLife = { ...effectiveLife, revalidate: 0, expire: DYNAMIC_EXPIRE };
+    }
     propagateCacheLife(parentCtx, effectiveLife);
     // Propagate the eager error to the parent if this inner cache resolved
     // dynamic, alongside the life it explains. `??=` keeps the first dynamic
@@ -1443,10 +1564,10 @@ async function runCachedFunctionWithContext<
         parentCtx.tags.push(tag);
       }
     }
-    if (parentCtx.variant !== "private") {
-      for (const name of ctx.readRootParamNames ?? []) {
-        parentCtx.readRootParamNames?.add(name);
-      }
+    // Like Next.js, a private parent tracks root params too: in dev its
+    // persisted entry is keyed by them.
+    for (const name of ctx.readRootParamNames ?? []) {
+      parentCtx.readRootParamNames?.add(name);
     }
   }
 
