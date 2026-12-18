@@ -502,9 +502,13 @@ let mpaNavigationTree: {
   restore(): void;
 } | null = null;
 let mpaNavigationRestore: { promise: Promise<void>; resolve: () => void } | null = null;
-// The App Router's popstate listener. BrowserRoot adds it from a passive effect,
-// as Next.js adds its listener from the root AppRouter's effect.
-let appRouterPopstateListener: ((event: PopStateEvent) => void) | null = null;
+// The App Router's popstate listener, and its replay of a traversal that
+// happened before the listener existed. BrowserRoot adds the listener from a
+// passive effect, as Next.js adds its listener from the root AppRouter's effect.
+let appRouterPopstate: {
+  listener: (event: PopStateEvent) => void;
+  replayMissedTraversal: (historyState: unknown) => void;
+} | null = null;
 let checkedMissedTraversalBeforeReplay = false;
 // The history entry the bootstrap history write landed on, when it ran.
 let bootstrapHistoryEntryKey: string | null = null;
@@ -1657,15 +1661,14 @@ function BrowserRoot({
   // before the router. A traversal before this point reached no listener: as
   // Next.js does, replay it once when the Navigation API shows it.
   useEffect(() => {
-    const listener = appRouterPopstateListener;
-    if (listener === null) return;
+    const popstate = appRouterPopstate;
+    if (popstate === null) return;
+    const { listener } = popstate;
     window.addEventListener("popstate", listener);
     if (!checkedMissedTraversalBeforeReplay) {
       const missedTraversal = hasMissedTraversalBeforePopstateListener();
       checkedMissedTraversalBeforeReplay = true;
-      if (missedTraversal) {
-        listener(new PopStateEvent("popstate", { state: window.history.state }));
-      }
+      if (missedTraversal) popstate.replayMissedTraversal(window.history.state);
     }
     return () => {
       window.removeEventListener("popstate", listener);
@@ -2205,9 +2208,18 @@ function bootstrapHydration(
   const hydrationCachePublication = createHydrationCachePublication();
   const cacheGeneration = clientNavigationCacheGeneration;
   const [reactBranch, cacheBranch] = rscStream.tee();
+  // A Back/Forward press while main() awaited the initial RSC stream already
+  // moved the URL to another entry, but this payload is still the document's:
+  // the hydrated tree belongs to the URL the document was loaded on (its
+  // Navigation API activation entry), and the replay then navigates to the
+  // traversed-to entry, as Next.js's replay restores it.
+  const missedTraversalBeforeBootstrap = hasMissedTraversalBeforePopstateListener();
+  const documentHref =
+    (missedTraversalBeforeBootstrap ? getWindowNavigation()?.activation?.entry?.url : null) ??
+    window.location.href;
   const initialNavigationSnapshot = withLateRenderedSearch(
     createClientNavigationRenderSnapshot(
-      window.location.href,
+      documentHref,
       latestClientParams,
       getHydrationRenderedPathAndSearch(),
     ),
@@ -2293,7 +2305,7 @@ function bootstrapHydration(
     .catch(() => {});
   // Skipped when a Back/Forward press while main() awaited the initial RSC
   // stream already moved history: the replay reads that entry's state.
-  if (!hasMissedTraversalBeforePopstateListener()) {
+  if (!missedTraversalBeforeBootstrap) {
     historyController.writeBootstrapHistoryMetadata();
     bootstrapHistoryEntryKey = getWindowNavigation()?.currentEntry?.key ?? null;
   }
@@ -3513,7 +3525,7 @@ function bootstrapHydration(
     shouldSkipScrollRestore: (navId) => synchronousPopstateScrollRestoreNavigationId === navId,
   });
 
-  appRouterPopstateListener = (event) => {
+  const handleAppRouterPopstate = (event: PopStateEvent): void => {
     // The browser has already applied the history entry by the time popstate
     // fires. App Router state does not include hashes, so matching the
     // committed pathname/search proves this traversal does not need a new RSC
@@ -3564,6 +3576,18 @@ function bootstrapHydration(
     }
     browserNavigationController.finalizeNavigation(snapshotNavigationId, null);
     handlePopstate(event);
+  };
+  appRouterPopstate = {
+    listener: handleAppRouterPopstate,
+    // Next.js replays a missed traversal by restoring the tree stored on the
+    // traversed-to entry. This document holds no tree of that entry: its only
+    // tree is the one it hydrated, which the router's snapshot (built from the
+    // URL after a traversal before bootstrap) and its snapshot cache (keyed by
+    // the traversal index read from that entry) can mistake for it. So the
+    // replay skips the same-route shortcut and the snapshot restore, and
+    // navigates to the entry, whose commit writes its history state.
+    replayMissedTraversal: (historyState) =>
+      handlePopstate(new PopStateEvent("popstate", { state: historyState })),
   };
 
   if (import.meta.env.DEV && import.meta.hot) {

@@ -122,7 +122,9 @@ export function createPopstateRestoreHandler(
 // The parts of the Navigation API (window.navigation) hasMissedTraversal()
 // reads.
 export type NavigationLike = {
-  readonly activation?: { readonly entry?: { readonly key: string } | null } | null;
+  readonly activation?: {
+    readonly entry?: { readonly key: string; readonly url?: string | null } | null;
+  } | null;
   readonly currentEntry?: { readonly key: string } | null;
 };
 
