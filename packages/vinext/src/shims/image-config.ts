@@ -22,30 +22,35 @@ export type RemotePattern = {
   search?: string;
 };
 
-// Cache compiled hostname regexes — bounded by the number of distinct
-// configured remotePatterns. Compiled regexes are flagless, so sharing via
-// .test() is safe.
-const hostnameRegexCache = new Map<string, RegExp>();
-
 /**
- * Convert a hostname glob to a RegExp, reading `*` and `**` like Next.js's
+ * Match a hostname against a hostname glob, reading `*` and `**` like Next.js's
  * picomatch with its default options (`makeRe(hostname)`). Only `/` separates
  * segments there, and a hostname has none, so:
  *   - any `*` run, `**` included, matches zero or more characters, dots
  *     included (`*.example.com` matches `a.b.example.com`);
  *   - a pattern starting with `*` doesn't match a hostname starting with `.`.
  * Other picomatch syntax (braces, `?`, classes) is matched literally.
+ *
+ * With `*` as the only wildcard, no regex is needed: the literals between the
+ * runs must appear in order, the first at the start and the last at the end,
+ * and taking each middle one at its leftmost position is enough.
  */
-function hostnameGlobToRegex(pattern: string): RegExp {
-  const cached = hostnameRegexCache.get(pattern);
-  if (cached !== undefined) return cached;
-  const body = pattern
-    .split(/\*+/)
-    .map((literal) => literal.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-    .join("[^/]*");
-  const re = new RegExp(`^${pattern.startsWith("*") ? "(?!\\.)" : ""}${body}$`);
-  hostnameRegexCache.set(pattern, re);
-  return re;
+function matchHostnameGlob(pattern: string, hostname: string): boolean {
+  const literals = pattern.split(/\*+/);
+  if (literals.length === 1) return hostname === pattern;
+  const first = literals[0];
+  const last = literals[literals.length - 1];
+  if (first === "" && hostname.startsWith(".")) return false;
+  if (hostname.length < first.length + last.length) return false;
+  if (!hostname.startsWith(first) || !hostname.endsWith(last)) return false;
+  let position = first.length;
+  const end = hostname.length - last.length;
+  for (let i = 1; i < literals.length - 1; i++) {
+    const found = hostname.indexOf(literals[i], position);
+    if (found === -1 || found + literals[i].length > end) return false;
+    position = found + literals[i].length;
+  }
+  return true;
 }
 
 /**
@@ -71,7 +76,7 @@ export function matchRemotePattern(pattern: RemotePattern, url: URL): boolean {
   if (pattern.hostname === undefined) {
     throw new Error(`Pattern should define hostname but found\n${JSON.stringify(pattern)}`);
   }
-  if (!hostnameGlobToRegex(pattern.hostname).test(url.hostname)) {
+  if (!matchHostnameGlob(pattern.hostname, url.hostname)) {
     return false;
   }
 
