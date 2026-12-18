@@ -525,6 +525,13 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           ? withoutUnpicStyles(imageStyle(blurStyle))
           : getImageStyle(false, style, undefined, undefined, showAltText),
       };
+      // A responsive legacy image fills its container, so it takes Unpic's
+      // full-width srcSet and sizes rather than the ones capped at its width.
+      // Unpic's types forbid `width` with `fullWidth`, but its runtime uses it
+      // for the transformed src and the srcSet heights.
+      const unpicLayoutProps = {
+        layout: legacyLayout === "responsive" ? "fullWidth" : "constrained",
+      } as { layout: "constrained" };
       preloadImageResource({
         shouldPreload,
         src,
@@ -537,9 +544,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
           alt={alt}
           width={imgWidth}
           height={imgHeight}
-          // A responsive legacy image fills its container, so it takes Unpic's
-          // full-width srcSet and sizes rather than the ones capped at its width.
-          layout={legacyLayout === "responsive" ? "fullWidth" : "constrained"}
+          {...unpicLayoutProps}
           // Same translation as above — never pass `priority` to the DOM.
           loading={imageLoading}
           fetchPriority={priorityFetchPriority}
