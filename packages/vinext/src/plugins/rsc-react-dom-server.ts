@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import path, { toSlash } from "pathslash";
+import path from "pathslash";
 import type { Plugin } from "vite";
 import { stripViteModuleQuery } from "../utils/path.js";
 
@@ -27,15 +27,17 @@ type ReactDomFizzEntry = "server" | "static";
 const FIZZ_REQUEST_RE = /^react-dom\/(server|static)(?:\.(node|edge|browser|bun))?$/;
 
 /**
- * The `react-server` stubs those requests resolve to. The dependency optimizer
- * resolves its `include` entries before its Rolldown plugins run, so there the
- * entry arrives as the stub's path.
+ * The `react-server` stubs those requests resolve to, by file name. The
+ * dependency optimizer resolves its `include` entries before its Rolldown
+ * plugins run, so there the entry arrives as the stub's path.
  */
-const FIZZ_STUB_RE =
-  /[\\/]node_modules[\\/]react-dom[\\/](server|static)(?:\.(node|edge|browser|bun))?\.react-server\.js$/;
+const FIZZ_STUB_RE = /[\\/](server|static)(?:\.(node|edge|browser|bun))?\.react-server\.js$/;
 
-/** Files of react-dom's client builds, the Fizz entries among them. */
-const REACT_DOM_CLIENT_FILE_RE = /\/node_modules\/react-dom\/(?:cjs\/)?(?![^/]*react-server)[^/]+$/;
+/**
+ * Files of react-dom's client builds, the Fizz entries among them, relative to
+ * the package's root: its entries sit at the root and its builds in `cjs/`.
+ */
+const REACT_DOM_CLIENT_FILE_RE = /^(?:cjs\/)?(?![^/]*react-server)[^/]+$/;
 
 /** Matches every request {@link resolveRscFizzRequest} may redirect. */
 const RSC_FIZZ_RESOLVE_FILTER = new RegExp(
@@ -46,6 +48,39 @@ type ResolvePackageJson = (
   packageName: "react" | "react-dom",
   importer: string | undefined,
 ) => Promise<string | undefined>;
+
+/**
+ * The root of the react-dom package `file` belongs to, or `undefined` when it
+ * is not one of react-dom's files. The package is recognized by its
+ * `package.json` rather than by a `node_modules/react-dom` path, which a
+ * linked package realpathed to its own directory does not have.
+ */
+type ReactDomRootOf = (file: string) => string | undefined;
+
+function createReactDomRootOf(): ReactDomRootOf {
+  const isRoot = new Map<string, boolean>();
+  const isReactDomRoot = (dir: string): boolean => {
+    let result = isRoot.get(dir);
+    if (result === undefined) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as {
+          name?: unknown;
+        };
+        result = pkg.name === "react-dom";
+      } catch {
+        result = false;
+      }
+      isRoot.set(dir, result);
+    }
+    return result;
+  };
+  return (file) => {
+    const dir = path.dirname(file);
+    if (isReactDomRoot(dir)) return dir;
+    const parent = path.dirname(dir);
+    return path.basename(dir) === "cjs" && isReactDomRoot(parent) ? parent : undefined;
+  };
+}
 
 /**
  * Where a request in the RSC environment resolves when it belongs to React's
@@ -60,11 +95,15 @@ async function resolveRscFizzRequest(
   importer: string | undefined,
   fizzBuild: (entry: ReactDomFizzEntry) => string,
   resolvePackageJson: ResolvePackageJson,
+  reactDomRootOf: ReactDomRootOf,
 ): Promise<string | undefined> {
   const stub = FIZZ_STUB_RE.exec(id);
   if (stub) {
+    const file = stripViteModuleQuery(id);
+    const root = reactDomRootOf(file);
+    if (root !== path.dirname(file)) return undefined;
     const entry = stub[1] as ReactDomFizzEntry;
-    return existingFile(path.join(path.dirname(id), `${entry}.${stub[2] ?? fizzBuild(entry)}.js`));
+    return existingFile(path.join(root, `${entry}.${stub[2] ?? fizzBuild(entry)}.js`));
   }
 
   const request = FIZZ_REQUEST_RE.exec(id);
@@ -78,7 +117,9 @@ async function resolveRscFizzRequest(
   }
 
   if ((id === "react" || id === "react-dom") && importer) {
-    if (!REACT_DOM_CLIENT_FILE_RE.test(toSlash(stripViteModuleQuery(importer)))) return undefined;
+    const file = stripViteModuleQuery(importer);
+    const root = reactDomRootOf(file);
+    if (!root || !REACT_DOM_CLIENT_FILE_RE.test(path.relative(root, file))) return undefined;
     const packageJson = await resolvePackageJson(id, importer);
     if (!packageJson) return undefined;
     return existingFile(path.join(path.dirname(packageJson), "index.js"));
@@ -99,6 +140,7 @@ function existingFile(file: string): string | undefined {
 export function createRscFizzResolvePlugin(
   fizzBuild: (conditions: readonly string[], entry: ReactDomFizzEntry) => string,
 ): Plugin {
+  const reactDomRootOf = createReactDomRootOf();
   return {
     name: "vinext:rsc-react-dom-server",
     apply: "build",
@@ -119,6 +161,7 @@ export function createRscFizzResolvePlugin(
                 skipSelf: true,
               })
             )?.id,
+          reactDomRootOf,
         );
       },
     },
@@ -133,6 +176,7 @@ export function createRscFizzResolvePlugin(
 export function createRscFizzOptimizeDepsPlugin(
   fizzBuild: (entry: ReactDomFizzEntry) => string,
 ): Plugin {
+  const reactDomRootOf = createReactDomRootOf();
   return {
     name: "vinext:rsc-react-dom-server:optimize-deps",
     resolveId: {
@@ -149,6 +193,7 @@ export function createRscFizzOptimizeDepsPlugin(
                 skipSelf: true,
               })
             )?.id,
+          reactDomRootOf,
         );
       },
     },
