@@ -9330,13 +9330,18 @@ describe("registerAppRouterPopstateListener", () => {
         if (entryChangeStopped) break;
       }
     };
-    // Listeners of vinext's History patch, called as each pushed entry lands.
+    // vinext's History patch: a push is in progress during the native call,
+    // and its listeners are called once the pushed entry lands.
     let historyPushListeners: Array<() => void> = [];
-    const subscribeToHistoryPushes = (listener: () => void) => {
-      historyPushListeners = [...historyPushListeners, listener];
-      return () => {
-        historyPushListeners = historyPushListeners.filter((candidate) => candidate !== listener);
-      };
+    let historyPushInProgress = false;
+    const historyPushes = {
+      subscribe(listener: () => void) {
+        historyPushListeners = [...historyPushListeners, listener];
+        return () => {
+          historyPushListeners = historyPushListeners.filter((candidate) => candidate !== listener);
+        };
+      },
+      isInProgress: () => historyPushInProgress,
     };
     const entries: Array<{ entry: { key: string }; state: unknown }> = [
       { entry: activationEntry, state: { __vinext_historyIndex: 0 } },
@@ -9377,7 +9382,7 @@ describe("registerAppRouterPopstateListener", () => {
             replayed: true,
           }) as unknown as PopStateEvent,
       },
-      subscribeToHistoryPushes,
+      historyPushes,
       addEntryChangeListener(listener: EntryChangeListener) {
         navigation.addEventListener("currententrychange", listener);
       },
@@ -9396,13 +9401,18 @@ describe("registerAppRouterPopstateListener", () => {
         return dispatchPopstate(Object.assign(new Event("popstate"), { state }));
       },
       // vinext's patched history.pushState: a new entry, with no popstate.
-      // The native write fires currententrychange, then the patch notifies its
-      // push listeners.
+      // The native write fires currententrychange before it returns, then the
+      // patch notifies its push listeners.
       push(state: unknown) {
         const entry = { key: `entry-${nextKey++}` };
         entries.push({ entry, state });
-        historyState = state;
-        changeEntry(entry, "push");
+        historyPushInProgress = true;
+        try {
+          historyState = state;
+          changeEntry(entry, "push");
+        } finally {
+          historyPushInProgress = false;
+        }
         for (const listener of historyPushListeners) listener();
       },
       // A state-only history.replaceState: the entry keeps its key.
@@ -9426,10 +9436,7 @@ describe("registerAppRouterPopstateListener", () => {
   function registerRouter(
     win: ReturnType<typeof createWindowLike>,
     onHandle?: () => void,
-    historyEntries = trackAppRouterHistoryEntries(
-      win.deps.getNavigation,
-      win.subscribeToHistoryPushes,
-    ),
+    historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation, win.historyPushes),
   ) {
     const handled: Array<{ state: unknown; replayed?: boolean }> = [];
     const registration = registerAppRouterPopstateListener(
@@ -9586,10 +9593,7 @@ describe("registerAppRouterPopstateListener", () => {
     // Tracking starts before main()'s first await, while the patched History
     // API is already installed; the popstate listener is added after the
     // initial RSC stream arrives.
-    const historyEntries = trackAppRouterHistoryEntries(
-      win.deps.getNavigation,
-      win.subscribeToHistoryPushes,
-    );
+    const historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation, win.historyPushes);
     win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
     const router = registerRouter(win, undefined, historyEntries);
 
@@ -9603,10 +9607,7 @@ describe("registerAppRouterPopstateListener", () => {
     const win = createWindowLike();
     // A before-interactive script's listener, added before vinext's.
     win.addEntryChangeListener((event) => event.stopImmediatePropagation());
-    const historyEntries = trackAppRouterHistoryEntries(
-      win.deps.getNavigation,
-      win.subscribeToHistoryPushes,
-    );
+    const historyEntries = trackAppRouterHistoryEntries(win.deps.getNavigation, win.historyPushes);
     // A push during startup, before the popstate listener is added.
     win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
     const router = registerRouter(win, undefined, historyEntries);
@@ -9618,6 +9619,32 @@ describe("registerAppRouterPopstateListener", () => {
     router.registration.moveLast();
 
     expect(router.handled).toEqual([]);
+  });
+
+  it("doesn't replay a pushState whose currententrychange flushes the move", () => {
+    const win = createWindowLike();
+    const calls: string[] = [];
+    let router: ReturnType<typeof registerRouter> | null = null;
+    // A before-interactive script's listener runs app code that flushes React's
+    // passive effects, from inside the native pushState, before vinext's patch
+    // is notified that the entry landed.
+    let flushed = false;
+    win.addEntryChangeListener((event) => {
+      if (event.navigationType !== "push" || flushed) return;
+      flushed = true;
+      win.target.addEventListener("popstate", () => calls.push("guard"));
+      router?.registration.moveLast();
+    });
+    router = registerRouter(win, () => calls.push("router"));
+
+    win.push({ __vinext_externalHistoryState: true, __vinext_historyIndex: 1 });
+    expect(flushed).toBe(true);
+    expect(router.handled).toEqual([]);
+
+    // The moved listener handles the next traversal, after the guard.
+    win.traverse();
+    expect(calls).toEqual(["guard", "router"]);
+    expect(router.handled).toHaveLength(1);
   });
 
   it("replays a traversal back to an entry pushed before the move", () => {

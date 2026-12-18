@@ -164,14 +164,24 @@ export type AppRouterHistoryEntryTracker = {
   getSeenEntryKey(): string | undefined;
   // Marks the current entry as seen (a popstate the router is about to handle).
   markCurrentEntrySeen(): void;
+  // Whether a push is inside its native history call, so the current entry may
+  // be one it is landing that isn't marked as seen yet.
+  isPushInProgress(): boolean;
   stop(): void;
+};
+
+// vinext's History patch, as the tracker sees it (subscribeToHistoryPushes and
+// isHistoryPushInProgress in shims/app-router-navigation.ts).
+export type HistoryPushSource = {
+  // Calls the listener as each entry pushed through the patch or a router write
+  // lands; returns the unsubscribe.
+  subscribe(listener: () => void): () => void;
+  isInProgress(): boolean;
 };
 
 export function trackAppRouterHistoryEntries(
   getNavigation: () => NavigationLike | undefined,
-  // Calls the listener as each entry pushed through vinext's History patch or a
-  // router write lands (subscribeToHistoryPushes); returns the unsubscribe.
-  subscribeToHistoryPushes: (listener: () => void) => () => void,
+  historyPushes: HistoryPushSource,
 ): AppRouterHistoryEntryTracker {
   let seenEntryKey = getNavigation()?.activation?.entry?.key;
   const markCurrentEntrySeen = (): void => {
@@ -184,11 +194,12 @@ export function trackAppRouterHistoryEntries(
   // the entry's key, and one made after an interrupted traversal (BrowserRoot's
   // layout effect, flushed by an earlier popstate listener) doesn't mean the
   // router handled that traversal.
-  const unsubscribe = subscribeToHistoryPushes(markCurrentEntrySeen);
+  const unsubscribe = historyPushes.subscribe(markCurrentEntrySeen);
 
   return {
     getSeenEntryKey: () => seenEntryKey,
     markCurrentEntrySeen,
+    isPushInProgress: () => historyPushes.isInProgress(),
     stop: unsubscribe,
   };
 }
@@ -232,6 +243,11 @@ export function registerAppRouterPopstateListener(
   target.addEventListener("popstate", earlyListener);
 
   const hasMissedTraversal = (): boolean => {
+    // The native pushState fires currententrychange before it returns, so an
+    // application listener of that event can flush the move while the pushed
+    // entry is current but not yet marked as seen. A push is no traversal; one
+    // made over a missed traversal leaves that entry, as once it has landed.
+    if (historyEntries.isPushInProgress()) return false;
     const seenEntryKey = historyEntries.getSeenEntryKey();
     const currentEntryKey = deps.getNavigation()?.currentEntry?.key;
     return (

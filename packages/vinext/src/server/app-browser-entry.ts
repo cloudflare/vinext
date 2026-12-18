@@ -53,6 +53,7 @@ import {
   invalidateDynamicPrefetchCache,
   invalidateVisitedResponsePrefetches,
   invalidatePrefetchCache,
+  isHistoryPushInProgress,
   parseRenderedPathAndSearchHeader,
   preloadHybridClientRouteOwner,
   seedPrefetchResponseSnapshot,
@@ -2140,10 +2141,10 @@ async function main(): Promise<void> {
   if (!claimInitialAppRouterBootstrap()) return;
   // Before the first await: the History patch is already installed, so a
   // pushState during startup is seen before the popstate listener is added.
-  const historyEntries = trackAppRouterHistoryEntries(
-    getWindowNavigation,
-    subscribeToHistoryPushes,
-  );
+  const historyEntries = trackAppRouterHistoryEntries(getWindowNavigation, {
+    subscribe: subscribeToHistoryPushes,
+    isInProgress: isHistoryPushInProgress,
+  });
   // Fetch the RouteManifest chunk alongside bootstrap and hydration rather than
   // in the entry chunk. Navigations and prefetches wait for it before reading it.
   void loadNavigationRuntimeRouteManifest();

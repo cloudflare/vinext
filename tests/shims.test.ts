@@ -1270,13 +1270,15 @@ describe("next/navigation shim", () => {
       },
       history: {
         state: { [historyTraversalIndexKey]: 4 } as unknown,
+        // Records whether the push shows as in progress inside the native
+        // call, where the browser fires currententrychange.
         pushState(data: unknown, _unused: string, url?: string | URL | null) {
-          events.push("native push");
+          events.push(isPushInProgress() ? "native push (in progress)" : "native push");
           this.state = data;
           if (url) win.location.href = new URL(url, win.location.href).href;
         },
         replaceState(data: unknown, _unused: string, url?: string | URL | null) {
-          events.push("native replace");
+          events.push(isPushInProgress() ? "native replace (in progress)" : "native replace");
           this.state = data;
           if (url) win.location.href = new URL(url, win.location.href).href;
         },
@@ -1284,6 +1286,7 @@ describe("next/navigation shim", () => {
       addEventListener: vi.fn(),
     };
     const events: string[] = [];
+    let isPushInProgress = () => false;
     (globalThis as any).window = win;
 
     try {
@@ -1297,39 +1300,45 @@ describe("next/navigation shim", () => {
         flushCommittingNavigationUrl: vi.fn(),
       });
       const {
+        isHistoryPushInProgress,
         pushHistoryStateWithoutNotify,
         replaceHistoryStateWithoutNotify,
         subscribeToHistoryPushes,
       } = await import("../packages/vinext/src/shims/app-router-navigation.js");
-      const unsubscribe = subscribeToHistoryPushes(() => events.push("pushed"));
+      isPushInProgress = isHistoryPushInProgress;
+      const unsubscribe = subscribeToHistoryPushes(() =>
+        events.push(isHistoryPushInProgress() ? "pushed (in progress)" : "pushed"),
+      );
 
-      // The app's writes: notified before the write's bookkeeping, which can
-      // flush React's passive effects.
+      // The app's writes: in progress during the native call, and notified
+      // once it returns, before the write's bookkeeping, which can flush
+      // React's passive effects.
       win.history.pushState({ app: true }, "", "/b");
-      expect(events).toEqual(["native push", "pushed", "claim"]);
+      expect(events).toEqual(["native push (in progress)", "pushed", "claim"]);
       events.length = 0;
       win.history.pushState({ [historyTraversalIndexKey]: 9 }, "", "/c");
-      expect(events).toEqual(["native push", "pushed", "commit app-owned"]);
+      expect(events).toEqual(["native push (in progress)", "pushed", "commit app-owned"]);
       events.length = 0;
 
       // The router's pushes, with a URL (forwarded through the patch once) and
       // state-only.
       pushHistoryStateWithoutNotify({ [historyTraversalIndexKey]: 10 }, "", "/d");
-      expect(events).toEqual(["native push", "pushed"]);
+      expect(events).toEqual(["native push (in progress)", "pushed"]);
       events.length = 0;
       pushHistoryStateWithoutNotify({ [historyTraversalIndexKey]: 11 }, "");
-      expect(events).toEqual(["native push", "pushed"]);
+      expect(events).toEqual(["native push (in progress)", "pushed"]);
       events.length = 0;
 
       // A replace keeps the entry, so it isn't a push.
       win.history.replaceState({ app: true }, "", "/e");
       replaceHistoryStateWithoutNotify({ [historyTraversalIndexKey]: 11 }, "", "/f");
-      expect(events).not.toContain("pushed");
+      expect(events).toEqual(["native replace", "claim", "native replace"]);
       events.length = 0;
 
       unsubscribe();
       win.history.pushState({ app: true }, "", "/g");
-      expect(events).toEqual(["native push", "claim"]);
+      expect(events).toEqual(["native push (in progress)", "claim"]);
+      expect(isHistoryPushInProgress()).toBe(false);
     } finally {
       vi.resetModules();
       if (previousWindow === undefined) {
