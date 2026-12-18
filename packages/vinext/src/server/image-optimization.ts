@@ -124,6 +124,13 @@ export type ParseImageParamsOptions = {
   localPatterns?: LocalPattern[];
 };
 
+/**
+ * Vite-internal URL prefixes the dev image endpoint refuses to redirect to.
+ * A static image import outside the Vite root (`/@fs/...`) or under
+ * `node_modules` gets one of these as its dev URL.
+ */
+export const DEV_IMAGE_REJECTED_PREFIXES = ["/@", "/__vite", "/node_modules"];
+
 export function resolveDevImageRedirect(
   requestUrl: URL,
   allowedWidths: number[] = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES],
@@ -132,11 +139,7 @@ export function resolveDevImageRedirect(
 ): string | null {
   const params = parseImageParams(requestUrl, allowedWidths, allowedQualities, options);
   if (!params) return null;
-  if (
-    params.imageUrl.startsWith("/@") ||
-    params.imageUrl.startsWith("/__vite") ||
-    params.imageUrl.startsWith("/node_modules")
-  ) {
+  if (DEV_IMAGE_REJECTED_PREFIXES.some((prefix) => params.imageUrl.startsWith(prefix))) {
     return null;
   }
   const resolved = new URL(params.imageUrl, requestUrl.origin);

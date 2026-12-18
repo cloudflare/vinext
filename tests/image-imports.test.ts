@@ -13,6 +13,37 @@ const PNG_PATH = path.join(IMAGES_DIR, "test-4x3.png");
 const JPG_PATH = path.join(IMAGES_DIR, "test-8x6.jpg");
 const ANIMATED_WEBP_PATH = path.join(IMAGES_DIR, "animated.webp");
 
+/**
+ * A JPEG APP1 EXIF segment whose IFD0 holds Orientation and an EXIF IFD
+ * pointer, where the EXIF IFD points back at itself through a GPS IFD pointer
+ * (a sub-IFD cycle). 56 bytes of TIFF: header (8), IFD0 at 8 (2 + 2*12 + 4),
+ * EXIF IFD at 38 (2 + 12 + 4).
+ */
+function exifApp1WithCycle(orientation: number): Buffer {
+  const tiff = Buffer.alloc(56);
+  const entry = (at: number, tag: number, type: number, value: number) => {
+    tiff.writeUInt16LE(tag, at);
+    tiff.writeUInt16LE(type, at + 2);
+    tiff.writeUInt32LE(1, at + 4);
+    if (type === 3) tiff.writeUInt16LE(value, at + 8);
+    else tiff.writeUInt32LE(value, at + 8);
+  };
+  tiff.write("II", 0, "latin1");
+  tiff.writeUInt16LE(0x2a, 2);
+  tiff.writeUInt32LE(8, 4);
+  tiff.writeUInt16LE(2, 8);
+  entry(10, 0x0112, 3, orientation);
+  entry(22, 0x8769, 4, 38); // EXIF IFD at 38
+  tiff.writeUInt16LE(1, 38);
+  entry(40, 0x8825, 4, 38); // GPS IFD pointer back to 38
+  const payload = Buffer.concat([Buffer.from("Exif\0\0", "latin1"), tiff]);
+  const segment = Buffer.alloc(4 + payload.length);
+  segment.writeUInt16BE(0xffe1, 0);
+  segment.writeUInt16BE(payload.length + 2, 2);
+  payload.copy(segment, 4);
+  return segment;
+}
+
 /** Parse a build-mode `?vinext-meta` module (`export default {...};`). */
 function parseMeta(code: string) {
   return JSON.parse(code.replace(/^export default /, "").replace(/;\s*$/, ""));
@@ -490,6 +521,26 @@ describe("vinext:image-imports — blur placeholder", () => {
     });
   });
 
+  // Vite serves an image outside its root as `/@fs/...` and one in
+  // node_modules as `/node_modules/...`, which the dev `/_next/image` endpoint
+  // refuses to redirect to, so such an image gets no blur URL.
+  it.each(["/@fs/outside/test-8x6.jpg", "/node_modules/pkg/test-8x6.jpg"])(
+    "leaves the blur URL out in dev for %s, which the dev endpoint rejects",
+    async (devUrl) => {
+      const { code } = await loadMeta(JPG_PATH, "serve");
+      const imageUrlImport = `import src from ${JSON.stringify(toSlash(JPG_PATH) + "?vinext-image-url")};`;
+      const meta = vm.runInNewContext(
+        code
+          .replace(imageUrlImport, `const src = ${JSON.stringify(devUrl)};`)
+          .replace("export default", "const meta =") + "\nmeta;",
+        { URLSearchParams },
+      );
+      expect(meta.blurDataURL).toBeUndefined();
+      expect(meta.blurWidth).toBe(8);
+      expect(meta.blurHeight).toBe(6);
+    },
+  );
+
   it("passes blurDataURL, blurWidth and blurHeight through to the StaticImageData object", async () => {
     const plugin = getImagePlugin();
     const transform = unwrapHook(plugin.transform);
@@ -532,6 +583,44 @@ describe("vinext:image-imports — blur placeholder", () => {
       const result = await getBlurImage(buffer, "webp", { width: 400, height: 400 }, options);
       expect(typeof result).toBe("object");
       expect(result.dataURL).toBeUndefined();
+    });
+
+    // Next.js's optimizeImage sanitizes a copy of the buffer before sharp,
+    // so an EXIF sub-IFD cycle can't stall libexif (sharp.ts, sanitizeExif).
+    it("hands sharp a copy without EXIF sub-IFD pointers, keeping orientation", async () => {
+      const jpeg = fs.readFileSync(JPG_PATH);
+      const content = Buffer.concat([jpeg.subarray(0, 2), exifApp1WithCycle(6), jpeg.subarray(2)]);
+      const original = Buffer.from(content);
+      let received: Buffer | undefined;
+      const realSharp = await loadAppSharp(REPO_ROOT);
+      if (!realSharp) throw new Error("sharp should be installed for the tests");
+      const result = await getBlurImage(
+        content,
+        "jpeg",
+        { width: 8, height: 6 },
+        {
+          isDev: false,
+          loadSharp: async () => (input: Buffer) => {
+            received = input;
+            return realSharp(input);
+          },
+        },
+      );
+      expect(result.dataURL).toMatch(/^data:image\/jpeg;base64,/);
+      expect(content).toEqual(original);
+      expect(received).toBeDefined();
+      expect(received).not.toBe(content);
+      const tiffAt = received!.indexOf("Exif\0\0") + 6;
+      const tiff = received!.subarray(tiffAt);
+      const ifd0 = tiff.readUInt32LE(4);
+      expect(tiff.readUInt16LE(ifd0)).toBe(1);
+      expect(tiff.readUInt16LE(ifd0 + 2)).toBe(0x0112);
+      expect(tiff.readUInt16LE(ifd0 + 10)).toBe(6);
+      // Neither sub-IFD pointer tag survives anywhere in the block.
+      const exifEnd = tiffAt + 56;
+      const block = received!.subarray(tiffAt, exifEnd);
+      expect(block.includes(Buffer.from([0x69, 0x87]))).toBe(false);
+      expect(block.includes(Buffer.from([0x25, 0x88]))).toBe(false);
     });
 
     it("reports a missing sharp in a build and leaves the data URL out", async () => {

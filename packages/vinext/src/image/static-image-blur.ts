@@ -18,6 +18,7 @@ import path from "pathslash";
 import { pathToFileURL } from "node:url";
 import { isAnimatedImage } from "../server/image-animation.js";
 import { ImageSourceReader } from "../server/image-source-reader.js";
+import { sanitizeExif } from "./sanitize-exif.js";
 
 const BLUR_IMG_SIZE = 8;
 export const BLUR_QUALITY = 70;
@@ -112,7 +113,12 @@ export async function getBlurImage(
   const sharp = await options.loadSharp();
   if (!sharp) return { width, height, missingSharp: true };
 
-  const transformer = sharp(content)
+  // Like Next.js's optimizeImage: sanitizeExif() mutates its buffer, so it
+  // runs on a copy, and drops EXIF sub-IFD cycles that could stall libexif
+  // before sharp's timeout starts.
+  const sanitized = Buffer.from(content);
+  await sanitizeExif(sanitized);
+  const transformer = sharp(sanitized)
     .timeout({ seconds: BLUR_TIMEOUT_IN_SECONDS })
     .rotate()
     .resize(width, height);

@@ -751,7 +751,19 @@ describe("blurDataURL CSS injection prevention", () => {
       );
     });
 
-    it("ignores a path blurDataURL outside development", () => {
+    // `vite --mode test` serves with NODE_ENV "test", and the image-imports
+    // plugin still emits the dev blur URL there.
+    it("uses the /_next/image blur URL as the background in a test-mode dev server", () => {
+      vi.stubEnv("NODE_ENV", "test");
+      const html = ReactDOMServer.renderToString(
+        React.createElement(Image, { alt: "hero", src: staticImage, placeholder: "blur" }),
+      );
+      expect(html).toContain(
+        "background-image:url(/_next/image?url=%2Fimages%2Fhero.jpg&amp;w=8&amp;q=70)",
+      );
+    });
+
+    it("ignores a path blurDataURL in production", () => {
       vi.stubEnv("NODE_ENV", "production");
       const html = ReactDOMServer.renderToString(
         React.createElement(Image, { alt: "hero", src: staticImage, placeholder: "blur" }),
