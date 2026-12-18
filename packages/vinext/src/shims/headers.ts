@@ -179,6 +179,7 @@ export async function runWithDetachedDynamicUsage<T>(fn: () => T | Promise<T>): 
       // The render records its own fetches, tags and cacheLife.
       context.currentRequestTags = [];
       context.dynamicFetchUrls = new Set();
+      context.uncachedFetchUrls = new Set();
       context.requestScopedCacheLife = null;
     }, fn);
   }

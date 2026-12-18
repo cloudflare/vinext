@@ -1119,8 +1119,8 @@ describe("Cloudflare Workers Response Store adapter", () => {
   }, 15_000);
 
   // Next.js regenerates a generated path from its prerender manifest and never
-  // reruns getStaticPaths for it; the demo page stops listing its path after
-  // the first call.
+  // reruns getStaticPaths for it; the demo page renders how many times
+  // getStaticPaths has run in the isolate.
   test("regenerates a stored Pages entry without rerunning getStaticPaths", async () => {
     const inline = await selfContainedWorker();
 
@@ -1130,15 +1130,49 @@ describe("Cloudflare Workers Response Store adapter", () => {
           "https://app.test/static-paths-regeneration/listed",
         );
         assert.equal(response.status, 200);
-        return htmlValue(await response.text(), "static-paths-regeneration-render-id");
+        const body = await response.text();
+        return {
+          renderId: htmlValue(body, "static-paths-regeneration-render-id"),
+          staticPathsCalls: htmlValue(body, "static-paths-regeneration-static-paths-calls"),
+        };
       };
       const first = await fetch();
       await new Promise((resolve) => setTimeout(resolve, 1_100));
-      assert.equal(await fetch(), first);
-      // Every read asserts a 200, so a regeneration that reran getStaticPaths,
-      // which no longer lists the path, fails here or never replaces `first`.
-      const { value: regenerated } = await readUntilRegenerated(fetch, (id) => id !== first);
-      assert.notEqual(regenerated, first);
+      assert.deepEqual(await fetch(), first);
+      const { value: regenerated } = await readUntilRegenerated(
+        fetch,
+        ({ renderId }) => renderId !== first.renderId,
+      );
+      assert.notEqual(regenerated.renderId, first.renderId);
+      // A regeneration, or a stale read, that reran getStaticPaths renders a
+      // higher count.
+      assert.equal(regenerated.staticPathsCalls, first.staticPathsCalls);
+    } finally {
+      await inline.dispose();
+    }
+  }, 15_000);
+
+  // The `--warm-cache` warmup retries a path after a transient failure, so a
+  // cold miss that stored nothing must not stop the isolate from serving it.
+  test("serves a listed Pages path after an earlier cold miss in the same Worker", async () => {
+    const inline = await selfContainedWorker();
+
+    try {
+      const unlisted = await inline.dispatchFetch(
+        "https://app.test/static-paths-regeneration/unlisted",
+      );
+      await unlisted.arrayBuffer();
+      assert.equal(unlisted.status, 404);
+
+      const statuses: number[] = [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const response = await inline.dispatchFetch(
+          "https://app.test/static-paths-regeneration/listed",
+        );
+        await response.arrayBuffer();
+        statuses.push(response.status);
+      }
+      assert.deepEqual(statuses, [200, 200, 200]);
     } finally {
       await inline.dispose();
     }

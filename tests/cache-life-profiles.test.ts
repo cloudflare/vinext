@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { resolveNextConfig } from "../packages/vinext/src/config/next-config.js";
 import {
   BUILT_IN_CACHE_LIFE_PROFILES,
@@ -102,7 +102,22 @@ describe("resolveNextConfig cacheLife", () => {
   });
 });
 
+// These tests read plain "use cache" entries from the memory handler they set,
+// so it is plain "use cache"'s store too: a handler set from outside vinext is
+// otherwise a data cache adapter, which plain "use cache" doesn't use.
+function useAsPlainUseCacheStore(handler: object): void {
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for("vinext.useCacheDefaultHandler")] =
+    handler;
+}
+
 describe("cacheLife() with configured profiles", () => {
+  // Each test reads plain "use cache" entries from the memory handler it sets,
+  // as a process that hasn't run plain "use cache" yet does.
+  beforeEach(() => {
+    delete (globalThis as Record<PropertyKey, unknown>)[
+      Symbol.for("vinext.useCacheDefaultHandler")
+    ];
+  });
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.resetModules();
@@ -127,6 +142,7 @@ describe("cacheLife() with configured profiles", () => {
       await importShimsWithProfiles({ blog: { stale: 45, revalidate: 120, expire: 3600 } });
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
     const set = vi.spyOn(handler, "set");
 
     await registerCachedFunction(async () => {
@@ -149,6 +165,7 @@ describe("cacheLife() with configured profiles", () => {
       });
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
     const set = vi.spyOn(handler, "set");
 
     await registerCachedFunction(async () => {
@@ -169,6 +186,7 @@ describe("cacheLife() with configured profiles", () => {
       );
     const handler = new MemoryCacheHandler();
     setCacheHandler(handler);
+    useAsPlainUseCacheStore(handler);
     const set = vi.spyOn(handler, "set");
 
     await registerCachedFunction(async () => {

@@ -78,6 +78,8 @@ describe('callable "use cache" Flight serialization', () => {
     const cached = registerCachedFunction(
       async () => new Response("unsupported"),
       "test:root-serialization-error",
+      // The configured adapter, which plain "use cache" does not use.
+      "remote",
     );
 
     await expect(cached()).rejects.toThrow("Flight serialization failed");
@@ -92,6 +94,8 @@ describe('callable "use cache" Flight serialization', () => {
     const cached = registerCachedFunction(
       async () => ({ value: "original" }),
       "test:successful-serialization",
+      // The configured adapter, which plain "use cache" does not use.
+      "remote",
     );
 
     await expect(cached()).resolves.toEqual({ value: "decoded" });
@@ -106,6 +110,8 @@ describe('callable "use cache" Flight serialization', () => {
     const cached = registerCachedFunction(
       async () => ({ nested: Promise.resolve("unused") }),
       "test:nested-serialization-error",
+      // The configured adapter, which plain "use cache" does not use.
+      "remote",
     );
 
     const result = await cached();

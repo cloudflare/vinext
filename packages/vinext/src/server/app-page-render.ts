@@ -956,7 +956,7 @@ async function renderAppPageLifecycleImpl(
                     }),
                   getInitialNavigationCacheMetadata: () =>
                     resolveInitialNavigationCacheMetadata(
-                      peekDynamicUsage(),
+                      options.peekDynamicUsage?.() ?? peekDynamicUsage(),
                       options.peekRequestCacheLife?.(),
                     ),
                   mirrorNextFlight: () => rscErrorTracker.getCapturedSpecialError() !== null,
@@ -1509,7 +1509,7 @@ async function renderAppPageLifecycleImpl(
         capturedRscDataRef,
         getInitialNavigationCacheMetadata: () =>
           resolveInitialNavigationCacheMetadata(
-            dynamicUsedDuringHtmlRender || peekDynamicUsage(),
+            dynamicUsedDuringHtmlRender || (options.peekDynamicUsage?.() ?? peekDynamicUsage()),
             // During prerendering the done-script callback can run immediately
             // after the RSC capture drains, before the outer lifecycle performs
             // its consuming cacheLife read. Use the live non-destructive peek in

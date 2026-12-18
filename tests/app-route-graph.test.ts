@@ -2280,3 +2280,32 @@ describe("App Router route graph builder", () => {
     });
   });
 });
+
+describe("findSlotPageDirectorySegments", () => {
+  // The slot's page folders as on disk, which file-based metadata matches
+  // against: a root page's routeSegments drop the route group above it.
+  it("keeps the route group folder above the selected slot root page", () => {
+    expect(
+      findSlotPageDirectorySegments({
+        ownerDir: "/app/dashboard/@team",
+        pagePath: "/app/dashboard/@team/(a)/page.tsx",
+      }),
+    ).toEqual(["(a)"]);
+  });
+
+  it("keeps route groups and @children folders down to a slot sub-page", () => {
+    expect(
+      findSlotPageDirectorySegments({
+        ownerDir: "/app/@modal",
+        pagePath: "/app/@modal/(overlay)/@children/dashboard/page.tsx",
+      }),
+    ).toEqual(["(overlay)", "@children", "dashboard"]);
+  });
+
+  it("is empty for a page at the slot root and null without a page", () => {
+    expect(
+      findSlotPageDirectorySegments({ ownerDir: "/app/@modal", pagePath: "/app/@modal/page.tsx" }),
+    ).toEqual([]);
+    expect(findSlotPageDirectorySegments({ ownerDir: "/app/@modal", pagePath: null })).toBeNull();
+  });
+});

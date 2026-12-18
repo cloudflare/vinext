@@ -91,6 +91,9 @@ export default {
         "src/server/app-route-module-loader.ts",
         "src/server/nitro-public-files.ts",
         "src/server/nitro-public-files-plugin.ts",
+        // Loaded by the Pages Router dev server through the dev module runner
+        // (`runner.import("vinext/pages-dev-react")`), so knip can't trace it.
+        "src/server/pages-dev-react.ts",
         // Client-side instrumentation bundle: loaded as a side-effect module
         // by the generated hydration entries (import "vinext/instrumentation-client"),
         // so its public surface (clientInstrumentationHooks, getClientInstrumentationHooks)
