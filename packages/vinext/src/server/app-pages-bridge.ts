@@ -17,10 +17,6 @@ import type { PagesRouteDataKind, RuntimePagesDataKind } from "./pages-route-dat
 import { cloneRequestWithHeaders, cloneRequestWithUrl } from "./request-pipeline.js";
 import { VINEXT_PAGES_NO_FALLBACK_HEADER, VINEXT_PRERENDER_NOT_FOUND_HEADER } from "./headers.js";
 import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
-import {
-  readPagesNotFoundRender,
-  withoutStoredPagesResponseHeaders,
-} from "./pages-not-found-render.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
 import { hasPrerenderNotFoundMarker } from "./prerender-not-found.js";
 import { mergeHeaders } from "./worker-utils.js";
@@ -429,39 +425,22 @@ export async function renderPagesFallback(
       void request.body?.cancel().catch(() => {});
       if (!renderRequest.bodyUsed) void renderRequest.body?.cancel().catch(() => {});
     }
-    // The page handler answers a subresource request for the /404 page, or
-    // for a page whose getStaticProps or getServerSideProps returned
-    // `notFound` (Next.js renders /404 for it), with the plain-text 404.
-    // Next.js's base-server.ts sets that status and content type after
-    // middleware's, so keep middleware's other headers only, as the Pages
-    // request pipeline does. A `notFound` 404 a response-stage cache stored
-    // from a document request still carries the page handler's marker, which
-    // stays on the response until the App request handler strips it, past
-    // any response stage this bridge runs in. Next.js makes that check before
-    // it renders /404 and before it answers a conditional request, so a /404
-    // match gets the plain-text 404 whatever a response-stage cache stored
-    // for it (a getStaticProps redirect too), and so does the cache's 304
-    // for a stored 404 page, without what describes the stored response
-    // rather than the plain-text body (`withoutStoredPagesResponseHeaders`).
-    const is404Route = pageMatch?.route.pattern === "/404";
-    const notFoundRender = readPagesNotFoundRender(pagesRes);
+    // The page handler answers a subresource request for the /404 page with
+    // the plain-text 404. Next.js's base-server.ts sets that status and
+    // content type after middleware's, so keep middleware's other headers
+    // only, as the Pages request pipeline does.
     if (
-      (is404Route || notFoundRender !== null) &&
+      pagesRes.status === 404 &&
+      pageMatch?.route.pattern === "/404" &&
       isPages404SubresourceRequest(
         renderRequest.method,
         renderRequest.headers.get("sec-fetch-dest"),
         pages404IsRscRequest,
         isDataRequest &&
-          (pageMatch?.route.dataKind === "static" || pageMatch?.route.dataKind === "server"),
+          (pageMatch.route.dataKind === "static" || pageMatch.route.dataKind === "server"),
       )
     ) {
-      const merged = applyPagesMiddlewareContext(
-        withoutStoredPagesResponseHeaders(pagesRes, is404Route, notFoundRender),
-        {
-          ...middlewareContext,
-          status: null,
-        },
-      );
+      const merged = applyPagesMiddlewareContext(pagesRes, { ...middlewareContext, status: null });
       merged.body?.cancel().catch(() => {});
       return applyDraftModeCookie(
         notFoundStaticAssetResponse(merged.headers, renderRequest.method),

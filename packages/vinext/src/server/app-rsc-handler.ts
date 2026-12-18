@@ -48,7 +48,6 @@ import {
   VINEXT_INTERCEPTION_ID_HEADER,
   VINEXT_MOUNTED_LAYOUTS_HEADER,
   VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_ROUTE_MISS_HEADER,
   VINEXT_SPECIAL_ERROR_STATUS_HEADER,
 } from "./headers.js";
@@ -119,7 +118,6 @@ import {
 } from "./app-rsc-response-finalizer.js";
 import type { RouteHandlerRuntime } from "./config-headers.js";
 import { withRequestStageBypassCacheState } from "./cache-headers.js";
-import { takePagesNotFoundRenderMarker } from "./pages-not-found-render.js";
 import { normalizeRscRequest } from "./app-rsc-request-normalization.js";
 import { isAppRouteHandlerRoute } from "./app-rsc-route-matching.js";
 import {
@@ -2878,19 +2876,10 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           sharedOuterPolicyNeedsReconciliation =
             cache === "shared" && resourceKind === "page" && !requestTimePolicyOwner;
           const responseStageHasContentLength = response.headers.has("Content-Length");
-          // Only the page handler marks a `notFound` 404 for the bridge's /404
-          // check; a next.config header of the same name must not mark one,
-          // nor change the page handler's marker.
-          const pagesNotFoundRender = response.headers.get(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
           response = await applyConfigHeadersToResponseStage(
             response,
             resourceKind === "api" || requestTimePolicyOwner,
           );
-          if (pagesNotFoundRender === null) {
-            response.headers.delete(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER);
-          } else {
-            response.headers.set(VINEXT_PAGES_NOT_FOUND_RENDER_HEADER, pagesNotFoundRender);
-          }
           // A next.config Content-Length describes neither the transported
           // Pages body nor its final framing. Preserve only a length authored
           // by the response-stage handler itself.
@@ -2898,7 +2887,7 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
           return response;
         }
       : undefined;
-    const pagesFallbackResponse =
+    const response =
       !isFinalRouteMatch && (match === null || match.route.isDynamic)
         ? ((await runOutsideWorkStoreScope(() =>
             options.renderPagesFallback?.({
@@ -2919,11 +2908,8 @@ async function handleAppRscRequest<TRoute extends AppRscHandlerRoute>(
             }),
           )) ?? null)
         : null;
-    if (pagesFallbackResponse) preserveRouteCacheabilityResponsePolicy();
-    if (!pagesFallbackResponse) return null;
-    // The bridge has made the /404 check on a page handler `notFound` 404,
-    // here or in the response stage that rendered it; drop the marker.
-    const response = takePagesNotFoundRenderMarker(pagesFallbackResponse).response;
+    if (response) preserveRouteCacheabilityResponsePolicy();
+    if (!response) return null;
     if (sharedOuterPolicyNeedsReconciliation) {
       reconcileCdnResponseHeadersAfterOuterPolicy(
         response.headers,

@@ -86,14 +86,9 @@ import {
 } from "./request-tracing.js";
 import {
   VINEXT_PAGES_NO_FALLBACK_HEADER,
-  VINEXT_PAGES_NOT_FOUND_RENDER_HEADER,
   VINEXT_PRERENDER_NOT_FOUND_HEADER,
   VINEXT_PRERENDER_REWRITTEN_HEADER,
 } from "./headers.js";
-import {
-  takePagesNotFoundRenderMarker,
-  withoutStoredPagesResponseHeaders,
-} from "./pages-not-found-render.js";
 import { pagesNoFallbackHeaderValue, withoutPagesNoFallbackHeader } from "./pages-no-fallback.js";
 import { isPrerenderNotFoundPathname, isPrerenderNotFoundRequest } from "./prerender-not-found.js";
 
@@ -917,13 +912,11 @@ export async function runPagesRequest(
       recordCacheability: deps.recordCacheability,
     });
   }
-  // Only the page handler's own `fallback: false` rejection and `notFound`
-  // 404 carry these internal markers; a copy middleware or config headers
-  // staged is dropped here, so it never reaches the page render or any
-  // response produced after this point (middleware's own terminal responses
-  // returned earlier).
+  // Only the page handler's own `fallback: false` rejection carries this
+  // internal marker; a copy middleware or config headers staged is dropped
+  // here, so it never reaches the page render or any response produced after
+  // this point (middleware's own terminal responses returned earlier).
   delete middlewareHeaders[VINEXT_PAGES_NO_FALLBACK_HEADER];
-  delete middlewareHeaders[VINEXT_PAGES_NOT_FOUND_RENDER_HEADER];
 
   // Next.js proxies a next.config external rewrite without the config and
   // middleware headers it staged (resolve-routes returns no resHeaders for
@@ -1383,31 +1376,17 @@ export async function runPagesRequest(
       response = await renderPage(request, resolvedUrl, undefined, stagedHeaders);
     }
 
-    // A getStaticProps or getServerSideProps `notFound` renders the /404 page
-    // in Next.js (render404()), so it reaches the same `is404Page` check. The
-    // page handler marks that 404, which a response-stage cache may have
-    // stored from a document request.
-    const notFoundRender = takePagesNotFoundRenderMarker(response);
-    response = notFoundRender.response;
-
     // The page handler answers a subresource that reaches Next.js's 404 case
     // with the plain-text 404. That case sets the status and content type
     // after middleware's, so keep middleware's other headers only. Next.js's
     // base-server.ts answers a /404 page render the same way, as the page
-    // handler does (`isPages404SubresourceRequest`). Next.js makes that
-    // check before it renders /404 and before it answers a conditional
-    // request, so a /404 match gets the plain-text 404 whatever a
-    // response-stage cache stored for it (a getStaticProps redirect too),
-    // and so does the cache's 304 for a stored 404 page, without what
-    // describes the stored response rather than the plain-text body
-    // (`withoutStoredPagesResponseHeaders`). (`notFoundRender` is only set
-    // for a marked 404 or 304.)
+    // handler does (`isPages404SubresourceRequest`).
     const secFetchDest = request.headers.get("sec-fetch-dest");
-    const is404Route = renderPageMatch?.route.pattern === "/404";
     if (
-      !renderPageMatch || rejectedWithoutResume
-        ? response.status === 404 && isNonHtmlSubresourceRequest(request.method, secFetchDest)
-        : (is404Route || notFoundRender.notFoundRender !== null) &&
+      response.status === 404 &&
+      (!renderPageMatch || rejectedWithoutResume
+        ? isNonHtmlSubresourceRequest(request.method, secFetchDest)
+        : renderPageMatch.route.pattern === "/404" &&
           isPages404SubresourceRequest(
             request.method,
             secFetchDest,
@@ -1415,12 +1394,9 @@ export async function runPagesRequest(
             isDataReq &&
               (renderPageMatch.route.dataKind === "static" ||
                 renderPageMatch.route.dataKind === "server"),
-          )
+          ))
     ) {
-      const merged = mergeHeaders(
-        withoutStoredPagesResponseHeaders(response, is404Route, notFoundRender.notFoundRender),
-        middlewareHeaders,
-      );
+      const merged = mergeHeaders(response, middlewareHeaders);
       merged.body?.cancel().catch(() => {});
       return {
         type: "response",

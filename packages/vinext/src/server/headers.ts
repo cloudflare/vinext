@@ -133,16 +133,6 @@ export const VINEXT_PRERENDER_REWRITTEN_HEADER = "x-vinext-prerender-rewritten";
  */
 export const VINEXT_PAGES_NO_FALLBACK_HEADER = "x-vinext-pages-no-fallback";
 
-/**
- * Pages page handler → request pipeline marker on the 404 a getStaticProps or
- * getServerSideProps `notFound` result answers with. It stays on the response a
- * response-stage cache stores, so the request pipeline (or, in a hybrid app,
- * the App request handler) can answer a subresource request for it with the
- * plain-text 404 after the cache, as Next.js's base-server.ts `is404Page`
- * check does after its response cache, and then strips it.
- */
-export const VINEXT_PAGES_NOT_FOUND_RENDER_HEADER = "x-vinext-pages-not-found-render";
-
 /** Marks a local prerender-server 500 that originated from a thrown render error. */
 export const VINEXT_PRERENDER_RENDER_ERROR_HEADER = "x-vinext-prerender-render-error";
 
