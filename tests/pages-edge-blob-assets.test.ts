@@ -8,7 +8,8 @@
  *
  * The Node.js dev and production servers run on the checked-in fixture, whose
  * own node_modules holds the package the route reads from. The Worker runs in
- * workerd from an isolated copy that uses the Cloudflare fixture's packages.
+ * workerd from an isolated copy that uses the Cloudflare fixture's packages,
+ * plus that package.
  */
 import fs from "node:fs/promises";
 import type http from "node:http";
@@ -24,6 +25,7 @@ import {
   startWorkerdWorker,
   type WorkerdWorker,
 } from "./helpers.js";
+import { symlinkDir } from "./symlink-dir.js";
 
 const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-edge-blob-assets");
 const CLOUDFLARE_NODE_MODULES = path.resolve(
@@ -57,10 +59,7 @@ async function buildPagesFixture(root: string, outDir: string): Promise<void> {
   });
 }
 
-function defineAssetTests(
-  getBaseUrl: () => string,
-  options: { nodeModules: boolean } = { nodeModules: true },
-) {
+function defineAssetTests(getBaseUrl: () => string) {
   it("allows to fetch text assets", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=text-file`);
     const body = await res.text();
@@ -88,6 +87,13 @@ function defineAssetTests(
     expect(await res.text()).toBe("refused");
   });
 
+  it("allows to fetch an asset referenced from an MDX module", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=mdx-file`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toContain("Hello, from text-file.txt!");
+  });
+
   it("leaves a URL marked @vite-ignore as it was", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=vite-ignore`);
     expect(await res.text()).toBe("ignored");
@@ -100,14 +106,12 @@ function defineAssetTests(
     expect(body).toBe("own binding");
   });
 
-  if (options.nodeModules) {
-    it("allows to assets from node_modules", async () => {
-      const res = await fetch(`${getBaseUrl()}/api/edge?handler=from-node-module`);
-      const body = await res.text();
-      expect(res.status, body.slice(0, 500)).toBe(200);
-      expect(JSON.parse(body)).toEqual({ "i am": "a node dependency" });
-    });
-  }
+  it("allows to assets from node_modules", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=from-node-module`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(JSON.parse(body)).toEqual({ "i am": "a node dependency" });
+  });
 }
 
 // The Node.js suites share this process. Each one starts from the runtime's
@@ -175,12 +179,16 @@ describe("Pages edge API route: new URL(asset, import.meta.url) on Workers", () 
   let baseUrl: string;
 
   beforeAll(async () => {
-    root = await createIsolatedFixture(
-      FIXTURE_DIR,
-      "vinext-pages-edge-blob-assets-worker-",
-      undefined,
-      CLOUDFLARE_NODE_MODULES,
-    );
+    root = await createIsolatedFixture(FIXTURE_DIR, "vinext-pages-edge-blob-assets-worker-");
+    // The Cloudflare fixture's packages, plus the fixture's own `my-pkg`.
+    const nodeModules = path.join(root, "node_modules");
+    await fs.unlink(nodeModules);
+    await fs.mkdir(nodeModules);
+    for (const entry of await fs.readdir(CLOUDFLARE_NODE_MODULES)) {
+      if (entry.startsWith(".")) continue;
+      symlinkDir(path.join(CLOUDFLARE_NODE_MODULES, entry), path.join(nodeModules, entry));
+    }
+    symlinkDir(path.join(FIXTURE_DIR, "node_modules/my-pkg"), path.join(nodeModules, "my-pkg"));
     const { cloudflare } = (await import(
       pathToFileURL(path.join(root, "node_modules/@cloudflare/vite-plugin/dist/index.mjs")).href
     )) as {
@@ -205,7 +213,5 @@ describe("Pages edge API route: new URL(asset, import.meta.url) on Workers", () 
     if (root) await fs.rm(root, { recursive: true, force: true });
   });
 
-  // The isolated copy uses the Cloudflare fixture's packages, which do not
-  // include the fixture's own `my-pkg`.
-  defineAssetTests(() => baseUrl, { nodeModules: false });
+  defineAssetTests(() => baseUrl);
 });

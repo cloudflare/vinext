@@ -116,7 +116,9 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
     transform: {
       filter: {
         id: {
-          include: /\.(?:[cm]?[jt]s|[jt]sx)(?:\?.*)?$/,
+          // `.mdx` arrives here already compiled to JavaScript by `vinext:mdx`,
+          // a pre-transform.
+          include: /\.(?:[cm]?[jt]s|[jt]sx|mdx)(?:\?.*)?$/i,
           exclude: [/\/node_modules\//, /^\0/],
         },
         // Over-inclusive on purpose; the AST walk below does the exact match.

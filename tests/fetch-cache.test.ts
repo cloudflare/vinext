@@ -57,6 +57,7 @@ const {
   peekDynamicFetchObservations,
   peekUncachedFetchObservation,
   ensureFetchPatch,
+  registerServerAssetUrl,
 } = await import("../packages/vinext/src/shims/fetch-cache.js");
 // The uncached-fetch observations are only recorded in cacheComponents builds,
 // decided when the patch is installed. Install it as one, after the MSW setup
@@ -134,6 +135,49 @@ describe("fetch cache shim", () => {
     consumeDynamicUsage();
     cleanup?.();
     cleanup = null;
+  });
+
+  // ── Server asset URLs (vinext:server-asset-urls) ────────────────────
+
+  // Next.js serves an edge asset from the origin fetch underneath its fetch
+  // patch (server/web/sandbox/fetch-inline-assets.ts), so the patch's cache
+  // options, tags and dynamic-usage tracking still apply to an asset request.
+  describe("registered server asset URLs", () => {
+    const assetHref = "file:///app/src/asset.txt?vinext-asset=0123456789abcdef";
+
+    beforeEach(() => {
+      registerServerAssetUrl(assetHref, Buffer.from("asset bytes").toString("base64"));
+    });
+
+    afterEach(() => {
+      const assetUrls = (globalThis as unknown as Record<PropertyKey, unknown>)[
+        Symbol.for("vinext.fetchCache.serverAssetUrls")
+      ] as Map<string, string>;
+      assetUrls.delete(assetHref);
+    });
+
+    it("serves the asset's bytes without calling the runtime's fetch", async () => {
+      const res = await fetch(new URL(assetHref));
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("asset bytes");
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("marks dynamic usage for cache: no-store like an ordinary fetch", async () => {
+      const res = await fetch(new URL(assetHref), { cache: "no-store" });
+      expect(await res.text()).toBe("asset bytes");
+      expect(consumeDynamicUsage()).toBe(true);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("collects next.tags like an ordinary fetch", async () => {
+      const res = await fetch(new URL(assetHref), {
+        next: { revalidate: 60, tags: ["server-asset"] },
+      });
+      expect(await res.text()).toBe("asset bytes");
+      expect(getCollectedFetchTags()).toEqual(["server-asset"]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
   });
 
   // ── Basic caching with next.revalidate ──────────────────────────────

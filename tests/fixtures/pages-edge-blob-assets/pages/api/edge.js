@@ -4,9 +4,11 @@
 //
 // An edge API route that resolves a file with
 // `new URL("<path>", import.meta.url)` and fetches it at runtime. The
-// "script-file", "guessed-url", "vite-ignore" and "own-binding" handlers are
-// vinext's own additions, and the directive above checks the transform keeps
-// the directive prologue first.
+// "script-file", "guessed-url", "vite-ignore", "own-binding" and "mdx-file"
+// handlers are vinext's own additions. tests/server-asset-urls.test.ts checks
+// the directive above stays first.
+import { textFileUrl } from "../../src/asset-url.mdx";
+
 export const config = { runtime: "edge" };
 
 // A module-scope binding named like the ones the transform generates: the
@@ -64,6 +66,8 @@ const handlers = new Map([
     },
   ],
   ["own-binding", async () => new Response(__vinext_server_asset_0)],
+  // The URL is built in a compiled MDX module.
+  ["mdx-file", async () => fetch(textFileUrl)],
   [
     "from-node-module",
     async () => {
