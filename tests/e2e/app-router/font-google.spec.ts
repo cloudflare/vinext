@@ -15,7 +15,11 @@ test("dev mode self-hosts Google fonts", async ({ page, request }) => {
   // The preloads name files the stylesheet loads.
   const preloads = [...html.matchAll(/<link rel="preload" href="([^"]+\.woff2)"[^>]*as="font"/g)];
   expect(preloads.length).toBeGreaterThan(0);
-  for (const [, href] of preloads) expect(css).toContain(`url(${href})`);
+  // The CSS module quotes each URL, as the cache path may hold spaces.
+  for (const [, href] of preloads) {
+    const escaped = href.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    expect(css).toMatch(new RegExp(`url\\((['"]?)${escaped}\\1\\)`));
+  }
   const res = await request.get(preloads[0][1]);
   expect(res.status()).toBe(200);
   expect(res.headers()["content-type"]).toBe("font/woff2");
