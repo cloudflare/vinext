@@ -1,6 +1,6 @@
 import { readFile as readFileFromFs } from "node:fs/promises";
 import path, { toSlash } from "pathslash";
-import type { Plugin } from "vite";
+import type { Plugin, Rollup } from "vite";
 import { isUnknownRecord as isRecord } from "../utils/record.js";
 
 type ReadPackageJson = (path: string) => Promise<string>;
@@ -229,6 +229,23 @@ export async function extractPackageImportSpecifier(
   return { packageName, specifier };
 }
 
+type ResolveContext = Pick<Rollup.PluginContext, "resolve">;
+
+async function canResolveInClient(
+  context: ResolveContext,
+  specifier: string,
+  importer: string,
+): Promise<boolean> {
+  try {
+    // Vite throws `"." is not exported under the conditions [...]` when no
+    // export matches the environment's conditions.
+    const resolved = await context.resolve(specifier, importer, { skipSelf: true });
+    return resolved != null;
+  } catch {
+    return false;
+  }
+}
+
 const DEDUP_PREFIX = "\0vinext:dedup/";
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const DEDUP_FILTER = /^\0vinext:dedup\//;
@@ -289,6 +306,12 @@ export function clientReferenceDedupPlugin(options: ClientReferenceDedupOptions 
         const packageImport = await packageImportPromise;
         if (!packageImport) return;
         if (excludeSet.has(packageImport.specifier)) return;
+
+        // The package.json analysis above doesn't evaluate export conditions,
+        // so ask Vite's resolver whether the client can import the specifier
+        // (e.g. a "." with only a "types" condition can't be). If it can't,
+        // keep the original path instead of redirecting to a failing import.
+        if (!(await canResolveInClient(this, packageImport.specifier, importer))) return;
 
         return `${DEDUP_PREFIX}${packageImport.specifier}`;
       },

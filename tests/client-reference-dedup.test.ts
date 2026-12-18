@@ -281,8 +281,16 @@ describe("clientReferenceDedupPlugin", () => {
   const resolveId = (plugin.resolveId as any).handler;
   const load = (plugin.load as any).handler;
 
-  function createContext(envName: string) {
-    return { environment: { name: envName } };
+  // `resolve` stands in for Vite's resolver: by default every specifier
+  // resolves, as it does for a package that exports it under the client's
+  // conditions.
+  function createContext(
+    envName: string,
+    resolve: (specifier: string) => Promise<{ id: string } | null> = async (specifier) => ({
+      id: `/project/node_modules/.vite/deps/${specifier}.js`,
+    }),
+  ) {
+    return { environment: { name: envName }, resolve };
   }
 
   describe("resolveId", () => {
@@ -388,6 +396,44 @@ describe("clientReferenceDedupPlugin", () => {
       );
 
       expect(result).toBe("\0vinext:dedup/fumadocs-ui/layouts/docs");
+    });
+
+    it("leaves the original path when Vite can't resolve the root under the client's conditions", async () => {
+      const typesOnlyRootPlugin = clientReferenceDedupPlugin({
+        readFile: async () =>
+          JSON.stringify({
+            name: "widget-lib",
+            exports: { ".": { types: "./index.d.ts" } },
+          }),
+      });
+      const typesOnlyRootResolveId = (typesOnlyRootPlugin.resolveId as any).handler;
+      const resolvedSpecifiers: string[] = [];
+      // What Vite throws for this package.json in the client environment.
+      const ctx = createContext("client", async (specifier) => {
+        resolvedSpecifiers.push(specifier);
+        throw new Error(
+          `"." is not exported under the conditions ["module", "browser", "development", "import"] from package /project/node_modules/${specifier}`,
+        );
+      });
+      const result = await typesOnlyRootResolveId.call(
+        ctx,
+        "/project/node_modules/widget-lib/internal/context.js",
+        "\0virtual:vite-rsc/client-in-server-package-proxy/abc123",
+      );
+
+      expect(resolvedSpecifiers).toEqual(["widget-lib"]);
+      expect(result).toBeUndefined();
+    });
+
+    it("leaves the original path when Vite resolves the specifier to nothing", async () => {
+      const ctx = createContext("client", async () => null);
+      const result = await resolveId.call(
+        ctx,
+        "/project/node_modules/@mantine/core/esm/MantineProvider.mjs",
+        "\0virtual:vite-rsc/client-in-server-package-proxy/abc123",
+      );
+
+      expect(result).toBeUndefined();
     });
 
     it("skips non-client environments", async () => {
