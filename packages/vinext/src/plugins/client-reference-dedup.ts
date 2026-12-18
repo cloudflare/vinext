@@ -147,19 +147,21 @@ function findExportSpecifier(
 }
 
 /**
- * Whether `exports` lets the package be imported by its bare name: a string or
- * array target, a conditions object with no subpath keys, or a non-null "."
- * entry.
+ * Whether `exports` lets the package be imported by its bare name: its root
+ * entry (the whole value, unless it has subpath keys, then its "." entry)
+ * holds at least one target. An empty object or array, or a null ".", exports
+ * no root.
  */
 function hasRootExport(exportsValue: unknown): boolean {
-  if (!isRecord(exportsValue)) return exportsValue != null;
+  let rootValue = exportsValue;
+  if (isRecord(exportsValue)) {
+    const hasSubpathKeys = Object.keys(exportsValue).some(
+      (key) => key === "." || key.startsWith("./"),
+    );
+    if (hasSubpathKeys) rootValue = exportsValue["."];
+  }
 
-  const hasSubpathKeys = Object.keys(exportsValue).some(
-    (key) => key === "." || key.startsWith("./"),
-  );
-  if (!hasSubpathKeys) return true;
-
-  return exportsValue["."] != null;
+  return collectExportTargets(rootValue).length > 0;
 }
 
 function getLegacyEntry(packageJson: Record<string, unknown>): string {

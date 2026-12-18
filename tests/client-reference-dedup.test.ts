@@ -200,6 +200,20 @@ describe("extractPackageImportSpecifier", () => {
     expect(result).toBeNull();
   });
 
+  it.each([
+    ["an empty exports object", {}],
+    ["an empty exports array", []],
+    ["an empty conditions object", { import: {}, default: [] }],
+    ["an empty root entry", { ".": {}, "./client/button": "./client/button.js" }],
+  ])("returns null for an unexported file when exports is %s", async (_label, exportsValue) => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/widget-lib/internal/context.js",
+      async () => JSON.stringify({ name: "widget-lib", exports: exportsValue }),
+    );
+
+    expect(result).toBeNull();
+  });
+
   it("keeps unexported internals on the package root for a string exports target", async () => {
     const result = await extractPackageImportSpecifier(
       "/project/node_modules/fake-context-lib/internal/context.js",
