@@ -12,12 +12,13 @@ import { magicStringTransformResult } from "./transform-result.js";
 // plugin-rsc, so vinext runs the same conversion for them.
 
 // Picks what `require()` returns from an imported module's namespace: a module
-// converted here returns its `module.exports` (its default export), and so
-// does a namespace whose named exports all mirror its default (an optimized or
-// externalized CommonJS module). Anything else returns the namespace, as
-// `require(esm)` does.
+// converted here returns its `module.exports` (its default export). A
+// namespace with a `"module.exports"` export returns that, as Node's
+// `require(esm)` does and as Node's own namespace of a CommonJS module has it.
+// So does the default of a namespace whose other exports all mirror it (an
+// optimized CommonJS module). Anything else returns the namespace.
 const CJS_INTEROP_HELPER =
-  'function __cjs_interop__(m) { return m.__cjs_module_runner_transform || "default" in m && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }';
+  'function __cjs_interop__(m) { return m.__cjs_module_runner_transform ? m.default : "module.exports" in m ? m["module.exports"] : "default" in m && m.default != null && Object.keys(m).every((k) => k === "default" || m[k] === m.default[k]) ? m.default : m; }';
 
 /** The export every module converted here ends with; marks it as converted. */
 export const COMMONJS_MODULE_RUNNER_MARKER = "export const __cjs_module_runner_transform = true;";
@@ -34,9 +35,12 @@ export default module.exports;
 ${COMMONJS_MODULE_RUNNER_MARKER}
 `;
 
-// What top-level `this` becomes: the exports object Node binds it to. A
-// binding of its own, so a local named `exports` can't shadow it.
-const MODULE_THIS = "__cjs_module_this__";
+// The module's code runs in a function, as Node's CommonJS wrapper runs it:
+// its `exports` and `module` are parameters a `var` may redeclare, a
+// top-level `return` is legal, and top-level `this` is the exports object.
+// Async, so a top-level `require` can await its import in place.
+const WRAPPER_START = "await (async function (exports, module) {\n";
+const WRAPPER_END = "\n}).call(module.exports, module.exports, module);";
 
 // A hashbang comment runs to the first line terminator.
 const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
@@ -44,17 +48,15 @@ const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
 /**
  * Converts a CommonJS module to ESM for Vite's module runner.
  *
- * The module gets its own `module` and `exports` bindings, so every CommonJS
+ * The module's code runs in a function with its own `module` and `exports`,
+ * called with `this` as the exports object, as Node runs it. Every CommonJS
  * export form works (`module.exports = …`, `module.exports.x = …`,
- * `Object.defineProperty(exports, …)`). The default export is `module.exports`
- * itself and its keys become named exports, as in Node. `__filename` and
- * `__dirname` are left to `vinext:import-meta-url`.
- *
- * Top-level `this` (also inside arrow functions) is the initial `exports`
- * object, as Node binds it.
+ * `Object.defineProperty(exports, …)`, top-level `this.x = …`). The default
+ * export is `module.exports` itself and its keys become named exports, as in
+ * Node. `__filename` and `__dirname` are left to `vinext:import-meta-url`.
  *
  * `require(x)` becomes `await import(x)` where it is evaluated outside any
- * function, class field initializer or static block, so it runs in place, in
+ * nested function, class field initializer or static block, so it runs in place, in
  * order, inside any `try` around it. A `require("x")` inside one of those
  * can't await, so its import is hoisted to the top. A failed hoisted import
  * doesn't fail the module: its error is thrown where the `require` is called,
@@ -80,12 +82,10 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
   const output = new MagicString(code);
   const hoisted: string[] = [];
   let changed = false;
-  let rewroteThis = false;
-  // `topLevel`: evaluated in the module's own scope, where `await` is legal.
-  // `thisIsExports`: `this` is the module's, the exports object. Functions,
-  // class field initializers and static blocks are scopes of their own for
-  // both, except that an arrow function keeps the `this` around it.
-  const visit = (node: ESTree.Node, topLevel: boolean, thisIsExports: boolean): void => {
+  // `topLevel`: evaluated in the module's own scope, where the async wrapper
+  // makes `await` legal. Functions, class field initializers and static
+  // blocks are scopes of their own.
+  const visit = (node: ESTree.Node, topLevel: boolean): void => {
     if (requireCalls.has(node)) {
       const call = node as ESTree.CallExpression;
       const argument = call.arguments[0];
@@ -104,43 +104,29 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
         output.appendRight(call.end, "))");
         changed = true;
       }
-      visit(argument, topLevel, thisIsExports);
+      visit(argument, topLevel);
       return;
     }
-    if (node.type === "ThisExpression") {
-      if (thisIsExports) {
-        output.overwrite(node.start, node.end, MODULE_THIS);
-        rewroteThis = true;
-      }
-      return;
-    }
-    if (isFunctionNode(node)) {
-      const arrow = node.type === "ArrowFunctionExpression";
-      forEachAstChild(node, (child) => visit(child, false, arrow && thisIsExports));
-      return;
-    }
-    if (node.type === "StaticBlock") {
-      forEachAstChild(node, (child) => visit(child, false, false));
+    if (isFunctionNode(node) || node.type === "StaticBlock") {
+      forEachAstChild(node, (child) => visit(child, false));
       return;
     }
     if (node.type === "PropertyDefinition" || node.type === "AccessorProperty") {
-      forEachAstChild(node, (child) =>
-        child === node.value ? visit(child, false, false) : visit(child, topLevel, thisIsExports),
-      );
+      forEachAstChild(node, (child) => visit(child, child === node.value ? false : topLevel));
       return;
     }
-    forEachAstChild(node, (child) => visit(child, topLevel, thisIsExports));
+    forEachAstChild(node, (child) => visit(child, topLevel));
   };
-  for (const statement of ast.body) visit(statement, true, true);
+  for (const statement of ast.body) visit(statement, true);
 
-  let prelude = "let exports = {}; const module = { exports };\n";
-  if (rewroteThis) prelude += `const ${MODULE_THIS} = exports;\n`;
+  let prelude = "const module = { exports: {} };\n";
   if (changed) prelude += `${CJS_INTEROP_HELPER}\n${hoisted.join("")}`;
+  prelude += WRAPPER_START;
   // Ahead of a hashbang, the prelude would make it a syntax error.
   const hashbangEnd = HASHBANG_RE.exec(code)?.[0].length ?? 0;
   if (hashbangEnd > 0) output.appendLeft(hashbangEnd, `\n${prelude}`);
   else output.prepend(prelude);
-  output.append(MODULE_RUNNER_FOOTER);
+  output.append(WRAPPER_END + MODULE_RUNNER_FOOTER);
   return output;
 }
 
@@ -157,8 +143,8 @@ export function runsOnModuleRunner(environment: Pick<Environment, "config">): bo
  * Vite's module runner (see {@link runsOnModuleRunner}).
  *
  * `shouldConvert` decides which files may be: CommonJS dependencies by Node's
- * package-scope rules. Of those, a file is converted only when it has no ESM
- * syntax: an old-style `module` entry (ESM in a package without
+ * package-scope rules. Of those, a file is converted only when it parses as
+ * CommonJS: an old-style `module` entry (ESM in a package without
  * `"type": "module"`) stays ESM, as Node's syntax detection treats it.
  */
 export function createCommonJsModuleRunnerPlugin(options: {
@@ -177,8 +163,13 @@ export function createCommonJsModuleRunnerPlugin(options: {
         }
         if (!options.shouldConvert(this.environment, id)) return null;
         const lang = /\.[cm]?ts$/i.test(stripViteModuleQuery(id)) ? "ts" : "js";
-        const result = await parse("file.js", code, { lang, preserveParens: false });
-        if (result.errors.length > 0 || result.module.hasModuleSyntax) return null;
+        // CommonJS grammar: a top-level `return` parses, ESM syntax doesn't.
+        const result = await parse("file.js", code, {
+          lang,
+          sourceType: "commonjs",
+          preserveParens: false,
+        });
+        if (result.errors.length > 0) return null;
         return magicStringTransformResult(transformCommonJsForModuleRunner(code, result.program), {
           source: id,
           hires: "boundary",

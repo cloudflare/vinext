@@ -91,6 +91,24 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     );
   });
 
+  it("lets var redeclare module and exports, and returns at the top level", () => {
+    expect(html).toMatch(
+      /<p id="wrapper-scope">wrapper scope: (<!-- -->)?wrapper(<!-- -->)? (<!-- -->)?true<\/p>/,
+    );
+  });
+
+  it("requires ES modules as their namespace or their module.exports export", () => {
+    expect(html).toMatch(
+      /<p id="require-esm">require esm: (<!-- -->)?named(<!-- -->)? (<!-- -->)?module\.exports<\/p>/,
+    );
+  });
+
+  it("fails a require of a package with only an import condition, as Node does", async () => {
+    const res = await fetch(`${baseUrl}/import-only`);
+    expect(res.status).toBe(500);
+    expect(await res.text()).not.toContain('<p id="import-only">');
+  });
+
   it("converts a CommonJS file that starts with a hashbang", () => {
     expect(html).toMatch(/<p id="hashbang">hashbang: (<!-- -->)?hashbang<\/p>/);
   });

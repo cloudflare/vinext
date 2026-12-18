@@ -9,6 +9,8 @@ import { optional, loadLanguage } from "cjs-lazy-require";
 import { condition, file, requireOnly } from "cjs-require-condition";
 import { field, block, instance } from "cjs-class-require";
 import thisExports from "cjs-this-exports";
+import wrapperScope from "cjs-wrapper-scope";
+import { named, kind } from "cjs-require-esm";
 import hashbang from "cjs-hashbang";
 import { format } from "esm-module-entry";
 
@@ -36,6 +38,12 @@ export default function HomePage() {
       </p>
       <p id="this-exports">
         this exports: {thisExports.answer} {String(thisExports.arrowIsTopLevel)} {thisExports.count}
+      </p>
+      <p id="wrapper-scope">
+        wrapper scope: {wrapperScope.kind} {String(wrapperScope.returned)}
+      </p>
+      <p id="require-esm">
+        require esm: {named} {kind}
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
       <p id="esm-entry">module entry: {format}</p>

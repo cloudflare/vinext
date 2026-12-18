@@ -246,11 +246,12 @@ export function createRequireConditionResolutionPlugin(
         // Synthetic script modules intentionally pass through this transform
         // again so nested package require() calls retain their own conditions.
         for (const { argument, specifier } of requires) {
-          // A branch that doesn't resolve is absent: an exports map with only
-          // a `require` condition throws on the import side. A require that
-          // doesn't resolve is left for Vite to report.
+          // An import branch that doesn't resolve is absent: an exports map
+          // with only a `require` condition throws on the import side. A
+          // require-side error stays an error, as Node's `require` throws,
+          // rather than falling back to the import branch.
           const [requireResolution, importResolution] = await Promise.all([
-            resolveRequire(this.environment, specifier, id).catch(() => undefined),
+            resolveRequire(this.environment, specifier, id),
             resolveImport(this.environment, specifier, id).catch(() => undefined),
           ]);
           if (
