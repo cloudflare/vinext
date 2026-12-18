@@ -21,6 +21,7 @@ import { pagesNoFallbackHeaderValue } from "./pages-no-fallback.js";
 import {
   pagesSubresourceNotFoundResponse,
   readPagesNotFoundRender,
+  takePagesNotFoundRenderMarker,
   withoutStoredPagesRedirectHeaders,
 } from "./pages-not-found-render.js";
 import { resetFrameworkRequestRoute } from "./request-tracing.js";
@@ -299,15 +300,20 @@ export async function renderPagesFallback(
     // An edge API route's WebSocket upgrade cannot be rebuilt with headers.
     if (isWebSocketUpgradeResponse(pagesApiResponse)) return pagesApiResponse;
     const draftCookie = getDraftModeCookieHeader();
-    return applyDraftModeCookie(
-      // A Node-runtime Pages API handler in Next.js writes to the response that
-      // already holds middleware's headers, so its challenges replace
-      // middleware's rather than joining them.
-      applyRouteHandlerMiddlewareContext(pagesApiResponse, middlewareContext, {
-        appendResponseChallenges: false,
-      }),
-      draftCookie,
-    );
+    // Only the page handler marks a /404 or `notFound` render; a copy the API
+    // route or middleware set must not make the App request handler treat
+    // this response as the plain-text 404.
+    return takePagesNotFoundRenderMarker(
+      applyDraftModeCookie(
+        // A Node-runtime Pages API handler in Next.js writes to the response that
+        // already holds middleware's headers, so its challenges replace
+        // middleware's rather than joining them.
+        applyRouteHandlerMiddlewareContext(pagesApiResponse, middlewareContext, {
+          appendResponseChallenges: false,
+        }),
+        draftCookie,
+      ),
+    ).response;
   }
 
   if (typeof pagesEntry.renderPage !== "function") return null;

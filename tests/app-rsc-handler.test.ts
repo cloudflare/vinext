@@ -3702,6 +3702,92 @@ describe("createAppRscHandler", () => {
     },
   );
 
+  // Only the page handler marks a /404 or `notFound` render. A copy of the
+  // marker that a Pages API route or middleware sets on an API response must
+  // not replace the response's own Cache-Control with the plain-text 404's.
+  it.each([
+    ["single-stage", "api"],
+    ["response-stage", "api"],
+    ["single-stage", "middleware"],
+    ["response-stage", "middleware"],
+  ] as const)(
+    "keeps a hybrid Pages API response's Cache-Control whatever marker it carries (%s, set by %s)",
+    async (mode, setBy) => {
+      const pagesEntry: PagesEntry = {
+        matchApiRoute: () => ({ route: { isDynamic: false, pattern: "/api/hybrid" } }),
+        handleApiRoute: () =>
+          new Response("api", {
+            headers: {
+              "cache-control": "public, max-age=60",
+              "content-type": "text/plain",
+              ...(setBy === "api" ? { "x-vinext-pages-not-found-render": "plain-text" } : {}),
+            },
+          }),
+      };
+      let responseStageHandler: ReturnType<typeof createHandler>;
+      const options = {
+        matchRequestRoute: () => null,
+        matchRoute: () => null,
+        ...(setBy === "middleware"
+          ? {
+              middlewareModule: {
+                default() {
+                  return new Response(null, {
+                    headers: {
+                      "x-middleware-next": "1",
+                      "x-vinext-pages-not-found-render": "plain-text",
+                    },
+                  });
+                },
+              },
+            }
+          : {}),
+        renderPagesFallback: (fallbackOptions) =>
+          renderPagesBridge(fallbackOptions, {
+            buildRequestHeaders: () => null,
+            applyRouteHandlerMiddlewareContext: (response: Response, middlewareContext) => {
+              if (!middlewareContext.headers) return response;
+              const headers = new Headers(response.headers);
+              for (const [key, value] of middlewareContext.headers) headers.set(key, value);
+              return new Response(response.body, { headers, status: response.status });
+            },
+            getDraftModeCookieHeader: () => null,
+            loadPagesEntry: () => {
+              const dispatch = fallbackOptions.dispatchPagesResponseStage;
+              if (!dispatch) return pagesEntry;
+              return {
+                ...pagesEntry,
+                handleApiRoute(stageRequest) {
+                  return dispatch(stageRequest, "api");
+                },
+              };
+            },
+          }),
+      } satisfies Partial<TestHandlerOptions>;
+      responseStageHandler = createHandler(options);
+      const requestStageHandler = createHandler(options);
+      const dispatchResponseStage = vi.fn<DispatchAppWorkerResponseStage>(
+        (request, props, stageOptions) =>
+          responseStageHandler.handleResponseStage(request, null, props, stageOptions),
+      );
+
+      const response = await requestStageHandler(
+        new Request("https://example.test/docs/api/hybrid", {
+          headers: { "sec-fetch-dest": "image" },
+        }),
+        null,
+        false,
+        mode === "response-stage" ? dispatchResponseStage : undefined,
+      );
+
+      if (mode === "response-stage") expect(dispatchResponseStage).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+      expect(response.headers.has("x-vinext-pages-not-found-render")).toBe(false);
+      await expect(response.text()).resolves.toBe("api");
+    },
+  );
+
   // Only the page handler marks a plain-text 404. A copy of the marker that
   // middleware stages on an ordinary page must not keep the request stage's
   // policy off it past a shared response stage.
