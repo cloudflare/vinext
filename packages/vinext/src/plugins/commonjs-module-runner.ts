@@ -55,7 +55,7 @@ const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
  * string can't be hoisted out of its scope, so it is left as is and throws
  * `require is not defined` only if it runs.
  */
-export function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): MagicString {
+function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): MagicString {
   const requireCalls = new Set<ESTree.Node>();
   walkAstScopes(ast, (node, scope) => {
     if (
