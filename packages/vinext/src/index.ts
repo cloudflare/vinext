@@ -4477,6 +4477,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           root,
           // Disable Vite's default HTML serving - we handle all routing
           appType: "custom",
+          // Next.js (Turbopack) gives a default import of a CommonJS module
+          // flagged `__esModule` its `exports.default`, whatever the importer's
+          // package type. Vite 8 follows Node instead in `"type": "module"`
+          // packages, which `vinext init` creates, and gives `module.exports`
+          // there, in builds and in the dev browser. Its legacy interop checks
+          // `__esModule` everywhere. A user's explicit setting wins.
+          ...(config.legacy?.inconsistentCjsInterop === undefined
+            ? { legacy: { inconsistentCjsInterop: true } }
+            : {}),
           ...(devCliLifecycleEnabled ? { [VINEXT_DEV_CLI_LIFECYCLE]: true } : {}),
           // Nitro serves requests itself and replaces the `rsc` dev environment
           // with one that has no module runner. Turn off @vitejs/plugin-rsc's
