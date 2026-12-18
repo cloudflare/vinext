@@ -21,6 +21,9 @@ const CF_APP_FIXTURE_DIR = path.resolve(import.meta.dirname, "./fixtures/cf-app-
 const CLOUDFLARE_NODE_MODULES = path.join(CF_APP_FIXTURE_DIR, "node_modules");
 const ROUTE = "/tsc-cjs-use-client";
 const RENDERED = /id="tsc-cjs-use-client">tsc cjs client: (?:<!-- -->)?ok</;
+// A CommonJS client module in the same package that ships raw JSX:
+// `vinext:jsx-in-js` (enforce "pre") compiles it before the CommonJS pass.
+const RAW_JSX_RENDERED = /id="raw-jsx-cjs-use-client">raw jsx cjs client: (?:<!-- -->)?ok</;
 
 type CloudflarePluginFactory = (options: {
   viteEnvironment: { name: string; childEnvironments: string[] };
@@ -97,6 +100,7 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     const { status, html } = await renderPage(baseUrl);
     expect(status).toBe(200);
     expect(html).toMatch(RENDERED);
+    expect(html).toMatch(RAW_JSX_RENDERED);
   }, 60_000);
 });
 
@@ -166,5 +170,6 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
     const { status, html } = await renderPage(baseUrl);
     expect(status).toBe(200);
     expect(html).toMatch(RENDERED);
+    expect(html).toMatch(RAW_JSX_RENDERED);
   }, 60_000);
 });

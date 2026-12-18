@@ -42,8 +42,10 @@ export function mayContainCommonJsSyntax(code: string): boolean {
  * reads it, so comments and statement terminators between directives don't
  * hide it. A module with `import` / `export` statements or `import.meta` is
  * ESM, and one that fails to parse is left alone. `lang: "js"` suits the
- * modules this sees: `vinext:jsx-in-js` already compiled JSX in directive
- * files from node_modules.
+ * modules this sees: `vinext:jsx-in-js` is `enforce: "pre"`, so it has already
+ * compiled raw JSX in directive files from node_modules (to
+ * `require("react/jsx-runtime")` in a CommonJS module) before
+ * vite-plugin-commonjs, a normal plugin, calls this.
  */
 export function isCommonJsClientModule(code: string): boolean {
   if (!code.includes("use client")) return false;
