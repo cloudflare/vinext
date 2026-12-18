@@ -434,7 +434,9 @@ import {
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
 import {
   classifyCommonJsClientModule,
+  type CommonJsClientModule,
   COMMONJS_SYNTAX_CODE_FILTER,
+  hoistCommonJsGetterExports,
 } from "./plugins/commonjs-syntax.js";
 import {
   createRequireConditionResolutionPlugin,
@@ -2935,23 +2937,27 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   // would read the module as ESM. A module without module syntax may still be
   // ESM: Node reads the format from the file (`.mjs`, or `.js` in a
   // "type": "module" package scope).
-  function isClientReferenceCommonJs(environment: Environment, code: string, id: string): boolean {
+  function clientReferenceCommonJsModule(
+    environment: Environment,
+    code: string,
+    id: string,
+  ): CommonJsClientModule | null {
     if (
       !code.includes("use client") ||
       !importMetaUrlCapability.isBundledCommonJsDependencyId(id)
     ) {
-      return false;
+      return null;
     }
-    const kind = classifyCommonJsClientModule(code, id);
-    return (
-      kind === "erased-module-syntax" ||
-      (kind === "commonjs" && (environment.mode === "dev" || environment.name === "rsc"))
-    );
+    const module = classifyCommonJsClientModule(code, id);
+    return module?.kind === "erased-module-syntax" ||
+      (module?.kind === "commonjs" && (environment.mode === "dev" || environment.name === "rsc"))
+      ? module
+      : null;
   }
   // vite-plugin-commonjs converts these modules, so the require-condition
   // pre-resolution has to see them too.
   const requireConditionCommonJsFilter = (id: string, code: string, environment: Environment) =>
-    isClientReferenceCommonJs(environment, code, id) || commonjsTransformFilter(id);
+    clientReferenceCommonJsModule(environment, code, id) !== null || commonjsTransformFilter(id);
 
   // vite-plugin-commonjs calls its user filter synchronously, before its first
   // async boundary, but the filter itself receives only an id. Bridge the
@@ -3017,7 +3023,8 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         importMetaUrlCapability.isBundledCommonJsDependencyId(id);
       const projectLocal =
         !bundledDependency && !id.includes("/node_modules/") && !id.includes("\\node_modules\\");
-      const clientReferenceCommonJs = isClientReferenceCommonJs(this.environment, code, id);
+      const clientReferenceModule = clientReferenceCommonJsModule(this.environment, code, id);
+      const clientReferenceCommonJs = clientReferenceModule !== null;
       // vite-plugin-commonjs strips comments from the whole module before it
       // consults its filter, then parses it with acorn. Apply the same filter
       // decision up front so modules it never transforms skip both passes.
@@ -3042,7 +3049,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         // Do not await here: the filter is consulted synchronously while this
         // environment-scoped flag is set. The remaining async transform work
         // does not read it, so concurrent module transforms cannot cross-talk.
-        result = commonJsTransform.call(this, code, id, ...args);
+        // vite-plugin-commonjs exports only names assigned with `exports.X =`,
+        // so a client module's export getters get tsc's own hoist first.
+        const source = clientReferenceModule
+          ? hoistCommonJsGetterExports(code, clientReferenceModule)
+          : code;
+        result = commonJsTransform.call(this, source, id, ...args);
       } finally {
         transformProjectLocalCommonJs = previousProjectLocal;
         transformBundledCommonJsDependencies = previous;

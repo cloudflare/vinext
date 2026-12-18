@@ -6,6 +6,7 @@ import { build, transformWithOxc } from "vite-plus";
 import {
   COMMONJS_SYNTAX_CODE_FILTER,
   classifyCommonJsClientModule,
+  hoistCommonJsGetterExports,
   mayContainCommonJsSyntax,
 } from "../packages/vinext/src/plugins/commonjs-syntax.js";
 
@@ -205,7 +206,9 @@ describe("classifyCommonJsClientModule", () => {
     // The require-condition pre-resolution sees `.jsx` files' JSX uncompiled.
     ["raw JSX", `'use client';\nexports.X = () => <p>{require("a").label}</p>;`],
   ])("matches %s", (_name, code) => {
-    expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBe("commonjs");
+    expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")?.kind).toBe(
+      "commonjs",
+    );
   });
 
   // The pre-resolution also sees TypeScript dependencies before Vite strips
@@ -215,7 +218,9 @@ describe("classifyCommonJsClientModule", () => {
     ["client.cts", `"use client"; exports.a = require("a") as string;`],
     ["client.tsx", `"use client"; exports.X = (p: { a: string }) => <p>{p.a}</p>;`],
   ])("matches a TypeScript CommonJS client module in %s", (file, code) => {
-    expect(classifyCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)).toBe("commonjs");
+    expect(classifyCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)?.kind).toBe(
+      "commonjs",
+    );
   });
 
   // TypeScript erases type-only module syntax, and Vite's TypeScript transform
@@ -238,7 +243,7 @@ describe("classifyCommonJsClientModule", () => {
   ])(
     "matches a TypeScript CommonJS client module with erased module syntax in %s",
     (file, code) => {
-      expect(classifyCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)).toBe(
+      expect(classifyCommonJsClientModule(code, `/app/node_modules/pkg/${file}`)?.kind).toBe(
         "erased-module-syntax",
       );
     },
@@ -269,5 +274,89 @@ describe("classifyCommonJsClientModule", () => {
     ["a syntax error", `"use client"; exports.X = ;`],
   ])("skips %s", (_name, code) => {
     expect(classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")).toBeNull();
+  });
+
+  // vite-plugin-commonjs exports only names assigned with `exports.X =`. tsc
+  // defines a re-export with a getter, the form Node's CommonJS export
+  // detection (cjs-module-lexer) also reads.
+  it.each([
+    [
+      "tsc's re-export",
+      `Object.defineProperty(exports, "X", { enumerable: true, get: function () { return x_1.X; } });`,
+    ],
+    [
+      "module.exports",
+      `Object.defineProperty(module.exports, "X", { get: function () { return x.X; } });`,
+    ],
+    [
+      "a named getter function",
+      `Object.defineProperty(exports, "X", { get: function get() { return X; } });`,
+    ],
+    [
+      "a getter method",
+      `Object.defineProperty(exports, "X", { enumerable: true, get() { return x["X"]; } });`,
+    ],
+  ])("finds the export name of %s", (_name, getter) => {
+    const module = classifyCommonJsClientModule(
+      `"use strict";\n'use client';\nvar x_1 = require("./x");\n${getter}`,
+      "/app/node_modules/pkg/client.js",
+    );
+    expect(module?.getterExports).toEqual(["X"]);
+  });
+
+  it.each([
+    ["a value", `Object.defineProperty(exports, "X", { value: 1 });`],
+    ["__esModule", `Object.defineProperty(exports, "__esModule", { value: true });`],
+    ["an arrow getter", `Object.defineProperty(exports, "X", { get: () => x.X });`],
+    [
+      "a call in the getter",
+      `Object.defineProperty(exports, "X", { get: function () { return f(x); } });`,
+    ],
+    [
+      "a nested member",
+      `Object.defineProperty(exports, "X", { get: function () { return a.b.c; } });`,
+    ],
+    [
+      "another property",
+      `Object.defineProperty(exports, "X", { configurable: true, get: function () { return x.X; } });`,
+    ],
+    ["another object", `Object.defineProperty(other, "X", { get: function () { return x.X; } });`],
+    [
+      "a name that isn't an identifier",
+      `Object.defineProperty(exports, "a-b", { get: function () { return x.X; } });`,
+    ],
+  ])("finds no export name in %s", (_name, statement) => {
+    const module = classifyCommonJsClientModule(
+      `'use client';\n${statement}`,
+      "/app/node_modules/pkg/client.js",
+    );
+    expect(module?.getterExports).toEqual([]);
+  });
+});
+
+describe("hoistCommonJsGetterExports", () => {
+  it.each([
+    [
+      "after a terminated prologue",
+      `"use strict";\n'use client';\nObject.defineProperty(exports, "X", { enumerable: true, get: function () { return x_1.X; } });`,
+      `"use strict";\n'use client'; exports.X = void 0;\nObject.defineProperty(`,
+    ],
+    [
+      "after a directive without a semicolon",
+      `'use client'\nObject.defineProperty(exports, "X", { get() { return x.X; } });`,
+      `'use client'; exports.X = void 0;\nObject.defineProperty(`,
+    ],
+  ])("adds tsc's hoist %s", (_name, code, start) => {
+    const module = classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")!;
+    const hoisted = hoistCommonJsGetterExports(code, module);
+    expect(hoisted.startsWith(start)).toBe(true);
+    // The directive stays a directive, so plugin-rsc still reads it.
+    expect(classifyCommonJsClientModule(hoisted, "/app/node_modules/pkg/client.js")).not.toBeNull();
+  });
+
+  it("leaves a module without export getters as it is", () => {
+    const code = `"use strict";\n'use client';\nexports.X = X;`;
+    const module = classifyCommonJsClientModule(code, "/app/node_modules/pkg/client.js")!;
+    expect(hoistCommonJsGetterExports(code, module)).toBe(code);
   });
 });

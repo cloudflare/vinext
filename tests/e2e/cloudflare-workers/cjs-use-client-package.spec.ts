@@ -41,6 +41,10 @@ async function expectHydrated(page: Page, baseUrl: string): Promise<void> {
     .poll(() => page.evaluate(() => (window as { tscCjsUseClient?: boolean }).tscCjsUseClient))
     .toBe(true);
   await expect(page.locator("#typed-cjs-use-client")).toHaveText("typed hydrated");
+  // A client module whose only export is an `Object.defineProperty` getter.
+  await expect(page.locator("#getter-reexported-cjs-use-client")).toHaveText(
+    "getter reexport hydrated",
+  );
 }
 
 let server: FixtureDevServer;

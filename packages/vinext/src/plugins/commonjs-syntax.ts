@@ -44,6 +44,18 @@ export function mayContainCommonJsSyntax(code: string): boolean {
  */
 export type CommonJsClientModuleKind = "commonjs" | "erased-module-syntax";
 
+export type CommonJsClientModule = {
+  kind: CommonJsClientModuleKind;
+  /** Where the directive prologue ends. */
+  prologueEnd: number;
+  /**
+   * Names a top-level export getter defines, the form tsc emits for a
+   * re-export (`export { X } from "./x"`):
+   * `Object.defineProperty(exports, "X", { enumerable: true, get: function () { return x_1.X; } })`.
+   */
+  getterExports: string[];
+};
+
 /**
  * Classifies `code` as a `"use client"` module without runtime module syntax:
  * a CommonJS client module, such as tsc emits
@@ -63,7 +75,7 @@ export type CommonJsClientModuleKind = "commonjs" | "erased-module-syntax";
 export function classifyCommonJsClientModule(
   code: string,
   id: string,
-): CommonJsClientModuleKind | null {
+): CommonJsClientModule | null {
   if (!code.includes("use client")) return null;
   const lang = scriptParserLanguage(id) ?? "jsx";
   const result = parseSync(`file.${lang}`, code, { lang });
@@ -76,15 +88,130 @@ export function classifyCommonJsClientModule(
       return null;
     }
   }
+  let useClient = false;
+  let prologueEnd = 0;
+  const getterExports: string[] = [];
   for (const statement of result.program.body) {
-    if (statement.type !== "ExpressionStatement" || typeof statement.directive !== "string") {
-      return null;
+    if (statement.type === "ExpressionStatement" && typeof statement.directive === "string") {
+      useClient ||= statement.directive === "use client";
+      prologueEnd = statement.end;
+      continue;
     }
-    if (statement.directive === "use client") {
-      return hasModuleSyntax ? "erased-module-syntax" : "commonjs";
-    }
+    if (!useClient) return null;
+    const name = commonJsGetterExportName(statement);
+    if (name !== undefined) getterExports.push(name);
   }
-  return null;
+  if (!useClient) return null;
+  return {
+    kind: hasModuleSyntax ? "erased-module-syntax" : "commonjs",
+    prologueEnd,
+    getterExports,
+  };
+}
+
+/**
+ * Adds tsc's own hoist, `exports.X = void 0;`, after the directive prologue for
+ * each name a getter defines. vite-plugin-commonjs exports only names it sees
+ * assigned (`exports.X =`), so a getter alone would leave the module with no
+ * export of that name, and plugin-rsc's client reference with none either.
+ * tsc writes the hoist for its re-exports itself; a second one is harmless.
+ * The getter then redefines the property, and the export facade reads it at
+ * the end of the module. Nothing is inserted on a line of its own, so the
+ * source positions vite-plugin-commonjs maps from stay those of the file when
+ * its prologue ends its line, as in compiled output.
+ */
+export function hoistCommonJsGetterExports(code: string, module: CommonJsClientModule): string {
+  if (module.getterExports.length === 0) return code;
+  const separator = code[module.prologueEnd - 1] === ";" ? "" : ";";
+  const hoist = module.getterExports.map((name) => ` exports.${name} = void 0;`).join("");
+  return code.slice(0, module.prologueEnd) + separator + hoist + code.slice(module.prologueEnd);
+}
+
+// An export name vite-plugin-commonjs can write as `exports.X`.
+const EXPORT_IDENTIFIER_RE = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u;
+
+/**
+ * The name a top-level export getter defines, in the form Node's CommonJS
+ * export detection (cjs-module-lexer) recognises:
+ * `Object.defineProperty(exports, "X", { enumerable: true, get: function () { return a.b; } })`,
+ * with `enumerable: true` optional, `module.exports` for `exports`, a method
+ * `get() { … }`, and a return of an identifier, `a.b` or `a["b"]`.
+ */
+function commonJsGetterExportName(statement: ESTree.Program["body"][number]): string | undefined {
+  if (statement.type !== "ExpressionStatement") return undefined;
+  const call = statement.expression;
+  if (
+    call.type !== "CallExpression" ||
+    call.arguments.length !== 3 ||
+    !isStaticMember(call.callee, "Object", "defineProperty")
+  ) {
+    return undefined;
+  }
+  const [target, name, descriptor] = call.arguments;
+  if (!isIdentifier(target, "exports") && !isStaticMember(target, "module", "exports")) {
+    return undefined;
+  }
+  if (
+    name.type !== "Literal" ||
+    typeof name.value !== "string" ||
+    !EXPORT_IDENTIFIER_RE.test(name.value) ||
+    descriptor.type !== "ObjectExpression"
+  ) {
+    return undefined;
+  }
+  const properties = descriptor.properties;
+  const enumerable = properties[0];
+  const getterIndex =
+    properties.length === 2 &&
+    enumerable.type === "Property" &&
+    enumerable.kind === "init" &&
+    !enumerable.computed &&
+    !enumerable.method &&
+    isIdentifier(enumerable.key, "enumerable") &&
+    enumerable.value.type === "Literal" &&
+    enumerable.value.value === true
+      ? 1
+      : 0;
+  if (properties.length !== getterIndex + 1) return undefined;
+  const getter = properties[getterIndex];
+  if (
+    getter.type !== "Property" ||
+    getter.kind !== "init" ||
+    getter.computed ||
+    !isIdentifier(getter.key, "get") ||
+    getter.value.type !== "FunctionExpression" ||
+    getter.value.async ||
+    getter.value.generator ||
+    getter.value.params.length !== 0
+  ) {
+    return undefined;
+  }
+  const body = getter.value.body?.body;
+  if (body?.length !== 1 || body[0].type !== "ReturnStatement") return undefined;
+  const returned = body[0].argument;
+  if (returned?.type === "Identifier") return name.value;
+  if (returned?.type !== "MemberExpression" || returned.object.type !== "Identifier") {
+    return undefined;
+  }
+  const property = returned.property;
+  const readsName = returned.computed
+    ? property.type === "Literal" && typeof property.value === "string"
+    : property.type === "Identifier";
+  return readsName && !returned.optional ? name.value : undefined;
+}
+
+function isIdentifier(node: ESTree.Node, name: string): boolean {
+  return node.type === "Identifier" && node.name === name;
+}
+
+function isStaticMember(node: ESTree.Node, object: string, property: string): boolean {
+  return (
+    node.type === "MemberExpression" &&
+    !node.computed &&
+    !node.optional &&
+    isIdentifier(node.object, object) &&
+    isIdentifier(node.property, property)
+  );
 }
 
 /**

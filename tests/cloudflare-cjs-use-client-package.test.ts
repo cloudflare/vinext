@@ -36,6 +36,14 @@ const TYPED_CONDITIONAL_RENDERED =
 // one picked with `@jsxImportSource`: `vinext:jsx-in-js` adds that call, so the
 // pre-resolution has to run after it.
 const PRAGMA_JSX_RENDERED = /id="pragma-jsx-cjs-use-client" data-jsx-runtime="require">/;
+// A CommonJS client module that only re-exports another, as tsc compiles
+// `export { X } from "./x"`: `Object.defineProperty(exports, "X", { get })`,
+// after tsc's own `exports.X = void 0`.
+const REEXPORT_RENDERED = /id="reexported-cjs-use-client">reexported cjs client: (?:<!-- -->)?ok</;
+// The same getter without that assignment, which Node's CommonJS export
+// detection (cjs-module-lexer) also reads as an export.
+const GETTER_REEXPORT_RENDERED =
+  /id="getter-reexported-cjs-use-client">getter reexported cjs client: (?:<!-- -->)?ok</;
 // Marker comments vite-plugin-commonjs puts in a module it converts.
 const COMMONJS_CONVERTED = "[vite-plugin-commonjs]";
 const DEV_ENVIRONMENTS = ["rsc", "ssr", "client"] as const;
@@ -119,6 +127,8 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     expect(html).toMatch(CONDITIONAL_RENDERED);
     expect(html).toMatch(TYPED_CONDITIONAL_RENDERED);
     expect(html).toMatch(PRAGMA_JSX_RENDERED);
+    expect(html).toMatch(REEXPORT_RENDERED);
+    expect(html).toMatch(GETTER_REEXPORT_RENDERED);
   }, 60_000);
 
   // A "use client" ES module without import or export statements has no
@@ -222,5 +232,7 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
     expect(html).toMatch(CONDITIONAL_RENDERED);
     expect(html).toMatch(TYPED_CONDITIONAL_RENDERED);
     expect(html).toMatch(PRAGMA_JSX_RENDERED);
+    expect(html).toMatch(REEXPORT_RENDERED);
+    expect(html).toMatch(GETTER_REEXPORT_RENDERED);
   }, 60_000);
 });
