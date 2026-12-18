@@ -22,6 +22,7 @@ ruleTester.run("vinext/no-shell-true", noShellTrue, {
     'spawn("git", ["status"], { cwd });',
     'spawn("git", ["status"], { shell: false });',
     "spawn(cmd, { shell: useShell });",
+    "spawn(cmd, { shell: false as boolean });",
     'const config = { "shell-true": true, shellMode: true };',
     // A computed key isn't the `shell` option name.
     "const options = { [shell]: true };",
@@ -39,6 +40,12 @@ ruleTester.run("vinext/no-shell-true", noShellTrue, {
       code: "const options = { stdio: 'inherit', shell: true };\nspawnSync(cmd, options);",
       errors: 1,
     },
+    // TypeScript wrappers and parentheses leave the runtime value `true`.
+    { code: "spawn(cmd, { shell: true as const });", errors: 1 },
+    { code: "spawn(cmd, { shell: true satisfies boolean });", errors: 1 },
+    { code: "spawn(cmd, { shell: <true>true });", errors: 1 },
+    { code: "spawn(cmd, { shell: (true as const)! });", errors: 1 },
+    { code: "spawn(cmd, { shell: (true) });", errors: 1 },
   ],
 });
 
