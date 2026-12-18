@@ -313,6 +313,7 @@ import { assertPartytownInstalled } from "./build/verify-partytown-setup.js";
 import { createOptimizeImportsPlugin } from "./plugins/optimize-imports.js";
 import { createDynamicPreloadMetadataPlugin } from "./plugins/dynamic-preload-metadata.js";
 import { createOgInlineFetchAssetsPlugin, createOgAssetsPlugin } from "./plugins/og-assets.js";
+import { createServerAssetUrlsPlugin } from "./plugins/server-asset-urls.js";
 import { createOgHarfbuzzPlugin } from "./plugins/og-harfbuzz.js";
 import { createUseCacheCallablePlugin } from "./plugins/use-cache-callable.js";
 import { generateRouteTypes } from "./typegen.js";
@@ -9562,6 +9563,9 @@ export const loadServerActionClient = ${
     createOgInlineFetchAssetsPlugin(),
     // Dedupe/copy @vercel/og binary WASM assets in the RSC output — see src/plugins/og-assets.ts
     createOgAssetsPlugin(),
+    // Serve `fetch(new URL("./asset", import.meta.url))` in server code — see
+    // src/plugins/server-asset-urls.ts
+    createServerAssetUrlsPlugin({ fetchCacheModule: "vinext/fetch-cache" }),
     // Collect SSR/RSC bundle externals and write dist/server/vinext-externals.json.
     // Used by emitStandaloneOutput to determine which packages to copy into
     // standalone/node_modules/ — uses the bundler's own import graph instead of

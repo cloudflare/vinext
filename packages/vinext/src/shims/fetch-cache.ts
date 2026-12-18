@@ -1844,6 +1844,10 @@ function createPatchedFetch(): typeof globalThis.fetch {
   };
 
   return ((input: string | URL | Request, init?: RequestInit) => {
+    if (serverAssetUrls.size > 0) {
+      const assetResponse = fetchServerAsset(input);
+      if (assetResponse) return Promise.resolve(assetResponse);
+    }
     if ((init?.next as InternalNextFetchOptions | undefined)?.internal === true) {
       return originalFetch(input, init);
     }
@@ -1894,6 +1898,46 @@ function _ensurePatchInstalled(): void {
   if (_g[_PATCH_KEY]) return;
   _g[_PATCH_KEY] = true;
   globalThis.fetch = createPatchedFetch();
+}
+
+// ---------------------------------------------------------------------------
+// Server asset URLs: `fetch(new URL("./file", import.meta.url))`
+// ---------------------------------------------------------------------------
+
+// The `vinext:server-asset-urls` plugin rewrites `new URL("<file>",
+// import.meta.url)` in server modules to the asset's URL and registers the
+// asset's bytes, inlined in the bundle, under that URL. Shared across Vite's
+// module instances like the patch itself, since the asset module and the
+// installed patch can come from different instances of this file.
+const _SERVER_ASSET_URLS_KEY = Symbol.for("vinext.fetchCache.serverAssetUrls");
+const serverAssetUrls: Map<string, string> = (_g[_SERVER_ASSET_URLS_KEY] ??= new Map<
+  string,
+  string
+>()) as Map<string, string>;
+
+/**
+ * Register an asset that server code references with
+ * `new URL("<file>", import.meta.url)`, so `fetch()` of its URL returns its
+ * bytes, as Next.js's edge runtime does (`fetchInlineAsset` in
+ * server/web/sandbox/fetch-inline-assets.ts). Installs the fetch patch, since
+ * an edge API route can fetch the asset before any render installed it.
+ *
+ * @param href The asset's URL, as `new URL()` returns it.
+ * @param base64 The asset's bytes.
+ * @returns `href`.
+ */
+export function registerServerAssetUrl(href: string, base64: string): string {
+  serverAssetUrls.set(href, base64);
+  _ensurePatchInstalled();
+  return href;
+}
+
+function fetchServerAsset(input: string | URL | Request): Response | undefined {
+  // Like Next.js, only a string or URL input names an asset; `init` is ignored.
+  if (typeof input !== "string" && !(input instanceof URL)) return undefined;
+  const base64 = serverAssetUrls.get(String(input));
+  if (base64 === undefined) return undefined;
+  return new Response(Buffer.from(base64, "base64"));
 }
 
 /**

@@ -2381,6 +2381,8 @@ importers:
 
   tests/fixtures/pages-document-style-sheet: {}
 
+  tests/fixtures/pages-edge-blob-assets: {}
+
   tests/fixtures/pages-isr-query-context: {}
 
   tests/fixtures/pages-prerender-node-serve: {}
