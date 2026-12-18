@@ -268,6 +268,90 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     expect(await handler.get(keyB)).not.toBeNull();
   });
 
+  // Like Next.js's `LRUCache.set()`, an oversized value is rejected before the
+  // existing entry is touched.
+  it("keeps the dev private store's entry when an oversized replacement is rejected", async () => {
+    const handler = getDevPrivateCacheHandler();
+    const key = "dev-private-oversized-replacement";
+    const value = (body: string): IncrementalCacheValue => ({
+      kind: "FETCH",
+      data: { headers: {}, body, url: key },
+      tags: [],
+      revalidate: 0,
+    });
+    await handler.set(key, value("small"), { revalidate: 0, expire: 300 });
+    await handler.set(key, value("x".repeat(51 * 1024 * 1024)), { revalidate: 0, expire: 300 });
+    const entry = await handler.get(key);
+    expect(entry?.value?.kind === "FETCH" && entry.value.data.body).toBe("small");
+  });
+
+  // Like Next.js's `areTagsExpired` (`expiredAt > timestamp`), an expiration in
+  // the entry's own millisecond doesn't expire it.
+  it("expires a dev private entry only by a tag expired after it was written", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const handler = getDevPrivateCacheHandler();
+      const value: IncrementalCacheValue = {
+        kind: "FETCH",
+        data: { headers: {}, body: "x", url: "" },
+        tags: [],
+        revalidate: 0,
+      };
+      const ctx = { revalidate: 0, expire: 300, tags: ["dev-private-same-ms"] };
+      await handler.set("dev-private-earlier", value, ctx);
+      vi.setSystemTime(1_000_001);
+      await handler.set("dev-private-same-ms", value, ctx);
+      await handler.revalidateTag("dev-private-same-ms");
+
+      expect(await handler.get("dev-private-earlier")).toBeNull();
+      expect(await handler.get("dev-private-same-ms")).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Like Next.js's `backgroundRevalidations`, overlapping stale reads of one key
+  // run a single background regeneration.
+  it("runs one background regeneration per key for overlapping stale reads", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    try {
+      let runs = 0;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const cached = registerCachedFunction(
+        async () => {
+          const run = ++runs;
+          if (run > 1) await gate;
+          return `value-${run}`;
+        },
+        "test:dev-private-overlapping-regeneration",
+        "private",
+      );
+      const pending: Promise<unknown>[] = [];
+      const request = () =>
+        runWithRequestContext(
+          createRequestContext({
+            unstableCacheRevalidation: "background",
+            executionContext: { waitUntil: (promise) => void pending.push(promise) },
+          }),
+          () => cached(),
+        );
+
+      expect(await request()).toBe("value-1");
+      // Every dev private entry is stale: both reads serve it while the first
+      // one's regeneration is still running.
+      expect(await request()).toBe("value-1");
+      expect(await request()).toBe("value-1");
+      release();
+      await Promise.all(pending);
+      expect(runs).toBe(2);
+      expect(await request()).toBe("value-2");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("sizes the default kind's memory handler from cacheMaxMemorySize", async () => {
     let runs = 0;
     const cached = registerCachedFunction(async () => `value-${++runs}`, "test:default-kind-sized");

@@ -32,6 +32,7 @@ import {
   getHeadersShimState as _getState,
   headersShimAls as _als,
   isInsideAnyCacheScope,
+  isInsidePrivateUseCache,
   markDynamicUsage,
   markRenderRequestApiUsage,
   throwIfInsideCacheScope,
@@ -398,22 +399,17 @@ export function getHeadersContext(): HeadersContext | null {
 
 /**
  * The request's headers and cookies as `headers()` and `cookies()` read them
- * now (Next-internal flight headers removed), without marking dynamic usage.
- * Used to scope development's persisted "use cache: private" entries, so the
- * key reflects the same cookies the cached function sees: in a Server Action
- * or Route Handler, that is the mutable jar once the action has created it.
+ * inside a "use cache: private" scope (Next-internal flight headers removed),
+ * without marking dynamic usage. Used to scope development's persisted
+ * private entries by the same cookies and headers the cached function sees.
  */
 export function getRequestHeadersAndCookies(): {
   headers: Headers;
-  cookies: Iterable<readonly [string, string]>;
+  cookies: ReadonlyMap<string, string>;
 } | null {
   const ctx = _getState().headersContext;
   if (!ctx || ctx.accessError) return null;
-  const cookies =
-    _areCookiesMutableInCurrentPhase() && ctx.mutableCookies
-      ? ctx.mutableCookies.getAll().map(({ name, value }) => [name, value] as const)
-      : ctx.cookies;
-  return { headers: _getReadonlyHeaders(ctx), cookies };
+  return { headers: _getReadonlyHeaders(ctx), cookies: ctx.cookies };
 }
 
 /** Serialize the effective request-cookie view, including middleware Set-Cookie overlays. */
@@ -951,9 +947,14 @@ function cookiesImpl(): Promise<RequestCookies> & RequestCookies {
     return _decorateSuspendingRequestApiPromise(fallbackShellPromise);
   }
 
-  const cookieStore = _areCookiesMutableInCurrentPhase()
-    ? _getMutableCookies(state.headersContext)
-    : _getReadonlyCookies(state.headersContext);
+  // Like Next.js, a "use cache: private" scope reads the request's cookies
+  // read-only (a fresh copy of the outer request store's readonly cookies),
+  // even in a Server Action or Route Handler: development's persisted private
+  // entries are keyed by these same cookies.
+  const cookieStore =
+    _areCookiesMutableInCurrentPhase() && !isInsidePrivateUseCache()
+      ? _getMutableCookies(state.headersContext)
+      : _getReadonlyCookies(state.headersContext);
 
   return _getOrCreateDecoratedRequestApiPromise(_decoratedCookiesPromises, cookieStore);
 }

@@ -104,8 +104,10 @@ class DevPrivateCacheHandler implements CacheHandler {
       [...tags].reduce((sum, tag) => sum + tag.length, 0) +
       64;
 
-    this.deleteEntry(key);
+    // Like Next.js's `LRUCache.set()`, an oversized value is rejected before the
+    // existing entry is touched, so the still-servable one stays.
     if (size > DEV_MEMORY_CACHE_SIZE) return;
+    this.deleteEntry(key);
     this.store.set(key, {
       value: data,
       tags: [...tags],
@@ -157,7 +159,9 @@ class DevPrivateCacheHandler implements CacheHandler {
 
   private isTagExpired(tag: string, lastModified: number, now: number): boolean {
     const expired = this.tagsManifest.get(tag)?.expired;
-    return expired !== undefined && expired <= now && expired >= lastModified;
+    // Like Next.js's `areTagsExpired`: only an expiration strictly after the
+    // entry's timestamp expires it.
+    return expired !== undefined && expired <= now && expired > lastModified;
   }
 
   private isTagStale(tag: string, lastModified: number): boolean {

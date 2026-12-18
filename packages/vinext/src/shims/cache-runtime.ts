@@ -725,18 +725,39 @@ function isServableCacheState(cacheState: string | undefined): boolean {
   );
 }
 
+const _PENDING_REGENERATIONS_KEY = Symbol.for("vinext.cacheRuntime.pendingRegenerations");
+
+function getPendingRegenerations(): Map<string, Promise<void>> {
+  return (_g[_PENDING_REGENERATIONS_KEY] ??= new Map<string, Promise<void>>()) as Map<
+    string,
+    Promise<void>
+  >;
+}
+
 // Like Next.js, the background regeneration feeds neither its cache life nor its tags (its
 // own or its fetches') back into the request, or an enclosing cache, that served the stale
-// value.
-function regenerateInBackground(id: string, regenerate: () => Promise<unknown>): void {
+// value. Like Next.js's `backgroundRevalidations`, at most one runs per cache key at a time,
+// so overlapping stale reads don't run the function again or write out of order.
+function regenerateInBackground(
+  id: string,
+  cacheKey: string,
+  regenerate: () => Promise<unknown>,
+): void {
+  const pending = getPendingRegenerations();
+  if (pending.has(cacheKey)) return;
   const regeneration = runWithDetachedCacheObservations(() =>
     runWithDetachedFetchObservations(() => cacheContextStorage.exit(regenerate)),
-  ).then(
-    () => undefined,
-    (error: unknown) => {
-      console.error(`[vinext] use cache: background regeneration failed for ${id}:`, error);
-    },
-  );
+  )
+    .then(
+      () => undefined,
+      (error: unknown) => {
+        console.error(`[vinext] use cache: background regeneration failed for ${id}:`, error);
+      },
+    )
+    .finally(() => {
+      if (pending.get(cacheKey) === regeneration) pending.delete(cacheKey);
+    });
+  pending.set(cacheKey, regeneration);
   if (isInsideUnifiedScope()) getRequestContext().executionContext?.waitUntil(regeneration);
 }
 
@@ -1291,7 +1312,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           });
           if (existing.cacheState === "stale") {
             const staleEntry = existing;
-            regenerateInBackground(id, () => generate(false, staleEntry));
+            regenerateInBackground(id, cacheKey, () => generate(false, staleEntry));
           }
           return result;
         } catch {

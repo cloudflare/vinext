@@ -19,6 +19,10 @@ const HMR_GLOBAL_MARKER_FILE = path.join(
   APP_FIXTURE_DIR,
   "app/use-cache-private-dev-persist/hmr-global/marker.ts",
 );
+const HMR_BOUNDARY_MARKER_FILE = path.join(
+  APP_FIXTURE_DIR,
+  "app/use-cache-private-dev-persist/hmr-boundary/marker.ts",
+);
 
 let server: ViteDevServer;
 let baseUrl: string;
@@ -255,20 +259,58 @@ describe('"use cache: private" in dev', () => {
     }
   }, 60_000);
 
-  it("keys a persisted entry by the cookies a Route Handler set before it ran", async () => {
+  it("keys a persisted entry by the cookies the private function reads in a Route Handler", async () => {
     const headers = testHeaders("handler-cookies", { cookie: "use-cache-private-cookie=a" });
-    const readValue = async (route: "set" | "read") => {
-      const res = await fetch(`${baseUrl}${PAGE}/cookies/${route}`, { headers });
+    const readValue = async (route: "set" | "read", cookie = "a") => {
+      const res = await fetch(`${baseUrl}${PAGE}/cookies/${route}`, {
+        headers: { ...headers, cookie: `use-cache-private-cookie=${cookie}` },
+      });
       expect(res.status).toBe(200);
       return ((await res.json()) as { value: string }).value;
     };
 
-    // The handler sets the cookie before the private function reads it, so the
-    // function sees the new value...
+    // Like Next.js, a private cache reads the request's cookies read-only,
+    // so a cookie the handler set before calling it isn't what it sees...
     const fromSet = await readValue("set");
-    expect(fromSet).toMatch(/^set-by-handler:/);
+    expect(fromSet).toMatch(/^a:/);
 
-    // ...and its entry must not be served to a request carrying the old one.
-    expect(await readValue("read")).toMatch(/^a:/);
+    // ...and its entry is keyed by what it did see.
+    expect(await readValue("read")).toBe(fromSet);
+    expect(await readValue("read", "b")).toMatch(/^b:/);
+  }, 60_000);
+
+  it("rejects a cookie write inside a private cache in a Route Handler", async () => {
+    const res = await fetch(`${baseUrl}${PAGE}/cookies/mutate`, { headers: testHeaders("mutate") });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      error: expect.stringContaining("Cookies can only be modified"),
+    });
+    expect(res.headers.get("set-cookie")).toBeNull();
+  }, 60_000);
+
+  it("does not serve a persisted entry after a server edit stopped by another HMR boundary", async () => {
+    const original = await readFile(HMR_BOUNDARY_MARKER_FILE, "utf8");
+    const headers = testHeaders("hmr-boundary");
+    const readMarker = async () => {
+      const res = await fetch(`${baseUrl}${PAGE}/hmr-boundary/marker`);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { marker: string }).marker;
+    };
+    const renderHmrPage = () => renderValue(`${PAGE}/hmr-boundary`, headers);
+    try {
+      expect(await readMarker()).toBe("initial");
+      const initial = await renderHmrPage();
+      expect(initial).toMatch(/^initial:/);
+      expect(await renderHmrPage()).toBe(initial);
+
+      // The edited module accepts its own update, so the update never reaches
+      // the RSC entry. The old entry must still not be served.
+      await writeFile(HMR_BOUNDARY_MARKER_FILE, original.replace('"initial"', '"edited"'));
+      await expect.poll(readMarker, { timeout: 15_000, interval: 100 }).toBe("edited");
+
+      expect(await renderHmrPage()).toMatch(/^edited:/);
+    } finally {
+      await writeFile(HMR_BOUNDARY_MARKER_FILE, original);
+    }
   }, 60_000);
 });

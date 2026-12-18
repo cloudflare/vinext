@@ -2383,10 +2383,12 @@ export default __appRscHandler;`
 import { bumpDevHmrGeneration as __bumpDevHmrGeneration } from "vinext/shims/internal/dev-hmr-generation";
 
 if (import.meta.hot) {
-  // Every server edit that reaches this self-accepting entry re-evaluates it.
   // Dev "use cache: private" keys carry this count, like Next.js's HMR refresh
-  // hash, so no persisted entry outlives a server edit.
+  // hash, so no persisted entry outlives a server edit. It advances when this
+  // entry is evaluated (startup, a full reload, an update that reaches it) and
+  // before every update the RSC runner applies, wherever its HMR boundary is.
   __bumpDevHmrGeneration();
+  import.meta.hot.on("vite:beforeUpdate", () => __bumpDevHmrGeneration());
   import.meta.hot.accept();
 }
 `;

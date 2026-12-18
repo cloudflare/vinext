@@ -249,6 +249,15 @@ function _isInsidePublicUseCache(): boolean {
   return ctx !== null && ctx.variant !== "private";
 }
 
+/**
+ * Whether a "use cache: private" scope is active. Like Next.js's private-cache
+ * work unit, which runs in the render phase, it reads request cookies
+ * read-only, even inside a Server Action or Route Handler.
+ */
+export function isInsidePrivateUseCache(): boolean {
+  return _getUseCacheGuardContext()?.variant === "private";
+}
+
 function _isInsideUnstableCache(): boolean {
   return _getGlobalCacheScopeStore(_UNSTABLE_CACHE_ALS_KEY) === true;
 }
