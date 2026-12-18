@@ -90,6 +90,8 @@ When you find relevant Next.js tests, port the test cases to our test suite and 
 // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/proxy-missing-export/proxy-missing-export.test.ts
 ```
 
+**Next.js `test/unit/` coverage is tracked file by file.** The nightly Next.js Deploy Suite runs `test/e2e/` against vinext, but nothing runs `test/unit/`, so `scripts/nextjs-unit-tests.json` records every upstream unit-test file as `ported`, `partial`, `missing` or `not-applicable` (statuses explained in `scripts/check-nextjs-unit-tests.mts`). Pure-function ports go in `tests/nextjs-unit/`, one file per upstream file. When you port cases from a `test/unit/` file, update its entry. Run `node scripts/check-nextjs-unit-tests.mts` (against `.nextjs-ref` by default) to find upstream unit tests added since the last check; CI only validates the manifest itself.
+
 **Local Next.js clone for fast searching:**
 
 Keep a local clone of the Next.js repo for fast `rg` (ripgrep) searches. This is much faster and more reliable than `gh search code` for exploratory searches.

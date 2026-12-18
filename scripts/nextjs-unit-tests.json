@@ -1,0 +1,571 @@
+{
+  "$comment": "Every Next.js test/unit test file, with whether vinext ports it. Checked by scripts/check-nextjs-unit-tests.mts; see its header for the statuses.",
+  "tests": {
+    "test/unit/TurbopackInternalError.test.ts": {
+      "status": "not-applicable",
+      "reason": "Turbopack internals; vinext builds with Vite."
+    },
+    "test/unit/accept-headers.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/nextjs-unit/accept-headers.test.ts"],
+      "note": "Cases that call acceptLanguage() without preferences are left out: locale detection always passes the configured i18n.locales."
+    },
+    "test/unit/agentic-upgrade-prompts.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next upgrade` CLI."
+    },
+    "test/unit/app-dir/": {
+      "status": "not-applicable",
+      "reason": "Native Go route runtime, a Next.js deployment feature vinext does not implement."
+    },
+    "test/unit/babel-plugin-next-page-config.test.ts": {
+      "status": "not-applicable",
+      "reason": "Babel plugin of Next.js's webpack pipeline; vinext reads page config with its own Vite transforms."
+    },
+    "test/unit/babel-plugin-next-ssg-transform.test.ts": {
+      "status": "ported",
+      "vinextTests": [
+        "tests/build-optimization.test.ts",
+        "tests/pages-server-exports-security.test.ts"
+      ],
+      "note": "vinext's stripServerExports transform; assertions adapted to its output."
+    },
+    "test/unit/body-streams.test.ts": {
+      "status": "not-applicable",
+      "reason": "Cloning Node IncomingMessage bodies inside Next.js's Node server; vinext hands Web Requests to middleware and handlers."
+    },
+    "test/unit/build-output-log.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next build` terminal output."
+    },
+    "test/unit/bundled-docs-links.test.js": {
+      "status": "not-applicable",
+      "reason": "Tooling for the docs Next.js bundles in its package."
+    },
+    "test/unit/bundled-docs-markdown.test.js": {
+      "status": "not-applicable",
+      "reason": "Tooling for the docs Next.js bundles in its package."
+    },
+    "test/unit/clone-response.test.ts": {
+      "status": "missing",
+      "note": "vinext mirrors Next.js's cloneResponse helper in packages/vinext/src/shims/fetch-cache.ts; port the cases against it."
+    },
+    "test/unit/codemod-upgrade-eslint.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js codemods."
+    },
+    "test/unit/create-client-router-filter.test.ts": {
+      "status": "not-applicable",
+      "reason": "Bloom filter for experimental.clientRouterFilter, which vinext does not implement."
+    },
+    "test/unit/css-hmr-runtime/": {
+      "status": "not-applicable",
+      "reason": "Next.js's dev HMR client; vinext uses Vite's HMR."
+    },
+    "test/unit/cssnano-simple/": {
+      "status": "not-applicable",
+      "reason": "CSS minifier bundled with Next.js's webpack pipeline; Vite minifies CSS."
+    },
+    "test/unit/deployment-test-env/": {
+      "status": "not-applicable",
+      "reason": "Next.js test harness."
+    },
+    "test/unit/dev-response-lifecycle/": {
+      "status": "not-applicable",
+      "reason": "Next.js dev server internals."
+    },
+    "test/unit/eslint-config-next/": {
+      "status": "not-applicable",
+      "reason": "eslint-config-next package, which vinext does not ship."
+    },
+    "test/unit/eslint-plugin-next/": {
+      "status": "not-applicable",
+      "reason": "@next/eslint-plugin-next package, which vinext does not ship."
+    },
+    "test/unit/esm-interpolate/": {
+      "status": "not-applicable",
+      "reason": "Jest module mocking of next/router in Next.js's test setup."
+    },
+    "test/unit/eval-browser-js/": {
+      "status": "not-applicable",
+      "reason": "Next.js agent eval tooling."
+    },
+    "test/unit/eval-metrics.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js agent eval tooling."
+    },
+    "test/unit/find-config.test.ts": {
+      "status": "not-applicable",
+      "reason": "Lookup of Babel/PostCSS rc files for Next.js's webpack pipeline; Vite resolves its own config files."
+    },
+    "test/unit/find-page-file.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/file-matcher.test.ts"],
+      "note": "Page-extension matching is ported; findPageFile's filesystem lookup (case-sensitive matches, nested index files) is not."
+    },
+    "test/unit/format-paths.test.ts": {
+      "status": "not-applicable",
+      "reason": "Formatter script of the Next.js repository."
+    },
+    "test/unit/gate/": {
+      "status": "not-applicable",
+      "reason": "Feature gates of Next.js's test harness."
+    },
+    "test/unit/get-files-in-dir.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js internal filesystem helper."
+    },
+    "test/unit/get-project-dir.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next` CLI."
+    },
+    "test/unit/getDisplayName.test.ts": {
+      "status": "missing",
+      "note": "vinext has a private getDisplayName in packages/vinext/src/server/pages-get-initial-props.ts for getInitialProps error messages; port the cases through those messages."
+    },
+    "test/unit/go-config.test.ts": {
+      "status": "not-applicable",
+      "reason": "Native Go route runtime, a Next.js deployment feature vinext does not implement."
+    },
+    "test/unit/hidden-setup-input.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next upgrade` CLI."
+    },
+    "test/unit/htmlescape.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/document.test.ts"],
+      "note": "Escaping of the inline __NEXT_DATA__ script is covered; the htmlEscapeJsonString cases themselves are not ported."
+    },
+    "test/unit/image-optimizer/create-pinned-lookup.test.ts": {
+      "status": "not-applicable",
+      "reason": "DNS pinning in Next.js's Node image optimizer; vinext optimizes images on Workers."
+    },
+    "test/unit/image-optimizer/detect-content-type.test.ts": {
+      "status": "missing",
+      "note": "Port against detectContentType in packages/vinext/src/server/image-optimization.ts."
+    },
+    "test/unit/image-optimizer/extract-etag.test.ts": {
+      "status": "not-applicable",
+      "reason": "ETags of Next.js's disk image cache entries."
+    },
+    "test/unit/image-optimizer/fetch-external-image.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/image-component.test.ts"],
+      "note": "The private-IP guard (dangerouslyAllowLocalIP) is ported; redirect and size-limit cases are not."
+    },
+    "test/unit/image-optimizer/fetch-internal-image.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's Node image optimizer invoking its own server for local images."
+    },
+    "test/unit/image-optimizer/find-closest-quality.test.ts": {
+      "status": "missing",
+      "note": "Port against the quality selection in packages/vinext/src/shims/image-props.ts."
+    },
+    "test/unit/image-optimizer/get-max-age.test.ts": {
+      "status": "missing",
+      "note": "Port against the Cache-Control max-age parsing in packages/vinext/src/server/image-optimization.ts."
+    },
+    "test/unit/image-optimizer/get-previously-cached-image-or-null.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's disk image cache."
+    },
+    "test/unit/image-optimizer/huge-png-dimensions.test.ts": {
+      "status": "not-applicable",
+      "reason": "Decoder limits of Next.js's sharp-based optimizer; vinext transforms images with Cloudflare Images."
+    },
+    "test/unit/image-optimizer/image-optimizer-cache.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's disk image cache."
+    },
+    "test/unit/image-optimizer/lru-disk-eviction.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's disk image cache."
+    },
+    "test/unit/image-optimizer/match-local-pattern.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/image-local-patterns.test.ts"],
+      "note": "vinext tests the same semantics with its own cases; the upstream cases are not ported."
+    },
+    "test/unit/image-optimizer/match-remote-pattern-with-url.test.ts": {
+      "status": "missing",
+      "note": "remotePatterns given as URL objects; port against matchRemotePattern after vinext's config normalization."
+    },
+    "test/unit/image-optimizer/match-remote-pattern.test.ts": {
+      "status": "partial",
+      "vinextTests": [
+        "tests/nextjs-unit/match-remote-pattern.test.ts",
+        "tests/image-config.test.ts"
+      ],
+      "note": "Eight upstream cases diverge and are left out of the port (listed in its header): vinext's glob needs at least one character for `*` and a trailing segment for `**`, where Next.js's picomatch does not, and it throws a TypeError for a pattern without a hostname."
+    },
+    "test/unit/image-optimizer/transform.test.ts": {
+      "status": "not-applicable",
+      "reason": "sharp transforms of Next.js's Node image optimizer; vinext transforms images with Cloudflare Images."
+    },
+    "test/unit/image-response-header.test.ts": {
+      "status": "missing",
+      "note": "Header merging and the default Cache-Control of ImageResponse; port against packages/vinext/src/shims/og.tsx."
+    },
+    "test/unit/incremental-cache-handler-context.test.ts": {
+      "status": "not-applicable",
+      "reason": "Internals of Next.js's IncrementalCache."
+    },
+    "test/unit/incremental-cache/file-system-cache.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/kv-cache-handler.test.ts"],
+      "note": "Tag revalidation across handler instances is adapted for the KV cache handler; the file-system cache itself does not apply."
+    },
+    "test/unit/incremental-cache/generate-cache-key.test.ts": {
+      "status": "missing",
+      "note": "Fetch cache keys for request bodies; port against the cache-key generation in packages/vinext/src/shims/fetch-cache.ts."
+    },
+    "test/unit/infer-get-server-side-props-type.test.ts": {
+      "status": "not-applicable",
+      "reason": "Type tests of Next.js's own declarations, which vinext re-exports (scripts/sync-next-types.mjs)."
+    },
+    "test/unit/infer-get-static-props.test.ts": {
+      "status": "not-applicable",
+      "reason": "Type tests of Next.js's own declarations, which vinext re-exports (scripts/sync-next-types.mjs)."
+    },
+    "test/unit/inline-flight-data.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's inline Flight data format in HTML; vinext embeds the RSC payload in its own format."
+    },
+    "test/unit/instant-config-normalization.test.ts": {
+      "status": "not-applicable",
+      "reason": "experimental.instantInsights, which vinext does not implement."
+    },
+    "test/unit/is-equal-node.unit.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/head.test.ts"],
+      "note": "The nonce case is ported; the other node-equality cases are not."
+    },
+    "test/unit/is-serializable-props.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/pages-serializable-props.test.ts"]
+    },
+    "test/unit/isolated/config.test.ts": {
+      "status": "missing",
+      "note": "next.config loading (phases, defaults, missing config); port the cases that apply against packages/vinext/src/config/next-config.ts. Cases for webpack, Turbopack, sassOptions.functions and test-mode freezing do not apply."
+    },
+    "test/unit/isolated/next-config-ts-relative-imports.test.ts": {
+      "status": "missing",
+      "note": "Relative imports in next.config.ts resolve from the config directory, not the cwd; port against vinext's config loader."
+    },
+    "test/unit/isolated/require-page.test.ts": {
+      "status": "not-applicable",
+      "reason": "Loading pages from Next.js's .next/server output."
+    },
+    "test/unit/jest-next-swc.test.ts": {
+      "status": "not-applicable",
+      "reason": "next/jest SWC transform."
+    },
+    "test/unit/link-rendering.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/link.test.ts"]
+    },
+    "test/unit/link-warnings.test.tsx": {
+      "status": "ported",
+      "vinextTests": ["tests/link.test.ts"]
+    },
+    "test/unit/link-without-router/": {
+      "status": "missing",
+      "note": "next/link rendered outside any router context must not throw; port against packages/vinext/src/shims/link.tsx."
+    },
+    "test/unit/loadGetInitialProps.test.ts": {
+      "status": "missing",
+      "note": "getInitialProps validation (instance method, non-object result, response already sent); port against packages/vinext/src/server/pages-get-initial-props.ts."
+    },
+    "test/unit/metadata-types-compatibility.test.ts": {
+      "status": "not-applicable",
+      "reason": "Type tests of Next.js's own declarations, which vinext re-exports (scripts/sync-next-types.mjs)."
+    },
+    "test/unit/mitt.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js internal event emitter."
+    },
+    "test/unit/native-proxy-go/": {
+      "status": "not-applicable",
+      "reason": "Native Go proxy, a Next.js deployment feature vinext does not implement."
+    },
+    "test/unit/next-babel-loader-dev.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's Babel loader."
+    },
+    "test/unit/next-babel-loader-prod.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/build-optimization.test.ts", "tests/process-browser-define.test.ts"],
+      "note": "The process.browser replacement is ported; the other cases test Babel loader output."
+    },
+    "test/unit/next-babel.test.ts": {
+      "status": "not-applicable",
+      "reason": "next/babel preset."
+    },
+    "test/unit/next-deploy-failure/": {
+      "status": "not-applicable",
+      "reason": "Next.js deploy tooling."
+    },
+    "test/unit/next-dynamic.test.tsx": {
+      "status": "ported",
+      "vinextTests": ["tests/dynamic.test.ts"]
+    },
+    "test/unit/next-head-rendering.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/head.test.ts"]
+    },
+    "test/unit/next-image-get-img-props.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/image-component.test.ts"]
+    },
+    "test/unit/next-image-legacy.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/legacy-image-layout.test.ts"],
+      "note": "vinext tests next/legacy/image layouts with its own cases; the upstream cases are not ported."
+    },
+    "test/unit/next-image-loader/": {
+      "status": "not-applicable",
+      "reason": "Build-time blur placeholders of Next.js's webpack image loader."
+    },
+    "test/unit/next-image-new.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/image-component.test.ts"]
+    },
+    "test/unit/next-swc.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's SWC transforms."
+    },
+    "test/unit/next-test-utils-retry.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js test harness."
+    },
+    "test/unit/otel-span-end.test.ts": {
+      "status": "not-applicable",
+      "reason": "Internals of Next.js's tracer."
+    },
+    "test/unit/otel-span-tree.test.ts": {
+      "status": "not-applicable",
+      "reason": "Internals of Next.js's tracer."
+    },
+    "test/unit/oxford-comma.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js CLI message helper."
+    },
+    "test/unit/page-route-sorter.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/route-sorting.test.ts", "tests/hybrid-route-priority.test.ts"]
+    },
+    "test/unit/parse-page-static-info.test.ts": {
+      "status": "not-applicable",
+      "reason": "SWC-based page analysis of Next.js's build."
+    },
+    "test/unit/parse-relative-url.test.ts": {
+      "status": "not-applicable",
+      "reason": "Internal helper of Next.js's client router; vinext resolves hrefs with URL."
+    },
+    "test/unit/phaseConstants.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/nextjs-unit/phase-constants.test.ts"]
+    },
+    "test/unit/pr-status-ci-logs.test.ts": {
+      "status": "not-applicable",
+      "reason": "CI tooling of the Next.js repository."
+    },
+    "test/unit/pr-status-run-status.test.ts": {
+      "status": "not-applicable",
+      "reason": "CI tooling of the Next.js repository."
+    },
+    "test/unit/prepare-latest-upgrade.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next upgrade` CLI."
+    },
+    "test/unit/preserve-process-env.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's process.env restoring in its Node server."
+    },
+    "test/unit/publish-release.test.ts": {
+      "status": "not-applicable",
+      "reason": "Release tooling of the Next.js repository."
+    },
+    "test/unit/recursive-copy.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js internal filesystem helper."
+    },
+    "test/unit/recursive-delete.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js internal filesystem helper."
+    },
+    "test/unit/recursive-readdir.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js internal filesystem helper."
+    },
+    "test/unit/replace-file.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js internal filesystem helper."
+    },
+    "test/unit/request-insights-discovery.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js dev tooling."
+    },
+    "test/unit/request-tracker.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js test harness."
+    },
+    "test/unit/route-cache-key/": {
+      "status": "not-applicable",
+      "reason": "Internals of Next.js's response cache."
+    },
+    "test/unit/router-add-base-path.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's client addBasePath reads a build-time constant; vinext's basePath helpers are covered by tests/link.test.ts."
+    },
+    "test/unit/runtime-error-state/": {
+      "status": "not-applicable",
+      "reason": "Next.js dev overlay."
+    },
+    "test/unit/sanitize-exif.test.ts": {
+      "status": "not-applicable",
+      "reason": "EXIF handling of Next.js's sharp-based optimizer; vinext transforms images with Cloudflare Images."
+    },
+    "test/unit/security-upgrade-nudge.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next` CLI."
+    },
+    "test/unit/split-cookies-string.test.ts": {
+      "status": "missing",
+      "note": "vinext splits Set-Cookie headers in a private helper of packages/vinext/src/shims/server.ts; port the cases through NextResponse cookies."
+    },
+    "test/unit/storm-scripts.test.ts": {
+      "status": "not-applicable",
+      "reason": "Tooling of the Next.js repository."
+    },
+    "test/unit/stream-utils/": {
+      "status": "not-applicable",
+      "reason": "Internal stream helpers of Next.js."
+    },
+    "test/unit/swc-auto-polyfill-options.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's SWC options."
+    },
+    "test/unit/switchyard-binary.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js deployment tooling."
+    },
+    "test/unit/switchyard-route-table.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js deployment tooling."
+    },
+    "test/unit/switchyard-watch.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js deployment tooling."
+    },
+    "test/unit/telemetry-detached-flush.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js telemetry."
+    },
+    "test/unit/telemetry-storage-opt-out.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js telemetry."
+    },
+    "test/unit/turbopack-client-observation/": {
+      "status": "not-applicable",
+      "reason": "Turbopack internals; vinext builds with Vite."
+    },
+    "test/unit/turbopack-loader-utils/": {
+      "status": "not-applicable",
+      "reason": "Turbopack internals; vinext builds with Vite."
+    },
+    "test/unit/turbopack-node-packet-reader.test.ts": {
+      "status": "not-applicable",
+      "reason": "Turbopack internals; vinext builds with Vite."
+    },
+    "test/unit/turbopack-removed-route-publish.test.ts": {
+      "status": "not-applicable",
+      "reason": "Turbopack internals; vinext builds with Vite."
+    },
+    "test/unit/turbopack-replaced-change-subscription.test.ts": {
+      "status": "not-applicable",
+      "reason": "Turbopack internals; vinext builds with Vite."
+    },
+    "test/unit/typescript-cli-config-origin/": {
+      "status": "not-applicable",
+      "reason": "Next.js's TypeScript CLI integration."
+    },
+    "test/unit/upgrade-choose-option.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next upgrade` CLI."
+    },
+    "test/unit/upgrade-project-files.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next upgrade` CLI."
+    },
+    "test/unit/upgrade-release-age.test.ts": {
+      "status": "not-applicable",
+      "reason": "`next upgrade` CLI."
+    },
+    "test/unit/upgrade-terminal/": {
+      "status": "not-applicable",
+      "reason": "`next upgrade` CLI."
+    },
+    "test/unit/vercel-runtime-logs.test.ts": {
+      "status": "not-applicable",
+      "reason": "Vercel deployment tooling."
+    },
+    "test/unit/warn-removed-experimental-config.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's migration warnings for renamed config options."
+    },
+    "test/unit/web-runtime/next-request-node.test.ts": {
+      "status": "missing",
+      "note": "NextRequest construction and cloning; port against packages/vinext/src/shims/server.ts."
+    },
+    "test/unit/web-runtime/next-request.test.ts": {
+      "status": "missing",
+      "note": "NextRequest; port against packages/vinext/src/shims/server.ts."
+    },
+    "test/unit/web-runtime/next-response-cookies.test.ts": {
+      "status": "missing",
+      "note": "NextResponse cookies; port against packages/vinext/src/shims/server.ts."
+    },
+    "test/unit/web-runtime/next-response.test.ts": {
+      "status": "missing",
+      "note": "NextResponse.json, redirect and rewrite; port against packages/vinext/src/shims/server.ts."
+    },
+    "test/unit/web-runtime/next-server-node.test.ts": {
+      "status": "not-applicable",
+      "reason": "Requiring next/server under Node's CommonJS loader; vinext's shims are ES modules."
+    },
+    "test/unit/web-runtime/next-url.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/shims.test.ts"],
+      "note": "vinext tests NextURL with its own cases; the upstream cases (basePath, i18n, trailingSlash) are not ported."
+    },
+    "test/unit/web-runtime/user-agent.test.ts": {
+      "status": "ported",
+      "vinextTests": ["tests/user-agent.test.ts"]
+    },
+    "test/unit/web-sandbox-resource-managers.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's Node edge-runtime sandbox; vinext runs on workerd."
+    },
+    "test/unit/webpack-config-overrides.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's webpack config."
+    },
+    "test/unit/webpack-loader-emit-file/": {
+      "status": "not-applicable",
+      "reason": "Next.js's webpack loaders."
+    },
+    "test/unit/worker-pool-boot-failure.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's build worker pool."
+    },
+    "test/unit/worker-pool-errors.test.ts": {
+      "status": "not-applicable",
+      "reason": "Next.js's build worker pool."
+    },
+    "test/unit/write-app-declarations.test.ts": {
+      "status": "missing",
+      "note": "next-env.d.ts writing (EOL preservation, navigation types); port the cases that apply against packages/vinext/src/typegen.ts."
+    }
+  }
+}
