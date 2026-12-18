@@ -142,7 +142,24 @@ function preloadImageResource(input: {
   });
 }
 
-const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
+/**
+ * The src, srcSet and sizes of an optimized image, computed by the caller.
+ * Only next/legacy/image passes them: it picks its widths with the legacy
+ * rules (`getWidths` in packages/next/src/client/legacy/image.tsx), which
+ * differ from the ones `generateImageAttributes` ports.
+ */
+export type LegacyImageAttributes = {
+  src: string;
+  srcSet: string | undefined;
+  sizes: string | undefined;
+};
+
+/** Image's props with next/legacy/image's internal precomputed attributes. */
+export type ImagePropsWithLegacyAttributes = ImageProps & {
+  legacyAttributes?: LegacyImageAttributes;
+};
+
+const ImageImpl = forwardRef<HTMLImageElement, ImagePropsWithLegacyAttributes>(function Image(
   {
     src: srcProp,
     alt,
@@ -167,6 +184,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     // Deprecated props: Next.js consumes them and applies them to fill images only.
     objectFit,
     objectPosition,
+    legacyAttributes,
     ...rest
   },
   ref,
@@ -371,8 +389,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
     );
   }
 
-  // If a custom loader is provided, use basic img with loader URL
-  if (loader) {
+  // If a custom loader is provided, use basic img with loader URL. A legacy
+  // image's attributes already come from its loader.
+  if (loader && !legacyAttributes) {
     const resolvedQuality = parseImageQuality(quality) ?? 75;
     const resolvedSrc = loader({ src, width: imgWidth ?? 0, quality: resolvedQuality });
     preloadImageResource({
@@ -404,7 +423,7 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
   // For remote URLs, validate against remotePatterns. Non-fill images use
   // @unpic/react for CDN URL transforms; fill uses a plain img so the DOM
   // element keeps Next.js's absolute-positioned fill contract.
-  if (isRemoteUrl(src)) {
+  if (isRemoteUrl(src) && !legacyAttributes) {
     const validation = validateRemoteUrl(src);
     if (!validation.allowed) {
       if (__isDev) {
@@ -510,8 +529,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
-  const optimizedAttributes =
-    (fill || imgWidth) && !skipOptimization
+  const optimizedAttributes = legacyAttributes
+    ? legacyAttributes
+    : (fill || imgWidth) && !skipOptimization
       ? generateImageAttributes(src, fill ? undefined : imgWidth, imgQuality, sizes)
       : undefined;
   const srcSet = optimizedAttributes
@@ -524,11 +544,13 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
 
   // The main `src` also goes through the optimization endpoint. Use the
   // declared width (or the first responsive width as fallback).
-  const optimizedSrc = skipOptimization
-    ? src
-    : optimizedAttributes
-      ? optimizedAttributes.src
-      : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
+  const optimizedSrc = legacyAttributes
+    ? legacyAttributes.src
+    : skipOptimization
+      ? src
+      : optimizedAttributes
+        ? optimizedAttributes.src
+        : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
 
   // Blur placeholder: show a low-quality background while the image loads.
   // Sanitize blurDataURL to prevent CSS injection via crafted data URLs.
@@ -543,7 +565,9 @@ const ImageImpl = forwardRef<HTMLImageElement, ImageProps>(function Image(
         }
       : undefined;
 
-  const imageSizes = sizes ?? (fill ? "100vw" : undefined);
+  const imageSizes = legacyAttributes
+    ? legacyAttributes.sizes
+    : (sizes ?? (fill ? "100vw" : undefined));
   preloadImageResource({
     shouldPreload,
     src: optimizedSrc,

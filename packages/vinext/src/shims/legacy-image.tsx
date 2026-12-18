@@ -10,6 +10,7 @@
  */
 import React from "react";
 import Image from "./image.js";
+import type { ImagePropsWithLegacyAttributes, LegacyImageAttributes } from "./image.js";
 import {
   __dangerouslyAllowSVG,
   __globallyUnoptimized,
@@ -35,11 +36,11 @@ export type { ImageLoader, ImageLoaderProps, ImageProps };
 
 type LegacyLayout = "fill" | "fixed" | "intrinsic" | "responsive";
 
-type LegacyImgAttributes = {
-  src: string;
-  srcSet: string | undefined;
-  sizes: string | undefined;
-};
+// The modern Image takes the legacy attributes as an internal prop that its
+// public type leaves out.
+const ImageWithLegacyAttributes = Image as React.ForwardRefExoticComponent<
+  ImagePropsWithLegacyAttributes & React.RefAttributes<HTMLImageElement>
+>;
 
 function getInt(value: unknown): number | undefined {
   if (typeof value === "number") return value;
@@ -100,7 +101,8 @@ function withDeploymentId(src: string): string {
 }
 
 /**
- * The `<noscript>` image's src, srcSet and sizes. Ported from
+ * The image's src, srcSet and sizes, for the main `<img>` and its
+ * `<noscript>` fallback alike. Ported from
  * `generateImgAttrs` in Next.js packages/next/src/client/legacy/image.tsx.
  *
  * Unlike Next.js, a remote source without a custom loader is used as-is:
@@ -114,7 +116,7 @@ function generateLegacyImgAttrs(input: {
   quality: number | undefined;
   sizes: string | undefined;
   loader: ImageLoader | undefined;
-}): LegacyImgAttributes {
+}): LegacyImageAttributes {
   const { src, layout, width, quality, sizes, loader } = input;
   if (input.unoptimized || (!loader && isRemoteUrl(src))) {
     return { src: withDeploymentId(src), srcSet: undefined, sizes: undefined };
@@ -150,6 +152,7 @@ function LegacyImage(props: ImageProps): React.ReactElement {
     lazyBoundary: _lazyBoundary,
     ...rest
   } = props;
+  const { src: srcProp, sizes, unoptimized: unoptimizedProp, priority, loading, loader } = props;
 
   // Like Next.js, a missing or empty layout defaults to responsive when
   // `sizes` is set and intrinsic otherwise.
@@ -185,21 +188,55 @@ function LegacyImage(props: ImageProps): React.ReactElement {
   const w = typeof width === "string" ? parseInt(width, 10) : width;
   const h = typeof height === "string" ? parseInt(height, 10) : height;
 
+  const source = resolveImageSource({ src: srcProp, width: w, height: h });
+  const src = source.src;
+  let isLazy = !priority && (loading === "lazy" || loading === undefined);
+  let unoptimized = unoptimizedProp === true || __globallyUnoptimized;
+  if (isDataOrBlobUrl(src)) {
+    unoptimized = true;
+    isLazy = false;
+  }
+  const attributes = generateLegacyImgAttrs({
+    src,
+    unoptimized,
+    layout,
+    // getWidths() ignores the width of a fill image.
+    width: source.width,
+    quality: getInt(props.quality),
+    sizes,
+    loader,
+  });
+  // The main image picks its widths with the legacy rules too. Unoptimized
+  // images and remote ones without a loader keep the modern Image's handling
+  // (as-is, or remote pattern validation and CDN transforms).
+  const legacyAttributes = unoptimized || (!loader && isRemoteUrl(src)) ? undefined : attributes;
+
   const image =
     layout === "fill" ? (
-      <Image alt={alt ?? ""} fill style={modernStyle} onLoad={handleLoad} {...rest} />
+      <ImageWithLegacyAttributes
+        alt={alt ?? ""}
+        fill
+        style={modernStyle}
+        onLoad={handleLoad}
+        {...rest}
+        legacyAttributes={legacyAttributes}
+      />
     ) : (
-      <Image
+      <ImageWithLegacyAttributes
         alt={alt ?? ""}
         width={w}
         height={h}
         style={modernStyle}
         onLoad={handleLoad}
         {...rest}
+        legacyAttributes={legacyAttributes}
       />
     );
 
-  const noscript = renderNoscriptFallback(props, layout, modernStyle, w, h);
+  const noscript =
+    isLazy || props.placeholder === "blur"
+      ? renderNoscriptFallback(props, layout, modernStyle, source, unoptimized, isLazy, attributes)
+      : null;
   return noscript ? (
     <>
       {image}
@@ -223,21 +260,23 @@ function renderNoscriptFallback(
   props: ImageProps,
   layout: LegacyLayout,
   modernStyle: React.CSSProperties,
-  width: number | undefined,
-  height: number | undefined,
+  source: ReturnType<typeof resolveImageSource>,
+  unoptimized: boolean,
+  isLazy: boolean,
+  attributes: LegacyImageAttributes,
 ): React.ReactElement | null {
   const {
-    src: srcProp,
-    sizes,
-    unoptimized: unoptimizedProp,
-    priority,
     loading,
-    quality,
-    placeholder,
     loader,
     alt,
     className,
     // Consumed here or by the main image; never spread on the fallback.
+    src: _src,
+    sizes: _sizes,
+    unoptimized: _unoptimized,
+    priority: _priority,
+    quality: _quality,
+    placeholder: _placeholder,
     layout: _layout,
     objectFit: _objectFit,
     objectPosition: _objectPosition,
@@ -253,16 +292,7 @@ function renderNoscriptFallback(
     ...rest
   } = props;
 
-  const source = resolveImageSource({ src: srcProp, width, height });
   const src = source.src;
-
-  let isLazy = !priority && (loading === "lazy" || loading === undefined);
-  let unoptimized = unoptimizedProp === true || __globallyUnoptimized;
-  if (isDataOrBlobUrl(src)) {
-    unoptimized = true;
-    isLazy = false;
-  }
-  if (!isLazy && placeholder !== "blur") return null;
 
   // The main image renders nothing for a remote source that the image config
   // blocks in production, so neither does its fallback.
@@ -271,16 +301,6 @@ function renderNoscriptFallback(
   }
 
   const fill = layout === "fill";
-  const attributes = generateLegacyImgAttrs({
-    src,
-    unoptimized,
-    layout,
-    // getWidths() ignores the width of a fill image.
-    width: source.width,
-    quality: getInt(quality),
-    sizes,
-    loader,
-  });
 
   return (
     <noscript>
