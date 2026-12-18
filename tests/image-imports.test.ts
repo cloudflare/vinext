@@ -626,6 +626,18 @@ describe("vinext:image-imports — blur placeholder", () => {
       expect(block.includes(Buffer.from([0x25, 0x88]))).toBe(false);
     });
 
+    // Next.js's getSharp blocks every libvips loader but those of the formats
+    // it decodes, so a TIFF named `.jpg` never reaches the TIFF decoder.
+    it("refuses bytes in a format Next.js doesn't decode, whatever the extension", async () => {
+      const sharp = (await import("sharp")).default;
+      const tiff = await sharp({
+        create: { width: 8, height: 6, channels: 3, background: { r: 1, g: 2, b: 3 } },
+      })
+        .tiff()
+        .toBuffer();
+      await expect(getBlurImage(tiff, "jpeg", { width: 8, height: 6 }, options)).rejects.toThrow();
+    });
+
     it("reports a missing sharp in a build and leaves the data URL out", async () => {
       const buffer = fs.readFileSync(JPG_PATH);
       const result = await getBlurImage(

@@ -39,19 +39,41 @@ type SharpPipeline = {
   toBuffer(): Promise<Buffer>;
 };
 export type Sharp = (input: Buffer) => SharpPipeline;
+type SharpModule = Sharp & {
+  block(options: { operation: string[] }): void;
+  unblock(options: { operation: string[] }): void;
+};
 
 /**
  * Load `sharp` as the app at `root` resolves it, or null when it isn't
  * installed or can't load on this platform.
+ *
+ * Like Next.js's getSharp (server/image-optimizer/sharp.ts), every libvips
+ * loader is blocked except those for the formats Next.js decodes, so a file
+ * whose bytes aren't one of them (a TIFF named `.jpg`) never reaches another
+ * decoder.
  */
 export async function loadAppSharp(root: string): Promise<Sharp | null> {
+  let sharp: SharpModule;
   try {
     const resolved = createRequire(path.join(root, "package.json")).resolve("sharp");
-    const mod = (await import(pathToFileURL(resolved).href)) as { default?: Sharp };
-    return mod.default ?? (mod as unknown as Sharp);
+    const mod = (await import(pathToFileURL(resolved).href)) as { default?: SharpModule };
+    sharp = mod.default ?? (mod as unknown as SharpModule);
   } catch {
     return null;
   }
+  sharp.block({ operation: ["VipsForeignLoad"] });
+  sharp.unblock({
+    operation: [
+      "VipsForeignLoadHeif", // avif
+      "VipsForeignLoadJpeg",
+      "VipsForeignLoadNsgif",
+      "VipsForeignLoadPng",
+      "VipsForeignLoadSvg",
+      "VipsForeignLoadWebp",
+    ],
+  });
+  return sharp;
 }
 
 /**
