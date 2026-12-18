@@ -4236,6 +4236,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
             "vinext/dev-error-overlay": path.resolve(__dirname, "client", "dev-error-overlay"),
             "vinext/route-announcer": path.resolve(__dirname, "client", "route-announcer"),
             "vinext/html": path.resolve(__dirname, "server", "html"),
+            "vinext/pages-dev-react": path.resolve(__dirname, "server", "pages-dev-react"),
             ...(clientInjectModule === null
               ? {
                   "private-next-instrumentation-client":

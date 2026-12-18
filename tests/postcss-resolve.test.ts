@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import type { ViteDevServer } from "vite-plus";
-import { createIsolatedFixture, startFixtureServer } from "./helpers.js";
+import { createIsolatedFixture, startFixtureServer, testCacheDir } from "./helpers.js";
 
 describe("resolvePostcssStringPlugins", () => {
   let resolvePostcssStringPlugins: (typeof import("../packages/vinext/src/plugins/postcss.js"))["resolvePostcssStringPlugins"];
@@ -390,6 +390,7 @@ module.exports.postcss = true;`,
 
     const server = await createServer({
       root: tmpDir,
+      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins: [vinext()],
       server: { port: 0 },
@@ -679,6 +680,7 @@ describe("postcss.config.json precedence", () => {
         process.chdir(path.join(root, "search-dir"));
         const server = await createServer({
           root,
+          cacheDir: testCacheDir(root),
           configFile: false,
           plugins: [vinext()],
           css: { postcss: searchPath },
