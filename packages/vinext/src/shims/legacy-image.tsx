@@ -273,7 +273,7 @@ function isBlockedRemoteImage(src: string, unoptimized: boolean, loader: unknown
   );
 }
 
-function LegacyImage(props: ImageProps): React.ReactElement | null {
+function LegacyImage(props: ImageProps): React.ReactElement {
   const {
     layout: layoutProp,
     objectFit,
@@ -320,7 +320,8 @@ function LegacyImage(props: ImageProps): React.ReactElement | null {
   // is kept.
   const source = resolveImageSource({ src: props.src });
   // The main image renders nothing for a blocked source, so neither do its
-  // wrapper and fallback.
+  // wrapper and fallback. An empty fragment, not null: `next/legacy/image`'s
+  // type returns an element.
   if (
     isBlockedRemoteImage(
       source.src,
@@ -328,7 +329,7 @@ function LegacyImage(props: ImageProps): React.ReactElement | null {
       rest.loader,
     )
   ) {
-    return null;
+    return <></>;
   }
   const { wrapperStyle, sizerStyle, sizerSvgUrl } = getLegacyWrapper(
     layout,
