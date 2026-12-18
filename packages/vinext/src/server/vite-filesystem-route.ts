@@ -69,6 +69,8 @@ export async function serveViteFilesystemRoute(
 
 // The production server ignores Range and validators when middleware set a
 // status other than 200, and sends the file with that status.
+const NO_BODY_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
+
 const STATUS_OVERRIDE_IGNORED_REQUEST_HEADERS = [
   "if-match",
   "if-modified-since",
@@ -113,6 +115,13 @@ export function createViteStaticFileHost(
   middlewares: readonly Connect.NextHandleFunction[],
 ): NodeStaticFileHost {
   return async (req, res, file) => {
+    if (NO_BODY_STATUSES.has(file.status)) {
+      // Like the production server, a no-body status from middleware ends
+      // without the file's body, which Vite's middlewares would always send.
+      res.writeHead(file.status, toStagedHeaders(file.headers));
+      res.end();
+      return true;
+    }
     const overridesStatus = file.status !== 200;
     let requestHeaders = file.requestHeaders;
     if (overridesStatus) {

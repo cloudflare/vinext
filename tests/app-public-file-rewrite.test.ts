@@ -21,6 +21,7 @@ async function readFile(res: Response) {
     body: await res.text(),
     contentType: res.headers.get("content-type"),
     authHeader: res.headers.get("x-auth-page"),
+    contentRange: res.headers.get("content-range"),
   };
 }
 
@@ -37,6 +38,7 @@ function definePublicFileRewriteTests(getBaseUrl: () => string) {
       body: expect.stringContaining("static no-access page"),
       contentType: expect.stringContaining("text/html"),
       authHeader: "1",
+      contentRange: null,
     });
   });
 
@@ -46,7 +48,14 @@ function definePublicFileRewriteTests(getBaseUrl: () => string) {
       body: "auth notes\n",
       contentType: expect.stringContaining("text/plain"),
       authHeader: "1",
+      // A configured Content-Range is not sent with the whole file.
+      contentRange: null,
     });
+  });
+
+  it("ends a middleware rewrite to a public file with a no-body status without the body", async () => {
+    const res = await fetch(`${getBaseUrl()}/auth/reset`);
+    expect({ status: res.status, body: await res.text() }).toEqual({ status: 205, body: "" });
   });
 }
 
