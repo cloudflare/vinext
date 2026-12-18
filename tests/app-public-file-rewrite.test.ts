@@ -7,6 +7,7 @@
 // https://github.com/vercel/next.js/blob/canary/test/e2e/custom-routes/custom-routes.test.ts
 import fs from "node:fs/promises";
 import type http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { createBuilder, preview, type PreviewServer, type ViteDevServer } from "vite";
@@ -54,8 +55,27 @@ function definePublicFileRewriteTests(getBaseUrl: () => string) {
   });
 
   it("ends a middleware rewrite to a public file with a no-body status without the body", async () => {
-    const res = await fetch(`${getBaseUrl()}/auth/reset`);
-    expect({ status: res.status, body: await res.text() }).toEqual({ status: 205, body: "" });
+    // fetch() and node:http interpret a 205 themselves, so read the bytes
+    // the server sends.
+    const { hostname, port } = new URL(getBaseUrl());
+    const raw = await new Promise<string>((resolve, reject) => {
+      let data = "";
+      const socket = net.connect(Number(port), hostname, () => {
+        socket.write(
+          `GET /auth/reset HTTP/1.1\r\nHost: ${hostname}:${port}\r\nConnection: close\r\n\r\n`,
+        );
+      });
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => (data += chunk));
+      socket.on("end", () => resolve(data));
+      socket.on("error", reject);
+    });
+    const separator = raw.indexOf("\r\n\r\n");
+    const res = {
+      status: Number(raw.split(" ")[1]),
+      body: raw.slice(separator + 4),
+    };
+    expect(res).toEqual({ status: 205, body: "" });
   });
 }
 

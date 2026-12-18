@@ -118,7 +118,11 @@ export function createViteStaticFileHost(
     if (NO_BODY_STATUSES.has(file.status)) {
       // Like the production server, a no-body status from middleware ends
       // without the file's body, which Vite's middlewares would always send.
-      res.writeHead(file.status, toStagedHeaders(file.headers));
+      // Node frames 204 and 304 without a body itself; an explicit empty
+      // length keeps it from framing a 205 as chunked.
+      const headers = toStagedHeaders(file.headers);
+      if (file.status === 205) headers["content-length"] = "0";
+      res.writeHead(file.status, headers);
       res.end();
       return true;
     }
