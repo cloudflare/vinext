@@ -336,7 +336,11 @@ import {
   createGoogleFontsPlugin,
   createLocalFontsPlugin,
 } from "./plugins/fonts.js";
-import { createFontCssPlugin, createFontCssStore } from "./plugins/font-css.js";
+import {
+  createFontCssPlugin,
+  createFontCssStore,
+  FONT_CSS_MODULE_ID_RE,
+} from "./plugins/font-css.js";
 import { computeClientRuntimeMetadata } from "./utils/client-runtime-metadata.js";
 import {
   VINEXT_CLIENT_ENTRY_MANIFEST,
@@ -6618,7 +6622,11 @@ export const loadServerActionClient = ${
 
       transform: {
         filter: {
-          id: /\.(?:css|scss|sass|less|styl|stylus)(?:\?|$)/i,
+          id: {
+            include: /\.(?:css|scss|sass|less|styl|stylus)(?:\?|$)/i,
+            // A font CSS module names the files its preloads import.
+            exclude: FONT_CSS_MODULE_ID_RE,
+          },
           code: "url(",
         },
         handler(code, id) {

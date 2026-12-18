@@ -131,6 +131,29 @@ async function fontCssReferences(baseUrl: string) {
   };
 }
 
+// `/c`'s font has two byte-identical files, which a build emits as one. Each
+// font file its linked CSS loads must serve, and be one the document and the
+// Link header preload, or the browser fetches it a second time.
+async function cssFontFiles(baseUrl: string, pathname: string) {
+  const res = await fetch(`${baseUrl}${pathname}`);
+  const html = await res.text();
+  const { css } = await documentCss(baseUrl, html);
+  const hrefs = (tags: Iterable<RegExpMatchArray>) => new Set([...tags].map(([, href]) => href));
+  const documentPreloads = hrefs(
+    html.matchAll(/<link rel="preload"(?=[^>]*as="font")[^>]*href="([^"]+)"/g),
+  );
+  const linkPreloads = hrefs((res.headers.get("link") ?? "").matchAll(/<([^>]+)>;[^,]*as=font/g));
+  const files = [...hrefs(css.matchAll(/url\(\s*["']?([^"')]+\.woff2)/g))];
+  expect(files.length).toBeGreaterThan(0);
+  return Promise.all(
+    files.map(async (file) => ({
+      file,
+      status: (await fetch(new URL(file, baseUrl))).status,
+      preloaded: documentPreloads.has(file) && linkPreloads.has(file),
+    })),
+  );
+}
+
 const EXPECTED_FONT_CSS_REFERENCES = {
   sharedVariableOnRoot: ["rootFont"],
   fontFaceInDocument: 0,
@@ -236,6 +259,11 @@ describe("App Router next/font is scoped to the requested route (production)", (
 
   it("links server font CSS from the document and payloads instead of carrying its rules", async () => {
     expect(await fontCssReferences(baseUrl)).toEqual(EXPECTED_FONT_CSS_REFERENCES);
+  });
+
+  it("preloads the font files its linked CSS loads, byte-identical ones included", async () => {
+    const files = await cssFontFiles(baseUrl, "/c");
+    expect(files.filter(({ status, preloaded }) => status !== 200 || !preloaded)).toEqual([]);
   });
 });
 

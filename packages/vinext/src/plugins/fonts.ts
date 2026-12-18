@@ -58,7 +58,9 @@ import { ASSET_PREFIX_URL_DIR } from "../utils/asset-prefix.js";
 import { fontOwnerKey } from "../build/font-owner-manifest.js";
 import { getGoogleFontCss } from "vinext/shims/font-google-base";
 import { getLocalFontCss } from "vinext/shims/font-local";
+import { escapeCSSString } from "vinext/shims/font-utils";
 import { fnv1a64 } from "../utils/hash.js";
+import { escapeRegExp } from "../utils/regex.js";
 import {
   canUseFontCssModule,
   fontCssOwnerFile,
@@ -931,7 +933,18 @@ export function createGoogleFontsPlugin(
                 },
               },
             });
-            moduleCss.push(css.split(servedRoot).join(relativeFontCssUrl(ownerFile, cacheDir)));
+            // Google's CSS names each file by an unquoted `url()`. The
+            // relative path to the cache can hold spaces or parentheses (an
+            // owner outside the root, another Windows drive), so it is quoted,
+            // as the local loader quotes its files.
+            const cacheUrl = relativeFontCssUrl(ownerFile, cacheDir);
+            moduleCss.push(
+              css.replace(
+                new RegExp(String.raw`url\((['"]?)${escapeRegExp(servedRoot)}/([^'")]*)\1\)`, "g"),
+                (_, _quote: string, file: string) =>
+                  `url('${escapeCSSString(`${cacheUrl}/${file}`)}')`,
+              ),
+            );
             cssModuleOwnerKey = ownerKey;
           }
 

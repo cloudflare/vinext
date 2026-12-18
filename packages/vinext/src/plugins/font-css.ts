@@ -31,6 +31,16 @@ import { stripViteModuleQuery } from "../utils/path.js";
 const FONT_CSS_SUFFIX = ".__vinext_font.css";
 const FONT_CSS_LINKS_SUFFIX = ".__vinext_font.js";
 
+/**
+ * The id of a font CSS module. Its `url()`s name the files its owner's
+ * preloads import, so they keep the URLs Vite gives those imports: byte-
+ * identical font files share one emitted file, as in Next.js, whose font
+ * loader names files by content hash. `vinext:css-url-assets-mark` leaves them
+ * alone, or a reference restored to a sibling file would name a URL no
+ * preload names, and that only the server output holds.
+ */
+export const FONT_CSS_MODULE_ID_RE = /\.__vinext_font\.css(?:[?#]|$)/;
+
 export type FontCssLoaderKind = "google" | "local";
 
 /** The order in which an owner's stylesheet holds each loader's rules. */

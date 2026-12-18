@@ -1747,6 +1747,51 @@ describe("Google font CSS modules", () => {
     expect(result?.code).toMatch(/import __vinext_google_font_preload_0_ from /);
     expect(result?.code).toContain("registerFontCss as __vinext_registerFontCss_google_ ");
   });
+
+  it("names the cached files by valid CSS URLs from an owner outside a root with spaces", async () => {
+    // An owner outside the root (a workspace package) reaches the cache
+    // through the root's own path, here with a space and parentheses in it,
+    // which an unquoted `url()` can't hold.
+    const spacedRoot = path.join(import.meta.dirname, ".test-font-root css (module)");
+    const ownerFile = path.join(import.meta.dirname, ".test-font-outside-owner", "fonts.ts");
+    try {
+      const store = createFontCssStore();
+      const plugin = createGoogleFontsPlugin("/shims/font-google.js", "/shims", {
+        store,
+        fontUtilsPath: "/shims/font-utils.js",
+      });
+      initPlugin(plugin, { command: "build", root: spacedRoot });
+      mockGoogleFontsCSS(
+        "/* latin */\n@font-face { font-family: 'Inter'; src: url(https://fonts.gstatic.com/s/inter/v1/a.woff2) format('woff2'); }",
+      );
+      mockGoogleFontFiles();
+
+      const code = [
+        `import { Inter } from 'next/font/google';`,
+        `const inter = Inter({ weight: '400', subsets: ['latin'], _vinextOwner: "../fonts.ts" });`,
+      ].join("\n");
+      await unwrapHook(plugin.transform).call(
+        { environment: { name: "rsc", config: { root: spacedRoot, build: {} } } },
+        code,
+        ownerFile,
+      );
+
+      const css = store.get(toSlash(ownerFile))?.get("google") ?? "";
+      // Each `url(` must open a quoted string or a URL token: no whitespace,
+      // quotes or parentheses unescaped (CSS Syntax §4.3.6).
+      const urls = [...css.matchAll(/url\(/g)].map(({ index }) => {
+        const match = /^url\((?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|([^\s"'()\\]*))\)/.exec(
+          css.slice(index),
+        );
+        expect(match, css.slice(index, index + 120)).not.toBeNull();
+        return (match![1] ?? match![2] ?? match![3]).replace(/\\(.)/g, "$1");
+      });
+      expect(urls).toHaveLength(1);
+      expect(fs.existsSync(path.resolve(path.dirname(ownerFile), urls[0]))).toBe(true);
+    } finally {
+      fs.rmSync(spacedRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 // ── fetchAndCacheFont integration ─────────────────────────────
