@@ -98,16 +98,15 @@ When the run is part of an automated triage workflow with no chat (an Alcora ste
 - For `reproduced`, put what Next.js does in `expected` and what Vinext does in `observed`, and the root-cause hypothesis and its chokepoint files in `suspected_areas`. For other verdicts, fill them in only as far as you established them. Put the "Needs info" details in `questions`.
 - Map the verdicts above to the report's `verdict`:
 
-| Verdict above                                                                                                | Report `verdict`                                                        |
-| ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
-| Valid bug                                                                                                    | `reproduced`                                                            |
-| Parity / not a bug, Documented limitation, Upstream, App-owned, Misconfiguration, Accepted gap / declined    | `not_a_bug`, with the finer verdict named in `explanation` and `labels` |
-| Already fixed, or a reproduction was run and couldn't be made to fail (section 4)                            | `not_reproduced`                                                        |
-| Outdated: a bug, or a request that has already shipped                                                       | `not_reproduced`, saying it no longer applies in `explanation`          |
-| Outdated: a request that was superseded, is about something gone, or is an old report that never said enough | `not_a_bug`, with "outdated" named in `explanation` and `labels`        |
-| Duplicate                                                                                                    | `duplicate`, naming the canonical issue in `explanation` and `comment`  |
-| Needs info                                                                                                   | `needs_info`                                                            |
-| Inconclusive (couldn't be probed here)                                                                       | `inconclusive`                                                          |
+| Verdict above                                                                                             | Report `verdict`                                                        |
+| --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Valid bug                                                                                                 | `reproduced`                                                            |
+| Parity / not a bug, Documented limitation, Upstream, App-owned, Misconfiguration, Accepted gap / declined | `not_a_bug`, with the finer verdict named in `explanation` and `labels` |
+| Already fixed, or a reproduction was run and couldn't be made to fail (section 4)                         | `not_reproduced`                                                        |
+| Outdated (section 2), whether a bug or a request                                                          | `not_reproduced`, saying it no longer applies and why in `explanation`  |
+| Duplicate                                                                                                 | `duplicate`, naming the canonical issue in `explanation` and `comment`  |
+| Needs info                                                                                                | `needs_info`                                                            |
+| Inconclusive (couldn't be probed here)                                                                    | `inconclusive`                                                          |
 
 `inconclusive` means it couldn't be tried in this sandbox. Never report it as `not_reproduced`.
 
