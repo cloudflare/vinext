@@ -14,7 +14,7 @@ import vinext from "../packages/vinext/src/index.js";
 import path from "node:path";
 import fs from "node:fs/promises";
 import os from "node:os";
-import { APP_FIXTURE_DIR, startFixtureServer, fetchHtml, testCacheDir } from "./helpers.js";
+import { APP_FIXTURE_DIR, startFixtureServer, fetchHtml } from "./helpers.js";
 
 // ── App Router: node_modules CSS import ─────────────────────
 
@@ -130,7 +130,6 @@ export default function Page() {
 
     server = await createServer({
       root: tmpDir,
-      cacheDir: testCacheDir(tmpDir),
       configFile: false,
       plugins,
       optimizeDeps: { holdUntilCrawlEnd: true },

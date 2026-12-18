@@ -25,14 +25,19 @@ let server: ViteDevServer | undefined;
 let child: ChildProcess | undefined;
 
 function createProject(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-vite-dev-lifecycle-"));
-  roots.push(root);
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-vite-dev-lifecycle-"));
+  roots.push(parent);
+  // The workspace node_modules is linked one level above the project, where
+  // Node still resolves it. Vite's default cacheDir, <root>/node_modules/.vite,
+  // then is the project's own instead of the shared workspace node_modules,
+  // where parallel test files would re-optimize into the same deps directories.
   fs.symlinkSync(
     path.resolve(import.meta.dirname, "../node_modules"),
-    path.join(root, "node_modules"),
+    path.join(parent, "node_modules"),
     "junction",
   );
-  fs.mkdirSync(path.join(root, "pages"));
+  const root = path.join(parent, "app");
+  fs.mkdirSync(path.join(root, "pages"), { recursive: true });
   fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
   fs.writeFileSync(
     path.join(root, "pages/index.tsx"),

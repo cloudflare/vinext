@@ -6,7 +6,7 @@ import { createBuilder, createServer, type Plugin, type ViteDevServer } from "vi
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { toSlash } from "pathslash";
 import vinext from "../packages/vinext/src/index.js";
-import { sourceVinextWorkerDeps, testCacheDir } from "./helpers.js";
+import { sourceVinextWorkerDeps } from "./helpers.js";
 import { symlinkDir } from "./symlink-dir.js";
 
 type BuiltHandler = (request: Request) => Promise<Response>;
@@ -114,7 +114,6 @@ describe("optimizePackageImports extensionless re-exports", () => {
 
     server = await createServer({
       root,
-      cacheDir: testCacheDir(root),
       configFile: false,
       plugins: createPlugins(root, transformed),
       server: { port: 0 },
@@ -212,7 +211,6 @@ export function Box({ children }) { return createElement("div", null, children);
     };
     server = await createServer({
       root,
-      cacheDir: testCacheDir(root),
       configFile: false,
       plugins: [
         ...createPlugins(root, transformed),

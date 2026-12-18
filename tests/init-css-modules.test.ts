@@ -38,6 +38,7 @@ it("preserves @extend declarations and default CSS Module exports in dev", async
   try {
     const server = await createServer({
       root,
+      cacheDir: path.join(root, ".vite-cache"),
       logLevel: "silent",
       server: { host: "127.0.0.1", port: 0 },
     });
