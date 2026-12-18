@@ -77,19 +77,29 @@ describe("styled-jsx compatibility plugin", () => {
     );
   });
 
-  it("prebundles Next's styled-jsx runtime for the dev client from the resolved root", () => {
+  it("prebundles Next's styled-jsx runtime for the dev client and SSR from the resolved root", () => {
     const { root } = createPnpmStyleFixture();
     const initialRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vinext-no-next-"));
     temporaryDirectories.push(initialRoot);
     type TestConfig = {
       root: string;
       command: "serve" | "build";
-      environments: Record<string, { optimizeDeps: { include?: string[] } }>;
+      environments: Record<
+        string,
+        {
+          optimizeDeps: { include?: string[]; rolldownOptions?: { external?: string[] } };
+          resolve: { external: string[] | true };
+        }
+      >;
     };
     const createConfig = (command: TestConfig["command"]): TestConfig => ({
       root,
       command,
-      environments: { client: { optimizeDeps: {} }, ssr: { optimizeDeps: {} } },
+      environments: {
+        client: { optimizeDeps: {}, resolve: { external: [] } },
+        // The Node dev server loads React natively in SSR.
+        ssr: { optimizeDeps: {}, resolve: { external: ["react", "react-dom"] } },
+      },
     });
 
     const devConfig = createConfig("serve");
@@ -103,8 +113,17 @@ describe("styled-jsx compatibility plugin", () => {
       "next > styled-jsx",
       "next > styled-jsx/style",
     ]);
-    expect(devConfig.environments.ssr.optimizeDeps.include).toBeUndefined();
+    expect(devConfig.environments.client.optimizeDeps.rolldownOptions).toBeUndefined();
+    // The dev SSR module runner can't evaluate CommonJS either. Its prebundle
+    // leaves React to the renderer's native instance.
+    expect(devConfig.environments.ssr.optimizeDeps.include).toEqual([
+      "next > styled-jsx",
+      "next > styled-jsx/style",
+    ]);
+    expect(devConfig.environments.ssr.optimizeDeps.rolldownOptions?.external).toEqual(["react"]);
     expect(buildConfig.environments.client.optimizeDeps.include).toBeUndefined();
+    expect(buildConfig.environments.ssr.optimizeDeps.include).toBeUndefined();
+    expect(buildConfig.environments.ssr.optimizeDeps.rolldownOptions).toBeUndefined();
   });
 
   it("leaves ordinary style tags untouched when Next is not installed", async () => {
@@ -262,6 +281,37 @@ describe("styled-jsx compatibility plugin", () => {
     expect(result.code).toContain('from "styled-jsx/style"');
     expect(result.code).toContain("button.jsx-");
     expect(result.code).not.toContain("styled-jsx/css");
+  });
+
+  it("registers styled-jsx's runtime from server modules only", async () => {
+    const plugin = createStyledJsxPlugin(process.cwd());
+    const transformHook = plugin.transform as {
+      handler(this: unknown, source: string, id: string): Promise<{ code: string }>;
+    };
+    const resolveId = plugin.resolveId as { handler(source: string): Promise<string | null> };
+    const load = plugin.load as { handler(id: string): string };
+    const source = "export default function Page() { return <style jsx>{`p{color:red}`}</style>; }";
+    const transformIn = (name: string, consumer: "client" | "server") =>
+      transformHook.handler.call(
+        { environment: { name, config: { consumer } } },
+        source,
+        "/app/page.js",
+      );
+    const registration = 'import "virtual:vinext-styled-jsx-registry";';
+
+    expect((await transformIn("ssr", "server")).code).toContain(registration);
+    expect((await transformIn("client", "client")).code).not.toContain(registration);
+    expect((await transformIn("rsc", "server")).code).not.toContain(registration);
+
+    const resolved = await resolveId.handler("virtual:vinext-styled-jsx-registry");
+    expect(resolved).toBe("\0virtual:vinext-styled-jsx-registry");
+    const registryModule = load.handler(resolved!);
+    expect(registryModule).toContain(
+      'import { StyleRegistry, createStyleRegistry } from "styled-jsx";',
+    );
+    expect(registryModule).toContain(
+      "registerStyledJsxRuntime({ StyleRegistry, createStyleRegistry });",
+    );
   });
 
   it("transforms global style tags", async () => {

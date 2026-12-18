@@ -32,6 +32,11 @@ import {
   type RenderPageEnhancers,
   runDocumentRenderPage,
 } from "./pages-document-initial-props.js";
+import {
+  createPagesStyleRegistry,
+  renderPagesStyledJsxStyles,
+  type StyledJsxRuntime,
+} from "./pages-styled-jsx.js";
 import { fnv1a52 } from "../utils/hash.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
@@ -179,6 +184,12 @@ type RenderPagesPageResponseOptions = {
    */
   enhancePageElement?: ((opts: RenderPageEnhancers) => ReactNode) | undefined;
   DocumentComponent: ComponentType | null;
+  /**
+   * styled-jsx's runtime, or null when no loaded module uses styled-jsx. Each
+   * render collects its `<style jsx>` rules in a fresh registry and writes
+   * them into the head, like Next.js.
+   */
+  styledJsx?: StyledJsxRuntime | null;
   err?: Error;
   flushPreloads?: (() => Promise<void> | void) | undefined;
   fontLinkHeader: string;
@@ -593,10 +604,12 @@ export async function renderPagesPageResponse(
   // `withScriptNonce` and `styles` rendering) lives in the shared helper so
   // prod and dev stay in lockstep.
   const traceDocument = options.traceDocument ?? ((callback) => callback());
+  const styleRegistry = createPagesStyleRegistry(options.styledJsx);
   const documentResult = await traceDocument(async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent: options.DocumentComponent,
       enhancePageElement: options.enhancePageElement,
+      styleRegistry,
       renderToReadableStream: options.renderToReadableStream,
       // Render the collected `styles` fragment with the plain stream renderer
       // rather than the full `<Document>` shell renderer — the styles tree is a
@@ -635,8 +648,13 @@ export async function renderPagesPageResponse(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
+      const pageTree = React.createElement(
+        React.Fragment,
+        null,
+        options.createPageElement(renderProps),
+      );
       const pageElement = withScriptNonce(
-        React.createElement(React.Fragment, null, options.createPageElement(renderProps)),
+        styleRegistry?.wrap(pageTree) ?? pageTree,
         options.scriptNonce,
         options.initialStylesheetHrefs,
       );
@@ -673,9 +691,18 @@ export async function renderPagesPageResponse(
   // `styles` returned by `_document.getInitialProps()` (e.g. collected
   // styled-components / emotion <style> tags) is already rendered to a string
   // by the shared helper, ready to merge into the SSR head.
-  if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
+  // Without a `getInitialProps` of its own, the document's `styles` are the
+  // styled-jsx rules the body's shell registered (Next.js's default
+  // `getInitialProps` does the same).
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : await renderPagesStyledJsxStyles(styleRegistry, options.scriptNonce, async (element) =>
+          readStreamAsText(await options.renderToReadableStream(element)),
+        );
+  if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
-    tailHeadHTML += documentRenderPage.stylesHTML;
+    tailHeadHTML += stylesHTML;
   }
   const { prefix: shellPrefix, suffix: shellSuffix } = await buildPagesShellHtml(
     fontHeadHTML,

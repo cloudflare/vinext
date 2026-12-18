@@ -120,6 +120,11 @@ import {
 } from "./pages-execution-tracing.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
+import {
+  createPagesStyleRegistry,
+  renderPagesStyledJsxStyles,
+  type StyledJsxRuntime,
+} from "./pages-styled-jsx.js";
 
 type PagesDevReact = typeof import("./pages-dev-react.js");
 type RenderToReadableStream = PagesDevReact["renderToReadableStream"];
@@ -133,6 +138,18 @@ type RenderToReadableStream = PagesDevReact["renderToReadableStream"];
  */
 function loadPagesDevReact(runner: ModuleImporter): Promise<PagesDevReact> {
   return runner.import("vinext/pages-dev-react") as Promise<PagesDevReact>;
+}
+
+/**
+ * The styled-jsx runtime registered in the module runner by the compiled
+ * `<style jsx>` modules loaded so far (the page, `_app` and `_document` load
+ * before their render), or null when none uses styled-jsx.
+ */
+async function loadPagesDevStyledJsx(runner: ModuleImporter): Promise<StyledJsxRuntime | null> {
+  const registry = (await runner.import(
+    "vinext/shims/styled-jsx-registry",
+  )) as typeof import("vinext/shims/styled-jsx-registry");
+  return registry.getStyledJsxRuntime();
 }
 
 /**
@@ -376,6 +393,8 @@ async function streamPageToResponseImpl(
     /** Keep a response Content-Type set before rendering a notFound page. */
     preserveExistingContentType?: boolean;
     onDocumentBody?: (stream: ReadableStream<Uint8Array>) => void;
+    /** styled-jsx's runtime, or null when no loaded module uses styled-jsx. */
+    styledJsx?: StyledJsxRuntime | null;
   },
 ): Promise<void> {
   const {
@@ -398,8 +417,10 @@ async function streamPageToResponseImpl(
     bufferBodyBeforeHeaders = false,
     preserveExistingContentType = false,
     onDocumentBody,
+    styledJsx,
   } = options;
   const { React, renderToReadableStream } = await loadPagesDevReact(runner);
+  const styleRegistry = createPagesStyleRegistry(styledJsx);
 
   // Custom `_document.getInitialProps()` may opt in to wrapping the page tree
   // via `ctx.renderPage({ enhanceApp, enhanceComponent })` (e.g. styled-
@@ -412,6 +433,7 @@ async function streamPageToResponseImpl(
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent,
       enhancePageElement,
+      styleRegistry,
       renderToReadableStream,
       renderStylesToString: (styles) => renderToStringAsync(renderToReadableStream, styles),
       scriptNonce,
@@ -431,7 +453,7 @@ async function streamPageToResponseImpl(
     } else {
       // Start the body render before collecting its head state, then let the
       // tracing adapter keep the span alive without delaying the response.
-      bodyStream = await renderToReadableStream(element);
+      bodyStream = await renderToReadableStream(styleRegistry?.wrap(element) ?? element);
     }
 
     if (documentRenderPage.status === "skipped") {
@@ -466,9 +488,17 @@ async function streamPageToResponseImpl(
   const streamBodyMarker = `<!--VINEXT_STREAM_BODY:${ssrHeadMarkerId}-->`;
   const documentToken = createDocumentPlaceholderToken();
   let tailHeadHTML = getTailHeadHTML?.() ?? "";
-  if (documentRenderPage.status === "rendered" && documentRenderPage.stylesHTML) {
+  // Without a `getInitialProps` of its own, the document's `styles` are the
+  // styled-jsx rules the body's shell registered, as in production.
+  const stylesHTML =
+    documentRenderPage.status === "rendered"
+      ? documentRenderPage.stylesHTML
+      : await renderPagesStyledJsxStyles(styleRegistry, scriptNonce, (styles) =>
+          renderToStringAsync(renderToReadableStream, styles),
+        );
+  if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
-    tailHeadHTML += documentRenderPage.stylesHTML;
+    tailHeadHTML += stylesHTML;
   }
 
   // Build the document shell with a placeholder for the body
@@ -1843,6 +1873,7 @@ export function createSSRHandler(
           url,
           server,
           runner,
+          styledJsx: await loadPagesDevStyledJsx(runner),
           fontHeadHTML,
           assetHeadHTML,
           scripts: allScripts,
@@ -2188,6 +2219,7 @@ async function renderErrorPage(
       };
 
       const element = createErrorElement(AppComponent, ErrorComponent);
+      const styledJsx = await loadPagesDevStyledJsx(runner);
       const headShim = await importModule(runner, "next/head");
       if (typeof headShim.resetSSRHead === "function") headShim.resetSSRHead();
       const responseHeaders = typeof res.getHeaders === "function" ? res.getHeaders() : undefined;
@@ -2247,6 +2279,7 @@ async function renderErrorPage(
           url,
           server,
           runner,
+          styledJsx,
           fontHeadHTML: "",
           assetHeadHTML,
           scripts: errorScripts,
@@ -2285,10 +2318,14 @@ async function renderErrorPage(
             : undefined,
         });
       } else {
+        const styleRegistry = createPagesStyleRegistry(styledJsx);
         const bodyHtml = await tracePagesDocument(errorPage, () =>
-          renderToStringAsync(renderToReadableStream, element),
+          renderToStringAsync(renderToReadableStream, styleRegistry?.wrap(element) ?? element),
         );
         const traceMetaHTML = getClientTraceMetadataHTML(context.clientTraceMetadata);
+        const stylesHTML = await renderPagesStyledJsxStyles(styleRegistry, scriptNonce, (styles) =>
+          renderToStringAsync(renderToReadableStream, styles),
+        );
         const protectedAssetMarker = `data-vinext-document-asset-props-protected-${randomUUID()}`;
         const protectAssetTags = (assetHtml: string): string =>
           markDocumentAssetPropsProtectedTags(assetHtml, protectedAssetMarker);
@@ -2308,6 +2345,7 @@ async function renderErrorPage(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   ${assetHeadHTML}
   ${traceMetaHTML}
+  ${stylesHTML}
 </head>
 <body>
   <div id="__next">${protectAssetTags(bodyHtml)}</div>

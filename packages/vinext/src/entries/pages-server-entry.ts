@@ -565,6 +565,7 @@ import { resetSSRHead, getSSRHeadHTML, setDocumentInitialHead } from "next/head"
 import { flushPreloads } from "next/dynamic";
 import Router, { setSSRContext, wrapWithRouterContext, getPagesNavigationIsReadyFromSerializedState } from "next/router";
 import __DefaultPagesApp from "next/app";
+import { getStyledJsxRuntime as __getStyledJsxRuntime } from "vinext/shims/styled-jsx-registry";
 import "vinext/shims/cache-request-state";
 import { configureMemoryCacheHandler as __configureMemoryCacheHandler } from "vinext/shims/cache-handler";
 import { registerConfiguredCacheAdapters as __registerConfiguredCacheAdapters } from "virtual:vinext-cache-adapters";
@@ -837,6 +838,7 @@ function __createRenderPage() {
   },
   AppComponent,
   DocumentComponent,
+  getStyledJsxRuntime: __getStyledJsxRuntime,
   });
 }
 ${instrumentationPath ? "let _renderPage;" : "const _renderPage = __createRenderPage();"}
