@@ -546,12 +546,15 @@ describe("postcss.config.json precedence", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("defers to a package.json postcss key even when it is null, as Turbopack does", async () => {
+  it("rejects a null package.json postcss key, as Turbopack does", async () => {
+    // Turbopack selects package.json whenever the key is present
+    // (turbopack-core/src/resolve/mod.rs), then reads `config.plugins` of null
+    // (turbopack-node/js/src/transforms/postcss.ts).
     const { resolvePostcssStringPlugins } =
       await import("../packages/vinext/src/plugins/postcss.js");
     await expect(
       resolvePostcssStringPlugins(path.join(fixture, "package-field-null")),
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow(/`postcss` key is null/);
   });
 
   it("ignores a package.json postcss field above the project, as Turbopack does", async () => {
@@ -597,6 +600,47 @@ describe("postcss.config.json precedence", () => {
     await expect(resolvePostcssStringPlugins(path.join(fixture, "plugins-null"))).rejects.toThrow(
       /`plugins` must be an object or an array/,
     );
+  });
+
+  it("rejects a falsy array entry, which Turbopack passes on to PostCSS", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "plugins-falsy-entry")),
+    ).rejects.toThrow(/false is not a PostCSS plugin/);
+  });
+
+  it("accepts the escapes and identifiers JSON5 allows", async () => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    const resolved = await resolvePostcssStringPlugins(path.join(fixture, "valid-json5-escapes"));
+    const options = {
+      hex: "A",
+      unicode: "B",
+      quote: "'",
+      nul: "\0",
+      other: "q",
+      continued: "ab",
+      $_ida: -16,
+    };
+    expect(resolved?.plugins).toEqual([
+      expect.objectContaining({ postcssPlugin: `options-plugin:${JSON.stringify([options])}` }),
+    ]);
+  });
+
+  it.each([
+    ["a sign apart from its number", "sign-space"],
+    ["a \\u{...} escape", "code-point-escape"],
+    ["a \\8 escape", "digit-escape"],
+    ["a legacy octal escape", "octal-escape"],
+    ["a parenthesized value", "parenthesized"],
+    ["a \\u{...} escape in an identifier", "identifier-escape"],
+  ])("rejects %s, which JSON5 doesn't allow", async (_name, dir) => {
+    const { resolvePostcssStringPlugins } =
+      await import("../packages/vinext/src/plugins/postcss.js");
+    await expect(
+      resolvePostcssStringPlugins(path.join(fixture, "invalid-json5", dir)),
+    ).rejects.toThrow(/Failed to parse/);
   });
 
   it.each([
