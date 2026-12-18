@@ -169,9 +169,6 @@ export async function serveStaticFileSignalOnNodeHost(
 
   const headers = new Headers(response.headers);
   for (const name of STATIC_FILE_REPRESENTATION_HEADERS) headers.delete(name);
-  // The file's own representation decides its range, as on the production
-  // server, which omits an application Content-Range too.
-  headers.delete("content-range");
   const served = await (host as NodeStaticFileHost)(node.req, node.res, {
     urlPathname,
     headers,

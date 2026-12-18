@@ -5,7 +5,7 @@ export default {
   async headers() {
     return [
       { source: "/auth/:path*", headers: [{ key: "x-auth-page", value: "1" }] },
-      // The file's own representation decides its range.
+      // Sent with the whole file; a range response sends the file's own range.
       { source: "/auth/notes", headers: [{ key: "content-range", value: "bytes 0-1/2" }] },
     ];
   },

@@ -49,8 +49,20 @@ function definePublicFileRewriteTests(getBaseUrl: () => string) {
       body: "auth notes\n",
       contentType: expect.stringContaining("text/plain"),
       authHeader: "1",
-      // A configured Content-Range is not sent with the whole file.
-      contentRange: null,
+      // A configured Content-Range is sent with the whole file, as Next.js
+      // copies routing headers onto the response before `send`.
+      contentRange: "bytes 0-1/2",
+    });
+  });
+
+  it("replaces a configured Content-Range with the file's own range", async () => {
+    const res = await fetch(`${getBaseUrl()}/auth/notes`, { headers: { range: "bytes=0-3" } });
+    expect(await readFile(res)).toEqual({
+      status: 206,
+      body: "auth",
+      contentType: expect.stringContaining("text/plain"),
+      authHeader: "1",
+      contentRange: "bytes 0-3/11",
     });
   });
 

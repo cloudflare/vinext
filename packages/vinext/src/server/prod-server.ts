@@ -511,10 +511,12 @@ const IMAGE_REPRESENTATION_HEADERS = buildCacheStateHeaders(IMAGE_RESPONSE_CACHE
 // scope so the Set allocation happens once at module load instead of per response.
 // All entries must be lowercase.
 const OMIT_BODY_HEADERS: ReadonlySet<string> = new Set(["content-length", "content-type"]);
+// A configured Content-Range is kept: Next.js copies routing headers onto the
+// response, and its `send` only replaces or removes Content-Range for 206, 416
+// and 304 responses (see `omitContentRange`).
 const OMIT_STATIC_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   "content-encoding",
   "content-length",
-  "content-range",
   "content-type",
   // Only a page's recorded special error carries it; see markPrerenderSpecialError.
   VINEXT_PRERENDER_SPECIAL_ERROR_HEADER,
@@ -533,6 +535,19 @@ function omitHeadersCaseInsensitive(
     filtered[key] = value;
   }
   return filtered;
+}
+
+const OMIT_CONTENT_RANGE_HEADERS: ReadonlySet<string> = new Set(["content-range"]);
+
+/**
+ * Drop an application Content-Range from a static file's 206, 416 or 304
+ * response, which Next.js's `send` replaces with the file's own range (206,
+ * 416) or removes (304).
+ */
+function omitContentRange(
+  headersRecord: Record<string, string | string[]> | undefined,
+): Record<string, string | string[]> | undefined {
+  return headersRecord && omitHeadersCaseInsensitive(headersRecord, OMIT_CONTENT_RANGE_HEADERS);
 }
 
 function readHeaderCaseInsensitive(
@@ -1000,9 +1015,13 @@ async function tryServeStatic(
     }
 
     if (preconditionResult === "not-modified") {
+      const notModifiedExtraHeaders = omitContentRange(extraHeaders);
       const notModifiedHeaders = variesByEncoding
-        ? mergeVaryHeader({ ...notModifiedBaseHeaders, ...extraHeaders }, "Accept-Encoding")
-        : { ...notModifiedBaseHeaders, ...extraHeaders };
+        ? mergeVaryHeader(
+            { ...notModifiedBaseHeaders, ...notModifiedExtraHeaders },
+            "Accept-Encoding",
+          )
+        : { ...notModifiedBaseHeaders, ...notModifiedExtraHeaders };
       if (selected !== "identity") notModifiedHeaders["Content-Encoding"] = selected;
       res.writeHead(304, notModifiedHeaders);
       res.end();
@@ -1021,7 +1040,7 @@ async function tryServeStatic(
     if (range.kind === "unsatisfiable") {
       res.writeHead(416, {
         ...notModifiedBaseHeaders,
-        ...extraHeaders,
+        ...omitContentRange(extraHeaders),
         "Content-Type": entry.original.headers["Content-Type"],
         "Accept-Ranges": "bytes",
         "Content-Range": `bytes */${entry.original.size}`,
@@ -1036,7 +1055,7 @@ async function tryServeStatic(
       const length = range.end - range.start + 1;
       const rangeHeaders = {
         ...originalHeaders,
-        ...extraHeaders,
+        ...omitContentRange(extraHeaders),
         ...representationHeaders,
         "Accept-Ranges": "bytes",
         "Content-Length": String(length),
@@ -1171,7 +1190,7 @@ async function tryServeStatic(
       "Cache-Control": cacheControl,
       ETag: etag,
       "Last-Modified": new Date(resolved.mtimeMs).toUTCString(),
-      ...extraHeaders,
+      ...omitContentRange(extraHeaders),
     };
     const notModifiedHeaders = isCompressible
       ? mergeVaryHeader(notModifiedBaseHeaders, "Accept-Encoding")
@@ -1193,7 +1212,7 @@ async function tryServeStatic(
 
   if (range.kind === "unsatisfiable") {
     res.writeHead(416, {
-      ...baseHeaders,
+      ...omitContentRange(baseHeaders),
       "Content-Range": `bytes */${resolved.size}`,
     });
     res.end();
@@ -1203,7 +1222,7 @@ async function tryServeStatic(
   if (range.kind === "range") {
     const length = range.end - range.start + 1;
     const rangeHeaders = {
-      ...baseHeaders,
+      ...omitContentRange(baseHeaders),
       ...representationHeaders,
       "Content-Length": String(length),
       "Content-Range": `bytes ${range.start}-${range.end}/${resolved.size}`,
