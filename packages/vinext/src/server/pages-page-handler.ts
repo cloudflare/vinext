@@ -114,7 +114,7 @@ import {
 } from "./pages-get-initial-props.js";
 import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
-import type { StyledJsxCollectorContext } from "./pages-styled-jsx.js";
+import { createPagesStyleRegistry, type StyledJsxCollectorContext } from "./pages-styled-jsx.js";
 
 export async function renderTracedPagesPageResponse(
   options: Parameters<typeof renderPagesPageResponse>[0],
@@ -1102,6 +1102,11 @@ export function createPagesPageHandler(
         // way Next.js re-runs its full render — instead of patching the cached
         // shell. Declared before the data step because regeneration starts
         // inside it.
+        // The render's styled-jsx registry, as Next.js's `jsxStyleRegistry`:
+        // the `AppTree` that `_app.getInitialProps` renders registers in it
+        // too. A request renders once: in the foreground, or, when it serves a
+        // stale entry, in the background regeneration.
+        const styleRegistry = createPagesStyleRegistry(styledJsx);
         const buildPageResponseOptions = (
           render: PageRenderInput,
         ): Parameters<typeof renderPagesPageResponse>[0] => {
@@ -1145,7 +1150,7 @@ export function createPagesPageHandler(
               return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
             },
             DocumentComponent,
-            styledJsx,
+            styleRegistry,
             err: err instanceof Error ? err : undefined,
             flushPreloads: typeof flushPreloads === "function" ? flushPreloads : undefined,
             fontLinkHeader,
@@ -1225,7 +1230,9 @@ export function createPagesPageHandler(
           createRegenerationReqRes: createPageReqRes,
           createAppTree(appTreeProps) {
             const el = createPageElement(PageComponent, AppComponent, appTreeProps);
-            return typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
+            const tree =
+              typeof wrapWithRouterContext === "function" ? wrapWithRouterContext(el) : el;
+            return styleRegistry?.wrap(tree) ?? tree;
           },
           createPageElement(currentProps) {
             const el = createPageElement(PageComponent, AppComponent, currentProps);

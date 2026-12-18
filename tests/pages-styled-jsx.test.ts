@@ -15,6 +15,15 @@ const RENDER_PAGE_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-styled-jsx-render-page",
 );
+const APP_TREE_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-styled-jsx-app-tree",
+);
+// Its `node_modules` holds a native ESM package, so it builds in place.
+const ESM_PACKAGE_FIXTURE_DIR = path.resolve(
+  import.meta.dirname,
+  "fixtures/pages-styled-jsx-esm-package",
+);
 const DOCUMENT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-styled-jsx-document",
@@ -52,7 +61,10 @@ async function buildPagesApp(root: string, outDir: string): Promise<void> {
 
 type Target = { baseUrl: string; close: () => Promise<void> };
 
-function targetsFor(fixtureDir: string): Array<[string, () => Promise<Target>]> {
+function targetsFor(
+  fixtureDir: string,
+  { inPlace = false } = {},
+): Array<[string, () => Promise<Target>]> {
   return [
     [
       "dev",
@@ -64,7 +76,9 @@ function targetsFor(fixtureDir: string): Array<[string, () => Promise<Target>]> 
     [
       "production",
       async () => {
-        const root = await createIsolatedFixture(fixtureDir, "vinext-pages-styled-jsx-");
+        const root = inPlace
+          ? fixtureDir
+          : await createIsolatedFixture(fixtureDir, "vinext-pages-styled-jsx-");
         const outDir = path.join(root, "dist");
         await buildPagesApp(root, outDir);
         const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
@@ -75,7 +89,7 @@ function targetsFor(fixtureDir: string): Array<[string, () => Promise<Target>]> 
           baseUrl: `http://127.0.0.1:${address.port}`,
           async close() {
             await new Promise<void>((resolve) => server.close(() => resolve()));
-            await fs.rm(root, { recursive: true, force: true });
+            await fs.rm(inPlace ? outDir : root, { recursive: true, force: true });
           },
         };
       },
@@ -229,6 +243,69 @@ describe.each(targetsFor(RENDER_PAGE_FIXTURE_DIR))(
       expect(status).toBe(200);
       expect(html).toMatch(/<p class="jsx-[\w-]+">styled-jsx rendered twice<\/p>/);
       expect(head).toMatch(STYLED_JSX_RULE("p", "darkcyan"));
+    });
+  },
+);
+
+describe.each(targetsFor(APP_TREE_FIXTURE_DIR))(
+  "Pages Router: styled-jsx in the AppTree of _app.getInitialProps (%s)",
+  (_name, start) => {
+    let target: Target;
+
+    beforeAll(async () => {
+      target = await start();
+    }, 120_000);
+
+    afterAll(async () => {
+      await target?.close();
+    });
+
+    // Next.js renders `ctx.AppTree` inside `<StyleRegistry registry={jsxStyleRegistry}>`
+    // (render.tsx `AppContainer`), so `useStyleRegistry()` returns the request's
+    // registry there, and the rules of an `AppTree` pass reach the head.
+    for (const [pathname, status, text] of [
+      ["/", 200, "<p>styled-jsx app tree</p>"],
+      ["/missing", 404, "<h1>app tree not found</h1>"],
+    ] as const) {
+      it(`collects the rules of an AppTree pass (${pathname})`, async () => {
+        const result = await render(target, pathname);
+        expect(result.status).toBe(status);
+        expect(result.html).toContain(text);
+        expect(result.head).toMatch(STYLED_JSX_RULE("span", "goldenrod"));
+        expect(result.head).toContain(
+          '<style id="__jsx-prepass-hook">i.jsx-prepass-hook{color:tan}</style>',
+        );
+      });
+    }
+  },
+);
+
+describe.each(targetsFor(ESM_PACKAGE_FIXTURE_DIR, { inPlace: true }))(
+  "Pages Router: styled-jsx from a precompiled native ESM package (%s)",
+  (_name, start) => {
+    let target: Target;
+
+    beforeAll(async () => {
+      target = await start();
+    }, 120_000);
+
+    afterAll(async () => {
+      await target?.close();
+    });
+
+    // Next.js resolves a dependency's `styled-jsx/style` to its own styled-jsx
+    // (server/require-hook.ts, build/handle-externals.ts), so the rule is
+    // collected. A production Node build would otherwise leave the package to
+    // Node, outside the render's collector.
+    it("collects the rules of the package's component", async () => {
+      const { status, html, head } = await render(target, "/");
+      expect(status).toBe(200);
+      expect(html).toContain(
+        '<strong class="jsx-esm-package">styled-jsx from an ESM package</strong>',
+      );
+      expect(head).toContain(
+        '<style id="__jsx-esm-package">strong.jsx-esm-package{color:plum}</style>',
+      );
     });
   },
 );

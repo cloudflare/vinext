@@ -123,6 +123,7 @@ import type { FontOwners } from "vinext/shims/font-utils";
 import {
   createPagesStyleRegistry,
   startPagesStyledJsxStream,
+  type PagesStyleRegistry,
   type StyledJsxCollectorContext,
 } from "./pages-styled-jsx.js";
 
@@ -392,8 +393,11 @@ async function streamPageToResponseImpl(
     /** Keep a response Content-Type set before rendering a notFound page. */
     preserveExistingContentType?: boolean;
     onDocumentBody?: (stream: ReadableStream<Uint8Array>) => void;
-    /** `StyledJsxCollectorContext` from `vinext/shims/styled-jsx-registry`. */
-    styledJsx?: StyledJsxCollectorContext | null;
+    /**
+     * The render's styled-jsx registry (`createPagesStyleRegistry`), which the
+     * `AppTree` of `_app.getInitialProps` registered in too.
+     */
+    styleRegistry?: PagesStyleRegistry | null;
   },
 ): Promise<void> {
   const {
@@ -416,10 +420,9 @@ async function streamPageToResponseImpl(
     bufferBodyBeforeHeaders = false,
     preserveExistingContentType = false,
     onDocumentBody,
-    styledJsx,
+    styleRegistry = null,
   } = options;
   const { React, renderToReadableStream } = await loadPagesDevReact(runner);
-  const styleRegistry = createPagesStyleRegistry(styledJsx);
 
   // Custom `_document.getInitialProps()` may opt in to wrapping the page tree
   // via `ctx.renderPage({ enhanceApp, enhanceComponent })` (e.g. styled-
@@ -1274,6 +1277,11 @@ export function createSSRHandler(
         const gsspExtraHeaders: Record<string, string | string[]> = {};
 
         const hasAppGetInitialProps = hasPagesGetInitialProps(AppComponent);
+        // The render's styled-jsx registry, as Next.js's `jsxStyleRegistry`:
+        // the `AppTree` that `_app.getInitialProps` renders registers in it too.
+        let styleRegistry: PagesStyleRegistry | null | undefined;
+        const getStyleRegistry = async () =>
+          (styleRegistry ??= createPagesStyleRegistry(await loadPagesDevStyledJsx(runner)));
 
         // Thin glue over loadDevAppInitialProps: build the React AppTree closure,
         // delegate the decision to the tested helper, and apply the result.
@@ -1283,6 +1291,7 @@ export function createSSRHandler(
             return false;
           }
           const { React } = await loadPagesDevReact(runner);
+          const appStyleRegistry = await getStyleRegistry();
           const appResult = await loadDevAppInitialProps({
             appComponent: AppComponent,
             appTree: (appTreeProps: Record<string, unknown>) => {
@@ -1291,9 +1300,11 @@ export function createSSRHandler(
                 Component: PageComponent,
                 router: routerShim.default,
               });
-              return typeof routerShim.wrapWithRouterContext === "function"
-                ? routerShim.wrapWithRouterContext(appTree)
-                : appTree;
+              const tree =
+                typeof routerShim.wrapWithRouterContext === "function"
+                  ? routerShim.wrapWithRouterContext(appTree)
+                  : appTree;
+              return appStyleRegistry?.wrap(tree) ?? tree;
             },
             component: PageComponent,
             req,
@@ -1881,7 +1892,7 @@ export function createSSRHandler(
           url,
           server,
           runner,
-          styledJsx: await loadPagesDevStyledJsx(runner),
+          styleRegistry: await getStyleRegistry(),
           fontHeadHTML,
           assetHeadHTML,
           scripts: allScripts,
@@ -2173,6 +2184,8 @@ async function renderErrorPage(
         applyDevPagesCacheHeaders(res, isOnDemandRevalidate ? "REVALIDATED" : "HIT");
       }
       let renderProps: Record<string, unknown>;
+      // The render's styled-jsx registry; the `AppTree` registers in it too.
+      const styleRegistry = createPagesStyleRegistry(await loadPagesDevStyledJsx(runner));
       if (AppComponent && hasPagesGetInitialProps(AppComponent)) {
         const appInitialProps = await loadPagesGetInitialProps(AppComponent, {
           AppTree: (appTreeProps: Record<string, unknown>) => {
@@ -2181,7 +2194,8 @@ async function renderErrorPage(
               Component: ErrorComponent,
               router: serverRouter,
             });
-            return wrapFn ? wrapFn(appTree) : appTree;
+            const tree = wrapFn ? wrapFn(appTree) : appTree;
+            return styleRegistry?.wrap(tree) ?? tree;
           },
           Component: ErrorComponent,
           router: serverRouter,
@@ -2227,7 +2241,6 @@ async function renderErrorPage(
       };
 
       const element = createErrorElement(AppComponent, ErrorComponent);
-      const styledJsx = await loadPagesDevStyledJsx(runner);
       const headShim = await importModule(runner, "next/head");
       if (typeof headShim.resetSSRHead === "function") headShim.resetSSRHead();
       const responseHeaders = typeof res.getHeaders === "function" ? res.getHeaders() : undefined;
@@ -2287,7 +2300,7 @@ async function renderErrorPage(
           url,
           server,
           runner,
-          styledJsx,
+          styleRegistry,
           scriptNonce,
           fontHeadHTML: "",
           assetHeadHTML,
@@ -2327,7 +2340,6 @@ async function renderErrorPage(
             : undefined,
         });
       } else {
-        const styleRegistry = createPagesStyleRegistry(styledJsx);
         const bodyHtml = await tracePagesDocument(errorPage, () =>
           renderToStringAsync(renderToReadableStream, styleRegistry?.wrap(element) ?? element),
         );

@@ -67,6 +67,41 @@ function canNodeImport(file: string): boolean {
   }
 }
 
+const STYLED_JSX_DEPENDENCY_FIELDS = [
+  "dependencies",
+  "peerDependencies",
+  "optionalDependencies",
+] as const;
+
+/**
+ * Whether the package a resolved file belongs to declares styled-jsx. Its
+ * precompiled components import `styled-jsx/style`, which Next.js resolves to
+ * its own styled-jsx (server/require-hook.ts, build/handle-externals.ts), so
+ * their rules register in the render's registry. Node would load the
+ * package's own copy, outside the Pages render's collector, so such a package
+ * stays in the graph, where `vinext:styled-jsx` routes the import to it.
+ */
+function declaresStyledJsx(file: string, packageName: string): boolean {
+  const marker = `/node_modules/${packageName}/`;
+  const index = file.lastIndexOf(marker);
+  if (index === -1) return false;
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(`${file.slice(0, index + marker.length)}package.json`, "utf8"),
+    ) as Record<string, unknown>;
+    return STYLED_JSX_DEPENDENCY_FIELDS.some((field) => {
+      const dependencies = manifest[field];
+      return (
+        typeof dependencies === "object" &&
+        dependencies !== null &&
+        Object.hasOwn(dependencies, "styled-jsx")
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
 function matchesAlias(id: string, aliases: Readonly<Record<string, string>>): boolean {
   return Object.keys(aliases).some((alias) => id === alias || id.startsWith(`${alias}/`));
 }
@@ -267,7 +302,9 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
           pagesOwnedModules.add(resolvedFile);
           return null;
         }
-        if (!canNodeImport(resolvedFile)) return null;
+        if (!canNodeImport(resolvedFile) || declaresStyledJsx(resolvedFile, packageName)) {
+          return null;
+        }
 
         // A nested dependency must stay bundled when resolving the same request
         // from the app root selects another installed version. External output

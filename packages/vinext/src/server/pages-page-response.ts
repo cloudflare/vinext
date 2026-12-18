@@ -32,11 +32,7 @@ import {
   type RenderPageEnhancers,
   runDocumentRenderPage,
 } from "./pages-document-initial-props.js";
-import {
-  createPagesStyleRegistry,
-  startPagesStyledJsxStream,
-  type StyledJsxCollectorContext,
-} from "./pages-styled-jsx.js";
+import { startPagesStyledJsxStream, type PagesStyleRegistry } from "./pages-styled-jsx.js";
 import { fnv1a52 } from "../utils/hash.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
@@ -185,11 +181,12 @@ type RenderPagesPageResponseOptions = {
   enhancePageElement?: ((opts: RenderPageEnhancers) => ReactNode) | undefined;
   DocumentComponent: ComponentType | null;
   /**
-   * `StyledJsxCollectorContext` from `vinext/shims/styled-jsx-registry`. Each
-   * render collects its `<style jsx>` rules in a fresh registry and writes
-   * them into the head, like Next.js.
+   * The render's styled-jsx registry (`createPagesStyleRegistry`). It
+   * collects the `<style jsx>` rules of the render, and of the `AppTree`
+   * that `getInitialProps` rendered before it, and they are written into the
+   * head, like Next.js's per-render `jsxStyleRegistry`.
    */
-  styledJsx?: StyledJsxCollectorContext | null;
+  styleRegistry?: PagesStyleRegistry | null;
   err?: Error;
   flushPreloads?: (() => Promise<void> | void) | undefined;
   fontLinkHeader: string;
@@ -604,7 +601,7 @@ export async function renderPagesPageResponse(
   // `withScriptNonce` and `styles` rendering) lives in the shared helper so
   // prod and dev stay in lockstep.
   const traceDocument = options.traceDocument ?? ((callback) => callback());
-  const styleRegistry = createPagesStyleRegistry(options.styledJsx);
+  const styleRegistry = options.styleRegistry ?? null;
   const documentResult = await traceDocument(async () => {
     const documentRenderPage = await runDocumentRenderPage({
       DocumentComponent: options.DocumentComponent,
