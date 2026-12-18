@@ -162,6 +162,47 @@ describe("Pages edge API route: new URL(asset, import.meta.url) in dev", () => {
   defineAssetTests(() => baseUrl);
 });
 
+// A dependency the server dependency optimizer pre-bundles: the optimized chunk
+// keeps a direct `new URL("<path>", import.meta.url)` relative to itself, and
+// goes through Vite's transform pipeline, where the plugin rewrites it.
+describe("Pages edge API route: new URL(asset, import.meta.url) in a pre-bundled dependency in dev", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    resetServerAssetFetch();
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      appDir: FIXTURE_DIR,
+      prependPlugins: [
+        {
+          name: "test:pre-bundle-my-pkg",
+          configEnvironment(name) {
+            if (name !== "ssr") return;
+            return { optimizeDeps: { include: ["my-pkg/fetch-world.js"] } };
+          },
+        },
+      ],
+    }));
+  }, 120_000);
+
+  afterAll(async () => {
+    if (server) await server.close();
+    resetServerAssetFetch();
+  });
+
+  it("allows to fetch an asset referenced from a pre-bundled dependency module", async () => {
+    const res = await fetch(`${baseUrl}/api/edge?handler=from-dependency-module`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(JSON.parse(body)).toEqual({ "i am": "a node dependency" });
+    const optimized = await fs.readFile(
+      path.join(FIXTURE_DIR, "node_modules/.vite/deps_ssr/my-pkg_fetch-world__js.js"),
+      "utf8",
+    );
+    expect(optimized).toContain("import.meta.url");
+  });
+});
+
 describe("Pages edge API route: new URL(asset, import.meta.url) in production", () => {
   let outDir: string;
   let server: http.Server;
