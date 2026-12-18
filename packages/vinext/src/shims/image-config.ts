@@ -31,6 +31,10 @@ export type RemotePattern = {
  *   - a pattern starting with `*` doesn't match a hostname starting with `.`.
  * Other picomatch syntax (braces, `?`, classes) is matched literally.
  *
+ * picomatch compiles `.*` and `*.*` through its fast paths
+ * (`parse.fastpaths`), where the final `*` must match at least one character:
+ * `*.*` doesn't match `example.` and `.*` doesn't match `.`.
+ *
  * With `*` as the only wildcard, no regex is needed: the literals between the
  * runs must appear in order, the first at the start and the last at the end,
  * and taking each middle one at its leftmost position is enough.
@@ -50,6 +54,9 @@ function matchHostnameGlob(pattern: string, hostname: string): boolean {
     if (found === -1 || found + literals[i].length > end) return false;
     position = found + literals[i].length;
   }
+  // The fast paths' final `*` needs a character between the last middle
+  // literal (taken leftmost) and the end.
+  if ((pattern === ".*" || pattern === "*.*") && position >= end) return false;
   return true;
 }
 
