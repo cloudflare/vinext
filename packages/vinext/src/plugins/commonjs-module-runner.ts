@@ -1,9 +1,9 @@
 import MagicString from "magic-string";
-import { parse, type DevEnvironment, type ESTree, type Plugin } from "vite";
+import { parse, type DevEnvironment, type Environment, type ESTree, type Plugin } from "vite";
 import type { ssrExportAllKey } from "vite/module-runner";
 import { stripViteModuleQuery } from "../utils/path.js";
 import { findAstBindingScope, isFunctionNode, walkAstScopes } from "./ast-scope.js";
-import { forEachAstChild } from "./ast-utils.js";
+import { forEachAstChild, staticStringValue } from "./ast-utils.js";
 import { magicStringTransformResult } from "./transform-result.js";
 
 // Ported from @vitejs/plugin-rsc's `cjs-module-runner-transform`
@@ -34,15 +34,26 @@ export default module.exports;
 ${COMMONJS_MODULE_RUNNER_MARKER}
 `;
 
+// A hashbang comment runs to the first line terminator.
+const HASHBANG_RE = /^#![^\n\r\u2028\u2029]*/;
+
 /**
  * Converts a CommonJS module to ESM for Vite's module runner.
  *
  * The module gets its own `module` and `exports` bindings, so every CommonJS
  * export form works (`module.exports = …`, `module.exports.x = …`,
  * `Object.defineProperty(exports, …)`). The default export is `module.exports`
- * itself and its keys become named exports, as in Node. `require(x)` becomes
- * `await import(x)`, hoisted to the top when it is inside a function.
- * `__filename` and `__dirname` are left to `vinext:import-meta-url`.
+ * itself and its keys become named exports, as in Node. `__filename` and
+ * `__dirname` are left to `vinext:import-meta-url`.
+ *
+ * `require(x)` becomes `await import(x)` where it is evaluated outside any
+ * function, so it runs in place, in order, inside any `try` around it. A
+ * `require("x")` inside a function can't await, so its import is hoisted to
+ * the top. A failed hoisted import doesn't fail the module: its error is
+ * thrown where the `require` is called, so a guarded optional `require` still
+ * falls back. A `require` inside a function whose specifier isn't a static
+ * string can't be hoisted out of its scope, so it is left as is and throws
+ * `require is not defined` only if it runs.
  */
 export function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): MagicString {
   const requireCalls = new Set<ESTree.Node>();
@@ -60,17 +71,23 @@ export function transformCommonJsForModuleRunner(code: string, ast: ESTree.Progr
 
   const output = new MagicString(code);
   const hoisted: string[] = [];
+  let changed = false;
   const visit = (node: ESTree.Node, inFunction: boolean): void => {
     if (requireCalls.has(node)) {
       const call = node as ESTree.CallExpression;
-      if (inFunction) {
-        const name = `__cjs_to_esm_hoist_${hoisted.length}`;
-        const specifier = code.slice(call.arguments[0].start, call.arguments[0].end);
-        hoisted.push(`const ${name} = __cjs_interop__(await import(${specifier}));\n`);
-        output.overwrite(call.start, call.end, name);
-      } else {
+      const argument = call.arguments[0];
+      if (!inFunction) {
         output.overwrite(call.start, call.callee.end, "(__cjs_interop__(await import");
         output.appendRight(call.end, "))");
+        changed = true;
+      } else if (staticStringValue(argument) !== null) {
+        const name = `__cjs_to_esm_hoist_${hoisted.length}`;
+        const specifier = code.slice(argument.start, argument.end);
+        hoisted.push(
+          `const ${name} = await import(${specifier}).then((m) => () => __cjs_interop__(m), (e) => () => { throw e; });\n`,
+        );
+        output.overwrite(call.start, call.end, `${name}()`);
+        changed = true;
       }
       return;
     }
@@ -79,40 +96,48 @@ export function transformCommonJsForModuleRunner(code: string, ast: ESTree.Progr
   };
   for (const statement of ast.body) visit(statement, false);
 
-  if (requireCalls.size > 0) output.prepend(`${CJS_INTEROP_HELPER}\n${hoisted.join("")}`);
-  output.prepend("let exports = {}; const module = { exports };\n");
+  let prelude = "let exports = {}; const module = { exports };\n";
+  if (changed) prelude += `${CJS_INTEROP_HELPER}\n${hoisted.join("")}`;
+  // Ahead of a hashbang, the prelude would make it a syntax error.
+  const hashbangEnd = HASHBANG_RE.exec(code)?.[0].length ?? 0;
+  if (hashbangEnd > 0) output.appendLeft(hashbangEnd, `\n${prelude}`);
+  else output.prepend(prelude);
   output.append(MODULE_RUNNER_FOOTER);
   return output;
 }
 
 /**
+ * Whether `environment` is a server environment that runs on Vite's module
+ * runner in dev, where `module`, `exports` and `require` don't exist.
+ */
+export function runsOnModuleRunner(environment: Pick<Environment, "config">): boolean {
+  return environment.config.consumer === "server" && environment.config.dev.moduleRunnerTransform;
+}
+
+/**
  * Converts CommonJS dependency files in dev server environments that run on
- * Vite's module runner, where `module`, `exports` and `require` don't exist.
+ * Vite's module runner (see {@link runsOnModuleRunner}).
  *
- * A file qualifies when it is CommonJS by Node's package-scope rules and has
- * no ESM syntax: an old-style `module` entry (ESM in a package without
+ * `shouldConvert` decides which files may be: CommonJS dependencies by Node's
+ * package-scope rules. Of those, a file is converted only when it has no ESM
+ * syntax: an old-style `module` entry (ESM in a package without
  * `"type": "module"`) stays ESM, as Node's syntax detection treats it.
  */
 export function createCommonJsModuleRunnerPlugin(options: {
-  /** Whether the app needs it (App Router apps get plugin-rsc's). */
-  isEnabled: () => boolean;
-  /** Whether `id` is a dependency file Node loads as CommonJS. */
-  isCommonJsDependencyId: (id: string) => boolean;
+  shouldConvert: (environment: Environment, id: string) => boolean;
 }): Plugin {
   return {
     name: "vinext:commonjs-module-runner",
     apply: "serve",
-    applyToEnvironment: (environment) =>
-      environment.config.consumer === "server" && environment.config.dev.moduleRunnerTransform,
+    applyToEnvironment: runsOnModuleRunner,
     transform: {
       filter: { code: /\b(?:require|module|exports)\b/ },
       async handler(code, id) {
-        if (!options.isEnabled()) return null;
         // The dependency optimizer's output is ESM already.
         if ((this.environment as DevEnvironment).depsOptimizer?.isOptimizedDepFile(id)) {
           return null;
         }
-        if (!options.isCommonJsDependencyId(id)) return null;
+        if (!options.shouldConvert(this.environment, id)) return null;
         const lang = /\.[cm]?ts$/i.test(stripViteModuleQuery(id)) ? "ts" : "js";
         const result = await parse("file.js", code, { lang, preserveParens: false });
         if (result.errors.length > 0 || result.module.hasModuleSyntax) return null;

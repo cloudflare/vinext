@@ -2,6 +2,7 @@ import type {
   Alias,
   CSSModulesOptions,
   DevEnvironment,
+  Environment,
   ESTree,
   HotUpdateOptions,
   Logger,
@@ -433,6 +434,7 @@ import {
 import {
   COMMONJS_MODULE_RUNNER_MARKER,
   createCommonJsModuleRunnerPlugin,
+  runsOnModuleRunner,
 } from "./plugins/commonjs-module-runner.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
 import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
@@ -2942,6 +2944,22 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     },
   });
   const commonJsTransform = commonJsPlugin.transform;
+  // Server environments inline every dependency into Vite's ESM module
+  // runner, where `module`, `exports` and `require` don't exist. The App
+  // Router's @vitejs/plugin-rsc converts CommonJS dependencies there;
+  // Pages-only apps don't load it, so vinext:commonjs-module-runner converts
+  // them. Synthetic `require`-condition targets are CommonJS whatever their
+  // package scope says.
+  const convertsCommonJsOnModuleRunner = (environment: Environment, id: string): boolean => {
+    if (hasAppDir || environment.mode !== "dev" || !runsOnModuleRunner(environment)) {
+      return false;
+    }
+    const cleanId = toSlash(stripViteModuleQuery(id));
+    if (isConditionalRequireScriptModuleId(cleanId)) return true;
+    return (
+      !isPathInside(__dirname, cleanId) && importMetaUrlCapability.isBundledCommonJsDependencyId(id)
+    );
+  };
   if (typeof commonJsTransform === "function") {
     const environmentAwareCommonJsTransform: typeof commonJsTransform = function (
       code,
@@ -3338,7 +3356,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
     // Preserve the `require` package-export condition before the CommonJS
     // transform below turns literal require() calls into static imports.
-    createRequireConditionResolutionPlugin(createIdResolver, commonjsTransformFilter),
+    createRequireConditionResolutionPlugin(
+      createIdResolver,
+      (id, environment) =>
+        commonjsTransformFilter(id) ??
+        (convertsCommonJsOnModuleRunner(environment, id) ? true : undefined),
+    ),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)
     //
@@ -3358,16 +3381,9 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // files actually loaded through a bundled SSR graph are converted on
     // demand instead of requiring Vite's environment-wide dependency crawl.
     //
-    // Server environments inline every dependency into Vite's ESM module
-    // runner, where `module`, `exports` and `require` don't exist. The App
-    // Router's @vitejs/plugin-rsc converts CommonJS dependencies there;
-    // Pages-only apps don't load it, so convert them first, here.
-    createCommonJsModuleRunnerPlugin({
-      isEnabled: () => !hasAppDir,
-      isCommonJsDependencyId: (id) =>
-        !isPathInside(__dirname, toSlash(stripViteModuleQuery(id))) &&
-        importMetaUrlCapability.isBundledCommonJsDependencyId(id),
-    }),
+    // Pages-only dev server environments convert CommonJS dependencies for
+    // the module runner first (see convertsCommonJsOnModuleRunner).
+    createCommonJsModuleRunnerPlugin({ shouldConvert: convertsCommonJsOnModuleRunner }),
     commonJsPlugin,
     // Keep a converted module's hashbang and directives ahead of the blocks
     // vite-plugin-commonjs prepends. Runs right after it.

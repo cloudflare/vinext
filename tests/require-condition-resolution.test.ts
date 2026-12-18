@@ -103,7 +103,7 @@ describe("vinext:require-condition-resolution", () => {
       expect(
         await transform(`module.exports = require("library");`, `/app/config.${extension}`),
       ).toBeNull();
-      expect(filter).toHaveBeenCalledWith(`/app/config.${extension}`);
+      expect(filter).toHaveBeenCalledWith(`/app/config.${extension}`, expect.anything());
       expect(resolve).not.toHaveBeenCalled();
     },
   );

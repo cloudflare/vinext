@@ -1,7 +1,7 @@
 import MagicString from "magic-string";
 import { readFile } from "node:fs/promises";
 import path from "pathslash";
-import { createIdResolver, type ESTree, type Plugin } from "vite";
+import { createIdResolver, type Environment, type ESTree, type Plugin } from "vite";
 import {
   collectBindingNames,
   forEachAstChild,
@@ -161,13 +161,14 @@ function collectLiteralRequires(code: string, id: string): LiteralRequire[] {
 /**
  * Resolve literal package `require()` calls while Vite still knows they are
  * CommonJS references. `vite-plugin-commonjs` subsequently hoists each call
- * into a static import; without this pre-resolution, Vite sees an
+ * into a static import (`vinext:commonjs-module-runner` into an `import()`);
+ * without this pre-resolution, Vite sees an
  * `import-statement` and selects the package's `import` export condition. Use
  * Vite's explicit `isRequire` resolver because the dev plugin container does
  * not preserve a synthetic `kind: "require-call"` passed through `this.resolve`.
  */
 type IdResolverFactory = typeof createIdResolver;
-type CommonJsTransformFilter = (id: string) => boolean | undefined;
+type CommonJsTransformFilter = (id: string, environment: Environment) => boolean | undefined;
 
 export function createRequireConditionResolutionPlugin(
   createResolver: IdResolverFactory = createIdResolver,
@@ -215,9 +216,10 @@ export function createRequireConditionResolutionPlugin(
       filter: { id: SCRIPT_MODULE_ID_RE, code: LITERAL_REQUIRE_RE },
       async handler(code, id) {
         const cleanId = stripViteModuleQuery(id);
-        const commonjsDisposition = commonjsTransformFilter?.(cleanId);
-        // Only pre-resolve calls that the following vite-plugin-commonjs pass
-        // will turn into static imports. Ordinary dependencies and project
+        const commonjsDisposition = commonjsTransformFilter?.(cleanId, this.environment);
+        // Only pre-resolve calls that the following CommonJS transforms
+        // (vite-plugin-commonjs, vinext:commonjs-module-runner) will turn into
+        // imports. Ordinary dependencies and project
         // .cjs/.cts files are left to Vite/Rolldown, which already preserves
         // require conditions. Synthetic targets return true from the shared
         // filter so their nested conditional requires still recurse.

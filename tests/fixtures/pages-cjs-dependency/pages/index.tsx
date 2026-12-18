@@ -5,6 +5,9 @@ import { hljs, loadCore } from "cjs-highlight";
 import memberExports, { member, defined } from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
 import { directory } from "cjs-dirname";
+import { optional, loadLanguage } from "cjs-lazy-require";
+import { condition } from "cjs-require-condition";
+import hashbang from "cjs-hashbang";
 import { format } from "esm-module-entry";
 
 export default function HomePage() {
@@ -20,6 +23,11 @@ export default function HomePage() {
       </p>
       <p id="nested-default">nested default: {JSON.stringify(nestedDefault)}</p>
       <p id="dirname">dirname: {directory}</p>
+      <p id="lazy-require">
+        optional require: {optional} {typeof loadLanguage}
+      </p>
+      <p id="require-condition">require condition: {condition}</p>
+      <p id="hashbang">hashbang: {hashbang.kind}</p>
       <p id="esm-entry">module entry: {format}</p>
     </>
   );

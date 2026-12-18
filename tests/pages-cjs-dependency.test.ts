@@ -59,6 +59,20 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     expect(html).toMatch(/<p id="dirname">dirname: (<!-- -->)?cjs-dirname<\/p>/);
   });
 
+  it("keeps a require inside a function lazy: guarded or computed, it can't fail the module", () => {
+    expect(html).toMatch(
+      /<p id="lazy-require">optional require: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?function<\/p>/,
+    );
+  });
+
+  it("resolves a dependency's require() with the package's require condition", () => {
+    expect(html).toMatch(/<p id="require-condition">require condition: (<!-- -->)?require<\/p>/);
+  });
+
+  it("converts a CommonJS file that starts with a hashbang", () => {
+    expect(html).toMatch(/<p id="hashbang">hashbang: (<!-- -->)?hashbang<\/p>/);
+  });
+
   it("leaves an ESM module entry in a CommonJS package scope as ESM", () => {
     expect(html).toMatch(/<p id="esm-entry">module entry: (<!-- -->)?esm<\/p>/);
   });
