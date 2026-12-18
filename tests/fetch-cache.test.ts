@@ -861,6 +861,51 @@ describe("fetch cache shim", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  // Ported from Next.js: vercel/next.js#101461 ("Release fetch cache locks
+  // when origin fetch throws synchronously"). An origin fetch that throws
+  // before returning a promise (a malformed URL or invalid request options in
+  // a wrapping fetch) must take the same rejection and cleanup path as an
+  // asynchronous failure, so later fetches of the same key do not hang.
+  it("rejects every caller and keeps no lock when the origin fetch throws synchronously", async () => {
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(() => {
+        throw new TypeError("Invalid URL");
+      })
+      .mockImplementationOnce(() => {
+        throw new TypeError("Invalid URL");
+      })
+      .mockImplementation(defaultFetchMockImplementation);
+
+    const withTimeout = <T>(promise: Promise<T>) =>
+      Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error("fetch hung on a held lock")), 1000),
+        ),
+      ]);
+
+    await runWithRequestContext(createRequestContext(), () =>
+      runWithFetchDedupe(async () => {
+        // Two renders fetch the same malformed URL and catch the error.
+        const first = withTimeout(
+          fetch("https://api.example.com/sync-throw", { next: { revalidate: 60 } }),
+        );
+        const second = withTimeout(
+          fetch("https://api.example.com/sync-throw", { next: { revalidate: 60 } }),
+        );
+        await expect(first).rejects.toThrow("Invalid URL");
+        await expect(second).rejects.toThrow("Invalid URL");
+
+        // Nothing stays locked: the next fetch of the same key goes out.
+        const res = await withTimeout(
+          fetch("https://api.example.com/sync-throw", { next: { revalidate: 60 } }),
+        );
+        expect((await res.json()).url).toBe("https://api.example.com/sync-throw");
+      }),
+    );
+  });
+
   it("releases a request's dedupe entries once its response closes", async () => {
     const ctx = createRequestContext();
     await runWithRequestContext(ctx, () =>
@@ -1390,6 +1435,47 @@ describe("fetch cache shim", () => {
     expect(staleEntry).toMatchObject({ cacheState: "stale" });
     expect(set).toHaveBeenCalledOnce();
     expect(set.mock.calls[0]?.[2]?.staleEntry).toBe(staleEntry);
+  });
+
+  it("still returns stale data when the background refetch throws synchronously", async () => {
+    const res1 = await fetch("https://api.example.com/stale-sync-throw", {
+      next: { revalidate: 1 },
+    });
+    expect((await res1.json()).count).toBe(1);
+
+    const handler = getCacheHandler() as InstanceType<typeof MemoryCacheHandler>;
+    const store = (handler as any).store as Map<string, any>;
+    for (const [, entry] of store) {
+      entry.revalidateAt = Date.now() - 1000;
+    }
+    startNewFetchCacheScope();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchMock.mockImplementationOnce(() => {
+      throw new TypeError("Invalid URL");
+    });
+
+    try {
+      // The failed refresh is logged, and the stale value is still served.
+      const res2 = await fetch("https://api.example.com/stale-sync-throw", {
+        next: { revalidate: 1 },
+      });
+      expect((await res2.json()).count).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining("background revalidation failed"),
+        expect.any(TypeError),
+      );
+
+      // The refetch slot was released, so the next stale read refreshes again.
+      const res3 = await fetch("https://api.example.com/stale-sync-throw", {
+        next: { revalidate: 1 },
+      });
+      expect((await res3.json()).count).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("refreshes stale fetch entries when foreground fetch refresh is enabled", async () => {
