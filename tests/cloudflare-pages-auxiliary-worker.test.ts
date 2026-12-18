@@ -146,6 +146,48 @@ describe("Pages Router with a Cloudflare auxiliary Worker", () => {
     );
   }, 240_000);
 
+  it("keeps vinext's server in the ssr Worker beside an auxiliary Worker named rsc", async () => {
+    const root = await createIsolatedFixture(
+      FIXTURE_DIR,
+      "vinext-cf-pages-aux-worker-rsc-",
+      undefined,
+      CLOUDFLARE_NODE_MODULES,
+    );
+    roots.push(root);
+    const cloudflare = await loadCloudflarePlugin(root);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const builder = await createBuilder({
+        root,
+        configFile: false,
+        plugins: [
+          vinext({ appDir: root, cache: { cdn: workersCacheCdnAdapter() } }),
+          cloudflare({
+            inspectorPort: false,
+            viteEnvironment: { name: "ssr" },
+            auxiliaryWorkers: [{ config: { name: "rsc", main: "./aux-worker.js" } }],
+          }),
+        ],
+        logLevel: "silent",
+      });
+      await builder.buildApp();
+      // `rsc` beside `ssr` could also be the App Router layout's entry Worker
+      // with an `ssr` child, so vinext doesn't pick either: it warns and keeps
+      // its server in every Worker, the real `ssr` entry Worker included.
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('name no other environment "rsc"'));
+    } finally {
+      warn.mockRestore();
+    }
+    expect(listFiles(path.join(root, "dist/ssr"))).toEqual(
+      expect.arrayContaining([
+        "__vinext_cacheability_manifest.js",
+        "vinext-server.json",
+        expect.stringMatching(/^_virtual_vinext-request-stage-.*\.js$/),
+        expect.stringMatching(/^_virtual_vinext-response-stage-.*\.js$/),
+      ]),
+    );
+  }, 240_000);
+
   it("warns instead of guessing the entry Worker when there is no ssr environment", async () => {
     const root = await createIsolatedFixture(
       FIXTURE_DIR,

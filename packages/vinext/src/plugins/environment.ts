@@ -23,23 +23,21 @@ export function serverEnvironmentNames(
 
 /**
  * The environment that bundles the Pages Router's server in a Cloudflare
- * build, from the entry Worker's documented `viteEnvironment.name`:
+ * build: `ssr`, which the entry Worker gets from the documented
+ * `cloudflare({ viteEnvironment: { name: "ssr" } })` (what `vinext init`
+ * writes), as the App Router's is `rsc`. Auxiliary Workers' environments are
+ * named after their Workers, so they keep only their own code.
  *
- * - `rsc`, when the build uses the layout vinext documents for the App Router,
- *   `cloudflare({ viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] } })`.
- *   A Pages Router build has no `rsc` environment of its own, so `rsc` is the
- *   Worker and `ssr` only its child;
- * - otherwise `ssr`, from `cloudflare({ viteEnvironment: { name: "ssr" } })`
- *   (what `vinext init` writes for the Pages Router).
- *
- * Auxiliary Workers' environments are named after their Workers, so they keep
- * only their own code. Returns `undefined` when there is neither: vinext then
- * can't tell the entry Worker from auxiliary Workers without guessing, and
- * keeps adding its server output to every server environment.
+ * Returns `undefined` when there is no `ssr` environment, or when there is
+ * also an `rsc` one: `rsc` may be the entry Worker with `ssr` as its child
+ * (the App Router layout, `viteEnvironment: { name: "rsc", childEnvironments:
+ * ["ssr"] }`) or an auxiliary Worker named `rsc`, and the environments don't
+ * say which. vinext then keeps adding its server output to every server
+ * environment rather than guess.
  */
 export function findPagesCloudflareServerEnvironment(
   environments: Readonly<Record<string, EnvironmentOptionsLike | undefined>>,
 ): string | undefined {
   const serverNames = serverEnvironmentNames(environments);
-  return ["rsc", "ssr"].find((name) => serverNames.includes(name));
+  return serverNames.includes("ssr") && !serverNames.includes("rsc") ? "ssr" : undefined;
 }
