@@ -241,8 +241,9 @@
       "note": "The nonce case is ported; the other node-equality cases are not."
     },
     "test/unit/is-serializable-props.test.ts": {
-      "status": "ported",
-      "vinextTests": ["tests/pages-serializable-props.test.ts"]
+      "status": "partial",
+      "vinextTests": ["tests/pages-serializable-props.test.ts"],
+      "note": "The vinext test covers empty, nested, non-plain and nested non-serializable props and one direct self-cycle. Left to port: the deep object and array cycle cases, and the cases that allow the same object or array referenced more than once (multi object/array refs, identical instances in an array)."
     },
     "test/unit/isolated/config.test.ts": {
       "status": "missing",
@@ -265,12 +266,13 @@
       "vinextTests": ["tests/link.test.ts"]
     },
     "test/unit/link-warnings.test.tsx": {
-      "status": "ported",
-      "vinextTests": ["tests/link.test.ts"]
+      "status": "partial",
+      "vinextTests": ["tests/link.test.ts"],
+      "note": "Both upstream cases mount <Link> in jsdom (with and without unmounting) and assert React logs no error. vinext's Link tests render on the server only; the client mount/unmount cases need a DOM test environment, which the repo does not have."
     },
-    "test/unit/link-without-router/": {
+    "test/unit/link-without-router/link-without-router.test.tsx": {
       "status": "missing",
-      "note": "next/link rendered outside any router context must not throw; port against packages/vinext/src/shims/link.tsx."
+      "note": "next/link rendered in jsdom outside any router context must not throw; port against packages/vinext/src/shims/link.tsx (needs a DOM test environment)."
     },
     "test/unit/loadGetInitialProps.test.ts": {
       "status": "missing",
@@ -306,16 +308,18 @@
       "reason": "Next.js deploy tooling."
     },
     "test/unit/next-dynamic.test.tsx": {
-      "status": "ported",
-      "vinextTests": ["tests/dynamic.test.ts"]
+      "status": "partial",
+      "vinextTests": ["tests/dynamic.test.ts"],
+      "note": "The only upstream case mounts and unmounts a dynamic() component in jsdom. vinext's tests render dynamic() on the server only; the client mount/unmount case needs a DOM test environment, which the repo does not have."
     },
     "test/unit/next-head-rendering.test.ts": {
       "status": "ported",
       "vinextTests": ["tests/head.test.ts"]
     },
     "test/unit/next-image-get-img-props.test.ts": {
-      "status": "ported",
-      "vinextTests": ["tests/image-component.test.ts"]
+      "status": "partial",
+      "vinextTests": ["tests/image-component.test.ts"],
+      "note": "The vinext tests cover some getImageProps() behaviour (priority, preload, fill, loader, deployment id on imported images) with their own cases; the upstream cases are not ported one by one. Known gaps: the error when both priority and preload are set (vinext accepts the combination), quality coercion against images.qualities and its warnings, the fixed-width srcset cases, and the asset token and microfrontend query-string cases. Port them against packages/vinext/src/shims/image-props.ts."
     },
     "test/unit/next-image-legacy.test.ts": {
       "status": "partial",
@@ -327,8 +331,9 @@
       "reason": "Build-time blur placeholders of Next.js's webpack image loader."
     },
     "test/unit/next-image-new.test.ts": {
-      "status": "ported",
-      "vinextTests": ["tests/image-component.test.ts"]
+      "status": "partial",
+      "vinextTests": ["tests/image-component.test.ts"],
+      "note": "\"should render Image on its own\" is covered. Not ported: the assertions that eager, priority, lazy and blurred images render no <noscript>."
     },
     "test/unit/next-swc.test.ts": {
       "status": "not-applicable",

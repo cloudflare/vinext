@@ -1,7 +1,10 @@
+import { pathToFileURL } from "node:url";
+
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   compareWithUpstream,
+  isEntryPoint,
   loadManifest,
   validateManifest,
   type UnitTestManifest,
@@ -75,6 +78,12 @@ describe("validateManifest", () => {
             note: "some",
             vinextTests: ["tests/does-not-exist.test.ts"],
           },
+          "test/unit/e/": { status: "missing", note: "port it" },
+          "test/unit/f.test.ts": { status: "partial", note: "some", vinextTests: ["tests"] },
+          "test/unit/g.test.ts": {
+            status: "ported",
+            vinextTests: ["scripts/nextjs-unit-tests.json"],
+          },
         }),
       ),
     ).toEqual([
@@ -86,6 +95,9 @@ describe("validateManifest", () => {
       "test/unit/c.test.ts: partial needs vinextTests",
       "test/unit/d/: partial needs a file key, not a directory",
       "test/unit/d/: vinext test tests/does-not-exist.test.ts does not exist",
+      "test/unit/e/: missing needs a file key, not a directory",
+      "test/unit/f.test.ts: vinext test tests is not a test file",
+      "test/unit/g.test.ts: vinext test scripts/nextjs-unit-tests.json is not a test file",
     ]);
   });
 });
@@ -94,6 +106,7 @@ describe("compareWithUpstream", () => {
   const upstream = [
     "test/unit/a.test.ts",
     "test/unit/eslint/one.test.ts",
+    "test/unit/eslint/rules/three.test.ts",
     "test/unit/eslint/two.test.ts",
     "test/unit/new.test.ts",
   ];
@@ -128,5 +141,28 @@ describe("compareWithUpstream", () => {
       stale: ["test/unit/gone.test.ts", "test/unit/gone-dir/"],
       overlapping: ["test/unit/eslint/one.test.ts"],
     });
+  });
+
+  it("reports files covered by two directory entries", () => {
+    expect(
+      compareWithUpstream(
+        manifest({
+          "test/unit/a.test.ts": { status: "missing", note: "port it" },
+          "test/unit/eslint/": { status: "not-applicable", reason: "lint" },
+          "test/unit/eslint/rules/": { status: "not-applicable", reason: "lint rules" },
+          "test/unit/new.test.ts": { status: "missing", note: "port it" },
+        }),
+        upstream,
+      ),
+    ).toEqual({ unlisted: [], stale: [], overlapping: ["test/unit/eslint/rules/three.test.ts"] });
+  });
+});
+
+describe("isEntryPoint", () => {
+  it("matches the script Node runs, including paths that need URL encoding", () => {
+    const script = "/tmp/vinext checkout/scripts/check-nextjs-unit-tests.mts";
+    expect(isEntryPoint(pathToFileURL(script).href, script)).toBe(true);
+    expect(isEntryPoint(pathToFileURL(script).href, "/tmp/other.mts")).toBe(false);
+    expect(isEntryPoint(pathToFileURL(script).href, undefined)).toBe(false);
   });
 });

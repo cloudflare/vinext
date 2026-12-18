@@ -15,9 +15,10 @@
  * `nextjs-dir` defaults to `.nextjs-ref`, the local Next.js canary clone
  * described in AGENTS.md. The script fails when an upstream test file has no
  * entry (a new upstream test to decide on), when an entry names a file that no
- * longer exists upstream, or when an entry itself is invalid (see
- * validateManifest). scripts/check-nextjs-unit-tests.test.ts runs the validation
- * alone in CI, where no Next.js checkout exists.
+ * longer exists upstream, when a file is covered by more than one entry, or
+ * when an entry itself is invalid (see validateManifest).
+ * scripts/check-nextjs-unit-tests.test.ts runs the validation alone in CI,
+ * where no Next.js checkout exists.
  *
  * Each key is a path relative to the Next.js repository root. A key ending in
  * `/` covers every test file under that directory, for directories that don't
@@ -34,9 +35,9 @@
  *                   says what.
  */
 
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export type UnitTestStatus = "ported" | "partial" | "missing" | "not-applicable";
 
@@ -57,7 +58,7 @@ export type UpstreamComparison = {
   unlisted: string[];
   /** Entries that cover no upstream test file. */
   stale: string[];
-  /** Upstream test files covered by both a file entry and a directory entry. */
+  /** Upstream test files covered by more than one entry (a file entry or a directory entry). */
   overlapping: string[];
 };
 
@@ -122,6 +123,12 @@ export function validateManifest(manifest: UnitTestManifest, repoRoot = REPO_ROO
       at(`unknown status ${JSON.stringify(entry?.status)}`);
       continue;
     }
+    // A directory entry covers every file below it, present and future, so it
+    // is only for trees that don't apply as a whole. Any other status needs a
+    // decision per file.
+    if (isDirectory && entry.status !== "not-applicable") {
+      at(`${entry.status} needs a file key, not a directory`);
+    }
 
     if (entry.status === "not-applicable") {
       if (!isNonEmptyString(entry.reason)) at("not-applicable needs a reason");
@@ -139,7 +146,6 @@ export function validateManifest(manifest: UnitTestManifest, repoRoot = REPO_ROO
       continue;
     }
 
-    if (isDirectory) at(`${entry.status} needs a file key, not a directory`);
     if (!Array.isArray(entry.vinextTests) || entry.vinextTests.length === 0) {
       at(`${entry.status} needs vinextTests`);
       continue;
@@ -148,6 +154,8 @@ export function validateManifest(manifest: UnitTestManifest, repoRoot = REPO_ROO
       const file = join(repoRoot, test);
       if (!existsSync(file)) {
         at(`vinext test ${test} does not exist`);
+      } else if (!statSync(file).isFile() || !TEST_FILE_RE.test(test)) {
+        at(`vinext test ${test} is not a test file`);
       } else if (entry.status === "ported" && !readFileSync(file, "utf8").includes(key)) {
         at(`vinext test ${test} does not name ${key} (add a "Ported from Next.js" comment)`);
       }
@@ -169,9 +177,10 @@ export function compareWithUpstream(
   const unlisted: string[] = [];
   const overlapping: string[] = [];
   for (const file of upstreamFiles) {
-    const inDirectory = directories.some((dir) => file.startsWith(dir));
-    if (files.has(file) && inDirectory) overlapping.push(file);
-    if (!files.has(file) && !inDirectory) unlisted.push(file);
+    const entries =
+      (files.has(file) ? 1 : 0) + directories.filter((dir) => file.startsWith(dir)).length;
+    if (entries > 1) overlapping.push(file);
+    if (entries === 0) unlisted.push(file);
   }
 
   const stale = keys.filter((key) =>
@@ -206,7 +215,7 @@ function main(argv: string[]): number {
   report("Invalid entries", errors);
   report("Upstream test files with no entry (decide whether they apply)", unlisted);
   report("Entries with no upstream test file (removed or renamed upstream)", stale);
-  report("Upstream test files with both a file and a directory entry", overlapping);
+  report("Upstream test files covered by more than one entry", overlapping);
 
   const counts = new Map<string, number>();
   for (const entry of Object.values(manifest.tests)) {
@@ -220,4 +229,20 @@ function main(argv: string[]): number {
   return failed ? 1 : 0;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) process.exitCode = main(process.argv.slice(2));
+/**
+ * Whether the module at `moduleUrl` is the script Node was started with
+ * (`argv1`). Compares file URLs, so a path that needs encoding (a space) or a
+ * Windows path still matches, and follows symlinks as Node does for the entry.
+ */
+export function isEntryPoint(moduleUrl: string, argv1: string | undefined): boolean {
+  if (!argv1) return false;
+  let path = resolve(argv1);
+  try {
+    path = realpathSync(path);
+  } catch {
+    // Not on disk: compare the resolved path as given.
+  }
+  return moduleUrl === pathToFileURL(path).href;
+}
+
+if (isEntryPoint(import.meta.url, process.argv[1])) process.exitCode = main(process.argv.slice(2));
