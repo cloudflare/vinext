@@ -28,7 +28,7 @@ export type DynamicOptions<P = {}> = LoadableGeneratedOptions & {
 };
 export type LoadableOptions<P = {}> = DynamicOptions<P>;
 export type LoadableFn<P = {}> = (opts: LoadableOptions<P>) => React.ComponentType<P>;
-export type LoadableComponent<P = {}> = React.ComponentType<P>;
+export type LoadableComponent<P = {}> = React.ComponentType<P> & { preload(): Promise<void> };
 export declare function noSSR<P = {}>(LoadableInitializer: LoadableFn<P>, loadableOptions: DynamicOptions<P>): React.ComponentType<P>;
 /**
  * This function lets you dynamically import a component.
@@ -36,5 +36,5 @@ export declare function noSSR<P = {}>(LoadableInitializer: LoadableFn<P>, loadab
  *
  * Read more: [Next.js Docs: `next/dynamic`](https://nextjs.org/docs/app/building-your-application/optimizing/lazy-loading#nextdynamic)
  */
-export default function dynamic<P = {}>(dynamicOptions: DynamicOptions<P> | Loader<P>, options?: DynamicOptions<P>): React.ComponentType<P>;
+export default function dynamic<P = {}>(dynamicOptions: DynamicOptions<P> | Loader<P>, options?: DynamicOptions<P>): LoadableComponent<P>;
 export {};
