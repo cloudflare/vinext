@@ -17,7 +17,8 @@ type NextTsconfigWatchPluginOptions = {
 /**
  * Restart the dev server when the config Next.js reads compiler options from
  * changes in a way vinext only reads at startup: which file is selected (and
- * so passed as Vite's `tsconfig`), its `baseUrl`, or its `paths` aliases.
+ * so passed as Vite's `tsconfig`), its `baseUrl`, its `paths` aliases, or the
+ * compiler options Next.js's SWC transform reads (styled-jsx, emotion).
  * Vite itself only reloads for files named `tsconfig.json`.
  */
 export function createNextTsconfigWatchPlugin(options: NextTsconfigWatchPluginOptions): Plugin {
@@ -43,7 +44,8 @@ export function createNextTsconfigWatchPlugin(options: NextTsconfigWatchPluginOp
         if (
           !aliasesChanged &&
           loaded?.configPath === next?.configPath &&
-          loaded?.baseUrl === next?.baseUrl
+          loaded?.baseUrl === next?.baseUrl &&
+          JSON.stringify(loaded?.swcCompilerOptions) === JSON.stringify(next?.swcCompilerOptions)
         ) {
           return;
         }

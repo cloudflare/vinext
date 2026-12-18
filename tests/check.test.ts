@@ -932,7 +932,7 @@ describe("analyzeConfig", () => {
         reactCompiler: true,
         modularizeImports: {},
         typedRoutes: true,
-        compiler: { relay: { src: "./" }, styledComponents: true, emotion: true },
+        compiler: { relay: { src: "./" }, styledComponents: true },
         experimental: { dynamicIO: true, reactCompiler: true },
       };`,
     );
@@ -949,7 +949,6 @@ describe("analyzeConfig", () => {
     expect(status("modularizeImports")).toBe("partial");
     expect(status("typedRoutes")).toBe("partial");
     expect(status("compiler.styledComponents")).toBe("partial");
-    expect(status("compiler.emotion")).toBe("partial");
     // A parent object without its own entry is not reported.
     expect(status("compiler")).toBeUndefined();
   });
@@ -970,9 +969,10 @@ describe("analyzeConfig", () => {
         reactMaxHeadersLength: 1000,
         turbopack: { resolveAlias: {} },
         instrumentationClientInject: ["./lib/rum.ts"],
-        compiler: { removeConsole: true, define: {} },
+        compiler: { removeConsole: true, define: {}, emotion: true },
         experimental: {
           cacheLife: {},
+          emotion: true,
           optimizePackageImports: ["my-lib"],
           staleTimes: { dynamic: 30 },
           turbo: { resolveAlias: {} },
@@ -990,6 +990,9 @@ describe("analyzeConfig", () => {
     expect(status("generateBuildId")).toBe("supported");
     expect(status("deploymentId")).toBe("supported");
     expect(status("compiler.removeConsole")).toBe("supported");
+    // Runs the installed next package's SWC compiler.
+    expect(status("compiler.emotion")).toBe("partial");
+    expect(status("experimental.emotion")).toBe("partial");
     expect(status("cacheMaxMemorySize")).toBe("supported");
     expect(status("cacheLife")).toBe("supported");
     expect(status("experimental.cacheLife")).toBe("supported");

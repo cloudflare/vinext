@@ -199,6 +199,7 @@ describe("jsconfig.json baseUrl", () => {
     const load = (baseUrl: string) => ({
       configPath: jsconfigPath,
       baseUrl,
+      swcCompilerOptions: {},
       watchFiles: [jsconfigPath],
     });
     const plugin = createNextTsconfigWatchPlugin({
@@ -215,6 +216,36 @@ describe("jsconfig.json baseUrl", () => {
     });
     watcher.emit("change", "jsconfig.json");
     expect(restart).toHaveBeenCalledTimes(1);
+  });
+
+  // Next.js's SWC transform (styled-jsx, compiler.emotion) reads these, and
+  // vinext reads them once at startup.
+  it("restarts dev when the compiler options Next.js passes to SWC change", () => {
+    const jsconfigPath = toSlash(path.join(FIXTURE, "jsconfig.json"));
+    const restarts = (jsxImportSource: string | undefined) => {
+      const load = (swcCompilerOptions: { jsxImportSource?: string }) => ({
+        configPath: jsconfigPath,
+        baseUrl: FIXTURE,
+        swcCompilerOptions,
+        watchFiles: [jsconfigPath],
+      });
+      const plugin = createNextTsconfigWatchPlugin({
+        current: () => load({}),
+        load: () => load(jsxImportSource ? { jsxImportSource } : {}),
+        pathAliasesChanged: () => false,
+      });
+      const watcher = Object.assign(new EventEmitter(), { add: vi.fn() });
+      const restart = vi.fn(async () => {});
+      (plugin.configureServer as (server: object) => void)({
+        watcher,
+        restart,
+        config: { server: {}, logger: { info: vi.fn() } },
+      });
+      watcher.emit("change", jsconfigPath);
+      return restart.mock.calls.length;
+    };
+    expect(restarts("@emotion/react")).toBe(1);
+    expect(restarts(undefined)).toBe(0);
   });
 
   // TypeScript applies `extends` arrays in order, so the later parent's
