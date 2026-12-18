@@ -1,14 +1,18 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
   importServerEntryModule,
   rememberCurrentServerEntryImportMtime,
   resolveServerEntryImportUrl,
 } from "../packages/vinext/src/server/prod-server.js";
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Unit tests for the production server's entry import helper.
@@ -243,4 +247,50 @@ describe("server entry import URL resolution", () => {
     expect(again).toBe(second);
     expect(createRequire(entryPath)("./entry-relative.cjs")).toBe(second.local);
   });
+
+  // A stable symlink pointed at each build in turn, as deploys that switch a
+  // `current` link do. The rebuilt entry has a real path of its own, so it is
+  // a first import, and its require() must not return what Node cached for
+  // the link's path. Run in plain Node against the built prod-server, as
+  // --preserve-symlinks is a process flag.
+  it.each([
+    ["real paths", []],
+    ["--preserve-symlinks", ["--preserve-symlinks"]],
+  ])(
+    "requires the CommonJS modules of the build a retargeted entry symlink points at (%s)",
+    async (_name, flags) => {
+      const dir = makeTmpDir();
+      const builds = path.resolve(import.meta.dirname, "fixtures/prod-server-rebuild/commonjs");
+      fs.cpSync(builds, dir, { recursive: true });
+      const link = path.join(dir, "current");
+      const prodServer = pathToFileURL(
+        path.resolve(import.meta.dirname, "../packages/vinext/dist/server/prod-server.js"),
+      ).href;
+      const script = `
+        import fs from "node:fs";
+        const { importServerEntryModule } = await import(${JSON.stringify(prodServer)});
+        const link = ${JSON.stringify(link)};
+        const entryPath = ${JSON.stringify(path.join(link, "entry.mjs"))};
+        const loaded = [];
+        for (const target of ${JSON.stringify(["build-1", "build-2"].map((build) => path.join(dir, build)))}) {
+          fs.rmSync(link, { force: true });
+          fs.symlinkSync(target, link, "junction");
+          const entry = await importServerEntryModule(entryPath);
+          loaded.push([entry.loaded, entry.dependency]);
+        }
+        console.log(JSON.stringify(loaded));
+      `;
+      const { stdout } = await execFileAsync(process.execPath, [
+        ...flags,
+        "--input-type=module",
+        "-e",
+        script,
+      ]);
+      expect(JSON.parse(stdout)).toEqual([
+        ["first", "first"],
+        ["second", "second"],
+      ]);
+    },
+    30_000,
+  );
 });

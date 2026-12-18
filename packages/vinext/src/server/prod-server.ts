@@ -271,8 +271,15 @@ function runWithServerEntryRequire<T>(entryRequire: ServerEntryRequire, callback
   return serverEntryRequireStorage.run(entryRequire, callback);
 }
 
+/**
+ * A `require` for a server entry, bound to the entry's real path, which the
+ * entry's own imports resolve from. Node caches CommonJS resolutions by the
+ * requiring module's path, so a `require` bound to a symlinked path would keep
+ * returning the previous target's modules after the symlink is pointed at
+ * another build.
+ */
 function createServerEntryRequire(entryPath: string): ServerEntryRequire {
-  return createRequire(pathToFileURL(entryPath));
+  return createRequire(resolveCanonicalServerEntry(entryPath).href);
 }
 
 /** Content version of the per-build values module each leaf URL was last loaded from. */
