@@ -15,6 +15,7 @@ import {
   type IncrementalCacheValue,
 } from "../packages/vinext/src/shims/cache-handler.js";
 import { registerCachedFunction } from "../packages/vinext/src/shims/cache-runtime.js";
+import { getDevPrivateCacheHandler } from "../packages/vinext/src/shims/internal/dev-private-cache-handler.js";
 import { cacheLife, cacheTag, revalidateTag } from "../packages/vinext/src/shims/cache.js";
 import {
   createRequestContext,
@@ -243,6 +244,28 @@ describe('"use cache" handler routing with a configured data cache adapter', () 
     } finally {
       configureUseCacheMemorySize({ cacheMaxMemorySize: 50 * 1024 * 1024 });
     }
+  });
+
+  // The dev "use cache: private" store's 50 MB LRU counts the key once too.
+  it("counts cache keys toward the dev private store's size once", async () => {
+    const handler = getDevPrivateCacheHandler();
+    const value = (key: string): IncrementalCacheValue => ({
+      kind: "FETCH",
+      data: { headers: {}, body: "x", url: key },
+      tags: [],
+      revalidate: 0,
+    });
+    const set = (key: string) => handler.set(key, value(key), { revalidate: 0, expire: 300 });
+    const size = 30 * 1024 * 1024;
+    const keyA = `dev-private-size-a:${"a".repeat(size)}`;
+    const keyB = `dev-private-size-b:${"b".repeat(size)}`;
+
+    // A 30 MB key fits once, not twice; two of them don't fit.
+    await set(keyA);
+    expect(await handler.get(keyA)).not.toBeNull();
+    await set(keyB);
+    expect(await handler.get(keyA)).toBeNull();
+    expect(await handler.get(keyB)).not.toBeNull();
   });
 
   it("sizes the default kind's memory handler from cacheMaxMemorySize", async () => {

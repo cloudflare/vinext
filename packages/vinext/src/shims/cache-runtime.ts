@@ -585,7 +585,10 @@ const HEADERS_EXCLUDED_FROM_PRIVATE_CACHE_KEY = new Set<string>([
   "x-forwarded-proto",
 ]);
 
-function compareEntryNames([nameA]: [string, string], [nameB]: [string, string]): number {
+function compareEntryNames(
+  [nameA]: readonly [string, string],
+  [nameB]: readonly [string, string],
+): number {
   return nameA < nameB ? -1 : nameA > nameB ? 1 : 0;
 }
 

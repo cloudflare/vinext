@@ -227,40 +227,29 @@ describe('"use cache: private" in dev', () => {
     }
   }, 60_000);
 
-  it("does not serve a persisted entry after a server edit outside the function's imports", async () => {
+  it("does not serve a persisted entry after a server edit outside the page's imports", async () => {
     const original = await readFile(HMR_GLOBAL_MARKER_FILE, "utf8");
     const headers = testHeaders("hmr-global");
-    const hmrPage = `${PAGE}/hmr-global`;
-    const renderHmrPage = async () => {
-      const res = await fetch(`${baseUrl}${hmrPage}`, { headers });
+    const readMarker = async () => {
+      const res = await fetch(`${baseUrl}${PAGE}/hmr-global/marker`);
       expect(res.status).toBe(200);
-      const html = await res.text();
-      return {
-        module: html.match(/<p id="module">([^<]*)<\/p>/)?.[1],
-        value: html.match(/<p id="value">([^<]*)<\/p>/)?.[1],
-      };
+      return ((await res.json()) as { marker: string }).marker;
     };
+    const renderHmrPage = () => renderValue(`${PAGE}/hmr-global`, headers);
     try {
+      // The route loads the module whose value the cached function reads.
+      expect(await readMarker()).toBe("initial");
       const initial = await renderHmrPage();
-      expect(initial).toEqual({ module: "initial", value: expect.stringMatching(/^initial:/) });
-      expect((await renderHmrPage()).value).toBe(initial.value);
+      expect(initial).toMatch(/^initial:/);
+      expect(await renderHmrPage()).toBe(initial);
 
-      // The module defining the cached function doesn't import the edited one,
-      // so it isn't re-evaluated. Like Next.js's HMR refresh hash, any server
-      // edit must still keep the old entry from being served.
+      // Only the route imports the edited module, so nothing the page imports
+      // is re-evaluated. Like Next.js's HMR refresh hash, the server edit must
+      // still keep the old entry from being served.
       await writeFile(HMR_GLOBAL_MARKER_FILE, original.replace('"initial"', '"edited"'));
+      await expect.poll(readMarker, { timeout: 15_000, interval: 100 }).toBe("edited");
 
-      let edited = initial;
-      await expect
-        .poll(
-          async () => {
-            edited = await renderHmrPage();
-            return edited.module;
-          },
-          { timeout: 15_000, interval: 100 },
-        )
-        .toBe("edited");
-      expect(edited.value).toMatch(/^edited:/);
+      expect(await renderHmrPage()).toMatch(/^edited:/);
     } finally {
       await writeFile(HMR_GLOBAL_MARKER_FILE, original);
     }
