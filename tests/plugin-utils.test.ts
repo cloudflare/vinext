@@ -116,14 +116,19 @@ describe("plugin module utilities", () => {
     expect(isServerEnvironment({ name: "worker", config: { consumer: "client" } })).toBe(false);
   });
 
-  it("takes only the ssr environment as the Pages Router's Cloudflare Worker", () => {
+  it("takes the documented Worker environment names for the Pages Router on Cloudflare", () => {
     // `cloudflare({ viteEnvironment: { name: "ssr" } })` names the entry
     // Worker's environment; auxiliary Workers' are named after them.
     expect(findPagesCloudflareServerEnvironment({ client: {}, ssr: {}, aux_worker: {} })).toBe(
       "ssr",
     );
     expect(findPagesCloudflareServerEnvironment({ client: {}, ssr: {} })).toBe("ssr");
-    // Without `ssr`, nothing is guessed from the plugin's other defaults.
+    // `viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] }`: the
+    // Worker is `rsc`, `ssr` only its child.
+    expect(findPagesCloudflareServerEnvironment({ client: {}, rsc: {}, ssr: {}, aux: {} })).toBe(
+      "rsc",
+    );
+    // Without either, nothing is guessed from the plugin's other defaults.
     expect(
       findPagesCloudflareServerEnvironment({ client: {}, my_app: {}, aux_worker: {} }),
     ).toBeUndefined();

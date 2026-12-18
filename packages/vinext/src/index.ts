@@ -2318,13 +2318,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let matchedMultiStageOutput: VinextMultiStageOutput | undefined;
   let selectedMultiStageOutput: VinextMultiStageOutput | undefined;
   // The Pages Router's Cloudflare Worker environment, `ssr` (set with
-  // `cloudflare({ viteEnvironment: { name: "ssr" } })`), once every plugin's
-  // `config` hook has run. `undefined` without the Cloudflare plugin or
-  // without an `ssr` environment.
+  // `cloudflare({ viteEnvironment: { name: "ssr" } })`) or the documented App
+  // Router layout's `rsc`, once every plugin's `config` hook has run.
+  // `undefined` without the Cloudflare plugin or without either environment.
   let pagesCloudflareWorkerEnvironmentName: string | undefined;
   // Whether a server environment bundles vinext's server: `rsc` for the App
-  // Router; for the Pages Router, the Cloudflare `ssr` Worker environment when
-  // there is one, else every server environment (Vite's `ssr`, Nitro's). Auxiliary
+  // Router; for the Pages Router, the Cloudflare Worker environment (`rsc` or
+  // `ssr`) when there is one, else every server environment (Vite's `ssr`,
+  // Nitro's). Auxiliary
   // Workers are server environments too, but must keep only their own code.
   const isVinextServerEnvironment = (environment: {
     config: { consumer?: string };
@@ -6859,8 +6860,8 @@ export const loadServerActionClient = ${
       // the App handler when a custom Worker entry owns index.js.
       // @cloudflare/vite-plugin 1.x and the 2.0 betas enabled it for the entry
       // Worker; 2.0 (from rc.9) no longer does, so vinext sets it itself. Only the
-      // Worker environment gets it: `rsc` for the App Router, `ssr` (or, without
-      // one, every server environment) for the Pages Router. An
+      // Worker environment gets it: `rsc` for the App Router, `rsc` or `ssr`
+      // (or, without either, every server environment) for the Pages Router. An
       // explicit user or plugin choice is kept.
       name: "vinext:cloudflare-worker-manifest",
       apply: "build",
@@ -6874,7 +6875,7 @@ export const loadServerActionClient = ${
       },
     },
     {
-      // Find the Pages Router's Cloudflare Worker environment (`ssr`), in dev
+      // Find the Pages Router's Cloudflare Worker environment, in dev
       // and build alike: `vite dev` transforms each Worker's
       // `virtual:cloudflare/worker-entry` too, and an auxiliary Worker's must
       // keep only its own code there as well.
@@ -6894,7 +6895,7 @@ export const loadServerActionClient = ${
             const serverNames = serverEnvironmentNames(environments);
             if (serverNames.length > 1) {
               console.warn(
-                `[vinext] The Cloudflare Worker environments ${serverNames.map((name) => JSON.stringify(name)).join(", ")} include no "ssr" environment, so vinext adds the Pages Router server to all of them, auxiliary Workers included. ` +
+                `[vinext] The Cloudflare Worker environments ${serverNames.map((name) => JSON.stringify(name)).join(", ")} include neither "ssr" nor "rsc", so vinext adds the Pages Router server to all of them, auxiliary Workers included. ` +
                   'Name the entry Worker\'s environment "ssr" with cloudflare({ viteEnvironment: { name: "ssr" } }).',
               );
             }
