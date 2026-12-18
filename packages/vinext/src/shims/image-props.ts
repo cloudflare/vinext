@@ -239,7 +239,8 @@ export function resolveImageSource(v: {
  * Configurable via `images.deviceSizes` in next.config.js.
  */
 export const RESPONSIVE_WIDTHS = [...__imageDeviceSizes].sort((left, right) => left - right);
-const ALL_IMAGE_WIDTHS = [...RESPONSIVE_WIDTHS, ...__imageSizes].sort(
+/** `images.deviceSizes` plus `images.imageSizes`, ascending (Next.js `allSizes`). */
+export const ALL_IMAGE_WIDTHS = [...RESPONSIVE_WIDTHS, ...__imageSizes].sort(
   (left, right) => left - right,
 );
 
