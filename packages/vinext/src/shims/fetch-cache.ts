@@ -768,14 +768,22 @@ const nativeFetch: typeof globalThis.fetch = (_gFetch[_ORIG_FETCH_KEY] ??=
 // The `vinext:server-asset-urls` plugin rewrites `new URL("<file>",
 // import.meta.url)` in server modules to the file's URL, with a content hash
 // in its query, and registers the file's bytes, inlined in the bundle, under
-// that URL. Shared across Vite's module instances like the patch itself, since
-// the asset module and the installed patch can come from different instances
-// of this file.
+// that URL. Keyed by the URL without its query, so that a file's registration
+// replaces the one before it: in dev, editing the file re-evaluates its module
+// with a new hash. Shared across Vite's module instances like the patch
+// itself, since the asset module and the installed patch can come from
+// different instances of this file.
+type ServerAsset = { href: string; base64: string };
 const _SERVER_ASSET_URLS_KEY = Symbol.for("vinext.fetchCache.serverAssetUrls");
-const serverAssetUrls: Map<string, string> = (_gFetch[_SERVER_ASSET_URLS_KEY] ??= new Map<
+const serverAssetUrls: Map<string, ServerAsset> = (_gFetch[_SERVER_ASSET_URLS_KEY] ??= new Map<
   string,
-  string
->()) as Map<string, string>;
+  ServerAsset
+>()) as Map<string, ServerAsset>;
+
+function serverAssetKey(href: string): string {
+  const queryStart = href.indexOf("?");
+  return queryStart === -1 ? href : href.slice(0, queryStart);
+}
 
 /**
  * The fetch the patch sends requests to: the runtime's own fetch, which also
@@ -1939,7 +1947,7 @@ function _ensurePatchInstalled(): void {
  * @returns `href`.
  */
 export function registerServerAssetUrl(href: string, base64: string): string {
-  serverAssetUrls.set(href, base64);
+  serverAssetUrls.set(serverAssetKey(href), { href, base64 });
   _ensurePatchInstalled();
   return href;
 }
@@ -1947,9 +1955,10 @@ export function registerServerAssetUrl(href: string, base64: string): string {
 function fetchServerAsset(input: string | URL | Request): Response | undefined {
   // Like Next.js, only a string or URL input names an asset; `init` is ignored.
   if (typeof input !== "string" && !(input instanceof URL)) return undefined;
-  const base64 = serverAssetUrls.get(String(input));
-  if (base64 === undefined) return undefined;
-  return new Response(Buffer.from(base64, "base64"));
+  const href = String(input);
+  const asset = serverAssetUrls.get(serverAssetKey(href));
+  if (asset === undefined || asset.href !== href) return undefined;
+  return new Response(Buffer.from(asset.base64, "base64"));
 }
 
 /**

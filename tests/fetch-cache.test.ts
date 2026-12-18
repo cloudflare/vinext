@@ -149,11 +149,29 @@ describe("fetch cache shim", () => {
       registerServerAssetUrl(assetHref, Buffer.from("asset bytes").toString("base64"));
     });
 
-    afterEach(() => {
-      const assetUrls = (globalThis as unknown as Record<PropertyKey, unknown>)[
+    const assetUrls = () =>
+      (globalThis as unknown as Record<PropertyKey, unknown>)[
         Symbol.for("vinext.fetchCache.serverAssetUrls")
-      ] as Map<string, string>;
-      assetUrls.delete(assetHref);
+      ] as Map<string, unknown>;
+
+    afterEach(() => {
+      assetUrls().clear();
+    });
+
+    // Editing an asset in dev re-evaluates its module with a new content hash.
+    // The new registration replaces the old one, so the registry doesn't grow
+    // with every edit and the old URL stops serving the old bytes.
+    it("replaces an asset's earlier registration when its content changes", async () => {
+      const editedHref = "file:///app/src/asset.txt?vinext-asset=fedcba9876543210";
+      registerServerAssetUrl(editedHref, Buffer.from("edited bytes").toString("base64"));
+      expect(assetUrls().size).toBe(1);
+
+      const res = await fetch(new URL(editedHref));
+      expect(await res.text()).toBe("edited bytes");
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      await fetch(new URL(assetHref));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it("serves the asset's bytes without calling the runtime's fetch", async () => {

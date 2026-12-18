@@ -138,7 +138,7 @@ const ORIGINAL_FETCH_KEY = Symbol.for("vinext.fetchCache.originalFetch");
 
 function resetServerAssetFetch(): void {
   const globals = globalThis as unknown as Record<PropertyKey, unknown>;
-  (globals[SERVER_ASSET_URLS_KEY] as Map<string, string> | undefined)?.clear();
+  (globals[SERVER_ASSET_URLS_KEY] as Map<string, unknown> | undefined)?.clear();
   if (globals[FETCH_PATCH_KEY]) {
     globalThis.fetch = globals[ORIGINAL_FETCH_KEY] as typeof fetch;
     delete globals[FETCH_PATCH_KEY];
