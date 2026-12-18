@@ -183,6 +183,7 @@ import {
   registerAppRouterPopstateListener,
   restoreSynchronousPopstateScrollPosition,
   type AppRouterPopstateListenerRegistration,
+  type NavigationLike,
   shouldCommitPopstateUrlWithoutNavigation,
 } from "./app-browser-popstate.js";
 import {
@@ -3522,17 +3523,9 @@ function bootstrapHydration(
     handlePopstate(event);
   };
   appRouterPopstateListener = registerAppRouterPopstateListener(window, onPopstate, {
-    // A posted message is a task of its own, without the clamping and
-    // background throttling of timers.
-    queueTask: (callback) => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = () => {
-        channel.port1.close();
-        callback();
-      };
-      channel.port2.postMessage(null);
-    },
-    now: () => performance.now(),
+    getNavigation: () => (window as { navigation?: NavigationLike }).navigation,
+    getHistoryState: () => window.history.state,
+    createPopstateEvent: (state) => new PopStateEvent("popstate", { state }),
   });
 
   if (import.meta.env.DEV && import.meta.hot) {

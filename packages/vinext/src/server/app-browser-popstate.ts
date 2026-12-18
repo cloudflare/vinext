@@ -1,3 +1,4 @@
+import { isAppOwnedHistoryState } from "./app-history-state.js";
 import {
   isExternalHistoryState,
   readHistoryStateTraversalIndex,
@@ -126,6 +127,16 @@ export type AppRouterPopstateListenerRegistration = {
 
 type PopstateListenerTarget = {
   addEventListener(type: "popstate", listener: (event: Event) => void): void;
+  removeEventListener(type: "popstate", listener: (event: Event) => void): void;
+};
+
+type NavigationHistoryEntryLike = { readonly key: string };
+
+// The parts of the Navigation API (window.navigation) the missed traversal
+// check reads.
+export type NavigationLike = {
+  readonly activation?: { readonly entry?: NavigationHistoryEntryLike | null } | null;
+  readonly currentEntry?: NavigationHistoryEntryLike | null;
 };
 
 // Adds the App Router's popstate listener as hydration starts, so a Back/Forward
@@ -134,67 +145,58 @@ type PopstateListenerTarget = {
 // app adds while hydrating, the order Next.js gets from adding its listener in
 // the root AppRouter's passive effect (client/components/app-router.tsx).
 //
-// moveLast() runs from a passive effect, which an earlier popstate listener can
-// flush while a popstate is dispatched (with flushSync, or by dispatching an
-// event React handles synchronously). The DOM skips a listener removed during a
-// dispatch and doesn't invoke one added during it, so moving the listener by
-// removing it would drop that traversal. Instead the early listener stays, and
-// moveLast() adds a late one, which handles every popstate it is invoked for.
-//
-// After the move the early listener never runs the router itself. That
-// in-flight dispatch is part of the task moveLast() ran in, so it ends before a
-// task queued by moveLast() runs. Until then, the early listener records each
-// popstate created by the time of the move (the in-flight one is among them),
-// and the late listener claims it if that dispatch reaches it. The queued task
-// runs the router for the dispatches left unclaimed: the in-flight one, which
-// the late listener wasn't invoked for. A popstate created after the move is
-// left to the late listener alone, so a guard that stops its propagation keeps
-// the router from running. A microtask can't mark the end of that task: the
-// browser runs microtasks after each listener of a popstate it dispatches, so
-// one queued by a move flushed in an earlier listener would run before the
-// early listener.
+// moveLast() removes the early listener and adds the listener again at the end.
+// It runs from a passive effect, which an earlier popstate listener can flush
+// while a popstate is dispatched. That dispatch skips the removed early listener
+// and doesn't invoke the one added during it. Like Next.js's
+// hasMissedTraversal(), moveLast() then runs the router straight away for that
+// traversal when the Navigation API shows the current entry isn't the last one
+// the router saw (the activation entry, or the entry of the last popstate the
+// early listener handled) and it is an App Router entry. Without the Navigation
+// API the traversal is left unhandled, as in Next.js.
 export function registerAppRouterPopstateListener(
   target: PopstateListenerTarget,
   listener: (event: PopStateEvent) => void,
   deps: {
-    // The clock event.timeStamp is measured on (performance.now()).
-    now: () => number;
-    queueTask: (callback: () => void) => void;
+    getNavigation: () => NavigationLike | undefined;
+    getHistoryState: () => unknown;
+    createPopstateEvent: (state: unknown) => PopStateEvent;
   },
 ): AppRouterPopstateListenerRegistration {
   let isMoved = false;
-  let moveTime = 0;
-  // One entry per dispatch the early listener recorded, until the move's task.
-  let unclaimedDispatches: Event[] | null = null;
+  let handledEntryKey = deps.getNavigation()?.activation?.entry?.key;
 
-  target.addEventListener("popstate", (event) => {
-    if (!isMoved) {
-      listener(event as PopStateEvent);
-    } else if (unclaimedDispatches && event.timeStamp <= moveTime) {
-      unclaimedDispatches.push(event);
-    }
-  });
-
-  const lateListener = (event: Event): void => {
-    // The same event can't be dispatched while it is being dispatched, so the
-    // last entry for it is this dispatch's.
-    const index = unclaimedDispatches?.lastIndexOf(event) ?? -1;
-    if (index !== -1) unclaimedDispatches?.splice(index, 1);
+  const earlyListener = (event: Event): void => {
+    // Before the listener runs: its handling can flush the move.
+    handledEntryKey = deps.getNavigation()?.currentEntry?.key ?? handledEntryKey;
     listener(event as PopStateEvent);
+  };
+  const lateListener = (event: Event): void => {
+    listener(event as PopStateEvent);
+  };
+  target.addEventListener("popstate", earlyListener);
+
+  const hasMissedTraversal = (): boolean => {
+    const currentEntryKey = deps.getNavigation()?.currentEntry?.key;
+    return (
+      handledEntryKey !== undefined &&
+      currentEntryKey !== undefined &&
+      currentEntryKey !== handledEntryKey &&
+      // Only entries written by the App Router can be restored; on any other
+      // entry the traversal is left unhandled, as in Next.js.
+      isAppOwnedHistoryState(deps.getHistoryState())
+    );
   };
 
   return {
     moveLast() {
       if (isMoved) return;
       isMoved = true;
-      moveTime = deps.now();
-      unclaimedDispatches = [];
-      deps.queueTask(() => {
-        const unclaimed = unclaimedDispatches ?? [];
-        unclaimedDispatches = null;
-        for (const event of unclaimed) listener(event as PopStateEvent);
-      });
+      target.removeEventListener("popstate", earlyListener);
       target.addEventListener("popstate", lateListener);
+      if (hasMissedTraversal()) {
+        listener(deps.createPopstateEvent(deps.getHistoryState()));
+      }
     },
   };
 }
