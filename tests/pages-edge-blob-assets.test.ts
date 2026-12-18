@@ -99,6 +99,14 @@ function defineAssetTests(getBaseUrl: () => string) {
     expect(await res.text()).toBe("ignored");
   });
 
+  it("allows to fetch an asset whose URL has a query or a hash", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=query-and-hash`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    const text = await fs.readFile(path.join(FIXTURE_DIR, "src/text-file.txt"), "utf8");
+    expect(body).toBe(`${text}|${text}`);
+  });
+
   it("keeps the module's own bindings named like the generated imports", async () => {
     const res = await fetch(`${getBaseUrl()}/api/edge?handler=own-binding`);
     const body = await res.text();

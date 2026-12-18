@@ -251,23 +251,28 @@ function findDirectivePrologueEnd(ast: ESTree.Program): number {
 /**
  * Resolve the file a `new URL(url, import.meta.url)` expression names, as
  * Vite's client transform does (`preferRelative`): relative to the module
- * first, then as a package path. A URL with a scheme, an absolute path, a
- * query or a hash, a directory and a missing file are left to the runtime.
+ * first, then as a package path. A query or a hash names the same file, as with
+ * webpack's `url` dependency in Next.js's edge compiler, whose asset loader
+ * emits the file and drops the suffix (`blob:<name>`); here the expression
+ * becomes the file's registered URL, without the suffix too. A URL with a
+ * scheme or an absolute path, a directory and a missing file are left to the
+ * runtime.
  */
 async function resolveAssetFile(
   url: string,
   modulePath: string,
   resolve: (source: string) => Promise<{ id: string; external?: boolean | string } | null>,
 ): Promise<string | null> {
-  if (url === "" || URL_SCHEME_RE.test(url) || url.startsWith("/") || /[?#]/.test(url)) {
+  const pathname = url.replace(/[?#][\s\S]*$/, "");
+  if (pathname === "" || URL_SCHEME_RE.test(pathname) || pathname.startsWith("/")) {
     return null;
   }
 
-  const relativePath = path.resolve(path.dirname(modulePath), url);
+  const relativePath = path.resolve(path.dirname(modulePath), pathname);
   if (isFile(relativePath)) return relativePath;
-  if (url.startsWith(".")) return null;
+  if (pathname.startsWith(".")) return null;
 
-  const resolved = await resolve(url);
+  const resolved = await resolve(pathname);
   if (!resolved) return null;
   const filePath = stripViteModuleQuery(resolved.id);
   return path.isAbsolute(filePath) && isFile(filePath) ? filePath : null;

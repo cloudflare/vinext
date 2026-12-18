@@ -4,8 +4,8 @@
 //
 // An edge API route that resolves a file with
 // `new URL("<path>", import.meta.url)` and fetches it at runtime. The
-// "script-file", "guessed-url", "vite-ignore", "own-binding", "mdx-file" and
-// "from-dependency-module" handlers are vinext's own additions. tests/server-asset-urls.test.ts checks
+// "script-file", "guessed-url", "vite-ignore", "query-and-hash", "own-binding",
+// "mdx-file" and "from-dependency-module" handlers are vinext's own additions. tests/server-asset-urls.test.ts checks
 // the directive above stays first.
 import { fetchWorld } from "my-pkg/fetch-world.js";
 import { textFileUrl } from "../../src/asset-url.mdx";
@@ -64,6 +64,16 @@ const handlers = new Map([
         return new Response("ignored");
       }
       return new Response(url.search === "" ? "ignored" : "rewritten");
+    },
+  ],
+  [
+    "query-and-hash",
+    async () => {
+      // A query or hash after the path still names the file, as with
+      // webpack's `url` dependency in Next.js's edge compiler.
+      const withQuery = await fetch(new URL("../../src/text-file.txt?v=1", import.meta.url));
+      const withHash = await fetch(new URL("../../src/text-file.txt#top", import.meta.url));
+      return new Response(`${await withQuery.text()}|${await withHash.text()}`);
     },
   ],
   ["own-binding", async () => new Response(__vinext_server_asset_0)],
