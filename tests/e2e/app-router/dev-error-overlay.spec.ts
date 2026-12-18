@@ -75,8 +75,25 @@ async function restoreHmrToggleFiles(): Promise<void> {
 async function writeFileIfChanged(file: string, content: string): Promise<void> {
   const current = await readFile(file, "utf8");
   if (current !== content) {
-    await writeFile(file, content);
+    await writeHmrToggleFile(file, content);
   }
+}
+
+// Vite's file watcher (chokidar) drops a change event for a file that comes
+// within 50 ms of the previous one for that file, and never reports it later.
+// An error can reach the overlay faster than that, so a test that writes the
+// fix as soon as the error shows can have its write dropped: Vite keeps the
+// previous module and the overlay stays up. Space writes to the same file well
+// past that window.
+const HMR_TOGGLE_WRITE_GAP_MS = 200;
+const lastHmrToggleWrite = new Map<string, number>();
+
+async function writeHmrToggleFile(file: string, content: string): Promise<void> {
+  const last = lastHmrToggleWrite.get(file);
+  const wait = last === undefined ? 0 : last + HMR_TOGGLE_WRITE_GAP_MS - Date.now();
+  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  await writeFile(file, content);
+  lastHmrToggleWrite.set(file, Date.now());
 }
 
 // React doesn't attach onClick until hydration completes. The click can land
@@ -546,7 +563,7 @@ test.describe("Dev error overlay", () => {
         (response) => isAppRouterRscRequestForPath(response.request(), "/dev-overlay-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_BROKEN);
       await waitForBrokenRsc;
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "server hmr toggle failure",
@@ -557,17 +574,12 @@ test.describe("Dev error overlay", () => {
         (response) => isAppRouterRscRequestForPath(response.request(), "/dev-overlay-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
+      await writeHmrToggleFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
       await waitForCleanRsc;
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden({ timeout: 10_000 });
     });
 
-    // FIXME(#1811): flaky — after writing the clean file back, the build-error
-    // overlay intermittently stays visible past the 10s timeout in CI.
-    // https://github.com/cloudflare/vinext/issues/1811
-    test.fixme("server component HMR surfaces Vite build errors after a clean load", async ({
-      page,
-    }) => {
+    test("server component HMR surfaces Vite build errors after a clean load", async ({ page }) => {
       // Next.js dev redbox labels build-time failures as "Build Error":
       // https://github.com/vercel/next.js/blob/canary/test/e2e/swc-plugins/index.test.ts
       await page.goto(`${BASE}/dev-overlay-hmr-toggle`);
@@ -575,7 +587,7 @@ test.describe("Dev error overlay", () => {
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
       await waitForAppRouterHydration(page);
 
-      await writeFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_BUILD_ERROR);
+      await writeHmrToggleFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_BUILD_ERROR);
       await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Build Error", {
         timeout: 10_000,
       });
@@ -594,7 +606,7 @@ test.describe("Dev error overlay", () => {
         (response) => isAppRouterRscRequestForPath(response.request(), "/dev-overlay-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
+      await writeHmrToggleFile(SERVER_HMR_TOGGLE_FILE, SERVER_HMR_TOGGLE_CLEAN);
       await waitForCleanRsc;
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden({ timeout: 10_000 });
     });
@@ -614,7 +626,7 @@ test.describe("Dev error overlay", () => {
           isAppRouterRscRequestForPath(response.request(), "/dev-overlay-layout-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_BROKEN);
       await waitForBrokenRsc;
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "layout hmr toggle failure",
@@ -626,7 +638,7 @@ test.describe("Dev error overlay", () => {
           isAppRouterRscRequestForPath(response.request(), "/dev-overlay-layout-hmr-toggle"),
         { timeout: 10_000 },
       );
-      await writeFile(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_CLEAN);
+      await writeHmrToggleFile(LAYOUT_HMR_TOGGLE_FILE, LAYOUT_HMR_TOGGLE_CLEAN);
       await waitForCleanRsc;
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden({ timeout: 10_000 });
     });
@@ -639,13 +651,13 @@ test.describe("Dev error overlay", () => {
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
       await waitForAppRouterHydration(page);
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "client hmr toggle failure",
         { timeout: 10_000 },
       );
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_CLEAN);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_CLEAN);
       await expect(page.getByTestId("client-hmr-toggle")).toHaveText("client hmr clean", {
         timeout: 10_000,
       });
@@ -658,13 +670,13 @@ test.describe("Dev error overlay", () => {
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
       await waitForAppRouterHydration(page);
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "client hmr toggle failure",
         { timeout: 10_000 },
       );
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN_UPDATED);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN_UPDATED);
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "client hmr updated failure",
         { timeout: 10_000 },
@@ -681,13 +693,13 @@ test.describe("Dev error overlay", () => {
       await expect(page.getByTestId("vinext-dev-error-overlay")).toBeHidden();
       await waitForAppRouterHydration(page);
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BROKEN);
       await expect(page.getByTestId("vinext-dev-error-message")).toContainText(
         "client hmr toggle failure",
         { timeout: 10_000 },
       );
 
-      await writeFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BUILD_ERROR);
+      await writeHmrToggleFile(CLIENT_HMR_TOGGLE_FILE, CLIENT_HMR_TOGGLE_BUILD_ERROR);
       await expect(page.getByTestId("vinext-dev-error-title")).toHaveText("Build Error", {
         timeout: 10_000,
       });
