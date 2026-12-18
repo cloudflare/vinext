@@ -155,6 +155,7 @@ import {
 } from "./config/next-config.js";
 import { loadDotenv, unloadDotenv } from "./config/dotenv.js";
 import type { RscPluginOptions } from "@vitejs/plugin-rsc";
+import type { ssrExportAllKey } from "vite/module-runner";
 import { loadOrGenerateServerActionsEncryptionKey } from "./build/server-actions-encryption-key.js";
 import {
   findOpenTelemetryPackages,
@@ -430,6 +431,7 @@ import {
   commonJsEsmFacadeOptimizeDepsPlugin,
   stripEsmCommonJsExportFacade,
 } from "./plugins/commonjs-esm-facade.js";
+import { EXPORT_FACADE_START } from "./plugins/commonjs-markers.js";
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
 import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
 import {
@@ -940,6 +942,21 @@ function isolateGlobalNotFoundStylesheetImports(
 
 function isScriptModuleId(id: string): boolean {
   return SCRIPT_IMPORT_RE.test(stripViteModuleQuery(id).toLowerCase());
+}
+
+// The module runner's `export *` helper, in scope of every module it runs.
+// Typed by Vite's public constant without loading the runner here.
+const SSR_EXPORT_ALL_KEY: typeof ssrExportAllKey = "__vite_ssr_exportAll__";
+
+/**
+ * Whether a dependency file parses without ESM syntax. A `.js` file in a
+ * CommonJS package scope can still be ESM (an old-style `module` entry); Node
+ * detects those by their syntax, and they must not be converted.
+ */
+function isCommonJsModuleSource(code: string, id: string): boolean {
+  const lang = /\.[cm]?ts$/i.test(stripViteModuleQuery(id)) ? "ts" : "js";
+  const record = parseModuleRecord(code, lang);
+  return record !== null && !record.hasModuleSyntax;
 }
 
 function commonjsTransformFilter(
@@ -2973,8 +2990,14 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
       const bundledDependency =
         isDev &&
         isServer &&
-        (code.includes("__filename") || code.includes("__dirname")) &&
-        importMetaUrlCapability.isBundledCommonJsDependencyId(id);
+        importMetaUrlCapability.isBundledCommonJsDependencyId(id) &&
+        (code.includes("__filename") ||
+          code.includes("__dirname") ||
+          // Server environments inline every dependency into Vite's ESM
+          // module runner, where `module` and `exports` don't exist. The App
+          // Router's @vitejs/plugin-rsc converts CommonJS dependencies there;
+          // Pages-only apps don't load it, so convert them here.
+          (!hasAppDir && isCommonJsModuleSource(code, id)));
       const projectLocal =
         !bundledDependency && !id.includes("/node_modules/") && !id.includes("\\node_modules\\");
       // vite-plugin-commonjs strips comments from the whole module before it
@@ -3007,7 +3030,23 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
           return transformed;
         }
         const stripped = stripEsmCommonJsExportFacade(transformed.code);
-        return stripped === undefined ? transformed : { ...transformed, code: stripped };
+        if (stripped !== undefined) return { ...transformed, code: stripped };
+        // vite-plugin-commonjs only exports the names it sees assigned, so
+        // `import { x } from "dep"` misses keys of `module.exports = { x }`.
+        // Node and webpack expose them as named exports. The module runner's
+        // `export *` helper does that at the end of evaluation; it skips
+        // `default` and names already exported. Appending keeps the map valid.
+        if (
+          bundledDependency &&
+          this.environment.config.dev.moduleRunnerTransform &&
+          transformed.code.includes(EXPORT_FACADE_START)
+        ) {
+          return {
+            ...transformed,
+            code: `${transformed.code}\n;${SSR_EXPORT_ALL_KEY}(module.exports);\n`,
+          };
+        }
+        return transformed;
       });
     };
     // Modules without any syntax vite-plugin-commonjs could rewrite never

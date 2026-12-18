@@ -2373,6 +2373,8 @@ importers:
 
   tests/fixtures/pages-build-outdir: {}
 
+  tests/fixtures/pages-cjs-dependency: {}
+
   tests/fixtures/pages-cjs-package-scope: {}
 
   tests/fixtures/pages-declaration-special-files: {}

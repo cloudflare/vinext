@@ -1,0 +1,49 @@
+/**
+ * Issue #585: a Pages Router page that imports a CommonJS-only dependency from
+ * node_modules (void-elements, highlight.js, ...) must render in `vinext dev`
+ * on Node, as it does in Next.js. The App Router already handles this.
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import path from "node:path";
+import type { ViteDevServer } from "vite-plus";
+import { startFixtureServer } from "./helpers.js";
+
+const FIXTURE_DIR = path.resolve(import.meta.dirname, "fixtures/pages-cjs-dependency");
+
+describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
+  let server: ViteDevServer;
+  let baseUrl: string;
+  let status: number;
+  let html: string;
+
+  beforeAll(async () => {
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR));
+    const res = await fetch(`${baseUrl}/`);
+    status = res.status;
+    html = await res.text();
+  }, 60_000);
+
+  afterAll(async () => {
+    await server?.close();
+  });
+
+  it("renders a page importing a module.exports package", () => {
+    expect(html).not.toContain("module is not defined");
+    expect(status).toBe(200);
+    expect(html).toMatch(/<p id="default-import">br is void: (<!-- -->)?true<\/p>/);
+  });
+
+  it("exposes the keys of module.exports as named exports", () => {
+    expect(html).toMatch(/<p id="named-import">hr is void: (<!-- -->)?true<\/p>/);
+  });
+
+  it("follows require() between a package's own CommonJS files", () => {
+    expect(html).toMatch(
+      /<p id="required-files">xml\(&lt;a\/&gt;\)(<!-- -->)? (<!-- -->)?true<\/p>/,
+    );
+  });
+
+  it("leaves an ESM module entry in a CommonJS package scope as ESM", () => {
+    expect(html).toMatch(/<p id="esm-entry">module entry: (<!-- -->)?esm<\/p>/);
+  });
+});
