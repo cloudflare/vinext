@@ -495,6 +495,34 @@ describe("appRouter - route discovery", () => {
     expect(apiPatterns).toContain("/api/hello");
   });
 
+  // Ported from Next.js: test/e2e/app-dir/app-layout-extension-priority/
+  // https://github.com/vercel/next.js/pull/101117
+  it.each([
+    [undefined, "ts"],
+    [["jsx", "ts", "tsx"], "jsx"],
+    [["ts", "page.ts", "jsx"], "ts"],
+    [["page.ts", "ts", "jsx"], "page.ts"],
+  ] as const)("selects one App Router convention per stem (%j)", async (extensions, winner) => {
+    await withTempDir("vinext-app-extension-priority-", async (appDir) => {
+      await mkdir(path.join(appDir, "api"), { recursive: true });
+      for (const ext of ["ts", "jsx", "page.ts"]) {
+        await writeFile(path.join(appDir, `layout.${ext}`), EMPTY_PAGE);
+        await writeFile(path.join(appDir, `page.${ext}`), EMPTY_PAGE);
+        await writeFile(path.join(appDir, "api", `route.${ext}`), EMPTY_ROUTE);
+      }
+      invalidateAppRouteCache();
+      const routes = await appRouter(appDir, extensions);
+      expect(routes.filter((route) => route.pattern === "/")).toHaveLength(1);
+      const page = routes.find((route) => route.pattern === "/")!;
+      expect(page.pagePath).toBe(canonical(appDir, `page.${winner}`));
+      expect(page.layouts).toEqual([canonical(appDir, `layout.${winner}`)]);
+      expect(routes.filter((route) => route.pattern === "/api")).toHaveLength(1);
+      expect(routes.find((route) => route.pattern === "/api")!.routePath).toBe(
+        canonical(appDir, `api/route.${winner}`),
+      );
+    });
+  });
+
   it("caches the route manifest with the route list", async () => {
     invalidateAppRouteCache();
 
