@@ -10,6 +10,7 @@ import { resolveAppPageParentHttpAccessBoundary, type AppPageParams } from "./ap
 import { resolveAppPageSpecialError } from "./app-page-execution.js";
 import {
   getParallelRouteModules,
+  getSlotPageSegments,
   resolveOrderedAppPageMetadata,
   type ActiveParallelRouteHeadInput,
   type AppPageHeadModule,
@@ -58,7 +59,9 @@ type ResolveHttpAccessFallbackMetadataOptions<
  * branch has no files.
  */
 type FallbackLeafBranch =
-  | { kind: "children" | "slot"; segments: readonly string[] }
+  | { kind: "children"; segments: readonly string[] }
+  /** `pageSegments` are the folders from the slot root to its page. */
+  | { kind: "slot"; segments: readonly string[]; pageSegments: readonly string[] }
   | { kind: "default" };
 
 function isPresent<T>(value: T | null | undefined): value is T {
@@ -127,6 +130,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     routeSegments: activeBoundaryRouteSegments,
     boundarySegments: activeBoundarySegments,
     ...(branch.kind === "default" ? {} : { leafBranchSegments: branch.segments }),
+    ...(branch.kind === "slot" ? { slotPageSegments: branch.pageSegments } : {}),
   });
   const appendFallbackLeaf = (branch: FallbackLeafBranch) => {
     if (fallbackLeafMode === "final") {
@@ -157,6 +161,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
     const parallelRouteSegments = parallelRoute.routeSegments ?? routeSegments;
     const parallelModuleRoutePrefix = parallelRoute.moduleRoutePrefixSegments ?? [];
     const parallelModuleRouteSegments = parallelRoute.moduleRouteSegments ?? parallelRouteSegments;
+    const slotPageSegments = getSlotPageSegments(parallelRoute, routeSegments);
     // An unmatched slot is Next.js's `__DEFAULT__` node, without the slot's
     // layouts, so they take no part in the fallback's head.
     const layoutModules = getParallelRouteModules(parallelRoute);
@@ -187,6 +192,7 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
           // A slot's routeSegments are relative to it, so file-based metadata
           // places its sources by the slot's own place in the tree.
           ...(parallelRoute.slotSegments ? { slotSegments: parallelRoute.slotSegments } : {}),
+          ...(slotPageSegments ? { slotPageSegments } : {}),
           ...(parallelRoute.slotTreePositions?.[index] === undefined
             ? {}
             : { slotTreePosition: parallelRoute.slotTreePositions[index] }),
@@ -210,7 +216,11 @@ function createHttpAccessFallbackPlan<TModule extends AppPageHeadModule>(
       !parallelRoute.pageModule
         ? { kind: "default" }
         : parallelRoute.slotSegments
-          ? { kind: "slot", segments: parallelRoute.slotSegments }
+          ? {
+              kind: "slot",
+              segments: parallelRoute.slotSegments,
+              pageSegments: slotPageSegments ?? [],
+            }
           : branch === options.primaryParallelBranch
             ? { kind: "children", segments: routeSegments }
             : { kind: "default" },
