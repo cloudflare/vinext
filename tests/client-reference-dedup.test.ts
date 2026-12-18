@@ -46,6 +46,22 @@ describe("extractPackageName", () => {
   });
 });
 
+// Shape of fumadocs-ui@16's package.json: subpath exports only, no ".".
+const subpathOnlyPackageJson = JSON.stringify({
+  name: "fumadocs-ui",
+  type: "module",
+  exports: {
+    "./components/tabs": {
+      types: "./dist/components/tabs.d.ts",
+      import: "./dist/components/tabs.js",
+    },
+    "./layouts/docs": {
+      types: "./dist/layouts/docs/index.d.ts",
+      import: "./dist/layouts/docs/index.js",
+    },
+  },
+});
+
 describe("extractPackageImportSpecifier", () => {
   it("preserves exported package subpaths instead of collapsing them to the package root", async () => {
     const result = await extractPackageImportSpecifier(
@@ -147,6 +163,66 @@ describe("extractPackageImportSpecifier", () => {
     });
   });
 
+  it("maps an exported file of a package without a root export to its subpath", async () => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/fumadocs-ui/dist/layouts/docs/index.js",
+      async () => subpathOnlyPackageJson,
+    );
+
+    expect(result).toEqual({
+      packageName: "fumadocs-ui",
+      specifier: "fumadocs-ui/layouts/docs",
+    });
+  });
+
+  it("returns null for an unexported file of a package without a root export", async () => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/fumadocs-ui/dist/layouts/docs/client.js",
+      async () => subpathOnlyPackageJson,
+    );
+
+    expect(result).toBeNull();
+  });
+
+  it("returns null for an unexported file when the root export is null", async () => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/widget-lib/internal/context.js",
+      async () =>
+        JSON.stringify({
+          name: "widget-lib",
+          exports: {
+            ".": null,
+            "./client/button": "./client/button.js",
+          },
+        }),
+    );
+
+    expect(result).toBeNull();
+  });
+
+  it("keeps unexported internals on the package root for a string exports target", async () => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/fake-context-lib/internal/context.js",
+      async () => JSON.stringify({ name: "fake-context-lib", exports: "./index.js" }),
+    );
+
+    expect(result).toEqual({
+      packageName: "fake-context-lib",
+      specifier: "fake-context-lib",
+    });
+  });
+
+  it("returns null when package.json cannot be read", async () => {
+    const result = await extractPackageImportSpecifier(
+      "/project/node_modules/widget-lib/internal/context.js",
+      async () => {
+        throw new Error("ENOENT");
+      },
+    );
+
+    expect(result).toBeNull();
+  });
+
   it("preserves legacy deep imports when package exports do not restrict subpaths", async () => {
     const result = await extractPackageImportSpecifier(
       "/project/node_modules/legacy-lib/client/button.js",
@@ -181,7 +257,13 @@ describe("extractPackageImportSpecifier", () => {
 });
 
 describe("clientReferenceDedupPlugin", () => {
-  const plugin = clientReferenceDedupPlugin();
+  const plugin = clientReferenceDedupPlugin({
+    readFile: async (packageJsonPath) =>
+      JSON.stringify({
+        name: path.posix.basename(path.posix.dirname(packageJsonPath)),
+        exports: { ".": "./index.js" },
+      }),
+  });
   const resolveId = (plugin.resolveId as any).handler;
   const load = (plugin.load as any).handler;
 
@@ -262,6 +344,36 @@ describe("clientReferenceDedupPlugin", () => {
       );
 
       expect(result).toBe("\0vinext:dedup/fake-context-lib");
+    });
+
+    it("leaves unexported internals of a package without a root export on their original path", async () => {
+      const subpathOnlyPlugin = clientReferenceDedupPlugin({
+        readFile: async () => subpathOnlyPackageJson,
+      });
+      const subpathOnlyResolveId = (subpathOnlyPlugin.resolveId as any).handler;
+      const ctx = createContext("client");
+      const result = await subpathOnlyResolveId.call(
+        ctx,
+        "/project/node_modules/fumadocs-ui/dist/layouts/docs/client.js",
+        "\0virtual:vite-rsc/client-in-server-package-proxy/abc123",
+      );
+
+      expect(result).toBeUndefined();
+    });
+
+    it("redirects exported files of a package without a root export to their subpath", async () => {
+      const subpathOnlyPlugin = clientReferenceDedupPlugin({
+        readFile: async () => subpathOnlyPackageJson,
+      });
+      const subpathOnlyResolveId = (subpathOnlyPlugin.resolveId as any).handler;
+      const ctx = createContext("client");
+      const result = await subpathOnlyResolveId.call(
+        ctx,
+        "/project/node_modules/fumadocs-ui/dist/layouts/docs/index.js",
+        "\0virtual:vite-rsc/client-in-server-package-proxy/abc123",
+      );
+
+      expect(result).toBe("\0vinext:dedup/fumadocs-ui/layouts/docs");
     });
 
     it("skips non-client environments", async () => {

@@ -146,6 +146,22 @@ function findExportSpecifier(
   return bestMatch ? exportKeyToSpecifier(packageName, bestMatch.key, bestMatch.wildcard) : null;
 }
 
+/**
+ * Whether `exports` lets the package be imported by its bare name: a string or
+ * array target, a conditions object with no subpath keys, or a non-null "."
+ * entry.
+ */
+function hasRootExport(exportsValue: unknown): boolean {
+  if (!isRecord(exportsValue)) return exportsValue != null;
+
+  const hasSubpathKeys = Object.keys(exportsValue).some(
+    (key) => key === "." || key.startsWith("./"),
+  );
+  if (!hasSubpathKeys) return true;
+
+  return exportsValue["."] != null;
+}
+
 function getLegacyEntry(packageJson: Record<string, unknown>): string {
   const browser = packageJson.browser;
   if (typeof browser === "string") return browser;
@@ -165,6 +181,9 @@ function matchesLegacyEntry(legacyEntry: string, relativePath: string): boolean 
 /**
  * Convert an absolute package file path into the least lossy bare import
  * specifier that can be handed back to Vite's dependency optimizer.
+ *
+ * Returns `null` when the package exports no specifier that can stand in for
+ * the file, so the caller keeps the original path.
  */
 export async function extractPackageImportSpecifier(
   absolutePath: string,
@@ -187,13 +206,18 @@ export async function extractPackageImportSpecifier(
     packageJson = null;
   }
 
-  if (!packageJson) {
-    return { packageName, specifier: packageName };
-  }
+  // Without package.json there is no way to tell which specifiers the package
+  // exports, so leave the original path alone.
+  if (!packageJson) return null;
 
   if ("exports" in packageJson) {
     const exportedSpecifier = findExportSpecifier(packageName, packageJson.exports, relativePath);
-    return { packageName, specifier: exportedSpecifier ?? packageName };
+    if (exportedSpecifier) return { packageName, specifier: exportedSpecifier };
+
+    // An internal file no export maps falls back to the package root, but only
+    // when the package exports one: packages with subpath exports only (no ".")
+    // can't be imported by their bare name, so redirecting there would fail.
+    return hasRootExport(packageJson.exports) ? { packageName, specifier: packageName } : null;
   }
 
   const specifier = matchesLegacyEntry(getLegacyEntry(packageJson), relativePath)
