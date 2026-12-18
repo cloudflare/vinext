@@ -40,6 +40,7 @@ import {
   resolveImageSource,
   sanitizeBlurDataURL,
   validateRemoteUrl,
+  withDeploymentId,
 } from "./image-props.js";
 import { useMergedRef } from "./use-merged-ref.js";
 
@@ -61,10 +62,15 @@ export type LegacyImageLayout = "fill" | "fixed" | "intrinsic" | "responsive";
  *
  * `__legacyWidths` are the srcSet widths Next.js's legacy `getWidths` picks
  * for a responsive image, from the configured device and image sizes.
+ *
+ * `legacySvg` serves an SVG as-is, like next/legacy/image's default loader,
+ * instead of treating it as unoptimized. Unoptimized sources get the
+ * deployment ID.
  */
-type InternalImageProps = ImageProps & {
+export type InternalImageProps = ImageProps & {
   __legacyLayout?: LegacyImageLayout;
   __legacyWidths?: number[];
+  legacySvg?: boolean;
 };
 
 /** Every style key @unpic/react generates for an image (`getStyle` in @unpic/core). */
@@ -217,6 +223,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     objectPosition,
     __legacyLayout: legacyLayout,
     __legacyWidths: legacyWidths,
+    legacySvg,
     ...rest
   },
   ref,
@@ -393,7 +400,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
     // Unoptimized images are fetched directly by the browser, so intentionally
     // skip remote URL validation: there is no server-side optimizer fetch and
     // therefore no SSRF surface. This matches Next.js behavior.
-    const renderedSrc = overrideSrc || src;
+    const renderedSrc = overrideSrc || withDeploymentId(src);
     const sanitizedBlur = imgBlurDataURL ? sanitizeBlurDataURL(imgBlurDataURL) : undefined;
     const blurStyle =
       !blurComplete && placeholder === "blur" && sanitizedBlur
@@ -583,6 +590,12 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   const imgQuality = parseImageQuality(quality) ?? 75;
   const isSvg = isSvgUrl(src);
   const skipOptimization = isSvg && !__dangerouslyAllowSVG;
+  // An SVG served as-is is unoptimized in Next.js (generateImgAttrs in
+  // get-img-props.ts), so it gets the deployment ID and no srcSet or sizes,
+  // and `overrideSrc` wins over it as written.
+  // next/legacy/image's default loader returns it before that step.
+  const unoptimizedSvg = skipOptimization && !legacySvg;
+  const unoptimizedSrc = unoptimizedSvg ? overrideSrc || withDeploymentId(src) : src;
 
   // Build srcSet for responsive local images (common breakpoints).
   // Each entry points to /_next/image with the appropriate width.
@@ -592,7 +605,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
       : undefined;
   const srcSet = optimizedAttributes
     ? optimizedAttributes.srcSet
-    : imgWidth && !fill
+    : imgWidth && !fill && !unoptimizedSvg
       ? RESPONSIVE_WIDTHS.filter((w) => w <= imgWidth * 2)
           .map((w) => `${src} ${w}w`)
           .join(", ") || `${src} ${imgWidth}w`
@@ -601,7 +614,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
   // The main `src` also goes through the optimization endpoint. Use the
   // declared width (or the first responsive width as fallback).
   const optimizedSrc = skipOptimization
-    ? src
+    ? unoptimizedSrc
     : optimizedAttributes
       ? optimizedAttributes.src
       : imageOptimizationUrl(src, RESPONSIVE_WIDTHS[0], imgQuality);
@@ -619,7 +632,7 @@ const ImageImpl = forwardRef<HTMLImageElement, InternalImageProps>(function Imag
         }
       : undefined;
 
-  const imageSizes = sizes ?? (fill ? "100vw" : undefined);
+  const imageSizes = unoptimizedSvg ? undefined : (sizes ?? (fill ? "100vw" : undefined));
   preloadImageResource({
     shouldPreload,
     src: optimizedSrc,

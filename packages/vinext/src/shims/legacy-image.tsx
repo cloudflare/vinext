@@ -9,7 +9,7 @@
  * codemod when upgrading from Next.js 12.
  */
 import React from "react";
-import Image, { type ImageProps as ModernImageProps, type LegacyImageLayout } from "./image.js";
+import ImageComponent, { type InternalImageProps, type LegacyImageLayout } from "./image.js";
 import {
   __dangerouslyAllowSVG,
   __globallyUnoptimized,
@@ -22,22 +22,21 @@ import {
   isSvgUrl,
   resolveImageSource,
   validateRemoteUrl,
+  withDeploymentId,
 } from "./image-props.js";
-import { getDeploymentId } from "../utils/deployment-id.js";
 import type {
   ImageLoader,
   ImageLoaderProps,
   ImageProps,
 } from "@vinext/types/next/upstream/dist/client/legacy/image";
 
+// The modern component, with the internal props this shim sets: the one that
+// renders its img as a legacy one, and the legacy SVG handling.
+const Image = ImageComponent as React.ComponentType<InternalImageProps>;
+
 export type { ImageLoader, ImageLoaderProps, ImageProps };
 
 type LegacyLayout = LegacyImageLayout;
-
-/** The modern Image, with the prop that renders its img as a legacy one. */
-const BaseImage: React.ComponentType<
-  ModernImageProps & { __legacyLayout?: LegacyLayout; __legacyWidths?: number[] }
-> = Image;
 
 type LegacyImgAttributes = {
   src: string;
@@ -85,22 +84,6 @@ function getLegacyWidths(
     ),
   ];
   return { widths, kind: "x" };
-}
-
-/**
- * Add the deployment ID to an unoptimized local source that lacks one, as
- * `generateImgAttrs` does in Next.js packages/next/src/client/legacy/image.tsx.
- */
-function withDeploymentId(src: string): string {
-  if (!src.startsWith("/") || src.startsWith("//")) return src;
-  const deploymentId = getDeploymentId();
-  if (!deploymentId) return src;
-  const queryIndex = src.indexOf("?");
-  if (queryIndex === -1) return `${src}?dpl=${deploymentId}`;
-  const params = new URLSearchParams(src.slice(queryIndex + 1));
-  if (params.get("dpl")) return src;
-  params.append("dpl", deploymentId);
-  return `${src.slice(0, queryIndex)}?${params.toString()}`;
 }
 
 /**
@@ -336,16 +319,17 @@ function LegacyImage(props: ImageProps): React.ReactElement {
 
   const image =
     layout === "fill" ? (
-      <BaseImage
+      <Image
         alt={alt ?? ""}
         fill
         style={imgStyle}
         onLoad={handleLoad}
         {...rest}
         __legacyLayout={layout}
+        legacySvg
       />
     ) : (
-      <BaseImage
+      <Image
         alt={alt ?? ""}
         width={w}
         height={h}
@@ -357,6 +341,7 @@ function LegacyImage(props: ImageProps): React.ReactElement {
         __legacyWidths={
           layout === "responsive" ? [...getLegacyWidths(w, layout, rest.sizes).widths] : undefined
         }
+        legacySvg
       />
     );
 

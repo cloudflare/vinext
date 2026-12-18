@@ -264,6 +264,24 @@ function extractLocalDeploymentId(src: string): { src: string; deploymentId?: st
   };
 }
 
+/**
+ * Add the deployment ID to an unoptimized local source that lacks one, as
+ * `generateImgAttrs` does in Next.js packages/next/src/shared/lib/get-img-props.ts:
+ * `?dpl=<id>`, or `&dpl=<id>` after an existing query. Remote, protocol-relative
+ * and inline (data:/blob:) sources are returned unchanged.
+ */
+export function withDeploymentId(src: string): string {
+  if (!src.startsWith("/") || src.startsWith("//")) return src;
+  const deploymentId = getDeploymentId();
+  if (!deploymentId) return src;
+  const queryIndex = src.indexOf("?");
+  if (queryIndex === -1) return `${src}?dpl=${deploymentId}`;
+  const params = new URLSearchParams(src.slice(queryIndex + 1));
+  if (params.get("dpl")) return src;
+  params.append("dpl", deploymentId);
+  return `${src.slice(0, queryIndex)}?${params.toString()}`;
+}
+
 // Next.js defaults `images.path` to `${basePath}/_next/image` and appends a
 // slash when trailingSlash is enabled. The `url` source is never prefixed.
 const __imageEndpoint = `${process.env.__NEXT_ROUTER_BASEPATH ?? ""}/_next/image${
@@ -429,7 +447,7 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
   if (_unoptimized === true || __globallyUnoptimized || isInlineSrc) {
     // As in the component path, unoptimized images never reach the server-side
     // optimizer, so remote URL validation is intentionally unnecessary.
-    const renderedSrc = overrideSrc || src;
+    const renderedSrc = overrideSrc || withDeploymentId(src);
     const sanitizedBlurURL = imgBlurDataURL ? sanitizeBlurDataURL(imgBlurDataURL) : undefined;
     const blurStyle =
       placeholder === "blur" && sanitizedBlurURL
@@ -490,8 +508,13 @@ export function getImageProps(props: ImageProps): { props: ImgProps } {
     (fill || imgWidth) && !skipOpt
       ? generateImageAttributes(resolvedSrc, fill ? undefined : imgWidth, imgQuality, sizes)
       : null;
+  // An SVG served as-is by the default loader is unoptimized in Next.js, so
+  // it gets the deployment ID like any other unoptimized local source, and
+  // `overrideSrc` wins over it as written.
   const optimizedSrc = skipOpt
-    ? resolvedSrc
+    ? isSvg && !__dangerouslyAllowSVG && !loader
+      ? overrideSrc || withDeploymentId(resolvedSrc)
+      : resolvedSrc
     : optimizedAttributes
       ? optimizedAttributes.src
       : imageOptimizationUrl(resolvedSrc, RESPONSIVE_WIDTHS[0], imgQuality);

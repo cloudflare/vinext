@@ -14,7 +14,8 @@ what no longer applies instead of keeping it open for someone to answer:
 - **Ready to implement?** answers `outdated` for a feature that no longer
   applies: already done or mostly done, superseded by another design, about
   code, an option or a Next.js behaviour that is gone or changed, a tracking
-  issue whose parts are their own issues, or a performance change with no
+  issue whose parts are their own issues, a change for a feature vinext
+  doesn't have yet (built with that feature, never on its own), or a performance change with no
   measured end-to-end gain. Who filed it, a maintainer included, doesn't
   change that. It closes as not planned (**No action needed**), with a
   reply. Before, an old maintainer request was taken as decided and
