@@ -195,10 +195,12 @@ describe("Pages edge API route: new URL(asset, import.meta.url) in a pre-bundled
     const body = await res.text();
     expect(res.status, body.slice(0, 500)).toBe(200);
     expect(JSON.parse(body)).toEqual({ "i am": "a node dependency" });
-    const optimized = await fs.readFile(
-      path.join(FIXTURE_DIR, "node_modules/.vite/deps_ssr/my-pkg_fetch-world__js.js"),
-      "utf8",
-    );
+    // Ask the optimizer where it wrote the chunk: the integration project gives
+    // each process its own cacheDir (`testCacheDir`).
+    const optimizedFile =
+      server.environments.ssr.depsOptimizer?.metadata.optimized["my-pkg/fetch-world.js"]?.file;
+    expect(optimizedFile, "my-pkg/fetch-world.js was not pre-bundled").toBeDefined();
+    const optimized = await fs.readFile(optimizedFile!, "utf8");
     expect(optimized).toContain("import.meta.url");
   });
 });
