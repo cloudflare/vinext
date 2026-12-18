@@ -1065,7 +1065,9 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
           if (node.type !== "CallExpression" || node.callee.type !== "Identifier") return;
           if (!loaderLocals.has(node.callee.name)) return;
           if (findAstBindingScope(scope, node.callee.name)?.parent !== null) return;
-          const options = node.arguments[0];
+          // Syntax-only wrappers (`{...} satisfies T`, `{...} as T`) don't
+          // change the options the loader receives.
+          const options = unwrapExpression(node.arguments[0]);
           if (options?.type !== "ObjectExpression") return;
           calls.push({ options, bindingName: declaredNames.get(node) });
         });
@@ -1083,7 +1085,9 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
             if (node.type !== "Property" || node.computed) return;
             const key = getAstName(node.key);
             if (key !== "src" && key !== "path") return;
-            const fontPath = stringLiteralValue(node.value);
+            // Read through syntax-only wrappers (`"./a.woff2" as const`), but
+            // replace the whole value so no assertion is left on the import.
+            const fontPath = stringLiteralValue(unwrapExpression(node.value));
             if (fontPath === null || !LOCAL_FONT_FILE_RE.test(fontPath)) return;
             const varName = `__vinext_local_font_${fontImportCounter++}`;
             imports.push(`import ${varName} from ${JSON.stringify(fontPath)};`);

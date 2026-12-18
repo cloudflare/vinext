@@ -826,6 +826,44 @@ describe("vinext:local-fonts plugin", () => {
     );
   });
 
+  it("reads options wrapped in a TypeScript `satisfies` or `as`", () => {
+    const plugin = getLocalFontsPlugin();
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import localFont from 'next/font/local';`,
+      `const a = localFont({ src: "./a.woff2" } satisfies Parameters<typeof localFont>[0]);`,
+      `const b = localFont({ src: [{ path: "./b.woff2" }] } as Parameters<typeof localFont>[0]);`,
+    ].join("\n");
+    const result = transform.call(plugin, code, "/app/layout.tsx");
+    expect(result).not.toBeNull();
+    expectImported(result.code, "./a.woff2");
+    expectImported(result.code, "./b.woff2");
+    expect(result.code).toContain(
+      `localFont({ src: __vinext_local_font_0 , _vinext: { font: { family: "a" } }} satisfies Parameters<typeof localFont>[0])`,
+    );
+    expect(result.code).toContain(
+      `localFont({ src: [{ path: __vinext_local_font_1 }] , _vinext: { font: { family: "b" } }} as Parameters<typeof localFont>[0])`,
+    );
+  });
+
+  it("replaces a font path wrapped in a TypeScript assertion, assertion included", () => {
+    const plugin = getLocalFontsPlugin();
+    const transform = unwrapHook(plugin.transform);
+    const code = [
+      `import localFont from 'next/font/local';`,
+      `const a = localFont({ src: "./a.woff2" as const });`,
+      `const b = localFont({ src: [{ path: "./b.woff2" satisfies string }] as const });`,
+    ].join("\n");
+    const result = transform.call(plugin, code, "/app/layout.tsx");
+    expect(result).not.toBeNull();
+    expectImported(result.code, "./a.woff2");
+    expectImported(result.code, "./b.woff2");
+    expect(result.code).toContain(`localFont({ src: __vinext_local_font_0 ,`);
+    expect(result.code).toContain(`localFont({ src: [{ path: __vinext_local_font_1 }] as const ,`);
+    expect(result.code).not.toContain(`"./a.woff2" as const`);
+    expect(result.code).not.toContain(`"./b.woff2" satisfies`);
+  });
+
   it("does not add a second payload to options that already carry one", () => {
     const plugin = getLocalFontsPlugin();
     const transform = unwrapHook(plugin.transform);
