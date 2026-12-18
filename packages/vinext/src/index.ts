@@ -3356,11 +3356,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createIgnoreDynamicRequestsPlugin(() => nextConfig?.turbopackTranspilePackages ?? []),
     // Preserve the `require` package-export condition before the CommonJS
     // transform below turns literal require() calls into static imports.
-    createRequireConditionResolutionPlugin(
-      createIdResolver,
-      (id, environment) =>
-        commonjsTransformFilter(id) ??
-        (convertsCommonJsOnModuleRunner(environment, id) ? true : undefined),
+    // A module vinext:commonjs-module-runner converts is pre-resolved even
+    // where the filter's extension rule says no (a linked `.cjs` dependency
+    // outside the root).
+    createRequireConditionResolutionPlugin(createIdResolver, (id, environment) =>
+      convertsCommonJsOnModuleRunner(environment, id) ? true : commonjsTransformFilter(id),
     ),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)

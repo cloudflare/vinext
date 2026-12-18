@@ -13,6 +13,8 @@ import wrapperScope from "cjs-wrapper-scope";
 import { named, kind } from "cjs-require-esm";
 import { value as guardedValue, lazy as guardedLazy } from "cjs-guarded-import-only";
 import hashbang from "cjs-hashbang";
+import { forms } from "cjs-require-forms";
+import { linkedCondition } from "cjs-linked";
 import { format } from "esm-module-entry";
 
 export default function HomePage() {
@@ -50,6 +52,8 @@ export default function HomePage() {
         guarded import only: {guardedValue} {guardedLazy}
       </p>
       <p id="hashbang">hashbang: {hashbang.kind}</p>
+      <p id="require-forms">require forms: {forms}</p>
+      <p id="linked-condition">linked require condition: {linkedCondition}</p>
       <p id="esm-entry">module entry: {format}</p>
     </>
   );

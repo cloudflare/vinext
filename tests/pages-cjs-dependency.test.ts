@@ -17,7 +17,22 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
   let html: string;
 
   beforeAll(async () => {
-    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR));
+    ({ server, baseUrl } = await startFixtureServer(FIXTURE_DIR, {
+      prependPlugins: [
+        {
+          // These packages require `import-only`, which has no `require`
+          // condition. The client dependency optimizer would fail to bundle
+          // them and stall the dev server; only SSR is under test here.
+          name: "test:exclude-import-only-requirers",
+          configEnvironment(name) {
+            if (name !== "client") return;
+            return {
+              optimizeDeps: { exclude: ["cjs-guarded-import-only", "cjs-require-import-only"] },
+            };
+          },
+        },
+      ],
+    }));
     const res = await fetch(`${baseUrl}/`);
     status = res.status;
     html = await res.text();
@@ -117,6 +132,16 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
 
   it("converts a CommonJS file that starts with a hashbang", () => {
     expect(html).toMatch(/<p id="hashbang">hashbang: (<!-- -->)?hashbang<\/p>/);
+  });
+
+  it("converts parenthesized and optional require calls", () => {
+    expect(html).toMatch(/<p id="require-forms">require forms: (<!-- -->)?form form form<\/p>/);
+  });
+
+  it("keeps the require condition in a linked package's .cjs file outside the root", () => {
+    expect(html).toMatch(
+      /<p id="linked-condition">linked require condition: (<!-- -->)?require<\/p>/,
+    );
   });
 
   it("leaves an ESM module entry in a CommonJS package scope as ESM", () => {

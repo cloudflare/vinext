@@ -100,8 +100,11 @@ function transformCommonJsForModuleRunner(code: string, ast: ESTree.Program): Ma
         return;
       }
       if (topLevel) {
-        output.overwrite(call.start, call.callee.end, "(__cjs_interop__(await import");
-        output.appendRight(call.end, "))");
+        // Rewrite all of the call around its argument, so punctuation between
+        // the callee and the argument (`(require)(x)`, `require?.(x)`, a
+        // trailing comma) doesn't end up in the output.
+        output.overwrite(call.start, argument.start, "(__cjs_interop__(await import(");
+        output.overwrite(argument.end, call.end, ")))");
         changed = true;
       }
       visit(argument, topLevel);
