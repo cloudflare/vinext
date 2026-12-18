@@ -811,7 +811,10 @@ describe("vinext:local-fonts plugin", () => {
     expect(result).toBeNull();
   });
 
-  it("transforms calls of a loader imported as `{ default as name }`", () => {
+  it("does not take a named `{ default as name }` import as the loader", () => {
+    // Next.js's font transform takes only a default specifier as the
+    // next/font/local loader; a named one fails its validation with
+    // "next/font/local has no named exports".
     const plugin = getLocalFontsPlugin();
     const transform = unwrapHook(plugin.transform);
     const code = [
@@ -819,11 +822,7 @@ describe("vinext:local-fonts plugin", () => {
       `export const brand: unknown = load({ src: "./brand.woff2" });`,
     ].join("\n");
     const result = transform.call(plugin, code, "/app/fonts.ts");
-    expect(result).not.toBeNull();
-    expectImported(result.code, "./brand.woff2");
-    expect(result.code).toContain(
-      `load({ src: __vinext_local_font_0 , _vinext: { font: { family: "brand" } }})`,
-    );
+    expect(result).toBeNull();
   });
 
   it("reads options wrapped in a TypeScript `satisfies` or `as`", () => {

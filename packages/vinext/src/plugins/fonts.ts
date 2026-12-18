@@ -1030,18 +1030,15 @@ export function createLocalFontsPlugin(shimsDir: string): Plugin {
         }
 
         // The locals bound to the default import of next/font/local
-        // (`import localFont from` or `import { default as localFont } from`).
+        // (`import localFont from`). Next.js's font transform takes only a
+        // default specifier as the loader: a named one, `{ default as x }`
+        // included, is a named export, which next/font/local doesn't have.
         const loaderLocals = new Set<string>();
         for (const node of program.body) {
           if (node.type !== "ImportDeclaration") continue;
           if (node.source.value !== "next/font/local" || node.importKind === "type") continue;
           for (const specifier of node.specifiers) {
-            if (
-              specifier.type === "ImportDefaultSpecifier" ||
-              (specifier.type === "ImportSpecifier" &&
-                specifier.importKind !== "type" &&
-                moduleExportName(specifier.imported) === "default")
-            ) {
+            if (specifier.type === "ImportDefaultSpecifier") {
               loaderLocals.add(specifier.local.name);
             }
           }
