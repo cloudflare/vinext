@@ -9413,9 +9413,10 @@ export const loadServerActionClient = ${
         }
 
         // During dev, Next.js inlines a `/_next/image` URL that makes the blur
-        // image at request time, instead of generating it up front. An image
-        // outside the Vite root or under node_modules has a Vite-internal URL
-        // (`/@fs/...`) the dev endpoint rejects, so it gets no blur URL.
+        // image at request time, instead of generating it up front. The dev
+        // endpoint takes only a root-relative `url` that isn't Vite-internal,
+        // so an image outside the Vite root or under node_modules (`/@fs/...`),
+        // or one Vite prefixes with `server.origin`, gets no blur URL.
         if (isDev && meta.blurWidth) {
           const imageUrlSpecifier = JSON.stringify(imagePath + "?vinext-image-url");
           const blurParams =
@@ -9423,7 +9424,8 @@ export const loadServerActionClient = ${
             `q: ${JSON.stringify(String(BLUR_QUALITY))} })`;
           return (
             `import src from ${imageUrlSpecifier};\n` +
-            `const servable = !${JSON.stringify(DEV_IMAGE_REJECTED_PREFIXES)}.some((p) => src.startsWith(p));\n` +
+            `const servable = src.startsWith("/") && !src.startsWith("//") && ` +
+            `!${JSON.stringify(DEV_IMAGE_REJECTED_PREFIXES)}.some((p) => src.startsWith(p));\n` +
             `export default { ...${JSON.stringify(meta)}, blurDataURL: servable ? ` +
             `${JSON.stringify(`${nextConfig?.basePath ?? ""}/_next/image?`)} + ${blurParams} : undefined };`
           );

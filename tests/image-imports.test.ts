@@ -524,22 +524,25 @@ describe("vinext:image-imports — blur placeholder", () => {
   // Vite serves an image outside its root as `/@fs/...` and one in
   // node_modules as `/node_modules/...`, which the dev `/_next/image` endpoint
   // refuses to redirect to, so such an image gets no blur URL.
-  it.each(["/@fs/outside/test-8x6.jpg", "/node_modules/pkg/test-8x6.jpg"])(
-    "leaves the blur URL out in dev for %s, which the dev endpoint rejects",
-    async (devUrl) => {
-      const { code } = await loadMeta(JPG_PATH, "serve");
-      const imageUrlImport = `import src from ${JSON.stringify(toSlash(JPG_PATH) + "?vinext-image-url")};`;
-      const meta = vm.runInNewContext(
-        code
-          .replace(imageUrlImport, `const src = ${JSON.stringify(devUrl)};`)
-          .replace("export default", "const meta =") + "\nmeta;",
-        { URLSearchParams },
-      );
-      expect(meta.blurDataURL).toBeUndefined();
-      expect(meta.blurWidth).toBe(8);
-      expect(meta.blurHeight).toBe(6);
-    },
-  );
+  // With Vite's `server.origin` set, the image URL is absolute, and the dev
+  // endpoint takes only root-relative URLs.
+  it.each([
+    "/@fs/outside/test-8x6.jpg",
+    "/node_modules/pkg/test-8x6.jpg",
+    "http://localhost:5173/images/test-8x6.jpg",
+  ])("leaves the blur URL out in dev for %s, which the dev endpoint rejects", async (devUrl) => {
+    const { code } = await loadMeta(JPG_PATH, "serve");
+    const imageUrlImport = `import src from ${JSON.stringify(toSlash(JPG_PATH) + "?vinext-image-url")};`;
+    const meta = vm.runInNewContext(
+      code
+        .replace(imageUrlImport, `const src = ${JSON.stringify(devUrl)};`)
+        .replace("export default", "const meta =") + "\nmeta;",
+      { URLSearchParams },
+    );
+    expect(meta.blurDataURL).toBeUndefined();
+    expect(meta.blurWidth).toBe(8);
+    expect(meta.blurHeight).toBe(6);
+  });
 
   it("passes blurDataURL, blurWidth and blurHeight through to the StaticImageData object", async () => {
     const plugin = getImagePlugin();
