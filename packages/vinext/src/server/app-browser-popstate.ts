@@ -134,9 +134,17 @@ export type NavigationLike = {
 // replaceState, so until the listener is added a key mismatch means a
 // traversal went unobserved. Only entries the App Router wrote can be restored
 // (Next.js checks __NA); on any other entry the traversal is left unhandled.
+//
+// `bootstrapEntryKey` is the entry the hydration-time history write landed on.
+// That write stamps the rendered page's state on it, so a pushState made
+// before hydration (which also moves currentEntry off the activation entry)
+// isn't a traversal. Next.js's replay of such an entry restores the tree its
+// first history write just stored, which changes nothing; vinext's handler
+// would navigate, so it isn't run there.
 export function hasMissedAppRouterTraversal(
   navigation: NavigationLike | undefined,
   historyState: unknown,
+  bootstrapEntryKey: string | null = null,
 ): boolean {
   if (navigation === undefined) return false;
   const activationEntry = navigation.activation?.entry;
@@ -145,6 +153,7 @@ export function hasMissedAppRouterTraversal(
     activationEntry != null &&
     currentEntry != null &&
     activationEntry.key !== currentEntry.key &&
+    currentEntry.key !== bootstrapEntryKey &&
     isAppOwnedHistoryState(historyState)
   );
 }

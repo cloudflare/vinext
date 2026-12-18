@@ -11843,6 +11843,22 @@ describe("hasMissedAppRouterTraversal", () => {
     ).toBe(false);
   });
 
+  it("reports nothing on the entry the bootstrap history write landed on", () => {
+    // A pushState before hydration moves currentEntry off the activation entry,
+    // then the bootstrap write stamps App Router state on it.
+    const currentEntry = { key: "pushed" };
+    expect(hasMissedAppRouterTraversal({ activation, currentEntry }, appOwnedState, "pushed")).toBe(
+      false,
+    );
+    expect(
+      hasMissedAppRouterTraversal(
+        { activation, currentEntry: { key: "other" } },
+        appOwnedState,
+        "pushed",
+      ),
+    ).toBe(true);
+  });
+
   it("leaves a traversal to an entry the App Router didn't write unhandled", () => {
     const currentEntry = { key: "other" };
     expect(hasMissedAppRouterTraversal({ activation, currentEntry }, null)).toBe(false);

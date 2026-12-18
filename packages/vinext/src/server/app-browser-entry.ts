@@ -506,6 +506,8 @@ let mpaNavigationRestore: { promise: Promise<void>; resolve: () => void } | null
 // as Next.js adds its listener from the root AppRouter's effect.
 let appRouterPopstateListener: ((event: PopStateEvent) => void) | null = null;
 let checkedMissedTraversalBeforeReplay = false;
+// The history entry the bootstrap history write landed on, when it ran.
+let bootstrapHistoryEntryKey: string | null = null;
 
 function getWindowNavigation(): NavigationLike | undefined {
   return (window as { navigation?: NavigationLike }).navigation;
@@ -516,7 +518,11 @@ function getWindowNavigation(): NavigationLike | undefined {
 function hasMissedTraversalBeforePopstateListener(): boolean {
   return (
     !checkedMissedTraversalBeforeReplay &&
-    hasMissedAppRouterTraversal(getWindowNavigation(), window.history.state)
+    hasMissedAppRouterTraversal(
+      getWindowNavigation(),
+      window.history.state,
+      bootstrapHistoryEntryKey,
+    )
   );
 }
 
@@ -2289,6 +2295,7 @@ function bootstrapHydration(
   // stream already moved history: the replay reads that entry's state.
   if (!hasMissedTraversalBeforePopstateListener()) {
     historyController.writeBootstrapHistoryMetadata();
+    bootstrapHistoryEntryKey = getWindowNavigation()?.currentEntry?.key ?? null;
   }
 
   const reportUncaughtError = createOnUncaughtError({ coerceToError: import.meta.env.DEV });
