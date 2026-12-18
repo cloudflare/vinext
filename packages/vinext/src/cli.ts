@@ -166,8 +166,9 @@ async function start() {
   // load their production builds, which omit dev-only error details.
   if (!process.env.NODE_ENV) Reflect.set(process.env, "NODE_ENV", "production");
 
+  const root = path.resolve(parsed.positionals?.[0] ?? process.cwd());
   loadDotenv({
-    root: process.cwd(),
+    root,
     mode: "production",
   });
 
@@ -183,7 +184,7 @@ async function start() {
   await startProdServer({
     port,
     host,
-    outDir: path.resolve(process.cwd(), parsed.outDir ?? "dist"),
+    outDir: path.resolve(root, parsed.outDir ?? "dist"),
   });
 }
 
@@ -326,10 +327,11 @@ function printHelp(cmd?: string) {
     console.log(`
   vinext start - Start production server
 
-  Usage: vinext start [options]
+  Usage: vinext start [directory] [options]
 
   Serves the output from \`vinext build\`. Supports SSR, static files,
-  compression, and all middleware.
+  compression, and all middleware. The directory defaults to the current
+  working directory; relative --outDir paths are resolved from that project.
   For output: "standalone", you can also run: node dist/standalone/server.js
   (<build.outDir>/standalone/server.js when Vite's build.outDir is set)
 
