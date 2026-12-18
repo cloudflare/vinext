@@ -32,7 +32,7 @@ import {
   type RenderPageEnhancers,
   runDocumentRenderPage,
 } from "./pages-document-initial-props.js";
-import { startPagesStyledJsxStream, type PagesStyleRegistry } from "./pages-styled-jsx.js";
+import { readPagesDocumentStylesHTML, type PagesStyleRegistry } from "./pages-styled-jsx.js";
 import { fnv1a52 } from "../utils/hash.js";
 import { readStreamAsText } from "../utils/text-stream.js";
 import { callDocumentGetInitialProps } from "./document-initial-head.js";
@@ -659,17 +659,16 @@ export async function renderPagesPageResponse(
     }
 
     // Without a `getInitialProps` of its own, the document's `styles` are the
-    // styled-jsx rules the body's shell registered (Next.js's default
-    // `getInitialProps` does the same). Rules that register after the shell
-    // stream in with the body. The transform goes on before the stream leaves
-    // this callback, so the stream the caller keeps (and cancels if the shell
-    // fails) is the transformed one.
-    let shellStylesHTML = "";
-    if (documentRenderPage.status === "skipped" && styleRegistry) {
-      const styledJsxStream = startPagesStyledJsxStream(styleRegistry, options.scriptNonce);
-      shellStylesHTML = styledJsxStream.shellStylesHTML;
-      bodyStream = bodyStream.pipeThrough(styledJsxStream.transform);
-    }
+    // styled-jsx rules the whole body registered, as in Next.js.
+    const bodyStylesHTML =
+      documentRenderPage.status === "skipped" && styleRegistry
+        ? await readPagesDocumentStylesHTML(
+            styleRegistry,
+            bodyStream,
+            options.DocumentComponent,
+            options.scriptNonce,
+          )
+        : "";
 
     if (documentRenderPage.status === "skipped") {
       await callDocumentGetInitialProps(options.DocumentComponent, options.setDocumentInitialHead);
@@ -681,7 +680,7 @@ export async function renderPagesPageResponse(
       bodyStream,
       documentRenderPage,
       responseSent: false,
-      shellStylesHTML,
+      bodyStylesHTML,
       waitForBody: documentRenderPage.status === "skipped",
     };
   });
@@ -705,7 +704,7 @@ export async function renderPagesPageResponse(
   const stylesHTML =
     documentRenderPage.status === "rendered"
       ? documentRenderPage.stylesHTML
-      : (documentResult.shellStylesHTML ?? "");
+      : (documentResult.bodyStylesHTML ?? "");
   if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += stylesHTML;

@@ -67,53 +67,6 @@ function canNodeImport(file: string): boolean {
   }
 }
 
-const STYLED_JSX_DEPENDENCY_FIELDS = [
-  "dependencies",
-  "peerDependencies",
-  "optionalDependencies",
-] as const;
-
-/**
- * Whether the package a resolved file belongs to declares styled-jsx. Its
- * precompiled components import `styled-jsx/style`, which Next.js resolves to
- * its own styled-jsx (server/require-hook.ts, build/handle-externals.ts), so
- * their rules register in the render's registry. Node would load the
- * package's own copy, outside the Pages render's collector, so such a package
- * stays in the graph, where `vinext:styled-jsx` routes the import to it.
- *
- * The package is the nearest `package.json` with a `name` above the file (a
- * nested one such as `dist/package.json` may only set `type`), found from the
- * resolved file rather than the request, which an alias may name differently.
- */
-function declaresStyledJsx(file: string): boolean {
-  let directory = path.dirname(file);
-  while (path.basename(directory) !== "node_modules") {
-    const candidate = path.join(directory, "package.json");
-    if (fs.existsSync(candidate)) {
-      let manifest: Record<string, unknown>;
-      try {
-        manifest = JSON.parse(fs.readFileSync(candidate, "utf8")) as Record<string, unknown>;
-      } catch {
-        return false;
-      }
-      if (typeof manifest.name === "string") {
-        return STYLED_JSX_DEPENDENCY_FIELDS.some((field) => {
-          const dependencies = manifest[field];
-          return (
-            typeof dependencies === "object" &&
-            dependencies !== null &&
-            Object.hasOwn(dependencies, "styled-jsx")
-          );
-        });
-      }
-    }
-    const parent = path.dirname(directory);
-    if (parent === directory) return false;
-    directory = parent;
-  }
-  return false;
-}
-
 function matchesAlias(id: string, aliases: Readonly<Record<string, string>>): boolean {
   return Object.keys(aliases).some((alias) => id === alias || id.startsWith(`${alias}/`));
 }
@@ -314,9 +267,7 @@ export function createPagesNodeExternalsPlugin(options: PagesNodeExternalsOption
           pagesOwnedModules.add(resolvedFile);
           return null;
         }
-        if (!canNodeImport(resolvedFile) || declaresStyledJsx(resolvedFile)) {
-          return null;
-        }
+        if (!canNodeImport(resolvedFile)) return null;
 
         // A nested dependency must stay bundled when resolving the same request
         // from the app root selects another installed version. External output

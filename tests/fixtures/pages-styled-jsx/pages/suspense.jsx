@@ -1,6 +1,6 @@
 import { Suspense, lazy } from "react";
 
-// Resolves after the shell, so the body streams the boundary's content later.
+// Resolves after the shell, so its styled-jsx module loads during the render.
 const LateStyled = lazy(() =>
   new Promise((resolve) => setTimeout(resolve, 50)).then(
     () => import("../components/late-styled.jsx"),

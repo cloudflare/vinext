@@ -30,11 +30,8 @@ export type PagesStyleRegistry = {
    * registry. Mirrors `jsxStyleRegistry.styles({ nonce }); jsxStyleRegistry.flush()`.
    */
   flushStyles(nonce?: string): ReactElement[];
-  /**
-   * The same, as the HTML styled-jsx's `<style>` elements render to. With
-   * `emittedIds`, the IDs in it are left out, and the IDs written are added.
-   */
-  flushStylesHTML(nonce?: string, emittedIds?: Set<string>): string;
+  /** The same, as the HTML styled-jsx's `<style>` elements render to. */
+  flushStylesHTML(nonce?: string): string;
 };
 
 export function createPagesStyleRegistry(
@@ -65,12 +62,8 @@ export function createPagesStyleRegistry(
         }),
       );
     },
-    flushStylesHTML(nonce, emittedIds) {
-      let rules = takeRules();
-      if (emittedIds) {
-        rules = rules.filter(([id]) => !emittedIds.has(id));
-        for (const [id] of rules) emittedIds.add(id);
-      }
+    flushStylesHTML(nonce) {
+      const rules = takeRules();
       // styled-jsx's `styles()` renders `<style id="__<id>" nonce>` with the
       // rules as raw inner HTML (`dangerouslySetInnerHTML`).
       const nonceAttr = nonce ? ` nonce="${escapeHtmlAttr(nonce)}"` : "";
@@ -82,53 +75,32 @@ export function createPagesStyleRegistry(
 }
 
 /**
- * Stream a Pages body's styled-jsx rules: `shellStylesHTML`, for the head, has
- * the rules the shell registered; `transform` passes the streamed body
- * through, emitting the rules that register after the shell (inside Suspense
- * boundaries that resolve later) as `<style>` elements ahead of the content
- * that uses them.
+ * The document `styles` of a render whose `_document` has no `getInitialProps`
+ * of its own: every rule the body registered, read once the whole body has
+ * rendered (`allReady`), Suspense boundaries that resolve after the shell
+ * included. Next.js does the same: it awaits `stream.allReady`, then renders
+ * `jsxStyleRegistry.styles()` into the head (render.tsx).
  *
- * Next.js renders the whole Pages body before writing the document, so all of
- * its rules reach the head, once each. vinext streams the body after the
- * shell, so rules that register later go into the stream, and an ID already
- * written in this document (a style the shell and a later boundary share) is
- * not written again: styled-jsx's client (`selectFromServer()`) keeps one
- * `<style id="__jsx-…">` per ID. Chunks are held until the next macrotask:
- * React writes each flush synchronously, so a batch ends on a flush boundary
- * and the styles never land inside a tag. They go between top-level children
- * of the root container, which hydration skips.
+ * The nonce follows the document Next.js would call: the default document, or
+ * a class that inherits `Document.getInitialProps`, returns the styles through
+ * `defaultGetInitialProps` with the request's nonce; a `_document` without a
+ * `getInitialProps` (a function component) gets them without one.
  */
-export function startPagesStyledJsxStream(
+export async function readPagesDocumentStylesHTML(
   styleRegistry: PagesStyleRegistry,
+  bodyStream: ReadableStream<Uint8Array>,
+  DocumentComponent: unknown,
   nonce: string | undefined,
-): { shellStylesHTML: string; transform: TransformStream<Uint8Array, Uint8Array> } {
-  const emittedIds = new Set<string>();
-  const shellStylesHTML = styleRegistry.flushStylesHTML(nonce, emittedIds);
-  const encoder = new TextEncoder();
-  let pending: Uint8Array[] = [];
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const emit = (controller: TransformStreamDefaultController<Uint8Array>) => {
-    timer = null;
-    const stylesHTML = styleRegistry.flushStylesHTML(nonce, emittedIds);
-    if (stylesHTML) controller.enqueue(encoder.encode(stylesHTML));
-    for (const chunk of pending) controller.enqueue(chunk);
-    pending = [];
-  };
-  const transform = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      pending.push(chunk);
-      timer ??= setTimeout(() => {
-        try {
-          emit(controller);
-        } catch {
-          // The stream was cancelled or errored; nothing left to write to.
-        }
-      }, 0);
-    },
-    flush(controller) {
-      if (timer) clearTimeout(timer);
-      emit(controller);
-    },
-  });
-  return { shellStylesHTML, transform };
+): Promise<string> {
+  // A render that fails after the shell errors the body stream, which the
+  // response pipeline handles; the styles are read either way.
+  await (bodyStream as ReadableStream<Uint8Array> & { allReady?: Promise<void> }).allReady?.catch(
+    () => {},
+  );
+  const documentNonce =
+    !DocumentComponent ||
+    typeof (DocumentComponent as { getInitialProps?: unknown }).getInitialProps === "function"
+      ? nonce
+      : undefined;
+  return styleRegistry.flushStylesHTML(documentNonce);
 }

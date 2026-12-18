@@ -122,7 +122,7 @@ import { logRequestError } from "./request-error-log.js";
 import type { FontOwners } from "vinext/shims/font-utils";
 import {
   createPagesStyleRegistry,
-  startPagesStyledJsxStream,
+  readPagesDocumentStylesHTML,
   type PagesStyleRegistry,
   type StyledJsxCollectorContext,
 } from "./pages-styled-jsx.js";
@@ -459,16 +459,16 @@ async function streamPageToResponseImpl(
     }
 
     // Without a `getInitialProps` of its own, the document's `styles` are the
-    // styled-jsx rules the body's shell registered, as in production. Rules
-    // that register after the shell stream in with the body. The transform
-    // goes on before the stream leaves this callback, so `onDocumentBody`
-    // keeps (and cancels if the shell fails) the transformed stream.
-    let shellStylesHTML = "";
-    if (documentRenderPage.status === "skipped" && styleRegistry) {
-      const styledJsxStream = startPagesStyledJsxStream(styleRegistry, scriptNonce);
-      shellStylesHTML = styledJsxStream.shellStylesHTML;
-      bodyStream = bodyStream.pipeThrough(styledJsxStream.transform);
-    }
+    // styled-jsx rules the whole body registered, as in production.
+    const bodyStylesHTML =
+      documentRenderPage.status === "skipped" && styleRegistry
+        ? await readPagesDocumentStylesHTML(
+            styleRegistry,
+            bodyStream,
+            DocumentComponent,
+            scriptNonce,
+          )
+        : "";
 
     if (documentRenderPage.status === "skipped") {
       await callDocumentGetInitialProps(DocumentComponent, setDocumentInitialHead);
@@ -480,7 +480,7 @@ async function streamPageToResponseImpl(
       bodyStream,
       documentRenderPage,
       responseSent: false,
-      shellStylesHTML,
+      bodyStylesHTML,
       waitForBody: documentRenderPage.status === "skipped",
     };
   };
@@ -506,7 +506,7 @@ async function streamPageToResponseImpl(
   const stylesHTML =
     documentRenderPage.status === "rendered"
       ? documentRenderPage.stylesHTML
-      : documentResult.shellStylesHTML;
+      : documentResult.bodyStylesHTML;
   if (stylesHTML) {
     if (tailHeadHTML) tailHeadHTML += "\n  ";
     tailHeadHTML += stylesHTML;

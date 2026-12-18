@@ -19,11 +19,6 @@ const APP_TREE_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-styled-jsx-app-tree",
 );
-// Its `node_modules` holds a native ESM package, so it builds in place.
-const ESM_PACKAGE_FIXTURE_DIR = path.resolve(
-  import.meta.dirname,
-  "fixtures/pages-styled-jsx-esm-package",
-);
 const DOCUMENT_FIXTURE_DIR = path.resolve(
   import.meta.dirname,
   "fixtures/pages-styled-jsx-document",
@@ -32,6 +27,8 @@ const STYLED_JSX_RULE = (selector: string, color: string, attributes = "") =>
   new RegExp(
     `<style id="__jsx-[\\w-]+"${attributes}>${selector}\\.jsx-[\\w-]+\\{color:${color}\\}</style>`,
   );
+
+const CSP_HEADERS = { "content-security-policy": "script-src 'nonce-styled-jsx-nonce'" };
 
 async function buildPagesApp(root: string, outDir: string): Promise<void> {
   await build({
@@ -61,10 +58,7 @@ async function buildPagesApp(root: string, outDir: string): Promise<void> {
 
 type Target = { baseUrl: string; close: () => Promise<void> };
 
-function targetsFor(
-  fixtureDir: string,
-  { inPlace = false } = {},
-): Array<[string, () => Promise<Target>]> {
+function targetsFor(fixtureDir: string): Array<[string, () => Promise<Target>]> {
   return [
     [
       "dev",
@@ -76,9 +70,7 @@ function targetsFor(
     [
       "production",
       async () => {
-        const root = inPlace
-          ? fixtureDir
-          : await createIsolatedFixture(fixtureDir, "vinext-pages-styled-jsx-");
+        const root = await createIsolatedFixture(fixtureDir, "vinext-pages-styled-jsx-");
         const outDir = path.join(root, "dist");
         await buildPagesApp(root, outDir);
         const { startProdServer } = await import("../packages/vinext/src/server/prod-server.js");
@@ -89,7 +81,7 @@ function targetsFor(
           baseUrl: `http://127.0.0.1:${address.port}`,
           async close() {
             await new Promise<void>((resolve) => server.close(() => resolve()));
-            await fs.rm(inPlace ? outDir : root, { recursive: true, force: true });
+            await fs.rm(root, { recursive: true, force: true });
           },
         };
       },
@@ -138,17 +130,15 @@ describe.each(targetsFor(FIXTURE_DIR))(
       expect(head).toMatch(STYLED_JSX_RULE("h1", "crimson"));
     });
 
-    // Next.js renders the whole body before reading the registry, so a rule
-    // that registers inside a Suspense boundary still reaches the document.
-    // vinext streams the boundary's content after the shell, preceded by the
-    // rule. The component is lazy: its styled-jsx module loads during the render.
-    it("emits the styled-jsx styles of a lazy component that resolves after the shell", async () => {
-      const { status, html, body } = await render(target, "/suspense");
+    // Next.js awaits `stream.allReady` before reading the registry, so a rule
+    // that registers inside a Suspense boundary still reaches the head. The
+    // component is lazy: its styled-jsx module loads during the render.
+    it("puts the styled-jsx styles of a lazy component that resolves after the shell in the head", async () => {
+      const { status, html, head, body } = await render(target, "/suspense");
       expect(status).toBe(200);
-      const rule = body.search(STYLED_JSX_RULE("span", "green"));
-      const content = body.search(/<span class="jsx-[\w-]+">late styled-jsx<\/span>/);
-      expect(rule).toBeGreaterThan(-1);
-      expect(content).toBeGreaterThan(rule);
+      expect(head).toMatch(STYLED_JSX_RULE("span", "green"));
+      expect(body).not.toContain("<style");
+      expect(body).toMatch(/<span class="jsx-[\w-]+">late styled-jsx<\/span>/);
       expect(html).toContain("<p>shell</p>");
     });
 
@@ -168,8 +158,7 @@ describe.each(targetsFor(FIXTURE_DIR))(
     });
 
     // Next.js reads the registry once, after the whole body rendered, so a
-    // style the shell and a later boundary share is emitted once. styled-jsx's
-    // client keeps one `<style>` per ID (`selectFromServer()`).
+    // style the shell and a later boundary share is emitted once.
     it("emits a style ID shared by the shell and a later boundary once", async () => {
       const { status, html, head, body } = await render(target, "/shared-late");
       expect(status).toBe(200);
@@ -200,6 +189,20 @@ describe.each(targetsFor(FIXTURE_DIR))(
         '<style id="__jsx-precompiled-extension">small.jsx-precompiled-extension{color:sienna}</style>',
       );
     });
+
+    // The default document's `getInitialProps` returns the styles through
+    // `defaultGetInitialProps`, with the request's nonce
+    // (`jsxStyleRegistry.styles({ nonce })` in render.tsx).
+    for (const [pathname, status, selector, color] of [
+      ["/", 200, "p", "(?:blue|#00f)"],
+      ["/missing", 404, "h1", "crimson"],
+    ] as const) {
+      it(`puts the rules in the head with the CSP nonce (${pathname})`, async () => {
+        const result = await render(target, pathname, CSP_HEADERS);
+        expect(result.status).toBe(status);
+        expect(result.head).toMatch(STYLED_JSX_RULE(selector, color, ' nonce="styled-jsx-nonce"'));
+      });
+    }
 
     it("emits no styled-jsx styles for a page without them", async () => {
       // Render a styled-jsx page first, so its rules can't leak into the next render.
@@ -280,45 +283,10 @@ describe.each(targetsFor(APP_TREE_FIXTURE_DIR))(
   },
 );
 
-describe.each(targetsFor(ESM_PACKAGE_FIXTURE_DIR, { inPlace: true }))(
-  "Pages Router: styled-jsx from a precompiled native ESM package (%s)",
-  (_name, start) => {
-    let target: Target;
-
-    beforeAll(async () => {
-      target = await start();
-    }, 120_000);
-
-    afterAll(async () => {
-      await target?.close();
-    });
-
-    // Next.js resolves a dependency's `styled-jsx/style` to its own styled-jsx
-    // (server/require-hook.ts, build/handle-externals.ts), so the rule is
-    // collected. A production Node build would otherwise leave the package to
-    // Node, outside the render's collector.
-    // `/alias` imports the package under another name, whose directory (after
-    // the symlink, as pnpm installs an alias) is the package's own.
-    for (const pathname of ["/", "/alias"]) {
-      it(`collects the rules of the package's component (${pathname})`, async () => {
-        const { status, html, head } = await render(target, pathname);
-        expect(status).toBe(200);
-        expect(html).toContain(
-          '<strong class="jsx-esm-package">styled-jsx from an ESM package</strong>',
-        );
-        expect(head).toContain(
-          '<style id="__jsx-esm-package">strong.jsx-esm-package{color:plum}</style>',
-        );
-      });
-    }
-  },
-);
-
 describe.each(targetsFor(DOCUMENT_FIXTURE_DIR))(
-  "Pages Router: styled-jsx under a custom _document with a CSP nonce (%s)",
+  "Pages Router: styled-jsx under a function _document with a CSP nonce (%s)",
   (_name, start) => {
     let target: Target;
-    const csp = { "content-security-policy": "script-src 'nonce-styled-jsx-nonce'" };
 
     beforeAll(async () => {
       target = await start();
@@ -328,19 +296,19 @@ describe.each(targetsFor(DOCUMENT_FIXTURE_DIR))(
       await target?.close();
     });
 
-    // Next.js's default `getInitialProps` returns the registry's styles with
-    // the request's nonce (`jsxStyleRegistry.styles({ nonce })` in render.tsx).
-    it("puts the page's rules in the head with the nonce", async () => {
-      const { status, head } = await render(target, "/", csp);
+    // A `_document` without `getInitialProps` gets `jsxStyleRegistry.styles()`,
+    // without the request's nonce (render.tsx).
+    it("puts the page's rules in the head without the nonce", async () => {
+      const { status, head } = await render(target, "/", CSP_HEADERS);
       expect(status).toBe(200);
-      expect(head).toMatch(STYLED_JSX_RULE("p", "navy", ' nonce="styled-jsx-nonce"'));
+      expect(head).toMatch(STYLED_JSX_RULE("p", "navy"));
     });
 
-    it("puts the error page's rules in the head with the nonce", async () => {
-      const { status, html, head } = await render(target, "/missing", csp);
+    it("puts the error page's rules in the head without the nonce", async () => {
+      const { status, html, head } = await render(target, "/missing", CSP_HEADERS);
       expect(status).toBe(404);
       expect(html).toMatch(/<h1 class="jsx-[\w-]+">styled-jsx not found<\/h1>/);
-      expect(head).toMatch(STYLED_JSX_RULE("h1", "crimson", ' nonce="styled-jsx-nonce"'));
+      expect(head).toMatch(STYLED_JSX_RULE("h1", "crimson"));
     });
   },
 );

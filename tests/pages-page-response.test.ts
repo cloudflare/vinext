@@ -15,8 +15,6 @@ import {
 } from "../packages/vinext/src/server/pages-page-response.js";
 import { resolvePagesPageData } from "../packages/vinext/src/server/pages-page-data.js";
 import { renderTracedPagesPageResponse } from "../packages/vinext/src/server/pages-page-handler.js";
-import { createPagesStyleRegistry } from "../packages/vinext/src/server/pages-styled-jsx.js";
-import { StyledJsxCollectorContext } from "../packages/vinext/src/shims/styled-jsx-registry.js";
 
 function getStartTags(html: string, tagName: string): string[] {
   const tags: string[] = [];
@@ -240,29 +238,6 @@ describe("pages page response", () => {
         renderToReadableStream: async () => bodyStream,
       }),
     ).rejects.toThrow("document shell failed");
-    expect(cancelled).toBe(true);
-  });
-
-  it("cancels a pending traced body behind the styled-jsx transform when the shell fails", async () => {
-    const common = createCommonOptions();
-    let cancelled = false;
-    const bodyStream = new ReadableStream<Uint8Array>({
-      cancel() {
-        cancelled = true;
-      },
-    });
-
-    await expect(
-      renderTracedPagesPageResponse({
-        ...common.options,
-        styleRegistry: createPagesStyleRegistry(StyledJsxCollectorContext),
-        renderDocumentToString: async () => {
-          throw new Error("document shell failed");
-        },
-        renderToReadableStream: async () => bodyStream,
-      }),
-    ).rejects.toThrow("document shell failed");
-    await settleMicrotasks();
     expect(cancelled).toBe(true);
   });
 
