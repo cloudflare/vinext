@@ -105,6 +105,51 @@ export function replayCachedFunction(fn: object, args: CacheFlightArguments): Pr
 const DYNAMIC_EXPIRE = 300;
 
 /**
+ * Stale time (seconds) below which an entry is not worth prefetching, so it is
+ * excluded from every prerender.
+ *
+ * Ported from Next.js: packages/next/src/server/use-cache/constants.ts
+ * (`MIN_PREFETCHABLE_STALE`).
+ */
+const MIN_PREFETCHABLE_STALE = 30;
+
+/**
+ * Like Next.js (use-cache-wrapper.ts, `stale < MIN_PREFETCHABLE_STALE` sends
+ * `prerender` and `prerender-runtime` to a dynamic hanging promise), an
+ * outermost entry whose stale time is below `MIN_PREFETCHABLE_STALE` is left
+ * out of static and runtime prerenders alike: it is a dynamic hole, and the
+ * route is not fully static. Only Cache Components renders have these work
+ * units; an enclosing cache runs in a `cache` work unit and takes the short
+ * stale into its own entry instead, which is checked when it is read.
+ *
+ * vinext has no partial shell for such a route, so the entry makes the render
+ * dynamic, like `cookies()`, and suspends in a PPR fallback shell.
+ */
+function excludeUnprefetchableEntry<T>(stale: number | undefined, value: T): T | Promise<T> {
+  if (stale === undefined || stale >= MIN_PREFETCHABLE_STALE) return value;
+  const workUnitStore = workUnitAsyncStorage.getStore();
+  if (!workUnitStore) return value;
+  switch (workUnitStore.type) {
+    case "prerender":
+    case "prerender-client":
+    case "prerender-runtime":
+    case "request":
+      break;
+    case "cache":
+    case "private-cache":
+    case "unstable-cache":
+    case "generate-static-params":
+    case "prerender-legacy":
+      return value;
+    default:
+      workUnitStore satisfies never;
+      return value;
+  }
+  markDynamicUsage();
+  return createPprFallbackShellSuspensePromise<T>('dynamic "use cache"') ?? value;
+}
+
+/**
  * Used purely as `cause` for the nested-dynamic cache error: its captured stack
  * points at the inner "use cache" invocation that propagated a dynamic cache
  * life up to the outer cache. Constructed eagerly while the caller is still on
@@ -812,7 +857,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
         // a concrete route's entry or become an unguarded persisted replay.
         // Keep decoded values plus lazy framework suspension for execution;
         // concrete params still follow the normal cache path below.
-        return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
+        const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
+        return excludeUnprefetchableEntry(execution.stale, execution.result);
       }
 
       // "use cache: private" uses per-request in-memory cache
@@ -844,7 +890,8 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
       // preview request would otherwise seed unpublished content into an entry
       // later served to public requests. Mirrors Next.js's `isDraftMode` guard.
       if (isDev || isDraftModeEnabled()) {
-        return (await executeWithContext(callFn, callArgs, cacheVariant, rsc)).result;
+        const execution = await executeWithContext(callFn, callArgs, cacheVariant, rsc);
+        return excludeUnprefetchableEntry(execution.stale, execution.result);
       }
 
       // Shared cache: plain "use cache" in this isolate's memory, "use cache:
@@ -1075,7 +1122,9 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
           }
         }
 
-        return collectedResult ? collectedResult.result : result;
+        const value = collectedResult ? collectedResult.result : result;
+        // A background regeneration doesn't feed the request that served the stale value.
+        return propagate ? excludeUnprefetchableEntry(effectiveLife.stale, value) : value;
       };
 
       if (
@@ -1102,7 +1151,7 @@ export function registerCachedFunction<TArgs extends unknown[], TResult>(
             const staleEntry = existing;
             regenerateInBackground(id, () => generate(false, staleEntry));
           }
-          return result;
+          return excludeUnprefetchableEntry(existing.cacheControl?.stale, result);
         } catch {
           // Corrupted entry, fall through to re-execute
         }
@@ -1274,8 +1323,9 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
   result: Awaited<ReturnType<T>>;
   cacheable: boolean;
   serialized?: SerializedCacheResult["cacheEntry"];
+  stale: number | undefined;
 }> {
-  const { result, collectedResult } = await runCachedFunctionWithContext<
+  const { result, effectiveLife, collectedResult } = await runCachedFunctionWithContext<
     T,
     SerializedCacheResult<Awaited<ReturnType<T>>> | null
   >(fn, args, variant, (value) => serializeCacheResult(value, rsc));
@@ -1283,6 +1333,7 @@ async function executeWithContext<T extends (...args: any[]) => Promise<any>>(
     result: collectedResult ? collectedResult.result : result,
     cacheable: collectedResult?.cacheEntry !== null,
     serialized: collectedResult?.cacheEntry,
+    stale: effectiveLife.stale,
   };
 }
 
