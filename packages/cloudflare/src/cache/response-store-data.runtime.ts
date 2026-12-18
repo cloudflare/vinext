@@ -142,7 +142,8 @@ export function deferResponseStoreAdmission(
     try {
       source.releaseLock();
     } catch {
-      // The lock is already released, or the stream already errored.
+      // Best-effort cleanup: a failed release leaves nothing to undo, and the
+      // caller's own error or result matters more than this one.
     }
   };
   const releaseWriter = () => {
@@ -151,7 +152,8 @@ export function deferResponseStoreAdmission(
     try {
       writer.releaseLock();
     } catch {
-      // The lock is already released, or the stream already errored.
+      // Best-effort cleanup: a failed release leaves nothing to undo, and the
+      // caller's own error or result matters more than this one.
     }
   };
   const cancelSource = (reason: unknown) => {

@@ -80,5 +80,8 @@ ruleTester.run("vinext/no-silent-catch", noSilentCatch, {
       code: "try { run(); } catch (outer) { try { cleanup(); } catch {} throw outer; }",
       errors: 1,
     },
+    // Empty statements don't handle the error.
+    { code: "try { run(); } catch { ; }", errors: 1 },
+    { code: "function stop() { try { run(); } catch { ; return; } }", errors: 1 },
   ],
 });
