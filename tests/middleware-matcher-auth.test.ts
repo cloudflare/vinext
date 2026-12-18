@@ -77,9 +77,8 @@ async function assertAuthGuard(baseUrl: string): Promise<void> {
     "x-present": "yes",
     cookie: "session=active",
   };
-  // Duplicate query keys match on their first value, the one
-  // `URLSearchParams.get()` returns, so the matcher and the page agree on the
-  // request's `role` and `blocked` values.
+  // Repeated query keys evaluate every value: `has` matches when any non-empty
+  // value matches, and `missing` skips middleware only when every value matches.
   const conditioned = await fetch(
     `${baseUrl}/conditioned?role=admin&role=guest&present=yes&present=&blocked=0&blocked=1`,
     { headers: conditionedHeaders },
@@ -87,23 +86,55 @@ async function assertAuthGuard(baseUrl: string): Promise<void> {
   expect(conditioned.status, await conditioned.text()).toBe(403);
   expect(conditioned.headers.get("x-auth-guard")).toBe("blocked");
 
-  const wrongFirstHas = await fetch(
+  const secondHasMatches = await fetch(
     `${baseUrl}/conditioned?role=guest&role=admin&present=yes&present=&blocked=0&blocked=1`,
     { headers: conditionedHeaders },
   );
-  const wrongFirstHasBody = await wrongFirstHas.text();
-  expect(wrongFirstHas.status, wrongFirstHasBody).toBe(200);
-  expect(wrongFirstHas.headers.get("x-auth-guard")).toBeNull();
-  expect(wrongFirstHasBody).toContain("conditioned page");
+  expect(secondHasMatches.status, await secondHasMatches.text()).toBe(403);
+  expect(secondHasMatches.headers.get("x-auth-guard")).toBe("blocked");
 
-  const wrongFirstMissing = await fetch(
+  const partialMissingStillRuns = await fetch(
     `${baseUrl}/conditioned?role=admin&role=guest&present=yes&present=&blocked=1&blocked=0`,
     { headers: conditionedHeaders },
   );
-  const wrongFirstMissingBody = await wrongFirstMissing.text();
-  expect(wrongFirstMissing.status, wrongFirstMissingBody).toBe(200);
-  expect(wrongFirstMissing.headers.get("x-auth-guard")).toBeNull();
-  expect(wrongFirstMissingBody).toContain("conditioned page");
+  expect(partialMissingStillRuns.status, await partialMissingStillRuns.text()).toBe(403);
+  expect(partialMissingStillRuns.headers.get("x-auth-guard")).toBe("blocked");
+
+  const allMissingSkips = await fetch(
+    `${baseUrl}/conditioned?role=admin&role=guest&present=yes&present=&blocked=1&blocked=1`,
+    { headers: conditionedHeaders },
+  );
+  const allMissingSkipsBody = await allMissingSkips.text();
+  expect(allMissingSkips.status, allMissingSkipsBody).toBe(200);
+  expect(allMissingSkips.headers.get("x-auth-guard")).toBeNull();
+  expect(allMissingSkipsBody).toContain("conditioned page");
+
+  const emptyRepeatedHasSkips = await fetch(
+    `${baseUrl}/conditioned?role=admin&present=&present=&blocked=0`,
+    { headers: conditionedHeaders },
+  );
+  const emptyRepeatedHasSkipsBody = await emptyRepeatedHasSkips.text();
+  expect(emptyRepeatedHasSkips.status, emptyRepeatedHasSkipsBody).toBe(200);
+  expect(emptyRepeatedHasSkips.headers.get("x-auth-guard")).toBeNull();
+  expect(emptyRepeatedHasSkipsBody).toContain("conditioned page");
+
+  const singleValueHasMiss = await fetch(
+    `${baseUrl}/conditioned?role=guest&present=yes&blocked=0`,
+    { headers: conditionedHeaders },
+  );
+  const singleValueHasMissBody = await singleValueHasMiss.text();
+  expect(singleValueHasMiss.status, singleValueHasMissBody).toBe(200);
+  expect(singleValueHasMiss.headers.get("x-auth-guard")).toBeNull();
+  expect(singleValueHasMissBody).toContain("conditioned page");
+
+  const singleValueMissingSkips = await fetch(
+    `${baseUrl}/conditioned?role=admin&present=yes&blocked=1`,
+    { headers: conditionedHeaders },
+  );
+  const singleValueMissingSkipsBody = await singleValueMissingSkips.text();
+  expect(singleValueMissingSkips.status, singleValueMissingSkipsBody).toBe(200);
+  expect(singleValueMissingSkips.headers.get("x-auth-guard")).toBeNull();
+  expect(singleValueMissingSkipsBody).toContain("conditioned page");
 }
 
 async function assertEncodedPathAuthGuard(baseUrl: string): Promise<void> {
