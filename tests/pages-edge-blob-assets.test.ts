@@ -88,6 +88,18 @@ function defineAssetTests(
     expect(await res.text()).toBe("refused");
   });
 
+  it("leaves a URL marked @vite-ignore as it was", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=vite-ignore`);
+    expect(await res.text()).toBe("ignored");
+  });
+
+  it("keeps the module's own bindings named like the generated imports", async () => {
+    const res = await fetch(`${getBaseUrl()}/api/edge?handler=own-binding`);
+    const body = await res.text();
+    expect(res.status, body.slice(0, 500)).toBe(200);
+    expect(body).toBe("own binding");
+  });
+
   if (options.nodeModules) {
     it("allows to assets from node_modules", async () => {
       const res = await fetch(`${getBaseUrl()}/api/edge?handler=from-node-module`);

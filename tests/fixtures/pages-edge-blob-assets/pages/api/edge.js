@@ -4,9 +4,14 @@
 //
 // An edge API route that resolves a file with
 // `new URL("<path>", import.meta.url)` and fetches it at runtime. The
-// "script-file" and "guessed-url" handlers are vinext's own additions, and the
-// directive above checks the transform keeps the directive prologue first.
+// "script-file", "guessed-url", "vite-ignore" and "own-binding" handlers are
+// vinext's own additions, and the directive above checks the transform keeps
+// the directive prologue first.
 export const config = { runtime: "edge" };
+
+// A module-scope binding named like the ones the transform generates: the
+// transform must not declare a second binding of the same name.
+const __vinext_server_asset_0 = "own binding";
 
 const handlers = new Map([
   [
@@ -42,6 +47,23 @@ const handlers = new Map([
       );
     },
   ],
+  [
+    "vite-ignore",
+    async () => {
+      // `@vite-ignore` opts out of the rewrite, as in Vite's client transform.
+      // The rewritten URL always parses and carries the content hash; left as
+      // it was, it has no query, or throws where `import.meta.url` is no
+      // valid base (Workers).
+      let url;
+      try {
+        url = new URL(/* @vite-ignore */ "../../src/text-file.txt", import.meta.url);
+      } catch {
+        return new Response("ignored");
+      }
+      return new Response(url.search === "" ? "ignored" : "rewritten");
+    },
+  ],
+  ["own-binding", async () => new Response(__vinext_server_asset_0)],
   [
     "from-node-module",
     async () => {

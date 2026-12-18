@@ -54,6 +54,8 @@ const SERVER_ASSET_PREFIX = "\0vinext-server-asset:";
 // oxlint-disable-next-line no-control-regex -- null byte prefix is intentional (Vite virtual module convention)
 const SERVER_ASSET_ID_RE = /^\u0000vinext-server-asset:/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+// The opt-out comment Vite's client transform honours (`hasViteIgnoreRE`).
+const VITE_IGNORE_RE = /\/\*\s*@vite-ignore\s*\*\//;
 
 type AssetReference = {
   start: number;
@@ -131,10 +133,11 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
           return null;
         }
 
-        const references = collectAssetReferences(ast);
+        const references = collectAssetReferences(ast, code);
         if (references.length === 0) return null;
 
         const output = new MagicString(code);
+        const bindingPrefix = uniqueBindingPrefix(code);
         const bindings = new Map<string, string>();
         for (const reference of references) {
           const filePath = await resolveAssetFile(reference.url, modulePath, (source) =>
@@ -143,7 +146,7 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
           if (!filePath) continue;
           let binding = bindings.get(filePath);
           if (!binding) {
-            binding = `__vinext_server_asset_${bindings.size}`;
+            binding = `${bindingPrefix}${bindings.size}`;
             bindings.set(filePath, binding);
           }
           output.overwrite(reference.start, reference.end, `new URL(${binding})`);
@@ -173,18 +176,33 @@ export function createServerAssetUrlsPlugin(options: { fetchCacheModule: string 
 }
 
 /**
+ * A prefix for the generated import bindings that no identifier in the module
+ * starts with: it doesn't occur anywhere in the source text, so neither does
+ * any `<prefix><n>`, and no binding of the module's own can share a name.
+ */
+function uniqueBindingPrefix(code: string): string {
+  let prefix = "__vinext_server_asset_";
+  while (code.includes(prefix)) prefix = `_${prefix}`;
+  return prefix;
+}
+
+/**
  * Find every `new URL("<static string>", import.meta.url)` expression. Only the
  * direct form is matched, as in Vite's client transform. The URL argument of
- * `new Worker()` and `new SharedWorker()` is skipped.
+ * `new Worker()` and `new SharedWorker()` is skipped, and so is a URL with an
+ * `@vite-ignore` comment before it, which Vite's client transform leaves alone
+ * too.
  */
-function collectAssetReferences(ast: ESTree.Program): AssetReference[] {
+function collectAssetReferences(ast: ESTree.Program, code: string): AssetReference[] {
   const references: AssetReference[] = [];
   function visit(node: ESTree.Node): void {
     if (node.type === "NewExpression") {
       if (isIdentifierNamed(node.callee, "URL") && node.arguments.length === 2) {
         const url = staticStringValue(node.arguments[0]);
         if (url !== null && isImportMetaUrl(node.arguments[1])) {
-          references.push({ start: node.start, end: node.end, url });
+          if (!VITE_IGNORE_RE.test(code.slice(node.start, node.arguments[0].start))) {
+            references.push({ start: node.start, end: node.end, url });
+          }
           return;
         }
       }
