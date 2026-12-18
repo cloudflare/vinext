@@ -1,5 +1,5 @@
 import { parseSync, type ESTree } from "vite";
-import { scriptParserLanguage } from "./ast-utils.js";
+import { scriptParserLanguage, TRIVIA_PATTERN, walkAst } from "./ast-utils.js";
 
 // `require` as a whole identifier followed, through closing parentheses, by a
 // call, an optional call, or a comment before either.
@@ -11,6 +11,13 @@ const COMMONJS_REQUIRE_CALL_RE = /(?<![\w$])require(?![\w$])[\s)]*(?:\/[*/]|\(|\
 const COMMONJS_MEMBER_BASE_RE =
   /(?<![\w$]|(?<!\.)\.)(?:module|exports)(?![\w$])[\s)]*(?:\/[*/]|\??\.|\[)/;
 
+// `defineProperty` called, through comments, on the identifier `exports`: the
+// export getter vinext declares for a client module (`module.exports` already
+// matches the member pattern above).
+const COMMONJS_EXPORTS_DEFINE_PROPERTY_RE = new RegExp(
+  String.raw`defineProperty${TRIVIA_PATTERN}*\(${TRIVIA_PATTERN}*exports(?![\w$])`,
+);
+
 /**
  * Conservative source-level superset of what vite-plugin-commonjs rewrites,
  * as a transform `filter.code.include` list (a module matches when any
@@ -18,14 +25,17 @@ const COMMONJS_MEMBER_BASE_RE =
  *
  * Its analyzer only acts on calls whose callee is the identifier `require` and
  * on assignments to a member of the identifiers `module` / `exports`, and the
- * transform returns nothing when neither is present. Text inside strings or
- * comments can produce false positives (the module is then analyzed as
- * before), and identifiers written with unicode escapes are never ruled out.
+ * transform returns nothing when neither is present. A client module's export
+ * getters also count: vinext declares them to it with such an assignment
+ * ({@link declareCommonJsGetterExports}). Text inside strings or comments can
+ * produce false positives (the module is then analyzed as before), and
+ * identifiers written with unicode escapes are never ruled out.
  */
 export const COMMONJS_SYNTAX_CODE_FILTER = [
   COMMONJS_REQUIRE_CALL_RE,
   "\\u",
   COMMONJS_MEMBER_BASE_RE,
+  COMMONJS_EXPORTS_DEFINE_PROPERTY_RE,
 ];
 
 /** Whether `code` passes {@link COMMONJS_SYNTAX_CODE_FILTER}. */
@@ -50,6 +60,8 @@ export type CommonJsClientModule = {
    * Names a top-level export getter defines, the form tsc emits for a
    * re-export (`export { X } from "./x"`):
    * `Object.defineProperty(exports, "X", { enumerable: true, get: function () { return x_1.X; } })`.
+   * A name the module also defines with another getter, anywhere, is left
+   * out, as cjs-module-lexer leaves it out of Node's exports.
    */
   getterExports: string[];
 };
@@ -87,17 +99,32 @@ export function classifyCommonJsClientModule(
     }
   }
   let useClient = false;
-  const getterExports: string[] = [];
+  let getterExports: string[] = [];
   for (const statement of result.program.body) {
     if (statement.type === "ExpressionStatement" && typeof statement.directive === "string") {
       useClient ||= statement.directive === "use client";
       continue;
     }
     if (!useClient) return null;
-    const name = commonJsGetterExportName(statement);
-    if (name !== undefined) getterExports.push(name);
+    const definition =
+      statement.type === "ExpressionStatement"
+        ? commonJsExportDefinition(statement.expression)
+        : undefined;
+    if (
+      definition?.kind === "getter" &&
+      EXPORT_IDENTIFIER_RE.test(definition.name) &&
+      !getterExports.includes(definition.name)
+    ) {
+      getterExports.push(definition.name);
+    }
   }
   if (!useClient) return null;
+  // Each recognized getter has its own `defineProperty`, so a module with no
+  // other occurrence has no other definition to look for.
+  if (getterExports.length > 0 && code.split("defineProperty").length - 1 > getterExports.length) {
+    const unsafe = unsafeCommonJsExportDefinitions(result.program);
+    getterExports = getterExports.filter((name) => !unsafe.has(name));
+  }
   return {
     kind: hasModuleSyntax ? "erased-module-syntax" : "commonjs",
     getterExports,
@@ -124,39 +151,50 @@ export function declareCommonJsGetterExports(code: string, module: CommonJsClien
 const EXPORT_IDENTIFIER_RE = /^[\p{ID_Start}$_][\p{ID_Continue}$\u200C\u200D]*$/u;
 
 /**
- * The name a top-level export getter defines, in the form Node's CommonJS
- * export detection (cjs-module-lexer) recognises:
- * `Object.defineProperty(exports, "X", { enumerable: true, get: function () { return a.b; } })`,
- * with `enumerable: true` optional, `module.exports` for `exports`, a method
- * `get() { … }`, and a return of an identifier, `a.b` or `a["b"]`.
+ * Names that cjs-module-lexer reads as unsafe getter definitions anywhere in
+ * the module: `Object.defineProperty(exports, "X", …)` in neither form it
+ * accepts. It leaves such a name out of Node's exports even beside a getter it
+ * accepts, and the export facade vite-plugin-commonjs emits would read the
+ * last getter defined (running its code) as soon as the module is imported.
  */
-function commonJsGetterExportName(statement: ESTree.Program["body"][number]): string | undefined {
-  if (statement.type !== "ExpressionStatement") return undefined;
-  const call = statement.expression;
+function unsafeCommonJsExportDefinitions(program: ESTree.Program): Set<string> {
+  const unsafe = new Set<string>();
+  walkAst(program, (node) => {
+    const definition = commonJsExportDefinition(node);
+    if (definition?.kind === "unsafe") unsafe.add(definition.name);
+  });
+  return unsafe;
+}
+
+type CommonJsExportDefinition = { name: string; kind: "getter" | "value" | "unsafe" };
+
+/**
+ * An `Object.defineProperty(exports, "X", descriptor)` call, by how Node's
+ * CommonJS export detection (cjs-module-lexer) reads it: `"getter"` for
+ * `{ enumerable: true, get: function () { return a.b; } }`, with
+ * `enumerable: true` optional, a method `get() { … }`, and a return of an
+ * identifier, `a.b` or `a["b"]`; `"value"` for a `value:` descriptor; and
+ * `"unsafe"` for any other descriptor. `module.exports` counts as `exports`.
+ */
+function commonJsExportDefinition(node: ESTree.Node): CommonJsExportDefinition | undefined {
   if (
-    call.type !== "CallExpression" ||
-    call.arguments.length !== 3 ||
-    !isStaticMember(call.callee, "Object", "defineProperty")
+    node.type !== "CallExpression" ||
+    node.arguments.length < 2 ||
+    !isStaticMember(node.callee, "Object", "defineProperty")
   ) {
     return undefined;
   }
-  const [target, name, descriptor] = call.arguments;
+  const [target, nameNode, descriptor] = node.arguments;
   if (!isIdentifier(target, "exports") && !isStaticMember(target, "module", "exports")) {
     return undefined;
   }
-  if (
-    name.type !== "Literal" ||
-    typeof name.value !== "string" ||
-    !EXPORT_IDENTIFIER_RE.test(name.value) ||
-    descriptor.type !== "ObjectExpression"
-  ) {
-    return undefined;
-  }
+  if (nameNode.type !== "Literal" || typeof nameNode.value !== "string") return undefined;
+  const name = nameNode.value;
+  if (descriptor?.type !== "ObjectExpression") return { name, kind: "unsafe" };
   const properties = descriptor.properties;
   const enumerable = properties[0];
-  const getterIndex =
-    properties.length === 2 &&
-    enumerable.type === "Property" &&
+  const first =
+    enumerable?.type === "Property" &&
     enumerable.kind === "init" &&
     !enumerable.computed &&
     !enumerable.method &&
@@ -165,10 +203,25 @@ function commonJsGetterExportName(statement: ESTree.Program["body"][number]): st
     enumerable.value.value === true
       ? 1
       : 0;
-  if (properties.length !== getterIndex + 1) return undefined;
-  const getter = properties[getterIndex];
+  const property = properties[first];
   if (
-    getter.type !== "Property" ||
+    property?.type === "Property" &&
+    property.kind === "init" &&
+    !property.computed &&
+    !property.method &&
+    !property.shorthand &&
+    isIdentifier(property.key, "value")
+  ) {
+    return { name, kind: "value" };
+  }
+  return node.arguments.length === 3 && properties.length === first + 1 && isSafeGetter(property)
+    ? { name, kind: "getter" }
+    : { name, kind: "unsafe" };
+}
+
+function isSafeGetter(getter: ESTree.ObjectExpression["properties"][number] | undefined): boolean {
+  if (
+    getter?.type !== "Property" ||
     getter.kind !== "init" ||
     getter.computed ||
     !isIdentifier(getter.key, "get") ||
@@ -177,20 +230,20 @@ function commonJsGetterExportName(statement: ESTree.Program["body"][number]): st
     getter.value.generator ||
     getter.value.params.length !== 0
   ) {
-    return undefined;
+    return false;
   }
   const body = getter.value.body?.body;
-  if (body?.length !== 1 || body[0].type !== "ReturnStatement") return undefined;
+  if (body?.length !== 1 || body[0].type !== "ReturnStatement") return false;
   const returned = body[0].argument;
-  if (returned?.type === "Identifier") return name.value;
+  if (returned?.type === "Identifier") return true;
   if (returned?.type !== "MemberExpression" || returned.object.type !== "Identifier") {
-    return undefined;
+    return false;
   }
   const property = returned.property;
   const readsName = returned.computed
     ? property.type === "Literal" && typeof property.value === "string"
     : property.type === "Identifier";
-  return readsName && !returned.optional ? name.value : undefined;
+  return readsName && !returned.optional;
 }
 
 function isIdentifier(node: ESTree.Node, name: string): boolean {

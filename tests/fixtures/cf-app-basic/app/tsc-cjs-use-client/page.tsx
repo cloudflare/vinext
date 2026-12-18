@@ -5,9 +5,11 @@
 // package with separate `import` and `require` conditions, in JavaScript and
 // in TypeScript, one whose raw JSX uses a JSX runtime with both conditions,
 // and two that only re-export another through `Object.defineProperty`
-// getters: tsc's output, and the getter without tsc's `exports.X = void 0`.
+// getters: tsc's output, and the getter without tsc's `exports.X = void 0`,
+// and one whose only CommonJS syntax is a getter over a local function.
 import {
   ConditionalCjsClient,
+  GetterLocalCjsClient,
   GetterReexportedCjsClient,
   PragmaJsxCjsClient,
   RawJsxCjsClient,
@@ -26,6 +28,7 @@ export default function Page() {
       <PragmaJsxCjsClient />
       <ReexportedCjsClient label="ok" />
       <GetterReexportedCjsClient label="ok" />
+      <GetterLocalCjsClient />
     </>
   );
 }

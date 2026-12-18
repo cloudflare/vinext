@@ -44,6 +44,9 @@ const REEXPORT_RENDERED = /id="reexported-cjs-use-client">reexported cjs client:
 // detection (cjs-module-lexer) also reads as an export.
 const GETTER_REEXPORT_RENDERED =
   /id="getter-reexported-cjs-use-client">getter reexported cjs client: (?:<!-- -->)?ok</;
+// A getter-only module with no require() call or `exports.X` access, which
+// only the getter's own pattern in the CommonJS code filter lets through.
+const GETTER_LOCAL_RENDERED = /getter local cjs client: ok/;
 // Marker comments vite-plugin-commonjs puts in a module it converts.
 const COMMONJS_CONVERTED = "[vite-plugin-commonjs]";
 const DEV_ENVIRONMENTS = ["rsc", "ssr", "client"] as const;
@@ -129,6 +132,7 @@ describe("tsc-compiled CommonJS 'use client' package in Cloudflare dev", () => {
     expect(html).toMatch(PRAGMA_JSX_RENDERED);
     expect(html).toMatch(REEXPORT_RENDERED);
     expect(html).toMatch(GETTER_REEXPORT_RENDERED);
+    expect(html).toMatch(GETTER_LOCAL_RENDERED);
   }, 60_000);
 
   // A "use client" ES module without import or export statements has no
@@ -234,5 +238,6 @@ describe("tsc-compiled CommonJS 'use client' package on the Workers runtime", ()
     expect(html).toMatch(PRAGMA_JSX_RENDERED);
     expect(html).toMatch(REEXPORT_RENDERED);
     expect(html).toMatch(GETTER_REEXPORT_RENDERED);
+    expect(html).toMatch(GETTER_LOCAL_RENDERED);
   }, 60_000);
 });
