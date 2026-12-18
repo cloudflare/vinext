@@ -1971,12 +1971,16 @@ function forwardRouterHistoryWrite(
       window.history.state !== historyStateBeforeWrite &&
       window.location.href === write.href &&
       isSameHistoryStateData(window.history.state, writtenData);
-    if (landed) landing?.commit();
+    if (landed) {
+      if (method === "pushState") notifyHistoryPush(state);
+      landing?.commit();
+    }
     // Re-arm the marker until the router write unwinds, so a wrapper that
     // catches the error and retries lands the write if it has not landed.
     state.routerHistoryWrite = { ...write, threw: true, landed };
     throw error;
   }
+  if (method === "pushState") notifyHistoryPush(state);
   landing?.commit();
   // Wrappers that each retry a write that threw get the landed write once.
   if (write.threw) state.routerHistoryWrite = { ...write, landed: true };
@@ -2002,6 +2006,7 @@ function writeRouterHistoryState(
       const original =
         method === "pushState" ? state.originalPushState : state.originalReplaceState;
       original.call(window.history, data, unused, url);
+      if (method === "pushState") notifyHistoryPush(state);
       return;
     }
     // Call the live method, as Next.js does, so a wrapper installed after boot
@@ -2028,6 +2033,27 @@ function writeRouterHistoryState(
       state.routerHistoryWrite = previousWrite;
     }
   });
+}
+
+function notifyHistoryPush(state: ClientNavigationState): void {
+  for (const listener of state.historyPushListeners) listener();
+}
+
+/**
+ * Runs `listener` synchronously after each history entry pushed through the
+ * History patch (the app's pushState calls and the router's writes with a URL)
+ * or a router state-only push, as soon as the entry has landed: before the
+ * write's other bookkeeping, which can flush React's passive effects. Unlike the
+ * Navigation API's `currententrychange`, an application listener can't
+ * suppress it. Returns the unsubscribe function.
+ */
+export function subscribeToHistoryPushes(listener: () => void): () => void {
+  const state = getClientNavigationState();
+  if (!state) return () => {};
+  state.historyPushListeners.add(listener);
+  return () => {
+    state.historyPushListeners.delete(listener);
+  };
 }
 
 export function pushHistoryStateWithoutNotify(
@@ -2945,6 +2971,7 @@ if (!isServer) {
       if (isAppOwnedHistoryState(data)) {
         const previousHistoryState = window.history.state;
         state.originalPushState.call(window.history, data, unused, url);
+        notifyHistoryPush(state);
         getNavigationRuntime()?.functions.commitAppOwnedHistoryStateWrite?.(
           "push",
           previousHistoryState,
@@ -2958,6 +2985,7 @@ if (!isServer) {
         unused,
         url,
       );
+      notifyHistoryPush(state);
       getNavigationRuntime()?.functions.claimCurrentHistoryTreeSnapshot?.(
         "push",
         previousHistoryState,

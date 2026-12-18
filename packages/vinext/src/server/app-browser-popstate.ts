@@ -142,14 +142,6 @@ type NavigationHistoryEntryLike = { readonly key: string };
 export type NavigationLike = {
   readonly activation?: { readonly entry?: NavigationHistoryEntryLike | null } | null;
   readonly currentEntry?: NavigationHistoryEntryLike | null;
-  addEventListener?(
-    type: "currententrychange",
-    listener: (event: { readonly navigationType?: string | null }) => void,
-  ): void;
-  removeEventListener?(
-    type: "currententrychange",
-    listener: (event: { readonly navigationType?: string | null }) => void,
-  ): void;
 };
 
 // Only entries the router can restore are replayed: the ones it wrote, and the
@@ -177,28 +169,27 @@ export type AppRouterHistoryEntryTracker = {
 
 export function trackAppRouterHistoryEntries(
   getNavigation: () => NavigationLike | undefined,
+  // Calls the listener as each entry pushed through vinext's History patch or a
+  // router write lands (subscribeToHistoryPushes); returns the unsubscribe.
+  subscribeToHistoryPushes: (listener: () => void) => () => void,
 ): AppRouterHistoryEntryTracker {
-  const navigation = getNavigation();
-  let seenEntryKey = navigation?.activation?.entry?.key;
+  let seenEntryKey = getNavigation()?.activation?.entry?.key;
   const markCurrentEntrySeen = (): void => {
     seenEntryKey = getNavigation()?.currentEntry?.key ?? seenEntryKey;
   };
 
-  // Fired synchronously by pushState, as "push", with the new entry. Only a
-  // push is counted: a replace keeps the entry's key, and one made after an
-  // interrupted traversal (BrowserRoot's layout effect, flushed by an earlier
-  // popstate listener) doesn't mean the router handled that traversal.
-  const onCurrentEntryChange = (event: { readonly navigationType?: string | null }): void => {
-    if (event.navigationType === "push") markCurrentEntrySeen();
-  };
-  navigation?.addEventListener?.("currententrychange", onCurrentEntryChange);
+  // Counted at the History write site rather than from the Navigation API's
+  // currententrychange, which an application listener added earlier could stop
+  // with stopImmediatePropagation(). Only a push is counted: a replace keeps
+  // the entry's key, and one made after an interrupted traversal (BrowserRoot's
+  // layout effect, flushed by an earlier popstate listener) doesn't mean the
+  // router handled that traversal.
+  const unsubscribe = subscribeToHistoryPushes(markCurrentEntrySeen);
 
   return {
     getSeenEntryKey: () => seenEntryKey,
     markCurrentEntrySeen,
-    stop() {
-      navigation?.removeEventListener?.("currententrychange", onCurrentEntryChange);
-    },
+    stop: unsubscribe,
   };
 }
 

@@ -1254,6 +1254,92 @@ describe("next/navigation shim", () => {
     }
   });
 
+  it("notifies history push subscribers as each pushed entry lands", async () => {
+    // The App Router's missed traversal check counts startup pushes from here,
+    // not from the Navigation API's currententrychange, which an application
+    // listener can stop.
+    const historyTraversalIndexKey = "__vinext_historyIndex";
+    const previousWindow = (globalThis as any).window;
+    const win = {
+      location: {
+        pathname: "/a",
+        search: "",
+        hash: "",
+        href: "http://localhost/a",
+        origin: "http://localhost",
+      },
+      history: {
+        state: { [historyTraversalIndexKey]: 4 } as unknown,
+        pushState(data: unknown, _unused: string, url?: string | URL | null) {
+          events.push("native push");
+          this.state = data;
+          if (url) win.location.href = new URL(url, win.location.href).href;
+        },
+        replaceState(data: unknown, _unused: string, url?: string | URL | null) {
+          events.push("native replace");
+          this.state = data;
+          if (url) win.location.href = new URL(url, win.location.href).href;
+        },
+      },
+      addEventListener: vi.fn(),
+    };
+    const events: string[] = [];
+    (globalThis as any).window = win;
+
+    try {
+      vi.resetModules();
+      const { registerNavigationRuntimeFunctions } =
+        await import("../packages/vinext/src/client/navigation-runtime.js");
+      registerNavigationRuntimeFunctions({
+        claimCurrentHistoryTreeSnapshot: () => events.push("claim"),
+        commitAppOwnedHistoryStateWrite: () => events.push("commit app-owned"),
+        discardPendingNavigation: vi.fn(),
+        flushCommittingNavigationUrl: vi.fn(),
+      });
+      const {
+        pushHistoryStateWithoutNotify,
+        replaceHistoryStateWithoutNotify,
+        subscribeToHistoryPushes,
+      } = await import("../packages/vinext/src/shims/app-router-navigation.js");
+      const unsubscribe = subscribeToHistoryPushes(() => events.push("pushed"));
+
+      // The app's writes: notified before the write's bookkeeping, which can
+      // flush React's passive effects.
+      win.history.pushState({ app: true }, "", "/b");
+      expect(events).toEqual(["native push", "pushed", "claim"]);
+      events.length = 0;
+      win.history.pushState({ [historyTraversalIndexKey]: 9 }, "", "/c");
+      expect(events).toEqual(["native push", "pushed", "commit app-owned"]);
+      events.length = 0;
+
+      // The router's pushes, with a URL (forwarded through the patch once) and
+      // state-only.
+      pushHistoryStateWithoutNotify({ [historyTraversalIndexKey]: 10 }, "", "/d");
+      expect(events).toEqual(["native push", "pushed"]);
+      events.length = 0;
+      pushHistoryStateWithoutNotify({ [historyTraversalIndexKey]: 11 }, "");
+      expect(events).toEqual(["native push", "pushed"]);
+      events.length = 0;
+
+      // A replace keeps the entry, so it isn't a push.
+      win.history.replaceState({ app: true }, "", "/e");
+      replaceHistoryStateWithoutNotify({ [historyTraversalIndexKey]: 11 }, "", "/f");
+      expect(events).not.toContain("pushed");
+      events.length = 0;
+
+      unsubscribe();
+      win.history.pushState({ app: true }, "", "/g");
+      expect(events).toEqual(["native push", "claim"]);
+    } finally {
+      vi.resetModules();
+      if (previousWindow === undefined) {
+        delete (globalThis as any).window;
+      } else {
+        (globalThis as any).window = previousWindow;
+      }
+    }
+  });
+
   const sameUrl = (url: string | URL | null | undefined) => url;
   it.each([
     ["the same data", (data: unknown) => data, sameUrl],
