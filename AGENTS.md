@@ -349,6 +349,7 @@ One deliberate exception to the rule above: **source files under `packages/vinex
 `oxlint-plugins/vinext.ts` holds lint rules that keep known-bad patterns out of the codebase. `vite.config.ts` decides which files each one covers. When one fires, fix the code. If the pattern is genuinely needed, disable the rule on that line with `oxlint-disable-next-line` and a comment giving the reason.
 
 - `vinext/no-shell-true` (whole repository): no `shell: true` in `child_process` options. Pass the executable and an argument array.
+- `vinext/no-silent-catch` (`packages/*/src`): a `catch` block that is empty, or holds only `return;`, needs a comment inside it saying why ignoring the error is safe. Otherwise handle, rethrow or log the error.
 
 ### Never Install With `--no-frozen-lockfile`
 

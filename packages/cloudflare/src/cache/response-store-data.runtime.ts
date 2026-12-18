@@ -141,14 +141,18 @@ export function deferResponseStoreAdmission(
   const releaseSource = () => {
     try {
       source.releaseLock();
-    } catch {}
+    } catch {
+      // The lock is already released, or the stream already errored.
+    }
   };
   const releaseWriter = () => {
     if (writerReleased) return;
     writerReleased = true;
     try {
       writer.releaseLock();
-    } catch {}
+    } catch {
+      // The lock is already released, or the stream already errored.
+    }
   };
   const cancelSource = (reason: unknown) => {
     try {

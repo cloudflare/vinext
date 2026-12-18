@@ -537,6 +537,7 @@ function readGitignoreRule(dir: string): GitignoreRule | undefined {
   try {
     stat = fs.lstatSync(gitignore);
   } catch {
+    // No .gitignore in this directory.
     return;
   }
   if (!stat.isFile()) return;

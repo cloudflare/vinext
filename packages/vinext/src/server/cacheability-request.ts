@@ -403,7 +403,9 @@ async function drainProbeBody(response: Response, deadlineAt: number): Promise<s
     void reader.cancel().catch(() => {});
     try {
       reader.releaseLock();
-    } catch {}
+    } catch {
+      // The lock is already released, or the stream already errored.
+    }
   }
 }
 
@@ -483,7 +485,9 @@ function continueCapturedBody(
     released = true;
     try {
       reader.releaseLock();
-    } catch {}
+    } catch {
+      // The lock is already released, or the stream already errored.
+    }
   };
   return new ReadableStream<Uint8Array>(
     {
@@ -589,7 +593,9 @@ export async function captureCacheabilityAdmissionBody(
     const release = () => {
       try {
         reader.releaseLock();
-      } catch {}
+      } catch {
+        // The lock is already released, or the stream already errored.
+      }
     };
     try {
       const cancellation = reader.cancel(error);

@@ -91,6 +91,13 @@ export default defineConfig({
     },
     overrides: [
       {
+        // Repository rails for package source (tests and scripts are exempt).
+        files: ["packages/*/src/**/*.{ts,tsx}"],
+        rules: {
+          "vinext/no-silent-catch": "error",
+        },
+      },
+      {
         files: ["**.spec.ts", "**.test.ts"],
         rules: {
           // Tests use `void` to mark Playwright fixtures and type assertions as used.

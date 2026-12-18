@@ -3033,6 +3033,7 @@ function invokeLoaderSideEffects(rules: any[], root: string): void {
           loaderFn = (loaderFn as any).default;
         }
       } catch {
+        // A loader that fails to load outside webpack can't have set env vars; skip it.
         return;
       }
     }

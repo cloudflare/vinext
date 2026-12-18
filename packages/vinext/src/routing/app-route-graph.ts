@@ -2822,6 +2822,7 @@ function discoverSiblingInterceptingRoutes(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
+      // An unreadable directory has no routes.
       return;
     }
     for (const entry of entries) {

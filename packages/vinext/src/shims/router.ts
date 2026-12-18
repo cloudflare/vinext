@@ -1063,7 +1063,9 @@ function saveScrollPositionToSessionStorage(key: string, position: ScrollPositio
 
   try {
     window.sessionStorage.setItem(getScrollStorageKey(key), JSON.stringify(position));
-  } catch {}
+  } catch {
+    // sessionStorage is unavailable (privacy mode, quota): skip saving.
+  }
 }
 
 function readScrollPositionFromSessionStorage(key: string): ScrollPosition | null {
