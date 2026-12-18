@@ -74,6 +74,12 @@ export type ImportMetaUrlCapability = {
   optimizeDepsPlugin: Plugin;
   /** Cached dependency identity/format classifier shared by both plugin pipelines. */
   isBundledCommonJsDependencyId: (id: string) => boolean;
+  /**
+   * Whether Node loads the file a synthetic `require`-condition id maps to
+   * (or the file `id` names, for any other id) as CommonJS, by its extension
+   * and package scope, wherever the file is.
+   */
+  isCommonJsModuleFile: (id: string) => boolean;
 };
 
 export type EmittedModuleFileNameResolver = (
@@ -346,6 +352,7 @@ export function createImportMetaUrlPlugin(options: {
     vitePlugin,
     optimizeDepsPlugin,
     isBundledCommonJsDependencyId: (id) => commonJsDependencyCanonicalId(id) !== null,
+    isCommonJsModuleFile: (id) => isCommonJsDependency(canonicalizeFilePath(moduleFile(id)), true),
   };
 }
 

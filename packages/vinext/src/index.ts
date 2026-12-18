@@ -954,9 +954,12 @@ function commonjsTransformFilter(
   transformProjectLocalCommonJs = false,
   transformBundledDependencies = false,
   isBundledCommonJsDependency: (id: string) => boolean = () => false,
+  // A synthetic `require`-condition target is CommonJS when the file it loads
+  // is, by its extension and package scope. An ES module target stays ESM.
+  isCommonJsRequireTarget: (id: string) => boolean = () => true,
 ): boolean | undefined {
   const cleanId = toSlash(stripViteModuleQuery(id));
-  if (isConditionalRequireScriptModuleId(cleanId)) return true;
+  if (isConditionalRequireScriptModuleId(cleanId)) return isCommonJsRequireTarget(cleanId);
   if (transformBundledDependencies && isBundledCommonJsDependency(cleanId)) return true;
   if (/\.c[jt]s$/i.test(cleanId) && !cleanId.includes("node_modules")) {
     return transformProjectLocalCommonJs;
@@ -2945,6 +2948,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         transformProjectLocalCommonJs,
         transformBundledCommonJsDependencies,
         importMetaUrlCapability.isBundledCommonJsDependencyId,
+        importMetaUrlCapability.isCommonJsModuleFile,
       );
     },
   });
@@ -3016,6 +3020,7 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
         projectLocal && isDev,
         bundledDependency,
         importMetaUrlCapability.isBundledCommonJsDependencyId,
+        importMetaUrlCapability.isCommonJsModuleFile,
       );
       if (userCondition === false) return null;
       if (userCondition !== true && id.includes("node_modules")) return null;
@@ -3368,7 +3373,15 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     createRequireConditionResolutionPlugin(
       createIdResolver,
       (id, environment) =>
-        convertsCommonJsOnModuleRunner(environment, id) ? true : commonjsTransformFilter(id),
+        convertsCommonJsOnModuleRunner(environment, id)
+          ? true
+          : commonjsTransformFilter(
+              id,
+              false,
+              false,
+              undefined,
+              importMetaUrlCapability.isCommonJsModuleFile,
+            ),
       conditionalRequireTargets,
     ),
     // Transform CJS require()/module.exports to ESM before other plugins

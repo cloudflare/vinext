@@ -34,8 +34,10 @@ const SSR_EXPORT_ALL_KEY: typeof ssrExportAllKey = "__vite_ssr_exportAll__";
 // enumerates, so a non-enumerable own property
 // (`Object.defineProperty(exports, "x", { value })`) is a named export too,
 // as in Node and Next.js. Each name reads through to `module.exports`. Empty
-// for what the helper skips.
-const OWN_PROPERTY_NAMES_VIEW = `((e) => { const v = {}; if (((typeof e === "object" && e !== null) || typeof e === "function") && !Array.isArray(e) && !(e instanceof Promise)) for (const k of Object.getOwnPropertyNames(e)) Object.defineProperty(v, k, { enumerable: true, get: () => e[k] }); return v; })(module.exports)`;
+// for what the helper skips. A non-enumerable `then` is left out: the module
+// runner resolves every namespace through a promise, so a `then` export would
+// make it thenable and the import would resolve to whatever `then` gives.
+const OWN_PROPERTY_NAMES_VIEW = `((e) => { const v = {}; if (((typeof e === "object" && e !== null) || typeof e === "function") && !Array.isArray(e) && !(e instanceof Promise)) for (const k of Object.getOwnPropertyNames(e)) if (k !== "then") Object.defineProperty(v, k, { enumerable: true, get: () => e[k] }); return v; })(module.exports)`;
 
 const MODULE_RUNNER_FOOTER = `
 ;${SSR_EXPORT_ALL_KEY}(module.exports);
