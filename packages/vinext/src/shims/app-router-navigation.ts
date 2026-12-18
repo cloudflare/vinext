@@ -1960,17 +1960,17 @@ function forwardRouterHistoryWrite(
   if (write.landed) return true;
   state.routerHistoryWrite = null;
   const landing = write.land?.(data);
+  const original = method === "pushState" ? state.originalPushState : state.originalReplaceState;
   const writtenData = landing ? landing.data : data;
   const historyStateBeforeWrite = window.history.state;
   try {
-    writeOriginalHistoryState(state, method, writtenData, unused, url);
+    original.call(window.history, writtenData, unused, url);
   } catch (error) {
     // A wrapper installed before boot may have written the entry, then thrown.
     const landed =
       window.history.state !== historyStateBeforeWrite &&
       window.location.href === write.href &&
       isSameHistoryStateData(window.history.state, writtenData);
-    // writeOriginalHistoryState has already notified push subscribers.
     if (landed) landing?.commit();
     // Re-arm the marker until the router write unwinds, so a wrapper that
     // catches the error and retries lands the write if it has not landed.
@@ -1999,7 +1999,9 @@ function writeRouterHistoryState(
       // them as extra history changes. Next.js passes the URL on every router
       // write, including same-URL replaces after refresh and back/forward,
       // which vinext keeps state-only, so wrappers see fewer of those.
-      writeOriginalHistoryState(state, method, data, unused, url);
+      const original =
+        method === "pushState" ? state.originalPushState : state.originalReplaceState;
+      original.call(window.history, data, unused, url);
       return;
     }
     // Call the live method, as Next.js does, so a wrapper installed after boot
@@ -2026,59 +2028,6 @@ function writeRouterHistoryState(
       state.routerHistoryWrite = previousWrite;
     }
   });
-}
-
-function notifyHistoryPush(state: ClientNavigationState): void {
-  for (const listener of state.historyPushListeners) listener();
-}
-
-// Writes through the history methods taken when the patch was installed. Push
-// subscribers are notified once the call has landed a new entry: a wrapper
-// installed before boot may write it and then throw, or return without writing
-// it, and a navigate listener can defer its commit (precommitHandler), which
-// lands no entry before the call returns.
-function writeOriginalHistoryState(
-  state: ClientNavigationState,
-  method: "pushState" | "replaceState",
-  data: unknown,
-  unused: string,
-  url?: string | URL | null,
-): void {
-  if (method === "replaceState") {
-    state.originalReplaceState.call(window.history, data, unused, url);
-    return;
-  }
-  const navigation = (window as { navigation?: { currentEntry?: { key: string } | null } })
-    .navigation;
-  const entryKeyBeforeWrite = navigation?.currentEntry?.key;
-  const historyStateBeforeWrite = window.history.state;
-  try {
-    state.originalPushState.call(window.history, data, unused, url);
-  } finally {
-    // A push gives the current entry a new Navigation API key. Without the
-    // Navigation API, history.state stays the same object until a write lands.
-    const landed = navigation
-      ? navigation.currentEntry?.key !== entryKeyBeforeWrite
-      : window.history.state !== historyStateBeforeWrite;
-    if (landed) notifyHistoryPush(state);
-  }
-}
-
-/**
- * Runs `listener` synchronously after each history entry pushed through the
- * History patch (the app's pushState calls and the router's writes with a URL)
- * or a router state-only push, as soon as the entry has landed: before the
- * write's other bookkeeping, which can flush React's passive effects. Unlike the
- * Navigation API's `currententrychange`, an application listener can't
- * suppress it. Returns the unsubscribe function.
- */
-export function subscribeToHistoryPushes(listener: () => void): () => void {
-  const state = getClientNavigationState();
-  if (!state) return () => {};
-  state.historyPushListeners.add(listener);
-  return () => {
-    state.historyPushListeners.delete(listener);
-  };
 }
 
 export function pushHistoryStateWithoutNotify(
@@ -2995,7 +2944,7 @@ if (!isServer) {
       // shallow tree.
       if (isAppOwnedHistoryState(data)) {
         const previousHistoryState = window.history.state;
-        writeOriginalHistoryState(state, "pushState", data, unused, url);
+        state.originalPushState.call(window.history, data, unused, url);
         getNavigationRuntime()?.functions.commitAppOwnedHistoryStateWrite?.(
           "push",
           previousHistoryState,
@@ -3003,9 +2952,8 @@ if (!isServer) {
         return;
       }
       const previousHistoryState = window.history.state;
-      writeOriginalHistoryState(
-        state,
-        "pushState",
+      state.originalPushState.call(
+        window.history,
         createExternalHistoryStatePreservingMetadata(data, window.history.state),
         unused,
         url,

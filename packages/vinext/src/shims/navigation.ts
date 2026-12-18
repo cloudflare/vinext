@@ -190,9 +190,6 @@ export type ClientNavigationState = {
   patchInstalled: boolean;
   routerHistoryWriteDepth: number;
   routerHistoryWrite: RouterHistoryWrite | null;
-  // Run after each entry pushed through the App Router's History patch or a
-  // router write (see subscribeToHistoryPushes in app-router-navigation.ts).
-  historyPushListeners: Set<() => void>;
   hasPendingNavigationUpdate: boolean;
   suppressUrlNotifyCount: number;
   navigationSnapshotActiveCount: number;
@@ -261,7 +258,6 @@ export function getClientNavigationState(): ClientNavigationState | null {
     patchInstalled: false,
     routerHistoryWriteDepth: 0,
     routerHistoryWrite: null,
-    historyPushListeners: new Set(),
     hasPendingNavigationUpdate: false,
     suppressUrlNotifyCount: 0,
     navigationSnapshotActiveCount: 0,
