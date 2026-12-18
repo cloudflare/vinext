@@ -4920,6 +4920,40 @@ export { getServerSideProps, config };
     expect(() => parseAst(result!)).not.toThrow();
   });
 
+  // Ported from Next.js: test/unit/babel-plugin-next-ssg-transform.test.ts
+  // ("should support export { _ as default }", "... with other specifiers",
+  // "... with a class"). Next.js also adds `__N_SSG`; vinext marks SSG pages
+  // elsewhere, so only the preserved page binding and exports are compared.
+  it.each([
+    {
+      name: "a function",
+      page: `function El() {\n  return __jsx("div", null);\n}`,
+      exports: "export { El as default };",
+    },
+    {
+      name: "a function, with other specifiers",
+      page: `function El() {\n  return __jsx("div", null);\n}\nconst a = 5;`,
+      exports: "export { El as default, a };",
+    },
+    {
+      name: "a class, with other specifiers",
+      page: `class El extends React.Component {\n  render() {\n    return __jsx("div", null);\n  }\n}\nconst a = 5;`,
+      exports: "export { El as default, a };",
+    },
+  ])(
+    "keeps a local default exported as `export { El as default }` ($name)",
+    ({ page, exports }) => {
+      const result = _stripServerExports(
+        `export function getStaticProps() {\n  return { props: {} };\n}\n\n${page}\n\n${exports}\n`,
+      );
+      expect(result).not.toBeNull();
+      expect(result).not.toContain("getStaticProps");
+      expect(result).toContain(page);
+      expect(result).toContain(exports);
+      expect(() => parseAst(result!)).not.toThrow();
+    },
+  );
+
   // Regression test for #1354: every supported declaration form must
   // produce parseable output when combined with `export { name }`.
   it("does not redeclare identifiers for function-declaration + named export", () => {

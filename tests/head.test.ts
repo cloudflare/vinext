@@ -25,6 +25,9 @@ import Head, {
 
 // ─── SSR rendering (mirrors Next.js test/unit/next-head-rendering.test.ts) ──
 
+// Ported from Next.js: test/unit/next-head-rendering.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/unit/next-head-rendering.test.ts
+
 describe("Rendering next/head", () => {
   beforeEach(() => {
     resetSSRHead();

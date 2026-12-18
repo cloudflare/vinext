@@ -48,6 +48,22 @@ describe("validateManifest", () => {
     ]);
   });
 
+  it("needs the upstream path in a Ported from Next.js comment, not just anywhere", () => {
+    // This file names test/unit/a.test.ts in its test data only.
+    expect(
+      validateManifest(
+        manifest({
+          "test/unit/a.test.ts": {
+            status: "ported",
+            vinextTests: ["scripts/check-nextjs-unit-tests.test.ts"],
+          },
+        }),
+      ),
+    ).toEqual([
+      'test/unit/a.test.ts: vinext test scripts/check-nextjs-unit-tests.test.ts does not name test/unit/a.test.ts (add a "Ported from Next.js" comment)',
+    ]);
+  });
+
   it("reports unsorted keys, bad keys and unknown statuses", () => {
     expect(
       validateManifest(

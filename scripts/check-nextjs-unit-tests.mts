@@ -95,6 +95,18 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 /**
+ * Whether `source` has a "Ported from Next.js: <key>" comment, in a `//` or a
+ * block comment line, so a path that only appears in test data doesn't count.
+ */
+function namesPortedFrom(source: string, key: string): boolean {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    String.raw`^\s*(?://|/?\*+)\s*Ported from Next\.js:\s*${escaped}(?![\w./-])`,
+    "m",
+  ).test(source);
+}
+
+/**
  * Checks the manifest on its own, without a Next.js checkout: keys, statuses,
  * the fields each status needs, and that every listed vinext test exists (and,
  * for `ported`, names the upstream file). Returns one message per problem.
@@ -156,7 +168,7 @@ export function validateManifest(manifest: UnitTestManifest, repoRoot = REPO_ROO
         at(`vinext test ${test} does not exist`);
       } else if (!statSync(file).isFile() || !TEST_FILE_RE.test(test)) {
         at(`vinext test ${test} is not a test file`);
-      } else if (entry.status === "ported" && !readFileSync(file, "utf8").includes(key)) {
+      } else if (entry.status === "ported" && !namesPortedFrom(readFileSync(file, "utf8"), key)) {
         at(`vinext test ${test} does not name ${key} (add a "Ported from Next.js" comment)`);
       }
     }

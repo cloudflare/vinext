@@ -50,6 +50,9 @@ import {
 
 // ─── SSR rendering (mirrors Next.js test/unit/link-rendering.test.ts) ────
 
+// Ported from Next.js: test/unit/link-rendering.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/unit/link-rendering.test.ts
+
 describe("Link rendering", () => {
   it("should render Link on its own", () => {
     // Next.js test: <Link href="/my-path">to another page</Link>

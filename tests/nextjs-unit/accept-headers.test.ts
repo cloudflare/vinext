@@ -7,14 +7,16 @@
  * preferences. vinext's counterpart is `detectLocaleFromAcceptLanguage`, which
  * returns `null` where Next.js returns `""`.
  *
- * The upstream cases that call `acceptLanguage` without preferences (or with an
- * empty array) are left out: Next.js only calls it that way outside locale
- * detection, and vinext always detects against the configured locales.
+ * Locale detection always passes the configured locales, so the empty and
+ * missing header cases run with preferences here; Next.js returns `""` for
+ * them either way. The upstream cases whose result depends on calling
+ * `acceptLanguage` without preferences (or with an empty array) are left out:
+ * Next.js only calls it that way outside locale detection.
  */
 import { describe, expect, it } from "vite-plus/test";
 import { detectLocaleFromAcceptLanguage } from "../../packages/vinext/src/server/pages-i18n.js";
 
-function acceptLanguage(header: string, preferences: string[]): string {
+function acceptLanguage(header: string | null | undefined, preferences: string[]): string {
   return (
     detectLocaleFromAcceptLanguage(header, {
       locales: preferences,
@@ -24,6 +26,17 @@ function acceptLanguage(header: string, preferences: string[]): string {
 }
 
 describe("acceptLanguage", () => {
+  it("returns an empty string with header is empty", () => {
+    const language = acceptLanguage("", ["en", "da"]);
+    expect(language).toEqual("");
+  });
+
+  it("returns empty string if header is missing", () => {
+    // `headers.get()` gives `null` for a missing header; Next.js gets `undefined`.
+    expect(acceptLanguage(undefined, ["en", "da"])).toEqual("");
+    expect(acceptLanguage(null, ["en", "da"])).toEqual("");
+  });
+
   it("returns empty string if none of the preferences match", () => {
     const language = acceptLanguage("da, en-GB, en", ["es"]);
     expect(language).toEqual("");

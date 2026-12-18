@@ -8,7 +8,7 @@
     "test/unit/accept-headers.test.ts": {
       "status": "ported",
       "vinextTests": ["tests/nextjs-unit/accept-headers.test.ts"],
-      "note": "Cases that call acceptLanguage() without preferences are left out: locale detection always passes the configured i18n.locales."
+      "note": "The cases whose result depends on calling acceptLanguage() without preferences (parses the header, respects weights, ignores an empty preferences array) are left out: locale detection always passes the configured i18n.locales. The empty and missing header cases run with configured locales."
     },
     "test/unit/agentic-upgrade-prompts.test.ts": {
       "status": "not-applicable",
@@ -326,9 +326,9 @@
       "vinextTests": ["tests/legacy-image-layout.test.ts"],
       "note": "vinext tests next/legacy/image layouts with its own cases; the upstream cases are not ported."
     },
-    "test/unit/next-image-loader/": {
-      "status": "not-applicable",
-      "reason": "Build-time blur placeholders of Next.js's webpack image loader."
+    "test/unit/next-image-loader/get-blur-image.test.ts": {
+      "status": "missing",
+      "note": "Next.js generates a blurDataURL for statically imported images (a JPEG gets one, an animated WebP does not). vinext's static image imports (vinext:image-imports in packages/vinext/src/index.ts) emit only { src, width, height }, so blur placeholders from static imports are a parity gap; port these cases with that feature."
     },
     "test/unit/next-image-new.test.ts": {
       "status": "partial",
@@ -415,9 +415,10 @@
       "status": "not-applicable",
       "reason": "Next.js test harness."
     },
-    "test/unit/route-cache-key/": {
-      "status": "not-applicable",
-      "reason": "Internals of Next.js's response cache."
+    "test/unit/route-cache-key/route-cache-key.test.ts": {
+      "status": "partial",
+      "vinextTests": ["tests/pages-request-worker-stage.test.ts"],
+      "note": "vinext keys Pages ISR entries by pathname and keeps a render past a rejecting fallback: false owner out of that entry, which the worker-stage tests cover (the ownership half of separating source routes that accept the same pathname). Not ported: the cache key format and its SHA-256 source hashing, the bundler-independent Pages owner, response-kind and App module identities, pathname normalization and locale cases, and the prerender-ownership cases (concrete prerender source route, locale-prefixed fallback shells, PPR shells, App route normalization)."
     },
     "test/unit/router-add-base-path.test.ts": {
       "status": "not-applicable",
