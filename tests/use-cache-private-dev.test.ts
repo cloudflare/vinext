@@ -303,8 +303,9 @@ describe('"use cache: private" in dev', () => {
       expect(initial).toMatch(/^initial:/);
       expect(await renderHmrPage()).toBe(initial);
 
-      // The edited module accepts its own update, so the update never reaches
-      // the RSC entry. The old entry must still not be served.
+      // The route accepts the edited module's updates, so the update stops
+      // there and never reaches the RSC entry. The old entry must still not be
+      // served.
       await writeFile(HMR_BOUNDARY_MARKER_FILE, original.replace('"initial"', '"edited"'));
       await expect.poll(readMarker, { timeout: 15_000, interval: 100 }).toBe("edited");
 
