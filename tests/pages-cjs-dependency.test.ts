@@ -74,6 +74,12 @@ describe("Pages Router dev SSR with a CommonJS dependency (#585)", () => {
     expect(html).toMatch(/<p id="dirname">dirname: (<!-- -->)?cjs-dirname<\/p>/);
   });
 
+  it("gives a real file named like a synthetic require target its own __filename", () => {
+    expect(html).toMatch(
+      /<p id="suffixed-file">suffixed file: (<!-- -->)?actual\.vinext-require\.js<\/p>/,
+    );
+  });
+
   it("keeps a require inside a function lazy: guarded or computed, it can't fail the module", () => {
     expect(html).toMatch(
       /<p id="lazy-require">optional require: (<!-- -->)?fallback(<!-- -->)? (<!-- -->)?function<\/p>/,

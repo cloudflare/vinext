@@ -4,7 +4,7 @@ import voidElements, { hr } from "cjs-void-elements";
 import { hljs, loadCore } from "cjs-highlight";
 import memberExports, { member, defined } from "cjs-member-exports";
 import nestedDefault from "cjs-nested-default";
-import { directory } from "cjs-dirname";
+import { directory, suffixedFile } from "cjs-dirname";
 import { optional, loadLanguage } from "cjs-lazy-require";
 import { condition, file, requireOnly } from "cjs-require-condition";
 import { field, block, instance } from "cjs-class-require";
@@ -36,6 +36,7 @@ export default function HomePage() {
       </p>
       <p id="nested-default">nested default: {JSON.stringify(nestedDefault)}</p>
       <p id="dirname">dirname: {directory}</p>
+      <p id="suffixed-file">suffixed file: {suffixedFile}</p>
       <p id="lazy-require">
         optional require: {optional} {typeof loadLanguage}
       </p>

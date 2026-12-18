@@ -35,7 +35,6 @@ import {
   SCRIPT_MODULE_ID_RE,
   scriptParserLanguage,
 } from "./ast-utils.js";
-import { conditionalRequireTargetFile } from "./require-condition-resolution.js";
 import {
   magicStringTransformResult,
   omitUnusedBuildSourcemap,
@@ -100,6 +99,11 @@ const SOURCE_IDENTITY_FILTER_RE = new RegExp(
 );
 export function createImportMetaUrlPlugin(options: {
   getRoot: () => string | undefined;
+  /**
+   * The file a synthetic `require`-condition id loads, or undefined for any
+   * other id (see ConditionalRequireTargets).
+   */
+  conditionalRequireTargetFile?: (id: string) => string | undefined;
   createEmittedModuleFileNameResolver?: (
     config: ResolvedConfig,
   ) => EmittedModuleFileNameResolver | undefined;
@@ -124,8 +128,14 @@ export function createImportMetaUrlPlugin(options: {
   // The fixed-size provenance state stays valid for cached transforms and every
   // output of the capability.
   const emittedModuleIdentity = createEmittedModuleIdentity();
+  // A synthetic `require`-condition id has the identity and format of the
+  // file it loads.
+  function moduleFile(id: string): string {
+    const cleanId = stripViteModuleQuery(id);
+    return options.conditionalRequireTargetFile?.(cleanId) ?? cleanId;
+  }
   function dependencyModule(id: string): DependencyModuleCacheEntry["value"] {
-    const cleanId = conditionalRequireTargetFile(stripViteModuleQuery(id));
+    const cleanId = moduleFile(id);
     const paths = getRootPaths();
     const cached = dependencyModuleCache.get(cleanId);
     if (cached && cached.canonicalRoot === paths?.canonicalRoot) {
@@ -195,9 +205,7 @@ export function createImportMetaUrlPlugin(options: {
         // direct hook callers and older Vite versions on the same cheap path.
         if (!mayContainSourceIdentityToken(code)) return null;
 
-        // A synthetic `require`-condition id has the identity and format of
-        // the file it loads.
-        const cleanId = conditionalRequireTargetFile(stripViteModuleQuery(id));
+        const cleanId = moduleFile(id);
         const isServer = this.environment?.config?.consumer !== "client";
         if (isServer) {
           const dependency = dependencyModule(cleanId);

@@ -38,13 +38,31 @@ export function isConditionalRequireScriptModuleId(id: string): boolean {
   return CONDITIONAL_REQUIRE_SCRIPT_ID_RE.test(stripViteModuleQuery(id));
 }
 
+type ConditionalRequireTarget = { file: string; moduleType: SyntheticModuleType };
+
 /**
- * The file a synthetic `require`-condition id loads, so module identity and
- * format come from it, not from the synthetic suffix. Other ids are returned
- * as they are.
+ * The synthetic `require`-condition ids vinext:require-condition-resolution
+ * creates, each with the file it loads. Shared with the plugins that need a
+ * synthetic module's identity and format, so they recognise only ids this
+ * registry handed out, never a real file whose name ends the same way.
  */
-export function conditionalRequireTargetFile(id: string): string {
-  return id.replace(CONDITIONAL_REQUIRE_SCRIPT_ID_RE, "");
+export type ConditionalRequireTargets = {
+  get: (id: string) => ConditionalRequireTarget | undefined;
+  set: (id: string, target: ConditionalRequireTarget) => void;
+  /** The file a registered synthetic id loads, or undefined for any other id. */
+  targetFile: (id: string) => string | undefined;
+};
+
+export function createConditionalRequireTargets(): ConditionalRequireTargets {
+  // Keyed by the synthetic id, which is the query-free resolved file path plus
+  // a suffix, so bounded by the distinct conditional package targets seen by
+  // the app.
+  const targets = new Map<string, ConditionalRequireTarget>();
+  return {
+    get: (id) => targets.get(id),
+    set: (id, target) => void targets.set(id, target),
+    targetFile: (id) => targets.get(stripViteModuleQuery(id))?.file,
+  };
 }
 
 // Vite's resolver reports a package whose exports map doesn't export the
@@ -200,12 +218,10 @@ type CommonJsTransformFilter = (id: string, environment: Environment) => boolean
 export function createRequireConditionResolutionPlugin(
   createResolver: IdResolverFactory = createIdResolver,
   commonjsTransformFilter?: CommonJsTransformFilter,
-): Plugin {
   // Vite reuses this plugin instance across its RSC, SSR, and client
   // environments, so the synthetic identity has to resolve in each graph.
-  // Entries are keyed by the query-free resolved file path and are therefore
-  // bounded by the distinct conditional package targets seen by the app.
-  const virtualTargets = new Map<string, { file: string; moduleType: SyntheticModuleType }>();
+  virtualTargets: ConditionalRequireTargets = createConditionalRequireTargets(),
+): Plugin {
   // A `require()` that Node would reject (an exports map without a `require`
   // condition) points at a module that throws the resolution error when it is
   // evaluated, so the error surfaces where the `require()` runs and a `try`
@@ -223,7 +239,7 @@ export function createRequireConditionResolutionPlugin(
       resolveRequire = createResolver(config, { isRequire: true });
     },
     resolveId(source) {
-      if (virtualTargets.has(source) || failedRequires.has(source)) return source;
+      if (virtualTargets.get(source) || failedRequires.has(source)) return source;
     },
     async load(id) {
       const failure = failedRequires.get(id);

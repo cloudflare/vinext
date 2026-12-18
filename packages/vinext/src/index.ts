@@ -439,6 +439,7 @@ import {
 import { commonJsProloguePlugin } from "./plugins/commonjs-prologue.js";
 import { COMMONJS_SYNTAX_CODE_FILTER } from "./plugins/commonjs-syntax.js";
 import {
+  createConditionalRequireTargets,
   createRequireConditionResolutionPlugin,
   isConditionalRequireScriptModuleId,
 } from "./plugins/require-condition-resolution.js";
@@ -2373,8 +2374,12 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
   let buildLifecycleInvocation: BuildLifecycleInvocation | undefined;
   let reactVersionChecked = false;
   let pagesOptimizeEntries: string[] = [];
+  // Synthetic `require`-condition ids, shared so the plugins below take a
+  // synthetic module's identity and format from the file it loads.
+  const conditionalRequireTargets = createConditionalRequireTargets();
   const importMetaUrlCapability = createImportMetaUrlPlugin({
     getRoot: () => root,
+    conditionalRequireTargetFile: conditionalRequireTargets.targetFile,
     createEmittedModuleFileNameResolver(config) {
       if (!hasCloudflarePlugin || !hasAppDir) return undefined;
       // The Cloudflare Worker module registry mounts every emitted server
@@ -2954,10 +2959,10 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     if (hasAppDir || environment.mode !== "dev" || !runsOnModuleRunner(environment)) {
       return false;
     }
-    const cleanId = toSlash(stripViteModuleQuery(id));
-    if (isConditionalRequireScriptModuleId(cleanId)) return true;
+    if (conditionalRequireTargets.targetFile(id) !== undefined) return true;
     return (
-      !isPathInside(__dirname, cleanId) && importMetaUrlCapability.isBundledCommonJsDependencyId(id)
+      !isPathInside(__dirname, toSlash(stripViteModuleQuery(id))) &&
+      importMetaUrlCapability.isBundledCommonJsDependencyId(id)
     );
   };
   if (typeof commonJsTransform === "function") {
@@ -3359,8 +3364,11 @@ export default function vinext(options: VinextOptions = {}): PluginOption[] {
     // A module vinext:commonjs-module-runner converts is pre-resolved even
     // where the filter's extension rule says no (a linked `.cjs` dependency
     // outside the root).
-    createRequireConditionResolutionPlugin(createIdResolver, (id, environment) =>
-      convertsCommonJsOnModuleRunner(environment, id) ? true : commonjsTransformFilter(id),
+    createRequireConditionResolutionPlugin(
+      createIdResolver,
+      (id, environment) =>
+        convertsCommonJsOnModuleRunner(environment, id) ? true : commonjsTransformFilter(id),
+      conditionalRequireTargets,
     ),
     // Transform CJS require()/module.exports to ESM before other plugins
     // analyze imports (RSC directive scanning, shim resolution, etc.)
